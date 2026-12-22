@@ -99,7 +99,7 @@ def desired(site, ci, host):
         require(not any(r.get(k) in refs for r in items.values() for k in ("secretRef", "migrationSecretRef")),
                 CUSTODY)
 
-    def connect(client, key, java=False):
+    def connect(client, key, java=False, *, host_listener=None):
         ep = endpoints[key]
         origin = urlsplit(ep["internalOrigin"])
         if origin.scheme == "http":
@@ -123,13 +123,22 @@ def desired(site, ci, host):
             require(name in certificates[listener]["names"], SCOPE)
             check = {"listener": listener, "client": client, "name": name, "address": address,
                      "port": server["listenPort"], "protocol": origin.scheme, "java": java}
+            if host_listener:
+                require(host_listener in servers, SCOPE)
+                check["hostListener"] = host_listener
             checks[digest(check)] = check
 
     for key in servers:
         connect("", key)
+    for key, peer in network["peers"].items():
+        if "hostListener" in peer:
+            connect("", key, host_listener=peer["hostListener"])
+    issuer = networks.iam_listener(site)
     for client, mod in sorted(active.items()):
         if mod["hostId"] != host:
             continue
+        if issuer and "clientId" in mod:
+            connect(client, issuer)
         for role, key in mod["endpointIds"].items():
             if role != "listen":
                 connect(client, key, role == "staging")
@@ -344,7 +353,7 @@ class Material:
             expected = (inputs["peer:" + listener] if listener in self.spec["peers"]
                         else state["resources"]["server:" + listener]["leafSha256"])
             path = (folder(self.live, "client", client) if client
-                    else folder(self.live, "server", listener))
+                    else folder(self.live, "server", row.get("hostListener", listener)))
             address, port, name = row["address"], row["port"], row["name"]
             start = time.monotonic_ns()
             if listener in self.spec["peers"]:
@@ -373,7 +382,7 @@ def published_mounts(site, net, spec, base):
     return allowed
 
 
-def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly):
+def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly, *, project=None):
     """Replay 10's journal. Services may now occupy their planned ports."""
     results = sorted(journal.glob("site-networks-*.result.json"))
     require(results, SCOPE)
@@ -385,6 +394,8 @@ def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly)
     _, ready = networks.history(root, journal, pins, spec, state, used, None)
     promotion.matches(ready, closed, SCOPE)
     live, observed = adapter.inventory(), {}
+    if project:
+        project(adapter, live, digest(closed))
     tree = networks.resolved(bind_root, policy=CUSTODY)
     tree_id = adapter.source_identity(tree)
     require(tree_id is not None, CUSTODY)
@@ -430,9 +441,19 @@ def authorize(inst, args, source, cfg):
     for key, pair in policy["owners"].items():
         spec["servers"][key]["owner"] = pair
     readonly = published_mounts(site, net, spec, root / "pki")
+
+    def project(adapter, live, proof):
+        if not (any(journal.glob("site-postgresql-*")) or
+                any(inst.ROOT.parent.glob(inst.ROOT.name + "-site-postgresql-*"))):
+            return
+        owner = types.ModuleType("a2_site_postgres")
+        owner.pki = types.SimpleNamespace(**globals())
+        exec(compile(bootstrap.pinned_blob(cfg, "site_postgres"), "site_postgres.py", "exec"), vars(owner))
+        owner.project_installed(inst.ROOT, journal, cfg, site, net, policy, adapter, live, proof, used)
+
     try:
         proof, engine = network_proof(inst.ROOT, journal, pins, net, networks.Linux(path), used,
-                                      policy["bindRoot"], readonly)
+                                      policy["bindRoot"], readonly, project=project)
     except bootstrap.Invalid:
         raise
     except Exception:

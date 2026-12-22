@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import zipfile
 
 if __name__ != "a2_site_ingress":
-    from . import site_pki as pki
+    from . import site_pki as pki, site_iam as iam_owner
 
 networks, promotion, bootstrap = pki.networks, pki.promotion, pki.bootstrap
 require, canonical, digest = pki.require, pki.canonical, pki.digest
@@ -417,8 +417,16 @@ def desired(site, ci, net, host, policy, native, raw):
 
 
 def site_runtime(journal, site, cfg, policy, spec):
-    """No step-14 native verifier in this revision. A JSON assertion is never authority."""
-    raise bootstrap.Invalid(IAM, "$.iam")
+    try:
+        receipt = spec["verifyIam"]()
+    except Exception:
+        raise bootstrap.Invalid(IAM, "$.iam") from None
+    return ingress_runtime(journal, site, cfg, policy, spec), receipt
+
+
+def ingress_runtime(journal, site, cfg, policy, spec):
+    # The step-15 service owner is still a separate prerequisite.
+    raise bootstrap.Invalid("INGRESS_RUNTIME_REQUIRED", "$.modules.*")
 
 
 def inventory(adapter, runtime, spec, storage, sealed):
@@ -528,7 +536,18 @@ def foundation(inst, args, source, cfg, book, native):
         proofs[key] = digest(fact)
         used.add((fact["runId"], fact["runAttempt"], fact["jobId"]))
     require(proofs and proofs == policy["databaseProofs"], promotion.FACT)
-    runtime, iam = site_runtime(journal, site, cfg, policy, spec)
+
+    # Replay against the same earlier jobs on each read. Reserve every job of 14 for 15.
+    prior_jobs = used.copy()
+
+    def verify_iam():
+        checked = prior_jobs.copy()
+        receipt = iam_owner.read_receipt(inst.ROOT, journal, site, cfg, policy, checked)
+        used.update(checked)
+        return receipt
+
+    runtime_spec = dict(spec, verifyIam=verify_iam)
+    runtime, iam = site_runtime(journal, site, cfg, policy, runtime_spec)
     require(iam and iam["step"] == "14" and iam["status"] == "READY"
             and iam["operation"] == {"keycloak-ouf": "iam-create", "existing-iam": "iam-check"}[site["iam"]["kind"]]
             and iam["iamSha256"] == digest(site["iam"]) and digest(iam) == policy["iamReceiptSha256"], IAM)
@@ -561,7 +580,7 @@ def foundation(inst, args, source, cfg, book, native):
             require(digest(fact) == expected_hash, DRIFT)
             promotion.verify_readback(journal, "database-check", subject, fact)
             promotion.current(fact, "observedAt", promotion.FACT, datetime.now(timezone.utc))
-        matches(site_runtime(journal, site, cfg, policy, spec)[1], iam, IAM)
+        matches(site_runtime(journal, site, cfg, policy, runtime_spec)[1], iam, IAM)
         now = datetime.now(timezone.utc)
         for doc in (policy, grant):
             promotion.current(doc, "validFrom", promotion.MANDATE, now)
@@ -886,6 +905,7 @@ def run(inst, args, source, cfg):
     try:
         with networks.dependencies(inst, cfg), publisher(blob) as native, pki.renewal(
                 inst.REPO / "tools/cert_autorenew", lambda name: blob("cert_autorenew/" + name)) as book:
+            iam_owner.load(blob)
             result = execute(inst, args, source, cfg, book, native)
     except bootstrap.Invalid:
         raise
