@@ -99,6 +99,7 @@ class Report:
         for step, names in zip(self.steps, CHECKS, strict=True):
             step["checks"] = dict.fromkeys(names, "NON ESEGUITO")
         self.term_refs = {}
+        self.hidden = []
         self.origin = time.monotonic()
         self.end_ms = 0
         self.phases = []
@@ -143,7 +144,7 @@ class Report:
 
     def summary(self):
         return dict(totalMs=self.end_ms, toleranceMs=0, phases=self.phases,
-                    humanWaitMode="syntheticTHS")
+                    humanWaitMode="syntheticTHS", hiddenFromChat=self.hidden)
 
     def start(self, number):
         if self.phases:

@@ -24,6 +24,19 @@ class OscuraTest(unittest.TestCase):
         for s in (*SENTINELLE, 8360011):
             self.assertNotIn(str(s), testo)
 
+    def test_meaning_options_reach_the_chatbot(self):
+        # Senza queste scelte la persona non può confermare il significato: il chatbot si ferma prima della scheda.
+        scelta = {"termRef": "https://w3id.org/italia/onto/l0/name", "assessRef": "a" * 64, "label": "nome",
+                  "definition": "Il nome di una entità.", "truncated": False}
+        corpo = {"items": [{"ordinal": 0, "disposition": {"kind": "CANDIDATE", "reasonCode": "CSV_MEANING_REQUIRED",
+                                                           "meaningOptions": [scelta]}}]}
+        self.assertEqual(self.passa(corpo)["structuredContent"], corpo)
+        self.assertEqual(self.velo.ignoti, set())
+
+    def test_unexamined_fields_are_named(self):
+        self.passa({"items": [{"ordinal": 0, "campoNuovo": 1}]})
+        self.assertEqual(self.velo.ignoti, {"items.campoNuovo"})
+
     def test_values_are_dropped_everywhere(self):
         for v in (*SENTINELLE, 8360011):
             for corpo in (

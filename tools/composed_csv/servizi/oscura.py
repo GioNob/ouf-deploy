@@ -22,7 +22,7 @@ def _elenco(testo):
 # Contengono altri campi, esaminati uno per uno.
 CONTENITORI = _elenco("""
     next arguments alternatives human observation columns items counts unitSummary rejection profileRef unitProfileRef rowClass
-    rowClassChoice published disposition readParameters csv keys profileJob tableDraft data decisions errors preferred group
+    rowClassChoice published disposition meaningOptions readParameters csv keys profileJob tableDraft data decisions errors preferred group
     keyEvidence publication propertyPublication vocabularyPublication valueMapPublication origin candidates
     assessments options budget calls limits unitProfile alternativeFailures evidence match proposal authority assessment terms
     target source changes tasks summary coverage units lots runs receipts validation binding""")
@@ -83,6 +83,7 @@ class Oscuramento:
     def __init__(self, pubblica):
         self.pubblica = pubblica
         self.titoli, self.detti, self.tolti = set(), set(), 0
+        self.ignoti = set()  # campi di MCP mai esaminati: l'esame li elenca, il chatbot non li vede
 
     # Ciò che il chatbot ha scritto non è un'informazione nuova quando gli torna indietro.
     def ascolta(self, valore):
@@ -163,6 +164,7 @@ class Oscuramento:
                 esito[nome] = self._visita(nome, figlio)
             else:  # anche il nome può venire dai dati, per esempio in un conteggio per valore
                 ignoti += 1
+                self.ignoti.add(f"{chiave}.{nome}")
         if ignoti:
             self.tolti += ignoti
             esito[AVVISO] = f"{ignoti} campi tolti: possono contenere valori del file."

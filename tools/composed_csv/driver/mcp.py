@@ -8,6 +8,7 @@ from datetime import datetime
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
+from ..servizi.oscura import Oscuramento
 from .common import digest, fingerprint, parse, require, uuid
 
 
@@ -96,6 +97,7 @@ class Gateway:
         self.expiries = {}
         self.resuming = False
         self.paused = None
+        self.veil = Oscuramento(cfg["gateway"])
 
     def request(self, method, path, headers, body=None):
         self.count += 1
@@ -156,6 +158,9 @@ class Gateway:
         body = result.get("structuredContent")
         if body is None:
             body = parse(result["content"][0]["text"])
+        # Il chatbot del banco riceve la risposta filtrata: un campo mai esaminato lo ferma, anche se qui si prosegue.
+        self.veil.corpo(body)
+        self.report.hidden = sorted(self.veil.ignoti)
         step = body.get("next")
         require(isinstance(step, dict), "next mancante")
         obs = (body.get("observation") or {}) if name == WAIT else body
