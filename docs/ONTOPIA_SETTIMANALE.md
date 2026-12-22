@@ -30,7 +30,7 @@ Solo il timer del sito pianifica i controlli. Il workflow accetta esclusivamente
 * Montare in Semantic con bind **in sola lettura la directory padre** delle
   copie, senza montaggi figli. Sul nodo root deve potervi creare directory
   sorelle. L'utente 10001 deve poter attraversare il percorso e leggere
-  `manifest.json` e `resources.json`. Il jar dell'immagine deve includere
+  tutti i file, compresi quelli in `label-sources/`. Il jar dell'immagine deve includere
   builder e ricerca. Verificare che Git del nodo funzioni nel container JRE.
 * Importare un solo `SPRING_CONFIG_IMPORT=configtree:/percorso/`, separato
   dalle copie, con bind in sola lettura per Semantic e scrittura per root
@@ -61,13 +61,19 @@ Solo il timer del sito pianifica i controlli. Il workflow accetta esclusivamente
 ## Cadenza e prenotazione
 
 Il timer del sito usa `OnCalendar=hourly` e `Persistent=true`. Sotto lock
-A2 riprende prima eventuali operazioni interrotte. A ogni giro ordinario
-legge `schedule`. Una richiesta in attesa ha precedenza sulla scadenza.
+A2 riprende `pending.json` a ogni giro, anche se la prossima scadenza è
+tra 90 giorni. Finché il ritorno resta aperto, una nuova prenotazione
+rimane in attesa. Appena il ritorno si chiude, nello stesso giro il timer
+legge `schedule` e serve la richiesta con precedenza sulla scadenza.
 Senza richiesta si prende la data più recente fra l'ultimo successo e
 l'ultimo ritorno o rinvio per sorgente indisponibile o discovery occupata.
-Se mancano entrambi si parte subito,
-altrimenti si attende un intervallo da quella data. Prima della scadenza
-esce in silenzio senza scritture, accessi a Docker o a GitHub.
+Se mancano entrambi si parte subito. Altrimenti, prima della scadenza,
+il timer legge solo l'identità del container Semantic in esecuzione e lo
+stato locale. Confronta l'ID dell'immagine e il binding attivo con
+`builder.json`. Una nuova immagine, una copia diversa o la prima esecuzione
+senza ricevuta anticipano il controllo. Un nuovo CID con la stessa immagine
+e la stessa copia non lo anticipa. A parità di condizioni il timer esce
+senza scritture, lettura dei mount, avvio di container o accesso a GitHub.
 Un lock occupato rinvia il controllo al giro successivo.
 
 Il profilo generato da A2 indica in `scheduleFile` il percorso privato
@@ -173,8 +179,10 @@ publication set e gli URI coinvolti.
 
 ## Sequenza, prove e incidenti
 
-Si confronta HEAD con il commit del manifesto fissato. A parità finisce
-senza clonare. Il clone superficiale deve confermare lo stesso commit.
+Il timer evita il clone se HEAD coincide con il commit del manifesto
+fissato e `builder.json` conferma sia `image` (ID SHA-256 dell'immagine
+Semantic) sia `binding` (copia installata con percorso e pin).
+Il clone superficiale deve confermare lo stesso commit di HEAD.
 `OntopiaSnapshotBuilder` verifica i blob Turtle e produce resources.json e
 manifest.json v1 in una directory nuova. Si confrontano SHA-256 dei byte
 grezzi e pin del builder. Il servizio legge ID e immagine del container Semantic
@@ -187,18 +195,34 @@ sola lettura e scrive in una directory temporanea dedicata. La ricerca
 legge la copia e costruisce l'indice. Copia indisponibile, rifiuto o
 risposta incoerente interrompono il cambio.
 
+Il servizio verifica l'intera copia temporanea, esclude collegamenti
+simbolici, file speciali e file con più collegamenti, imposta 0440 sui
+file e 0550 sulle directory ed esegue fsync dal basso verso l'alto.
+Confronta le due copie per percorso relativo e SHA-256 di ogni file,
+inclusi i file di `label-sources/` che il manifesto non elenca.
+Se coincidono elimina la copia nuova, registra in `builder.json` l'immagine
+e la copia rimasta attiva e conclude con `unchanged`. Se differiscono,
+il journal conserva l'immagine del costruttore anche durante il recupero.
+Solo `confirmed` aggiorna `builder.json` con il nuovo binding.
+
 La prova privata `<id>.impact.json` confronta URI e tipo, ignora i soli
 campi di provenienza del file e include nel vocabolario le modifiche ai
 concetti. Le pubblicazioni restano legate alla release adottata.
 
 ### Journal e recupero
 
-| Stato | Guasto | Azione automatica |
+| Stato | Evento | Azione automatica |
 |---|---|---|
+| Prima della scadenza | Immagine o copia diversa, oppure ricevuta assente | Anticipare il controllo, salvo rinvio già registrato per la stessa immagine e copia. |
+| Copia ricostruita | Tutti i percorsi e i digest coincidono | Eliminare il duplicato e aggiornare la ricevuta senza drain o riavvio. |
+| Copia ricostruita | Cambiano solo i file delle etichette | Seguire l'installazione ordinaria anche a parità di commit e pin. |
 | Sorgente ACTIVE, prima del clone | Prova locale fallita o lavoro oltre il limite | Conservare la sorgente, saltare clone e build, riprovare alla scadenza. |
 | prepared | Lavoro arrivato durante la build | Annullare BEGIN, lasciare ACTIVE la sorgente e rinviare. |
 | Candidato ACTIVE | Caduta o lavoro lungo durante la prova | Riavviare se necessario sullo stesso frame, tentare il ritorno sotto il vincolo V33 e verificare la copia precedente. |
-| Candidato ACTIVE, ritorno negato da V33 | Esecuzione ancora registrata | Conservare il piano di ritorno e ritentarlo alla scadenza senza build o conferma. |
+| Candidato ACTIVE, ritorno negato da V33 | Esecuzione ancora registrata | Riprendere lo stesso piano ogni ora. Lasciare in funzione i worker attivi, senza nuova build o ripetizione dell'incidente. |
+| Ritorno in attesa | Semantic cade | Riaprire il gate sullo stesso frame se serve al lavoro pendente e ritentare il ritorno. |
+| Ritorno concluso | Richiesta immediata in attesa | Servire la richiesta nello stesso giro e confermare il suo UUID. |
+| Ritorno concluso | Candidato rifiutato, nessuna richiesta | Conservare la ricevuta precedente e riprovare alla scadenza ordinaria. Un'altra immagine può anticipare il controllo. |
 | Sorgente di nuovo ACTIVE | Caduta o riga residua | Riprendere il gate se necessario e chiudere con prova locale senza attendere la quiete. |
 | Nuova scadenza | Rifiuto persistente della discovery | Provare localmente la sorgente, riprovare la discovery solo sul candidato. Al rifiuto tornare alla sorgente, al successo confermare. |
 
@@ -270,11 +294,12 @@ id collega impatto e journal. Solo `installed` e `unchanged` aggiornano
 Il ritorno `restored` dopo uno svuotamento salva `returned.json` prima
 di archiviare il journal, anche per la migrazione. La stessa data di
 rinvio vale per la prova locale fallita e per `discovery_busy` prima del
-cambio. Se V33 respinge il ritorno, il controllo si chiude con `skipped`.
-`retryFrom` in `pending.json` scandisce i tentativi sullo stesso piano.
-Solo dopo la verifica della sorgente si archivia `<id>.returned`.
-Il recupero precede le nuove richieste.
-Dopo la chiusura resta ammessa una nuova richiesta immediata.
+cambio. `returned.json` conserva la data `at`, l'immagine tentata e il
+binding della sorgente. Il rinvio vale per quella coppia. Le vecchie
+ricevute numeriche forniscono solo la data. Se V33 respinge il ritorno,
+il controllo si chiude con `skipped` e il journal resta aperto per il
+giro orario successivo. Solo dopo la verifica della sorgente si archivia
+`<id>.returned`.
 Il controllo conserva il primo incidente tra riprese. I file
 `*-incident.json` evitano di ripetere la segnalazione della stessa causa
 alle scadenze successive e vengono rimossi al successo. Gli altri errori
