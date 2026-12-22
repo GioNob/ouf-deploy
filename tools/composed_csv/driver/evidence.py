@@ -44,6 +44,9 @@ def check_meanings(plan, items, expected, offers, report, required, exclusions=N
                 if text and not source.get("truncated"):
                     term[key] = text
                     break
+        if not term and disp.get("reasonCode") == "CSV_LABEL_MATCH" and preferred.get("termRef") == iri:
+            # MCP l'ha scelta perché l'etichetta è uguale al nome della colonna, senza riportarla.
+            term["label"] = name.replace("_", " ")
         if not term:
             missing.append(name)
             continue

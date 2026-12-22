@@ -87,8 +87,10 @@ class Flow:
 
     @staticmethod
     def labelled(draft):
-        return any(i.get("disposition", {}).get("reasonCode") in ("CSV_LABEL_MATCH", "CSV_MEANING_REQUIRED")
-                   for i in (draft or {}).get("items") or [])
+        # Con altre pagine da leggere, la colonna appena completata può essere in una di quelle.
+        return bool((draft or {}).get("nextCursor")) or any(
+            i.get("disposition", {}).get("reasonCode") in ("CSV_LABEL_MATCH", "CSV_MEANING_REQUIRED")
+            for i in (draft or {}).get("items") or [])
 
     def track_revision(self, sequence, value, *, pinned=False, labels=False):
         """Con `labels` una pagina della bozza può avanzare di uno: MCP completa alla lettura le etichette mancanti."""
