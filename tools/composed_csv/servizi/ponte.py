@@ -24,6 +24,9 @@ class Ponte:
         if self.mcp is None or time.monotonic() - self.aperto > RINNOVO:
             self.mcp, self.aperto = Mcp(Persona("titolare")), time.monotonic()
         stato, corpo = self.mcp.rpc(metodo, **parametri)
+        if stato == 401:  # il computer si è sospeso: il token è scaduto senza che l'orologio lo dicesse, nulla è stato eseguito
+            self.mcp, self.aperto = Mcp(Persona("titolare")), time.monotonic()
+            stato, corpo = self.mcp.rpc(metodo, **parametri)
         if stato != 200:
             raise RuntimeError(f"HTTP {stato} dall'ingresso MCP")
         return corpo

@@ -25,7 +25,10 @@ In questa installazione i valori delle celle sono oscurati: ricevi titoli, tipi 
 Non chiederle di incollare valori o righe in chat e non citare esempi inventati. Se una scelta dipende dai valori, spiega quale e \
 chiedile il significato della colonna; i valori li controlla lei nel suo file.
 Se nessuna classe offerta descrive la riga, non scegliere la meno sbagliata: ripeti la ricerca con source.analysis.decide, \
-rowClassChoice ABSTAIN e reason con una breve descrizione della riga o il nome trovato con semantic.search."""
+rowClassChoice ABSTAIN e reason con una breve descrizione della riga o il nome trovato con semantic.search.
+Ogni volta che dai un link, ricorda che va copiato nella finestra del browser del banco: in un altro browser non si apre.
+Dopo una conferma nella pagina non arriva alcun avviso in chat: chiedi alla persona di scrivere «fatto», poi controlla da solo."""
+MODELLO = "opus"  # senza le impostazioni personali Claude Code sceglierebbe da sé
 BROWSER = ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
 
 
@@ -63,7 +66,7 @@ def chatbot(banco: Banco) -> tuple[list[str], dict]:
     if programma is None:
         raise SystemExit("serve Claude Code")
     # Solo gli strumenti del banco: niente file, comandi, altre connessioni o istruzioni di questo computer.
-    return [programma, "--strict-mcp-config", "--mcp-config", str(lavoro / "mcp.json"), "--tools", "", "--allowedTools", "mcp__ouf",
+    return [programma, "--model", MODELLO, "--strict-mcp-config", "--mcp-config", str(lavoro / "mcp.json"), "--tools", "", "--allowedTools", "mcp__ouf",
             "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--append-system-prompt", ISTRUZIONI], {
         **os.environ, "MCP_TIMEOUT": "60000", "MCP_TOOL_TIMEOUT": "120000", "MAX_MCP_OUTPUT_TOKENS": "100000",
         "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
@@ -80,7 +83,7 @@ def apri(banco: Banco) -> int:
 
 
 def pulisci(banco: Banco) -> None:
-    """Browser e tracce del chatbot dedicato. I dati nei servizi spariscono con `spegni --tutto`."""
+    """Browser e tracce del chatbot dedicato. I dati nei servizi restano: per quelli c'è `spegni --tutto`."""
     progetto = re.sub(r"[^A-Za-z0-9]", "-", str(cartella(banco) / "chatbot"))
     tracce = [cartella(banco), Path.home() / ".claude/projects" / progetto]
     if "LOCALAPPDATA" in os.environ:
@@ -91,4 +94,4 @@ def pulisci(banco: Banco) -> None:
                 shutil.rmtree(traccia)
             except OSError:
                 raise SystemExit(f"chiudi la finestra del browser e del chatbot, poi ripeti: {traccia}")
-    print("cancellati browser e chatbot del banco")
+    print("cancellati browser e chatbot del banco. Servizi e dati caricati restano: per eliminarli usare spegni --tutto")
