@@ -24,6 +24,10 @@ class Sequence(Enum):
 
 class Flow:
     def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file, opening=0, declared=()):
+        self.caso = (oracle or {}).get("vocabolari")
+        if self.caso:
+            require(self.caso in ("V", "W") and oracle["fileHash"] == digest(raw), "oracolo D-158 errato")
+            gateway.vocabolari = self.caso
         self.opening, self.declared = opening, declared
         self.gateway, self.report = gateway, gateway.report
         self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
@@ -277,6 +281,10 @@ class Flow:
                 version = step["arguments"]["expectedVersion"]
                 require(type(version) is int and version >= self.version, "versione THS regredita")
                 self.version = version
+            if self.caso:
+                from .vocabolari import riepilogo
+                riepilogo(self.caso, self.fragments, step)
+                self.step["copertura"] = self.caso
             self.verdict()
         if not data or data.get("hasMore") or step.get("tool") == WAIT:
             return
@@ -290,10 +298,11 @@ class Flow:
         feedback = [f for f in self.fragments if "section" in f]
         require(len(feedback) == len(self.notes) and all(
             f["section"] == n["section"] and f["target"] == n["target"] and f["comment"].strip()
-            and (not n.get("comment", "").strip() or f["comment"] == n["comment"])
+            and (not n.get("comment", "").strip() or f["comment"] == n["comment"]
+                 or self.caso and f["comment"] == "Quale modifica richiede questa parte della proposta?")
             for f, n in zip(feedback, self.notes)), "segnalazione MCP discordante")
         self.feedback = feedback
-        self.recheck = [f["field"] for f in self.fragments if "field" in f]
+        self.recheck = [f["field"] for f in self.fragments if "field" in f and f.get("contract") != "ouf.codelist.summary.v1"]
         check_feedback(self.first, self.notes, self.recheck)
         self.report.passed("rettifica e riesame")
 
@@ -737,12 +746,20 @@ class Flow:
             self.step["observed"].append("R2 confrontata in THS")
             if self.opening:
                 challenge, session = self.open_columns(challenge, session)
+            if self.caso == "V":
+                from .vocabolari import permessi
+                permessi(session["card"])
             reply = self.publication.confirm(self.gateway, challenge, session, self.raw)
             self.bind(reply)
             self.version = reply["lockVersion"]
             return
         self.report.passed("verifica R1", 1)
         self.report.passed("scheda R1")
+        if self.caso == "W":
+            require(any(s.get("copertura") == "W" for s in self.report.steps),
+                    "W: manca la copertura parziale")
+            self.step["decisioneW"] = True
+            raise NoFitBlocked("Copertura parziale. La persona decide in THS se accettare la riga irrisolta.")
         self.first = card
         self.step["observed"].append("R1 verificata in THS")
         self.report.exchange("feedback", "revisore", "driver")
@@ -797,7 +814,7 @@ class Flow:
         reply = self.gateway.access(challenge, session, ordinals, checked)
         require(reply["state"] == "IN_REVIEW", "apertura delle colonne non accettata")
         fresh = self.gateway.card(uuid(reply["challengeId"]))
-        inspect_access(card, fresh["card"], reply, ordinals)
+        inspect_access(card, fresh["card"], reply, ordinals, vocabolari=self.caso == "V")
         self.gateway.expiries[reply["challengeId"]] = challenge_expiry(fresh["card"]["progress"], fresh["card"])
         # inspect_access ha verificato la revisione successiva nella scheda THS.
         self.opened_from = self.model_revision

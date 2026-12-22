@@ -42,6 +42,9 @@ class Decisions:
         self.stream, self.output = stream, output
 
     def choose(self, gateway, event, **view):
+        if getattr(gateway, "vocabolari", None) in ("V", "W"):
+            from .vocabolari import riservato
+            riservato(view)
         report = gateway.report
         report.exchange(event, "chatbot", "driver")
         limit = gateway.limits["lineBytes"]
@@ -474,8 +477,16 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
             "revisione della decisione errata")
     require(isinstance(local, str), "risposta sulla chiave locale non valida")
     plan = choice["csvPlan"]
-    require(not plan.get("valueMaps") and all("codelist" not in spec and "valueMapRef" not in spec
-            and spec.get("reader") != "VALUE_MAP_V2" for spec in plan.get("fields", {}).values()),
+    vocabolari = getattr(gateway, "vocabolari", None) in ("V", "W")
+    if vocabolari:
+        from .vocabolari import piano
+        for item in items:
+            if item["name"] == "finitura" and not columns["finitura"]["term"]:
+                columns["finitura"]["term"] = (item["disposition"].get("preferred") or {}).get("termRef")
+        piano(plan, columns)
+    require(not plan.get("valueMaps") and all(("codelist" not in spec or vocabolari and name == "finitura")
+            and "valueMapRef" not in spec
+            and spec.get("reader") != "VALUE_MAP_V2" for name, spec in plan.get("fields", {}).items()),
             "vocabolario non ancora verificato, conservare il valore originale")
     require(not {"approval", "result", "commandKey"}.intersection(plan), "decisione riservata alla THS")
     if revision == 2:

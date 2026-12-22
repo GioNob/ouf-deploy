@@ -367,7 +367,11 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
         if terms_published and disp.get("kind") == "CANDIDATE" and not disp.get("publicationRef"):
             iri = (disp.get("preferred") or {}).get("termRef")
         role = "IDENTITY" if key else "METADATA" if spec.get("node") == "dataset" else "PROPERTY"
-        if disp.get("kind") == "CODELIST" or spec.get("nativeList"):
+        if spec.get("codelist"):
+            iri = iri or (disp.get("preferred") or {}).get("termRef")
+            require(leaf.get("reader") == "VALUE_MAP_V2" and iri == spec["codelist"]["propertyIri"],
+                    "D-158: proprietà o lettore discordante")
+        if disp.get("kind") == "CODELIST" or spec.get("nativeList") or spec.get("codelist"):
             role = "CONCEPT"
         excluded = not local and disp.get("kind") in ("EXCLUDE", "OPEN", "PROPOSE", "CANDIDATE") and not iri
         expected = dict(action="EXCLUDE" if excluded else "INCLUDE",
@@ -441,7 +445,7 @@ def openable(card, count, declared=()):
     return chosen[:count]
 
 
-def inspect_access(before, after, reply, ordinals):
+def inspect_access(before, after, reply, ordinals, *, vocabolari=False):
     """La nuova revisione cambia soltanto l'accesso delle colonne scelte e ha una propria verifica."""
     old, new = before["rowModel"], after["rowModel"]
     header = old["source"]["projection"]["header"]
@@ -450,6 +454,14 @@ def inspect_access(before, after, reply, ordinals):
     def rest(model):
         plan = {k: v for k, v in model["plan"].items() if k not in ("leaves", "change")}
         leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in model["plan"]["leaves"]]
+        if vocabolari:
+            for leaf in leaves:
+                if leaf["field"] == "finitura":
+                    c = leaf["codelist"]
+                    sha(c["verification"]["receiptHash"])
+                    uuid(c["verification"]["assessmentRef"])
+                    require(c["ruleHash"] == fingerprint(c["rule"]), "regola D-158 discordante")
+                    leaf["codelist"] = {k: v for k, v in c.items() if k not in ("verification", "evidenceRef")}
         return {k: v for k, v in model.items() if k not in ("plan", "result", "revision")}, plan, leaves
     require(rest(old) == rest(new) and new["revision"] == old["revision"] + 1 == reply["revision"],
             "l'apertura cambia anche altre scelte")

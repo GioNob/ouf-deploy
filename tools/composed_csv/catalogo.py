@@ -90,6 +90,10 @@ def capability(banco: Banco, risorse: list) -> list[dict]:
         for scope in scopes:
             if scope != TRASPORTO and scope not in {v["descriptor"]["requiredScope"] for v in voci.values()}:
                 voci[scope] = _voce(scope, "READ" if LETTURA.search(scope) else "COMMAND", scope, [identita], TITOLARI.get(scope, "gateway"))
+    if banco.vocabolari:
+        for scope, owner, actor in (("urban.object.read", "udp", "HUMAN"),
+                                    ("ouf.semantic.codelist.artifact.read", "semantic", "SERVICE")):
+            voci[scope] = _voce(scope, "READ", scope, [actor], owner)
     return list(voci.values())
 
 

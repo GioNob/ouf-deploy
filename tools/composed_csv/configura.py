@@ -52,18 +52,19 @@ def _json(percorso: Path, valore) -> None:
     _scrivi(percorso, json.dumps(valore, indent=1, ensure_ascii=False))
 
 
-def bundle(banco: Banco) -> dict:
+def bundle(banco: Banco, *, origine=None, revisione=None) -> dict:
     """Bundle di rilascio generato dal modulo Gateway, con la sua riga di comando."""
     uscita = banco.generati / "bundle"
     shutil.rmtree(uscita, ignore_errors=True)
     uscita.parent.mkdir(parents=True, exist_ok=True)
-    sorgente = banco.sorgente("gateway")
+    sorgente = origine or banco.sorgente("gateway")
     programma = ("import pathlib,sys;sys.path.insert(0,'.');from tools.gateway_release_bundle import generate;"
                  "generate(pathlib.Path(sys.argv[1]),sys.argv[2],'.github/workflows/ci.yml','1',"
                  "include_analysis_batch_start=True,include_row_model=True,include_row_model_v2=True,"
                  "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r},csv_local_key={banco.opzioni_csv}"
                  + (",publishedData=True)" if banco.dati_pubblicati else ")"))
-    esegui(sys.executable, "-c", programma, uscita, (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
+    esegui(sys.executable, *(("-B",) if origine else ()), "-c", programma, uscita,
+           revisione or (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
     return json.loads((uscita / "bundle.json").read_text(encoding="utf-8"))
 
 
@@ -86,6 +87,8 @@ def profilo(banco: Banco, privato: bool) -> dict:
               "ingestionOperationalOwnerKeyEnv": "INGESTION_SUMMARY_KEY", "analysisStartKeyEnv": "ANALYSIS_START_KEY",
               "sourceApi.onboardingReceiptKeyEnv": "ONBOARDING_OWNER_KEY"}
     return {
+        **({"services.bindings.ouf-source-api-adapter": "non-configurato.invalid",
+            "services.ports.ouf-source-api-adapter": P_TLS} if banco.vocabolari else {}),
         "installationId": banco.parametri["installazione"], "revision": "1", **_pubblico_mcp(banco),
         "caddy.oidcDiscoveryUrl": banco.emittente + "/.well-known/openid-configuration",
         "gateway.issuerUrl": banco.emittente, "gateway.requiredAudience": banco.parametri["udienza"],
@@ -143,6 +146,9 @@ def gateway(banco: Banco, documento: dict) -> None:
             # Il modulo ha un solo indirizzo per titolare, ma qui convivono rotte HTTP (storiche) e HTTPS (v2).
             rotte = [tls if tls.get("upstream", {}).get("scheme") == "https" else storica
                      for storica, tls in zip(rotte, risolvi(documento, profilo(banco, True)))]
+        if banco.vocabolari:
+            from vocabolari.impianto import private, lettura
+            (private if privato else lettura)(banco, rotte)
         plugin = sorted({p for r in rotte for p in r["plugins"]})
         configurazione = {
             "apisix": {"node_listen": [9080], "dns_resolver_valid": 5, "enable_admin": False,
@@ -152,6 +158,8 @@ def gateway(banco: Banco, documento: dict) -> None:
             "deployment": {"role": "data_plane", "role_data_plane": {"config_provider": "yaml"}},
             "nginx_config": {"worker_processes": 4, "error_log_level": "warn", "envs": ["OIDC_SECRET", *CHIAVI_GATEWAY]}}
         if privato:
+            if banco.vocabolari:
+                configurazione["nginx_config"]["envs"].extend(["OUF_CODELIST_CLIENT_CERT", "OUF_CODELIST_CLIENT_KEY"])
             configurazione["nginx_config"]["http_server_location_configuration_snippet"] = "\n".join(tls_monte)
         certificato = {"id": nome, "cert": leggi(banco, "tls", nome + ".pem"), "key": leggi(banco, "tls", nome + ".key"),
                        "snis": [banco.nome(n) for n in (("interno", "scambio") if privato else ("api",))]}
@@ -197,6 +205,10 @@ def rotte_di_controllo(banco: Banco) -> dict:
     for rotta in documento["routes"]:
         servizio = rotta["producer"].lower()
         rotta |= {c: privata + rotta[c][rotta[c].index("/api/"):] for c in ("url", "lookupUrl") if c in rotta}
+        if banco.vocabolari:
+            from vocabolari.impianto import origine, matrice
+            if rotta["scope"] in {v["scope"] for v in matrice(banco).values()}:
+                rotta["url"] = rotta["url"].replace(privata, origine(banco))
         rotta |= {"tenant": banco.parametri["tenant"], "clientId": "ouf-" + servizio,
                   "sslBundle": {"onboarding": "ingresso", "authorization": "authorization"}[servizio],
                   "tokenFile": f"{TOKEN}/{servizio}/csv/{rotta['scope']}"}
@@ -267,6 +279,9 @@ def onboarding(banco: Banco, voci: list) -> None:
                     "assess-url": f"{interno}/api/internal/v1/semantic/row-model/assess",
                     "terms-url": f"{interno}/api/internal/v1/semantic/row-model/terms",
                     "codelist-url": f"{interno}/api/internal/v1/semantic/row-model/codelist"}}}}
+    if banco.vocabolari:
+        from vocabolari.impianto import configura
+        configura(banco, "onboarding", comune["ouf"]["onboarding"]["row-model"])
     _json(banco.generati / "onboarding/rotte.json", rotte_di_controllo(banco))
     _json(banco.generati / "onboarding/application.yml", comune)
     _json(banco.generati / "onboarding-tls/application.yml", {**comune, "server": {
@@ -276,6 +291,9 @@ def onboarding(banco: Banco, voci: list) -> None:
 def semantic(banco: Banco) -> None:
     udienza, mcp = banco.parametri["udienza"], "ouf-mcp-server"
     interno = f"https://{banco.nome('interno')}:{P_PRIVATA}/api/internal/v2/onboarding/row-model/"
+    if banco.vocabolari:
+        from vocabolari import mirror
+        mirror(banco.parametri["ontopia"])
     manifesto = hashlib.sha256((banco.parametri["ontopia"] / "manifest.json").read_bytes()).hexdigest()
     # Appena nata, l'installazione non ha termini pubblicati: li aggiunge `banco.py catalogo`. Fino ad allora il catalogo
     # vivo resta spento: con nessuna pubblicazione Semantic non si dichiara pronto, e non si potrebbe pubblicare la prima.
@@ -314,6 +332,9 @@ def semantic(banco: Banco) -> None:
                                "attest-uri": interno + "attest", "invalidate-uri": interno + "catalog-changed",
                                "token-endpoint": banco.emittente + "/protocol/openid-connect/token",
                                "client-id": "ouf-semantic", "client-secret-file": f"{SEGRETI}/ouf-semantic"}}}}}
+    if banco.vocabolari:
+        from vocabolari.impianto import configura
+        configura(banco, "semantic", comune["ouf"]["semantic"]["row-model"])
     _json(banco.generati / "semantic/application.yml", comune)
     # v2 pretende che Semantic stesso verifichi il certificato: un proxy davanti verrebbe respinto.
     _json(banco.generati / "semantic-tls/application.yml", {**comune, "server": {
@@ -322,6 +343,9 @@ def semantic(banco: Banco) -> None:
 
 def _due_ingressi(banco: Banco, servizio: str, comune: dict, privato: dict) -> None:
     """Due istanze sullo stesso database: HTTP per le rotte storiche, HTTPS con i lavori e le rotte private."""
+    if banco.vocabolari:
+        from vocabolari.impianto import configura
+        configura(banco, servizio, privato if servizio == "ingestion" else comune["ouf"][servizio])
     comune["ouf"]["authorization"] = {
         "registry-url": banco.pubblica + "/internal/capabilities/v1/authorization/policy-bundle/active",
         "registry-token-file": f"{TOKEN}/{servizio}/permessi", "refresh-seconds": 5}
@@ -403,6 +427,10 @@ def mcp(banco: Banco) -> None:
         "MCP_ANALYSIS_BATCH_STATE_KEY_FILE": f"{TLS}/mcp.key",
         "MCP_ANALYSIS_BATCH_STATE_GATEWAY_CERT_SHA256": impronta(banco, "m8"),
     }
+    if banco.vocabolari:
+        from vocabolari.impianto import origine
+        ambiente.update(OUF_MCP_CODELIST_V1_ENABLED="true", OUF_MCP_CSV_READER_PROOFS_V1_ENABLED="false",
+                        MCP_GATEWAY_PRIVATE_ENDPOINT=origine(banco))
     _scrivi(banco.generati / "mcp.env", "".join(f"{k}={v}\n" for k, v in ambiente.items()))
 
 
@@ -468,6 +496,10 @@ def compose(banco: Banco) -> Path:
 
 def tutto(banco: Banco) -> None:
     documento = bundle(banco)
+    if banco.vocabolari:
+        from vocabolari.impianto import completa, overlay
+        completa(banco, documento)
+        overlay(banco)
     voci = catalogo.capability(banco, documento["resources"])
     adesso = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     da_registrare = catalogo.registrate(voci)

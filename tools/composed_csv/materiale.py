@@ -107,6 +107,9 @@ def prepara(banco: Banco) -> None:
         return _persone(banco)
     for cartella in ("chiavi", "password", "client"):
         (banco.materiale / cartella).mkdir(parents=True, exist_ok=True)
+    if banco.vocabolari:
+        import base64
+        (banco.materiale / "chiavi/identita-udp").write_bytes(base64.b64encode(secrets.token_bytes(32)))
     for nome in CHIAVI:
         (banco.materiale / "chiavi" / nome).write_text(secrets.token_hex(32))
     (banco.materiale / "chiavi" / "csv-semantic").write_bytes(secrets.token_bytes(32))
