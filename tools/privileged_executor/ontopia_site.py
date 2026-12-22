@@ -80,6 +80,8 @@ COMMIT;
 def snapshot_mount(cfg, doc=None):
     if doc is None:
         doc = semantic.Engine(cfg["socket"]).inspect(cfg["containerName"])
+    if "runtimeIdentity" in cfg:
+        require(cfg["runtimeIdentity"].split()[1:] == [doc["Id"], doc["Image"]], "semantic_drift")
     root = Path(cfg.get("containerRoot", cfg["snapshotRoot"]))
     mount, = [m for m in doc["Mounts"] if root.is_relative_to(m["Destination"])]
     require(mount["Type"] == "bind" and mount["RW"] is False

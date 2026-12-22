@@ -1,7 +1,10 @@
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +27,7 @@ def snapshot(directory, letter):
 
 
 IDENTITY = b"true " + b"a"*64 + b" sha256:" + b"f"*64
+IMAGE = IDENTITY.decode().split()[-1]
 RESULT = b'[{"providerId":"ONTOPIA_MIRROR","artifactType":"CLASS","candidates":[]}]'
 
 
@@ -53,8 +57,27 @@ def test_pin_and_java_verification(tmp_path, monkeypatch):
         w.verify(cfg, folder, pin)
 
 
-def test_build_pinned_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", ["regular", "link", "special", "linked_root"])
+def test_build_pinned_checkout(tmp_path, monkeypatch, entry):
     commit = "b" * 40
+    synced, modes, directories, directory_modes = [], [], [], []
+    real_lstat = Path.lstat
+
+    def lstat(path):
+        result = real_lstat(path)
+        if (entry == "linked_root" and path.name == "snapshot"
+                or entry in ("link", "special") and path.name == "it.ttl"):
+            kind = stat.S_IFIFO if entry == "special" else stat.S_IFLNK
+            return os.stat_result((kind, *result[1:]))
+        return result
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(w, "sync_dir", directories.append)
+    monkeypatch.setattr(w, "os", SimpleNamespace(
+        name="posix", chown=lambda *args: None,
+        fsync=lambda fd: synced.append(os.fstat(fd).st_ino),
+        fchmod=lambda fd, mode: modes.append((os.fstat(fd).st_ino, mode))))
+    monkeypatch.setattr(Path, "chmod", lambda path, mode: directory_modes.append((path, mode)))
     def run(argv, timeout):
         if "clone" in argv:
             return b""
@@ -66,14 +89,27 @@ def test_build_pinned_checkout(tmp_path, monkeypatch):
             mount, = [v for v in argv if v.endswith(",dst=/output")]
             path = Path(mount.split("src=")[1].split(",dst=")[0])
             pin = snapshot(path / "snapshot", "b")["manifestSha256"]
+            labels = path / "snapshot" / "label-sources" / "nested"
+            labels.mkdir(parents=True)
+            (labels / "it.ttl").write_bytes(b"label")
             return f"manifestSha256={pin}\n".encode()
         return RESULT
 
-    if hasattr(w.os, "chown"):
-        monkeypatch.setattr(w.os, "chown", lambda *args: None)
     monkeypatch.setattr(w, "run", run)
     cfg = dict(repository="remote", snapshotRoot=tmp_path, downloadSeconds=10, buildSeconds=10, socket="/docker.sock", containerName="semantic")
-    assert w.prepare(cfg, commit) != w.prepare(cfg, commit)
+    if entry != "regular":
+        with pytest.raises(ValueError, match="snapshot_entry"):
+            w.prepare(cfg, commit)
+        return
+    binding = w.prepare(cfg, commit)
+    folder = Path(binding["snapshotDirectory"])
+    files = [folder / name for name in ("manifest.json", "resources.json", "label-sources/nested/it.ttl")]
+    assert sorted(synced) == sorted(p.stat().st_ino for p in files)
+    assert [d.name for d in directories[:-1]] == ["nested", "label-sources", "snapshot"]
+    assert directories[-1] == tmp_path
+    assert sorted(modes) == sorted((p.stat().st_ino, 0o440) for p in files)
+    assert directory_modes == [(p, 0o550) for p in directories[:-1]]
+    assert binding != w.prepare(cfg, commit)
 
 
 def test_impact(tmp_path):
@@ -95,6 +131,8 @@ def test_impact(tmp_path):
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
     monkeypatch.chdir(tmp_path)
     old = snapshot(Path("old"), "a")
     new = snapshot(Path("new"), "b")
@@ -105,6 +143,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(w, "verify", lambda *args: None)
     monkeypatch.setattr(w, "prepare", lambda *args: new)
     monkeypatch.setattr(w, "latest", lambda _: "b"*40)
+    monkeypatch.setattr(w, "runtime", lambda cfg: ([], IDENTITY.decode()))
     Path("profile").write_text(json.dumps(dict(ontopia=old, unrelated=123)))
     instance = w.Site(dict(profile="profile", stateDirectory=".", databaseOid="1", repository="remote",
                            maxSeconds=30))
@@ -148,8 +187,141 @@ def site(tmp_path, monkeypatch):
 
 def test_same_commit_no_effect(site, monkeypatch):
     monkeypatch.setattr(w, "latest", lambda _: "a"*40)
+    w.atomic(site.state / "builder.json", w.encode(dict(image=IMAGE, binding=site.old)))
     assert site.update() == "unchanged"
     assert not site.events and not site.pending.exists()
+
+
+@pytest.fixture
+def same_commit(site, monkeypatch):
+    monkeypatch.setattr(w, "latest", lambda _: "a"*40)
+    Path("new/manifest.json").write_bytes(Path("old/manifest.json").read_bytes())
+    site.new["manifestSha256"] = site.old["manifestSha256"]
+    return site
+
+
+@pytest.mark.parametrize("mismatch", ["missing", "image", "copy", "legacy_return"])
+def test_rebuild_once_if_builder_unknown_or_changed(same_commit, monkeypatch, mismatch):
+    import ontopia_site as a
+    site = same_commit
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    reads = []
+    def runtime(cfg):
+        reads.append(now[0])
+        return [], IDENTITY.decode() if now[0] == 1000000 else IDENTITY.decode().replace("a"*64, "c"*64)
+    monkeypatch.setattr(w, "runtime", runtime)
+    marker = site.state / "builder.json"
+    if mismatch == "legacy_return":
+        w.atomic(site.state / "returned.json", w.encode(now[0] - 3600))
+    elif mismatch != "missing":
+        previous = dict(image="sha256:" + "d"*64 if mismatch == "image" else IMAGE,
+                        binding=dict(site.old, snapshotDirectory="/other") if mismatch == "copy" else site.old)
+        w.atomic(marker, w.encode(previous))
+    w.atomic(site.state / "success.json", w.encode(now[0] - 3600))
+    for root in ("old", "new"):
+        labels = Path(root) / "label-sources"
+        labels.mkdir()
+        (labels / "it.ttl").write_bytes(b"same")
+    assert w.check(site) == "unchanged"
+    assert w.parse(marker.read_bytes()) == dict(image=IMAGE, binding=site.old)
+    assert not Path("new").exists() and Path("old/label-sources/it.ttl").exists()
+    assert not site.pending.exists() and not list(site.state.glob("*.returned"))
+    assert not {"DRAINED", "stop", "stage", "start", "calculate"}.intersection(site.events)
+    reads.clear()
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: pytest.fail("mount on idle"))
+    monkeypatch.setattr(w, "latest", lambda _: pytest.fail("git on idle"))
+    now[0] += 3600
+    assert w.check(site) == "idle" and reads == [now[0]]
+
+
+@pytest.mark.parametrize("key", ["Image", "Id"])
+def test_snapshot_mount_must_match_pinned_runtime(tmp_path, key):
+    import ontopia_site as a
+    cfg = dict(snapshotRoot=str(tmp_path), runtimeIdentity=IDENTITY.decode())
+    doc = dict(Id="a"*64, Image=IMAGE,
+               Mounts=[dict(Type="bind", RW=False, Source=str(tmp_path), Destination=str(tmp_path))])
+    a.snapshot_mount(cfg, doc)
+    doc[key] = "different"
+    with pytest.raises(ValueError, match="semantic_drift"):
+        a.snapshot_mount(cfg, doc)
+
+
+@pytest.mark.parametrize("difference", ["added", "removed", "renamed", "changed"])
+def test_labels_outside_manifest_trigger_switch(same_commit, difference):
+    site = same_commit
+    for root in ("old", "new"):
+        if (root, difference) in (("old", "added"), ("new", "removed")):
+            continue
+        folder = Path(root) / "label-sources"
+        folder.mkdir()
+        name = "b.ttl" if root == "new" and difference == "renamed" else "a.ttl"
+        (folder / name).write_bytes(b"new" if root == "new" and difference == "changed" else b"old")
+    assert site.update() == "installed"
+    assert site.events.count("stop") == 1
+    assert w.parse(Path("builder.json").read_bytes()) == dict(image=IMAGE, binding=site.new)
+
+
+@pytest.mark.parametrize("next_release", [False, True])
+def test_rejected_builder_waits_until_due_or_next_release(same_commit, monkeypatch, next_release):
+    site = same_commit
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    Path("new/label-sources").mkdir()
+    Path("new/label-sources/a.ttl").write_bytes(b"new")
+    previous = w.encode(dict(image="sha256:" + "d"*64, binding=site.old))
+    w.atomic(Path("builder.json"), previous)
+    w.atomic(Path("success.json"), w.encode(now[0] - 3600))
+    call = site.call
+    def adapter(op, payload=None):
+        if op == "probe" and site.row["generation"] == 8:
+            assert Path("builder.json").read_bytes() == previous
+            raise ValueError("discovery")
+        return call(op, payload)
+    site.call = adapter
+    assert w.check(site) == "skipped"
+    assert site.row["generation"] == 9 and Path("builder.json").read_bytes() == previous
+    now[0] += 3600
+    assert w.check(site) == "idle" and site.events.count("usage") == 1
+    if next_release:
+        monkeypatch.setattr(w, "runtime", lambda cfg: ([], IDENTITY.decode().replace("f"*64, "e"*64)))
+    else:
+        now[0] += w.DEFAULT_INTERVAL - 3600
+    assert w.check(site) == "installed"
+    assert w.parse(Path("builder.json").read_bytes())["image"] == ("sha256:" + "e"*64 if next_release else IMAGE)
+
+
+@pytest.mark.parametrize("failure", ["builder_pin", "download_failed", "impact", "plan"])
+@pytest.mark.parametrize("due", [False, True])
+def test_persistent_build_failure_retries_daily(same_commit, monkeypatch, capsys, failure, due):
+    site = same_commit
+    now, builds = [1000000], []
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    Path("new/label-sources").mkdir()
+    Path("new/label-sources/a.ttl").write_bytes(b"new")
+    w.atomic(Path("builder.json"), w.encode(dict(image="sha256:" + "d"*64, binding=site.old)))
+    w.atomic(Path("success.json"), w.encode(now[0] - (w.DEFAULT_INTERVAL if due else 3600)))
+    prepare, call = w.prepare, site.call
+    def build(cfg, commit):
+        builds.append(now[0])
+        if failure in ("builder_pin", "download_failed"):
+            raise ValueError(failure)
+        return prepare(cfg, commit)
+    monkeypatch.setattr(w, "prepare", build)
+    if failure == "impact":
+        monkeypatch.setattr(w, "impact", lambda *_: w.require(False, "impact"))
+    if failure == "plan":
+        site.call = lambda op, payload=None: dict(configurationDigest="bad") if op == "calculate" else call(op, payload)
+    for _ in range(26):
+        w.check(site)
+        assert not site.pending.exists()
+        now[0] += 3600
+    if failure == "download_failed":
+        assert len(builds) == 26
+    else:
+        assert builds == [1000000, 1000000 + w.BUILD_RETRY]
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    assert site.row["generation"] == 7 and "stop" not in site.events
 
 
 @pytest.mark.parametrize("when", ["forward", "return"])
@@ -303,7 +475,7 @@ def test_busy_candidate_v33_veto_and_automatic_retry(site, monkeypatch, capsys, 
         write = w.atomic
         def crash(path, data, **kw):
             write(path, data, **kw)
-            if path == site.pending and "retryFrom" in w.parse(data):
+            if path == site.state / "checking.json" and w.parse(data).get("outcome") == "skipped":
                 raise SystemExit()
         monkeypatch.setattr(w, "atomic", crash)
         with pytest.raises(SystemExit):
@@ -315,21 +487,79 @@ def test_busy_candidate_v33_veto_and_automatic_retry(site, monkeypatch, capsys, 
     proof, = site.state.glob("*.check.json")
     assert w.parse(proof.read_bytes())["outcome"] == "skipped"
     monkeypatch.setattr(w, "prepare", lambda *args: pytest.fail("duplicate build"))
-    for attempt in range(2):
-        now[0] += 7200
-        assert w.check(site) == "idle"
+    for _ in range(2):
+        now[0] += 3600
+        assert w.check(site) == "skipped"
         assert site.row["state"] == "ACTIVE" and site.row["generation"] == 8
         assert w.parse(site.pending.read_bytes())["state"] == "returning"
         assert not list(site.state.glob("*.returned")) and not list(site.state.glob("*.installed"))
-        now[0] += w.DEFAULT_INTERVAL - 7200
-        if attempt == 0:
-            assert w.check(site) == "skipped"
+        assert site.events.count("stop") == 1
     busy = False
+    now[0] += 3600
     assert w.check(site) == "recovered"
     assert site.row["generation"] == 9 and site.row["databaseConfigurationDigest"] == "1"*64
     assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
     assert not site.pending.exists() and w.check(site) == "idle"
-    assert attempts == [1000000, 1000000 + w.DEFAULT_INTERVAL]
+    assert attempts == [1000000] * (1 + interrupt) + [1003600, 1007200]
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+
+
+@pytest.mark.parametrize("event", ["semantic_down", "request", "job_done"])
+def test_deferred_window(site, monkeypatch, event, capsys):
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    st = dict(busy=False, alive=True, gate=False)
+    plan = dict(requestId=None, intervalSeconds=7776000)
+    call, sql, commit = site.call, site.psql, site.guarded_commit
+
+    def adapter(op, payload=None):
+        if op == "schedule":
+            return plan
+        if op == "ack":
+            assert not site.pending.exists() and payload["requestId"] == plan["requestId"]
+            plan["requestId"] = None
+            return {}
+        if op == "probe" and site.row["generation"] == 8:
+            st["busy"] = True
+            raise ValueError("discovery_timeout")
+        if op == "stage":
+            st["gate"] = True
+        if op == "start" and not st["alive"]:
+            if not st["gate"]:
+                return {"retireGate": True}
+            st["alive"] = True
+        return call(op, payload)
+
+    def transaction(statement, guard):
+        if st["busy"]:
+            raise subprocess.CalledProcessError(3, "psql")
+        commit(statement, guard)
+
+    site.call, site.guarded_commit = adapter, transaction
+    site.psql = lambda s, **kw: not st["busy"] if "discovery_quiescent" in s else sql(s, **kw)
+    assert w.check(site) == "skipped" and site.pending.exists()
+    if event == "semantic_down":
+        st.update(alive=False, gate=False)
+    elif event == "request":
+        request = plan["requestId"] = str(w.uuid.uuid4())
+        now[0] += 3600
+        assert w.check(site) == "skipped" and plan["requestId"] == request
+        assert site.events.count("usage") == site.events.count("stop") == 1
+        st["busy"] = False
+    else:
+        st["busy"] = False
+    now[0] += 3600
+    result = w.check(site)
+    if event == "semantic_down":
+        assert result == "skipped" and st["alive"] and site.pending.exists()
+        assert site.row["generation"] == 8 and site.events.count("usage") == 1
+    elif event == "request":
+        assert result == "installed" and plan["requestId"] is None
+        assert w.parse(Path(request + ".check.json").read_bytes())["reason"] == "immediate"
+        assert not site.pending.exists() and site.row["generation"] == 10
+    else:
+        assert result == "recovered" and not site.pending.exists()
+        assert site.row["generation"] == 9 and site.events.count("usage") == 1
     assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
 
 
@@ -543,6 +773,9 @@ def timer(tmp_path, monkeypatch):
                          commands={}, initialBinding={}, scheduleFile=str(tmp_path / "custom.json")))
     monkeypatch.setattr(w.time, "time", lambda: 20000000)
     monkeypatch.setattr(adapter, "snapshot_mount", lambda cfg: None)
+    monkeypatch.setattr(w, "runtime", lambda cfg: ([], IDENTITY.decode()))
+    runner.initialize_profile()
+    w.atomic(tmp_path / "builder.json", w.encode(dict(image=IMAGE, binding={})))
     monkeypatch.setattr(runner, "update", lambda token: "unchanged")
     monkeypatch.setattr(runner, "call", lambda op, payload=None: adapter.execute({}, runner, op, payload))
     return runner
@@ -728,9 +961,15 @@ def test_interrupt_each_state(site, monkeypatch, phase):
         site.update()
     monkeypatch.setattr(w, "atomic", write)
     site.call = call
+    assert not Path("builder.json").exists()
+    monkeypatch.setattr(w, "runtime", lambda cfg: pytest.fail("lost original builder identity"))
     site.recover()
     assert not site.pending.exists() and site.row["state"] == "ACTIVE"
     assert w.parse(site.profile.read_bytes())["ontopia"] == (site.new if phase in ("verified","confirmed") else site.old)
+    if phase in ("verified", "confirmed"):
+        assert w.parse(Path("builder.json").read_bytes()) == dict(image=IMAGE, binding=site.new)
+    else:
+        assert not Path("builder.json").exists()
 
 
 def test_queue_per_term(site, monkeypatch):

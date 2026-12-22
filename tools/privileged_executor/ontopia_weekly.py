@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -135,6 +137,33 @@ def local_snapshot(cfg, binding):
     return directory
 
 
+def snapshot_entries(root):
+    """Validate before opening anything, including the root and the manifest."""
+    files, directories = [], []
+
+    def visit(path):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                visit(child)
+            directories.append(path)
+        else:
+            require(path != root and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "snapshot_entry")
+            files.append(path)
+
+    visit(root)
+    return files, directories
+
+
+def snapshot_hashes(root):
+    files, _ = snapshot_entries(root)
+    result = {}
+    for path in files:
+        with path.open("rb") as stream:
+            result[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
 def prepare(cfg, commit):
     root = Path(cfg["snapshotRoot"])
     target = root / (commit + "-" + uuid.uuid4().hex)
@@ -146,7 +175,11 @@ def prepare(cfg, commit):
             require(run(["git", "-C", checkout, "rev-parse", "HEAD"], 10).decode().strip() == commit,
                     "head_moved")
             return checkout
-        checkout = retry(download)
+        try:
+            checkout = retry(download)
+        except Exception as error:
+            # Nothing was built yet: the next hourly tick may try again.
+            raise ValueError("download_failed") from error
         # The JRE image lacks Git. Expose only its executable and the read-only checkout.
         output = Path(work) / "output"
         output.mkdir()
@@ -155,18 +188,21 @@ def prepare(cfg, commit):
         out = launch(cfg, "OntopiaSnapshotBuilder",
                      [(checkout, "/checkout,readonly"), (Path("/usr/bin/git"), "/usr/bin/git,readonly"),
                       (output, "/output")], ["/checkout", "/output/snapshot"])
-        (output / "snapshot").rename(target)
-    pin = sha((target / "manifest.json").read_bytes())
-    require("manifestSha256=" + pin in out.decode().splitlines(), "builder_pin")
-    require(verify(cfg, target, pin) == commit, "wrong_commit")
-    for name in ("manifest.json", "resources.json"):
-        with (target / name).open("r+b") as stream:
+        snapshot = output / "snapshot"
+        files, directories = snapshot_entries(snapshot)
+        pin = sha((snapshot / "manifest.json").read_bytes())
+        require("manifestSha256=" + pin in out.decode().splitlines(), "builder_pin")
+        require(verify(cfg, snapshot, pin) == commit, "wrong_commit")
+        for path in files:
+            with path.open("r+b") as stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o440)
+                os.fsync(stream.fileno())
+        for directory in directories:
             if os.name == "posix":
-                os.fchmod(stream.fileno(), 0o440)
-            os.fsync(stream.fileno())
-    if os.name == "posix":
-        target.chmod(0o550)
-    sync_dir(target)
+                directory.chmod(0o550)
+            sync_dir(directory)
+        snapshot.rename(target)
     sync_dir(root)
     return {"enabled": True, "snapshotDirectory": str(Path(cfg.get("containerRoot", root)) / target.name), "manifestSha256": pin}
 
@@ -229,6 +265,15 @@ TRANSITIONS = {
 }
 
 
+# A failure in these phases has already paid for a build. Retry it once a day.
+BUILT = ("build_and_verify", "impact", "plan")
+BUILD_RETRY = 86400
+
+
+class ReturnDeferred(Exception):
+    """V33 kept the active frame. Resume the same return on the next tick."""
+
+
 class Site:
     def __init__(self, cfg):
         import semantic_discovery_drain
@@ -238,6 +283,7 @@ class Site:
         self.profile = Path(cfg["profile"])
         self.state = Path(cfg["stateDirectory"])
         self.pending = self.state / "pending.json"
+        self.builder = self.state / "builder.json"
         self.phase = "lock"
 
     def initialize_profile(self):
@@ -375,6 +421,9 @@ END $quiet$;
             self.move(txn, "confirmed")
         # Confirmation is durable before any queue row becomes visible.
         if not txn.get("migration"):
+            # Journals from older releases do not attest a builder.
+            if "image" in txn:
+                atomic(self.builder, encode(dict(image=txn["image"], binding=txn["new"])))
             report = parse((self.state / (txn["id"] + ".impact.json")).read_bytes())
             terms = {}
             for ref in report["thsReview"]:
@@ -499,7 +548,7 @@ END $quiet$;
         undo = txn.get("migration") and n == 1 and (row["state"] == "DRAINED" or not txn.get("undoStaged"))
         if (not original or undo) and row["state"] == "ACTIVE" and (restarting or not self.quiet()):
             self.resume_workers(txn, row, candidate=True)
-            if "retryFrom" not in txn and not self.quiet():
+            if (self.state / "checking.json").exists() and not self.quiet():
                 incident(self, ValueError("discovery_busy"))
         if row["state"] == "ACTIVE" and original and not retiring and not undo:
             require(sha(self.profile.read_bytes()) == txn["original"])
@@ -521,10 +570,8 @@ END $quiet$;
                     raise
                 # V33 itself vetoed the change. Keep the plan and the
                 # running frame, never declare the old digest restored.
-                if "retryFrom" not in txn:
+                if (self.state / "checking.json").exists():
                     incident(self, error)
-                txn["retryFrom"] = int(time.time())
-                atomic(self.pending, encode(txn))
                 return "deferred"
             txn["drainObserved"] = True
             atomic(self.pending, encode(txn))
@@ -535,7 +582,7 @@ END $quiet$;
     def finish(self, txn, outcome):
         # Persist the scheduling fence before retiring the recovery journal.
         if outcome == "returned" and txn.get("drainObserved"):
-            atomic(self.state / "returned.json", encode(int(time.time())))
+            self.defer_update(txn.get("image"), txn["old"])
         os.replace(self.pending, self.state / (txn["id"] + "." + outcome))
         sync_dir(self.state)
 
@@ -566,19 +613,32 @@ END $quiet$;
                 require(all((tree / key).exists() for key in DIRECT), "binding_missing")
         atomic(marker, encode(dict(cid=doc["Id"], binding=binding)))
 
+    def defer_update(self, image, binding, wait=None):
+        note = dict(at=int(time.time()), image=image, binding=binding)
+        if wait:
+            note["wait"] = wait
+        atomic(self.state / "returned.json", encode(note))
+
+    def built_by(self, image, binding):
+        return self.builder.exists() and parse(self.builder.read_bytes()) == dict(image=image, binding=binding)
+
     def update(self, token=None):
+        from ontopia_site import snapshot_mount
         self.phase = "detect"
         raw = self.profile.read_bytes()
         profile = parse(raw)
         old = profile["ontopia"]
         mirror_binding(old, require)
+        self.cfg["runtimeIdentity"] = runtime(self.cfg)[1]
+        image = self.cfg["runtimeIdentity"].split()[-1]
+        snapshot_mount(self.cfg)
         directory = local_snapshot(self.cfg, old)
         installed = manifest(directory, old["manifestSha256"])["commit"]
         commit = retry(lambda: latest(self.cfg["repository"]))
-        if installed == commit:
+        if installed == commit and self.built_by(image, old):
             return "unchanged"
         token = token or uuid.uuid4().hex
-        atomic(self.pending, encode(dict(state="detected", id=token, commit=commit, original=sha(raw))))
+        atomic(self.pending, encode(dict(state="detected", id=token, commit=commit, original=sha(raw), image=image)))
         try:
             return self.prepare_update(token, raw, old, directory, installed, commit)
         except Exception:
@@ -604,8 +664,18 @@ END $quiet$;
         self.phase = "build_and_verify"
         new = prepare(self.cfg, commit)
         mirror_binding(new, require)
+        candidate_dir = local_snapshot(self.cfg, new)
+        require(candidate_dir.parent == directory.parent and candidate_dir != directory, "snapshot_root")
+        if snapshot_hashes(directory) == snapshot_hashes(candidate_dir):
+            require(self.profile.read_bytes() == raw, "profile_drift")
+            shutil.rmtree(candidate_dir)
+            sync_dir(directory.parent)
+            atomic(self.builder, encode(dict(image=self.cfg["runtimeIdentity"].split()[-1], binding=old)))
+            self.pending.unlink()
+            sync_dir(self.state)
+            return "unchanged"
         self.phase = "impact"
-        report = impact(terms(directory), terms(local_snapshot(self.cfg, new)), usage)
+        report = impact(terms(directory), terms(candidate_dir), usage)
         atomic(self.state / (token + ".impact.json"), encode(dict(report, before=installed, after=commit,
                                                                  old=old["manifestSha256"], new=new["manifestSha256"])))
         self.phase = "plan"
@@ -620,6 +690,8 @@ END $quiet$;
                    old=old, new=new, source=source, target=target, generation=row["generation"],
                    original=sha(raw), candidate=sha(candidate), decision=sha(encode([token, "begin"])),
                    returnDecision=sha(encode([token, "return"])))
+        if "runtimeIdentity" in self.cfg:
+            txn["image"] = self.cfg["runtimeIdentity"].split()[-1]
         if migration:
             atomic(self.pending, encode(txn))
         atomic(self.state / (token + ".old"), raw)
@@ -637,8 +709,8 @@ END $quiet$;
             failed = self.phase
             if failed == "probe":
                 incident(self, error)
-            if self.pending.exists():
-                retry(self.recover)
+            if self.pending.exists() and retry(self.recover) == "deferred":
+                raise ReturnDeferred from error
             self.phase = failed
             raise
         return "installed"
@@ -675,60 +747,87 @@ def acknowledge(site, proof):
             print("ONTOPIA_INCIDENT ack pending", flush=True)
 
 
+def within_interval(site, interval):
+    success = site.state / "success.json"
+    returned = site.state / "returned.json"
+    last = parse(success.read_bytes()) if success.exists() else None
+    attempt = parse(returned.read_bytes()) if returned.exists() else None
+    # Older releases recorded only a timestamp.
+    if type(attempt) is int:
+        attempt = dict(at=attempt)
+    now = time.time()
+    waiting = attempt is not None and now < attempt["at"] + min(interval, attempt.get("wait", interval))
+    if not waiting and (last is None or now >= last + interval):
+        return False
+    image = runtime(site.cfg)[1].split()[-1]
+    binding = parse(site.profile.read_bytes())["ontopia"] if site.profile.exists() else site.cfg["initialBinding"]
+    if waiting and attempt.get("image") == image and attempt["binding"] == binding:
+        return True
+    return site.built_by(image, binding)
+
+
 def check(site):
     state = site.state
     current = state / "checking.json"
-    success = state / "success.json"
+    recovered = None
     if site.pending.exists():
         site.phase = "recover"
-        pending = parse(site.pending.read_bytes())
-        if "retryFrom" in pending and time.time() < pending["retryFrom"] + planning(site)["intervalSeconds"]:
-            if not current.exists():
-                return "idle"
-            # Interrupted after persisting the deferral but before archiving the check.
-        else:
-            result = retry(site.recover)
-            if not current.exists():
-                return "skipped" if result == "deferred" else "recovered"
+        result = retry(site.recover)
+        if result == "deferred" and not current.exists():
+            return "skipped"
+        recovered = "recovered"
     if current.exists():
         proof = parse(current.read_bytes())
         installed = (state / (proof["id"] + ".installed")).exists()
         outcome = "skipped" if site.pending.exists() else proof.get("outcome", "installed" if installed else "recovered")
-    else:
-        plan = planning(site)
-        request = plan["requestId"]
-        if request:
-            previous = state / (request + ".check.json")
-            if previous.exists():
-                acknowledge(site, parse(previous.read_bytes()))
-                return "idle"
-        else:
-            anchors = (success, state / "returned.json")
-            if any(p.exists() and time.time() < parse(p.read_bytes()) + plan["intervalSeconds"]
-                   for p in anchors):
-                return "idle"
-        proof = dict(plan, id=request or uuid.uuid4().hex, startedAt=int(time.time()))
-        atomic(current, encode(proof))
-        try:
-            from ontopia_site import snapshot_mount
-            if "discoveryTokenFile" in site.cfg:
-                site.bootstrap()
-            site.initialize_profile()
-            snapshot_mount(site.cfg)
-            outcome = site.update(proof["id"])
-        except Exception as error:
-            incident(site, error)
-            if site.pending.exists() and "retryFrom" not in parse(site.pending.read_bytes()):
-                raise SystemExit(75) from None
-            if site.phase == "verify_source" or str(error) == "discovery_busy":
-                atomic(state / "returned.json", encode(int(time.time())))
-            outcome = "skipped"
-            proof = parse(current.read_bytes())
+        recovered = finish_check(site, proof, outcome)
+        if site.pending.exists():
+            return recovered
+
+    plan = planning(site)
+    request = plan["requestId"]
+    if request:
+        previous = state / (request + ".check.json")
+        if previous.exists():
+            acknowledge(site, parse(previous.read_bytes()))
+            return recovered or "idle"
+    elif recovered:
+        return recovered
+    elif within_interval(site, plan["intervalSeconds"]):
+        return "idle"
+
+    proof = dict(plan, id=request or uuid.uuid4().hex, startedAt=int(time.time()))
+    atomic(current, encode(proof))
+    try:
+        if "discoveryTokenFile" in site.cfg:
+            site.cfg["runtimeIdentity"] = runtime(site.cfg)[1]
+            site.bootstrap()
+        site.initialize_profile()
+        outcome = site.update(proof["id"])
+    except ReturnDeferred:
+        outcome = "skipped"
+    except Exception as error:
+        incident(site, error)
+        if site.pending.exists():
+            raise SystemExit(75) from None
+        if site.phase == "verify_source" or str(error) == "discovery_busy":
+            site.defer_update(site.cfg["runtimeIdentity"].split()[-1], parse(site.profile.read_bytes())["ontopia"])
+        elif site.phase in BUILT and str(error) != "download_failed":
+            # Never rebuild at every tick, but do not leave a new release without its copy for a week.
+            site.defer_update(site.cfg["runtimeIdentity"].split()[-1], parse(site.profile.read_bytes())["ontopia"],
+                              BUILD_RETRY)
+        outcome = "skipped"
+    return finish_check(site, parse(current.read_bytes()), outcome)
+
+
+def finish_check(site, proof, outcome):
+    state = site.state
+    current = state / "checking.json"
     proof.update(outcome=outcome, finishedAt=proof.get("finishedAt", int(time.time())))
     atomic(current, encode(proof))
     if outcome in ("installed", "unchanged"):
-        atomic(success, encode(proof["finishedAt"]))
-        for cause in ("source", "busy", "probe"):
+        atomic(state / "success.json", encode(proof["finishedAt"]))
+        for cause in ("source", "busy", "probe", "build"):
             (state / (cause + "-incident.json")).unlink(missing_ok=True)
     os.replace(current, state / (proof["id"] + ".check.json"))
     sync_dir(state)
@@ -752,6 +851,8 @@ def incident(site, error):
         name = "probe-incident.json"
     elif site.phase == "verify_source":
         name = "source-incident.json"
+    elif site.phase in BUILT:
+        name = "build-incident.json"
     else:
         name = None
     if name:
