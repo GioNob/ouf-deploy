@@ -105,6 +105,7 @@ class StrictServer:
         self.attachment = attachment
         self.local_key = None  # colonna chiave senza proprietà pubblicata
         self.compact_local = False
+        self.reopen_key, self.reopened = None, []
         self.pending_local = None
         self.governed = False  # accesso per colonna: ogni foglia nasce riservata
         self.opened, self.verifying, self.shift = [], 1, 0
@@ -304,6 +305,13 @@ class StrictServer:
                         self.no_fit.remove(i)
                     self.no_fit_offers.clear()
                     return self.refresh()
+                if args["commandKey"] == self.reopen_key:
+                    change, = args["decisions"]
+                    assert change["action"] == "REOPEN" and self.published[change["ordinal"]] is None
+                    self.reopened.append(change["ordinal"])
+                    del self.published[change["ordinal"]]
+                    self.local_key = self.header[change["ordinal"]]
+                    return self.refresh()
                 return self.record_meanings(args)
             exact(args, "analysisId commandKey expectedRevision rowAction csvPlan")
             assert args["expectedRevision"] == self.draft_revision
@@ -315,6 +323,16 @@ class StrictServer:
                 plan, self.pending_local = completed, None
             else:
                 assert args["rowAction"] == "PROPOSE"
+            left = [i for i, name in enumerate(self.header)
+                    if self.published.get(i, "") is None and name in plan.get("key", [])]
+            if left:
+                self.reopen_key = uid()
+                option = alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=self.draft_revision,
+                                          batchId=self.review_id, commandKey=self.reopen_key,
+                                          decisions=[dict(ordinal=left[0], action="REOPEN",
+                                                          reason="La colonna serve a distinguere le righe.")]))
+                return dict(code="CSV_KEY_EXCLUDED", next=step("BLOCKED", reasonCode="CSV_KEY_EXCLUDED",
+                                                              actor="AGENT", alternatives=[option]))
             if self.local_key and not any("target" in f for f in plan["fields"].values()):
                 fields = {k: v for k, v in plan["fields"].items() if k != self.local_key}
                 fields[self.local_key] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))

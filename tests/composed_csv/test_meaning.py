@@ -51,6 +51,15 @@ class MeaningTests(unittest.TestCase):
             with self.assertRaises(Divergence):
                 check_meanings(*args)
 
+    def test_excluded_column_reopened_as_key(self):
+        self.labelled_draft()
+        self.server.published[0] = None
+        steps = self.drive()
+        self.assertEqual(steps[-1]["outcome"], "PASS", [s["firstDivergence"] for s in steps])
+        self.assertEqual(self.server.reopened, [0])
+        self.assertIn("codice_plesso", steps[0]["columns"]["excluded"])
+        self.assertEqual(steps[1]["columns"]["localKeys"], ["codice_plesso"])
+
     def test_none_then_exclude(self):
         self.labelled_draft()
         self.server.labels[0] = "Codice meccanografico del plesso"
