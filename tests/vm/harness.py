@@ -178,7 +178,9 @@ def stage_adapter_switch(destination, *, quota):
              "tools/semantic_b1b2_authority", "tools/semantic_b1b2_custody", "tools/semantic_authority_mandates",
              "tools/semantic_transaction_profiles", "tools/semantic_lease_kernel_migration",
              "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft",
-             "tools/semantic_image_rootfs", "tools/semantic_stopped_rootfs", "tools/semantic_lease_recovery")
+             "tools/semantic_image_rootfs", "tools/semantic_stopped_rootfs", "tools/semantic_lease_recovery",
+             # semantic_t2 imports only this self-contained module.
+             "tools/privileged_executor/semantic_t2_install_books.py")
     tracked = run("git", "-C", repo, "ls-files", "-z", "--", *roots, capture_output=True).stdout
     sources = {name: (repo / name).read_bytes().replace(b"\r\n", b"\n")
                for name in tracked.decode().split("\0") if name.endswith((".py", "/sources.json"))}
