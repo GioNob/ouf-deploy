@@ -33,6 +33,57 @@ def assignment(script, name):
 
 
 class RunbookPaths(unittest.TestCase):
+    def test_quota_without_autostart(self):
+        sources = {name: STAMP for name in ("tools/semantic_provider_routes/quota_migration.py",
+                                            "tools/semantic_provider_r3/operate.py")}
+        books = Mock()
+        books.binding.return_value.read_bytes.return_value = "".join(
+            f"  fetch {name} {stamp}\n" for name, stamp in sources.items()).encode()
+        row = dict(status="QUOTA_PREFLIGHT_READY", inputsSha256=STAMP, pending=[], startSources=sources)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runbooks, "quota_effect", return_value=row):
+            root, unit = Path(tmp) / "etc/boot", Path(tmp) / "units/boot.service"
+            root.parent.mkdir()
+            unit.parent.mkdir()
+            with patch.multiple(runbooks, AUTOSTART_ROOT=root, AUTOSTART_UNIT=unit):
+                plan = runbooks.quota_preflight(books, 47)
+                self.assertEqual(plan["autostart"], "ABSENT")
+                books.quota_review = plan
+                env = runbooks.quota_review(books, "issue", False)
+                self.assertEqual(json.loads(env["OUF_R3_T2_QUOTA_REVIEW"]), dict(inputsSha256=STAMP, pending=[]))
+                cut = SimpleNamespace(books=books, forward=True,
+                                      cfg={"semanticT2Base": {"releases": {"46": {"quotaPair": {"origin": 46}}}}})
+                with patch.object(pipeline, "drain_before_stop") as drain, patch.object(
+                        runbooks, "quota_start_sources", side_effect=["ABSENT", "INSTALLED"]):
+                    with self.assertRaisesRegex(runbooks.Held, "R3_QUOTA_PREFLIGHT_DRIFT"):
+                        pipeline.pair_drain(cut, dict(sequence=47, quotaPreflight=plan), 46, None)
+                    drain.assert_called_once()
+                wants = unit.parent / "multi-user.target.wants"
+                wants.mkdir()
+                unit.touch()
+                for target in (FileNotFoundError(), "/altrove/boot.service"):
+                    with self.subTest(target=target), patch.object(runbooks, "autostart_link", side_effect=[target]):
+                        with self.assertRaisesRegex(runbooks.Held, "R3_AUTOSTART_LINK_DRIFT") if isinstance(
+                                target, str) else self.assertRaises(FileNotFoundError):
+                            runbooks.autostart_absent(unit, root)
+                for target in (str(unit), "../boot.service"):
+                    with patch.object(runbooks, "autostart_link", return_value=target):
+                        self.assertFalse(runbooks.autostart_absent(unit, root))
+                unit.unlink()
+                for residue in (unit, root, root.with_name("boot.retained-old"),
+                                unit.with_suffix(".service.d"), unit.with_name(unit.name + "~"), wants / unit.name):
+                    with self.subTest(residue=residue):
+                        residue.touch()
+                        with self.assertRaisesRegex(runbooks.Held, "INSTALL_R3_AUTOSTART"):
+                            runbooks.quota_preflight(books, 47)
+                        residue.unlink()
+                if os.name == "posix":
+                    for link in (root, unit, unit.with_name(unit.name + "~"), wants / unit.name):
+                        with self.subTest(link=link):
+                            link.symlink_to(root.parent / "missing")
+                            with self.assertRaisesRegex(runbooks.Held, "INSTALL_R3_AUTOSTART"):
+                                runbooks.quota_preflight(books, 47)
+                            link.unlink()
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = dict(probe=PROFILE, queue={}, socket="fixture", installRoot=str(self.root),

@@ -100,7 +100,7 @@ Il piano conserva il lease e gli hash delle epoche osservate a fermo.
 Il cambio di generazione del lease resta fuori da questa coppia.
 Con boot g3 legato alla testa occorre la procedura di rebind.
 
-### Dipendenza obbligatoria di start e autostart
+### Start obbligatori e autostart facoltativo (D-048)
 
 Il pin sorgente `$DEPLOY` è `7c152dcd9dc31c34e1abd09bac7c8ad81da993c3`,
 il commit della correzione 236d. Contiene il driver che segue la prova
@@ -137,12 +137,20 @@ profilo e il piano di installazione conservano in `retiredPins` i tre
 vecchi pin issue, upgrade e start della 47. Stop e probe della 47
 rimangono invariati. La reinstallazione verifica la storia già acquisita.
 
-Per l’autostart usare la copia revisionata dell’installer da
+Sul sito senza autostart (D-048) lasciare assenti unit, directory,
+collegamento di abilitazione e copie conservate. Non installare il servizio.
+Verificare nel piano approvato `quotaPreflight.autostart = ABSENT`.
+Saltare le prove di riavvio sia sulla 47 sia sulla 48. Dopo un riavvio
+della macchina R3 resta fermo. Per avviarlo seguire la procedura
+governata di start per la testa installata.
+
+Solo se già installato, per l’autostart usare la copia revisionata dell’installer da
 `$BOOKS_COMMIT` in `ops/vps/` con nome distinto in un checkout dedicato
 con HEAD uguale a `$DEPLOY`. Controllare i byte dello script contro il
 blob revisionato. Mantenere separato il checkout pulito di preparazione.
-Serializzare con boot e cambi A2. Con destinazioni libere usare `plan`
-e `apply <planSha256>`. Con consegna presente usare `replace-plan` e
+Serializzare con boot e cambi A2. Su destinazioni assenti la sostituzione
+si ferma con `R3_AUTOSTART_INSTALL_ABSENT` senza installare nulla.
+Con consegna presente usare `replace-plan` e
 `replace <planSha256>`. Occorrono unit identica e abilitata, configurazione
 e binding coerenti, ricevuta e albero completi. Sotto il lock del driver
 l’installer ricalcola il piano, prepara e verifica la nuova directory,
@@ -168,11 +176,12 @@ Non ripristinare il vecchio avvio su una testa che richiede la nuova regola.
 
 Prima del drain e di nuovo prima del fermo A2 confronta gli SHA-256
 di `operate.py` e `quota_migration.py` della consegna T2 sigillata con
-i due manifest di start e con ricevuta e file effettivi dell’autostart
+i due manifest di start e, se presente, con ricevuta e file effettivi dell’autostart
 individuato da `ExecStart`. `INSTALL_R3_OPERATE_WITH_QUOTA_PAIR` richiede
 i libri di start aggiornati. `INSTALL_R3_AUTOSTART_WITH_QUOTA_PAIR`
-richiede l’installazione di avvio aggiornata. In entrambi i casi
-l’andata è negata a servizio acceso.
+segnala installazione parziale, residui, link inattesi o deriva. Riconciliare
+prima del cambio. Anche una variazione tra `ABSENT` e `INSTALLED` rispetto
+al piano approvato blocca il fermo con `R3_QUOTA_PREFLIGHT_DRIFT`.
 
 ### Passaggi del kit privato ancora da predisporre
 
@@ -253,7 +262,7 @@ il prefisso SQL e, se presente, V38.
 
 Le prove offline usano fixture e sostituti degli effetti esterni. Restano
 da verificare sul sito la produzione degli indici, il rinnovo firmato,
-i nuovi pin di start, le interruzioni reali, il reboot, la riapertura e
+i nuovi pin di start, le interruzioni reali, il reboot solo con `INSTALLED`, la riapertura e
 le risposte di search e fetch. Nessuna installazione è attestata.
 
 ## 4. Ordine dopo la preparazione
@@ -271,12 +280,12 @@ fermo. Le durate sotto non determinano i timeout né autorizzano un run.
 | 4. Prova D-080 | Operatore CI esegue `semantic-t2-d080.yml` sulla ref revisionata con `dispatch.json` e verifica le evidenze sotto. | Owner conferma immagine, coda V34–38 e rientro qualificato. | 20–45 min | Sospendere il trasporto, mantenere la 46. |
 | 5. Trasporto | Operatore reinstalla A2 dopo ogni merge su main e rilegge il profilo. Esegue `semantic-release-artifact-transport.yml` su main protetto al primo tentativo. Verifica ZIP in inbox e ricevuta contro i pin. | Reviewer autorizza quel run, artefatto e inventario. | 10–20 min | Isolare l’artefatto senza attivarlo. |
 | 6. Kit privato | Operatore conferma OPERATE 46, lease, assenza di run pendenti, ritorno e slot liberi. Prepara materiali, indici e rapporti del §3. Esegue i blocchi 4–11 in ordine. | Owner verifica le due immagini, i calcolatori, la qualificazione, i limiti e le finestre con recupero. Review per ultima. | 45–90 min | Conservare i parziali, restare su 46. |
-| 7. Autostart | Operatore esegue la procedura del §3, verifica unit, albero e ricevuta attivi. | Reviewer approva il digest del piano e la conservazione del precedente. | 5–15 min | Se sostituito, approvare il piano di rollback sulla 46. Per prima installazione sospendere il cambio e conservare la ricevuta. |
+| 7. Autostart | Con D-048 verificare assenza senza residui e proseguire senza installare. Se presente verificare unit, albero e ricevuta secondo §3. | Solo per sostituzione approvare il digest del piano e la conservazione del precedente. | 5–15 min | Se sostituito, approvare il piano di rollback sulla 46. Con residui sospendere il cambio. |
 | 8. Libri A2 | Operatore compone il profilo come sotto. A2 ricalcola il piano sotto lock, installa e rilegge entrambi gli start. Operatore esegue `46 prepare plan` per la 47 e attende `SEMANTIC_T2_ORIGIN_PREPARED`. | Owner approva sul digest il ritiro del ritorno 47 verso #85, i tre pin dismessi e la nuova riserva 47/48. | 10–20 min | Prima dell’apply lasciare la riserva. Dopo l’apply tenere la 46 e il ritiro registrato. |
 | 9. Piano a caldo | Operatore apre il run forward indicato sotto. A2 verifica entrambi gli avvii, indice, ascendenza, lease e margine D-107 prima del drain. | Reviewer confronta intent, digest, piano e tempo residuo. | 5–10 min | Negare apply e mantenere il servizio acceso. |
 | 10. Andata | A2 ricontrolla attorno al drain, ferma, completa i materiali e la migrazione, emette, pubblica, rilegge e apre la 47. Operatore verifica 111, V38, lease, worker, catalogo, callback, search e fetch. | Reviewer approva separatamente apply, migrate e sign sui rispettivi digest. | 15–30 min | Prima della firma rientrare sulla 46 secondo §3. Dopo la firma passare al passo 12. |
-| 11. Riavvio | Operatore verifica la ricevuta di attivazione, il rebind g3 se necessario e il riavvio a D-107 chiusa. Controlla coorte e probe. | Owner autorizza la prova di reboot e valuta l’esito. | 10–20 min | In caso di discordanza conservare i riscontri, riconciliare e seguire il §3. |
-| 12. Rientro | Operatore apre un nuovo run return. A2 ripristina i CID originari, #88, 000, acceptance e rotte di origine sulla 48. Verificare OPERATE, V38, probe e riavvio della 48 a finestra D-107 chiusa. | Owner approva il rientro e il reviewer le fasi richieste dal nuovo piano. | 15–30 min | Riprendere la stessa direzione secondo §3 fino a OPERATE 48. Conservare V38. |
+| 11. Riavvio | Operatore verifica la ricevuta di attivazione e il rebind g3 se necessario. Solo con `INSTALLED` prova il riavvio a D-107 chiusa. Con `ABSENT` lo salta e usa lo start governato dopo un reboot reale. Controlla coorte e probe. | Solo con `INSTALLED` l’owner autorizza la prova di reboot e valuta l’esito. | 10–20 min | In caso di discordanza conservare i riscontri, riconciliare e seguire il §3. |
+| 12. Rientro | Operatore apre un nuovo run return. A2 ripristina i CID originari, #88, 000, acceptance e rotte di origine sulla 48. Verificare OPERATE, V38, probe e, solo con `INSTALLED`, riavvio della 48 a finestra D-107 chiusa. | Owner approva il rientro e il reviewer le fasi richieste dal nuovo piano. | 15–30 min | Riprendere la stessa direzione secondo §3 fino a OPERATE 48. Conservare V38. |
 
 **Parametri vincolanti**
 

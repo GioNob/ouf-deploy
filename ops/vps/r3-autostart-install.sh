@@ -334,6 +334,15 @@ def finish_staging(root, files):
                 os.fsync(stream.fileno())
 
 def change(plan, payload, raw_cfg):
+    if MODE.startswith('replace') and UNIT.name not in os.listdir(UNIT.parent):
+        drift = 'R3_AUTOSTART_INSTALL_RECEIPT_DRIFT'
+        require(not any(name.startswith(DEST.name) for name in os.listdir(DEST.parent)), drift)
+        require(not any(name.startswith(UNIT.name) for name in os.listdir(UNIT.parent)), drift)
+        try:
+            (UNIT.parent / 'multi-user.target.wants' / UNIT.name).lstat()
+        except FileNotFoundError:
+            raise RuntimeError('R3_AUTOSTART_INSTALL_ABSENT') from None
+        raise RuntimeError(drift)
     enabled(plan['configuration'])
     cfg_hash = sha(raw_cfg)
     current, report = snapshot(DEST, cfg_hash)

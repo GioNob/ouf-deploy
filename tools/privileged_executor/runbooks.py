@@ -522,7 +522,9 @@ def quota_start(cfg, release, version, op):
 
 def quota_review(books, op, approved):
     if op == "issue" and not approved and getattr(books, "quota_review", None):
-        return {"OUF_R3_T2_QUOTA_REVIEW": canonical(books.quota_review).decode("ascii")}
+        # Autostart belongs to the A2 plan only. Keep the sealed T2 input unchanged.
+        review = {key: books.quota_review[key] for key in ("inputsSha256", "pending")}
+        return {"OUF_R3_T2_QUOTA_REVIEW": canonical(review).decode("ascii")}
     return {}
 
 
@@ -542,6 +544,33 @@ def quota_effect(self, op, version, effect):
     return row
 
 
+AUTOSTART_UNIT = Path("/etc/systemd/system/ouf-semantic-r3-autostart.service")
+AUTOSTART_ROOT = Path("/etc/ouf/semantic-provider-r3-autostart")
+
+
+def autostart_link(path):
+    return os.readlink(path)
+
+
+def autostart_absent(unit, root):
+    # Directory entries include dangling symlinks. Never interpret a failed
+    # read, a retained generation or an orphan enable link as absence.
+    for parent in (unit.parent, root.parent):
+        need(parent.resolve(strict=True) == parent, "R3_AUTOSTART_PATH_DRIFT")
+    units = os.listdir(unit.parent)
+    need(not any(name.startswith(unit.name) and name != unit.name for name in units), "R3_AUTOSTART_UNIT_DRIFT")
+    wants = unit.parent / "multi-user.target.wants"
+    if unit.name in units:
+        need(not wants.is_symlink() and autostart_link(wants / unit.name) in (str(unit), f"../{unit.name}"),
+             "R3_AUTOSTART_LINK_DRIFT")
+        return False
+    need(not any(name.startswith(root.name) for name in os.listdir(root.parent)),
+         "R3_AUTOSTART_TREE_DRIFT")
+    if wants.name in units:
+        need(not wants.is_symlink() and unit.name not in os.listdir(wants), "R3_AUTOSTART_LINK_DRIFT")
+    return True
+
+
 def quota_start_sources(books, version, sources):
     required = {"tools/semantic_provider_routes/quota_migration.py", "tools/semantic_provider_r3/operate.py"}
     operate = "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"
@@ -556,20 +585,28 @@ def quota_start_sources(books, version, sources):
         except (OSError, Held):
             raise Held(operate) from None
     try:
-        unit = trusted("/etc/systemd/system/ouf-semantic-r3-autostart.service").read_bytes()
-        commands = re.findall(rb"^ExecStart=(.+)$", unit, re.M)
-        need(len(commands) == 1, boot)
-        _, isolated, bytecode, entry, option, config = commands[0].decode("ascii").split()
-        root = Path(config).parent
-        need((isolated, bytecode, option) == ("-I", "-B", "--config")
-             and Path(entry) == root / "source/scripts/autostart-semantic-provider-r3.py", boot)
+        root, unit = AUTOSTART_ROOT, AUTOSTART_UNIT
+        if autostart_absent(unit, root):
+            return "ABSENT"
+        raw = trusted(unit).read_bytes()
+        commands = re.findall(rb"^ExecStart=(.+)$", raw, re.M)
+        entry = root / "source/scripts/autostart-semantic-provider-r3.py"
+        config = root / "config.json"
+        expected = f"/usr/bin/python3.13 -I -B {entry.as_posix()} --config {config.as_posix()}"
+        need(commands == [expected.encode()], boot)
         receipt = read(root / "installation-result.json")
-        need(receipt["status"] == "R3_AUTOSTART_INSTALLED_ENABLED", boot)
+        pins = receipt["installedSha256"]
+        need(receipt["status"] == "R3_AUTOSTART_INSTALLED_ENABLED"
+             and pins[str(unit)] == hashlib.sha256(raw).hexdigest()
+             and str(config) in pins and str(entry) in pins, boot)
         for name, stamp in sources.items():
-            path = root / "source" / name
-            need(receipt["installedSha256"][str(path)] == stamp, boot)
-            bound({"path": str(path), "sha256": stamp})
-    except (OSError, Held, ValueError, KeyError, TypeError):
+            need(pins[str(root / "source" / name)] == stamp, boot)
+        for name, stamp in pins.items():
+            if name != str(unit):
+                need(name == str(config) or Path(name).is_relative_to(root / "source"), boot)
+                bound({"path": name, "sha256": stamp})
+        return "INSTALLED"
+    except (OSError, Held, ValueError, KeyError, TypeError, RuntimeError):
         raise Held(boot) from None
 
 
@@ -577,8 +614,8 @@ def quota_preflight(self, version):
     row = quota_effect(self, "issue", version, "preflight")
     need(row["status"] == "QUOTA_PREFLIGHT_READY" and hex64(row["inputsSha256"]),
          "R3_QUOTA_PREFLIGHT_DRIFT")
-    quota_start_sources(self, version, row.get("startSources"))
-    return {"inputsSha256": row["inputsSha256"], "pending": row["pending"]}
+    state = quota_start_sources(self, version, row.get("startSources"))
+    return {"inputsSha256": row["inputsSha256"], "pending": row["pending"], "autostart": state}
 
 
 def quota_readback(self, version):
