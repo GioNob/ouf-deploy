@@ -1,5 +1,5 @@
 """C7. Pinned installer with simulated hosts, plus temporary OpenSSL and JSSE clients."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from ipaddress import IPv4Address, ip_network
 import json
@@ -378,7 +378,9 @@ class Governed(unittest.TestCase):
             return b"signed"
 
         self.issuer = revoke
-        with patch.object(os, "fchown", create=True), patch.object(os, "fchmod", create=True), \
+        # Windows has no fchmod. Elsewhere keep the real one: custody rereads the mode.
+        mode = nullcontext() if hasattr(os, "fchmod") else patch.object(os, "fchmod", create=True)
+        with patch.object(os, "fchown", create=True), mode, \
                 self.assertRaisesRegex(ValueError, pki.RECONCILE):
             self.cli(plan)
         self.assertGreater(len(self.machine.spec["servers"]), 1)
