@@ -578,7 +578,8 @@ class Flow:
             self.asked = reopen[0]["expectedRevision"], set()
             return self.search(reopen[0])
         if local and self.reading:
-            args = local_key(self.report, local, self.reading, self.local_answer)
+            excluded = {i["name"] for i in self.items if i.get("disposition", {}).get("kind") == "EXCLUDE"}
+            args = local_key(self.report, local, self.reading, self.local_answer, excluded)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             self.proposal_action = args["rowAction"]
             if self.proposal_action == "PROPOSE_LOCAL":
