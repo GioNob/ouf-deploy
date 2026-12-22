@@ -464,6 +464,9 @@ class Flow:
                 require(self.draft["rowClass"]["classRef"] == self.previous_class, "classe discordante")
                 saved = self.compact_reading if self.proposal_action == "PROPOSE_LOCAL" else self.previous_reading
                 require(saved, "chiave locale non ricostruibile")
+                # MCP stacca tutte le colonne escluse, anche quelle di un giro precedente.
+                saved = after_exclusions(saved, {
+                    i["name"] for i in self.items if i.get("disposition", {}).get("kind") == "EXCLUDE"})
                 matches = [a for a in offers if a["expectedRevision"] == self.draft["revision"]
                            and plan_offer_matches(a["csvPlan"], saved)]
                 require(len(matches) == 1, "ripresa del piano assente o ambigua")

@@ -141,15 +141,34 @@ def after_exclusions(plan, excluded):
     # Sul record resta il motivo originale, anche per un'astensione. Solo il
     # campo escluso perde dependsOn, non chi lo cita. I target restano intatti.
     fields = plan["fields"].copy()
+    left = set()
     for name in excluded & fields.keys():
         spec = fields[name]
         if "target" in spec:
             continue
         if spec.get("node") not in (None, "", "record"):
+            left.add(spec["node"])
             del fields[name]
         elif spec.get("dependsOn"):
             fields[name] = {k: v for k, v in spec.items() if k != "dependsOn"}
-    return dict(plan, fields=fields)
+    result = dict(plan, fields=fields)
+    if not left:
+        return result
+    # withoutUnusedNodes: un nodo rimasto senza colonne e senza figli sparisce,
+    # poi si riesamina il suo genitore.
+    nodes = list(plan.get("nodes") or [])
+    while left:
+        unused = next((n for n in nodes if n.get("id") in left
+                       and all(o.get("parent") != n["id"] for o in nodes)
+                       and all(f.get("node") != n["id"] for f in fields.values())), None)
+        if unused is None:
+            break
+        nodes.remove(unused)
+        left.add(unused.get("parent"))
+    result.pop("nodes", None)
+    if nodes:
+        result["nodes"] = nodes
+    return result
 
 
 def key_fields(plan):
