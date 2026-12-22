@@ -20,9 +20,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
-             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+DRAIN = dict(maxSeconds=17, harnessSha256="7"*64, sourceMaterialsSha256="4"*64,
+             targetMaterialsSha256="5"*64, sourceDigest="a"*64, targetDigest="a"*64,
              v33Sha256="3"*64, v33Checksum=33)
+DRAIN_B = dict(DRAIN, sourceMaterialsSha256=DRAIN["targetMaterialsSha256"],
+               targetMaterialsSha256="6"*64, targetDigest="b"*64)
 V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
 
@@ -670,7 +672,7 @@ class Bootstrap(unittest.TestCase):
         manifest_path = second / "ontopia-manifest.json"
         pin_hash = bind(manifest_path, {"fixture": "snapshot"})["sha256"]
         mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
-        model = dict(prior, roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
+        model = dict(prior, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
                      sourceImage=first["image"], sourceSha256=prior["targetSha256"], targetSha256="8"*64,
                      sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],
                      ontopia=mirror, **{"return": 48})
