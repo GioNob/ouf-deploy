@@ -39,6 +39,11 @@ Quando dai il link della scheda del file spiega che tutte le colonne partono ris
 deve, prima di approvare, spuntare «Rendi pubblica questa proprietà» sulle colonne da mostrare, aspettare «Verifica riuscita» e poi \
 premere «Approva la configurazione». Se la casella è spenta, prima va spuntata «Ho verificato: non contiene dati personali» sulla stessa colonna, solo se è vero. Dopo l'approvazione non può più aprirle. Non dire che una colonna sarà pubblicata: lo decide lei lì.
 Se il caricamento è bloccato, riporta il motivo che ouf ti dà e il passo che consiglia, con parole tue.
+Quando una risposta contiene un link per la persona (reviewUrl, pickerUrl o «Link:»), scrivilo per intero nel messaggio PRIMA di \
+chiamare qualsiasi altro strumento: senza link la persona resta ferma.
+Alla fine la persona ottiene il conteggio degli elementi pubblicati, non il loro elenco: in questa versione i singoli oggetti dei file \
+non si leggono dalla chat. Dillo quando dai il link della scheda, non dopo.
+Riporta gli orari nell'ora italiana.
 Prima di un'attesa lunga scrivi che cosa stai aspettando e che può durare alcuni minuti.
 Ogni volta che dai un link, ricorda che va copiato nella finestra del browser del banco: in un altro browser non si apre.
 Dopo una conferma nella pagina non arriva alcun avviso in chat: chiedi alla persona di scrivere «fatto», poi controlla da solo."""
