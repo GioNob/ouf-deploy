@@ -21,6 +21,8 @@ from pathlib import Path
 import guasti
 import attese
 import catena
+import configura
+import materiale
 import mirror
 import sorgenti
 import frame
@@ -160,8 +162,6 @@ def _riavvia(banco: Banco, modulo: str) -> None:
 
 def sostituisci(banco: Banco, moduli: list[str], timeout: int = 300) -> None:
     """Riavvia con immagine e configurazione nuove i soli servizi dei moduli indicati. Permessi e realm non cambiano."""
-    import configura
-
     configura.tutto(banco)
     for modulo in moduli:
         if modulo == "semantic":
@@ -189,8 +189,6 @@ def _attendi_catalogo(banco: Banco) -> None:
 
 def catalogo(banco: Banco, stato: str) -> None:
     """Porta il catalogo Semantic a uno stato noto. Eccezione del banco: vedi servizi/catalogo.py."""
-    import configura
-
     scelto = banco.generati / "semantic/pubblicato.json"
     precedente = json.loads(scelto.read_text()) if scelto.exists() else {
         "epoch": 1, "publicationSetId": str(uuid.uuid4())}
@@ -218,8 +216,6 @@ def _primo_insieme(banco, stato, scelto, precedente):
 
 def spegni(banco: Banco, tutto: bool) -> None:
     """Ferma i soli contenitori del progetto; con --tutto elimina anche volumi, chiavi e configurazioni."""
-    import configura
-
     if not (banco.materiale / "completo").exists():
         raise SystemExit("niente da spegnere: il banco non è mai stato acceso")
     configura.compose(banco)  # il file compose può essere cambiato dall'ultima accensione
