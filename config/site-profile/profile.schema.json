@@ -502,7 +502,7 @@
           "allOf": [{"$ref": "#/$defs/credentialKeys"}],
           "additionalProperties": {
             "type": "string",
-            "pattern": "^(?:(?!(?:ref|sha256):)(?:[A-Za-z0-9][A-Za-z0-9_.-]*:)?[vV]?[0-9][A-Za-z0-9_.+-]*|(?:[A-Za-z0-9][A-Za-z0-9_.-]*@)?sha256:[a-f0-9]{64})(?![\\s\\S])"
+            "pattern": "^(?:(?!(?:ref|sha256):)(?:[A-Za-z0-9][A-Za-z0-9_.-]*:)?[vV]?[0-9][A-Za-z0-9_.+~-]*|(?:[A-Za-z0-9][A-Za-z0-9_.-]*@)?sha256:[a-f0-9]{64})(?![\\s\\S])"
           }
         }
       }

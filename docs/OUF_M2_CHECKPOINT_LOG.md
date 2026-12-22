@@ -1716,6 +1716,24 @@ nella transazione di apertura. Conservati doppio GET, stop della coorte,
 gate e attivazione prima del segnale. La prova D-080 con poller separato
 resta distinta. Nessuna prova su PostgreSQL o sul sito.
 
+## 14 dicembre 2026 · b01c · Seed VM della PR #343
+
+Riprodotti offline i resolver locali, le risposte DNS incoerenti e la
+corruzione dei binari. Verificati il blocco prima della disponibilità e
+il rifiuto alla ripresa senza ripetere il provisioning. Superati 60 test
+seed, 75 profilo, 5 Hyper-V e 31 bootstrap A2. Sincronizzazione e servizi
+simulati, nessuna prova di reset reale.
+
+## 14 dicembre 2026 · b01d · DNS del seed della PR #343
+
+Riprodotti su `85a36ebb` il puntatore a QTYPE e gli NS malformati in
+Authority. Il guest ora registra solo i suffissi dei nomi già decodificati
+e verifica ogni RDATA entro il limite dichiarato. Per ciascun trasporto
+simulato ha rifiutato 194 troncamenti, 16.369 destinazioni illegali e
+24 variazioni di conteggi e lunghezze. Ha accettato tutte le 15 destinazioni
+valide del PTR nella fixture. Superati offline 65 test del seed e 75 del
+profilo, senza rete o VPS.
+
 ## 14 dicembre 2026 · Task 91 · D-144
 
 Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).

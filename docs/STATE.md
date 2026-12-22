@@ -28,6 +28,20 @@ qualifica della sequenza sul sito. Nessun intervento sul runtime.
 
 14 dicembre 2026 - Task 89. Verificata offline la guardia row-model con `queue.role == semanticDatabase.user` (`ouf_semantic`). Resta da ripetere sul sito il check R3 46 con il kit aggiornato.
 
+## Sprint 05 · b01d · DNS del seed · 14 dicembre 2026
+
+Corretto il [parser DNS del seed](OUF_A5_REBUILD_HYPERV.md) della PR #343.
+Su UDP e TCP simulati tutte le 16.587 mutazioni per trasporto producono
+`SEED_DNS`. Superati 65 test del seed e 75 del profilo. Le risposte valide
+sono fixture binarie sintetiche. Resta la prova del reset su una nuova VM.
+
+## Sprint 05 · b01c · Seed VM · 14 dicembre 2026
+
+Corretti offline i due blocchi DNS della review #343 e la verifica dei
+binari Docker e containerd prima dell’avvio. Il [contratto del seed](OUF_A5_REBUILD_HYPERV.md)
+distingue la riserva dalla conferma del boot. Superati 171 test locali.
+Resta da provare il reset forzato su una nuova VM con i blob approvati.
+
 ## Sprint 05 · Task 88 · ENV di origine Semantic · 14 dicembre 2026
 
 Riprodotto e corretto offline il rifiuto del configtree e del file Java

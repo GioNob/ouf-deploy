@@ -44,16 +44,33 @@ printf '%s  %s\n' "$runtime_sha" "$runtime" | sha256sum --check --strict -
 
 tar -xzf "$docker"
 tar -xzf "$runtime"
-install -m 0755 docker/docker docker/dockerd docker/docker-init docker/docker-proxy docker/runc /usr/bin/
-install -m 0755 bin/containerd bin/containerd-shim-runc-v2 bin/ctr /usr/local/bin/
+# Derive the pins from the verified archives, never from the installed copies.
+install_binary() {
+    sum=$(sha256sum "$1")
+    printf '%s  %s\n' "${sum%% *}" "$2" >>runtime.sha256
+    install -m 0755 "$1" "$2"
+}
+for name in docker dockerd docker-init docker-proxy runc; do
+    install_binary "docker/$name" "/usr/bin/$name"
+done
+for name in containerd containerd-shim-runc-v2 ctr; do
+    install_binary "bin/$name" "/usr/local/bin/$name"
+done
+manifest=/etc/a5-runtime.sha256
+pin=$(sha256sum runtime.sha256)
+pin=${pin%% *}
+install -m 0600 runtime.sha256 "$manifest"
 
-cat >/etc/systemd/system/containerd.service <<'EOF'
+# A failed ExecCondition skips startup without entering the service restart loop.
+cat >/etc/systemd/system/containerd.service <<EOF
 [Unit]
 Description=containerd container runtime
 After=network.target
 
 [Service]
 Type=notify
+ExecCondition=/bin/sh -c 'echo "$pin  $manifest" | /usr/bin/sha256sum --check --strict --status -'
+ExecCondition=/usr/bin/sha256sum --check --strict --status $manifest
 ExecStart=/usr/local/bin/containerd
 Delegate=yes
 KillMode=process
@@ -65,7 +82,7 @@ UMask=0022
 WantedBy=multi-user.target
 EOF
 
-cat >/etc/systemd/system/docker.service <<'EOF'
+cat >/etc/systemd/system/docker.service <<EOF
 [Unit]
 Description=Docker Engine
 Requires=containerd.service
@@ -74,6 +91,8 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+ExecCondition=/bin/sh -c 'echo "$pin  $manifest" | /usr/bin/sha256sum --check --strict --status -'
+ExecCondition=/usr/bin/sha256sum --check --strict --status $manifest
 ExecStart=/usr/bin/dockerd --containerd=/run/containerd/containerd.sock
 Delegate=yes
 KillMode=process
@@ -85,9 +104,17 @@ UMask=0022
 WantedBy=multi-user.target
 EOF
 
+# syncfs covers file data and directory entries, also on separate mounts.
+sync -f /usr/bin /usr/local/bin /etc /etc/systemd/system
+cmp runtime.sha256 "$manifest" || exit 65
+sha256sum --check --strict --status "$manifest" || exit 65
 systemctl daemon-reload
-systemctl enable --now containerd.service docker.service
+systemctl enable containerd.service docker.service
+sync -f /etc/systemd/system
+systemctl start containerd.service docker.service
 test "$(docker version --format '{{.Server.Version}}')" = "$docker_version"
 observed=$(docker version --format '{{range .Server.Components}}{{if eq .Name "containerd"}}{{.Version}}{{end}}{{end}}')
 test "${observed#v}" = "$runtime_version"
 install -m 0644 /dev/null /run/a5-docker-ready
+# The seed binds this archive-derived pin to the generation in boot.json.
+printf '\n%s\n' "$pin"
