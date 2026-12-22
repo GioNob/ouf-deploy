@@ -37,6 +37,7 @@ REVIEW = "S3_REVIEW_REQUIRED"
 REVIEW_CONTRACT = "ouf.site-seaweedfs-review.v1"
 RECONCILE = "S3_RECONCILIATION_REQUIRED"
 ABSENT = {"status": "ABSENT"}
+BODY_LIMIT = 64 * 1024 * 1024
 
 
 def fingerprint(value):
@@ -487,8 +488,40 @@ class Custodian:
 
 class SessionRequest(BaseHTTPRequestHandler):
     """Terminate temporary SigV4 sessions. Rebuild, never tunnel, the native request."""
+    unread = 0
+
     def log_message(self, *args):
         pass
+
+    def parse_request(self):
+        valid = super().parse_request()
+        self.unread = self.declared() if valid else BODY_LIMIT
+        return valid
+
+    def declared(self):
+        """Bytes that may still follow the headers. An unclear length counts as the limit."""
+        sizes = self.headers.get_all("Content-Length", [])
+        if not sizes and "Transfer-Encoding" not in self.headers:
+            return 0
+        if len(sizes) != 1 or "Transfer-Encoding" in self.headers or not re.fullmatch("[0-9]{1,18}", sizes[0]):
+            return BODY_LIMIT
+        return min(int(sizes[0]), BODY_LIMIT)
+
+    def finish(self):
+        """Discard a refused body after the reply: closing on unread input resets the
+        connection and can erase the reply. Bounded in memory, bytes and total time.
+        """
+        deadline = time.monotonic() + self.server[0]["timeoutSeconds"]
+        try:
+            while self.unread and (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(self.unread, 65536))
+                if not chunk:
+                    break
+                self.unread -= len(chunk)
+        except (OSError, ValueError):
+            pass  # The peer left or the time is over. The refusal was already sent.
+        super().finish()
 
     def forward(self):
         spec, buckets, private, backend = self.server
@@ -539,7 +572,8 @@ class SessionRequest(BaseHTTPRequestHandler):
         else:
             require(self.command in ("HEAD", "GET") and "ListBucket" in grant["actions"], CUSTODY)
         size = int(fields.get("content-length", "0"))
-        require(0 <= size <= 64 * 1024 * 1024 and (self.command == "PUT" or not size), CUSTODY)
+        require(0 <= size <= BODY_LIMIT and (self.command == "PUT" or not size), CUSTODY)
+        self.unread = 0  # Authorized. This read owns the whole body, even if it fails.
         body = self.rfile.read(size)
         require(len(body) == size and bootstrap.sha(body) == fields["x-amz-content-sha256"], CUSTODY)
         forwarded = {k: fields[k] for k in signed if k.startswith("x-amz-meta-")
