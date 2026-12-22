@@ -157,9 +157,9 @@ D144_SOURCE_PATHS = frozenset({
     "tools/semantic_application_cutover/gated_creation_plan.py",
 })
 
-# Installer chain (sprint-04): reviewed head of task 15
+# Installer chain (sprint-04): combination of tasks 10-15 with task 13 (A2 integration)
 # moves the baseline of the A2 installer entry point (operation dispatch).
-INSTALLER_CHAIN_SOURCE_REFERENCE = "5d8294beab48f2345c88fb57745a6c89461d6bd3"
+INSTALLER_CHAIN_SOURCE_REFERENCE = "8b805a3b35fd5a21b910114e0c5bc483a7013e7d"
 INSTALLER_CHAIN_SOURCE_PATHS = frozenset({"scripts/install-ouf-a2.py"})
 
 
