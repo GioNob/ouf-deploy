@@ -1,5 +1,10 @@
 # Stato corrente OUF
 
+22 dicembre 2026 · Task 256. [Semantic 47/48](OUF_SEMANTIC_PAIR_47_48.md)
+con D-048. A2 ammette l’assenza senza residui e ricontrolla lo stato
+approvato prima del fermo. Nessuna prova di reboot con autostart assente.
+Dopo un riavvio della macchina usare lo start governato. Solo prove offline.
+
 16 dicembre 2026 · Task 137. [Semantic 47/48](OUF_SEMANTIC_PAIR_47_48.md)
 preparata offline da #88 e #92. Inventari sorgente V1–33 e V1–38,
 profilo D-080 bloccato dai campi mancanti. Acquisire gli artefatti CI,

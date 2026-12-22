@@ -3,6 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import json
 import os
 import runpy
 import sys
@@ -154,7 +155,7 @@ class QuotaPair(unittest.TestCase):
         installer.install_previous()
         root, unit = installer.ns["DEST"], installer.ns["UNIT"]
         mapped = installer.base / "mapped.service"
-        mapped.write_text(unit.read_text().replace("/etc/ouf/semantic-provider-r3-autostart", root.as_posix()))
+        mapped.write_bytes(unit.read_bytes().replace(b"/etc/ouf/semantic-provider-r3-autostart", root.as_posix().encode()))
         rev = installer.ns["PIN"]
         self.assertEqual(rev, case.deploy)
         with generation.git_sources(OLD_BOOKS) as src:
@@ -184,7 +185,13 @@ class QuotaPair(unittest.TestCase):
             install(47, previous)
             install(48, current)
             cut.books.binding.side_effect = lambda op, seq: installed.binding(op, seq) if op == "start" and seq > 46 else None
-            with patch.object(books, "quota_effect", return_value=review), patch.object(books, "trusted", return_value=mapped):
+            def mapped_receipt(path):
+                report = json.loads(path.read_bytes())
+                report["installedSha256"][str(unit)] = C.sha(mapped.read_bytes())
+                return report
+            with patch.object(books, "quota_effect", return_value=review), patch.multiple(
+                    books, AUTOSTART_UNIT=unit, AUTOSTART_ROOT=root, trusted=Mock(return_value=mapped),
+                    read=mapped_receipt):
                 with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"):
                     books.quota_preflight(installed, 47)
                 install(47, current)
@@ -206,7 +213,9 @@ class QuotaPair(unittest.TestCase):
                     self.assertEqual(stamp["preparedManifestSha256"], f.model["programs"]["manifestSha256"])
                 step("Piano a caldo")
                 cut.execute("review-plan")
-                self.assertEqual(cut.record("plan")["quotaPreflight"]["inputsSha256"], review["inputsSha256"])
+                preflight = cut.record("plan")["quotaPreflight"]
+                self.assertEqual(preflight["inputsSha256"], review["inputsSha256"])
+                self.assertEqual(preflight["autostart"], "INSTALLED")
                 self.assertFalse(f.head.waiting)
             migration_root = f.root / "migration"
             migration_root.mkdir()
@@ -791,18 +800,23 @@ class QuotaPair(unittest.TestCase):
                     books.quota_preflight(c.books, 47)
                 c.books.binding.side_effect = None
                 c.books.binding.return_value = fresh
-                with patch.object(books, 'trusted', side_effect=FileNotFoundError), \
-                        self.assertRaisesRegex(executor.mandate.Held, 'INSTALL_R3_AUTOSTART'):
+                with patch.object(books, 'autostart_absent', return_value=False), patch.object(
+                        books, 'trusted', side_effect=FileNotFoundError), self.assertRaisesRegex(
+                        executor.mandate.Held, 'INSTALL_R3_AUTOSTART'):
                     books.quota_preflight(c.books, 47)
                 unit = t.ROOT / 'ops/vps/systemd/ouf-semantic-r3-autostart.service'
-                home = Path(unit.read_text().split('--config ')[1].splitlines()[0]).parent
-                receipt = dict(status='R3_AUTOSTART_INSTALLED_ENABLED', installedSha256={
-                    str(home / 'source' / k): v for k,v in review['startSources'].items()})
-                with patch.object(books, 'trusted', return_value=unit), patch.object(books, 'read', return_value=receipt), \
-                        patch.object(books, 'bound', side_effect=lambda pin: self.assertEqual(
-                            self.fixture.C.sha((t.ROOT / Path(pin['path']).relative_to(home / 'source')).read_bytes()),
-                            pin['sha256'])):
+                home = books.AUTOSTART_ROOT
+                pins = {str(home / 'source' / k): v for k,v in review['startSources'].items()}
+                pins.update({str(books.AUTOSTART_UNIT): self.fixture.C.sha(unit.read_bytes()),
+                             str(home / 'config.json'): 'c'*64,
+                             str(home / 'source/scripts/autostart-semantic-provider-r3.py'): 'd'*64})
+                receipt = dict(status='R3_AUTOSTART_INSTALLED_ENABLED', installedSha256=pins)
+                with patch.multiple(books, autostart_absent=Mock(return_value=False), trusted=Mock(return_value=unit),
+                                    read=Mock(return_value=receipt), bound=Mock()):
                     books.quota_preflight(c.books, 47)
+                    for key, source_hash in review['startSources'].items():
+                        self.assertEqual(self.fixture.C.sha((t.ROOT / key).read_bytes()), source_hash)
+                        books.bound.assert_any_call(dict(path=str(home / 'source' / key), sha256=source_hash))
                     receipt['installedSha256'][str(home / 'source' / name)] = '0'*64
                     with self.assertRaisesRegex(executor.mandate.Held, 'INSTALL_R3_AUTOSTART'):
                         books.quota_preflight(c.books, 47)

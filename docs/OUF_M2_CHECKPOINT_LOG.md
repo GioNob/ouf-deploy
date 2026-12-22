@@ -1845,3 +1845,11 @@ sintetici e compilatore simulato. Il comando [documentato qui](OUF_SEMANTIC_PAIR
 riusa il renderer A2 in una directory nuova. La bozza resta bloccata
 in attesa di CI, base PR e limiti della prova. Nessun cambio ai libri
 correnti o al sito. Qualifica reale e decisioni umane aperte.
+
+## 22 dicembre 2026 · Task 256 · Semantic 47/48 e D-048
+
+Riprodotto offline il blocco con destinazioni vuote. Il piano distingue
+assenza pulita e installazione coerente. Residui, deriva e cambio di stato
+durante il drain impediscono il fermo. La sostituzione su destinazioni
+vuote segnala `R3_AUTOSTART_INSTALL_ABSENT`. Verificati contro HEAD
+i libri, i pin e il manifest. Nessun accesso al sito.

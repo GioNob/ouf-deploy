@@ -609,6 +609,18 @@ class InstallerTests(unittest.TestCase):
                        sync_dir=lambda path: None)
         return self.ns["DEST"] / "source" / name
 
+    def test_replace_absent_is_not_install(self):
+        for mode in ("replace-plan", "replace"):
+            with self.subTest(mode=mode), patch.dict(self.ns, boot_lock=lambda: nullcontext()):
+                with self.assertRaisesRegex(RuntimeError, "R3_AUTOSTART_INSTALL_ABSENT"):
+                    self.change(mode, "" if mode.endswith("-plan") else "a"*64)
+        self.assertFalse(self.ns["DEST"].exists())
+        self.assertFalse(self.ns["UNIT"].exists())
+        self.assertFalse(self.calls)
+        self.ns["DEST"].with_name("installed.retained-old").mkdir()
+        with self.assertRaisesRegex(RuntimeError, "R3_AUTOSTART_INSTALL_.*DRIFT"):
+            self.change("replace-plan")
+
     def test_qualified_replace_and_rollback(self):
         path = self.install_previous()
         receipt = self.ns["DEST"] / "installation-result.json"
