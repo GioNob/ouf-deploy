@@ -114,9 +114,48 @@ def dependencies(inst, cfg):
                 sys.modules[key] = old
 
 
-def source_networks(site, manifest, local, key):
+def iam_listener(site):
+    """Only a declared HTTPS listener at the exact issuer origin is a site peer."""
+    iam = site["iam"]
+    issuer = urlsplit(iam["issuer"])
+    origin = "https://" + issuer.netloc
+    listeners = [key for key, ep in site["endpoints"].items()
+                 if "listenPort" in ep and ep["internalOrigin"] == origin]
+    if not listeners:
+        return None
+    require(len(listeners) == 1, "FLOW_DESTINATION", "$.iam.issuer")
+    key, = listeners
+    ep = site["endpoints"][key]
+    require(issuer.scheme == "https" and issuer.hostname == ep["tlsName"]
+            and ep["listenPort"] == (issuer.port or 443)
+            and ep["caRef"] == iam["caRef"] == site["pki"]["caRef"], "FLOW_DESTINATION", "$.iam.issuer")
+    return key
+
+
+def iam_bridge(site, listener):
+    """A managed host service can bind only the bridge gateway in its C3 subnet."""
+    if not listener or site["iam"]["kind"] != "keycloak-ouf":
+        return None
+    ep = site["endpoints"][listener]
+    address = ip_address(ep["listenAddress"])
+    matches = [name for name, net in site["networks"].items()
+               if net["hostId"] == ep["hostId"] and address in ip_network(net["cidr"])]
+    require(len(matches) == 1 and address.version == 4 and not address.is_unspecified
+            and not address.is_link_local and not address.is_loopback and not address.is_multicast
+            and str(address) not in site["networks"][matches[0]]["allocations"].values()
+            and not any(key != listener and other.get("hostId") == ep["hostId"]
+                        and other.get("listenAddress") == str(address)
+                        for key, other in site["endpoints"].items()),
+            "IAM_HOST_ADDRESS", "$.endpoints.*.listenAddress")
+    return matches[0]
+
+
+def source_networks(site, manifest, local, key, *, host_network=None):
     """Include indirect references used by the profile's route validator."""
     networks = set()
+    if host_network:
+        networks.add(host_network)
+    listener = iam_listener(site)
     for instance, mod in local.items():
         refs = {ref for role, ref in mod["endpointIds"].items() if role != "listen"}
         for field, kind in (("databaseId", "databases"), ("s3Id", "s3")):
@@ -125,7 +164,7 @@ def source_networks(site, manifest, local, key):
         if mod["module"] == "gateway":
             refs.update(site["modules"][service]["endpointIds"]["listen"]
                         for service in manifest["gateways"][instance]["services"].values())
-        if key in refs:
+        if key in refs or (key == listener and mod["enabled"] and mod.get("clientId") in site["iam"]["clients"]):
             networks.update(mod["networkIds"])
     require(networks, "FLOW_SOURCE", "$.networks.*.flows")
     return sorted(networks)
@@ -155,6 +194,15 @@ def desired(site, manifest, host):
                for names in net["aliases"].values() for name in names}
     aliases.update(mod["container"].lower() for mod in active.values())
     local = {k: m for k, m in active.items() if m["hostId"] == host}
+    issuer = iam_listener(site)
+    bridge_id = iam_bridge(site, issuer)
+    # C3 has no IAM databaseId. Only explicit flows to non-module DBs can
+    # originate here. Steps 12 and 14 authorize the exact database separately.
+    dedicated = set()
+    if bridge_id and endpoints[issuer]["hostId"] == host:
+        module_dbs = {m.get("databaseId") for m in site["modules"].values()}
+        dedicated = {db["endpointId"] for key, db in site["storage"]["databases"].items()
+                     if key not in module_dbs}
     labels = {"ouf.site": site["site"]["installationId"], "ouf.host": host, "ouf.owner": OP}
     subnets = {}
     for key, ep in endpoints.items():
@@ -188,15 +236,23 @@ def desired(site, manifest, host):
                           if endpoints[active[k]["endpointIds"]["listen"]] == listener]
                 require(len(owners) == 1, "FLOW_DESTINATION", "$.endpoints.*.listenAddress")
                 address = net["allocations"][owners[0]]
+            host_network = bridge_id if key in dedicated else None
             peers[key] = {"network": name, "hostId": net["hostId"], "cidr": str(subnet),
-                          "sources": source_networks(site, manifest, local, key),
+                          "sources": source_networks(site, manifest, local, key, host_network=host_network),
                           "dns": origin.hostname, "port": listener["listenPort"],
                           "address": address, "protocol": origin.scheme,
                           "endpoint": ep["internalOrigin"] + ep["path"]}
+            if host_network:
+                require(origin.scheme == "postgresql" and ep.get("hostId") == net["hostId"]
+                        and "listenPort" in ep and all(h == net["hostId"] or dns_name(row["dnsName"]) != dns
+                                                       for h, row in site["hosts"].items()),
+                        "FLOW_DESTINATION", "$.networks.*.flows")
+                peers[key]["hostListener"] = issuer
         if net["hostId"] != host:
             continue
         reserved = set(net["allocations"].values()) | {a for a, _ in listeners.values()}
-        gateway = next((str(ip) for ip in subnet.hosts() if str(ip) not in reserved), None)
+        gateway = (listeners[issuer][0] if name == bridge_id else
+                   next((str(ip) for ip in subnet.hosts() if str(ip) not in reserved), None))
         require(gateway and subnet.prefixlen < 31, "SUBNET_EXHAUSTED", "$.networks.*.cidr")
         bridge = "br-" + digest([labels, name])[:12]
         networks[name] = {"Name": name, "Driver": "bridge", "Labels": labels,
@@ -205,6 +261,11 @@ def desired(site, manifest, host):
         for instance, ip in net["allocations"].items():
             bindings.setdefault(instance, {})[name] = {
                 "ipv4": ip, "aliases": sorted(net["aliases"].get(instance, []))}
+    if issuer and endpoints[issuer]["hostId"] != host and any("clientId" in mod for mod in local.values()):
+        require(issuer in peers, "MISSING_FLOW", "$.networks.*.flows")
+    if dedicated:
+        require(any(endpoints[key].get("hostId") == host or key in peers for key in dedicated),
+                "MISSING_FLOW", "$.networks.*.flows")
     for key, vol in sorted(site["storage"]["volumes"].items()):
         if vol["hostId"] != host:
             continue
