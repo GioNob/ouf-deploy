@@ -101,7 +101,8 @@ class Gateway:
         self.count += 1
         left = self.end - time.monotonic()
         require(self.count <= self.limits["requests"] and left > 0, "budget esaurito")
-        result = self.transport(self.cfg, method, path, headers, body, min(left, self.limits["timeout"]))
+        with self.report.measure("callMs" if path == "/mcp" else "thsHttpMs"):
+            result = self.transport(self.cfg, method, path, headers, body, min(left, self.limits["timeout"]))
         require(time.monotonic() <= self.end, "tempo esaurito")
         return result
 
@@ -281,7 +282,7 @@ class Gateway:
                 return reply
             delay = max(5, reply.get("retryAfter", 0))
             require(delay < self.end - time.monotonic(), "verifica dell'accesso non conclusa")
-            time.sleep(delay)
+            self.report.sleep(delay)
 
     def confirm(self, challenge, session):
         card = session["card"]
