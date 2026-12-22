@@ -52,6 +52,7 @@ class Flow:
         self.pending_plan = None
         self.exclusions = {}
         self.reopened = set()
+        self.proposed = 0  # ultima revisione il cui piano è stato davvero inviato a MCP
         self.meaning_terms = {}
         self.meaning_required = False
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
@@ -451,7 +452,7 @@ class Flow:
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
         self.proposal_key = args.get("commandKey")
-        self.proposal_action = "PROPOSE"
+        self.proposal_action, self.proposed = "PROPOSE", self.revision
         if self.revision == 1:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
@@ -516,7 +517,10 @@ class Flow:
             return DECIDE, self.searching
         # Una ricerca TERMS può restituire la lettura già concordata, anche
         # citata. Rigenerarla dai candidati perderebbe esclusioni e chiavi locali.
-        if reason == "CSV_PLAN_REQUIRED" and self.again and self.draft and not self.draft.get("nextCursor"):
+        # Dopo una segnalazione MCP offre invece il piano della revisione precedente:
+        # se quello nuovo non è ancora stato inviato, vale la risposta della persona.
+        fresh = bool(self.feedback) and self.proposed != self.revision + 1
+        if reason == "CSV_PLAN_REQUIRED" and self.again and not fresh and self.draft and not self.draft.get("nextCursor"):
             offers = [a for tool, a in calls if tool == DECIDE and a.get("rowAction") == "PROPOSE"
                       and "csvPlan" in a]
             if offers:
@@ -626,6 +630,8 @@ class Flow:
             return self.search(args)
         # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
         plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
+        if fresh and reason == "CSV_PLAN_REQUIRED":
+            plans = [{k: v for k, v in args.items() if k != "csvPlan"} for args in plans]
         if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):
             # Proposta rimandata da MCP, non rifiutata: non è stata registrata e si ripresenta la stessa lettura.
             self.defer_proposal()
