@@ -150,7 +150,7 @@ def pubblica(stato):
 
 
 def attendi(atteso):
-    """Secondi fino a quando Semantic serve il nuovo catalogo, letto come fa Onboarding."""
+    """Secondi fino a quando Semantic serve il catalogo atteso, o uno valido se "vivo", letto come fa Onboarding."""
     contesto = ssl.create_default_context(cafile="/materiale/tls/ca.pem")
     contesto.load_cert_chain("/materiale/tls/onboarding.pem", "/materiale/tls/onboarding.key")
     inizio, visti = time.monotonic(), []
@@ -164,7 +164,7 @@ def attendi(atteso):
             esito = errore.code
         if not visti or visti[-1][1] != esito:
             visti.append((round(time.monotonic() - inizio, 1), esito))
-        if esito == atteso:
+        if esito == atteso or atteso == "vivo" and isinstance(esito, str):
             print("catalogo servito dopo", visti[-1][0], "s; risposte viste:", visti)
             return
         time.sleep(0.5)

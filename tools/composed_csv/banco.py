@@ -153,12 +153,13 @@ def sostituisci(banco: Banco, moduli: list[str], timeout: int = 300) -> None:
             _riavvia(banco, modulo)
     pubblicato = banco.generati / "semantic/pubblicato.json"
     if "semantic" in moduli and pubblicato.exists() and "stato" in json.loads(pubblicato.read_text()):
-        _attendi_catalogo(banco)  # finché Onboarding non conferma il rilascio, MCP rimanda ogni pratica nuova
+        _attendi_catalogo(banco, banco.catalogo_vivo)  # finché Onboarding non conferma il rilascio, MCP rimanda ogni pratica nuova
 
 
-def _attendi_catalogo(banco: Banco) -> None:
+def _attendi_catalogo(banco: Banco, vivo: bool = False) -> None:
+    # Con il catalogo vivo ogni termine approvato ne cambia l'impronta: quella del rilascio iniziale non torna più.
     _passo(banco, "/servizi/catalogo.py", "attendi",
-           json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
+           "vivo" if vivo else json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
     # Cambiare modalità con un avviso ancora da consegnare a Onboarding blocca il catalogo (difetto 81).
     for _ in range(60):
         letto = compose(banco, "exec", "-T", "pg-semantic", "sh", "-c", 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt',

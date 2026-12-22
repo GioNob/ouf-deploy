@@ -72,6 +72,7 @@ FRASI = {"Non ho trovato una proprietà adatta. I dati restano nel file.",
          "Nessun termine pubblicato descrive la colonna.",
          "La colonna serve a distinguere le righe.",
          "Un’altra colonna ha la stessa proprietà. I dati restano nel file."}  # motivi fissi di MCP, da rinviare tali e quali
+SCELTA = re.compile(r"[0-9a-f]{64}\Z")  # codice di un significato del catalogo, da rinviare tale e quale
 CODICE = re.compile(r"[A-Za-z0-9_.:/;,|=()+\-· ]{1,400}\Z")
 IDENTIFICATIVO = re.compile(r"[A-Za-z0-9_.:@+/=\-]{1,4096}\Z")
 INDIRIZZO = re.compile(r"(?:https?://|urn:|[a-z][a-z0-9]*:)?[A-Za-z0-9_./#:%\-]{1,2048}\Z")
@@ -160,7 +161,9 @@ class Oscuramento:
             return self._togli()
         esito, ignoti = {}, 0
         for nome, figlio in valore.items():
-            if nome in NOTI:
+            if nome == "reason" and chiave == "decisions" and "assessRef" in valore and SCELTA.match(str(figlio)):
+                esito[nome] = figlio
+            elif nome in NOTI:
                 esito[nome] = self._visita(nome, figlio)
             else:  # anche il nome può venire dai dati, per esempio in un conteggio per valore
                 ignoti += 1

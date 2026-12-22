@@ -78,6 +78,17 @@ class OscuraTest(unittest.TestCase):
         self.velo.ascolta({"csvPlan": piano})
         self.assertEqual(self.passa({"next": {"arguments": {"csvPlan": piano}}})["structuredContent"]["next"]["arguments"]["csvPlan"], piano)
 
+    def test_code_of_a_published_choice_can_be_sent_back(self):
+        codice = "0123456789abcdef" * 4
+        scelta = {"ordinal": 1, "action": "ADOPT", "assessRef": "a1", "reason": codice}
+        casi = [(scelta, codice), ({**scelta, "reason": codice + "a"}, TOLTO), ({**scelta, "reason": "Via Roma 1"}, TOLTO),
+                ({"ordinal": 1, "action": "REOPEN", "reason": codice}, TOLTO)]
+        for decisione, atteso in casi:
+            corpo = {"next": {"alternatives": [{"arguments": {"decisions": [decisione]}}]}}
+            esito = self.passa(corpo)["structuredContent"]["next"]["alternatives"][0]["arguments"]["decisions"][0]
+            self.assertEqual(esito["reason"], atteso)
+        self.assertEqual(self.passa({"items": [{"assessRef": "a1", "reason": codice}]})["structuredContent"]["items"][0]["reason"], TOLTO)
+
     def test_fixed_reasons_can_be_sent_back_and_values_cannot(self):
         fisso, valore = "La colonna serve a distinguere le righe.", "Valore di cella"
         corpo = {"next": {"arguments": {"decisions": [{"ordinal": 1, "action": "REOPEN", "reason": r} for r in (fisso, valore)]}}}
