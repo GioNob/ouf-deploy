@@ -349,6 +349,37 @@ class DriverTests(unittest.TestCase):
                 local_key(flow.report, [dict(local["arguments"], csvPlan=changed)],
                           flow.previous_reading, flow.local_answer)
 
+    def test_exam_a_resumed_plan_drops_links_of_earlier_exclusions(self):
+        # A-121542: tre colonne escluse nel primo giro, «ordine» dopo la rettifica.
+        choice = parse(self.lines.splitlines()[2])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="EXCLUDE" if n > 1 else "PUBLISHED"))
+                      for n, name in enumerate(self.server.header)]
+        flow.draft = dict(rowClass=dict(classRef="school"), revision=78)
+        flow.previous_class, flow.proposal_action, flow.revision = "school", "PROPOSE", 1
+        flow.previous_reading, flow.again = choice["csvPlan"], choice
+        street = choice["csvPlan"]["fields"]["indirizzo"]
+        self.assertEqual(street["dependsOn"], ["comune"])
+        plan = dict(choice["csvPlan"], fields=dict(choice["csvPlan"]["fields"], indirizzo=dict(reason=street["reason"])))
+
+        def offer(csv_plan):
+            return dict(tool=DECIDE, arguments=dict(
+                commandKey="k", rowAction="PROPOSE", expectedRevision=78, csvPlan=csv_plan))
+        with self.assertRaises(Divergence):
+            flow.choose([offer(dict(plan, grain="altro"))], "CSV_PLAN_REQUIRED")
+        resumed = offer(plan)
+        self.assertEqual(flow.choose([resumed], "CSV_PLAN_REQUIRED"), (DECIDE, resumed["arguments"]))
+        self.assertEqual(flow.reading, plan)
+
+    def test_exclusions_remove_nodes_without_columns(self):
+        from tools.composed_csv.driver.decisions import after_exclusions
+        nodes = [dict(id="sede", parent="record"), dict(id="via", parent="sede"), dict(id="ente", parent="record")]
+        plan = dict(nodes=nodes, fields=dict(indirizzo=dict(node="via"), nome=dict(node="ente")))
+        self.assertEqual(after_exclusions(plan, {"indirizzo"}),
+                         dict(nodes=nodes[2:], fields=dict(nome=dict(node="ente"))))
+        self.assertEqual(after_exclusions(plan, {"nome"})["nodes"], nodes[:2])
+        self.assertEqual(plan["nodes"], nodes)
+
     def test_no_fit_uses_only_offered_actions(self):
         choice = parse(self.lines.splitlines()[2])
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
