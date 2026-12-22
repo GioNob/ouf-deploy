@@ -285,6 +285,9 @@ class Gateway:
             self.report.sleep(delay)
 
     def confirm(self, challenge, session):
+        """Conferma come workflow-review.js: le impronte della scheda letta legano la decisione a ciò che si è visto."""
         card = session["card"]
-        return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session,
-                            dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"]))
+        require(card.get("termVerification", "COMPLETE") == "COMPLETE", "termini della scheda non verificati")
+        body = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
+        body.update({k: card[k] for k in ("comparisonFingerprint", "termReviewFingerprint") if card.get(k)})
+        return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session, body)
