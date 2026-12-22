@@ -3406,7 +3406,12 @@ def drain_before_stop(self, plan, version, sup):
     check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
     verify_row_request(self, plan)
     drain = discovery.Drain(self, plan)
-    discovery.verify_materials(plan, drain.source, self.engine.inspect(plan["source"]), plan["source"])
+    outgoing = self.engine.inspect(plan["source"])
+    if not self.forward and "ontopia" in plan["rowModel"]:
+        from semantic_t2_install_books import retire_weekly
+        need(outgoing["Id"] == plan["source"], ROW_DRIFT)
+        retire_weekly(outgoing, plan["rowModel"]["ontopia"], need)
+    discovery.verify_materials(plan, drain.source, outgoing, plan["source"])
     drain.outgoing()
     # Draining may outlive the queue snapshot, installed evidence or source epoch.
     permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))

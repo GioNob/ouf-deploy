@@ -168,7 +168,7 @@ def prepare(cfg, commit):
         target.chmod(0o550)
     sync_dir(target)
     sync_dir(root)
-    return {"snapshotDirectory": str(Path(cfg.get("containerRoot", root)) / target.name), "manifestSha256": pin}
+    return {"enabled": True, "snapshotDirectory": str(Path(cfg.get("containerRoot", root)) / target.name), "manifestSha256": pin}
 
 
 def terms(directory):
@@ -266,7 +266,7 @@ class Site:
                 if operation in ("stop", "stage", "start") and self.pending.exists():
                     # A surviving book shares this open file description. Leave
                     # recovery to a fresh owner after all holders have exited.
-                    print("ONTOPIA_INCIDENT " + operation + " timeout_pending", flush=True)
+                    incident(self, ValueError("timeout_pending"))
                     raise SystemExit(75) from None
                 raise
         return parse(run(argv, self.cfg["operationSeconds"], encode(payload)))
@@ -419,6 +419,7 @@ END $quiet$;
         if state == "restored":
             return self.finish(txn, "returned")
         if state != "returning":
+            txn["drainObserved"] = state in ("drained", "stopped", "installed", "started", "verified")
             self.move(txn, "returning")
         if "generation" not in txn:
             # Detection and offline preparation cannot touch the live cohort.
@@ -452,11 +453,16 @@ END $quiet$;
             require(retiring or undo or n == 0 or not original)
             ref = retirement["decision"] if retiring else txn["returnDecision" if n else "decision"]
             proof = self.freeze(row, ref) if row["state"] == "ACTIVE" else self.frozen(row, ref)
+            txn["drainObserved"] = True
+            atomic(self.pending, encode(txn))
             self.replace(txn, proof, True)
         self.move(txn, "restored")
         self.finish(txn, "returned")
 
     def finish(self, txn, outcome):
+        # Persist the scheduling fence before retiring the recovery journal.
+        if outcome == "returned" and txn.get("drainObserved"):
+            atomic(self.state / "returned.json", encode(int(time.time())))
         os.replace(self.pending, self.state / (txn["id"] + "." + outcome))
         sync_dir(self.state)
 
@@ -510,14 +516,19 @@ END $quiet$;
     def prepare_update(self, token, raw, old, directory, installed, commit):
         self.phase = "preflight"
         self.preflight()
+        self.phase = "usage"
+        usage = retry(lambda: self.call("usage"))
+        unsupported = self.state / "unsupported.json"
+        if usage == {"schemaUnsupported": True}:
+            raise ValueError("schema_unsupported")
+        unsupported.unlink(missing_ok=True)
         self.phase = "verify_source"
         verify(self.cfg, directory, old["manifestSha256"])
         self.phase = "build_and_verify"
         new = prepare(self.cfg, commit)
         mirror_binding(new, require)
         self.phase = "impact"
-        report = impact(terms(directory), terms(local_snapshot(self.cfg, new)),
-                        retry(lambda: self.call("usage")))
+        report = impact(terms(directory), terms(local_snapshot(self.cfg, new)), usage)
         atomic(self.state / (token + ".impact.json"), encode(dict(report, before=installed, after=commit,
                                                                  old=old["manifestSha256"], new=new["manifestSha256"])))
         self.phase = "plan"
@@ -596,8 +607,6 @@ def check(site):
         retry(site.recover)
         if not current.exists():  # Transaction from an earlier release.
             return "recovered"
-    if "discoveryTokenFile" in site.cfg:
-        site.bootstrap()
     if current.exists():
         proof = parse(current.read_bytes())
         installed = (state / (proof["id"] + ".installed")).exists()
@@ -610,12 +619,17 @@ def check(site):
             if previous.exists():
                 acknowledge(site, parse(previous.read_bytes()))
                 return "idle"
-        elif success.exists() and time.time() < parse(success.read_bytes()) + plan["intervalSeconds"]:
-            return "idle"
+        else:
+            anchors = (success, state / "returned.json")
+            if any(p.exists() and time.time() < parse(p.read_bytes()) + plan["intervalSeconds"]
+                   for p in anchors):
+                return "idle"
         proof = dict(plan, id=request or uuid.uuid4().hex, startedAt=int(time.time()))
         atomic(current, encode(proof))
         try:
             from ontopia_site import snapshot_mount
+            if "discoveryTokenFile" in site.cfg:
+                site.bootstrap()
             site.initialize_profile()
             snapshot_mount(site.cfg)
             outcome = site.update(proof["id"])
@@ -624,6 +638,7 @@ def check(site):
             if site.pending.exists():
                 raise SystemExit(75) from None
             outcome = "skipped"
+            proof = parse(current.read_bytes())
     proof.update(outcome=outcome, finishedAt=proof.get("finishedAt", int(time.time())))
     atomic(current, encode(proof))
     if outcome in ("installed", "unchanged"):
@@ -636,6 +651,17 @@ def check(site):
 
 def incident(site, error):
     reason = str(error) if type(error) is ValueError and re.fullmatch("[a-z_]+", str(error)) else type(error).__name__
+    current = site.state / "checking.json"
+    if current.exists():
+        proof = parse(current.read_bytes())
+        if proof.get("incident"):
+            return
+        atomic(current, encode(dict(proof, incident=reason)))
+    if reason == "schema_unsupported":
+        marker = site.state / "unsupported.json"
+        if marker.exists():
+            return
+        atomic(marker, encode({"reason": reason}))
     print("ONTOPIA_INCIDENT " + site.phase + " " + reason, flush=True)
 
 

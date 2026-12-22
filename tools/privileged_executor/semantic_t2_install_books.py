@@ -79,7 +79,8 @@ SOURCE_POLICY = "OUF_SEM_DISCOVERY_SOURCE_POLICY"
 
 
 def mirror_binding(value, check):
-    check(type(value) is dict and value.keys() == {"snapshotDirectory", "manifestSha256"}, ROW_DRIFT)
+    check(type(value) is dict and value.keys() == {"enabled", "snapshotDirectory", "manifestSha256"}
+          and value["enabled"] is True, ROW_DRIFT)
     path, pin = value["snapshotDirectory"], value["manifestSha256"]
     check(type(path) is str and path.startswith("/") and not path.startswith("//") and path != "/"
           and str(PurePosixPath(path)) == path and ".." not in PurePosixPath(path).parts
@@ -280,6 +281,34 @@ def check_row_channel(key, value, mounts, check):
 
 # Stable R3 entry. The initial values remain the defaults until the first switch.
 WEEKLY_FILES = ("oufweeklydirectory", "oufweeklypin")
+DIRECT = tuple("ouf.semantic.providers.ontopia-mirror." + suffix
+               for suffix in ("snapshot-directory", "manifest-sha256"))
+
+
+def retire_weekly(doc, mirror, check):
+    """Undo only the signed literal bootstrap, including a torn unlink."""
+    env = dict(item.split("=", 1) for item in doc["Config"]["Env"])
+    if "SPRING_CONFIG_IMPORT" not in env:
+        return
+    tree = channel_source(env["SPRING_CONFIG_IMPORT"], True, doc["Mounts"], check)
+    values = mirror["snapshotDirectory"], mirror["manifestSha256"]
+    if tuple(env.get(k) for k in MIRROR_KEYS) != ("true", *values):
+        return
+    paths = []
+    for key, value in zip(DIRECT, values):
+        path = tree / key
+        check(not path.is_symlink(), ROW_DRIFT)
+        if path.exists():
+            check(row_bytes(path, check, private=False) == value.encode(), ROW_DRIFT)
+            paths.append(path)
+    for path in paths:
+        path.unlink()
+    if paths and os.name == "posix":
+        fd = os.open(tree, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def weekly_values(mirror):
@@ -299,7 +328,7 @@ def row_environment(env, check, *, origin=None, mirror=None):
         if origin and any(v.startswith("SPRING_CONFIG_IMPORT=") for v in env):
             tree = channel_source(next(v.split("=", 1)[1] for v in env if v.startswith("SPRING_CONFIG_IMPORT=")),
                                   True, origin["Mounts"], check)
-            check(not any((tree / key).exists() for key in WEEKLY_FILES)
+            check(not any((tree / key).exists() for key in (*WEEKLY_FILES, *DIRECT))
                   and not any(v.partition("=")[0].lower() in WEEKLY_FILES for v in env), ROW_DRIFT)
             values = weekly_values(mirror)
         changes.update(zip(MIRROR_KEYS, ("true", *values)))

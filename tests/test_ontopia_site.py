@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/privileged_e
 import ontopia_site as a
 import semantic_t2_install_books as books
 
-OLD = dict(snapshotDirectory="/snap/old", manifestSha256="a"*64)
-NEW = dict(snapshotDirectory="/snap/new", manifestSha256="b"*64)
+OLD = dict(enabled=True, snapshotDirectory="/snap/old", manifestSha256="a"*64)
+NEW = dict(enabled=True, snapshotDirectory="/snap/new", manifestSha256="b"*64)
 
 
 def test_usage_readonly_one_snapshot():
@@ -99,7 +99,7 @@ def cohort(tmp_path, monkeypatch):
         return {"pid": 123}
     c.process = process
     c.engine = SimpleNamespace(inspect=lambda cid: c.doc)
-    c.providers = lambda: [{"providerId": "ONTOPIA_MIRROR", "enabled": True}]
+    c.search = lambda pin: a.require(pin == NEW["manifestSha256"])
     c.ready = lambda *args: process("APPLICATION_RUNNING")
     c.check_verified = lambda *args: True
     def journal(path, **kw):
@@ -246,14 +246,6 @@ def test_literal_binding(tmp_path):
     assert a.literal(doc, OLD)
 
 
-def test_live_provider_required(cohort):
-    cohort.frame.update(state="ACTIVE", databaseConfigurationDigest="t")
-    for rows in ([], [dict(providerId="ONTOPIA_MIRROR", enabled=False)]):
-        cohort.providers = lambda: rows
-        with pytest.raises(ValueError, match="discovery"):
-            cohort.probe()
-
-
 def test_stop_claim_before_effect(cohort, monkeypatch):
     c = cohort
     path = c.site.state / "txn-3-stop"
@@ -290,29 +282,117 @@ def test_signal_claim_retires_gate(cohort, monkeypatch):
     assert c.start() == {"retireGate": True}
 
 
+
 def test_live_request(cohort, monkeypatch):
     import vertical_mock_admin
     c = cohort
-    del c.providers
-    c.site.cfg = {"discoveryTokenFile":"fixture"}
+    del c.search
+    c.site.cfg = {"discoveryTokenFile":"fixture", "operationSeconds": 10}
     c.profile["ipv4"] = "127.0.0.1"
     c.cfg["readinessPort"] = 8080
     c.frame.update(state="ACTIVE", databaseConfigurationDigest="t")
     monkeypatch.setattr(vertical_mock_admin, "read_token", lambda cfg: "fixture")
-    provider = dict(providerId="ONTOPIA_MIRROR", enabled=True, manifestSha256="a"*64)
+    monkeypatch.setattr(a.w.time, "sleep", lambda _: None)
+    rid = str(a.w.uuid.uuid4())
+    job = dict(requestId=rid, state="PENDING")
     requests = []
-    response = SimpleNamespace(status=200, read=lambda limit: a.w.encode(dict(providers=[provider])))
-    conn = SimpleNamespace(request=lambda method, path, headers: requests.append((method,path)),
-                           getresponse=lambda: response, close=lambda: None)
+    def request(method, path, headers, body=None):
+        requests.append((method,path))
+        if method == "POST":
+            data = a.w.parse(body)
+            assert data["requestedArtifactType"] == "CLASS" and data["intent"] == "comune"
+    def response():
+        result = dict(job, state="PENDING") if requests[-1][0] == "POST" else job
+        if requests[-1][1].endswith("/providers"):
+            result = dict(providers=[dict(providerId="ONTOPIA_MIRROR", enabled=True)])
+        return SimpleNamespace(status=200, read=lambda limit: a.w.encode(result))
+    conn = SimpleNamespace(request=request, getresponse=response, close=lambda: None)
     monkeypatch.setattr(a.http.client, "HTTPConnection", lambda *args, **kw: conn)
+    rows = []
+    def sql(query):
+        assert rid in query and "ontology_rdf" in query and "ONTOPIA_MIRROR" in query
+        return rows
+    c.site.psql = sql
+    job.update(state="FAILED")
     with pytest.raises(ValueError, match="discovery"):
         c.probe()
-    provider["manifestSha256"] = NEW["manifestSha256"]
+    job.update(state="SUCCEEDED")
+    for rows in ([], [OLD["manifestSha256"]], [None], [OLD["manifestSha256"], NEW["manifestSha256"]]):
+        with pytest.raises(ValueError, match="discovery"):
+            c.probe()
+    rows = [NEW["manifestSha256"]]
     assert c.probe()["discovery"]
-    response.status = 503
+    base = "/api/semantic/v1/discovery-requests"
+    assert requests == [("POST", base), ("GET", base+"/"+rid)]*6
+    response = SimpleNamespace(status=503, read=lambda limit: b"{}")
+    conn.getresponse = lambda: response
     with pytest.raises(ValueError, match="discovery"):
         c.probe()
-    assert requests == [("GET", "/api/semantic/v1/discovery-requests/providers")]*3
+
+
+def test_binding_contract():
+    books.mirror_binding(OLD, a.require)
+    for bad in (dict(OLD, enabled=False), dict(OLD, enabled=1), {k:v for k,v in OLD.items() if k!="enabled"}):
+        with pytest.raises(ValueError):
+            books.mirror_binding(bad, a.require)
+
+
+def test_return_materials(tmp_path, monkeypatch):
+    env = ["SPRING_CONFIG_IMPORT=configtree:/cfg/"]
+    doc = dict(Config=dict(Env=env), Mounts=[dict(Type="bind", RW=False, Source=str(tmp_path), Destination="/cfg")])
+    live = dict(doc, Id="cid", Config=dict(Env=env+[k+"="+v for k,v in zip(books.MIRROR_KEYS, ("true", *a.values(OLD)))]))
+    monkeypatch.setattr(books, "row_bytes", lambda p,*args,**kw: p.read_bytes())
+    for name,value in zip(a.DIRECT,a.values(OLD)):
+        (tmp_path/name).write_text(value)
+    with pytest.raises(ValueError):
+        books.row_environment(env, a.require, origin=doc, mirror=OLD)
+    a.drain.check_inputs({}, env, doc["Mounts"])
+    (tmp_path/a.DIRECT[1]).write_text("foreign")
+    with pytest.raises(ValueError):
+        books.retire_weekly(live, OLD, a.require)
+    assert (tmp_path/a.DIRECT[0]).exists()
+    (tmp_path/a.DIRECT[1]).write_text(OLD["manifestSha256"])
+    # Exercise the governed ordering, with a crash after one unlink.
+    (tmp_path/a.DIRECT[0]).unlink()
+    plan = dict(source="cid", old="old", sequence=50, rowModel=dict(ontopia=OLD))
+    owner = SimpleNamespace(forward=False, engine=SimpleNamespace(inspect=lambda cid: live))
+    monkeypatch.setattr(a.pipeline, "check_row_transition", lambda *args: None)
+    monkeypatch.setattr(a.pipeline, "verify_row_request", lambda *args: None)
+    monkeypatch.setattr(a.drain, "Drain", lambda *args: SimpleNamespace(source="target"))
+    class Checked(Exception):
+        pass
+    def verify(plan, side, outgoing, cid):
+        assert side == "target" and outgoing == live and cid == "cid"
+        assert not list(tmp_path.iterdir())
+        raise Checked
+    monkeypatch.setattr(a.drain, "verify_materials", verify)
+    for _ in range(2):
+        with pytest.raises(Checked):
+            a.pipeline.drain_before_stop(owner, plan, 49, {})
+    books.row_environment(env, a.require, origin=doc, mirror=OLD)
+
+
+@pytest.mark.parametrize("roles", [(False,False),(True,False),(False,True),(True,True)])
+def test_partial_return(cohort, monkeypatch, roles):
+    c = cohort
+    c.frame.update(state="ACTIVE", generation=5, databaseConfigurationDigest="s")
+    c.binding, c.kind = OLD, "GATE_WAITING"
+    c.verify = lambda: dict(configurationDigest="s")
+    monkeypatch.setattr(a,"read",lambda path: dict(state="WAITING") if path=="status" else dict(pid=123))
+    def closed(sup):
+        if any(roles):
+            raise a.pipeline.Held("QUIESCENCE_REQUIRED")
+    c.closed = closed
+    c.fresh_book = lambda op: None
+    c.books = SimpleNamespace(call=lambda *args: dict(observation=dict(authorization=dict(sequence=49))))
+    c.apply_book = lambda *args: setattr(c,"kind","APPLICATION_RUNNING")
+    assert c.start() == ({"retireGate":True} if any(roles) else {"started":True})
+
+
+def test_usage_missing_schema():
+    assert "to_regclass" in a.USAGE and "schemaUnsupported" in a.USAGE
+    result = {"schemaUnsupported":True}
+    assert a.execute({}, SimpleNamespace(psql=lambda sql: result), "usage", None) == result
 
 
 def test_restarted_gate_is_never_signalled(cohort, monkeypatch):

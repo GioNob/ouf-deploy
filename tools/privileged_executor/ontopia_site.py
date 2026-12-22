@@ -1,4 +1,5 @@
 """Private A2 subprocess. All operations inherit the weekly service's flock."""
+from enum import Enum, auto
 import http.client
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import pipeline
 import runbooks
 import semantic
 import semantic_discovery_drain as drain
-from semantic_t2_install_books import (MIRROR_KEYS, WEEKLY_FILES, channel_source,
+from semantic_t2_install_books import (DIRECT, MIRROR_KEYS, WEEKLY_FILES, channel_source,
                                        mirror_binding, row_bytes, weekly_values)
 from store import Journal, read, save
 from ontopia_weekly import require
@@ -19,8 +20,13 @@ from ontopia_weekly import require
 
 # One MVCC snapshot. Only the reference columns of the published revisions and
 # the D-158 candidate are projected. Never expand a map of source values.
-USAGE = """
+USAGE = r"""
 BEGIN READ ONLY;
+SELECT bool_and(to_regclass('ouf_sem.' || name) IS NOT NULL) AS supported
+FROM unnest(ARRAY['semantic_publication_set','semantic_publication_member','artifact_revision',
+ 'revision_adoption','immutable_semantic_snapshot','external_semantic_origin','semantic_dependency',
+ 'codelist_receipt','codelist_page']) AS tables(name) \gset
+\if :supported
 WITH published AS (
  SELECT m.semantic_id AS id, m.publication_set_id AS release, m.revision_id,
         r.definition_json AS definition
@@ -64,6 +70,9 @@ WITH published AS (
 SELECT json_build_object('complete',true,
  'publications',coalesce((SELECT json_agg(p ORDER BY id,release) FROM publications p),'[]'),
  'rules',coalesce((SELECT json_agg(r ORDER BY id,release) FROM rules r),'[]'));
+\else
+SELECT json_build_object('schemaUnsupported',true);
+\endif
 COMMIT;
 """
 
@@ -78,10 +87,6 @@ def snapshot_mount(cfg, doc=None):
     local = Path(mount["Source"]) / root.relative_to(mount["Destination"])
     require(local.is_absolute() and local.resolve(strict=True) == local and local.is_dir(), "snapshot_mount")
     cfg.update(containerRoot=str(root), snapshotRoot=str(local))
-
-
-DIRECT = tuple("ouf.semantic.providers.ontopia-mirror." + suffix
-               for suffix in ("snapshot-directory", "manifest-sha256"))
 
 
 def literal(doc, initial):
@@ -149,6 +154,12 @@ def measure(policy, version, doc, candidate=None):
     return result
 
 
+class GateState(Enum):
+    CLOSED = auto()
+    ACTIVE = auto()
+    RETIRE = auto()
+
+
 class Cohort(pipeline.Cutover):
     """Reuse the installed head and the same gated CID. Never issue a new claim for a lost reply."""
     def __init__(self, policy, site):
@@ -186,19 +197,49 @@ class Cohort(pipeline.Cutover):
     def process(self, kind):
         return self.engine.process(self.cid, self.profile, kind)
 
-    def providers(self):
+    def discovery_request(self, suffix="", payload=None):
         from vertical_mock_admin import read_token
         token = read_token({"admin": {"tokenFile": self.site.cfg["discoveryTokenFile"]}})
         conn = http.client.HTTPConnection(self.profile["ipv4"], self.cfg["readinessPort"], timeout=5)
         try:
-            conn.request("GET", "/api/semantic/v1/discovery-requests/providers",
-                         headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+            conn.request("POST" if payload else "GET", "/api/semantic/v1/discovery-requests" + suffix,
+                         body=w.encode(payload) if payload else None,
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/json",
+                                  "Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(65537)
             require(response.status == 200 and len(raw) <= 65536, "discovery")
-            return w.parse(raw)["providers"]
+            return w.parse(raw)
         finally:
             conn.close()
+
+    def search(self, pin):
+        job = self.discovery_request(payload=dict(requestedArtifactType="CLASS", intent="comune",
+                                     preferredLanguages=["it"], idempotencyKey=str(w.uuid.uuid4())))
+        rid = job.get("requestId")
+        require(w.valid_request(rid), "discovery")
+        deadline = w.time.monotonic() + self.site.cfg["operationSeconds"]
+        while job.get("state") in ("PENDING", "RUNNING"):
+            require(job.get("recoveryState") not in ("BLOCKED", "PAUSED_EXHAUSTED", "CANCELLED"), "discovery")
+            require(w.time.monotonic() < deadline, "discovery_timeout")
+            w.time.sleep(1)
+            job = self.discovery_request("/" + rid)
+            require(job.get("requestId") == rid, "discovery")
+        require(job.get("state") == "SUCCEEDED", "discovery")
+        # The HTTP projection omits provenance. V17 retains the provider's
+        # N-Triples companion. Match the subject as well as the predicate.
+        pins = self.site.psql(f"""
+SELECT coalesce(json_agg(DISTINCT CASE WHEN provider_id='ONTOPIA_MIRROR'
+ AND artifact_type='CLASS' THEN (
+   SELECT substring(line FROM '"([0-9a-f]{{64}})" [.]$')
+   FROM unnest(string_to_array(convert_from(ontology_rdf,'UTF8'),chr(10))) AS triples(line)
+   WHERE starts_with(line, '<' || source_location ||
+     '> <https://w3id.org/ouf/semantic/provenance#manifestSha256> "')
+ ) END),'[]')
+FROM ouf_sem.discovery_candidate
+WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
+""")
+        require(pins == [pin], "discovery")
 
     keys = WEEKLY_FILES
 
@@ -220,11 +261,7 @@ class Cohort(pipeline.Cutover):
         require(result["configurationDigest"] == self.frame["databaseConfigurationDigest"])
         self.ready(self.cid, self.profile, generation)
         self.check_verified(self.sup, self.profile, self.cid, self.version)
-        mirrors = [r for r in self.providers() if r["providerId"] == "ONTOPIA_MIRROR"]
-        require(len(mirrors) == 1 and mirrors[0]["enabled"] is True and
-                ("manifestSha256" not in mirrors[0] or
-                 mirrors[0]["manifestSha256"] == result["manifestSha256"]),
-                "discovery")
+        self.search(result["manifestSha256"])
         self.guard()
         require(generation == self.process("APPLICATION_RUNNING"), "process_drift")
         return dict(result, discovery=True)
@@ -331,6 +368,18 @@ class Cohort(pipeline.Cutover):
         save(gate, generation, replace=True)
         return dict(result, workersStopped=True)
 
+    def gate_state(self, staged):
+        if read(self.sup["statusPath"])["state"] == "ACTIVE":
+            return GateState.ACTIVE
+        try:
+            self.closed(self.sup)
+            if self.process("GATE_WAITING") == staged:
+                return GateState.CLOSED
+        except pipeline.Held:
+            # Partial R3 startup or a consumed gate requires a new stop book.
+            pass
+        return GateState.RETIRE
+
     def start(self):
         state = self.engine.inspect(self.cid)["State"]
         if not state["Running"]:
@@ -339,10 +388,10 @@ class Cohort(pipeline.Cutover):
         require(self.verify()["configurationDigest"] == self.frame["databaseConfigurationDigest"])
         gate = self.site.state / (self.txn["id"] + "-" + str(self.frame["generation"] - 1) + "-stage")
         staged = read(gate / self.binding["manifestSha256"])
-        if read(self.sup["statusPath"])["state"] != "ACTIVE":
-            self.closed(self.sup)
-            if self.process("GATE_WAITING") != staged:
-                return {"retireGate": True}
+        gate_state = self.gate_state(staged)
+        if gate_state is GateState.RETIRE:
+            return {"retireGate": True}
+        if gate_state is GateState.CLOSED:
             self.fresh_book("start")
             proposal = self.books.call("start", self.version)
             require(proposal["observation"]["authorization"]["sequence"] == self.version)
@@ -394,6 +443,8 @@ def execute(policy, site, op, payload):
         return schedule(Path(site.cfg["scheduleFile"]), payload)
     if op == "usage":
         result = site.psql(USAGE)
+        if result == {"schemaUnsupported": True}:
+            return result
         w.impact({}, {}, result)
         for rule in result["rules"]:
             require(all(w.urlsplit(uri).scheme for uri in rule["uris"]), "rule_uri")

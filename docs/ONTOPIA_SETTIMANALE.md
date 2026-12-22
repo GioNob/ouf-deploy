@@ -16,13 +16,56 @@ run. Il runner del sito non esegue checkout e non riceve credenziali A2.
 Solo il timer del sito pianifica i controlli. Il workflow accetta esclusivamente
 `workflow_dispatch` per verificare manualmente la scadenza senza forzarla.
 
+## Prerequisiti del sito
+
+* R3 deve avere completato B, con autorizzazione della versione corrente,
+  entrambi i ruoli attivi, ingresso verificato e Semantic in esecuzione sul
+  CID con gate. Servono `semantic.rowModel` con `enabled`, `remoteEnabled`
+  e `v2Enabled` tutti veri, worker discovery in funzione, policy
+  `MIRROR_THEN_NATIONAL`, `semantic.discoveryDrain` qualificato con jar
+  D-144 della release e frame V33 ACTIVE. `semantic.ontopia` ha esattamente
+  `enabled` (booleano true), `snapshotDirectory` (percorso assoluto nel
+  container) e `manifestSha256` (64 cifre esadecimali minuscole, diverso da
+  zero). Usare lo stesso contratto nella qualifica firmata e in `active.json`.
+* Montare in Semantic con bind **in sola lettura la directory padre** delle
+  copie, senza montaggi figli. Sul nodo root deve potervi creare directory
+  sorelle. L'utente 10001 deve poter attraversare il percorso e leggere
+  `manifest.json` e `resources.json`. Il jar dell'immagine deve includere
+  builder e ricerca. Verificare che Git del nodo funzioni nel container JRE.
+* Importare un solo `SPRING_CONFIG_IMPORT=configtree:/percorso/`, separato
+  dalle copie, con bind in sola lettura per Semantic e scrittura per root
+  sul nodo. Riservare i quattro nomi descritti sotto. Nessuna proprietà
+  concorrente via JVM, ambiente o file.
+* Nessun componente crea oggi `/opt/ouf-a2/semantic-discovery.token`.
+  Registrare un client tecnico dedicato con audience Semantic e permesso
+  `ouf.semantic.discovery`. Estendere al client il produttore
+  dei token tecnici (task 147, `tools/service_tokens` sul relativo ramo).
+  Usare `client_credentials` su HTTPS con verifica CA, segreto in custodia,
+  controllo di issuer, audience, scope e scadenza, rinnovo automatico
+  anticipato con ripresa systemd e sostituzione atomica del bearer grezzo
+  root:root 0600. A2 rilegge il file a ogni chiamata. Qualificare sul sito
+  il percorso HTTP interno verso IP e porta della readiness, compresi
+  autenticazione e risoluzione dell'attore.
+* L'utente PostgreSQL A2 deve poter leggere in `ouf_sem` le relazioni
+  richieste da `usage`. V1 introduce `semantic_publication_set`,
+  `semantic_publication_member`, `artifact_revision`, `semantic_dependency`,
+  `immutable_semantic_snapshot` ed `external_semantic_origin`. V13 aggiunge
+  `revision_adoption`. V41 aggiunge `codelist_receipt` e `codelist_page`
+  (D-158). **V41 è il minimo per l'analisi completa.** La sonda legge anche
+  `discovery_candidate.ontology_rdf` da V17. Il solo drain V33 non basta.
+  `usage` controlla ogni tabella con `to_regclass` prima della query.
+  Se ne manca una restituisce `{"schemaUnsupported":true}` e
+  interrompe il cambio prima dello svuotamento. `schema_unsupported` viene
+  segnalato una volta finché una lettura valida rimuove `unsupported.json`.
+
 ## Cadenza e prenotazione
 
 Il timer del sito usa `OnCalendar=hourly` e `Persistent=true`. Sotto lock
 A2 riprende prima eventuali operazioni interrotte. A ogni giro ordinario
 legge `schedule`. Una richiesta in attesa ha precedenza sulla scadenza.
-Senza richiesta, parte al primo giro senza successi precedenti oppure
-quando è trascorso l'intervallo dall'ultimo successo. Prima della scadenza
+Senza richiesta si prende la data più recente fra l'ultimo successo e
+l'ultimo ritorno dopo uno svuotamento. Se mancano entrambi si parte subito,
+altrimenti si attende un intervallo da quella data. Prima della scadenza
 esce in silenzio senza scritture, accessi a Docker o a GitHub.
 Un lock occupato rinvia il controllo al giro successivo.
 
@@ -70,8 +113,8 @@ R3 firma anche l'ambiente Docker. Per una nuova attivazione B con
 Spring alle due chiavi riservate `oufweeklydirectory` e `oufweeklypin`,
 con i valori iniziali del profilo come default. La proiezione è soggetta
 ai normali hash di qualifica e alla firma della release. Dopo aver abilitato il timer, A2 accoda il servizio di
-recupero senza attendere il rilascio del lock. Il primo giro, prima della
-cadenza e senza dipendere da GitHub, verifica il processo e il frame.
+recupero senza attendere il rilascio del lock. Il primo giro ammesso dalla
+cadenza, senza dipendere da GitHub, verifica il processo e il frame.
 Se il CID usa i valori letterali esatti della firma, il servizio installa
 nel configtree le due proprietà Spring
 `ouf.semantic.providers.ontopia-mirror.snapshot-directory` e
@@ -85,17 +128,25 @@ si rileggono entrambe le proprietà e si verifica il processo prima di
 registrare il completamento. Serve il configtree importato in sola lettura
 da Semantic e scrivibile da root sul nodo, separato dalle copie del mirror.
 
-Il GET `/api/semantic/v1/discovery-requests/providers` usa lo stesso
-IP e porta della readiness A2 e il lettore di token privati dell'esecutore.
-Il binding locale previsto è `/opt/ouf-a2/semantic-discovery.token`, bearer
-root-only con grant `ouf.semantic.discovery`. A2 non emette credenziali.
-In assenza della credenziale la verifica iniziale fallisce prima di BEGIN.
-La risposta deve essere HTTP 200 con un solo ONTOPIA_MIRROR abilitato.
-L'API attuale non restituisce il pin. Si confrontano il manifesto,
-i materiali del processo, il digest del calcolatore e quello ACTIVE,
-ricontrollando la generazione del processo dopo il GET. Un eventuale
-manifestSha256 nella risposta deve coincidere. Restano da qualificare
-sul sito la credenziale, il trasporto e la precedenza Spring.
+Prima di BEGIN e dopo l'avvio, `probe` invia POST
+`/api/semantic/v1/discovery-requests` per `CLASS comune`, lingua `it`,
+con UUID di idempotenza nuovo. La ricerca crea un job reale e consuma il
+relativo budget. Segue con GET `/{requestId}` fino a `SUCCEEDED` entro
+`operationSeconds`. L'API HTTP dei candidati omette il pin. Per lo stesso
+UUID la sonda legge dal database la provenienza N-Triples del provider
+in `ontology_rdf`, con soggetto `source_location` e predicato
+`https://w3id.org/ouf/semantic/provenance#manifestSha256`. Serve almeno
+un candidato valido. Tutti i candidati non scaduti devono essere CLASS
+di ONTOPIA_MIRROR con il pin richiesto. Rifiuto, elenco vuoto, fallback
+nazionale, pin assente o diverso fanno fallire la prova. Si ricontrollano
+frame e generazione del processo. Nessun candidato viene adottato.
+
+Nel ritorno governato B → A, sotto lock A2, prima del confronto con
+`targetMaterialsSha256` si verificano entrambi i file canonici rispetto
+ai valori letterali firmati e si rimuovono quelli presenti. Un'interruzione
+tra gli unlink è recuperabile. Valori estranei bloccano la rimozione.
+La successiva attivazione B respinge anche un solo residuo dei quattro
+file. Rimangono obbligatori i digest originali del ritorno governato.
 
 Il piano calcola D-144 con i due valori candidati nell'ambiente del solo
 calcolatore isolato. Si usa il jar della release T2 selezionata dalla testa
@@ -104,7 +155,7 @@ pubblicano le due chiavi con rename separati. Il journal consente il
 ritorno anche tra i due rename. Tornando alla versione iniziale si
 rimuovono solo le due chiavi gestite dopo averne controllato i contenuti.
 Lo stesso CID riparte dietro il gate. Stage misura i materiali anche
-tramite la radice del processo e controlla la ricerca sul mirror. Solo
+tramite la radice del processo ed esegue la ricerca isolata nel jar. Solo
 dopo ACTIVE, avvio R3 e verifica dell'ingresso si invia SIGUSR1 alla
 generazione osservata. Un timeout del figlio lascia il journal al timer
 con codice 75. Il recupero rilegge coorte, processo e frame senza
@@ -149,7 +200,11 @@ Un piano R3 fresco può avere un nuovo journal solo dopo aver osservato
 che manca l'effetto. I claim precedenti restano conservati. Con un claim
 di segnale e processo già applicativo si verifica la readiness. Con gate
 ancora in attesa si registra una decisione di ritiro, si svuota di nuovo
-e si prepara un altro PID. Un gate consumato non riceve un secondo segnale.
+e si prepara un altro PID. Con supervisore non ACTIVE si può partire solo da CLOSED, con
+entrambi i ruoli fermi e il PID atteso. In caso di avvio parziale o di
+gate cambiato, RETIRE restituisce `retireGate` al journal di ritorno
+che ripete stop governato, stage e attivazione. Da ACTIVE si verifica
+l'ingresso. Un gate consumato non riceve un secondo segnale.
 Alla ripresa da verified si ripete la prova applicativa prima della conferma.
 Gli esiti sono `<id>.returned` e `<id>.installed`. Proteggere anche
 le copie integrali `.old` e `.new` del profilo.
@@ -192,15 +247,18 @@ invariata o in caso di errore. La prova riporta `reason` (`scheduled` o
 `immediate`), `requestId`, `intervalSeconds`, inizio, fine ed esito. Lo stesso
 id collega impatto e journal. Solo `installed` e `unchanged` aggiornano
 `success.json` con l'ora di fine, anche per un controllo immediato.
-La cadenza configurata resta invariata. In caso di errore con scadenza
-già trascorsa si riprova al prossimo giro. Se manca la conferma di
+Il ritorno `restored` dopo uno svuotamento salva `returned.json` prima
+di archiviare il journal, anche per la migrazione. Il recupero ha sempre
+precedenza. Una nuova richiesta immediata resta ammessa. Il controllo
+conserva il primo incidente anche tra riprese. Un errore prima del drain
+consente un nuovo tentativo al giro successivo. Se manca la conferma di
 `ack`, il timer riusa la prova per lo stesso UUID senza ripetere il controllo.
 
 ## Copertura delle prove
 
 Le prove locali eseguono gli adattatori con Docker, systemd, R3 e database simulati. Restano
 da verificare sul sito la compatibilità del binario Git con la JRE,
-i mount, V33, il cambio della coorte e la consegna THS.
+i mount, V33, V41, la provenienza dei candidati, il cambio della coorte e la consegna THS.
 
 ```sh
 python -m pytest -q tests/test_ontopia_weekly.py tests/test_ontopia_site.py tests/test_semantic_discovery_drain_materials.py

@@ -20,7 +20,7 @@ def snapshot(directory, letter):
     raw = w.encode(dict(commit=letter * 40, formatVersion=1, artifactSha256=w.sha(artifact))) + b"\n"
     (directory / "manifest.json").write_bytes(raw)
     (directory / "resources.json").write_bytes(artifact)
-    return dict(snapshotDirectory=directory.as_posix(), manifestSha256=w.sha(raw))
+    return dict(enabled=True, snapshotDirectory=directory.as_posix(), manifestSha256=w.sha(raw))
 
 
 IDENTITY = b"true " + b"a"*64 + b" sha256:" + b"f"*64
@@ -407,7 +407,7 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
                      ["start", "--no-block", "ouf-ontopia-recovery.service"]]
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/ontopia-weekly.json").write_bytes(files[tmp_path / "lib/ontopia-weekly.json"][0])
-    binding = dict(snapshotDirectory="/snapshots/old", manifestSha256="a"*64)
+    binding = dict(enabled=True, snapshotDirectory="/snapshots/old", manifestSha256="a"*64)
     policy = dict(semantic=dict(ontopia=binding, discoveryDrain=dict(maxSeconds=30)),
                   originalProfile=dict(containerName="semantic"), socket="/docker.sock", semanticDatabase={})
     cfg = w.installed_config(tmp_path, policy, tmp_path)
@@ -566,3 +566,99 @@ def test_verified_rechecks_after_interruption(site, monkeypatch):
     assert site.row["generation"] == 9
     assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
     assert not list(site.state.glob("*.installed"))
+
+
+@pytest.mark.parametrize("migration", [False, True])
+def test_one_return_per_interval(site, monkeypatch, capsys, migration):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    now = [1000000]
+    monkeypatch.setattr(w.time,"time",lambda: now[0])
+    plan = dict(requestId=None,intervalSeconds=86400)
+    call = site.call
+    def fault(op, payload=None):
+        if op == "schedule":
+            return plan
+        if op == "ack":
+            plan["requestId"] = None
+            return {}
+        if op == "probe" and site.row["generation"] % 2 == 0:
+            raise OSError()
+        return call(op,payload)
+    site.call = fault
+    if migration:
+        site.cfg["discoveryTokenFile"]="fixture"
+        raw = site.profile.read_bytes()
+        site.bootstrap = lambda: site.install(w.uuid.uuid4().hex,raw,raw,site.old,site.old,
+                                              site.frame(),"1"*64,"1"*64,True)
+    assert w.check(site) == "skipped"
+    now[0] += 3600
+    assert w.check(site) == "idle"
+    assert site.events.count("stop") == 2 and not site.pending.exists()
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    plan["requestId"] = str(w.uuid.uuid4())
+    assert w.check(site) == "skipped"
+    assert site.events.count("stop") == 4
+    now[0] += 86400
+    assert w.check(site) == "skipped"
+    assert site.events.count("stop") == 6
+
+
+def test_usage_unsupported_once(site, monkeypatch, capsys):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    monkeypatch.setattr(w, "prepare", lambda *args: pytest.fail("build on unsupported schema"))
+    call = site.call
+    site.call = lambda op,payload=None: {"schemaUnsupported":True} if op=="usage" else call(op,payload)
+    assert w.check(site) == "skipped"
+    w.check(site)
+    output = capsys.readouterr().out
+    assert output.count("ONTOPIA_INCIDENT") == 1 and "schema_unsupported" in output
+    assert "stop" not in site.events
+
+
+@pytest.mark.parametrize("roles", [(False, False), (True, False), (False, True), (True, True)])
+def test_resume_partial_book_to_running(site, monkeypatch, roles):
+    import ontopia_site as a
+    from types import SimpleNamespace
+    call = site.call
+    running = list(roles)
+    c = object.__new__(a.Cohort)
+    c.site, c.binding, c.version, c.cid = site, site.old, 49, "cid"
+    c.frame, c.sup, c.profile = site.row, dict(statusPath="status"), {}
+    c.engine = SimpleNamespace(inspect=lambda cid: dict(State=dict(Running=True)))
+    c.verify = lambda: dict(configurationDigest="1"*64)
+    c.guard = lambda: None
+    c.check_verified = c.ready = lambda *args: True
+    c.fresh_book = lambda op: None
+    c.books = SimpleNamespace(call=lambda *args: dict(observation=dict(authorization=dict(sequence=49))))
+    c.process = lambda kind: {"pid": 42}
+    monkeypatch.setattr(a, "read", lambda path: dict(state="WAITING") if path == "status" else {"pid": 42})
+    def closed(sup):
+        if any(running):
+            raise a.pipeline.Held("partial")
+    def start(*args):
+        assert not any(running)
+        running[:] = [True, True]
+    c.closed, c.apply_book = closed, start
+    interrupted = False
+    def adapter(op, payload=None):
+        nonlocal interrupted
+        if op == "stage" and w.parse(site.profile.read_bytes())["ontopia"] == site.new:
+            raise OSError()
+        if op == "stop" and site.row["generation"] > 7:
+            running[:] = [False, False]
+        if op == "start":
+            if not interrupted:
+                interrupted = True
+                raise SystemExit()
+            c.txn = w.parse(site.pending.read_bytes())
+            return c.start()
+        return call(op, payload)
+    site.call = adapter
+    with pytest.raises(SystemExit):
+        site.update()
+    site.recover()
+    assert all(running) and not site.pending.exists()
+    assert site.row["generation"] == 8 + int(any(roles))
+    assert site.row["state"] == "ACTIVE" and site.events[-1] == "probe"
