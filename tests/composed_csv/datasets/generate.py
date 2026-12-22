@@ -162,10 +162,10 @@ def choices(domain, edge, layout):
                 plan["answer"] = "Uso il codice stabile al posto della coppia mutabile e riesamino tutti i collegamenti."
             else:
                 plan["answer"] = "La denominazione può cambiare. Mantengo il codice e riesamino la dipendenza segnalata."
-                field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
+                field = {"A": "cap", "B": "nome", "C": "intitolazione"}[domain]
                 if domain == "C":
                     # localita non ha una proprietà pubblicabile: una colonna inclusa non può dipendere da una esclusa.
-                    plan["answer"] = "Mantengo il codice. Tolgo gli spazi superflui dall'indirizzo, come richiesto."
+                    plan["answer"] = "Mantengo il codice. Tolgo gli spazi superflui dal nome, come richiesto."
                     correction = {"reader": "TEXT_NFC_TRIM_V1",
                                   "reason": "Togliere gli spazi ai bordi e uniformare i caratteri accentati."}
                 else:
@@ -248,10 +248,10 @@ def generate(root, seed, count=12):
             note = dict(section="IDENTITY", target="all",
                         comment="Usa il codice stabile del plesso e riesamina i collegamenti della vecchia chiave.")
         else:
-            field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
+            field = {"A": "cap", "B": "nome", "C": "intitolazione"}[domain]
             if edge:
                 field = dict(layout)[4]
-            comment = ("Togli gli spazi superflui dall'indirizzo." if domain == "C"
+            comment = ("Togli gli spazi superflui dal nome." if domain == "C"
                        else "Esplicita la dipendenza e confronta le identità.")
             note = dict(section="FIELD", target=field, comment=comment)
         (root / f"{stem}.human.json").write_bytes(json.dumps([note]).encode())
