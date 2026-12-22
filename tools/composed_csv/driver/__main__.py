@@ -28,6 +28,7 @@ def main():
     group.add_argument("--external", action="store_true")
     args = parser.parse_args()
     with args.report.open("x", encoding="utf-8") as output:
+        report = Report()
         result = {"mode": "external" if args.external else "registry"}
         try:
             cfg = config(args.config)
@@ -39,13 +40,17 @@ def main():
             with (args.registry.open("rb") if args.registry else nullcontext(sys.stdin.buffer.raw)) as reader:
                 decisions = Decisions(reader, sys.stdout.buffer if args.external else None)
                 oracle = parse((args.oracle or args.csv.with_suffix(".oracle.json")).read_bytes())
+                if isinstance(oracle, dict) and type(oracle.get("rows")) is int:
+                    result["rows"] = oracle["rows"]
                 steps = run(cfg, args.csv.name, raw, decisions, notes, oracle=oracle, outcome_file=args.outcome,
-                            opening=args.open, declared=tuple(args.declare))
+                            report=report, opening=args.open, declared=tuple(args.declare))
+        except KeyboardInterrupt:
+            report.finish("ERROR", "prova interrotta")
+            steps = report.steps
         except (OSError, ValueError, KeyError, TypeError, RecursionError, Divergence):
-            report = Report()
             report.finish("ERROR", "input o configurazione non validi")
             steps = report.steps
-        result["steps"] = steps
+        result.update(report.summary(), steps=steps)
         json.dump(result, output, ensure_ascii=False, indent=2)
         # --registry resta il copione riutilizzabile, anche se montato in sola lettura.
         with args.report.with_suffix(".mcp.jsonl").open("x", encoding="utf-8") as journal:

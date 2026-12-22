@@ -1,4 +1,5 @@
 """Verifiche indipendenti sui dati visibili, senza serializzare risposte private."""
+from contextlib import contextmanager
 import csv
 import io
 import re
@@ -25,6 +26,9 @@ CHECKS = (
 )
 
 
+PHASES = ("analisi", "revisione", "pubblicazione", "esecuzione", "UDP")
+
+
 class Report:
     def __init__(self):
         self.steps = [dict(step=i, expected=goal, observed=[], outcome="NON ESEGUITO",
@@ -36,15 +40,67 @@ class Report:
         for step, names in zip(self.steps, CHECKS, strict=True):
             step["checks"] = dict.fromkeys(names, "NON ESEGUITO")
         self.term_refs = {}
+        self.origin = time.monotonic()
+        self.end_ms = 0
+        self.phases = []
+        self.human_since = None
         self.start(1)
 
+    def now(self):
+        return round((time.monotonic() - self.origin) * 1000)
+
+    def close_interval(self):
+        self.end_ms = self.now()
+        self.current["elapsedMs"] = self.phase["elapsedMs"] = self.end_ms - self.started
+
+    @contextmanager
+    def human(self):
+        # Persona sintetica: finestra THS al netto di trasporto e retry.
+        self.human_since = self.now()
+        try:
+            yield
+        finally:
+            self.phase["humanWaitMs"] += self.now() - self.human_since
+            self.human_since = None
+
+    @contextmanager
+    def measure(self, key):
+        entry = self.current["exchanges"][-1]
+        start = self.now()
+        try:
+            yield
+        finally:
+            duration = self.now() - start
+            entry[key] = duration
+            self.phase[key] += duration
+            if self.human_since is not None:
+                self.human_since += duration
+            if key == "callMs":
+                self.phase["calls"] += 1
+
+    def sleep(self, seconds):
+        with self.measure("machineWaitMs"):
+            time.sleep(seconds)
+
+    def summary(self):
+        return dict(totalMs=self.end_ms, toleranceMs=0, phases=self.phases,
+                    humanWaitMode="syntheticTHS")
+
     def start(self, number):
+        if self.phases:
+            self.close_interval()
+            if self.human_since is not None:
+                self.phase["humanWaitMs"] += self.end_ms - self.human_since
+                self.human_since = self.end_ms
+        self.started = self.end_ms
         self.current = self.steps[number - 1]
-        self.started = time.monotonic()
+        self.phase = dict(name=PHASES[number - 1], elapsedMs=0, callMs=0, thsHttpMs=0,
+                          machineWaitMs=0, humanWaitMs=0, calls=0, polls=0)
+        self.phases.append(self.phase)
         self.exchange("input", "banco", "driver")
 
     def exchange(self, name, producer, consumer, rpc_id=None):
-        entry = dict(operation=name, producer=producer, consumer=consumer)
+        entry = dict(phase=self.phase["name"], operation=name, producer=producer, consumer=consumer)
         if rpc_id:
             entry["rpcId"] = rpc_id
             entry.update(action=None, reasonCode=None, revision=None)
@@ -52,6 +108,8 @@ class Report:
 
     def mcp_response(self, args, obs, step):
         entry = self.current["exchanges"][-1]
+        if step.get("action") == "POLL":
+            self.phase["polls"] += 1
         for key in ("action", "reasonCode"):
             value = step.get(key)
             if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", value):
@@ -134,7 +192,8 @@ class Report:
             checks[missing or next(reversed(checks))] = "FAIL"
         else:
             status = "PASS" if all(v == "PASS" for v in checks.values()) else "NON ESEGUITO IN PARTE"
-        self.current.update(outcome=status, elapsedMs=int(1000 * (time.monotonic() - self.started)))
+        self.current["outcome"] = status
+        self.close_interval()
         if failure:
             self.current["firstDivergence"] = dict(self.current["exchanges"][-1], reason=failure)
 
