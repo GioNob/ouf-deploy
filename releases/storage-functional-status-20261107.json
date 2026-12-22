@@ -21,13 +21,29 @@
     "pending": ["review", "a2JointSourceReference", "sitePreflight46"]
   },
   "semanticT2D141": {
-    "dateLocal": "2026-12-14",
+    "dateLocal": "2026-12-15",
     "status": "OFFLINE_ONLY",
     "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md",
     "extends": "semanticT2D140",
     "requiredSchema": "V33__discovery_frame.sql",
     "roles": ["forward-A", "return-A-to-85", "forward-B", "return-B-to-A"],
     "requiredTimeout": "semantic.discoveryDrain.maxSeconds",
+    "decision": "D-144",
+    "statusSource": "ouf_sem.discovery_drain_status",
+    "calculator": "tools/semantic_discovery_digest/DiscoveryDigest.java",
+    "digestEvidence": ["databaseConfigurationDigest", "localConfigurationDigest", "materialsSha256"],
+    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "postUsr1Env", "entrypoint", "cmd", "user", "workingDir", "allMounts", "recursiveNamesTypeModeUidGid", "configurationAndUnclassifiedBytes"],
+    "inputPolicy": "ouf.discovery.materials.v5",
+    "materialObservation": {
+      "initialConsecutiveMatches": 2,
+      "expectedDigestMatches": 1,
+      "withoutDeadline": {"maxPasses": 9, "pauseMs": 250, "maxWaitMs": 2000},
+      "gate": {"sharedIngressDeadline": true, "retryPauseMs": 25, "checkProcessRoot": true},
+      "finalValidation": "eachView"
+    },
+    "placeholderPolicy": "ouf.discovery.placeholders.v3",
+    "materialChecks": "tests/test_semantic_discovery_drain_materials.py",
+    "calculatorFrameCheck": "inspectBeforeStart",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
     "quietConfirmation": {
       "owner": "A2",
@@ -38,12 +54,12 @@
       "offlineSequences": [45, 46, 47]
     },
     "drainResume": {
-      "scope": ["siteSha256", "role", "generation", "configurationDigest", "decision"],
+      "scope": ["siteSha256", "role", "generation", "databaseConfigurationDigest", "localConfigurationDigest", "deadlineUs", "decision"],
       "states": ["NOT_STARTED", "BEGUN", "DRAIN_FAILED", "DRAINED", "STOPPED"],
       "events": ["BEGIN", "URGENT"]
     },
     "legacyTarget": "LEGACY",
-    "pending": ["drainIntegration", "urgentReturnIntegration", "D-080-A", "D-080-B", "review", "D-072"]
+    "pending": ["drainIntegration", "urgentReturnIntegration", "D-080-A", "D-080-B", "siteMaterials", "kit46", "review", "D-072"]
   },
   "semanticT2D140": {
     "dateLocal": "2026-12-14",
