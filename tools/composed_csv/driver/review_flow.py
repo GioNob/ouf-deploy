@@ -444,7 +444,10 @@ class Flow:
             self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck,
             self.again or self.pending_plan)
         self.again = self.pending_plan = None
-        optional = self.next_search(searches, refused=not plans, reason=reason)
+        # Se MCP accetta il piano con la nota ancora aperta, il significato resta quello:
+        # le segnalazioni del driver riguardano chiave, lettore e dipendenze.
+        optional = None if plans and reason == "CSV_REVIEW_COLUMNS" else self.next_search(
+            searches, refused=not plans, reason=reason)
         if optional:
             return self.search(optional)
         self.adapt_groups()
