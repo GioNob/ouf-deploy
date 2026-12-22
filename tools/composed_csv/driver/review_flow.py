@@ -39,9 +39,9 @@ class Flow:
         self.revision = self.version = 0
         self.model_revision = None
         self.awaiting_draft_page = False
-        self.sequence = Sequence.ANALYSIS
         self.analysis_revision = None
         self.terms = False
+        self.terms_read = None
         self.terms_revision = None
         self.link_attempts, self.link_roots = set(), {}
         self.link_pages, self.link_offset = [], 0
@@ -82,26 +82,45 @@ class Flow:
         require(type(value) is int and (previous is None or value >= previous)
                 and (not pinned or value == previous), "osservazione di altra revisione")
         setattr(self, sequence.value, value)
-        self.sequence = sequence
 
-    def read_sequence(self, view):
-        # TERMS usa il trasporto ROW_MODEL ma appartiene alla bozza.
-        if view == "ROW_MODEL" and self.terms:
+    @staticmethod
+    def read_sequence(view):
+        if view in ("TABLE_DRAFT", "TABLE_DETAIL"):
             return Sequence.TABLE_DRAFT
-        return Sequence.__members__.get(view, Sequence.ANALYSIS)
-
-    def observation_sequence(self, obs, step, args, waiting):
-        if "tableDraft" in obs or self.terms:
-            return Sequence.TABLE_DRAFT
-        if "station" in obs or ("practiceRef" in obs and "analysisId" not in obs):
+        if view == "ROW_MODEL":
             return Sequence.ROW_MODEL
-        if waiting and step.get("tool") == READ and step.get("action") == "CALL_TOOL":
-            return self.read_sequence(step["arguments"].get("view"))
-        if "view" in args:
-            return self.read_sequence(args["view"])
-        if obs.get("phase") in ("ROW_CLASSES", "CLASS_CHOICE", "TABLE_DRAFT", "DRAFT"):
+        require(view in ("STATUS", "SUMMARY", "BATCH"), "vista di revisione sconosciuta")
+        return Sequence.ANALYSIS
+
+    def observation_sequence(self, obs, tool, args, target):
+        # La vista di destinazione non identifica la risposta corrente.
+        if "revisionScope" in obs:
+            scope = obs["revisionScope"]
+            require(isinstance(scope, str) and scope in Sequence.__members__, "revisionScope sconosciuto")
+            if "tableDraft" in obs or obs.get("station") == "TERMS":
+                require(scope == "TABLE_DRAFT", "revisionScope discordante")
+            return Sequence[scope]
+        if "station" in obs:
+            return Sequence.TABLE_DRAFT if obs["station"] == "TERMS" else Sequence.ROW_MODEL
+        if "tableDraft" in obs:
             return Sequence.TABLE_DRAFT
-        return self.sequence
+        if "view" in obs:
+            return self.read_sequence(obs["view"])
+        if tool == PREPARE:
+            return Sequence.ROW_MODEL
+        if tool in (PLAN, DECIDE):
+            return Sequence.TABLE_DRAFT
+        if tool == WAIT:
+            # wait.go batchStatus proietta la fase di tableBody, ma la perde
+            # quando STATUS restituisce csvStation. In quel caso manca lo scope.
+            if "phase" in obs:
+                return Sequence.TABLE_DRAFT if obs["phase"] is not None else None
+            if target and "expectedRevision" in target:
+                return self.read_sequence(target.get("view"))
+            if "view" in args:
+                return self.read_sequence(args["view"])
+            return None
+        return self.read_sequence(args.get("view"))
 
     def before(self, tool, args):
         if tool in (PROFILE, PLAN):
@@ -111,13 +130,17 @@ class Flow:
         if projected is not args:
             self.bind(projected)
         view = projected.get("view")
-        if tool == DECIDE:
-            self.sequence = Sequence.TABLE_DRAFT
-        elif tool in (PLAN, READ) or view:
-            self.sequence = self.read_sequence(view)
         if "expectedRevision" in projected:
             require(projected.get("analysisId"), "analisi assente")
-            self.track_revision(self.sequence, projected["expectedRevision"],
+            decision = any(k in projected for k in ("decisions", "rowAction", "rowClassChoice"))
+            if tool == DECIDE or (tool == WAIT and decision):
+                sequence = Sequence.TABLE_DRAFT
+            elif projected == self.terms_read:
+                # Continuazione della stazione TERMS (csv_terms.go).
+                sequence = Sequence.TABLE_DRAFT
+            else:
+                sequence = self.read_sequence(view)
+            self.track_revision(sequence, projected["expectedRevision"],
                                 pinned=bool(projected.get("cursor") or projected.get("offset")))
         if tool == SEARCH:
             self.publication.search(args, self.identity)
@@ -249,27 +272,45 @@ class Flow:
             self.report.finish()
             self.report.start(2)
 
-    def observe(self, obs, step, args, *, waiting=False):
-        # CSVNext espone la sospensione dei termini come BLOCKED. La revisione
-        # resta quella della bozza e la base del lotto non appartiene a R1/R2.
-        if (self.terms and obs.get("station") == "BLOCKED"
-                and (obs.get("data") or obs).get("status") == "HELD"
+    def observe(self, obs, step, args, *, tool=READ):
+        waiting = tool == WAIT
+        # BLOCKED/HELD può riguardare sia i termini sia il modello. La
+        # proiezione ridotta di wait.go non conserva missingTerms.
+        if (obs.get("station") == "BLOCKED" and (obs.get("data") or obs).get("status") == "HELD"
                 and step.get("action") == "BLOCKED"):
             self.bind(obs, plan_basis=False)
-            self.track_revision(Sequence.TABLE_DRAFT, obs["revision"])
-            raise Divergence("termini sospesi da MCP: " + reasons([step])[0])
-        if "station" in obs or "tableDraft" in obs or "revision" in obs:
-            self.terms = obs.get("station") == "TERMS"
+            if obs.get("revisionScope") == "TABLE_DRAFT" or "missingTerms" in (obs.get("data") or {}):
+                self.track_revision(Sequence.TABLE_DRAFT, obs["revision"])
+                raise Divergence("termini sospesi da MCP: " + reasons([step])[0])
+            if "revisionScope" not in obs and "data" not in obs:
+                raise Divergence("HELD senza risorsa di revisione: " + reasons([step])[0])
         draft = model = False
         if "revision" in obs or "station" in obs or "tableDraft" in obs:
-            sequence = self.observation_sequence(obs, step, args, waiting)
+            target = step["arguments"] if step.get("tool") == READ and step.get("action") == "CALL_TOOL" else None
+            sequence = self.observation_sequence(obs, tool, args, target)
+            self.terms = obs.get("station") == "TERMS"
+            self.terms_read = None
+            if self.terms:
+                offered = target or (step.get("arguments") or {}).get("resumeArguments", {})
+                if offered.get("view") == "ROW_MODEL" and "expectedRevision" in offered:
+                    self.terms_read = offered.copy()
             draft = sequence == Sequence.TABLE_DRAFT and not self.terms
             model = sequence == Sequence.ROW_MODEL or self.terms
-            if waiting and step.get("tool") == READ and step.get("action") == "CALL_TOOL":
-                target = step["arguments"]
+            if waiting and target:
                 self.bind(target)
-                if self.read_sequence(target.get("view")) == sequence:
-                    args = target
+                if "expectedRevision" in target and (self.terms or self.read_sequence(target.get("view")) == sequence):
+                    require(target["expectedRevision"] == obs["revision"], "lettura di altra revisione")
+                if sequence is None:
+                    # STATUS -> csvStation -> TABLE_DRAFT dopo CHANGES_REQUESTED.
+                    # Il journal conserva il numero. Solo la lettura ha uno scope.
+                    require(obs.get("analysisId") == target.get("analysisId") and obs.get("analysisId")
+                            and type(obs.get("revision")) is int and target.get("view") in ("TABLE_DRAFT", "ROW_MODEL")
+                            and "expectedRevision" not in target and not target.get("cursor") and not target.get("offset"),
+                            "attesa senza risorsa di revisione")
+                    self.bind(obs, plan_basis=False)
+                    self.awaiting_draft_page = False
+                    return
+            require(sequence is not None, "attesa senza risorsa di revisione")
             if "analysisId" in obs or draft or "station" in obs:
                 require(obs.get("analysisId") and args.get("analysisId", obs["analysisId"]) == obs["analysisId"],
                         "lettura di altra analisi")
@@ -745,7 +786,7 @@ class Flow:
             # Una preparazione rimandata da MCP non porta ricevuta: si attende e si ripete.
             if tool == PREPARE and not error and step.get("reasonCode") != "TRANSIENT_OWNER_WAIT":
                 self.preparation(obs)
-            self.observe(obs, step, self.gateway.read_args, waiting=tool == WAIT)
+            self.observe(obs, step, self.gateway.read_args, tool=tool)
             if self.step["outcome"] == "BLOCKED":
                 return
             if self.publication.approved:

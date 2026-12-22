@@ -61,6 +61,11 @@ class Report:
                 entry[key] = source[key]
         if args.get("view") in ("TABLE_DRAFT", "ROW_MODEL", "STATUS"):
             entry.update(view=args["view"], cursor=bool(args.get("cursor")))
+        target = step.get("arguments") or {}
+        if step.get("tool") == "source.analysis.read" and target.get("view") in ("TABLE_DRAFT", "ROW_MODEL", "STATUS"):
+            entry["nextView"] = target["view"]
+        if obs.get("revisionScope") in ("TABLE_DRAFT", "ROW_MODEL", "ANALYSIS"):
+            entry["revisionScope"] = obs["revisionScope"]
         draft = obs.get("tableDraft") or {}
         if draft and not args.get("cursor"):
             self.term_refs.clear()
