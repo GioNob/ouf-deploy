@@ -105,6 +105,8 @@ class QuotaPair(unittest.TestCase):
             books["quotaPair"] = dict(origin=46)
             c, _, call = f.make_cutover("105", "forward", f.new, True)
 
+            self.enterContext(patch.object(executor.pipeline, "quota_preflight", return_value="d"*64))
+
             def interrupt(op, version, approved=None):
                 if op == "issue":
                     raise InterruptedError
@@ -115,7 +117,7 @@ class QuotaPair(unittest.TestCase):
             c.req.update(phase="apply", digest=review["digest"])
             with self.assertRaises(InterruptedError):
                 c.execute("review-apply")
-            self.assertTrue((f.root / "quota-47-RENEWING_ACCEPTANCE").exists())
+            self.assertTrue((c.path / "quota-47-RENEWING_ACCEPTANCE").exists())
             self.assertFalse((c.path / "issue.claim").exists())
             self.assertTrue(f.head.waiting)
             f.scenario("108", "return", 46, f.old, release_next=True)
@@ -155,8 +157,11 @@ class QuotaPair(unittest.TestCase):
                     patch.object(store, "sync_dir"), patch.object(pipeline, "pair_roles", return_value={"a", "b"}):
                 root = Path(home)
                 run = SimpleNamespace(root=root, cfg=cfg, forward=True, books=Mock(), authority=lambda: "chain")
+                run.forward_creation = lambda: root
                 run.books.call.return_value = issue
-                applied = Mock(return_value=dict(windowSha256=issue["windowSha256"], quotaOperationLocks=["a", "b"]))
+                readback = self.enterContext(patch.object(pipeline, "quota_readback"))
+                readback.return_value = dict(status="QUOTA_ACTIVATED", r3HeadSha256=head, planSha256="a"*64)
+                applied = Mock(return_value=dict(planSha256="a"*64, windowSha256=issue["windowSha256"], quotaOperationLocks=["a", "b"]))
                 opened = Mock(return_value=True)
                 save = pipeline.save
 
@@ -183,9 +188,18 @@ class QuotaPair(unittest.TestCase):
 
                 with patch.object(pipeline, "save", side_effect=interrupt), self.assertRaises(InterruptedError):
                     resume()
+                if stop == "SWITCHED":
+                    readback.side_effect = executor.mandate.Held("QUOTA_LOCK_BUSY")
+                    with self.assertRaisesRegex(executor.mandate.Held, "QUOTA_LOCK_BUSY"):
+                        resume()
+                    opened.assert_not_called()
+                    self.assertTrue((root / "upgrade.receipt").exists())
+                    self.assertFalse((root / "quota-47-READ_BACK").exists())
+                    readback.side_effect = None
                 resume()
                 self.assertEqual(store.read(root / "quota-47-OPERATE")["evidence"], head)
                 applied.assert_called_once()
+                self.assertEqual(readback.call_count, 2 if stop == "SWITCHED" else 1)
                 opened.assert_called_once()
                 with self.assertRaises(executor.mandate.Held):
                     pipeline.pair_checkpoint(run, plan, "OPENING", "f"*64)
@@ -233,3 +247,143 @@ class QuotaPair(unittest.TestCase):
                 docs[south]["roles"]["southbound"]["containerId"] = "foreign"
                 with self.assertRaises(executor.mandate.Held):
                     books.quota_start(cfg, release, version, "start")
+
+    def test_switch_receipt_precedes_independent_readback(self):
+        variant = runpy.run_path(str(t.ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
+        sources = variant(t.d115.candidate_sources(), release=True, combined=True)
+        upgrade = sources['tools/semantic_provider_r3/upgrade.py'].decode()
+        self.assertNotIn('T2.quota_readback(', upgrade)
+        self.assertIn('    I.write_once(output / receipt, canonical(report), report)', upgrade)
+        self.assertIn('READ_BACK', executor.pipeline.pair_states(True))
+        controller = t.historical.load_controller(sources, 'tools/semantic_provider_r3/upgrade.py',
+                                                  'tools.semantic_provider_r3.quota_test_upgrade')
+        args = SimpleNamespace(install_root='/install', output_directory='/out', wrapper='/wrapper',
+                               current_wrapper_sha256='a'*64, lock='/lock')
+        proposal = dict(versionBefore=51, versionAfter=52, wrapperProposed=dict(text='test', sha256='d'*64),
+                        quotaOperationLocks=['adapter'], lock=dict(identity=[1, 2]), authorization={},
+                        configurationSha256='e'*64, unit={}, semanticT2={})
+        composed = dict(documents={'versions/52/supervisor/configuration.json': b'{}'})
+        effects = []
+        native = Mock()
+        native.switch_existing_wrapper.side_effect = lambda *a: effects.append('switch')
+        def write(path, raw, report):
+            effects.append((path.name, self.fixture.C.document(raw)['status']))
+        with patch.object(controller.I, 'native_switch', return_value=native), \
+                patch.object(controller.I, 'systemctl'), patch.object(controller.I, 'service_readback'), \
+                patch.object(controller.I, 'command', side_effect=InterruptedError), \
+                patch.object(controller.I, 'write_once', side_effect=write):
+            controller.finish_upgrade(args, proposal, composed, {})
+        self.assertEqual(effects, ['switch', ('result.json', 'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING')])
+
+    def test_restart_and_return_outside_window(self):
+        C = self.fixture.C
+        prior = dict(adapter='a', southbound='b')
+        def roles(ids):
+            return {k: dict(containerId=v) for k, v in ids.items()}
+        head = dict(sequence=52, supersedes='e'*64, roles=roles(dict(prior, southbound='c')))
+        window = dict(path='/window', sha256='d'*64)
+        plan = dict(window=window, predecessor=dict(cids=prior, r3=dict(version=51,
+                    authorization=dict(sha256=head['supersedes']))))
+        with TemporaryDirectory() as home, patch.object(migration, 'staged_plan', return_value=plan), \
+                patch.object(migration.C, 'read', side_effect=lambda path, *a, **kw: Path(path).read_bytes()):
+            root = Path(home)
+            (root / 'migration.json').touch()
+            (root / '52.json').write_bytes(C.canonical(head))
+            stamp = C.sha(C.canonical(head))
+            with patch.object(migration.Q, 'ROOT', root):
+                self.assertEqual(migration.start_window(head, root), window)
+                returned = dict(sequence=53, supersedes=stamp, roles=roles(prior))
+                self.assertIsNone(migration.start_window(returned, root))
+                auth = dict(sequence=52, sha256=stamp)
+                claim = dict(versionAfter=52, authorization=auth, wrapperProposed=dict(sha256='f'*64),
+                             quotaOperationLocks=['a', 'b'], compositionInputHashes=dict(quotaMigration='a'*64))
+                receipt = dict(versionAfter=52, authorization=auth, status='SEMANTIC_PROVIDER_R3_UPGRADED_WAITING',
+                               switchOutcome='REPLACED', wrapperAfter='f'*64, planSha256=C.sha(C.canonical(claim)))
+                (root / 'upgrade-claim.json').write_bytes(C.canonical(dict(claim, planSha256=receipt['planSha256'])))
+                raw = C.canonical(receipt)
+                (root / 'result.json').write_bytes(raw)
+                active = dict(status='QUOTA_ACTIVATED', cids=dict(prior, southbound='c'), migrationSha256='a'*64,
+                              r3HeadSha256=stamp, upgrade=dict(path=str(root / 'result.json'), sha256=C.sha(raw)))
+                (root / 'active.json').write_bytes(C.canonical(active))
+                self.assertIsNone(migration.start_window(head, root))
+                self.assertEqual(migration.start_window(dict(head, roles=roles(dict(prior, southbound='x'))), root), window)
+                receipt['versionAfter'] += 1
+                (root / 'result.json').write_bytes(C.canonical(receipt))
+                self.assertEqual(migration.start_window(head, root), window)
+
+    def test_new_attempt_after_pending(self):
+        p, store = executor.pipeline, executor.store
+        model = dict(origin=51, forward=52, **{'return': 53})
+        plan = dict(rowModel=model, head=51, sequence=52, old='1'*64)
+        cfg = {'semanticT2Base': {'releases': {'51': {'quotaPair': dict(origin=51)}}}}
+        with TemporaryDirectory() as home, patch.object(store, 'trusted', side_effect=lambda p, **_: Path(p)), \
+                patch.object(store, 'sync_dir'):
+            run = SimpleNamespace(root=Path(home), cfg=cfg, forward=True, books=Mock())
+            run.books.call.side_effect = executor.mandate.Held('ACCEPTANCE_PENDING')
+            for attempt, cid in (('101', '2'), ('102', '3')):
+                folder = run.root / attempt
+                folder.mkdir()
+                run.forward_creation = lambda: folder
+                with self.assertRaisesRegex(executor.mandate.Held, 'ACCEPTANCE_PENDING'):
+                    p.pair_issue(run, plan, cid*64, 52)
+                archive = p.pair_archive(run, dict(plan, sequence=model['origin']), {})
+                self.assertEqual(archive['quota']['attempt'], attempt)
+                self.assertIn('quota-52-RENEWING_ACCEPTANCE', archive['quota']['checkpoints'])
+            self.assertFalse(list(run.root.glob('quota-*')))
+
+    def test_failed_start_locks_current_pair(self):
+        from contextlib import nullcontext
+        p = executor.pipeline
+        current = {'a'*64, 'c'*64}
+        run = SimpleNamespace(cfg=dict(installRoot='/fixture', roleCids=['a'*64, 'b'*64]), current_version=lambda: 52)
+        with patch.object(p, 'pair_roles', return_value=current), \
+                patch.object(p.netns, 'lock', return_value=nullcontext()) as lock:
+            with p.netns.locked(run, dict(coordinator=dict(commonLockPath='/lock'))):
+                self.assertEqual({call.args[0].parent.name for call in lock.call_args_list[:2]}, current)
+
+    def test_plan_refuses_missing_index_before_stop(self):
+        def exercise(f):
+            f.cfg['semanticT2Base']['releases']['46']['quotaPair'] = dict(origin=46)
+            c, _, _ = f.make_cutover('105', 'forward', f.new, True)
+            self.enterContext(patch.object(executor.pipeline, 'quota_preflight',
+                                          side_effect=executor.mandate.Held('R3_D107_ACCEPTANCE_PENDING')))
+            with self.assertRaisesRegex(executor.mandate.Held, 'R3_D107_ACCEPTANCE_PENDING'):
+                c.execute('review-plan')
+            self.assertFalse(f.head.waiting)
+        executor.RoundTrip().round_trip(signed=True, migrations=[], source_sequence=46,
+                                        exercise=exercise, change=True, tail_size=5)
+
+    def test_quota_plan_margin_and_stopped_inputs(self):
+        C, book = self.fixture.C, self.fixture.book
+        reader = Mock()
+        raw = C.canonical(dict(schema='ouf.semantic-provider-quota-window.v1', opensAt=100, closesAt=200))
+        reader.bound.return_value = raw
+        pins = SimpleNamespace(window='/window', window_sha256=C.sha(raw))
+        with patch.object(migration.C, 'read', return_value=raw):
+            for now in (99, 150, 183, 200):
+                with patch('time.time', return_value=now):
+                    if now == 150:
+                        book['quota_margin'](pins, reader, dict(window={}), 17)
+                    else:
+                        with self.assertRaises((migration.R.Held, C.A.OperationDenied)):
+                            book['quota_margin'](pins, reader, dict(window={}), 17)
+        bundle = dict(files=dict(acceptance=dict(path='/proof', sha256=None),
+                                 coordinator=dict(path='/owner', sha256='d'*64)))
+        review = dict(inputsSha256=C.sha(C.canonical(bundle)), pending=['acceptance'])
+        with self.assertRaises(C.A.OperationDenied):
+            book['check_quota_review'](bundle, review)
+        bundle['files']['acceptance']['sha256'] = 'b'*64
+        book['check_quota_review'](bundle, review)
+        bundle['files']['coordinator']['sha256'] = 'c'*64
+        with self.assertRaises(C.A.OperationDenied):
+            book['check_quota_review'](bundle, review)
+
+    def test_idle_return_observes_without_start_or_forward_readback(self):
+        p = executor.pipeline
+        cfg = dict(installRoot='/fixture', semanticT2Base=dict(releases={'51':dict(quotaPair=dict(origin=51))}))
+        run = SimpleNamespace(cfg=cfg, forward=False, books=Mock())
+        obs = dict(authorization=dict(sequence=52, decision='OPERATE'), lease=p.PARTIAL_STOP_CLOSED,
+                   supervisor=dict(state='WAITING'))
+        run.books.call.return_value = dict(reason='R3_STOP_NO_RUNNING_CANDIDATE', lastObservation=obs)
+        self.assertEqual(p.pair_observation(run, 'start', 52)['observation'], obs)
+        run.books.call.assert_called_once_with('stop', 52, observe_stopped=True)

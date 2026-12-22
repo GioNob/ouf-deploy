@@ -110,9 +110,10 @@ def lock(path, *, directory=False, empty=False):
 
 @contextmanager
 def locked(cutover, sup, *, delegated_lock=None):
+    from pipeline import pair_roles
     root = Path(cutover.cfg["installRoot"])
     with ExitStack() as stack:
-        for cid in sorted(cutover.cfg["roleCids"]):
+        for cid in sorted(pair_roles(cutover, cutover.current_version())):
             need(hex64(cid), "R3_NETNS_CID_DRIFT")
             path = root / "registry" / cid / "operation.lock"
             if path != delegated_lock:
@@ -243,7 +244,8 @@ def stopped_start_readback(cutover, root, sup, plan):
     need(head["decision"] == "OPERATE" and head["sequence"] == auth["sequence"]
          and head["runtimeConfigurationSha256"] == before["configurationSha256"], "R3_NETNS_HEAD_DRIFT")
     cids = {role: row["cid"] for role, row in before["candidates"].items()}
-    need(set(cids) == set(ROLES) and set(cids.values()) == set(cutover.cfg["roleCids"])
+    from pipeline import pair_roles
+    need(set(cids) == set(ROLES) and set(cids.values()) == pair_roles(cutover, auth["sequence"])
          and all(head["roles"][role]["containerId"] == cid for role, cid in cids.items()), "R3_NETNS_CID_BOOT_EPOCH_DRIFT")
     bindings = plan["bindings"]
     states = closed(cutover, sup, {"path": bindings["systemctl"], "sha256": bindings["systemctl_sha256"]}, cids)
@@ -390,7 +392,8 @@ def inspect(cutover, root, sup, claim, failed, *, role, rollback=None, cleaned=N
          and all(last[k] == first[k] for k in ("authorization", "configurationSha256")),
          "R3_NETNS_HEAD_DRIFT")
     cids = {r: head["roles"][r]["containerId"] for r in ROLES}
-    need(set(cids.values()) == set(cutover.cfg["roleCids"])
+    from pipeline import pair_roles
+    need(set(cids.values()) == pair_roles(cutover, head_seq)
          and {head["roles"][r]["tableName"] for r in ROLES} == set(cutover.cfg["roleTables"]),
          "R3_NETNS_CID_BOOT_EPOCH_DRIFT")
     numbers = {r: last["candidates"][r]["epoch"]["epoch"] for r in ROLES}

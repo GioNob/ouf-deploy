@@ -10,7 +10,7 @@ from urllib.parse import quote
 from ingress import verified
 from mandate import PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
-from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
+from runbooks import Books, SUCCESS, quota_preflight, quota_readback, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
@@ -436,7 +436,7 @@ class Cutover:
                  and result["worker"] == "on" and result["readiness"] == "UP"
                  and result["ingress"] == "VERIFIED" and result["probe"] == "C_PROBE_PASSED",
                  "FORWARD_COMPLETION_UNPROVEN")
-            save(path, {"pointers": pointers, "result": digest(result), "head": plan["sequence"]})
+            save(path, pair_archive(self, plan, {"pointers": pointers, "result": digest(result), "head": plan["sequence"]}))
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         self.retire(stage, archive, keys, "completed-forward")
@@ -479,7 +479,7 @@ class Cutover:
                  and staged["cid"] == plan["old"] and staged["parent"] == digest(plan),
                  "RETURN_COMPLETION_UNPROVEN")
             saved_cid = None if "createdFrom" in plan or "beforeCreate" in plan else plan["source"]
-            save(path, return_archive(self, pointers, plan, staged, result, saved_cid))
+            save(path, pair_archive(self, plan, return_archive(self, pointers, plan, staged, result, saved_cid)))
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         completed = self.root / "completed-forward"
@@ -930,7 +930,7 @@ class Cutover:
             r3 = None
         else:
             try:
-                r3 = self.books.call(kind, version)
+                r3 = pair_observation(self, kind, version)
             except Held as error:
                 if "quotaReturn" in frame and str(error) in ("RUNBOOK_HELD", "R3_HEAD_DRIFT"):
                     raise Held("RETURN_HEAD_DRIFT") from None
@@ -944,7 +944,7 @@ class Cutover:
                  pair_roles(self, version) == {v["cid"] for v in observation["candidates"].values()} and
                  set(self.cfg["roleTables"]) == {v["tableName"] for v in observation["tables"].values()},
                  "R3_INSTALLATION_DRIFT")
-        self.observe(frame["source"], frame["previous"], sup)
+        pair_plan(self, frame, sequence, sup)
         if kind == "start":
             self.closed(sup)
         else:
@@ -1067,7 +1067,7 @@ class Cutover:
         failed = check_retention(self, plan)
         # Last gate before cleanup, owner publication and the initial stop.
         if "rowModel" in plan:
-            drain_before_stop(self, plan, version, sup)
+            pair_drain(self, plan, version, sup)
         if failed:
             removal = {"cid": failed, "parent": digest(plan)}
             self.log.effect("remove-archived", removal,
@@ -3721,14 +3721,14 @@ def pair_checkpoint(self, plan, state, evidence):
     states = pair_states(seq == model["forward"])
     need(state in states, "R3_QUOTA_STATE_DRIFT")
     position = states.index(state)
-    path = self.root / f"quota-{seq}-{state}"
-    scope = dict(pair=digest(pair), sequence=seq, original=plan["old"])
+    path = self.forward_creation() / f"quota-{seq}-{state}"
+    scope = dict(pair=digest(pair), attempt=path.parent.name, sequence=seq, original=plan["old"])
     previous = None
     if position:
-        prior = read(self.root / f"quota-{seq}-{states[position - 1]}")
+        prior = read(path.parent / f"quota-{seq}-{states[position - 1]}")
         need(all(prior[k] == value for k, value in scope.items())
              and prior["state"] == states[position - 1], "R3_QUOTA_CHECKPOINT_DRIFT")
-        if state in ("SWITCHED", "OPENING", "OPERATE"):
+        if state in ("SWITCHED", "READ_BACK", "OPENING", "OPERATE"):
             need(prior["evidence"] == evidence, "R3_QUOTA_HEAD_DRIFT")
         previous = digest(prior)
     proof = dict(scope, state=state, evidence=evidence, previous=previous)
@@ -3740,19 +3740,19 @@ def pair_checkpoint(self, plan, state, evidence):
 
 def pair_states(forward):
     return ("QUIESCED", "RENEWING_ACCEPTANCE" if forward else "RESTORING_ACCEPTANCE",
-            "ACCEPTED", "SIGNED", "SWITCHED", "OPENING", "OPERATE")
+            "ACCEPTANCE_READY", "SIGNED", "SWITCHED", "READ_BACK", "OPENING", "OPERATE")
 
 
 def pair_issue(self, plan, cid, seq):
     pair_checkpoint(self, plan, "QUIESCED", plan["head"])
     pair_checkpoint(self, plan, "RENEWING_ACCEPTANCE" if self.forward else "RESTORING_ACCEPTANCE", cid)
-    issue = self.books.call("issue", seq)
+    issue = reviewed_pair_issue(self, plan, seq)
     model = plan.get("rowModel")
     if model and pair_config(self, model["forward"]):
         hashes = issue["compositionInputHashes"]
         need(hex64(hashes.get("quotaMigration")) and issue["payload"]["acceptanceSha256"] == hashes["acceptance"],
              "R3_QUOTA_ACCEPTANCE_DRIFT")
-        pair_checkpoint(self, plan, "ACCEPTED", {k: hashes[k] for k in ("acceptance", "quotaMigration")})
+        pair_checkpoint(self, plan, "ACCEPTANCE_READY", {k: hashes[k] for k in ("acceptance", "quotaMigration")})
     return issue
 
 
@@ -3761,13 +3761,13 @@ def pair_upgrade(self, plan, stage, applied, books, check):
     pair_checkpoint(self, plan, "SIGNED", issue["payloadSha256"])
     upgrade = applied("upgrade", books, check)
     if "quotaMigration" in issue.get("compositionInputHashes", {}):
-        need(upgrade["windowSha256"] == issue["windowSha256"] and upgrade["quotaOperationLocks"],
+        need(checked_pair_upgrade(self, upgrade, issue) and upgrade["quotaOperationLocks"],
              "R3_QUOTA_UPGRADE_DRIFT")
-        pair_checkpoint(self, plan, "SWITCHED", issue["payloadSha256"])
+        pair_readback(self, plan, books, upgrade, issue["payloadSha256"])
 
 
 def pair_reopen(self, plan, stage, proposal):
-    issue = stage["issue"]
+    issue = pair_stage_issue(self, plan, stage)
     if issue and "quotaMigration" in issue.get("compositionInputHashes", {}):
         observed = proposal["observation"]
         need(observed["authorization"]["sha256"] == issue["payloadSha256"]
@@ -3779,5 +3779,82 @@ def pair_reopen(self, plan, stage, proposal):
 
 def pair_complete(self, plan, stage, chain):
     need(self.authority() == chain, "FINAL_HEAD_DRIFT")
-    if stage["issue"]:
-        pair_checkpoint(self, plan, "OPERATE", stage["issue"]["payloadSha256"])
+    if (issue := pair_stage_issue(self, plan, stage)):
+        pair_checkpoint(self, plan, "OPERATE", issue["payloadSha256"])
+
+
+def pair_stage_issue(self, plan, stage):
+    model = plan.get("rowModel")
+    if (not stage["issue"] and "committedFrom" in plan and model and pair_config(self, model["forward"])
+            and plan["sequence"] != model["origin"]):
+        return read(self.root / plan["committedFrom"] / "stage")["issue"]
+    return stage["issue"]
+
+
+def reviewed_pair_issue(self, plan, seq):
+    if self.forward and "quotaPreflight" in plan:
+        self.books.quota_review = plan["quotaPreflight"]
+    return self.books.call("issue", seq)
+
+
+def pair_plan(self, plan, sequence, sup):
+    model = plan.get("rowModel")
+    if model and self.forward and pair_config(self, sequence):
+        plan["quotaPreflight"] = quota_preflight(self.books, sequence)
+    self.observe(plan["source"], plan["previous"], sup)
+
+
+def pair_drain(self, plan, version, sup):
+    def recheck():
+        if self.forward and pair_config(self, plan["sequence"]):
+            need(quota_preflight(self.books, plan["sequence"]) == plan["quotaPreflight"],
+                 "R3_QUOTA_PREFLIGHT_DRIFT")
+    recheck()
+    drain_before_stop(self, plan, version, sup)
+    recheck()
+
+
+def checked_pair_upgrade(self, upgrade, issue):
+    if self.forward:
+        return hex64(issue.get("windowSha256")) and upgrade["windowSha256"] == issue["windowSha256"]
+    return "windowSha256" not in issue and "windowSha256" not in upgrade
+
+
+def pair_readback(self, plan, books, upgrade, head):
+    pair_checkpoint(self, plan, "SWITCHED", head)
+    seq = plan["sequence"]
+    path = self.forward_creation() / f"quota-{seq}-readback.receipt"
+    # No one-shot claim. A denied or interrupted observation can be repeated.
+    proof = read(path) if path.exists() else quota_readback(books, seq)
+    expected = "QUOTA_ACTIVATED" if self.forward else "QUOTA_PREDECESSOR_VERIFIED"
+    need(proof == dict(status=expected, planSha256=upgrade["planSha256"], r3HeadSha256=head),
+         "R3_QUOTA_READBACK_DRIFT")
+    if not path.exists():
+        save(path, proof)
+    pair_checkpoint(self, plan, "READ_BACK", head)
+
+
+def pair_archive(self, plan, archive):
+    model = plan.get("rowModel")
+    if model and pair_config(self, model["forward"]):
+        folder = self.forward_creation()
+        files = {path.name: digest(read(path)) for path in folder.glob("quota-*")}
+        if plan["sequence"] != model["origin"]:
+            prefix = f"quota-{plan['sequence']}-"
+            need(all(prefix + name in files for name in ("READ_BACK", "readback.receipt", "OPERATE")),
+                 "R3_QUOTA_READBACK_REQUIRED")
+        archive["quota"] = dict(attempt=folder.name, checkpoints=files)
+    return archive
+
+
+def pair_observation(self, kind, version):
+    if self.forward or kind != "start" or not pair_config(self, version):
+        return self.books.call(kind, version)
+    # Returning from a switched, idle cohort requires no start authorization.
+    row = self.books.call("stop", version, observe_stopped=True)
+    obs = row["lastObservation"]
+    need(row.get("reason") == "R3_STOP_NO_RUNNING_CANDIDATE"
+         and obs["authorization"]["sequence"] == version and obs["authorization"]["decision"] == "OPERATE"
+         and obs["lease"] == PARTIAL_STOP_CLOSED and obs["supervisor"]["state"] == "WAITING",
+         "R3_QUOTA_RETURN_DRIFT")
+    return dict(installRoot=self.cfg["installRoot"], observation=obs)

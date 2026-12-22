@@ -226,6 +226,7 @@ def quota_readback(args, proposal, composed):
         r3_runtime_sha256=sha(composed['documents'][f'versions/{version}/source/{runtime_source}']),
         r3_configuration_sha256=proposal['configurationSha256'], r3_head_sha256=sha(composed['authorization']))
     if version == plan['predecessor']['r3']['version'] + 1:
+        pins.upgrade_receipt = args.upgrade_receipt
         return migration.activate(pins)
     return migration.verify_return(pins)
 

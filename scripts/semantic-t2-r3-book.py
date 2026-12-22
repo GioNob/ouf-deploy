@@ -339,7 +339,7 @@ def quota_rates(pair, plan):
               and all(r['quota'] == pair['source'] for r in plan['routes']), 'R3_D107_SELECTION_DRIFT')
 
 
-def quota_inputs(pair, custody, direction, reader, index, base, selection):
+def quota_index(custody, direction, reader, index):
     """Freeze the operator's stopped D-107 candidate into this same issuance."""
     from tools.semantic_provider_routes import quota_release as Q
     code = 'R3_D107_SELECTION_DRIFT'
@@ -355,6 +355,85 @@ def quota_inputs(pair, custody, direction, reader, index, base, selection):
               and all(bundle['sources'][k] == pin for k, pin in index['sources'].items())
               and all(files[k] == index['files'][k] for k in ('settings', 'coordinator'))
               and files[C.QUOTA_INPUT]['path'] == str(Q.ROOT / 'migration.json'), code)
+    return bundle
+
+
+def quota_preflight(args, site, home, reader, index, base, settings):
+    from tools.semantic_provider_routes import quota_migration as Q, quota_release
+    pair = args.quota
+    code = 'R3_D107_SELECTION_DRIFT'
+    install = Path(settings['installRoot'])
+    sources = {key: reader.bound(pin) for key, pin in index['sources'].items()}
+    require_head(settings, sources, install, base, I.native_switch().custody(site['wrapper'], 0o755)[0])
+    available(install, *T2.origin_pair(base))
+    Q.require_migration_origin(base['sequence'], base, install / 'authorization')
+    owner = reader.bound(index['files']['coordinator'])
+    root = install / 'versions' / str(base['sequence'])
+    docs = T2.publication(str(install), base, lambda name, sha: reader.read(root / name, sha), C.document)
+    sup = C.document(docs[T2.SUPERVISOR])
+    U.verify_lease_generation(dict(authorization=base, sha256=pair['headSha256']), owner, sup['coordinator'])
+    bundle = quota_index(home, 'forward', reader, index)
+    files = bundle['files']
+    C.require(files['coordinator']['sha256'] == base['lease']['ownerConfigurationSha256']
+              and C.sha(reader.bound(index['files']['acceptance'])) == base['acceptanceSha256'], code)
+    # Only observations derived from the stopped epochs can be outstanding.
+    deferred = {'acceptance', 'rootfs', 'a2Manifest', 'successors', 'coordinationJournal', C.QUOTA_INPUT}
+    for key, pin in {**bundle['sources'], **files}.items():
+        C.require(type(pin) is dict and pin.keys() == {'path', 'sha256'}, code)
+        I.V.absolute(pin['path'])
+        if pin['sha256'] is None:
+            C.require(key in deferred or key.startswith('southbound/'), code)
+        else:
+            reader.bound(pin)
+    pending = sorted(key for key, pin in files.items() if pin['sha256'] is None)
+    migration = files[C.QUOTA_INPUT]['sha256']
+    C.require(migration is not None or files['acceptance']['sha256'] is None, code)
+    if migration is None:
+        C.require(not os.path.lexists(quota_release.ROOT), 'QUOTA_MIGRATION_ALREADY_PREPARED')
+        original = Q.C.read(Q.P.SOURCE, metadata=Q.P.SOURCE_META, limit=Q.R.MAX_BYTES)
+        policy = C.document(docs['documents/southbound/frame-policy.json'])
+        Q.route_source(policy, Q.P.SOURCE, C.sha(original))
+        _, routes = Q.route_delta(original, Q.qualified_reader()[0], Q.STATE_TARGET)
+        C.require(all(row['quota'] == pair['source'] for row in routes), code)
+    if migration is not None:
+        plan = Q.staged_plan(migration)
+        quota_rates(pair, plan)
+        C.require(plan['lease'] == base['lease']
+                  and plan['predecessor']['r3']['authorization']['sha256'] == pair['headSha256']
+                  and plan['predecessor']['cids'] == {r: v['containerId'] for r, v in base['roles'].items()}, code)
+        if files['acceptance']['sha256'] is not None:
+            quota_inputs(pair, home, 'forward', reader, index, base, {})
+            Q.check_book_selection(plan, reader.bound(files['acceptance']), args.sequence)
+    pins = SimpleNamespace(window=pair['window']['path'], window_sha256=pair['window']['sha256'])
+    quota_margin(pins, reader, pair, site['rowModel']['discoveryDrain']['maxSeconds'])
+    reader.verify()
+    return dict(status='QUOTA_PREFLIGHT_READY', inputsSha256=C.sha(C.canonical(bundle)), pending=pending)
+
+
+def quota_margin(pins, reader, pair, margin):
+    from tools.semantic_provider_routes import quota_window
+    quota_window.check(pins)
+    window = C.document(reader.bound(pair['window']))
+    C.require(window['closesAt'] - time.time() > margin, 'QUOTA_WINDOW_MARGIN')
+
+
+def check_quota_review(bundle, review):
+    files = bundle['files']
+    C.require(all(T2.D115.hashed(pin['sha256']) for pin in files.values()), 'R3_D107_ACCEPTANCE_PENDING')
+    reviewed = {key: dict(pin, sha256=None) if key in review['pending'] else pin for key, pin in files.items()}
+    C.require(C.sha(C.canonical(dict(bundle, files=reviewed))) == review['inputsSha256'],
+              'R3_QUOTA_PREFLIGHT_DRIFT')
+
+
+def quota_inputs(pair, custody, direction, reader, index, base, selection):
+    from tools.semantic_provider_routes import quota_release as Q
+    code = 'R3_D107_SELECTION_DRIFT'
+    native = I.native_switch()
+    bundle = quota_index(custody, direction, reader, index)
+    files = bundle['files']
+    if direction == 'forward' and 'OUF_R3_T2_QUOTA_REVIEW' in os.environ:
+        review = C.document(os.environ['OUF_R3_T2_QUOTA_REVIEW'].encode('ascii'))
+        check_quota_review(bundle, review)
     migration = reader.bound(files[C.QUOTA_INPUT])
     receipt = C.document(migration)
     plan = receipt['plan']
@@ -484,11 +563,49 @@ def freeze_release(args, site, custody, reader, index, base, settings):
     I.write_once(directory / 'metadata.json', C.canonical(metadata), {})
 
 
+def quota_readback(argv):
+    # Reconstruct the switched publication under the same signed input pins.
+    # This path never calls apply or writes the upgrade result.
+    args = U.arguments(argv)
+    output = Path(args.output_directory)
+    native = I.native_switch()
+    claim = C.document(native.custody(output / 'upgrade-claim.json', 0o600)[0])
+    raw = native.custody(output / 'result.json', 0o600)[0]
+    args.upgrade_receipt = binding(output / 'result.json', raw)
+    result = C.document(raw)
+    code = 'R3_QUOTA_SWITCH_UNPROVEN'
+    C.require(I.digest_plan({k: v for k, v in claim.items() if k != 'planSha256'}) == claim
+              and result['status'] == 'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING'
+              and result['switchOutcome'] == 'REPLACED'
+              and result['planSha256'] == claim['planSha256']
+              and result['authorization'] == claim['authorization']
+              and result['wrapperAfter'] == claim['wrapperProposed']['sha256'], code)
+    with I.module_scope():
+        C.require(C.sha(native.custody(args.wrapper, 0o755)[0]) == result['wrapperAfter'], code)
+        I.command(args.wrapper, result['wrapperAfter'], ['--version'], 'R3_WRAPPER_SMOKE_FAILED')
+        root = Path(args.install_root)
+        with I.operation_locks(root, claim['quotaOperationLocks']), I.guard(args, claim['lock']) as fd:
+            state, composed = U.observe(args, published=True, unit_switched=True, switched=True)
+            C.require(U.comparable(state) == U.comparable(claim)
+                      and (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == tuple(claim['lock']['identity'][:2]), code)
+            version = claim['versionAfter']
+            I.verify_publication(root, composed, code_root=U.version_root(root, version), require_no_epochs=False)
+            sup = C.document(composed['documents'][f'versions/{version}/{T2.SUPERVISOR}'])
+            I.service_readback(args, 'active', sup, version, retained_history=True)
+        proof = T2.quota_readback(args, claim, composed)
+    C.require(proof['r3HeadSha256'] == claim['authorization']['sha256'], code)
+    return dict(status=proof['status'], planSha256=claim['planSha256'], r3HeadSha256=proof['r3HeadSha256'])
+
+
 def command(args):
     native = I.native_switch()
     reader = I.Reader()
     site = C.document(reader.read(args.site, args.site_sha256))
     release = site['schema'] in (SITE, ROW_SITE)
+    effect = os.environ.get('OUF_R3_T2_QUOTA_EFFECT')
+    if effect is not None:
+        C.require(args.mode == 'plan' and 'OUF_R3_T2_QUOTA' in os.environ
+                  and (effect, args.operation) in {('preflight', 'issue'), ('readback', 'upgrade')}, SITE_DRIFT)
     reconciliation = os.environ.get('OUF_R3_T2_RETURN_AUTHORIZATION_SHA256')
     if reconciliation is not None:
         C.require(site['schema'] == ROW_SITE and site['rowModel']['roles'] == STEP_B
@@ -511,7 +628,7 @@ def command(args):
             model['roles']['return' if returning else 'forward'], site, {'path': args.site, 'sha256': args.site_sha256},
             None, C.require, head=model['forward'] if returning else model['origin'],
             sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes,
-            drained=args.operation != 'prepare', reconciling=reconciliation is not None)
+            drained=args.operation != 'prepare' and effect != 'preflight', reconciling=reconciliation is not None)
     else:
         index = C.document(reader.bound(site['baseInputs']))
         C.require(index.keys() == {'schema', 'files', 'sources'}
@@ -554,6 +671,9 @@ def command(args):
         home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
     work = home / f'semantic-t2-{args.sequence}'
+    if effect == 'preflight':
+        C.require(args.sequence == pair[0] and not os.path.lexists(work), OCCUPIED)
+        return quota_preflight(args, site, home, reader, index, base, settings)
     if reconciliation is not None:
         forward_emission(native, reader, work, install, site, args.site_sha256, base,
                          authorization=reconciliation)
@@ -606,6 +726,8 @@ def command(args):
                     *pinned('docker', docker), *pinned('systemctl', site['systemctl'])]
         entry = 'upgrade-semantic-provider-r3.py'
     mode = ['--plan'] if args.mode == 'plan' else ['--apply', '--plan-sha256', args.digest]
+    if effect == 'readback':
+        return quota_readback([*mode, *common, *specific])
     return [sys.executable, '-I', '-B', str(ROOT / 'scripts' / entry), *mode, *common, *specific]
 
 
@@ -631,7 +753,7 @@ def main():
                   'R3_SEMANTIC_T2_BOOK_ARGUMENTS')
         os.umask(0o077)
         argv = command(args)
-        if adopt:
+        if adopt or isinstance(argv, dict):
             print(C.canonical(argv).decode('ascii'), flush=True)
             return 0
         if argv is None:

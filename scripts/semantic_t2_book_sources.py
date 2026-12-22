@@ -84,17 +84,37 @@ def variant(sources, *, release=False, combined=False):
                                 (upgrade, '')):
             guard = '    if C.QUOTA_INPUT in files' + condition
             result[path] = replace(result[path], guard + ' and not semantic_change:', guard + ':')
-        # Read back under the D-107 fence after releasing the upgrade CID locks.
-        result[upgrade] = replace(result[upgrade],
-            '        finish_upgrade(args, proposal, composed, report)\n\n\ndef finish_upgrade',
-            '        finish_upgrade(args, proposal, composed, report)\n'
-            "    if T2.INPUT in proposal and 'quotaOperationLocks' in proposal:\n"
-            '        T2.quota_readback(args, proposal, composed)\n'
-            '        I.write_once(output / "result.json", canonical(report), report)\n\n\ndef finish_upgrade')
-        result[upgrade] = replace(result[upgrade],
-            '    I.write_once(output / receipt, canonical(report), report)',
+        # The CAS already verifies the publication under the guard. Publish
+        # its receipt before the independent smoke test and second lock.
+        checks = (
+            '    require(sha(S.custody(args.wrapper, 0o755)[0]) == proposal["wrapperProposed"]["sha256"], "R3_WRAPPER_READBACK_DRIFT")\n'
+            '    I.command(args.wrapper, proposal["wrapperProposed"]["sha256"], ["--version"], "R3_WRAPPER_SMOKE_FAILED")\n'
+            '    with I.guard(args, proposal["lock"]) as fd:\n'
+            '        verify_locked(fd, "AFTER_RENAME")\n')
+        result[upgrade] = replace(result[upgrade], checks,
             "    if T2.INPUT not in proposal or 'quotaOperationLocks' not in proposal:\n"
-            '        I.write_once(output / receipt, canonical(report), report)')
+            + ''.join('    ' + line for line in checks.splitlines(keepends=True)))
+        # Before the CAS the forward clock is mandatory. AFTER_RENAME
+        # authenticates the switch even if the interval just expired.
+        # The independent activate() checks the clock again before publication.
+        forward = "T2.selection(files[T2.INPUT], C.document)['direction'] == 'forward'"
+        for path, condition in ((issuer, forward), (upgrade, 'not switched and ' + forward)):
+            result[path] = replace(result[path],
+                'Q.check_staged_window(args, files[C.QUOTA_INPUT])',
+                'Q.check_staged_window(args, files[C.QUOTA_INPUT], '
+                'enforce_window=not semantic_change or (' + condition + '))')
+        result[issuer] = replace(result[issuer],
+            "    if C.QUOTA_INPUT in files and not transitioning:\n        plan['windowSha256']",
+            "    if C.QUOTA_INPUT in files and not transitioning and (not semantic_change or mode == 'forward'):\n"
+            "        plan['windowSha256']")
+        result[upgrade] = replace(result[upgrade],
+            "    W.check(args)\n    selected =",
+            "    if T2.INPUT not in files:\n"
+            "        W.check(args)\n    selected =")
+        result[upgrade] = replace(result[upgrade],
+            "        state['windowSha256'] = args.window_sha256",
+            "        if not semantic_change or mode == 'forward':\n"
+            "            state['windowSha256'] = args.window_sha256")
     if release:
         # Share the pinned D-115 upgrade checks with historical adoption. Keep
         # live Docker and registry checks in the upgrade controller.

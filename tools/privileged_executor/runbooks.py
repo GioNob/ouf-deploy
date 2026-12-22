@@ -136,7 +136,7 @@ class Books:
         release = semantic_t2_release(self.cfg, version)
         t2 = release or (base.get("books") if base and t2_generation else None)
         if op in ("issue", "upgrade") and t2:
-            env.update(semantic_t2_env(t2))
+            env.update(semantic_t2_env(t2), **quota_review(self, op, approved))
         volatile = quota_start(self.cfg, release, version, op) or (base if version == 40 or t2_generation else None)
         if op == "start" and volatile:
             env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
@@ -518,3 +518,36 @@ def quota_start(cfg, release, version, op):
          and all(proof["roles"][role]["containerId"] == row["containerId"]
                  for role, row in head["roles"].items()), "R3_QUOTA_D042_DRIFT")
     return dict(release, d042=files["rootfs"])
+
+
+def quota_review(books, op, approved):
+    if op == "issue" and not approved and getattr(books, "quota_review", None):
+        return {"OUF_R3_T2_QUOTA_REVIEW": canonical(books.quota_review).decode("ascii")}
+    return {}
+
+
+def quota_effect(self, op, version, effect):
+    release = semantic_t2_release(self.cfg, version)
+    need(release and "quotaPair" in release, "R3_QUOTA_PAIR_DRIFT")
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C",
+           **semantic_t2_env(release), "OUF_R3_T2_QUOTA_EFFECT": effect}
+    result = self.invoke(self.binding(op, version), ["plan"], env, None)
+    try:
+        row = json.loads(result.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Held("R3_QUOTA_RESULT_DRIFT") from None
+    if effect == "readback":
+        save(self.home / ("quota-observation-" + uuid.uuid4().hex), row)
+    require_book_result(result.returncode == 0, result, row, True)
+    return row
+
+
+def quota_preflight(self, version):
+    row = quota_effect(self, "issue", version, "preflight")
+    need(row["status"] == "QUOTA_PREFLIGHT_READY" and hex64(row["inputsSha256"]),
+         "R3_QUOTA_PREFLIGHT_DRIFT")
+    return {"inputsSha256": row["inputsSha256"], "pending": row["pending"]}
+
+
+def quota_readback(self, version):
+    return quota_effect(self, "upgrade", version, "readback")

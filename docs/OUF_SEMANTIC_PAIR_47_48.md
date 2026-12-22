@@ -73,7 +73,7 @@ rimane nullo fino al commit dei libri. `manifestSha256` copre
 
 ## 3. Composizione con la quota D-107 (D-172)
 
-La 46 ? la testa OPERATE di partenza. La 47 seleziona insieme Semantic
+La 46 è la testa OPERATE di partenza. La 47 seleziona insieme Semantic
 #92, configurazione 111 e il nuovo southbound con quota 200 richieste
 in 60 secondi per ciascuna rotta. La 48 riprende dalla 46 i CID di
 Semantic e southbound, l'acceptance e le rotte con limite 20/60.
@@ -82,7 +82,7 @@ hash OCI del southbound. Il database conserva la coda fino a V38.
 
 Usare i quattro libri T2 generati dalla revisione che include la composizione.
 Il parametro privato `quotaPair` appartiene alla voce di `--release-books`
-di B. La modalit? autonoma `--quota` rimane per le consegne storiche.
+di B. La modalità autonoma `--quota` rimane per le consegne storiche.
 Non installare due famiglie sulle stesse revisioni. L'installazione richiede
 il ritiro documentato del precedente ritorno e riserva anche N+2.
 
@@ -101,32 +101,52 @@ Con boot g3 legato alla testa occorre la procedura di rebind.
 
 ### Passaggi del kit privato ancora da predisporre
 
-1. Nel solo fermo A2 preparare il piano D-107, il candidato fermo,
-   i mount dati in sola lettura e stato scrivibile, le prove A2 e D-042,
-   le ricette B1 e l'acceptance firmata. Conservare file, CID e ricette
-   della 46. Il kit deve fornire nella custody del sito gli indici privati
-   `quota-forward.json` e `quota-return.json` in formato
-   `ouf.semantic-provider-r3-inputs.v1`, mode 0600. Ciascuno lega
-   `SOURCE_INPUTS_V25`, `DATA_INPUTS_V25` senza `semanticProfile` e
-   `quotaMigration`. Il libro congela il profilo osservato, lo snapshot
-   della testa e il journal corrente. Il ritorno usa il binding di
-   acceptance originale e la stessa ricevuta di migrazione.
-2. Sotto il lock A2 la sequenza registra `QUIESCED`,
-   `RENEWING_ACCEPTANCE` (al ritorno `RESTORING_ACCEPTANCE`),
-   `ACCEPTED`, `SIGNED`, `SWITCHED`, `OPENING`, `OPERATE`.
-   Senza indice restare al gate. Riprendere dopo verifica con un nuovo
-   run. Il libro verifica firma B1 e finestra, l'upgrade rilegge mount
-   e testa con il fence D-107 prima dell'unica riapertura.
-3. In urgenza prima della firma riaprire N con il CID trattenuto,
+1. Prima del fermo depositare in custody `quota-forward.json` in formato
+   `ouf.semantic-provider-r3-inputs.v1`, modo 0600. Servono tutti i
+   `SOURCE_INPUTS_V25`, i `DATA_INPUTS_V25` senza `semanticProfile` e
+   `quotaMigration`. Preparare già percorsi, sorgenti e materiali statici.
+   Solo per dati prodotti a fermo il piano ammette `sha256: null` su
+   `acceptance`, `rootfs`, `a2Manifest`, `successors`, `coordinationJournal`,
+   `quotaMigration` e `southbound/*`. Senza migrazione anche l'acceptance
+   deve essere in attesa. Preparare separatamente il ritorno con i
+   materiali conservati della 46.
+2. Il piano A2 usa il libro issue in sola lettura. Verifica la testa
+   firmata, l'ascendenza D-115, il lease, i materiali e la finestra
+   D-107. Il margine residuo deve superare `discoveryDrain.maxSeconds`.
+   Ripete i controlli prima e dopo il drain. Un diniego del piano
+   lascia il servizio acceso. La finestra A2 di esercizio resta distinta.
+3. Nel fermo rilevare le epoche terminali e il journal quiescente.
+   Completare migrazione, candidato, mount, D-042, ricette B1 e
+   acceptance firmata. Riempire solo gli hash sospesi nell'indice
+   approvato. Prima di issue occorrono tutti gli hash. Il ritorno usa
+   `quota-return.json` completo con l'acceptance originale e la stessa
+   ricevuta di migrazione.
+4. Sotto lock A2 ogni tentativo conserva nella directory della creazione
+   i checkpoint per sequenza. L'ordine è `QUIESCED`, `RENEWING_ACCEPTANCE`
+   (al ritorno `RESTORING_ACCEPTANCE`), `ACCEPTANCE_READY`, `SIGNED`,
+   `SWITCHED`, `READ_BACK`, `OPENING`, `OPERATE`. Alla chiusura l'archivio
+   lega run e impronte. La ripresa ritrova il tentativo originale.
+   Una nuova andata usa una directory propria anche dopo un rientro
+   da `ACCEPTANCE_PENDING`.
+5. Lo switch pubblica subito `upgrade/result.json`. La rilettura separata
+   verifica claim, wrapper, pubblicazione, supervisor, testa e mount.
+   Se fallisce, riprendere con un nuovo run o rientrare senza ripetere
+   lo switch. Solo la rilettura positiva consente apertura e accettazione.
+   La prima attivazione avviene in finestra. Per il riavvio il controller
+   segue il riferimento in `active.json` alla ricevuta di upgrade privata
+   e ne verifica claim, digest della testa, sequenza e CID. Conservare
+   questi file sul disco persistente. Se la prova manca o diverge serve
+   la finestra. Il ritorno autenticato è indipendente dalla scadenza D-107.
+6. In urgenza prima della firma riaprire N con il CID trattenuto,
    seguendo i vincoli SQL del paragrafo seguente. Dopo la firma usare
    N+2, vincolata alla ricevuta di emissione N+1. Se un claim ha esito
    ignoto riconciliare il relativo effetto prima della ripresa. Non
-   ripetere una firma, uno switch o un avvio gi? consumati.
+   ripetere una firma, uno switch o un avvio già consumati.
 
 Le prove offline usano fixture e sostituti degli effetti esterni. Restano
-da verificare sul sito la produzione degli indici nel fermo, il rinnovo
-firmato, gli effetti interrotti dentro i controller, la riapertura e le
-risposte effettive di search e fetch. Nessuna installazione ? attestata.
+da verificare sul sito la produzione degli indici, il rinnovo firmato,
+le interruzioni interne ai controller, il reboot, la riapertura e le
+risposte effettive di search e fetch. Nessuna installazione è attestata.
 
 ## 4. Ordine dopo la preparazione
 
