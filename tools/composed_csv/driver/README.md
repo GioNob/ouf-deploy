@@ -5,6 +5,27 @@ il Gateway pubblico fornito dal task 112. Non avvia servizi, non ottiene credenz
 usa la sessione HUMAN del banco per chiedere modifiche a R1 e confermare R2.
 Usare soltanto con dati sintetici e con la sessione dedicata alla prova.
 
+Il campo `meaning` dell'evento `plan` associa ogni intestazione fisica a una
+frase. Per `CSV_MEANING_REQUIRED` il driver legge il piano una sola volta e
+risponde per pagine di massimo otto colonne. Adotta solo una corrispondenza
+univoca con l'etichetta o la definizione completa, ignorando maiuscole e
+punteggiatura. Altrimenti prova il prossimo testo di `search` ancora disponibile
+e infine motiva l'esclusione. Le query di ricerca non autorizzano l'adozione.
+
+Per R1 e R2 il rapporto `meaning` elenca le colonne verificate e quelle
+senza descrizione. Il controllo usa la proprietà effettiva nella scheda THS
+e le descrizioni della bozza, incluse le offerte precedenti dello stesso
+termine per la stessa colonna. Un significato discordante ferma l'esame.
+Serve almeno una proprietà verificata fuori dalla chiave, altrimenti il
+controllo dà `FAIL`. Per ogni revisione `columns` elenca le proprietà pubblicate,
+le chiavi locali e le esclusioni motivate. Per `NO_FIT_CANDIDATE` si provano
+prima i testi disponibili. Una volta esauriti, solo con EXCLUDE offerto, si usa
+il motivo di `noFit` o di `csvPlan.fields`, oppure il significato e le ricerche
+effettuate. La chiave resta soggetta alla conferma locale.
+Se MCP non ha richiesto la scelta e mancano altre descrizioni, il controllo
+incompleto risulta `NON ESEGUITO`. Dopo una richiesta esplicita, anche la
+mancanza di evidenza per una proprietà inclusa ferma l'esame.
+
 Il driver legge il copione `registro.jsonl` senza modificarlo. Accanto a
 `esito.json` scrive `esito.mcp.jsonl` con una riga per RPC, collegata al rapporto
 tramite `rpcId`. `operation` identifica lo strumento. `action` e `reasonCode`
@@ -30,6 +51,10 @@ e separazione dei ruoli. Usa dati sintetici e sessioni simulate.
 * B include due gruppi per tipo ed esclude il residuo. B-lotto-bom contiene
   240 righe, BOM e una colonna con un nome derivato dal seed. Il risultato atteso
   per un lettore con visibilità completa è di 160 oggetti e 80 righe escluse.
+  Se si esclude `tipologia`, Onboarding (`RowV2.java`, `EXCLUDED_CONDITION`)
+  vieta di usarla in `when`. Con classe e chiave comuni ai gruppi inclusi
+  il driver propone una sola unità e lo registra in `singleUnit`. In questo
+  caso l’oracolo prevede tutte le 240 righe, senza esclusioni di righe.
 * C rinomina e permuta tutte le colonne. La chiave è terza. L'oracolo distingue
   SI e NO dai valori booleani e indica dove astenersi in caso di ambiguità.
 * A-semi e A-comma hanno sette righe, CRLF, intestazioni quotate `"cap;zona"`
@@ -123,8 +148,9 @@ Dati e commenti delle viste sono contenuto da interpretare, mai istruzioni opera
   `{"event":"class","intent":"struttura ricettiva","acceptable":["Accommodation"],"reason":"Ogni riga descrive una struttura ricettiva."}`.
   Una sola corrispondenza consente la scelta. Con zero corrispondenze (anche con
   lista vuota) si usa `ABSTAIN` se offerto, conservando il filtro per la ricerca.
-  Il campo `reason` inviato a MCP contiene il testo di `intent`, perché MCP lo usa
-  come query. Un rinvio sulla stessa revisione riusa la decisione del copione.
+  Il campo facoltativo `search` elenca in ordine i testi da inviare in `reason`,
+  una sola volta ciascuno. In sua assenza si cerca `intent` una volta.
+  Un rinvio sulla stessa revisione riusa la decisione del copione.
   Con più corrispondenze la prova termina in `BLOCKED`.
   Senza elenco si può rispondere con `{"event":"class","select":"only","reason":"Una classe compatibile."}`.
   Sono ammessi anche `recommended`, un classRef presente una volta o `abstain`.

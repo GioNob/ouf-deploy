@@ -122,6 +122,12 @@ class Publication:
 
     def confirm(self, gateway, challenge, session, raw):
         card = session["card"]
+        if self.report.current.get("singleUnit") and "singleUnit" in self.oracle:
+            counts = self.oracle["singleUnit"]
+            require(counts == dict(represented=self.oracle["rows"], count=self.oracle["rows"], excluded=[]),
+                    "oracolo per unità unica incoerente")
+            self.oracle = dict(self.oracle, **counts)
+            self.readable = counts["count"]
         self.expected = oracle_check(raw, card["rowModel"]["plan"], self.oracle)
         self.access(card, raw)
         self.model = card["rowModel"]

@@ -9,8 +9,9 @@ from enum import Enum
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
 from .decisions import (NoFitBlocked, after_exclusions, key_fields, linked_choice, local_fields, local_key,
-                        no_fit, plan_offer_matches, proposal, row_class, search_again)
-from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
+                        meaning_batch, no_fit, plan_offer_matches, proposal, row_class, search_again)
+from .evidence import (Report, challenge_expiry, check_feedback, check_meanings, compare, inspect_access,
+                       inspect_card, openable, reasons, same_notes)
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https, instant
 
@@ -48,6 +49,12 @@ class Flow:
         self.link_pages, self.link_offset = [], 0
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
+        self.pending_plan = None
+        self.exclusions = {}
+        self.reopened = set()
+        self.proposed = 0  # ultima revisione il cui piano è stato davvero inviato a MCP
+        self.meaning_terms = {}
+        self.meaning_required = False
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
         self.started_upload = self.checking_first = False
         self.publication = Publication(self.report, oracle, outcome_file)
@@ -78,10 +85,19 @@ class Flow:
             for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
                 require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
 
-    def track_revision(self, sequence, value, *, pinned=False):
+    @staticmethod
+    def labelled(draft):
+        # Con altre pagine da leggere, la colonna appena completata può essere in una di quelle.
+        return bool((draft or {}).get("nextCursor")) or any(
+            i.get("disposition", {}).get("reasonCode") in ("CSV_LABEL_MATCH", "CSV_MEANING_REQUIRED")
+            for i in (draft or {}).get("items") or [])
+
+    def track_revision(self, sequence, value, *, pinned=False, labels=False):
+        """Con `labels` una pagina della bozza può avanzare di uno: MCP completa alla lettura le etichette mancanti."""
         previous = getattr(self, sequence.value)
         require(type(value) is int and (previous is None or value >= previous)
-                and (not pinned or value == previous), "osservazione di altra revisione")
+                and (not pinned or value == previous or labels and value == previous + 1),
+                "osservazione di altra revisione")
         setattr(self, sequence.value, value)
 
     @staticmethod
@@ -205,13 +221,17 @@ class Flow:
             self.items = []
             self.terms_revision = None
         else:
-            require(self.draft["revision"] == draft["revision"]
+            require(draft["revision"] - self.draft["revision"] in ((0, 1) if self.labelled(draft) else (0,))
                     and self.draft["rowClass"].get("classRef") == draft["rowClass"].get("classRef"),
                     "bozza cambiata fra pagine")
         self.draft = draft
         for item in draft.get("items") or []:
             self.report.record(item.get("disposition", {}))
             self.items.append(item)
+            self.searched.update((item["ordinal"], " ".join(t.split()).casefold())
+                                 for t in item.get("searchedIntents", []))
+            for term in item["disposition"].get("meaningOptions", []):
+                self.meaning_terms[item["name"], term["termRef"]] = term
 
     def model(self, obs, args, step):
         data = obs.get("data")
@@ -337,7 +357,7 @@ class Flow:
                 expected = args["expectedRevision"]
                 require(type(value) is int and (value >= expected if poll else value == expected),
                         "lettura di altra revisione")
-            self.track_revision(sequence, value, pinned=pinned and not poll)
+            self.track_revision(sequence, value, pinned=pinned and not poll, labels=draft and self.labelled(obs.get("tableDraft")))
         self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
@@ -378,13 +398,13 @@ class Flow:
     def texts(self):
         return self.taken.get("search", {})
 
-    def next_search(self, options, refused=True, reason=None):
+    def next_search(self, options, refused=True, reason=None, suggestions=False):
         # Una ricerca rimandata da MCP non è stata registrata: la bozza ha ancora la stessa revisione e si ripete.
         if options and self.postponed == "search" and options[0]["expectedRevision"] == self.asked[0]:
             self.searched -= self.asked[1]
         before = set(self.searched)
         chosen = search_again(self.report, options, self.items, self.texts(), self.searched, refused,
-                              local_fields(self.reading or {}), reason)
+                              local_fields(self.reading or {}), reason, suggestions)
         if chosen:
             self.asked = chosen["expectedRevision"], self.searched - before
         return chosen
@@ -395,7 +415,31 @@ class Flow:
         self.previous_class = (self.draft or {}).get("rowClass", {}).get("classRef", self.chosen)
         self.revision, self.reading, self.again = self.revision - 1, None, self.taken
 
+    def record_exclusions(self, args):
+        names = {i["ordinal"]: i["name"] for i in self.items}
+        for change in args["decisions"]:
+            if change["action"] == "EXCLUDE":
+                self.exclusions[names[change["ordinal"]]] = change["reason"]
+
+    def adapt_groups(self):
+        plan = self.reading
+        groups = plan.get("groups", [])
+        excluded = {i["name"] for i in self.items if i.get("disposition", {}).get("kind") == "EXCLUDE"}
+        invalid = sorted({c["field"] for g in groups for c in g["when"]} & excluded)
+        if not invalid:
+            return
+        included = [g for g in groups if g["action"] == "INCLUDE"]
+        if not included or any(g.get("scope") != "LOT" or not g.get("key")
+                               or g["key"] != included[0]["key"]
+                               or g.get("classIri") != self.draft["rowClass"]["classRef"] for g in included):
+            raise NoFitBlocked("Condizione esclusa e gruppi senza classe e chiave comuni")
+        self.reading = dict(plan, key=included[0]["key"])
+        del self.reading["groups"]
+        self.report.current["singleUnit"] = dict(
+            fields=invalid, reason="Una sola unità perché le colonne escluse non possono determinare i gruppi.")
+
     def search(self, args):
+        self.record_exclusions(args)
         self.searching = args
         self.defer_proposal()
         return DECIDE, args
@@ -406,16 +450,21 @@ class Flow:
         require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
         self.revision += 1
         self.reading, self.local_answer, self.taken = proposal(
-            self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck, self.again)
-        self.again = None
-        optional = self.next_search(searches, refused=not plans, reason=reason)
+            self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck,
+            self.again or self.pending_plan)
+        self.again = self.pending_plan = None
+        # Se MCP accetta il piano con la nota ancora aperta, il significato resta quello:
+        # le segnalazioni del driver riguardano chiave, lettore e dipendenze.
+        optional = None if plans and reason == "CSV_REVIEW_COLUMNS" else self.next_search(
+            searches, refused=not plans, reason=reason)
         if optional:
             return self.search(optional)
+        self.adapt_groups()
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
         self.proposal_key = args.get("commandKey")
-        self.proposal_action = "PROPOSE"
+        self.proposal_action, self.proposed = "PROPOSE", self.revision
         if self.revision == 1:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
@@ -442,12 +491,14 @@ class Flow:
                 return self.search(search)
             intent = self.taken.get("noFit", {}).get(name, {})
             exclude = alternatives("EXCLUDE")
-            if len(exclude) != 1 or name in key_fields(self.reading) or intent.get("action") != "exclude":
+            if not exclude or name in key_fields(self.reading) or not (
+                    intent or self.taken.get("meaning", {}).get(name)
+                    or self.taken.get("csvPlan", {}).get("fields", {}).get(name, {}).get("reason")):
                 why = "testi esauriti" if self.texts().get(name) else "testi assenti"
                 if not alternatives("REFORMULATE"):
                     why = "ricerca non offerta"
                 raise NoFitBlocked(f"CSV_TERM_UNVERIFIABLE: {name}, {why}, nessuna alternativa autorizzata")
-            args = no_fit(exclude, self.items, self.reading, {name: intent})
+            args = no_fit(exclude, self.items, self.reading, self.taken, self.searched)
             self.reading = after_exclusions(self.reading, {name})
             self.report.exchange("exclude", "chatbot", "driver")
         self.asked = args["expectedRevision"], set()
@@ -455,9 +506,33 @@ class Flow:
 
     def choose(self, options, reason=None, action=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
+        if reason == "CSV_MEANING_REQUIRED":
+            require(action == "BLOCKED" and self.draft, "scelta di significato senza bozza")
+            self.meaning_required = True
+            if self.reading and self.revision > int(bool(self.feedback)):
+                self.defer_proposal()
+            if not self.again and not self.pending_plan:
+                # La richiesta può precedere la prima pagina completa della proposta.
+                self.pending_plan = self.decisions.choose(
+                    self.gateway, "plan", revision=self.revision + 1, rowClass=self.draft["rowClass"]["classRef"],
+                    columns=[dict(name=i["name"], meaningOptions=i["disposition"].get("meaningOptions", []))
+                             for i in self.draft["items"]], feedback=self.feedback, recheck=self.recheck)
+            choice = self.again or self.pending_plan
+            require(choice["revision"] == self.revision + 1, "revisione della decisione errata")
+            if self.postponed == "search" and self.asked and self.draft["revision"] == self.asked[0]:
+                self.searched -= self.asked[1]
+            before = self.searched.copy()
+            self.searching = meaning_batch(self.draft, [a for t, a in calls if t == DECIDE], choice, self.searched)
+            self.asked = self.draft["revision"], self.searched - before
+            self.record_exclusions(self.searching)
+            self.report.exchange("meaning", "chatbot", "driver")
+            return DECIDE, self.searching
         # Una ricerca TERMS può restituire la lettura già concordata, anche
         # citata. Rigenerarla dai candidati perderebbe esclusioni e chiavi locali.
-        if reason == "CSV_PLAN_REQUIRED" and self.again and self.draft and not self.draft.get("nextCursor"):
+        # Dopo una segnalazione MCP offre invece il piano della revisione precedente:
+        # se quello nuovo non è ancora stato inviato, vale la risposta della persona.
+        fresh = bool(self.feedback) and self.proposed != self.revision + 1
+        if reason == "CSV_PLAN_REQUIRED" and self.again and not fresh and self.draft and not self.draft.get("nextCursor"):
             offers = [a for tool, a in calls if tool == DECIDE and a.get("rowAction") == "PROPOSE"
                       and "csvPlan" in a]
             if offers:
@@ -473,6 +548,13 @@ class Flow:
                 self.revision += 1
                 self.reading, self.again = saved, None
                 self.proposal_key, self.proposal_action = matches[0].get("commandKey"), "PROPOSE"
+                self.adapt_groups()
+                if self.reading != saved:
+                    key = self.draft.get("proposalKey")
+                    require(key, "Piano conservato con condizione esclusa, manca una nuova proposta")
+                    self.proposal_key = key
+                    return DECIDE, dict(analysisId=self.draft["analysisId"], expectedRevision=self.draft["revision"],
+                                        commandKey=key, rowAction="PROPOSE", csvPlan=self.reading)
                 return DECIDE, matches[0]
         local = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args and (
             args.get("rowAction") == "PROPOSE_LOCAL" or
@@ -485,14 +567,28 @@ class Flow:
         term = reason == "CSV_TERM_UNVERIFIABLE" or any(
             a.get("reasonCode") == "CSV_TERM_UNVERIFIABLE" for a in options)
         offers = [a for tool, a in calls if tool == DECIDE and a.get("decisions")] if term else []
-        if (offers or local or missing or linked) and not self.reading and self.again:
+        reopen = [args for tool, args in calls if tool == DECIDE and [
+            d.get("action") for d in args.get("decisions", [])] == ["REOPEN"]]
+        if (offers or local or missing or linked or reopen) and not self.reading and self.again:
             # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
             self.revision += 1
             self.reading, self.again = self.previous_reading, None
         if offers:
             return self.unverifiable(offers)
+        if reopen:
+            # La persona ha chiesto come chiave una colonna esclusa in un giro precedente.
+            names = {i["ordinal"]: i["name"] for i in self.items}
+            name = names.get(reopen[0]["decisions"][0]["ordinal"])
+            if len(reopen) != 1 or not self.reading or name not in key_fields(self.reading) or name in self.reopened:
+                raise NoFitBlocked(f"{reason}: riapertura di {name} non prevista o ripetuta")
+            self.reopened.add(name)
+            self.exclusions.pop(name, None)
+            self.report.exchange("reopen", "chatbot", "driver")
+            self.asked = reopen[0]["expectedRevision"], set()
+            return self.search(reopen[0])
         if local and self.reading:
-            args = local_key(self.report, local, self.reading, self.local_answer)
+            excluded = {i["name"] for i in self.items if i.get("disposition", {}).get("kind") == "EXCLUDE"}
+            args = local_key(self.report, local, self.reading, self.local_answer, excluded)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             self.proposal_action = args["rowAction"]
             if self.proposal_action == "PROPOSE_LOCAL":
@@ -511,19 +607,18 @@ class Flow:
                 raise NoFitBlocked("NO_FIT_CANDIDATE: manca la proposta da correggere")
             intents = self.taken.get("noFit", {})
             offered = [a for a in options if a.get("tool") == DECIDE and DECIDE in self.gateway.tools]
-            if linked:
-                pages = [args for tool, args in calls if tool == READ and args.get("view") == "ROW_MODEL"]
-                if pages:
-                    require(len(pages) == 1 and pages[0]["offset"] > self.link_offset,
-                            "pagina dei collegamenti non progressiva")
-                    self.link_offset = pages[0]["offset"]
-                    self.link_pages.extend(offered)
-                    return READ, pages[0]
-                offered = self.link_pages + offered
-                if self.link_pages:
-                    require(len({(a["arguments"]["expectedRevision"], d["ordinal"])
-                                 for a in offered for d in a["arguments"]["decisions"]}) == 1,
-                            "colonna o revisione cambiata fra pagine dei collegamenti")
+            pages = [args for tool, args in calls if tool == READ and args.get("view") == "ROW_MODEL"]
+            if pages:
+                require(len(pages) == 1 and pages[0].get("offset", 0) > self.link_offset,
+                        "pagina dei collegamenti non progressiva")
+                self.link_offset = pages[0]["offset"]
+                self.link_pages.extend(offered)
+                return READ, pages[0]
+            offered = self.link_pages + offered
+            if self.link_pages:
+                require(len({(a["arguments"]["expectedRevision"], d["ordinal"] if linked else None)
+                             for a in offered for d in a["arguments"].get("decisions", [])}) == 1,
+                        "colonna o revisione cambiata fra pagine dei collegamenti")
             self.link_pages, self.link_offset = [], 0
             args = linked_choice(offered, self.items, self.reading, intents, self.link_attempts, self.link_roots)
             if args:
@@ -534,13 +629,13 @@ class Flow:
                     self.searching = args
                     return DECIDE, args
                 return self.search(args)
-            changes = [d for a in offered for d in a["arguments"].get("decisions", [])]
-            # Una chiave senza EXCLUDE può ancora avere una ricerca disponibile.
-            if missing and searches and all(d["action"] == "REFORMULATE" for d in changes):
-                search = self.next_search(searches, refused=False)
+            searches = [a["arguments"] for a in offered if any(
+                d["action"] == "REFORMULATE" for d in a["arguments"].get("decisions", []))]
+            if searches:
+                search = self.next_search(searches, refused=False, suggestions=True)
                 if search:
                     return self.search(search)
-            args = no_fit([a["arguments"] for a in offered], self.items, self.reading, intents)
+            args = no_fit([a["arguments"] for a in offered], self.items, self.reading, self.taken, self.searched)
             names = {item["ordinal"]: item["name"] for item in self.items}
             self.reading = after_exclusions(self.reading, {names[c["ordinal"]] for c in args["decisions"]})
             self.report.exchange("exclude", "chatbot", "driver")
@@ -548,6 +643,8 @@ class Flow:
             return self.search(args)
         # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
         plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
+        if fresh and reason == "CSV_PLAN_REQUIRED":
+            plans = [{k: v for k, v in args.items() if k != "csvPlan"} for args in plans]
         if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):
             # Proposta rimandata da MCP, non rifiutata: non è stata registrata e si ripresenta la stessa lettura.
             self.defer_proposal()
@@ -555,7 +652,7 @@ class Flow:
             return self.search(self.next_search(searches, reason=reason))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         # Nella bozza MCP offre anche «cerca un'altra classe» (ABSTAIN): non è una scelta da fare se la classe c'è già.
-        if (self.draft or {}).get("phase") not in (None, "CLASS_CHOICE") and all(
+        if (self.draft or {}).get("rowClass", {}).get("classRef") and self.draft.get("phase") != "CLASS_CHOICE" and all(
                 a["rowClassChoice"].get("action") == "ABSTAIN" for a in choices):
             choices = []
         if choices:
@@ -604,11 +701,18 @@ class Flow:
         details = inspect_card(card, self.raw, self.refs["assetId"], self.unit, self.station, challenge,
                                self.reading, self.items, self.version, compact_local=self.proposal_action == "PROPOSE_LOCAL",
                                terms_published=self.terms_revision == self.revision, diagnostics=self.step)
+        if self.terms_revision == self.revision:
+            # La pubblicazione dei termini approvati in questa revisione fa avanzare il catalogo:
+            # la scheda è legata a quello nuovo, che vale anche per la revisione successiva.
+            self.catalog = details["catalogHash"]
         require(details["catalogHash"] == self.catalog
                 and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
                 "revisione, catalogo o classe discordante dalla preparazione")
-        self.checking_first = False
         target = self.report.steps[self.revision - 1]
+        check_meanings(card["rowModel"]["plan"], self.items, self.taken.get("meaning", {}),
+                       self.meaning_terms, target, self.meaning_required, self.exclusions,
+                       self.taken.get("sameMeaning"))
+        self.checking_first = False
         target["receiptEvidence"] = "ricevuta Onboarding riletta in THS"
         target["fingerprints"].update(details)
         if self.first:
@@ -731,6 +835,8 @@ class Flow:
         state.update(owner=self.version, modelState=obs.get("data", {}).get("status"), changes=bool(self.feedback),
                      proposals=self.revision, human=bool(self.first), approved=self.publication.approved)
         page = {k: args[k] for k in ("view", "offset", "jobId", "unitRef") if k in args}
+        if tool == DECIDE:
+            page["draftRevision"] = args.get("expectedRevision")
         page["columns"] = [i.get("ordinal") for i in obs.get("tableDraft", {}).get("items") or []]
         key = fingerprint([tool, page, state, step.get("tool")])
         self.cycles[key] = self.cycles.get(key, 0) + 1
@@ -738,6 +844,8 @@ class Flow:
 
     def follow(self, step):
         options = step.get("alternatives", [])
+        if step.get("reasonCode") == "CSV_MEANING_REQUIRED":
+            require(step.get("actor") == "AGENT" and options, "scelta di significato non offerta al chatbot")
         human = step.get("human")
         if step.get("action") == "WAIT_FOR_HUMAN":
             require(human or any(opt.get("human") for opt in options),
