@@ -543,6 +543,8 @@ def main(argv=None) -> None:
                     exec(compile(helper["pinned_blob"](cfg, "site_seaweedfs"),
                                  "site_seaweedfs.py", "exec"), vars(module))
                 owner = module
+                if args.mode == "apply":
+                    owner.promotion.unconsumed(journal, args.plan_sha256, owner.REVIEW)
             return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
