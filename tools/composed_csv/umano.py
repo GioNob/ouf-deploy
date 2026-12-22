@@ -17,7 +17,8 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
-from config import QUI, Banco
+from config import Banco
+from guasti import file_compose
 
 ISTRUZIONI = """Rispondi in italiano.
 Lavori solo con gli strumenti ouf. Se non li vedi, di' che il collegamento al banco non è attivo e fermati: non chiedere file, percorsi o dati.
@@ -60,7 +61,7 @@ def chatbot(banco: Banco) -> tuple[list[str], dict]:
     lavoro = cartella(banco) / "chatbot"
     lavoro.mkdir(parents=True, exist_ok=True)
     (lavoro / "mcp.json").write_text(json.dumps({"mcpServers": {"ouf": {"type": "stdio", "command": "docker", "args": [
-        "compose", "--progress", "quiet", "--env-file", str(banco.generati / "compose.env"), "-f", str(QUI / "compose.yaml"),
+        "compose", "--progress", "quiet", "--env-file", str(banco.generati / "compose.env"), *file_compose(banco),
         "run", "--rm", "--no-deps", "-T", "strumenti", "/servizi/ponte.py"]}}}, indent=1), encoding="utf-8")
     programma = shutil.which("claude")
     if programma is None:
