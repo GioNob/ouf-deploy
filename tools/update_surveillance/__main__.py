@@ -6,9 +6,9 @@ import sys
 from urllib.parse import quote
 
 from . import scan
-from .core import WORKFLOW, authorize, digest, due, now, request, require
+from .core import WORKFLOW, authorize, digest, due, now, proposal, request, require
 from .github import ensure_pr, qualify, repository
-from .journal import deliver, event, open_history, prepare, project_incidents, record
+from .journal import deliver, event, open_history, prepare, previous, project_incidents, record
 
 
 def enabled(name):
@@ -34,11 +34,16 @@ def surveillance(site, db, owner, api, run, clock):
         if reservation:
             with db:
                 db.execute("INSERT INTO sent VALUES(?)", ("scan:" + reservation,))
-        gaps = collect(site, db, api, run, clock, publish)
-        report = dict(run=run, reservationRef=reservation, gaps=gaps, checkedAt=clock.isoformat(),
+        gaps, coverage, seen = collect(site, db, api, run, clock, publish)
+        report = dict(run=run, reservationRef=reservation, gaps=gaps, coverage=coverage, checkedAt=clock.isoformat(),
                       status="PARTIAL" if gaps else "COMPLETE")
         with db:
             event(db, report["status"], report)
+            if not gaps:
+                for key, in db.execute("SELECT DISTINCT id FROM retries").fetchall():
+                    if key not in seen:
+                        db.execute("DELETE FROM retries WHERE id=?", (key,))
+    retry_actions(site, db, api, clock, publish)
     if publish:
         try:
             deliver(db, owner)
@@ -53,11 +58,13 @@ def surveillance(site, db, owner, api, run, clock):
 
 def collect(site, db, api, run, clock, publish):
     gaps = []
+    coverage, seen = {}, set()
     validate = validator()
     require(site["components"], "INVENTORY_EMPTY")
     for name, c in site["components"].items():
         try:
             installed = scan.inventory(c, clock)
+            coverage[name] = installed["currentImageId"]
         except Exception:
             gaps.append([name, "inventory"])
             continue
@@ -83,35 +90,82 @@ def collect(site, db, api, run, clock, publish):
             issue = prepare(site, name, installed, finding, run, clock, db)
             issue["evidenceRefs"] = sorted(set(issue["evidenceRefs"] + [c["packageRef"]]))
             key = issue["dedupKey"]
+            seen.add(key)
+            tasks = []
             if issue["severity"] not in ("LOW", "INFO") and key in site["proofs"]:
                 try:
-                    proof = site["proofs"][key]
-                    require(not issue.keys() & proof["candidate"].keys(), "BASELINE_OVERRIDE")
-                    candidate = {**issue, **proof["candidate"], "evidenceRefs": list(issue["evidenceRefs"])}
-                    candidate["evidenceRefs"] += ["plan:" + digest(proof["plan"]),
-                                                  "recovery:" + digest(proof["recovery"])]
-                    qualify(candidate, site, api, clock)
-                    issue = dict(candidate, state="READY_FOR_REVIEW")
+                    candidate = qualified(issue, site, api, clock)
+                    validate(dict(candidate, proposalHash=proposal(candidate)))
+                    issue = candidate
                 except Exception:
                     issue["state"] = "BLOCKED"
-                    gaps.append([name, "qualification"])
+                    tasks.append("qualification")
             try:
                 record(db, issue, finding.get("observation"), validate, publish)
             except Exception:
                 gaps.append([name, "invalid-notice"])
                 continue
             if enabled("UPDATE_PR_ENABLED") and problem in c["edits"] and issue["severity"] != "LOW":
-                edit = c["edits"][problem]
-                token = digest([key, edit])
-                if not db.execute("SELECT 1 FROM sent WHERE id=?", (token,)).fetchone():
-                    try:
-                        number = ensure_pr(api, c, issue, edit)
-                        with db:
-                            db.execute("INSERT INTO sent VALUES(?)", (token,))
-                            event(db, "PR", [key, number])
-                    except Exception:
-                        gaps.append([name, "pr"])
-    return gaps
+                try:
+                    publish_pr(db, api, c, issue, problem)
+                except Exception:
+                    tasks.append("pr")
+            with db:
+                db.execute("DELETE FROM retries WHERE id=?", (key,))
+                for task in tasks:
+                    defer(db, key, task, problem, clock, 0)
+    return gaps, coverage, seen
+
+
+def qualified(issue, site, api, clock):
+    proof = site["proofs"][issue["dedupKey"]]
+    require(not issue.keys() & proof["candidate"].keys(), "BASELINE_OVERRIDE")
+    candidate = {**issue, **proof["candidate"], "evidenceRefs": list(issue["evidenceRefs"])}
+    candidate["evidenceRefs"] += ["plan:" + digest(proof["plan"]), "recovery:" + digest(proof["recovery"])]
+    qualify(candidate, site, api, clock)
+    return dict(candidate, state="READY_FOR_REVIEW")
+
+
+def publish_pr(db, api, component, issue, problem):
+    edit = component["edits"][problem]
+    key = issue["dedupKey"]
+    token = digest([key, edit])
+    if not db.execute("SELECT 1 FROM sent WHERE id=?", (token,)).fetchone():
+        number = ensure_pr(api, component, issue, edit)
+        with db:
+            db.execute("INSERT INTO sent VALUES(?)", (token,))
+            event(db, "PR", [key, number])
+
+
+def defer(db, key, task, problem, clock, attempts):
+    due_at = clock.timestamp() + 3600 * min(24, 2 ** min(attempts, 5))
+    db.execute("INSERT OR REPLACE INTO retries VALUES(?,?,?,?,?)",
+               (key, task, problem, attempts + 1, due_at))
+    event(db, "RETRY", [key, task, attempts + 1, due_at])
+
+
+def retry_actions(site, db, api, clock, publish):
+    rows = db.execute("SELECT id,task,problem,attempts FROM retries WHERE due<=?", (clock.timestamp(),))
+    for key, task, problem, attempts in rows.fetchall():
+        issue = previous(db, key)
+        component = site["components"].get(issue["componentRef"])
+        if (not component or issue["tenantId"] != site["tenantId"]
+                or issue["installationRef"] != site["installationRef"]):
+            continue
+        if task == "pr" and not enabled("UPDATE_PR_ENABLED"):
+            continue
+        try:
+            if task == "qualification":
+                candidate = qualified(issue, site, api, clock)
+                record(db, candidate, None, validator(), publish, retry=True)
+            else:
+                publish_pr(db, api, component, issue, problem)
+        except Exception:
+            with db:
+                defer(db, key, task, problem, clock, attempts)
+            continue
+        with db:
+            db.execute("DELETE FROM retries WHERE id=? AND task=?", (key, task))
 
 
 def reconcile(site, owner, api, item, clock, dispatch):

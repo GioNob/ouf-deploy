@@ -18,6 +18,8 @@ def open_history(path):
         CREATE TABLE IF NOT EXISTS latest(id TEXT PRIMARY KEY, payload TEXT);
         CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, payload TEXT);
         CREATE TABLE IF NOT EXISTS sent(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS retries(
+            id TEXT, task TEXT, problem TEXT, attempts INTEGER, due REAL, PRIMARY KEY(id, task));
     """)
     return db
 
@@ -46,7 +48,7 @@ def prepare(site, component, installed, finding, run, clock, db):
     return issue
 
 
-def record(db, issue, observation, validate, publish):
+def record(db, issue, observation, validate, publish, *, retry=False):
     old = previous(db, issue["noticeId"])
     if old and (issue["state"] != old["state"] or proposal(issue) != proposal(old)):
         issue["revision"] += 1
@@ -55,7 +57,7 @@ def record(db, issue, observation, validate, publish):
     validate(issue)
     data = json.dumps(issue)
     with db:
-        event(db, "OBSERVED", [issue, observation])
+        event(db, "QUALIFIED" if retry else "OBSERVED", [issue, observation])
         db.execute("INSERT OR REPLACE INTO latest VALUES(?,?)", (issue["noticeId"], data))
         if publish and issue["severity"] not in ("LOW", "INFO"):
             db.execute("INSERT OR IGNORE INTO pending VALUES(?,?)", (digest(issue), data))
@@ -66,6 +68,12 @@ def deliver(db, owner):
     for key, raw in db.execute("SELECT id,payload FROM pending ORDER BY rowid").fetchall():
         try:
             issue = json.loads(raw)
+            latest = previous(db, issue["noticeId"])
+            if latest and latest["revision"] > issue["revision"]:
+                with db:
+                    event(db, "SUPERSEDED", [key, issue["noticeId"], issue["revision"], latest["revision"]])
+                    db.execute("DELETE FROM pending WHERE id=?", (key,))
+                continue
             message = dict(commandKey=digest([key, "notices"]), notice=issue)
             if issue["severity"] in HOURS:
                 message["overdue"] = instant(issue["lastSeenAt"]) >= instant(issue["dueAt"])
@@ -91,8 +99,16 @@ def project_incidents(db, site, path):
         return
     # Rebuild from durable observations. A downgrade is no proof of treatment.
     items = {}
-    for raw, in db.execute("SELECT payload FROM events WHERE kind='OBSERVED' AND seq < ? ORDER BY seq",
-                           (generation,)):
+    affected = {}
+    for kind, raw in db.execute(
+            "SELECT kind,payload FROM events WHERE kind IN ('OBSERVED','COMPLETE') AND seq <= ? ORDER BY seq",
+            (generation,)):
+        if kind == "COMPLETE":
+            coverage = json.loads(raw).get("coverage", {})
+            for key, (component, image) in affected.items():
+                if component in coverage:
+                    items[key]["treatmentVerified"] = coverage[component] != image
+            continue
         issue, _ = json.loads(raw)
         require(issue["tenantId"] == site["tenantId"] and
                 issue["installationRef"] == site["installationRef"], "SCOPE_DRIFT")
@@ -101,6 +117,9 @@ def project_incidents(db, site, path):
             items[key] = dict(dedupKey=key, severity=issue["severity"],
                               firstSeenAt=int(instant(issue["firstSeenAt"]).timestamp()),
                               treatmentVerified=False)
+        if key in items:
+            affected[key] = (issue["componentRef"], issue["currentImageId"])
+            items[key]["treatmentVerified"] = False
     require(len(items) <= 5000, "STATUS_LIMIT")
     data = json.dumps(dict(schema="ouf.update-incident-status.v1", generation=generation,
                            tenantId=site["tenantId"], installationRef=site["installationRef"],

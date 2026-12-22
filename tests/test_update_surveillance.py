@@ -598,3 +598,104 @@ def test_missing_owner_does_not_block_gateway(db, tmp_path, monkeypatch):
     monkeypatch.setattr(journal.os, "replace", lambda *_: pytest.fail("duplicate projection"))
     workflow.surveillance(site, db, lambda route, payload: payload, None, "2", NOW + timedelta(hours=1))
     assert not db.execute("SELECT id FROM pending").fetchall()
+
+
+@pytest.fixture
+def monitored(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPDATE_NOTICE_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("UPDATE_PR_ENABLED", "true")
+    monkeypatch.setattr(scan, "inventory", lambda c, clock: c["image"])
+    monkeypatch.setattr(scan, "sources", lambda *_: [])
+    monkeypatch.setattr(scan, "calendar", lambda c, clock: c["issues"])
+    component = dict(packageRef="pkg", edits={}, image=BASE, issues=[ISSUE])
+    return dict(SITE, components={"instance": component}, proofs={}, incidentStatus=tmp_path / "status")
+
+
+def visit(site, db, hour):
+    workflow.surveillance(site, db, lambda route, data: data, None, str(hour), NOW + timedelta(hours=hour))
+    return json.loads(site["incidentStatus"].read_bytes())["items"][0]
+
+
+def add_proof(monitored, db, key):
+    scratch = journal.open_history(":memory:")
+    site, item, _ = candidate(scratch)
+    scratch.close()
+    proof = site["proofs"][key]
+    baseline = journal.prepare(SITE, "instance", BASE, ISSUE, "1", NOW, db)
+    proof["candidate"] = {k: v for k, v in item["notice"].items()
+                          if k not in baseline and k not in ("proposalHash", "decisionRef")}
+    monitored["proofs"][key] = proof
+
+
+def test_expired_proof_then_replacement(monitored, db):
+    key = journal.prepare(SITE, "instance", BASE, ISSUE, "1", NOW, db)["noticeId"]
+    add_proof(monitored, db, key)
+    proof = monitored["proofs"][key]
+    proof["candidate"]["candidateExpiresAt"] = NOW.isoformat()
+    assert visit(monitored, db, 0)["severity"] == "HIGH"
+    assert journal.previous(db, key)["state"] == "BLOCKED"
+    proof["candidate"]["candidateExpiresAt"] = FUTURE
+    workflow.surveillance(monitored, db, lambda route, data: data, gh, "2", NOW + timedelta(hours=1))
+    updated = journal.previous(db, key)
+    assert updated["state"] == "READY_FOR_REVIEW"
+    assert updated["lastSeenAt"] == NOW.isoformat()
+
+
+@pytest.mark.parametrize("task", ["qualify", "ensure_pr"])
+def test_independent_retry(monitored, db, monkeypatch, task):
+    calls, scans = [], []
+    monkeypatch.setattr(scan, "sources", lambda *_: scans.append(1) or [])
+    key = journal.prepare(SITE, "instance", BASE, ISSUE, "1", NOW, db)["noticeId"]
+    if task == "qualify":
+        add_proof(monitored, db, key)
+    else:
+        monitored["components"]["instance"]["edits"]["id"] = {"blob": "b"}
+
+    def flaky(*args):
+        calls.append(1)
+        if len(calls) < 3:
+            raise TimeoutError
+        return 42
+
+    monkeypatch.setattr(workflow, task, flaky)
+    for hour, attempts in enumerate([1, 2, 2, 3, 3]):
+        assert visit(monitored, db, hour)["severity"] == "HIGH"
+        assert len(calls) == attempts and len(scans) == 1
+    assert not db.execute("SELECT 1 FROM retries").fetchall()
+
+
+def test_verified_image(monitored, db):
+    component = monitored["components"]["instance"]
+    assert not visit(monitored, db, 0)["treatmentVerified"]
+    component["issues"] = []
+    assert not visit(monitored, db, 168)["treatmentVerified"]
+    component["image"] = dict(BASE, currentImageId="sha256:" + "2"*64)
+    monitored["components"] = {"other": component}
+    assert not visit(monitored, db, 336)["treatmentVerified"]
+    monitored["components"] = {"instance": component}
+    before = monitored["incidentStatus"].read_bytes()
+    monitored["components"]["other"] = {}
+    with pytest.raises(ValueError, match="PARTIAL"):
+        visit(monitored, db, 504)
+    assert monitored["incidentStatus"].read_bytes() == before
+    del monitored["components"]["other"]
+    assert visit(monitored, db, 505)["treatmentVerified"]
+    component["issues"] = [dict(ISSUE, severity="MEDIUM")]
+    assert not visit(monitored, db, 673)["treatmentVerified"]
+
+
+def test_superseded_timeout(db):
+    def owner(route, payload):
+        if payload["notice"]["revision"] == 1:
+            raise TimeoutError
+        return payload
+
+    for version in ("1", "2"):
+        n = journal.prepare(SITE, "instance", dict(BASE, currentVersion=version), ISSUE, version, NOW, db)
+        journal.record(db, n, {}, workflow.validator(), True)
+        if version == "1":
+            with pytest.raises(TimeoutError):
+                journal.deliver(db, owner)
+    journal.deliver(db, owner)
+    assert not db.execute("SELECT 1 FROM pending").fetchall()
+    assert db.execute("SELECT 1 FROM events WHERE kind='SUPERSEDED'").fetchone()

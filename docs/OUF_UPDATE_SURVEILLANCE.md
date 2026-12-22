@@ -31,8 +31,14 @@ recupero completa, inclusa la perdita del CID alla CREATE.
    Il runner legge dal profilo privato `intervalHours` (24-2160, default 168)
    e l'eventuale `reservationRef` univoco per un controllo immediato. Il journal
    SQLite condiviso tra i giri registra il consumo, la copertura e l'ultimo COMPLETE.
-   Il collegamento alla modifica governata THS e allo storico amministrativo resta da qualificare.
-   I tentativi di consegna continuano anche tra scansioni.
+   **Limite aperto.** La modifica della cadenza da THS e la prenotazione del controllo
+   immediato da THS sono senza proprietario. Claude assegnerà queste funzioni.
+   La lettura dei campi del profilo non implementa i comandi THS.
+   Le consegne continuano tra scansioni. Il journal registra come SUPERSEDED le revisioni
+   superate dello stesso avviso e le elimina dalla coda.
+   Qualificazione e PR fallite non invalidano la copertura. SQLite conserva i tentativi
+   per avviso e operazione. Si riprova dopo 1, 2, 4, 8, 16 e poi 24 ore, senza nuova
+   scansione. Una scansione completa aggiorna le attività ancora pertinenti.
 4. `UPDATE_PR_ENABLED` abilita la sostituzione puntuale su manifest consentiti. Verificare
    gli effetti del merge dalla root del repository con il diff completo, inclusi i file nuovi,
    su stdin di `python -m tools.update_surveillance.preflight`. Un risultato non vuoto richiede
@@ -86,7 +92,10 @@ stato e contenuto per ogni mutazione, rendendo idempotenti le ripetizioni esatte
   `ouf.update-incident-status.v1`, senza contenuto amministrativo. Dimensionare max-age
   sulla cadenza. La generazione deriva dal journal. Un errore di scrittura permette
   di ritentare al giro successivo senza ripubblicare avvisi confermati. Le scansioni
-  parziali preservano il file precedente. Nessuna chiusura senza prova di trattamento.
+  parziali preservano il file precedente. Il journal conserva per ogni scansione completa
+  le immagini installate dei componenti esaminati. Solo l'assenza del problema sullo
+  stesso componente con immagine diversa dall'ultima osservazione verifica il trattamento.
+  La ricomparsa anche a gravità inferiore revoca la verifica.
 - Il task E aggiorna manualmente RISCHI.md nel registro privato tramite riskRef
   e incidentRef dello storico HIGH/CRITICAL. Nessuna API HTTP di rischio o incidente.
 - GET `/release/outbox` restituisce elementi con notice, decision e delivery.
