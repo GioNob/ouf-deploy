@@ -40,7 +40,7 @@
   "opzioniCsv": true,
   "catalogoVivo": true,
   "terminiMancanti": true,
-  "ontopia": "../../../../_corsie/banco/ontopia/696a5b5-3631fc8-default",
+  "ontopia": "../../../../_corsie/banco-d166/ontopia/696a5b5-6e0e37f-default",
   "driver": "../../..",
   "porte": {
     "pubblica": 28443,
