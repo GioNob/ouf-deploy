@@ -331,7 +331,9 @@ def semantic(banco: Banco) -> None:
         comune["ouf"]["semantic"]["discovery-recovery"] = {"max-attempts": 1}
         comune["ouf"]["semantic"]["providers"].update({
             "source-policy": "NATIONAL_THEN_MIRROR",
-            "schema-gov": {"enabled": True, "gateway-base-url": f"https://{banco.nome('fornitore')}:8443"}})
+            "schema-gov": {"enabled": True, "gateway-base-url": f"https://{banco.nome('fornitore')}:8443", "gateway-auth": {
+                "enabled": True, "token-endpoint": banco.emittente + "/protocol/openid-connect/token",
+                "client-id": "ouf-semantic", "client-secret-file": f"{SEGRETI}/ouf-semantic", "scope": iam.SCOPE_NAZIONALE}}})
     _json(banco.generati / "semantic/application.yml", comune)
     # v2 pretende che Semantic stesso verifichi il certificato: un proxy davanti verrebbe respinto.
     _json(banco.generati / "semantic-tls/application.yml", {**comune, "server": {

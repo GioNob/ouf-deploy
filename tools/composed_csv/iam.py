@@ -10,6 +10,8 @@ from materiale import leggi, password, soggetti
 RITORNO_CHATBOT = "http://127.0.0.1/ritorno"
 RUOLO_REVOCA = "ouf-revoca-mandati"
 SCOPE_REVOCA = "ouf.analysis.mandate.revoke"
+# Verso il catalogo nazionale simulato Semantic si presenta come sul sito, con un token proprio.
+SCOPE_NAZIONALE = "banco.catalogo-nazionale.read"
 
 
 def _mappa(nome, tipo, **config):
@@ -89,6 +91,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
     riservati = catalogo.scope_gateway(banco, voci)
     ruolo = lambda s: "scope:" + s
     revoca_csv = ["ouf.authorization.row-revocations.write"] if banco.parametri.get("riprese") else []
+    nazionale = [SCOPE_NAZIONALE] if banco.parametri.get("riprese") else []
     conti = {"ouf-identita": {"clientRoles": {"realm-management": ["view-users"]}}}
     tenant = banco.parametri["tenant"]
     di_persona = [*_comuni(banco), _attributo("tenant_id"),
@@ -106,6 +109,8 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         facoltativi = {richiesti[c] for c in elenco} | set(catalogo.scope_csv(risorse, nome)) | ({*di_mcp, catalogo.RECUPERO} if nome == "ouf-mcp-server" else set())
         if facoltativi & riservati.keys():
             conti[nome] = {"realmRoles": [ruolo(s) for s in sorted(facoltativi & riservati.keys())]}
+        if nome == "ouf-semantic":
+            facoltativi |= set(nazionale)
         client.append(_servizio(banco, nome, optionalClientScopes=sorted(facoltativi)))
     client += [
         # Profilo M8 v3: Authorization rilegge persona e ruoli e introspeziona il token. Nessuno scope di ouf.
@@ -142,7 +147,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         "clientScopes": [
             {"name": s, "protocol": "openid-connect", "attributes": {
                 "include.in.token.scope": "true", "display.on.consent.screen": "false"}}
-            for s in sorted({*umani, *servizi, *riservati, *revoca_csv, catalogo.RECUPERO})] + [
+            for s in sorted({*umani, *servizi, *riservati, *revoca_csv, *nazionale, catalogo.RECUPERO})] + [
             # Keycloak introspeziona un token solo per un client compreso nella sua udienza: la porta lo scope di revoca, chiesto apposta.
             {"name": SCOPE_REVOCA, "protocol": "openid-connect", "protocolMappers": [
                 _mappa("udienza", "oidc-audience-mapper", **{"included.custom.audience": "ouf-identita"})],
