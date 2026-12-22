@@ -431,6 +431,24 @@ class Governed(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cli()
 
+    def test_consumed_job_cannot_approve_another_step(self):
+        """Step 11 verifies its listeners after this service: the later step must see its reviews."""
+        plan = self.cli()
+        self.approve(plan)
+        ready = self.cli(plan)
+        verify = self.prior.cli()
+        self.assertEqual(verify["action"], "verify")
+        self.prior.approve(verify, ready["jobId"])
+        before = self.f.snapshot()
+        with self.assertRaisesRegex(ValueError, prior.pki.REVIEW):
+            self.prior.cli(verify)
+        self.assertEqual(self.f.snapshot(), before)
+        self.assertEqual(self.cli()["status"], "UNCHANGED")
+        self.prior.approve(verify)
+        self.assertEqual(self.prior.cli(verify)["status"], "READY")
+        for arg in (None, plan):
+            self.assertEqual(self.cli(arg)["previousReceiptSha256"], sha(ready))
+
     def test_c7_drift_under_lock(self):
         plan = self.cli()
         self.approve(plan)

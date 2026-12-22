@@ -181,6 +181,13 @@ class SameHost(step12.GovernedFixture):
 
     def test_storage_then_database_and_replay(self):
         storage = self.install_storage()
+        plan = self.cli()
+        self.f.approve(plan, contract=pg.REVIEW_CONTRACT, jobId=storage["jobId"])
+        with self.assertRaisesRegex(ValueError, pg.REVIEW):
+            self.cli(plan)
+        self.assertFalse(self.db.done)
+        self.assertFalse(list(self.journal.glob("site-postgresql-*")))
+        self.assertEqual(self.storage()["status"], "UNCHANGED")
         database = self.install_database()
         self.assert_settled(database, storage)
 

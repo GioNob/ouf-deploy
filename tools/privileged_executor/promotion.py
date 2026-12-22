@@ -204,6 +204,24 @@ def review_keys(approval):
     return {approval["reviewRef"], (approval["runId"], approval["runAttempt"], approval["jobId"])}
 
 
+def unconsumed(journal, approved, denial):
+    """One protected job approves one plan, whichever step consumed it first.
+
+    A step replays only its predecessors. The shared journal also holds the
+    intents of later steps, so check them all before entering the owner.
+    """
+    path = journal / ("a2-review-" + approved + ".json")
+    if not path.exists():
+        return  # The owner alone decides whether this plan needs a review.
+    approval = record(path, denial)
+    require({"reviewRef", "runId", "runAttempt", "jobId"} <= set(approval), denial)
+    keys = review_keys(approval)
+    for intent in sorted(journal.glob("*.intent.json")):
+        consumed = record(intent, RECONCILE)
+        if consumed["plan"]["planSha256"] != approved:
+            require(keys.isdisjoint(review_keys(consumed["review"])), denial)
+
+
 def history(root, journal, cfg, seed, seed_reviews):
     manifest = {"contract": "ouf.a2-capabilities.v1", "attempt": 0, "grants": [],
                 "seedReceiptSha256": seed, "receiptSha256": seed}

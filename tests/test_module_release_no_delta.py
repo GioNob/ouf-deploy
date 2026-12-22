@@ -783,7 +783,7 @@ class NoDeltaParity(unittest.TestCase):
         for path, expected in {
             "tools/privileged_executor/host-register.json": "29a1be65a8c247554163698dafe022b25dc15412bf6985ebb627add3df7f89a8",
             "tools/privileged_executor/mandate.py": "1f980435e30e08d2d959bc9c4283200b24f9fad7c260dfcace4ad7ad5ffbd081",
-            "scripts/install-ouf-a2.py": "7f1482e67b1e7509f0747066e1f792068630e8174162cfc6145b68ee6b87e40a",
+            "scripts/install-ouf-a2.py": "e739320c1541f859fd7eacafe91b4792efcc02006ced904a86310c1cdddd1b13",
             "tools/site_profile/projections.py": "d4dbe1da1cf6a4d074086ec80aa09c3ac238b1d79b80407f7afb26f81ac42a14",
             "tools/site_profile/consumers.py": "ae056386bbec258ddf8b98f4cd31e9e7878c9a6a330e37b0550e8b4cec5bc670",
         }.items():

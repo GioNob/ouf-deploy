@@ -556,6 +556,8 @@ def main(argv=None) -> None:
                     if args.operation == "site-ingress":
                         module.iam_owner = pinned("site_iam")
                 owner = module
+                if args.mode == "apply":
+                    owner.promotion.unconsumed(journal, args.plan_sha256, owner.REVIEW)
             return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
