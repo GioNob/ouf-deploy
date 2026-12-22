@@ -24,7 +24,7 @@ def test_partial(monkeypatch, tmp_path):
         return dict(jsonrpc="2.0", id=json.loads(body)["id"],
                     result=dict(structuredContent={"next": dict(action="POLL")}))
 
-    gateway = Gateway(dict(limits=dict(seconds=30, timeout=5, requests=3), bearerFile=token),
+    gateway = Gateway(dict(limits=dict(seconds=30, timeout=5, requests=3), bearerFile=token, gateway="https://gateway.test"),
                       report, transport)
     gateway.tools.add(READ)
     gateway.call(READ, {"private": "secret"})

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import test_driver
-from fake_server import StrictServer, call, h, poll, uid, read_model
+from fake_server import StrictServer, call, h, poll, uid, read_model, wait
 from tools.composed_csv.driver.common import Divergence
 from tools.composed_csv.driver.evidence import csv_rows, profile
 
@@ -466,6 +466,23 @@ class Sequences(unittest.TestCase):
                 self.assertFalse(self.server.confirmed)
                 if fault in ("link", "card", "progress"):
                     self.assertFalse(hasattr(self.server, "notes"))
+
+    def test_link_repeated_after_approval(self):
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.load("B")
+                seen = []
+                def edit(body):
+                    if self.server.confirmed and not seen and body.get("next", {}).get("action") == "POLL":
+                        seen.append(1)
+                        body["next"] = wait("APPROVE_OR_REJECT", "/trusted-human/onboarding/?challenge="
+                                            + (self.server.challenge if same else uid()))
+                steps = self.alter(edit)
+                self.assertTrue(seen)
+                if same:
+                    self.complete(steps)
+                else:
+                    self.assertIn("ERROR", [s["outcome"] for s in steps])
 
     def test_optional_details_and_comparison_values(self):
         self.load("A-semi")

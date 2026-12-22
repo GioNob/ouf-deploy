@@ -823,9 +823,13 @@ class Flow:
                 self.bind(receipt)
                 self.handoff = handoff
         else:
-            require(human["decisionKind"] == "APPROVE_OR_REJECT" and not self.publication.approved,
-                    "richiesta HUMAN fuori perimetro")
-            self.review(self.gateway.challenge(human["reviewUrl"]), deadline)
+            require(human["decisionKind"] == "APPROVE_OR_REJECT", "richiesta HUMAN fuori perimetro")
+            challenge = self.gateway.challenge(human["reviewUrl"])
+            if self.publication.approved:
+                # Un'attesa può finire prima che MCP rilegga la decisione: il link è lo stesso e la persona ha già deciso.
+                require(self.prepared and challenge == self.prepared["challengeId"], "richiesta HUMAN fuori perimetro")
+                return
+            self.review(challenge, deadline)
 
     def guard(self, tool, args, obs, step):
         if tool == DECIDE:
