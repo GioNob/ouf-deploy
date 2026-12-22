@@ -111,8 +111,8 @@ def books(stage, deploy, origin, artifact):
     d080.dump(stage / "pins.json", dict(sourceCommit=deploy, manifestSha256=sha(delivery["SHA256SUMS"]),
                                         runbooks=pins))
     if artifact:
-        # The forward head already has the generic roles of the retained return.
-        roles = set(pins) | {f"{op}-{origin+2}" for op in ("start", "stop", "probe")}
+        # Only start is displaced on the retained return. Keep its stop and probe.
+        roles = set(pins) | {f"start-{origin+1}"} | {f"{op}-{origin+2}" for op in ("start", "stop", "probe")}
         d080.dump(stage / "artifacts.json", dict.fromkeys(roles, artifact))
 
 

@@ -117,7 +117,7 @@ def blob(rev, path):
 
 
 CURRENT_RUNBOOKS = generation.current_books()
-RUNBOOK_GROUPS = (CURRENT_RUNBOOKS, LEGACY_RUNBOOKS)
+RUNBOOK_GROUPS = (CURRENT_RUNBOOKS[:1], CURRENT_RUNBOOKS[1:], LEGACY_RUNBOOKS)
 
 
 class R3Runbooks(unittest.TestCase):
@@ -125,7 +125,7 @@ class R3Runbooks(unittest.TestCase):
         self.texts = {path: path.read_text(encoding="utf-8") for group in RUNBOOK_GROUPS for path in group}
         self.deliveries = {path: FETCH.findall(text) for path, text in self.texts.items()}
 
-    def test_same_delivery_in_all_three(self):
+    def test_same_delivery_within_each_generation(self):
         for reference, *others in RUNBOOK_GROUPS:
             self.assertTrue(self.deliveries[reference], reference.name)
             for other in others:
@@ -160,12 +160,13 @@ class R3Runbooks(unittest.TestCase):
         texts = {path.name: self.texts[path] for path in CURRENT_RUNBOOKS}
         installer = RUNBOOK_DIR / generation.AUTOSTART
         texts[installer.name] = installer.read_text(encoding="utf-8")
-        commit = PIN.search(self.texts[CURRENT_RUNBOOKS[0]])[1]
-        with generation.git_sources(commit) as sources:
-            rendered = generation.render(sources, texts)
-        for name, text in rendered.items():
-            with self.subTest(wrapper=name):
-                self.assertEqual(texts[name], text)
+        for commit in {PIN.search(text)[1] for text in texts.values()}:
+            with generation.git_sources(commit) as sources:
+                rendered = generation.render(sources, texts)
+            for name, text in rendered.items():
+                if PIN.search(texts[name])[1] == commit:
+                    with self.subTest(wrapper=name):
+                        self.assertEqual(texts[name], text)
 
     def test_sealed_hashes_are_lf_blobs_at_head(self):
         candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())

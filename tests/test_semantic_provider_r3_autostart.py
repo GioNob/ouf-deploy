@@ -1,6 +1,6 @@
 """Portable D-045 contracts: fake operate, local receipts, simulated time."""
 import ast
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import copy
 from functools import cache
 import hashlib
@@ -18,17 +18,23 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.semantic_provider_r3 import autostart as A
-from test_r3_runbooks import PIN, blob, generation
+from test_r3_runbooks import PIN, generation
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = "11111111-2222-3333-4444-555555555555"
 
 
 @cache
-def delivery_blob(path):
-    """Return the blob from the autostart installer's own pinned revision."""
+def delivery_blobs():
+    """Read the exact pinned Git blobs in one batch."""
     installer = (ROOT / "ops/vps/r3-autostart-install.sh").read_text(encoding="utf-8")
-    return blob(PIN.search(installer)[1], path)
+    paths = re.findall(r"^    '([^']+)': '[0-9a-f]{64}',", installer, re.M)
+    with generation.git_sources(PIN.search(installer)[1]) as sources:
+        return {name: sources.read(name) for name in paths + [generation.AUTOSTART_UNIT]}
+
+
+def delivery_blob(path):
+    return delivery_blobs()[path]
 
 
 def configuration(output="/etc/ouf/deploy-snapshots"):
@@ -448,6 +454,77 @@ class InstallerTests(unittest.TestCase):
             self.plan()
         self.assertFalse(self.ns["DEST"].exists())
         self.assertEqual(self.calls, [])
+
+    def change(self, mode, digest=""):
+        self.ns.update(MODE=mode, REQUESTED=digest)
+        return self.plan()
+
+    def install_previous(self):
+        name = "tools/semantic_provider_routes/quota_migration.py"
+        with generation.git_sources(self.ns["PIN"]) as src:
+            previous = src.read("ops/vps/" + generation.AUTOSTART).decode()
+        revision = PIN.search(previous)[1]
+        with generation.git_sources(revision) as src:
+            old = {key: src.read(key) for key in self.ns["MANIFEST"]
+                   if src.read(key) != self.payload[key]}
+        hashes = {key: hashlib.sha256(raw).hexdigest() for key, raw in old.items()}
+        for key, raw in old.items():
+            self.assertIn(f"'{key}': '{hashes[key]}'", previous)
+            (self.ns["SOURCE"] / key).write_bytes(raw)
+        with patch.dict(self.payload, old), patch.dict(self.ns["MANIFEST"], hashes):
+            self.change("apply", self.plan()["planSha256"])
+        for key in old:
+            (self.ns["SOURCE"] / key).write_bytes(self.payload[key])
+        self.calls.clear()
+        def exchange(left, right):
+            tmp = self.base / "exchange"
+            left.rename(tmp)
+            right.rename(left)
+            tmp.rename(right)
+        self.ns.update(exchange=exchange, boot_lock=lambda: nullcontext(), enabled=lambda cfg: None,
+                       sync_dir=lambda path: None)
+        return self.ns["DEST"] / "source" / name
+
+    def test_qualified_replace_and_rollback(self):
+        path = self.install_previous()
+        receipt = self.ns["DEST"] / "installation-result.json"
+        old = receipt.read_bytes()
+        plan = self.change("replace-plan")
+        self.assertEqual(receipt.read_bytes(), old)
+        with self.assertRaisesRegex(RuntimeError, "PLAN_CHANGED"):
+            self.change("replace", "0"*64)
+        self.change("replace", plan["planSha256"])
+        retained = Path(plan["archive"])
+        self.assertEqual((retained / receipt.name).read_bytes(), old)
+        self.assertEqual(path.read_bytes(), self.payload["tools/semantic_provider_routes/quota_migration.py"])
+        new = receipt.read_bytes()
+        plan = self.change("rollback-plan")
+        previous = retained / path.relative_to(self.ns["DEST"])
+        raw = previous.read_bytes()
+        previous.write_bytes(b"drift")
+        with self.assertRaisesRegex(RuntimeError, "DRIFT"):
+            self.change("rollback", plan["planSha256"])
+        self.assertEqual(receipt.read_bytes(), new)
+        previous.write_bytes(raw)
+        self.change("rollback", plan["planSha256"])
+        self.assertEqual(receipt.read_bytes(), old)
+        self.assertEqual((retained / receipt.name).read_bytes(), new)
+        self.assertFalse(self.calls)
+        with self.assertRaises(RuntimeError):
+            self.change("rollback", plan["planSha256"])
+
+    def test_replace_rechecks_live_tree_under_lock(self):
+        path = self.install_previous()
+        plan = self.change("replace-plan")
+        for item in (path, self.ns["UNIT"], self.ns["DEST"] / "config.json", self.ns["DEST"] / "extra"):
+            with self.subTest(path=item):
+                raw = item.read_bytes() if item.exists() else None
+                item.write_bytes(b"drift")
+                with self.assertRaisesRegex(RuntimeError, "DRIFT"):
+                    self.change("replace", plan["planSha256"])
+                if raw is not None:
+                    item.write_bytes(raw)
+        self.assertFalse(Path(plan["archive"]).exists())
 
     def test_delivery_drift_denies_before_installation(self):
         target = self.ns["SOURCE"] / "tools/semantic_provider_r3/autostart.py"

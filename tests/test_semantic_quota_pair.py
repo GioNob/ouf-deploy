@@ -37,7 +37,7 @@ class QuotaPair(unittest.TestCase):
         executor.RoundTrip().round_trip(signed=True, migrations=[], source_sequence=46,
                                         exercise=exercise, change=True, tail_size=5)
 
-    def roundtrip(self, n, f):
+    def roundtrip(self, n, f, lifecycle=None):
         x = self.fixture
         C = x.C
         model = deepcopy(f.model)
@@ -81,6 +81,8 @@ class QuotaPair(unittest.TestCase):
             x.book["quota_rates"](rates, chosen)
             with self.assertRaises(t.T2.A.OperationDenied):
                 x.book["quota_rates"](dict(rates, target=source), chosen)
+            if lifecycle:
+                lifecycle(auth, signed, receipt)
             role = signed['roles']['southbound']
             prefix = f"versions/{signed['sequence']}/"
             policy = C.document(result['documents'][prefix + 'documents/southbound/frame-policy.json'])
@@ -98,6 +100,137 @@ class QuotaPair(unittest.TestCase):
                 selection['quotaPair'] = dict(pair, southbound='f'*64)
                 with self.assertRaises(t.T2.A.OperationDenied):
                     t.T2.selection(C.canonical(selection), C.document)
+
+    def test_installed_start_pair_and_boot_roundtrip(self):
+        import test_semantic_provider_r3_operate as operate
+        from test_semantic_provider_r3_autostart import InstallerTests, PIN, generation
+        from tools.semantic_pair import PIN as renderer
+        installer = InstallerTests()
+        self.addCleanup(installer.doCleanups)
+        installer.setUp()
+        installer.install_previous()
+        root, unit = installer.ns["DEST"], installer.ns["UNIT"]
+        # Map only the unit paths to the fixture. The receipt and installed
+        # files are read through the normal A2 reader and digest checks.
+        mapped = installer.base / "mapped.service"
+        mapped.write_text(unit.read_text().replace("/etc/ouf/semantic-provider-r3-autostart", root.as_posix()))
+        rev = installer.ns["PIN"]
+        with generation.git_sources(rev) as src:
+            previous = src.read("ops/vps/r3-operate.sh")
+        _, delivery = renderer["reviewed_delivery"](t.ROOT, rev, 46)
+        C, books, p = self.fixture.C, executor.runbooks, executor.pipeline
+        sources = {key: C.sha(delivery[key]) for key in
+                   ("tools/semantic_provider_r3/operate.py", "tools/semantic_provider_routes/quota_migration.py")}
+        review = dict(status="QUOTA_PREFLIGHT_READY", inputsSha256="a"*64, pending=[], startSources=sources)
+        def exercise(f):
+            pair = dict(origin=46)
+            f.cfg["semanticT2Base"]["releases"]["46"]["quotaPair"] = pair
+            cut, _, _ = f.make_cutover("105", "forward", f.new, True)
+            installed = books.Books(f.cfg, f.root)
+            def install(seq, raw):
+                path = f.root / f"start-{seq}"
+                path.write_bytes(raw)
+                f.cfg.setdefault("runbooks", {})[path.name] = dict(path=str(path), sha256=C.sha(raw),
+                                                                  sourceCommit=PIN.search(raw.decode())[1])
+            current = (t.ROOT / "ops/vps/r3-operate.sh").read_bytes()
+            install(47, previous)
+            install(48, current)
+            cut.books.binding.side_effect = lambda op, seq: installed.binding(op, seq) if op == "start" and seq > 46 else None
+            with patch.object(books, "quota_effect", return_value=review), patch.object(books, "trusted", return_value=mapped):
+                with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"):
+                    books.quota_preflight(installed, 47)
+                install(47, current)
+                with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_AUTOSTART_WITH_QUOTA_PAIR"):
+                    books.quota_preflight(installed, 47)
+                self.assertFalse(f.head.waiting)
+                plan = installer.change("replace-plan")
+                installer.change("replace", plan["planSha256"])
+                cut.execute("review-plan")
+                self.assertEqual(cut.record("plan")["quotaPreflight"]["inputsSha256"], review["inputsSha256"])
+                self.assertFalse(f.head.waiting)
+            migration_root = f.root / "migration"
+            migration_root.mkdir()
+            (migration_root / "migration.json").touch()
+            starts = []
+            def start(signed, plan, stage):
+                seq = signed["sequence"]
+                self.assertEqual(installed.binding("start", seq).read_bytes(), current)
+                before = operate.observation()
+                before["authorization"].update(sequence=seq, sha256=C.sha(C.canonical(signed)))
+                before["supervisor"]["authorizationSequence"] = seq
+                for role, row in signed["roles"].items():
+                    before["candidates"][role]["cid"] = row["containerId"]
+                gate = migration.start_window(signed, Path(f.cfg["installRoot"]) / "authorization")
+                if gate:
+                    before["authorization"]["quotaWindow"] = gate
+                args = operate.arguments()
+                with patch.object(operate.O.VR, "plan", return_value={}):
+                    proposal = operate.O.proposal(args, before)
+                p.pair_reopen(cut, plan, stage, proposal)
+                after = operate.successful("start", before)
+                after["authorization"] = before["authorization"]
+                after["supervisor"]["authorizationSequence"] = seq
+                for role in before["candidates"]:
+                    after["candidates"][role]["cid"] = before["candidates"][role]["cid"]
+                self.assertTrue(operate.O.reached(args, before, after))
+                starts.append(seq)
+            def lifecycle(base, signed, receipt):
+                seq = signed["sequence"]
+                original = {key: row["containerId"] for key, row in base["roles"].items()}
+                active = {key: row["containerId"] for key, row in signed["roles"].items()}
+                pair["headSha256"] = C.sha(C.canonical(base))
+                f.cfg["roleCids"] = list(original.values())
+                chain = Path(f.cfg["installRoot"]) / "authorization"
+                chain.mkdir(exist_ok=True, parents=True)
+                (chain / "46.json").write_bytes(C.canonical(base))
+                (chain / f"{seq}.json").write_bytes(C.canonical(signed))
+                window = receipt["plan"]["window"]
+                predecessor = dict(cids=original, r3=dict(version=46, authorization=dict(sha256=pair["headSha256"])))
+                plan = dict(rowModel=f.model, sequence=seq, old=f.old, head=seq-1)
+                stamp = C.sha(C.canonical(signed))
+                auth = dict(sequence=seq, sha256=stamp)
+                hashes = dict(acceptance=signed["acceptanceSha256"], quotaMigration=C.sha(C.canonical(receipt)))
+                issue = dict(payload=signed, payloadSha256=stamp, compositionInputHashes=hashes)
+                claim = dict(versionAfter=seq, authorization=auth, wrapperProposed=dict(sha256="f"*64),
+                             quotaOperationLocks=sorted(active.values()), compositionInputHashes=hashes)
+                cut.forward = seq == 47
+                cut.forward_creation = lambda: cut.path
+                cut.books.call.return_value = issue
+                cut.books.call.side_effect = None
+                with patch.object(migration, "staged_plan", return_value=dict(predecessor=predecessor, window=window)):
+                    if cut.forward:
+                        issue["windowSha256"] = claim["windowSha256"] = window["sha256"]
+                        self.assertEqual(migration.start_window(signed, chain), window)
+                    stage = dict(issue=p.pair_issue(cut, plan, f.new if cut.forward else f.old, seq))
+                    claim["planSha256"] = C.sha(C.canonical(claim))
+                    if cut.forward:
+                        (migration_root / "upgrade-claim.json").write_bytes(C.canonical(claim))
+                        result = dict(versionAfter=seq, authorization=auth, status="SEMANTIC_PROVIDER_R3_UPGRADED_WAITING",
+                                      switchOutcome="REPLACED", wrapperAfter="f"*64, planSha256=claim["planSha256"])
+                        raw = C.canonical(result)
+                        path = migration_root / "result.json"
+                        path.write_bytes(raw)
+                        proof = dict(status="QUOTA_ACTIVATED", cids=active, migrationSha256=hashes["quotaMigration"],
+                                     r3HeadSha256=stamp, upgrade=dict(path=str(path), sha256=C.sha(raw)))
+                        (migration_root / "active.json").write_bytes(C.canonical(proof))
+                    status = "QUOTA_ACTIVATED" if cut.forward else "QUOTA_PREDECESSOR_VERIFIED"
+                    readback = dict(status=status, r3HeadSha256=stamp, planSha256=claim["planSha256"])
+                    with patch.object(p, "quota_readback", return_value=readback):
+                        p.pair_upgrade(cut, plan, stage, lambda *args: claim, cut.books, None)
+                    if cut.forward:
+                        start(signed, plan, stage)
+                    # D-107 closes after first start. The authenticated reboot
+                    # and the restored cohort must both pass real preconditions.
+                    with patch.object(migration.W, "check", side_effect=migration.R.Held("QUOTA_WINDOW_CLOSED")):
+                        start(signed, plan, stage)
+                    p.pair_complete(cut, plan, stage, cut.authority())
+                    self.assertTrue((cut.path / f"quota-{seq}-OPERATE").is_file())
+            with patch.object(migration.Q, "ROOT", migration_root), \
+                    patch.object(migration.C, "read", side_effect=lambda path, *a, **kw: Path(path).read_bytes()):
+                self.roundtrip(46, f, lifecycle)
+            self.assertEqual(starts, [47, 47, 48])
+        executor.RoundTrip().round_trip(signed=True, migrations=[], source_sequence=46,
+                                        exercise=exercise, change=True, tail_size=5)
 
     def test_interruption_during_acceptance_and_emergency_return(self):
         def exercise(f):

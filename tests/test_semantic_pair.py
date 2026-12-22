@@ -121,7 +121,7 @@ class PairPreparation(unittest.TestCase):
         self.output = self.root / "sealed"
         with patch.dict(self.pair.PIN, git=read), patch.dict(self.pair.PIN["commit"].__globals__, git=read):
             self.assertEqual(self.prepare("--artifact-commit", artifact), 0)
-        roles = set(pins["runbooks"]) | {"start-48", "stop-48", "probe-48"}
+        roles = set(pins["runbooks"]) | {"start-47", "start-48", "stop-48", "probe-48"}
         self.assertEqual(d080.load(self.output / "artifacts.json"), dict.fromkeys(roles, artifact))
 
     def test_digest_compiler_inputs(self):

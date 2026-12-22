@@ -2,15 +2,17 @@
 # D-045 / task-61. Consegna LOCALE; nessun download. Non avvia il provider.
 # Uso da checkout locale verificata: sudo bash ops/vps/r3-autostart-install.sh plan
 #                              sudo bash ops/vps/r3-autostart-install.sh apply <planSha256>
+# Consegna presente: replace-plan | replace <planSha256> | rollback-plan | rollback <planSha256>
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=6e44374791e9d55dd3969d588ec9e52b4fc5d3b7
+C=1f1869b630e8b12078e0802da6ba439394245be5
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C OPENSSL_CONF=/dev/null \
   /usr/bin/python3.13 -I -B - "$C" "$SOURCE" "${1:-}" "${2:-}" <<'PY'
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -166,8 +168,8 @@ MANIFEST = {
     'tools/semantic_provider_r3/volatile_restore.py': '00b6672df09758bb7f5b73f60aed0a17ba59780691ca1713d6a73409f15b4481',
     'tools/semantic_provider_routes/custody.py': '2ab7177f21fb5b330473895798c141282cdabc85c245142f96511fa13e848db3',
     'tools/semantic_provider_routes/publication.py': 'eafd9bae591d1b3715dd0f79c5ca9904a1b761e57eb69989d6db7e3c2f9948ba',
-    'tools/semantic_provider_routes/quota_b1.py': 'e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4',
-    'tools/semantic_provider_routes/quota_migration.py': 'fc6df241d1025f22c559cfcc0427fb1abfbb77c10e0855e7d588f1c531c54a26',
+    'tools/semantic_provider_routes/quota_b1.py': '544287e41857a0c727347cbbdfaad1c748bb957d57570e42d060406244f0ce6d',
+    'tools/semantic_provider_routes/quota_migration.py': 'b7b2168091d024d6a8e0682d62019e5a7694702c0b1c0c94d4d6439bdf5648fa',
     'tools/semantic_provider_routes/quota_release.py': 'c5aae31d79350f220029682543d4f4379d70b17cb8b0f4b8a31423d13fa1ce3f',
     'tools/semantic_provider_routes/quota_window.py': 'cb185f2a78c500a0d6ea90bae0f5fbb8944a4720ac0f5fcf6c6e60d5f97b34fa',
     'tools/semantic_provider_routes/routes.py': '305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997',
@@ -221,16 +223,136 @@ def write(path, raw, mode):
         stream.flush()
         os.fsync(stream.fileno())
 
+@contextmanager
+def boot_lock():
+    import fcntl
+    custody(S, directory=True)
+    with open(Path(S) / '.r3-autostart.lock', 'a+b', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
+        custody(lock.name)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+def enabled(cfg):
+    ctl = cfg['bindings']['systemctl']
+    bound(ctl['path'], ctl['sha256'])
+    require(command([ctl['path'], 'is-enabled', UNIT.name]).strip() == b'enabled',
+            'R3_AUTOSTART_INSTALL_NOT_ENABLED')
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def exchange(left, right):
+    # Linux renameat2(RENAME_EXCHANGE). Never leave ExecStart without a tree.
+    import ctypes
+    swap = ctypes.CDLL(None, use_errno=True).renameat2
+    require(swap(-100, os.fsencode(left), -100, os.fsencode(right), 2) == 0,
+            'R3_AUTOSTART_INSTALL_EXCHANGE_FAILED')
+    sync_dir(left.parent)
+
+def snapshot(root, cfg_hash):
+    drift = 'R3_AUTOSTART_INSTALL_RECEIPT_DRIFT'
+    receipt = root / 'installation-result.json'
+    stamp = bound(receipt)['sha256']
+    raw = receipt.read_bytes()
+    report = json.loads(raw)
+    require(sha(raw) == stamp and canonical(report) == raw
+            and report['schema'] == 'ouf.semantic-provider-r3-autostart-install.v1'
+            and report['status'] == 'R3_AUTOSTART_INSTALLED_ENABLED'
+            and report['providerStarted'] is False
+            and re.fullmatch('[0-9a-f]{64}', report['planSha256']), drift)
+    # This operation changes only the delivered sources. The unit, live
+    # bindings, configuration and set of file names must remain identical.
+    expected = {str(UNIT): bound(UNIT, UNIT_SHA)['sha256'],
+                str(DEST / 'config.json'): bound(root / 'config.json', cfg_hash)['sha256']}
+    for name in MANIFEST:
+        expected[str(DEST / 'source' / name)] = bound(root / 'source' / name)['sha256']
+    require(report['installedSha256'] == expected, drift)
+    paths = {receipt, root / 'config.json'} | {root / 'source' / name for name in MANIFEST}
+    children = {}
+    for path in paths:
+        while path != root:
+            children.setdefault(path.parent, set()).add(path)
+            path = path.parent
+    for parent, items in children.items():
+        custody(parent, directory=True)
+        require(set(parent.iterdir()) == items, drift)
+    return stamp, report
+
+def stage(root, payload, raw_cfg):
+    root.mkdir(mode=0o700)
+    delivery = root / 'source'
+    delivery.mkdir(mode=0o700)
+    for name in sorted(MANIFEST):
+        target = delivery / name
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write(target, payload[name], 0o600)
+    write(root / 'config.json', raw_cfg, 0o600)
+
+def change(plan, payload, raw_cfg):
+    enabled(plan['configuration'])
+    cfg_hash = sha(raw_cfg)
+    current, report = snapshot(DEST, cfg_hash)
+    new = {str(DEST / 'source' / name): digest for name, digest in MANIFEST.items()}
+    new.update({str(DEST / 'config.json'): cfg_hash, str(UNIT): UNIT_SHA})
+    rollback = MODE.startswith('rollback')
+    previous = report.get('previousReceiptSha256') if rollback else current
+    require(isinstance(previous, str) and re.fullmatch('[0-9a-f]{64}', previous),
+            'R3_AUTOSTART_INSTALL_PREVIOUS_REQUIRED')
+    archive = DEST.with_name(DEST.name + '.retained-' + previous)
+    if rollback:
+        require(report['installedSha256'] == new and snapshot(archive, cfg_hash)[0] == previous,
+                'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT')
+    else:
+        require(report['installedSha256'] != new and not os.path.lexists(archive),
+                'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
+    plan.update(operation='rollback' if rollback else 'replace', archive=str(archive),
+                currentReceiptSha256=current, previousReceiptSha256=previous,
+                destinationsAbsent=False, daemonReload=False, enable=False)
+    digest = sha(canonical(plan))
+    if MODE.endswith('-plan'):
+        print(canonical({**plan, 'status': 'PLAN_READY', 'planSha256': digest}).decode())
+        return
+    require(REQUESTED == digest, 'R3_AUTOSTART_INSTALL_PLAN_CHANGED')
+    target = previous
+    if not rollback:
+        stage(archive, payload, raw_cfg)
+        raw = canonical(dict(schema=plan['schema'], status='R3_AUTOSTART_INSTALLED_ENABLED',
+                             planSha256=digest, previousReceiptSha256=previous,
+                             installedSha256=new, providerStarted=False))
+        write(archive / 'installation-result.json', raw, 0o600)
+        target = sha(raw)
+        for directory, _, _ in os.walk(archive, topdown=False):
+            sync_dir(directory)
+        sync_dir(archive.parent)
+    require(snapshot(archive, cfg_hash)[0] == target and snapshot(DEST, cfg_hash)[0] == current,
+            'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT')
+    exchange(DEST, archive)
+    require(snapshot(DEST, cfg_hash)[0] == target and snapshot(archive, cfg_hash)[0] == current,
+            'R3_AUTOSTART_INSTALL_EXCHANGE_DRIFT')
+    print(canonical(dict(status='R3_AUTOSTART_RESTORED' if rollback else 'R3_AUTOSTART_REPLACED',
+                         planSha256=digest, installedReceiptSha256=target, retainedReceiptSha256=current,
+                         providerStarted=False)).decode())
+
 def install():
     require(sys.platform == 'linux' and os.geteuid() == os.getegid() == 0, 'ROOT_CUSTODY_REQUIRED')
-    require(MODE in ('plan', 'apply') and (MODE != 'apply' or re.fullmatch('[0-9a-f]{64}', REQUESTED))
-            and (MODE != 'plan' or not REQUESTED), 'uso: plan | apply <planSha256>')
+    require((MODE in ('plan', 'replace-plan', 'rollback-plan') and not REQUESTED)
+            or (MODE in ('apply', 'replace', 'rollback') and re.fullmatch('[0-9a-f]{64}', REQUESTED)),
+            'R3_AUTOSTART_INSTALL_ARGUMENTS')
+    with boot_lock() if MODE in ('replace', 'rollback') else nullcontext():
+        qualify()
+
+def qualify():
     require(command(['/usr/bin/git', '-C', str(SOURCE), 'rev-parse', 'HEAD']).decode().strip() == PIN,
             'R3_AUTOSTART_INSTALL_COMMIT_DRIFT')
     bound('/usr/bin/python3.13', PYTHON_SHA)
     custody(DEST.parent, directory=True)
     custody(UNIT.parent, directory=True)
-    require(not os.path.lexists(DEST) and not os.path.lexists(UNIT), 'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
+    if MODE in ('plan', 'apply'):
+        require(not os.path.lexists(DEST) and not os.path.lexists(UNIT), 'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
     payload = {}
     for name, expected in {**MANIFEST, UNIT_SOURCE: UNIT_SHA}.items():
         raw = (SOURCE / name).read_bytes()
@@ -266,20 +388,16 @@ def install():
             'files': MANIFEST, 'unitSha256': UNIT_SHA, 'configuration': cfg,
             'configurationSha256': sha(raw_cfg), 'daemonReload': True, 'enable': True,
             'start': False, 'destinationsAbsent': True}
+    if MODE not in ('plan', 'apply'):
+        return change(plan, payload, raw_cfg)
     digest = sha(canonical(plan))
     if MODE == 'plan':
         print(canonical({**plan, 'status': 'PLAN_READY', 'planSha256': digest}).decode())
         return
     require(REQUESTED == digest, 'R3_AUTOSTART_INSTALL_PLAN_CHANGED')
     # Exclusive creation: preserve any partial install for review, never overwrite.
-    DEST.mkdir(mode=0o700)
+    stage(DEST, payload, raw_cfg)
     delivery = DEST / 'source'
-    delivery.mkdir(mode=0o700)
-    for name in sorted(MANIFEST):
-        target = delivery / name
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write(target, payload[name], 0o600)
-    write(DEST / 'config.json', raw_cfg, 0o600)
     write(UNIT, payload[UNIT_SOURCE], 0o644)
     installed = {str(delivery / name): bound(delivery / name, expected)['sha256']
                  for name, expected in MANIFEST.items()}
