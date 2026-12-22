@@ -261,10 +261,16 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
         require(result["configurationDigest"] == self.frame["databaseConfigurationDigest"])
         self.ready(self.cid, self.profile, generation)
         self.check_verified(self.sup, self.profile, self.cid, self.version)
-        self.search(result["manifestSha256"])
+        # verify() already ran OntopiaMirrorSearch against the pinned tree.
+        # The technical subject can still be BLOCKED by the rejected candidate.
+        returning = self.txn and self.txn.get("state") == "returning"
+        if returning:
+            require(self.binding == self.txn["old"] and result["configurationDigest"] == self.txn["source"])
+        else:
+            self.search(result["manifestSha256"])
         self.guard()
         require(generation == self.process("APPLICATION_RUNNING"), "process_drift")
-        return dict(result, discovery=True)
+        return dict(result, localMirror=True) if returning else dict(result, discovery=True)
 
     def calculate(self, candidate):
         mirror_binding(candidate, require)
@@ -280,7 +286,14 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
     def transition(self, op):
         t, f = self.txn, self.frame
         n = f["generation"] - t["generation"]
-        active = op == "start"
+        restarting = t.get("state") in ("restarting", "regated")
+        active = op == "start" or restarting
+        if restarting:
+            require(t["restart"]["generation"] == f["generation"]
+                    and (t["state"] == "regated") == (op == "start"), "restart_frame")
+            check_tree(self.tree, self.binding, self.initial, keys=self.keys)
+            if op == "stop" and self.doc["State"]["Running"]:
+                self.process("GATE_WAITING")
         retirement = t.get("retire", {})
         retiring = retirement.get("generation") == f["generation"] - int(active)
         require(f["state"] == ("ACTIVE" if active else "DRAINED")
@@ -304,10 +317,18 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
             self.process("APPLICATION_RUNNING")
             save(identity, scope)
         require(read(identity) == scope, "cohort_drift")
-        self.path = self.site.state / (t["id"] + "-" + str(f["generation"]) + "-" + op)
+        self.path = self.operation_path(op, f["generation"], active)
         self.log = Journal(self.path, guard=self.guard)
         self.books = runbooks.Books(self.cfg, self.path, guard=self.guard)
         return getattr(self, op)()
+
+    def operation_path(self, op, generation, active):
+        # A later drain of this generation must keep its own stop/stage books.
+        prefix = self.txn["id"] + "-" + str(generation)
+        restart = self.txn.get("restart", {})
+        if active and restart.get("generation") == generation:
+            prefix += "-restart-" + restart["id"]
+        return self.site.state / (prefix + "-" + op)
 
     def fresh_book(self, op):
         # Only after observing that the desired lease state has not been reached.
@@ -347,14 +368,15 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
         if not self.doc["State"]["Running"]:
             require(self.doc["State"]["Pid"] == 0 and self.doc["State"]["Status"] == "exited")
             other = self.txn["old"] if self.binding == self.txn["new"] else self.txn["new"]
-            publish_tree(self.tree, self.binding, self.initial, other, keys=self.keys,
-                         undo=self.txn.get("migration") and self.txn["state"] == "returning")
+            if self.txn.get("state") != "restarting":
+                publish_tree(self.tree, self.binding, self.initial, other, keys=self.keys,
+                             undo=self.txn.get("migration") and self.txn["state"] == "returning")
             config = dict(self.doc["Config"], HostConfig=self.doc["HostConfig"])
             config.pop("MacAddress", None)
             self.engine.start_gate(self.cid, self.name, config, self.doc["Image"])
         generation = pipeline.until(lambda: self.process("GATE_WAITING"), 15, "gate")
         if self.txn.get("migration"):
-            present = self.txn["state"] != "returning"
+            present = self.txn["state"] != "returning" and not self.txn.get("undoStaged")
             require(all((self.tree / key).exists() == present for key in DIRECT), "binding_missing")
         result = self.verify()
         self.closed(self.sup)
@@ -386,7 +408,9 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
             require(state["Status"] == "exited" and state["Pid"] == 0, "process_drift")
             return {"retireGate": True}
         require(self.verify()["configurationDigest"] == self.frame["databaseConfigurationDigest"])
-        gate = self.site.state / (self.txn["id"] + "-" + str(self.frame["generation"] - 1) + "-stage")
+        number = self.frame["generation"]
+        restarted = self.txn.get("restart", {}).get("generation") == number
+        gate = self.operation_path("stage", number if restarted else number - 1, restarted)
         staged = read(gate / self.binding["manifestSha256"])
         gate_state = self.gate_state(staged)
         if gate_state is GateState.RETIRE:

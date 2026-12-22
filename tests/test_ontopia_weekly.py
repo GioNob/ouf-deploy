@@ -135,7 +135,7 @@ def site(tmp_path, monkeypatch):
         result = dict(configurationDigest=("1" if binding == old else "2")*64,
                       manifestSha256=binding["manifestSha256"])
         if op == "probe":
-            return dict(result, discovery=True)
+            return dict(result, discovery=True, localMirror=True)
         if op == "stage":
             return dict(result, workersStopped=True)
         return {"usage": dict(complete=True, publications=[], rules=[]),
@@ -152,6 +152,60 @@ def test_same_commit_no_effect(site, monkeypatch):
     assert not site.events and not site.pending.exists()
 
 
+@pytest.mark.parametrize("when", ["forward", "return"])
+@pytest.mark.parametrize("interruption", [None, "restarting", "regated"])
+def test_app_dies_while_probe_job_in_flight(site, monkeypatch, when, interruption):
+    clock = [0.0]
+    monkeypatch.setattr(w.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(w.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    app = dict(alive=True, job=False)
+    call, sql = site.call, site.psql
+    target = {"forward": 8, "return": 9}[when]
+
+    def psql(statement, **kw):
+        if "discovery_quiescent" in statement:
+            if app["job"] and app["alive"]:
+                app["job"] = False  # Only the restarted worker can complete it.
+                return False
+            return not app["job"]
+        return sql(statement, **kw)
+
+    def adapter(op, payload=None):
+        if op == "probe" and site.row["generation"] == 8 and when == "return":
+            raise OSError()
+        if op == "probe" and site.row["generation"] == target and not app.get("crashed"):
+            app.update(job=True, alive=False, crashed=True)
+            raise SystemExit()
+        if op == "start" and not app["alive"]:
+            if not app.get("gate"):
+                return {"retireGate": True}
+            app["alive"] = True
+        if op == "stage" and app["job"]:
+            assert site.row["generation"] == target and site.row["state"] == "ACTIVE"
+            assert w.parse(site.profile.read_bytes())["ontopia"] == (site.new if when == "forward" else site.old)
+            app["gate"] = True
+        return call(op, payload)
+
+    site.call, site.psql = adapter, psql
+    with pytest.raises(SystemExit):
+        site.update()
+    if interruption:
+        write = w.atomic
+
+        def interrupt(path, data, **kw):
+            write(path, data, **kw)
+            if path == site.pending and w.parse(data)["state"] == interruption:
+                raise SystemExit()
+
+        monkeypatch.setattr(w, "atomic", interrupt)
+        with pytest.raises(SystemExit):
+            site.recover()
+        monkeypatch.setattr(w, "atomic", write)
+    site.recover()
+    assert app["alive"] and not app["job"] and not site.pending.exists()
+    assert site.row["generation"] == 9 and site.row["databaseConfigurationDigest"] == "1"*64
+
+
 def test_unavailable(site, monkeypatch):
     calls = []
     def unavailable(*args):
@@ -161,6 +215,44 @@ def test_unavailable(site, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         site.update()
     assert len(calls) == 3 and not site.events
+
+
+def test_rejected_snapshot_does_not_block_return(site, monkeypatch, capsys):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    call = site.call
+    searches = []
+    c = object.__new__(a.Cohort)
+    c.site, c.frame, c.cid, c.profile, c.sup, c.version = site, site.row, "cid", {}, {}, 1
+    c.process = lambda kind: 42
+    c.ready = c.check_verified = c.guard = lambda *args: None
+    c.verify = lambda: dict(configurationDigest=site.row["databaseConfigurationDigest"],
+                            manifestSha256=c.binding["manifestSha256"])
+
+    def search(pin):
+        searches.append(pin)
+        if now[0] == 1000000 and site.new["manifestSha256"] in searches:
+            raise ValueError("ONTOPIA_SNAPSHOT_REJECTED" if c.binding == site.new else "BLOCKED")
+
+    def adapter(op, payload=None):
+        if op == "probe":
+            c.txn = w.parse(site.pending.read_bytes())
+            c.binding = w.parse(site.profile.read_bytes())["ontopia"]
+            return c.probe()
+        return call(op, payload)
+
+    c.search, site.call = search, adapter
+    assert w.check(site) == "skipped"
+    assert not site.pending.exists() and c.binding == site.old
+    assert searches[-1] == site.new["manifestSha256"]
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    assert w.check(site) == "idle"
+    now[0] += w.DEFAULT_INTERVAL
+    assert w.check(site) == "installed"
+    assert searches[-2:] == [site.old["manifestSha256"], site.new["manifestSha256"]]
+    assert len(list(site.state.glob("*.check.json"))) == 2
 
 
 def test_switch(site):

@@ -222,7 +222,9 @@ TRANSITIONS = {
     "started": {"verified", "returning"},
     "verified": {"confirmed", "returning"},
     "confirmed": set(),
-    "returning": {"restored"},
+    "returning": {"restarting", "restored"},
+    "restarting": {"regated"},
+    "regated": {"restarting", "returning"},
     "restored": set(),
 }
 
@@ -300,7 +302,7 @@ END $quiet$;
                 "frame_drift")
         return row
 
-    def freeze(self, row, decision):
+    def wait_quiet(self):
         # Advisory only. Avoid taking the fence while Semantic is still finishing
         # work. A concurrent arrival is handled by the transactional check.
         until = time.monotonic() + self.cfg["maxSeconds"]
@@ -308,6 +310,9 @@ END $quiet$;
             remaining = until - time.monotonic()
             require(remaining > 0, "discovery_busy")
             time.sleep(min(1, remaining))
+
+    def freeze(self, row, decision):
+        self.wait_quiet()
         proof = dict(row, decision=decision, role="ontopia-weekly")
         self.begin_generation = row["generation"]
         try:
@@ -336,9 +341,10 @@ END $quiet$;
         require(row["generation"] == generation and row["state"] == "ACTIVE"
                 and row["databaseConfigurationDigest"] == digest, "activation")
 
-    def probe(self, binding, generation, digest):
+    def probe(self, binding, generation, digest, *, restored=False):
         result = self.call("probe")
-        require(result["discovery"] is True and result["manifestSha256"] == binding["manifestSha256"]
+        evidence = "localMirror" if restored else "discovery"
+        require(result[evidence] is True and result["manifestSha256"] == binding["manifestSha256"]
                 and result["configurationDigest"] == digest, "discovery")
         self.active(generation, digest)
 
@@ -399,7 +405,38 @@ END $quiet$;
         if not reverse:
             self.move(txn, "started")
         self.phase = "probe"
-        retry(lambda: self.probe(binding, proof["generation"] + 1, digest))
+        retry(lambda: self.probe(binding, proof["generation"] + 1, digest, restored=reverse))
+
+    def resume_workers(self, txn, row, candidate):
+        # A stopped worker cannot finish the probe. Reopen the identical
+        # ACTIVE frame, with a separate gate and claim namespace per attempt.
+        generation = row["generation"]
+        digest = txn["target" if candidate else "source"]
+        binding = txn["new" if candidate else "old"]
+        require(sha(self.profile.read_bytes()) == txn["candidate" if candidate else "original"],
+                "profile_drift")
+        self.active(generation, digest)
+        if txn["state"] == "returning":
+            result = self.call("start")
+            if result == {"started": True}:
+                return
+            require(result == {"retireGate": True}, "start")
+            txn["restart"] = dict(generation=generation, id=uuid.uuid4().hex)
+            self.move(txn, "restarting")
+        require(txn["restart"]["generation"] == generation, "restart_frame")
+        if txn["state"] == "restarting":
+            require(self.call("stop") == {"workersStopped": True}, "stop")
+            require(self.call("stage") == dict(workersStopped=True, configurationDigest=digest,
+                                               manifestSha256=binding["manifestSha256"]), "stage")
+            self.move(txn, "regated")
+        result = self.call("start")
+        if result == {"retireGate": True}:
+            txn["restart"]["id"] = uuid.uuid4().hex
+            self.move(txn, "restarting")
+            raise ValueError("restart_gate")
+        require(result == {"started": True}, "start")
+        self.active(generation, digest)
+        self.move(txn, "returning")
 
     def recover(self):
         txn = parse(self.pending.read_bytes())
@@ -418,7 +455,8 @@ END $quiet$;
                 return self.confirm(txn)
         if state == "restored":
             return self.finish(txn, "returned")
-        if state != "returning":
+        restarting = state in ("restarting", "regated")
+        if state != "returning" and not restarting:
             txn["drainObserved"] = state in ("drained", "stopped", "installed", "started", "verified")
             self.move(txn, "returning")
         if "generation" not in txn:
@@ -437,6 +475,10 @@ END $quiet$;
         # The bootstrap has the same digest on both sides. A failed
         # post-activation check must remove the two leaves under a new drain.
         undo = txn.get("migration") and n == 1 and (row["state"] == "DRAINED" or not txn.get("undoStaged"))
+        if restarting or (n and row["state"] == "ACTIVE" and
+                          self.psql("SELECT to_json(ouf_sem.discovery_quiescent());") is False):
+            self.resume_workers(txn, row, not original or undo)
+            self.wait_quiet()
         if row["state"] == "ACTIVE" and original and not retiring and not undo:
             require(sha(self.profile.read_bytes()) == txn["original"])
             if n:
@@ -448,7 +490,7 @@ END $quiet$;
                     retiring = True
                 else:
                     require(result == {"started": True})
-                    self.probe(txn["old"], row["generation"], txn["source"])
+                    self.probe(txn["old"], row["generation"], txn["source"], restored=True)
         if retiring or undo or row["state"] != "ACTIVE" or not original:
             require(retiring or undo or n == 0 or not original)
             ref = retirement["decision"] if retiring else txn["returnDecision" if n else "decision"]

@@ -151,6 +151,35 @@ def test_lost_replies_resume_each_effect_once(cohort, monkeypatch):
         c.transition("stop")
 
 
+def test_restart_active_frame_uses_fresh_gate(cohort, monkeypatch):
+    c = cohort
+    c.engine.call = lambda *args: c.doc["State"].update(Status="exited", Pid=0, Running=False)
+    c.transition("stop")  # Record the cohort under the original drain.
+    c.frame.update(state="ACTIVE", generation=4, databaseConfigurationDigest="t")
+    assert c.transition("start") == {"retireGate": True}
+    checks = []
+    monkeypatch.setattr(a, "check_tree", lambda tree, binding, *args, **kw: checks.append(binding))
+    monkeypatch.setattr(a, "publish_tree", lambda *args, **kw: pytest.fail("republished ACTIVE tree"))
+
+    def gate(*args):
+        c.doc["State"].update(Status="running", Pid=123, Running=True)
+        c.kind = "GATE_WAITING"
+
+    c.engine.start_gate = gate
+    monkeypatch.setattr(a.semantic, "signal_once", lambda *args: setattr(c, "kind", "APPLICATION_RUNNING"))
+    c.txn.update(state="restarting", restart=dict(generation=4, id="fresh"))
+    assert c.transition("stop")["workersStopped"]
+    assert c.transition("stage")["configurationDigest"] == "t"
+    assert checks == [NEW, NEW]
+    c.txn["state"] = "regated"
+    assert c.transition("start") == {"started": True}
+    assert c.path.name == "txn-4-restart-fresh-start"
+    c.txn["state"] = "returning"
+    assert c.transition("start") == {"started": True}
+    with pytest.raises(ValueError):
+        c.transition("stop")
+
+
 def test_probe_requires_live_mirror_and_active(cohort, monkeypatch):
     c = cohort
     with pytest.raises(ValueError):
