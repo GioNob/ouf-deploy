@@ -75,6 +75,18 @@ def copia(banco: Banco, modulo: str, cartella: str = "sorgenti") -> str:
     return impronta.hexdigest()[:16]
 
 
+def attuali(banco: Banco, moduli: list[str]) -> None:
+    """Rifiuta un'immagine nata da un commit diverso da quello di banco.json: riavviarla proverebbe il codice vecchio."""
+    for modulo in moduli:
+        rif = banco.moduli[modulo]["rif"]
+        if rif in ("lavoro", "copia"):
+            continue
+        base = banco.dati / "sorgenti" / f"{modulo}.base"
+        voluto = _git(banco.moduli[modulo]["sorgente"], "rev-parse", rif).decode().strip()
+        if not base.exists() or base.read_text().strip() != voluto:
+            raise SystemExit(f"{modulo}: l'immagine non viene da {voluto[:8]}. Prima: python -B banco.py costruisci {modulo}")
+
+
 def costruisci(banco: Banco, moduli: list[str]) -> None:
     for modulo in moduli:
         impronta = copia(banco, modulo)
@@ -95,6 +107,7 @@ def costruisci(banco: Banco, moduli: list[str]) -> None:
                      "--build-arg", "REVISION=" + (sorgente.parent / f"{modulo}.base").read_text(),
                      str(sorgente)], stdout=uscita, stderr=subprocess.STDOUT)
             if esito.returncode:
+                (sorgente.parent / f"{modulo}.base").unlink()  # nessuna immagine per questo commit
                 print("\n".join(registro.read_text(errors="replace").splitlines()[-40:]))
                 raise SystemExit(f"costruzione di {modulo} fallita, vedi {registro}")
         banco.segna_immagine(modulo, immagine)

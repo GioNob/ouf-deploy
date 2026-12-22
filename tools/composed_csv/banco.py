@@ -144,6 +144,7 @@ def sostituisci(banco: Banco, moduli: list[str], timeout: int = 300) -> None:
     """Riavvia con immagine e configurazione nuove i soli servizi dei moduli indicati. Permessi e realm non cambiano."""
     import configura
 
+    sorgenti.attuali(banco, moduli)
     configura.tutto(banco)
     for modulo in moduli:
         if modulo == "semantic":

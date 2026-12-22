@@ -26,6 +26,7 @@ def prova(monkeypatch):
 
     monkeypatch.setattr(banco, "compose", compose)
     monkeypatch.setattr(configura, "tutto", Mock())
+    monkeypatch.setattr(banco.sorgenti, "attuali", Mock())
     monkeypatch.setattr(banco, "attendi", lambda _, gruppo, t: eventi.append("pronto " + gruppo[0]))
     monkeypatch.setattr(frame, "digest", lambda *_: eventi.append("digest") or TARGET)
     monkeypatch.setattr(frame.time, "sleep", Mock())
