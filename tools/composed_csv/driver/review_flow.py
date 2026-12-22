@@ -164,6 +164,7 @@ class Flow:
         self.catalog = catalog
         if not args.get("cursor"):
             self.items = []
+            self.terms_revision = None
         else:
             require(self.draft["revision"] == draft["revision"]
                     and self.draft["rowClass"].get("classRef") == draft["rowClass"].get("classRef"),
@@ -179,6 +180,9 @@ class Flow:
         if self.terms:
             # La base dei termini dipende da lotto e fase, la revisione è quella della bozza.
             require(self.revision and status == "CSV_TERMS" and not self.prepared, "stazione TERMS incoerente")
+            # CSVTerms.Install conclude anche senza scheda HUMAN se tutti
+            # i termini sono già pubblicati. inspect_card richiede comunque PASS.
+            self.terms_revision = self.revision
             if "basisHash" in obs or data is not None:
                 sha(obs["basisHash"])
         if data is not None:
@@ -520,7 +524,7 @@ class Flow:
         self.report.record(*card["rowModel"]["result"].get("rules", []))
         details = inspect_card(card, self.raw, self.refs["assetId"], self.unit, self.station, challenge,
                                self.reading, self.items, self.version, compact_local=self.proposal_action == "PROPOSE_LOCAL",
-                               terms_published=self.terms_revision == self.revision)
+                               terms_published=self.terms_revision == self.revision, diagnostics=self.step)
         require(details["catalogHash"] == self.catalog
                 and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
                 "revisione, catalogo o classe discordante dalla preparazione")
@@ -693,7 +697,6 @@ class Flow:
                 self.bind(human)
                 self.report.record(human)
                 self.gateway.approve_terms(human["reviewUrl"], deadline)
-                self.terms_revision = self.revision
             else:
                 self.human(human, deadline)
         elif "pollAfterSeconds" in step:

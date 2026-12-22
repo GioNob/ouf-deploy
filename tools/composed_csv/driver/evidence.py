@@ -189,7 +189,7 @@ def challenge_expiry(progress, card=None, previous=None):
 
 
 def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *,
-                 compact_local=False, terms_published=False):
+                 compact_local=False, terms_published=False, diagnostics=None):
     data = station["data"]
     model, progress = card["rowModel"], card["progress"]
     version = card["lockVersion"]
@@ -231,9 +231,33 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
         require(keys == [proposal["key"]], "chiave discordante")
     else:
         require(plan["groups"] == proposal["groups"], "gruppi discordanti")
+    comparisons = []
+    for leaf, item in zip(plan["leaves"], items, strict=True):
+        field = leaf["field"]
+        spec = proposal["fields"].get(field, {})
+        disp = item["disposition"]
+        key = any(field in group for group in keys)
+        iri = (disp.get("publicationRef") or {}).get("semanticId")
+        local = "target" in spec or (compact_local and key and disp.get("kind") in ("OPEN", "CANDIDATE")
+                                     and not disp.get("publicationRef"))
+        if terms_published and disp.get("kind") == "CANDIDATE" and not disp.get("publicationRef"):
+            iri = (disp.get("preferred") or {}).get("termRef")
+        role = "IDENTITY" if key else "METADATA" if spec.get("node") == "dataset" else "PROPERTY"
+        if disp.get("kind") == "CODELIST" or spec.get("nativeList"):
+            role = "CONCEPT"
+        excluded = not local and disp.get("kind") in ("EXCLUDE", "OPEN") and not iri
+        expected = dict(action="EXCLUDE" if excluded else "INCLUDE",
+                        node=None if excluded else spec.get("node", "record"),
+                        role=None if excluded else "LOCAL_KEY" if local else role,
+                        propertyIri=None if local or excluded else iri)
+        target = leaf.get("target") or {}
+        received = dict(action=leaf.get("action"), **{k: target.get(k) for k in ("node", "role", "propertyIri")})
+        comparisons.append(dict(field=field, disposition=disp.get("kind"), expected=expected, received=received))
     abstained = 0
     confirmed = 0
-    for leaf, item in zip(plan["leaves"], items, strict=True):
+    if diagnostics is not None:
+        diagnostics["columnMismatch"] = dict(event="columnMismatch", revision=revision, columns=comparisons)
+    for leaf, item, comparison in zip(plan["leaves"], items, comparisons, strict=True):
         field = leaf["field"]
         spec = proposal["fields"].get(field, {})
         require(leaf["dependsOn"] == spec.get("dependsOn", [])
@@ -255,19 +279,17 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                     and leaf["dataAccessLabel"] == "RESTRICTED" and any(field in key for key in keys),
                     "chiave locale discordante o non riservata")
         else:
-            # La pagina TABLE_DRAFT precede la pubblicazione TERMS. MCP conserva
-            # il termRef del candidato nel percorso rivalutato (CSVTerms.path).
-            iri = (disp.get("publicationRef") or {}).get("semanticId")
-            if terms_published and disp.get("kind") == "CANDIDATE" and not disp.get("publicationRef"):
-                iri = (disp.get("preferred") or {}).get("termRef")
+            iri = comparison["expected"]["propertyIri"]
             if spec.get("node") and spec["node"] not in ("record", "dataset"):
                 require(leaf["target"].get("node") == spec["node"], "oggetto collegato discordante")
                 if not iri:
                     raise NoFitBlocked(f"Proprietà collegata di {field} non verificabile nella bozza MCP")
             require(isinstance(iri, str) and iri and leaf["action"] == "INCLUDE" and leaf["target"].get("propertyIri") == iri
-                    and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),
+                    and leaf["target"].get("role") == comparison["expected"]["role"],
                     "proprietà o ruolo discordante")
     require(not compact_local or confirmed, "chiave locale assente")
+    if diagnostics is not None:
+        diagnostics.pop("columnMismatch")
     catalog = model["catalog"]
     return dict(**binding, fileHash=digest(raw), schemaHash=schema, unitSchemaHash=unit["schemaHash"], rulesHash=fingerprint(rules),
                 catalogHash=sha(catalog["hash"]), receipt=fingerprint(uuid(progress["receiptRef"])),

@@ -215,7 +215,7 @@ def giro(banco: Banco, argomenti) -> int:
     print("rapporto:", cartella / nome / "esito.json", flush=True)
     interno = f"/sessioni/{nome}/"
     comando = ("run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
-               "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
+               "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json", "--session-log", interno + "registro.jsonl",
                "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri),
                *(f"--declare={colonna}" for colonna in argomenti.dichiara))
     if argomenti.guasto:
