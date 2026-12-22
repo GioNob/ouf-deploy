@@ -5,6 +5,7 @@ import re
 import sys
 import time
 import traceback
+from enum import Enum
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
 from .decisions import (NoFitBlocked, after_exclusions, key_fields, linked_choice, local_fields, local_key,
@@ -12,6 +13,12 @@ from .decisions import (NoFitBlocked, after_exclusions, key_fields, linked_choic
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https, instant
+
+
+class Sequence(Enum):
+    ANALYSIS = "analysis_revision"
+    TABLE_DRAFT = "draft_revision"
+    ROW_MODEL = "model_revision"
 
 
 class Flow:
@@ -32,7 +39,8 @@ class Flow:
         self.revision = self.version = 0
         self.model_revision = None
         self.awaiting_draft_page = False
-        self.pending_read = None
+        self.sequence = Sequence.ANALYSIS
+        self.analysis_revision = None
         self.terms = False
         self.terms_revision = None
         self.link_attempts, self.link_roots = set(), {}
@@ -69,35 +77,31 @@ class Flow:
             for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
                 require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
 
-    def track_revision(self, obj, *, draft, request=None, projected_page=False):
-        """Il next selezionato fissa la lettura. Senza vincolo vale la risposta MCP."""
-        outgoing = request is None
-        args = obj if outgoing else request
-        signed_read = not outgoing and self.pending_read == request
-        if not outgoing:
-            self.pending_read = None
-        field = "expectedRevision" if outgoing else "revision"
-        previous = self.draft_revision if draft else self.model_revision
-        paging = bool(args.get("cursor") or args.get("offset"))
-        if not outgoing and "tableDraft" in obj and self.awaiting_draft_page:
-            # La prima pagina completa la proiezione della fase già ricevuta.
-            paging = paging or not projected_page
-        if outgoing and field not in obj:
-            return
-        value = obj[field]
-        require(obj.get("analysisId") == self.refs.get("analysisId") and obj.get("analysisId")
-                and type(value) is int and (previous is None or value >= previous)
-                and (not paging or value == previous), "osservazione di altra revisione")
-        # expectedRevision su DECIDE è la precondizione del comando, non il suo risultato.
-        if not outgoing and args.get("view") in ("TABLE_DRAFT", "ROW_MODEL"):
-            require(args.get("analysisId") == obj["analysisId"], "lettura di altra analisi")
-            require(args.get("expectedRevision", value) == value, "lettura di altra revisione")
-        if draft:
-            self.draft_revision = value
-        else:
-            require(self.revision and (outgoing or (signed_read and args.get("view") == "ROW_MODEL")
-                    or value in (previous, self.revision)), "altra revisione ROW_MODEL")
-            self.model_revision = value
+    def track_revision(self, sequence, value, *, pinned=False):
+        previous = getattr(self, sequence.value)
+        require(type(value) is int and (previous is None or value >= previous)
+                and (not pinned or value == previous), "osservazione di altra revisione")
+        setattr(self, sequence.value, value)
+        self.sequence = sequence
+
+    def read_sequence(self, view):
+        # TERMS usa il trasporto ROW_MODEL ma appartiene alla bozza.
+        if view == "ROW_MODEL" and self.terms:
+            return Sequence.TABLE_DRAFT
+        return Sequence.__members__.get(view, Sequence.ANALYSIS)
+
+    def observation_sequence(self, obs, step, args, waiting):
+        if "tableDraft" in obs or self.terms:
+            return Sequence.TABLE_DRAFT
+        if "station" in obs or ("practiceRef" in obs and "analysisId" not in obs):
+            return Sequence.ROW_MODEL
+        if waiting and step.get("tool") == READ and step.get("action") == "CALL_TOOL":
+            return self.read_sequence(step["arguments"].get("view"))
+        if "view" in args:
+            return self.read_sequence(args["view"])
+        if obs.get("phase") in ("ROW_CLASSES", "CLASS_CHOICE", "TABLE_DRAFT", "DRAFT"):
+            return Sequence.TABLE_DRAFT
+        return self.sequence
 
     def before(self, tool, args):
         if tool in (PROFILE, PLAN):
@@ -107,9 +111,14 @@ class Flow:
         if projected is not args:
             self.bind(projected)
         view = projected.get("view")
-        if tool == DECIDE or view in ("TABLE_DRAFT", "ROW_MODEL"):
-            self.track_revision(projected, draft=tool == DECIDE or view == "TABLE_DRAFT" or self.terms)
-        self.pending_read = projected if view in ("TABLE_DRAFT", "ROW_MODEL") else None
+        if tool == DECIDE:
+            self.sequence = Sequence.TABLE_DRAFT
+        elif tool in (PLAN, READ) or view:
+            self.sequence = self.read_sequence(view)
+        if "expectedRevision" in projected:
+            require(projected.get("analysisId"), "analisi assente")
+            self.track_revision(self.sequence, projected["expectedRevision"],
+                                pinned=bool(projected.get("cursor") or projected.get("offset")))
         if tool == SEARCH:
             self.publication.search(args, self.identity)
         if tool not in COMMANDS or self.gateway.resuming:
@@ -247,14 +256,33 @@ class Flow:
                 and (obs.get("data") or obs).get("status") == "HELD"
                 and step.get("action") == "BLOCKED"):
             self.bind(obs, plan_basis=False)
-            self.track_revision(obs, draft=True, request=args)
+            self.track_revision(Sequence.TABLE_DRAFT, obs["revision"])
             raise Divergence("termini sospesi da MCP: " + reasons([step])[0])
         if "station" in obs or "tableDraft" in obs or "revision" in obs:
             self.terms = obs.get("station") == "TERMS"
-        draft = "tableDraft" in obs or ("phase" in obs and "revision" in obs and "station" not in obs)
-        model = not draft and ("station" in obs or ("revision" in obs and "analysisId" in obs and self.revision))
-        if model:
-            self.track_revision(obs, draft=self.terms, request=args)
+        draft = model = False
+        if "revision" in obs or "station" in obs or "tableDraft" in obs:
+            sequence = self.observation_sequence(obs, step, args, waiting)
+            draft = sequence == Sequence.TABLE_DRAFT and not self.terms
+            model = sequence == Sequence.ROW_MODEL or self.terms
+            if waiting and step.get("tool") == READ and step.get("action") == "CALL_TOOL":
+                target = step["arguments"]
+                self.bind(target)
+                if self.read_sequence(target.get("view")) == sequence:
+                    args = target
+            if "analysisId" in obs or draft or "station" in obs:
+                require(obs.get("analysisId") and args.get("analysisId", obs["analysisId"]) == obs["analysisId"],
+                        "lettura di altra analisi")
+            poll = step.get("action") == "POLL"
+            pinned = bool(args.get("cursor") or args.get("offset"))
+            if draft and "tableDraft" in obs and not waiting:
+                pinned |= self.awaiting_draft_page
+            value = obs["revision"]
+            if "view" in args and "expectedRevision" in args:
+                expected = args["expectedRevision"]
+                require(type(value) is int and (value >= expected if poll else value == expected),
+                        "lettura di altra revisione")
+            self.track_revision(sequence, value, pinned=pinned and not poll)
         self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
@@ -267,23 +295,14 @@ class Flow:
         if "unitRef" in obs and "schemaHash" in obs:
             require(self.refs.setdefault("unitSchema", obs["schemaHash"]) == obs["schemaHash"], "schema unità cambiato")
         if draft:
-            target = step.get("arguments", {})
-            fresh = (waiting and step.get("action") == "CALL_TOOL" and step.get("tool") == READ
-                     and target.get("view") == "TABLE_DRAFT" and not target.get("cursor"))
-            if fresh:
-                # La proiezione dell'attesa può già contenere la nuova prima pagina.
-                self.bind(target)
-                args = target
-            self.track_revision(obs, draft=True, request=args, projected_page=fresh)
             self.awaiting_draft_page = "tableDraft" not in obs
             if "tableDraft" in obs:
                 self.page(obs, args)
             else:
                 self.draft = None
         elif model:
+            self.awaiting_draft_page = False
             self.model(obs, args, step)
-        elif "revision" in obs:
-            require(obs["revision"] == self.revision, "pratica di altra revisione")
         if "batchId" in obs:
             expected = self.refs.get("review") if "tableDraft" in obs or "phase" in obs else self.refs["analysisId"]
             require(obs["batchId"] == expected, "batch discordante")
@@ -605,7 +624,8 @@ class Flow:
         inspect_access(card, fresh["card"], reply, ordinals)
         self.gateway.expiries[reply["challengeId"]] = challenge_expiry(fresh["card"]["progress"], fresh["card"])
         # inspect_access ha verificato la revisione successiva nella scheda THS.
-        self.model_revision = self.revision = reply["revision"]
+        self.track_revision(Sequence.ROW_MODEL, reply["revision"])
+        self.revision = reply["revision"]
         self.version = reply["version"]
         self.prepared = {k: fresh["card"]["progress"][k]
                          for k in ("challengeId", "configurationHash", "profileHash", "receiptRef")}

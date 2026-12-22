@@ -50,7 +50,7 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(Divergence):
             flow.observe(dict(obs, revision=21, tableDraft=dict(draft, revision=21)), {}, dict(args, cursor="c"))
 
-    def test_corrected_model_returns_to_independent_draft(self):
+    def test_a_092044_corrected_model_returns_to_independent_draft(self):
         flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
         flow.refs["analysisId"] = "a"
         flow.revision = flow.model_revision = 1
@@ -71,6 +71,35 @@ class DriverTests(unittest.TestCase):
         flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=71), step, {})
         with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
             flow.observe(dict(obs, revision=72, tableDraft=dict(draft, revision=72)), step, read)
+
+    def test_a_092947_poll_then_wait_returns_to_model(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.revision = 2
+        flow.model_revision = 1
+        flow.draft_revision = 74
+        decide = dict(analysisId="a", expectedRevision=74, rowAction="PROPOSE", commandKey="k")
+        flow.before(DECIDE, decide)
+        poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING", tool="ouf.wait")
+        flow.observe(dict(analysisId="a", phase="RUNNING", revision=75), poll, decide)
+        read = dict(analysisId="a", view="ROW_MODEL", expectedRevision=1)
+        nxt = dict(action="CALL_TOOL", tool=READ, reasonCode="ANALYSIS_NEXT_PAGE", arguments=read)
+        flow.before("ouf.wait", {})
+        flow.observe(dict(analysisId="a", phase="RUNNING", revision=1), nxt, {}, waiting=True)
+        self.assertEqual((flow.draft_revision, flow.model_revision), (75, 1))
+        with self.assertRaises(Divergence):
+            flow.before(DECIDE, decide)
+        with self.assertRaises(Divergence):
+            flow.before(READ, dict(read, expectedRevision=0))
+
+    def test_analysis_poll_advances_independently_of_pages(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        args = dict(analysisId="a", view="STATUS", expectedRevision=80)
+        flow.before(READ, args)
+        flow.observe(dict(analysisId="a", revision=81), dict(action="POLL"), args)
+        flow.before(READ, dict(args, view="TABLE_DRAFT", expectedRevision=3))
+        self.assertEqual((flow.analysis_revision, flow.draft_revision), (81, 3))
+        with self.assertRaises(Divergence):
+            flow.before(READ, args)
 
     def test_class_poll_stops_on_manual_wait_block(self):
         flow = Flow(Mock(tools={DECIDE, "ouf.wait"}), "A.csv", self.raw, None, self.notes, self.oracle, None)
@@ -551,8 +580,9 @@ class DriverTests(unittest.TestCase):
         flow.observe(model, read, args)
         self.assertEqual(flow.bases, {1: model["basisHash"]})
         self.assertIs(flow.station, model)
+        flow.observe(dict(model, revision=9), read, args)
         with self.assertRaises(Divergence):
-            flow.observe(dict(model, revision=9), read, args)
+            flow.observe(model, read, args)
 
     def test_no_fit_then_csv_terms_wait(self):
         from tools.composed_csv.driver.mcp import WAIT, SEMANTIC
