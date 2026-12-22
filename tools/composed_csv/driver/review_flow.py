@@ -85,10 +85,17 @@ class Flow:
             for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
                 require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
 
-    def track_revision(self, sequence, value, *, pinned=False):
+    @staticmethod
+    def labelled(draft):
+        return any(i.get("disposition", {}).get("reasonCode") in ("CSV_LABEL_MATCH", "CSV_MEANING_REQUIRED")
+                   for i in (draft or {}).get("items") or [])
+
+    def track_revision(self, sequence, value, *, pinned=False, labels=False):
+        """Con `labels` una pagina della bozza può avanzare di uno: MCP completa alla lettura le etichette mancanti."""
         previous = getattr(self, sequence.value)
         require(type(value) is int and (previous is None or value >= previous)
-                and (not pinned or value == previous), "osservazione di altra revisione")
+                and (not pinned or value == previous or labels and value == previous + 1),
+                "osservazione di altra revisione")
         setattr(self, sequence.value, value)
 
     @staticmethod
@@ -212,7 +219,7 @@ class Flow:
             self.items = []
             self.terms_revision = None
         else:
-            require(self.draft["revision"] == draft["revision"]
+            require(draft["revision"] - self.draft["revision"] in ((0, 1) if self.labelled(draft) else (0,))
                     and self.draft["rowClass"].get("classRef") == draft["rowClass"].get("classRef"),
                     "bozza cambiata fra pagine")
         self.draft = draft
@@ -348,7 +355,7 @@ class Flow:
                 expected = args["expectedRevision"]
                 require(type(value) is int and (value >= expected if poll else value == expected),
                         "lettura di altra revisione")
-            self.track_revision(sequence, value, pinned=pinned and not poll)
+            self.track_revision(sequence, value, pinned=pinned and not poll, labels=draft and self.labelled(obs.get("tableDraft")))
         self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
