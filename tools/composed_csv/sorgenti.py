@@ -6,6 +6,7 @@ modulo invariato non viene ricostruito.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
@@ -133,6 +134,28 @@ def _maven(opzioni, cartella, goal, uscita):
         time.sleep(min(2 * (indice + 1), 30))
 
 
+@contextlib.contextmanager
+def _maven_esclusivo():
+    """Una costruzione Java alla volta: ~/.m2 è condivisa e i moduli vi installano SDK diversi con la stessa versione.
+
+    Il blocco è del sistema operativo: sparisce con il processo, anche se viene interrotto.
+    """
+    with (Path(tempfile.gettempdir()) / "ouf-banco-maven.lock").open("a+b") as blocco:
+        while True:
+            try:
+                blocco.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(blocco.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(blocco, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(1)
+        yield
+
+
 def _contesto_jar(banco, modulo, sorgente, contesto, uscita):
     if modulo not in JAR:
         return []
@@ -147,10 +170,11 @@ def _contesto_jar(banco, modulo, sorgente, contesto, uscita):
         attesa, nome = riga.split(maxsplit=1)
         if hashlib.sha256((sdk / nome).read_bytes()).hexdigest() != attesa:
             raise SystemExit(f"{modulo}: impronta SDK diversa per {nome}")
-    _maven(opzioni, sdk, ["clean", "install"], uscita)
-    if modulo == "udp":
-        _maven(opzioni, sorgente, ["-Dtest=UdpIamSecurityConfigurationTest", "test"], uscita)
-    _maven(opzioni, sorgente, ["-DskipTests", "package"], uscita)
+    with _maven_esclusivo():
+        _maven(opzioni, sdk, ["clean", "install"], uscita)
+        if modulo == "udp":
+            _maven(opzioni, sorgente, ["-Dtest=UdpIamSecurityConfigurationTest", "test"], uscita)
+        _maven(opzioni, sorgente, ["-DskipTests", "package"], uscita)
     jars = list((sorgente / "target").glob(modello))
     if len(jars) != 1:
         raise SystemExit(f"{modulo}: atteso un solo target/{modello}, trovati {len(jars)}")

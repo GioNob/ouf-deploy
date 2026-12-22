@@ -1,5 +1,6 @@
 import hashlib
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -71,6 +72,25 @@ class TestBuild(unittest.TestCase):
             self.assertEqual(sleep.call_count, chiamate - 1)
             self.assertEqual(run.call_args.args[0][0], "mvn-prova")
             self.assertEqual(run.call_args.kwargs["env"]["JAVA_HOME"], "jdk21")
+
+    def test_una_costruzione_java_alla_volta(self):
+        dentro, insieme = [], []
+
+        def costruzione():
+            with sorgenti._maven_esclusivo():
+                dentro.append(1)
+                insieme.append(len(dentro))
+                threading.Event().wait(0.05)
+                dentro.pop()
+
+        with tempfile.TemporaryDirectory() as tmp, patch("sorgenti.tempfile.gettempdir", return_value=tmp), \
+                patch("sorgenti.time.sleep", lambda _: threading.Event().wait(0.01)):
+            fili = [threading.Thread(target=costruzione, daemon=True) for _ in range(3)]
+            for filo in fili:
+                filo.start()
+            for filo in fili:
+                filo.join(10)
+        self.assertEqual(insieme, [1, 1, 1])
 
     def test_senza_stadio(self):
         with tempfile.TemporaryDirectory() as tmp:
