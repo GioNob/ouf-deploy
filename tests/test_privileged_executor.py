@@ -664,7 +664,7 @@ class Protocol(unittest.TestCase):
         pipeline.verify_row_request(forward, plan)
         with patch.dict(plan["request"], Env=env[:-1]), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
             pipeline.verify_row_request(forward, plan)
-        mirror = dict(snapshotDirectory="/fixture/snap", manifestSha256="a"*64)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snap", manifestSha256="a"*64)
         self.assertEqual(prepare(mirror=mirror)[:-6], env)
         for channel in channels:
             with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
@@ -748,7 +748,7 @@ class Protocol(unittest.TestCase):
                     prepare({})
 
     def test_row_model_activation_is_closed_and_requires_same_image(self):
-        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         old = frame()
         old["Config"]["Env"][0] = semantic.WORKER + "=true"
@@ -3644,7 +3644,7 @@ class RoundTrip(unittest.TestCase):
                         previous_plan.update(head=45, sequence=46, old="1"*64, rowModel=prior, intent=mandate.digest(intent))
                         manifest = {"snapshot": "fixture"}
                         store.save(root / "ontopia-manifest.json", manifest)
-                        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
+                        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
                         cfg["semantic"] = dict(rowModel=on, ontopia=mirror)
                         previous_plan["successorImage"].update(ci=candidate, archiveSha256="b"*64)
                         target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"

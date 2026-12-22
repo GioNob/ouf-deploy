@@ -1794,3 +1794,38 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 21 dicembre 2026 · Task 175
+
+Predisposti workflow D-162, verifica con le classi di Semantic, confronto
+dei termini, ricevuta per il riesame THS e ritorno automatico con journal.
+Le prove locali simulano sito, database e Java. Restano da qualificare V33
+e integrazione del [profilo di installazione](ONTOPIA_SETTIMANALE.md).
+Nessun effetto sul VPS o sulle prove E2E.
+
+## 21 dicembre 2026 - Task 175, giro 2
+
+Rimosso il ponte Java. Il rilascio A2 integra profilo, servizi e timer
+per il recupero e le scadenze senza run. Verifica locale con Docker e
+systemd simulati. Il cambio effettivo dipende dagli adattatori del sito.
+
+## 21 dicembre 2026 - Task 175, giro 3
+
+A2 consegna i sei comandi [OntoPiA](ONTOPIA_SETTIMANALE.md) con il timer.
+Verificati localmente il passaggio del lock e la ripresa simulata di coorte,
+gate e profilo. Restano da provare SQL, configtree firmato e ciclo sul VPS.
+
+## 21 dicembre 2026 - Task 175, giro 4
+
+[OntoPiA](ONTOPIA_SETTIMANALE.md) verifica ogni ora intervallo e richiesta
+immediata. Prove locali di scadenza, limiti, fallback e conferma idempotente.
+Restano al piano D-163 capability amministrativa, persistenza definitiva e THS.
+
+21 dicembre 2026 - Task 175, CI 1. OntoPiA con solo dispatch manuale e timer
+locale. Registro A2 e capture.units aggiornati. In locale 15 unittest inclusa
+la parità con bb24fdba e 35 prove pytest superati. Nessun deploy.
+
+21 dicembre 2026 - Task 175, review. Ripresa da journal, migrazione al
+primo avvio A2, GET dei provider e coda THS locale. Prove di interruzione
+e recupero in pytest. Accesso autenticato sul sito e consumo D-163 da
+verificare. Nessuna modifica del VPS.

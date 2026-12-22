@@ -1,0 +1,10 @@
+[Unit]
+Description=OUF OntoPiA hourly check and recovery
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

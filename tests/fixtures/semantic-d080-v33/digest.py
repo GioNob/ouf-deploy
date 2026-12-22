@@ -57,7 +57,7 @@ def control_frame(engine, name, image, source):
     mirror = None
     if len(source) == 2:
         base, manifest = source
-        mirror = dict(snapshotDirectory="/switch/mirror", manifestSha256=manifest)
+        mirror = dict(enabled=True, snapshotDirectory="/switch/mirror", manifestSha256=manifest)
     else:
         base = name
     origin = engine.inspect(base)
