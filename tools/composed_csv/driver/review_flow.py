@@ -51,6 +51,7 @@ class Flow:
         self.taken = self.again = self.searching = None
         self.pending_plan = None
         self.exclusions = {}
+        self.reopened = set()
         self.meaning_terms = {}
         self.meaning_required = False
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
@@ -550,12 +551,25 @@ class Flow:
         term = reason == "CSV_TERM_UNVERIFIABLE" or any(
             a.get("reasonCode") == "CSV_TERM_UNVERIFIABLE" for a in options)
         offers = [a for tool, a in calls if tool == DECIDE and a.get("decisions")] if term else []
-        if (offers or local or missing or linked) and not self.reading and self.again:
+        reopen = [args for tool, args in calls if tool == DECIDE and [
+            d.get("action") for d in args.get("decisions", [])] == ["REOPEN"]]
+        if (offers or local or missing or linked or reopen) and not self.reading and self.again:
             # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
             self.revision += 1
             self.reading, self.again = self.previous_reading, None
         if offers:
             return self.unverifiable(offers)
+        if reopen:
+            # La persona ha chiesto come chiave una colonna esclusa in un giro precedente.
+            names = {i["ordinal"]: i["name"] for i in self.items}
+            name = names.get(reopen[0]["decisions"][0]["ordinal"])
+            if len(reopen) != 1 or not self.reading or name not in key_fields(self.reading) or name in self.reopened:
+                raise NoFitBlocked(f"{reason}: riapertura di {name} non prevista o ripetuta")
+            self.reopened.add(name)
+            self.exclusions.pop(name, None)
+            self.report.exchange("reopen", "chatbot", "driver")
+            self.asked = reopen[0]["expectedRevision"], set()
+            return self.search(reopen[0])
         if local and self.reading:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
