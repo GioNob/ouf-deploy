@@ -56,3 +56,108 @@ Il servizio esce con codice 2 su `RITORNO` e `ERRORE`, così la telemetria syste
 `python3 -B -m unittest discover -s tools/cert_autorenew -v` verifica rotazione, ritorno, cancello USR1, SigV4, soglie, ripresa persistita, firma CA/leaf e consegna del bytecode a `java`. I test TLS della suite usano un server effimero in loopback.
 
 Il workflow `seaweedfs-cert-renewal-ci.yml` verifica il digest dell'archivio Temurin 21.0.10+7, compila `TlsProbe.java` con `javac --release 8` e confronta i byte con `TlsProbe.class` nel repository. Verifica anche il digest atteso in `java_tls.py`. Se manca la classe o fallisce una verifica, il job pubblica il file ricompilato nell'artefatto `seaweedfs-tls-probe` e la qualifica resta fallita. Per aggiungere o aggiornare la sonda, collocare quel file in `tools/cert_autorenew/TlsProbe.class` e riportare lo SHA-256 stampato dal job in `TLS_PROBE_SHA256`. La revisione include insieme sorgente, classe e digest.
+
+## Prima emissione per host con A2
+
+Il passo 11 usa `site-pki` nell'installer di promozione, sotto gli stessi lock
+di 09 e 10. Il custode prepara il profilo normalizzato, la distinta e le
+prove di 10 in custodia root. Il runner non sceglie file, eseguibili o CA.
+Il passo non attiva il timer e non sostituisce materiale già installato.
+
+### Ingressi privati
+
+- Nel journal, il mandato `a2-mandate-<digest dello scope>.json` segue il
+  contratto di 09. Lo scope contiene `operation=site-pki` e `targetId` uguale
+  all'host locale. Oltre all'identità, alla decisione e alla validità servono
+  `seedReceiptSha256`, `networksReceiptSha256` della chiusura READY del passo 10,
+  `phases=["sign","apply"]`, `caRef` di C2, `caSha256` del DER autorizzato
+  indipendentemente, `leafDays` maggiore di `renewBeforeDays` e `bindRoot`.
+  La radice dedicata deve essere una delle `bindRoots` locali, già privata
+  root 0700, separata dai volumi. La mappa `owners` assegna una coppia
+  numerica UID/GID ai soli listener senza modulo. Per i moduli vale C2.
+  La mappa `tools` è vuota salvo staging o S3 Java, dove contiene `java`
+  e `keytool`, ciascuno con `path` assoluto canonico e `sha256` del binario.
+- `a2-pki-ca.pem` contiene una sola CA pubblica. Prima della prova TLS
+  il custode deposita per ciascun listener remoto il solo certificato pubblico
+  verificato dell'owner in `a2-pki-peer-<digest dell'ID listener>.pem`.
+  File root 0600, senza link. I digest degli ID usano la stringa JSON C4.
+  I riferimenti TLS sono distinti dai quattro riferimenti del passo 25.
+- Per gli emittenti, il custode espone nel journal il socket Unix
+  `a2-pki-issuer.sock` root 0600 con peer locale root. Il connettore
+  del custode deve autorizzare il piano e i SAN per la CA indicata.
+  Riceve un documento C4 `ouf.site-pki-csr.v1` fino a EOF con
+  `installationId`, `revision`, `hostId`, `planSha256`, `caRef`, `endpointId`,
+  `leafDays` e `csr` PEM. Restituisce un solo leaf PEM e chiude.
+  La chiave CA rimane al firmatario. La chiave del servizio nasce
+  sull'host di destinazione. Il connettore di sito resta da qualificare.
+  La CA deve poter firmare certificati e coprirne la durata. Il leaf
+  richiede CA falsa, firma digitale, EKU serverAuth e SAN esatti.
+
+### Piano, consegna e prova
+
+Usare `plan` e poi `apply` sul profilo seed installato con
+`--profile-kind promotion --operation site-pki --target-id <host>`.
+Ogni apply richiede `--plan-sha256 <digest>` e la propria review privata
+`ouf.site-pki-review.v1` secondo 09. Ripetere il piano per la fase successiva.
+L'azione è determinata dal journal.
+
+Prima di procedere, A2 rilegge la catena e i sigilli del passo 10, confronta
+reti, endpoint e osservatori e ripete DNS e TCP dai namespace sorgente
+autorizzati. Le porte dei servizi possono essere già in ascolto. Per ogni
+nuovo servizio sulle reti del passo 10, A2 confronta nome, reti, IP e alias
+con il profilo e il NetworkID con la ricevuta. Verifica anche la coerenza
+tra le due viste Docker dell'endpoint.
+
+Prima dell'emissione e della pubblicazione A2 rifiuta i mount Docker
+sovrapposti alla radice PKI, anche in sola lettura. Controlla percorsi,
+dispositivo e inode, inclusi gli antenati. Dopo la pubblicazione consente
+a ogni servizio solo i bind in sola lettura dei singoli file di sua competenza.
+
+1. `issue` richiede la review di firma. A2 ricontrolla l'autorizzazione
+   prima di inviare ogni CSR. Se il mandato viene revocato durante il lotto,
+   interrompe le richieste e conserva le impronte già ricevute in `UNCERTAIN`.
+   Registra l'impronta SHA-256 di ogni
+   risposta PEM prima della verifica della coppia e l'identità delle
+   directory e dei file prima della rilettura. Prepara e rilegge l'intero lotto
+   in `.pki-pending` e vincola l'identità della generazione nel journal.
+2. `install` pubblica con un unico rename Linux senza sostituzione in
+   `pki` sotto la radice dichiarata. Entrambe le fasi restano ISOLATED.
+   Per ogni listener montare solo i file di `server-<digest ID listener>`
+   in sola lettura, con `server.pem`, `server.key` e `ca.pem` a 0600.
+   A ogni client spettano i file a 0400 di `client-<digest ID istanza>`,
+   con la CA pubblica e, per Java, `trust.p12` con il solo anchor autorizzato.
+   La convenzione PKCS12 del rinnovo protegge un archivio esclusivamente
+   pubblico. Non montare la radice o il journal.
+3. `verify` richiede listener disponibili. Verifica dall'host client nome,
+   catena e impronta servita, inclusa la negoziazione PostgreSQL e JSSE
+   per staging e S3. Usa il bytecode del rinnovo sul JRE indicato.
+   Solo le sonde complete danno READY. La verifica del processo Java
+   nel container, dei mount e del GET S3 resta al collaudo del servizio.
+   Un nuovo passaggio rilegge file e sonde e rinvia alla ricevuta valida.
+
+Ogni ricevuta, anche `UNCERTAIN`, ha un sigillo root 0600 indipendente
+`<root>-site-pki-<tentativo a 8 cifre>.closed.json` accanto alla radice
+di A2. Se manca una delle due parti o il digest diverge, la ripresa si ferma.
+Dopo un'interruzione conservare tutti i parziali. Usare
+`--resume-plan-sha256 <digest originale>` per il piano di ripresa e la
+relativa applicazione con nuova review. Una pubblicazione già osservata
+viene solo riconciliata. Senza prova della firma completata o con materiale
+estraneo serve riconciliazione del custode. Non ripetere una firma incerta.
+
+Se il lotto completo supera i controlli PKI ma la sua identità riletta
+diverge da quella restituita, il custode deve depositare nel journal
+`a2-reconcile-<intentSha256>.json` root 0600 prima della nuova review.
+Il documento C4 contiene `contract=ouf.site-pki-reconciliation.v1`,
+`decision=ACCEPT_OBSERVED`, `hostId`, `planSha256` originale, `effect`
+con entrambe le identità come in `lastEffect` e `receiptSha256` della
+ricevuta incerta (null se la chiusura non è mai avvenuta). La decisione
+entra nel piano di ripresa. Restano obbligatori il sigillo di staging,
+la corrispondenza esatta alla pubblicazione e tutti i controlli TLS.
+
+Il rinnovo successivo mantiene il proprio profilo, le verifiche di
+predecessore e il proprio processo di rotazione.
+
+La suite `python -B -m unittest discover -s tests -p "test_site_pki.py"`
+distingue gli handshake su loopback dagli host simulati. I test
+`test_pet_authorization_033_*` coprono riferimenti, custodia delle review
+e riservatezza degli errori. PET-authorization-033 richiede prova operativa.

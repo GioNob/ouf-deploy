@@ -6,8 +6,8 @@ Il [seed per host](OUF_A5_REBUILD_HYPERV.md#seed-di-un-host-da-inventario) integ
 
 | Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
 |---|---|---|---|
-| Profilo e binding di avvio · custode A5 | Contesto privato, pin di profilo, immagine e archivi, capacità, switch, DHCP, DNS, accesso, ambiente e pubbliche. Nessun segreto. | Conservare byte approvati, digest indipendenti, inventario e sorgenti al commit. | Riconvalidare l'intero lotto e le autorizzazioni. Ripetere offline con nuova identità NoCloud, confrontare digest e rifiutare immagine difforme. |
-| Workspace VM e accesso · custode del banco | Ricevuta A5, ISO e cache cloud-init private senza segreti nel percorso installer. Il disco guest contiene chiavi host segrete. Le private del custode e di firma restano esterne. | Conservare ricevuta e pin del seed. Escludere ISO, disco grezzo, chiavi private e materiale di registrazione. Gestire l'accesso tramite il custode delle chiavi. | Rigenerare da immagine verificata con ACL ristrette. Verificare nuova chiave host per canale indipendente, porta SSH, IP, DNS, orologio ed esito cloud-init. |
+| Profilo e binding di avvio · custode A5 | Contesto privato, pin di profilo, immagine e archivi, capacità, switch, prenotazione DHCP di `address` per `macAddress` statico unicast, mappa `macAddresses` del lotto multi-host, DNS, limite NTP `timeSyncSeconds` (intero 1–600), accesso, ambiente e pubbliche. Nessun segreto. | Conservare byte approvati, digest indipendenti, inventario e sorgenti al commit. | Riconvalidare l'intero lotto e le autorizzazioni. Verificare che la mappa sia comune, completa e senza MAC duplicati. Ripetere offline con nuova identità NoCloud, confrontare digest e rifiutare immagine difforme. |
+| Workspace VM e accesso · custode del banco | Ricevuta A5, ISO e cache cloud-init private senza segreti nel percorso installer. Il disco guest contiene chiavi host segrete. Le private del custode e di firma restano esterne. | Conservare ricevuta e pin del seed. Escludere ISO, disco grezzo, chiavi private e materiale di registrazione. Gestire l'accesso tramite il custode delle chiavi. | Rigenerare da immagine verificata con ACL ristrette. Verificare nuova chiave host per canale indipendente, porta SSH, MAC dell’uplink, IP, risposta DNS di rete, sincronizzazione entro il limite ed esito cloud-init. |
 | Binding di sistema · root del guest | Drop-in SSH, versioni pacchetti, unità e binari Docker e containerd, clone root, account e percorsi di 06/08. Configurazione senza segreti. | Censire versioni, commit, file, proprietari e modi. Escludere cache e credenziali runner. | Preparare su VM nuova, rileggere daemon, blob, UID e modi. Provare diniego per pin, tool o clone errati. |
 | Journal e prove · custode del seed | In `seedRoot` configurazione, script, profilo iniziale, riserva, piano nativo, interfaccia di provisioning e impronte degli script nella correlazione firmata, intento e rilettura. Nessun segreto. | A processo fermo acquisire anche parziali, firma, digest e modi in un insieme coerente con le evidenze 06. | In isolamento confrontare i blob al commit approvato, interfaccia, bridge Docker, generazione, catena e firma. Provare il blocco con script difforme e l'esito incerto con ricevuta finale troncata. Non trasferire approvazioni tra VM. |
 | Binding della review A2 · custode root | In `paths.journal` documento `ouf.a2-initial-review.v1` per digest, job e riferimento alla prova, intento e risultato nativi di 06. In `/opt/ouf-a2/a2-initial-00000001.closed.json` numero del tentativo e digest del risultato. Nessun segreto. | Acquisire insieme alla prova firmata i documenti originali del primo tentativo e la chiusura esterna al journal. Conservare anche i parziali. | Ripristinare in isolamento con file regolari 0600 e directory 0700. Confrontare piano, tempi, digest, job, review e rilettura. Provare il rifiuto di sovrascrittura e riuso. Verificare che un risultato o una chiusura assenti o difformi diano `SEED_UNCERTAIN` anche alla ripresa. |
@@ -234,3 +234,105 @@ Il prefisso `label-` è riservato ai runner di installazione nel repository. Il 
 L’input `module` del dispatch identifica l’istanza. L’intento inoltra la chiave del modulo nativo ad A2. La policy dell’host promosso deve specificare `runnerName`. A2 verifica il nome effettivo e il digest di binding del job. Una label individua il destinatario del job e non conferisce autorità. La ricevuta di autorizzazione precede gli effetti. Il loro esito si verifica nel risultato nativo.
 
 Le prove offline in `test_installer_runner.py` e `test_privileged_executor.py` verificano selezione, mandato e registrazione simulata. La prova operativa di assenza di credenziali persistenti resta a carico del banco per PET-authorization-033.
+
+## Reti e volumi per host
+
+Per il [passo 10](OUF_PRIVILEGED_PIPELINE.md#reti-e-volumi-per-host)
+conservare gli originali privati in custodia cifrata D-066 insieme al
+lotto 03 e alle prove di 06 e 09. Sospendere scrittori e dispatch e fissare
+l'impronta della testa anche fuori dall'host. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Configurazione e autorità del custode | Profilo normalizzato, distinta `a2-site-ci.json`, mandato locale, riferimento al socket e all'inventario, review del job. Solo riferimenti, senza credenziali. | Conservare byte C4, impronte, custodia, validità e prove del job con la revisione del clone. | Ripristinare in isolamento, confrontare con il seed, verificare revoche, mandato e job. Provare il diniego su host diverso e review riutilizzata. |
+| Binding di rete dell'A2 locale | Bridge, subnet, gateway, allocazioni, alias, interfacce, listener, flussi DNS e TCP. Configurazione privata senza segreti. | Conservare piano, etichette, identificativi Engine e riscontri delle interfacce e delle sonde. Escludere dump dei container. | Rileggere e confrontare col frame. Provare deriva di NetworkID, alias fuori rete e porta occupata. Un nuovo ID richiede un nuovo piano dei consumatori. |
+| Directory e volumi del responsabile del servizio sul rispettivo host | Path, volume locale a bind, utenti, permessi, dispositivo e inode. I dati successivi possono contenere segreti. | Seguire `backupRef` di ciascun volume con copia coerente a scrittori fermi, metadati, identità e impronte. Nessun contenuto nel journal. | Ripristinare separatamente sotto la radice ammessa, verificare dati, UID, GID, modo e identità comune di produttore e lettori. Provare rifiuto di link, proprietario discordante e volume estraneo. Qualificare eventuali nuove identità con piano dedicato. |
+| Osservatori DNS e TCP del custode | CID dedicati, reti, IP e permessi di collegamento nel mandato privato. Nessun segreto. | Conservare mandato, piano, ID degli endpoint, coppie di interfacce ed esiti DNS e TCP per rete. | Verificare CID, namespace, resolver e rete. Provare diniego per alias estraneo, risposta errata, collegamento non autorizzato e destinazione irraggiungibile dalla rete sorgente. |
+| Journal C6 dell'A2 locale | Intenti, marcatori di effetto, risposte e ricevute `site-networks-*`, parziali e decisioni `a2-reconcile-*`. Nessun segreto. | Archiviare originali 0600 in ordine, review, sigilli separati `<ROOT>-site-networks-*.closed.json` e impronte esterne con lo stato Engine e delle directory. | Rileggere catena e stato effettivo prima di riprendere. Provare ricevuta alterata, perdita del journal, discordanza di identità, ripresa con decisione e nuova review senza duplicazioni, secondo passaggio senza scritture. |
+
+Le prove di `test_site_networks.py` usano dati sintetici. Il ripristino
+dei contenuti e la qualifica degli host restano prove di banco.
+
+## Prima emissione TLS per host · passo 11
+
+Il [contratto operativo](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2)
+usa le custodie di 09 e 10. Catture private cifrate secondo D-066,
+con chiave di recupero separata, scrittori e dispatch sospesi e impronte
+esterne. Ripristinare prima in isolamento. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Mandato e binding del custode PKI | Riferimenti, impronte, CA e leaf remoti pubblici, strumenti Java, identità, review e vincolo alla ricevuta di rete. Nessuna chiave privata. | Conservare originali, profilo, distinta, bytecode e impronte autorizzate con le prove del job. | Confrontare con seed, mandato corrente e ricevute degli owner. Provare CA estranea, identità mutata e diniego su review fuori custodia. |
+| Connettore Unix del firmatario | Binding root locale, CSR e risposta pubblica. Chiave CA segreta solo in custodia del firmatario. | Conservare politica, riferimento CA ed evidenza della firma. Escludere socket e chiave dalle copie A2. Recupero della CA affidato al custode emittente. | Ripristinare il binding sotto la stessa autorità, controllare peer e diritti e confrontare CA e risposta con una richiesta sintetica autorizzata. Non ritrasmettere richieste incerte. |
+| Lotto locale del servizio, gestito da A2 | Alberi di preparazione e pubblicazione, coppia TLS **segreta** per listener, CA pubblica e binding ro. | Copia coerente cifrata del lotto e degli eventuali parziali per host, con proprietari, modi e identità. Escludere chiavi da ricevute e log. | Ripristinare in area separata, verificare chiave pubblica, SAN, uso, scadenze e permessi. Provare diniego della coppia errata e pubblicazione interrotta. Nuove identità richiedono piano separato. |
+| Trust store e binding dei client locali | CA PEM e PKCS12 di soli certificati pubblici. Nessun segreto. Responsabile del client con A2. | Conservare file, metadati, inventario degli anchor e digest del lotto per istanza. | Rileggere permessi e anchor. Verificare catena, nome e impronta dal client, anche Java. Provare il diniego su nome diverso. |
+| Journal C6 del responsabile A2 | Intenti, impronte delle risposte, sigillo di staging, ricevute, decisioni del custode e review. Nessuna chiave privata. | Acquisire in ordine i record privati 0600, anche incompleti, con lo stato delle directory. Conservare separatamente i sigilli root 0600 accanto alla radice A2 per ogni tentativo. | Verificare ogni ricevuta contro il sigillo indipendente e la generazione riletta. Provare rimozione e alterazione, decisione vincolata alle identità discordanti, nuova review e ripresa senza doppia firma o pubblicazione. |
+
+Le prove locali in `test_site_pki.py` non certificano la custodia operativa,
+il recupero sul banco o la chiusura di PET-authorization-033.
+
+## SeaweedFS, staging e bucket · passo 13
+
+Per il [contratto di storage](OUF_MODULE_RELEASE.md#storage-seaweedfs-e-staging-mediato--passo-13)
+usare soltanto catture private cifrate secondo D-066, chiave del custode
+separata e impronte esterne. Sospendere i writer e il dispatch prima della
+cattura coerente. Ripristinare inizialmente in isolamento.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Servizio e volumi SeaweedFS, responsabile storage | Binario identificato per digest, stato master, metadati filer, volumi, indici e binding locali. Dati riservati, nessuna sessione applicativa prevista. | Seguire i tre backupRef e conservare insieme versione, identità, UID, GID, modi, stato del filer e oggetti allo stesso punto di consistenza. | Ricostruire i tre ruoli dalla stessa generazione. Verificare identità, riavvio, hash e metadati degli oggetti, poi ripristino congiunto con i riferimenti UDP. |
+| Bucket UDP e staging, responsabili UDP e Gateway con il custode S3 | Oggetti potenzialmente sensibili, metadati, proprietà, associazione tenant e grant. Nessuna chiave nei grant. | Per ciascun backupRef acquisire inventario, versioni, policy e impronte insieme alle associazioni applicative. Preservare anche sonde incerte. | Riconciliare nomi, ID e proprietari prima dei writer. Provare lettura autorizzata, diniego incrociato, oggetto preesistente invariato e confronto con i riferimenti applicativi. |
+| Custode locale A2 e listener S3 | Mandato, digest di `sessionRoot/weed`, socket root, namespace, veth sul bridge di 10, proprietà e grant. `sessionRoot/a2-seaweedfs-private` contiene `filer.toml` e `s3.json` con **chiavi segrete** interne, inclusa quella amministrativa. | Conservare versione, mandato, binding di rete e registri di proprietà insieme ai volumi. Custodire separatamente la configurazione segreta. Escludere chiavi e socket dal journal e dai log. | Riconciliare la generazione prima di riattivare il servizio. Provare isolamento, digest, peer root, creazione, policy, dinieghi e riavvio del backend. Il recupero del custode dopo la perdita del processo resta da qualificare. |
+| Sessioni e mount ro, custode dei client UDP e Gateway | File di sessione **segreti**, CA pubblica di 11, target per istanza. Per Onboarding solo riferimento al token Gateway **segreto** e rotta mediata. | Conservare riferimenti, proprietari, modi, scadenze e associazioni alla generazione PKI. Nessun valore in Git, piani o log. Custodia dei segreti presso l'emittente. | Riemettere sessioni separate e ricostruire i mount. Per un tentativo interrotto usare il digest originale in `--resume-plan-sha256` e approvare il nuovo piano residuo. Verificare ripresa dopo CREATE e PUT, scadenza, CA errata e assenza di accesso S3 diretto da Onboarding. |
+| Journal C6 e sigilli, responsabile A2 | Intenti, marcatori e digest delle risposte, prove, review e ricevute per host. Nessun segreto. | Conservare in ordine gli originali 0600 anche parziali e separatamente i sigilli root accanto alla radice A2. Acquisire insieme stato delle risorse e prove dei predecessori. | Confrontare catena, sigilli e stato osservato. Provare risposta persa, interruzione, collisione, nuova review, ripresa senza duplicati e secondo passaggio senza scritture. |
+
+Le prove locali di `test_site_seaweedfs.py` documentano controlli di
+integrazione per PET-udp-014 e PET-onboarding-016. Restano da provare
+il ripristino congiunto, la custodia effettiva e i client sul banco.
+Nessuna modifica SQL.
+
+
+## PostgreSQL di prima installazione, passo 12 — D-065
+
+[Prerequisiti e confine di migrazione](OUF_MODULE_RELEASE.md#prerequisiti-postgresql-per-la-prima-installazione).
+Conservare le catture private cifrate secondo D-066 con impronte esterne e
+chiave separata presso il custode. Per la prova di ripristino isolare
+scrittori, job e accessi applicativi. I record incompleti restano acquisiti.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Volume PostgreSQL e WAL, amministratore DB | Cluster, cataloghi, verificatori SCRAM, estensioni, configurazione di autenticazione e dati dei DB selezionati. Contiene segreti e dati riservati. | Seguire il `backupRef` del volume e quelli dei DB. Acquisire una copia fisica coerente con WAL necessario, ruoli globali, metadati, inventario degli archivi e pin dei binari. | Ripristinare in isolamento con la stessa versione e le librerie corrispondenti. Confrontare system identifier, OID, proprietari, storia e dati campione dopo riavvio. Provare letture consentite e dinieghi incrociati e DDL. Identità nuove richiedono piano separato. |
+| Binding Engine e TLS, A2 DB e custode PKI | Immagine, UID/GID, rete, volume, policy di accesso, bind ro di certificato e chiave segreta di 11. | Acquisire mandato, distinta, immagine verificata, riferimenti e impronte del frame. Catturare il materiale segreto con il lotto PKI di 11. | Ricostruire sotto review su rete isolata, controllare mount, proprietari e impronta TLS. Provare il diniego con chiave scrivibile, CA o nome estraneo, volume o immagine differenti. |
+| Credenziali SQL e passfile, custode delle identità | Oggetti segreti di migrazione e applicazione distinti per archivio, file locali root 0600. Nessuna credenziale amministrativa ai client. | Conservare riferimenti e versioni con il mandato. Recupero dei valori solo dalla custodia cifrata dedicata. Escludere passfile da log, journal esportati e copie del codice. | Rimaterializzare dal custode e verificare uid, modo, unicità, validità SCRAM, verify-full e separazione dei due login. Ripianificare dopo rotazione o cambio di binding. |
+| Journal C6 e sigilli, responsabile A2 DB | Intenti, review, risposta di creazione, impronte, prove SQL/TLS ed esiti per tentativo. Metadati privati senza valori segreti. | Catturare record JSON originali in ordine, inclusi i parziali, con sigilli root separati accanto alla radice A2 e ricevute 09–11. | Rileggere la catena contro profilo, mandato, sigilli e cataloghi. Provare sigillo alterato, arresto dopo un effetto e nuova review senza ripetere la creazione. |
+
+Il riavvio con volume conservato e la riconciliazione del journal non
+certificano il recupero da backup. La prova di ripristino operativo resta
+da acquisire separatamente.
+
+## Ingresso interno del passo 15
+
+Il custode conserva il materiale privato in catture cifrate secondo D-066,
+con chiavi di recupero separate. Il piano non concede accesso pubblico.
+L'operazione non include migrazioni SQL. Le prove locali sono descritte in
+`tests/test_site_ingress.py`. Il recupero operativo rimane da collaudare.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Cluster etcd e volumi per membro · amministratore etcd | Dati persistenti e WAL, identità, prefisso APISIX e marcatore. Trattare lo snapshot come segreto. | Salvare uno snapshot coerente del cluster con revisione e impronta, distinta dei membri, URL, versione, `backupRef` e riferimenti PKI. Non copiare a caldo directory di membri diversi. | Ripristinare offline su volumi separati con un piano dedicato. Riconciliare le identità nuove e verificare leader, quorum, letture lineari, marcatore unico e persistenza al riavvio. La prova di riavvio non dimostra il ripristino dello snapshot. |
+| Binding TLS client e peer · custode PKI | CA, nomi, endpoint e file privati. Chiavi segrete con ruoli distinti. | Cattura PKI di 11 e inventario degli usi dei certificati. Tenere separata la credenziale client di amministrazione. | Ripristinare i file con proprietari originali e accessi in sola lettura. Provare mTLS, uso client e server dei peer, rifiuto di CA o nome estraneo e corrispondenza dei membri. |
+| Lettori, collector e owner · responsabile Gateway | Tre store dedicati. Dati operativi, eventi, permessi e stato di lettura privati, potenzialmente sensibili. Nessuna chiave nei binding di configurazione. | Fermare i produttori e acquisire ciascun archivio con `backupRef`, metadati e journal correlati. Per SQLite usare backup coerente comprensivo delle scritture WAL. | Ripristinare separatamente e aprire prima il collector. Verificare che l'owner acceda in sola lettura allo store del collector, controllare continuità degli eventi, isolamento tenant e diniego senza autorizzazione. |
+| APISIX e Caddy · amministratore ingresso | Volumi separati, endpoint privati, listener, prefisso, policy di diniego, immagini e riferimenti ai file. Possibile materiale riservato nei volumi. | Conservare i due `backupRef`, configurazioni approvate, digest delle immagini, ZIP originale, distinta CI e proiezioni private. Catturare a parte le chiavi. | Ripristinare senza porte pubblicate. Riconvalidare manifest, selettori, TLS e flussi per ogni destinazione, inventario rotte e assenza di doppioni. Vietata la pubblicazione implicita del bundle durante il recupero. |
+| File amministrativo e runtime · custode A2 | Due oggetti segreti distinti in file regolari root 0600, derivati dai riferimenti tramite `a2-ingress-key-<digest>` nel journal privato. | Escludere entrambi dai log e dalle copie del journal. Salvare separatamente i due oggetti nella custodia cifrata con versioni, riferimenti e impronte. | Rimaterializzare senza alias, verificare proprietario, modo e contenuti distinti. Ripianificare a ogni cambio di identità. Verificare separatamente Admin API e lettura runtime dai file prima dell'integrazione. |
+| Binding e journal C6 · custode A2 | Mandato, prove 09–12 e 14, ZIP, descrittori per unità, review, intenti, esiti e sigilli esterni. Metadati privati privi dei valori delle chiavi. | Conservare i byte originali con identità dei file, pin e catena completa, inclusi i tentativi incerti. | Rileggere in isolamento, verificare sigilli e identità osservate. Provare diniego per deriva e ripresa con digest dell'intento originale e nuova review. Mai ricreare automaticamente una risorsa incerta. |
+
+## IAM di sito · passo 14
+
+La [procedura site-iam](OUF_SITE_IAM.md) distingue verifica dell'IAM esistente e preparazione Keycloak. Per D-066 conservare le catture riservate cifrate e separare le chiavi. Il passo non esegue SQL OUF.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Realm e autorizzazioni · proprietario IAM | Realm, client e UUID, mapper, scope, callback, ruoli e account di servizio. Gli export nativi possono contenere segreti. | Conservare versione del prodotto, proiezione privata e impronte. Nel gestito acquisire backup coerente del DB dedicato secondo il suo `backupRef`. Sull'esistente la custodia resta all'ente. | Ripristinare il gestito in isolamento con la versione compatibile. Confrontare UUID e appartenenze, rifiutare omonimi e provare di nuovo isolamento e revoca. Sull'esistente eseguire soltanto letture. |
+| Unità e fiducia · amministratore host e PKI | Distribuzione Keycloak, digest del launcher, unità systemd, IPv4 condiviso da gateway del bridge, listener e sorgente JDBC, CA, chiave e certificato di 11, identità del DB e credenziali tramite file. | Acquisire separatamente profilo C3, ricevuta rete, unità, pin e riferimenti. Escludere chiavi e credenziali dalla copia ordinaria. | Confrontare gateway osservato, listener e sorgente hostssl /32. Verificare DNS e flusso remoto, binario, unità senza override, proprietari, SAN, prova delegata del DB, TLS e permessi effettivi prima di autorizzare il servizio. |
+| Credenziali e utenti di prova · custode IAM | Nel journal privato `a2-iam-key-<digest>` e `a2-iam-db-<digest>` sono segreti root 0600. I riferimenti appartengono alla revisione approvata. | Escludere i file dalle evidenze. Custodire separatamente versioni e materiale durevole. Non archiviare bearer di prova per riutilizzarli. | Rimaterializzare i riferimenti custoditi, verificare separazione e modi. Per una nuova qualifica usare token freschi e nuovi incarichi. |
+| Catena C6 · custode A2 | Mandato, prove 09–12, piani, review, intenti, risultati e sigilli esterni, fatti e digest della suite. | Conservare byte canonici e parziali in un insieme privato coerente a operazione ferma. | Verificare la catena dal seed e il digest indicato in 15. Provare diniego per sigillo alterato, ripresa con review distinta e assenza di doppie creazioni. |

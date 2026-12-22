@@ -21,11 +21,16 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
+LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain", "ontopia_weekly", "ontopia_site")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def library_sources():
+    yield "update_core.py", "tools/update_surveillance/core.py"
+    yield "update_tick.py", "tools/update_surveillance/tick.py"
+    for suffix in ("timer", "service"):
+        unit = "ouf-update." + suffix
+        yield unit, "ops/systemd/" + unit
     for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
                                ("semantic_provider_r3", ("semantic_identity_v25",))):
         for module in modules:
@@ -129,7 +134,7 @@ def inspect(profile, *, initial=False):
         required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                     "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                     "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-        optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+        optional = {"ontopiaCommands", "successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
                     "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
         check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
               and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
@@ -322,8 +327,8 @@ def inspect(profile, *, initial=False):
         check(all(f"{cfg['retainedName']}-v{head}" not in (cfg["failedName"], cfg["originalProfile"]["containerName"])
                   for head in (28, *range(29, last - 1))),
               "INSTALLATION_IDENTITIES")
-    # Older installers delivered these same lib/books paths without an inventory.
-    # Adopt only the reviewed paths on the first upgrade, never scan the tree.
+    if "ontopia" in cfg.get("semantic", {}):
+        helper.weekly_files(cfg, files, blob, ROOT, RULE, check, unique_keys)
     owned = sorted(p.relative_to(ROOT).as_posix() for p in files
                    if p.is_relative_to(ROOT / "lib") or p.is_relative_to(ROOT / "books"))
     files[ROOT / "managed-files.json"] = (json.dumps(owned).encode(), 0o600)
@@ -500,7 +505,11 @@ def main(argv=None) -> None:
     cli.add_argument("--operation")
     cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
+    cli.add_argument("--resume-plan-sha256")
     args = cli.parse_args(argv)
+    if args.resume_plan_sha256 is not None:
+        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki", "site-postgresql", "site-seaweedfs", "site-iam", "site-ingress")
+              and re.fullmatch(r"[0-9a-f]{64}", args.resume_plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
@@ -515,7 +524,41 @@ def main(argv=None) -> None:
             cfg = helper["decode"](raw)
             helper["validate"](cfg)
             check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
-            return helper["promotion"](cfg).run(types.SimpleNamespace(**globals()), args, source, cfg)
+            owner = helper["promotion"](cfg)
+            if args.operation in ("site-networks", "site-pki", "site-postgresql", "site-seaweedfs", "site-iam", "site-ingress"):
+                # Only a promoted local inventory can enter the creator.
+                journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
+                # Not "manifest": that name is the module-level function used below.
+                promoted, _ = owner.history(ROOT, journal, cfg, seed, reviews)
+                check(args.target_id == cfg["hostId"] and any(
+                    grant["operation"] == "host-inventory" and grant["targetId"] == args.target_id
+                    for grant in promoted["grants"]), "PROMOTION_SCOPE")
+                module = types.ModuleType("a2_site_networks")
+                module.promotion = owner
+                exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
+                     vars(module))
+                if args.operation in ("site-pki", "site-postgresql", "site-seaweedfs", "site-iam", "site-ingress"):
+                    pki = types.ModuleType("a2_site_pki")
+                    pki.networks = module
+                    exec(compile(helper["pinned_blob"](cfg, "site_pki"), "site_pki.py", "exec"), vars(pki))
+                    module = pki
+                def pinned(name):
+                    child = types.ModuleType("a2_" + name)
+                    child.pki = pki
+                    exec(compile(helper["pinned_blob"](cfg, name), name + ".py", "exec"), vars(child))
+                    return child
+                owners = {"site-postgresql": "site_postgres",
+                          "site-seaweedfs": "site_seaweedfs",
+                          "site-iam": "site_iam",
+                          "site-ingress": "site_ingress"}
+                if args.operation in owners:
+                    module = pinned(owners[args.operation])
+                    if args.operation == "site-ingress":
+                        module.iam_owner = pinned("site_iam")
+                owner = module
+                if args.mode == "apply":
+                    owner.promotion.unconsumed(journal, args.plan_sha256, owner.REVIEW)
+            return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
         source, raw = inspect(args.profile, initial=True)
@@ -537,7 +580,15 @@ def main(argv=None) -> None:
               and not (existing(current) and json.loads(current.read_bytes()).get("contract") == "ouf.a2-initial.v1"),
               "PROMOTION_REQUIRED")
         install(files, spec)
-    print("OUF_A2_INSTALLED")
+        if ROOT / "lib/ontopia-weekly.json" in files:
+            sys.modules["semantic_t2_install_books"].activate_weekly(files, ROOT)
+        if (ROOT / "updates.json").exists():
+            safe(ROOT / "updates.json")
+            unit = ROOT / "lib" / "ouf-update"
+            subprocess.run(["systemctl", "link", str(unit.with_suffix(".service"))], check=True)
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "enable", "--now", str(unit.with_suffix(".timer"))], check=True)
+    print("OUF_A2_INSTALLED", flush=True)
 
 
 if __name__ == "__main__":

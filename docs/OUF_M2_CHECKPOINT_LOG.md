@@ -1716,6 +1716,99 @@ nella transazione di apertura. Conservati doppio GET, stop della coorte,
 gate e attivazione prima del segnale. La prova D-080 con poller separato
 resta distinta. Nessuna prova su PostgreSQL o sul sito.
 
+## 15 dicembre 2026 · Sprint 04 · Task 11 · Prima emissione PKI
+
+Riprodotti su V2 il bind estraneo accettato, il rifiuto del Gateway previsto
+e le richieste di firma successive alla revoca. A2 riusa il controllo dei
+mount del passo 10, verifica i servizi rispetto al profilo e alla ricevuta
+di rete e rilegge l'autorizzazione prima di ogni CSR. Nella prova di revoca
+la ricevuta `UNCERTAIN` conserva la sola risposta ottenuta. Nessun intervento
+sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13 · SeaweedFS
+
+Riprodotti la collisione tra ID S3 e socket, il rifiuto dell'alias Gateway,
+la ricevuta iniziale dopo effetti osservati e la mancata ripresa dopo
+rinnovo. Il percorso A2 usa il custode locale anche nella prova con
+backend simulato. Verificati grant, dinieghi e ripresa con nuova review
+dopo CREATE e PUT. Per PET-udp-014 e PET-onboarding-016 restano aperte
+la prova nativa, la custodia sul sito e la verifica del ripristino congiunto.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13-b · Porte del backend SeaweedFS
+
+Riprodotto su Windows in sandbox il rifiuto `S3_CUSTODY` con 128 porte
+effimere consecutive da 60000. A2 sollevava `S3_RECONCILIATION_REQUIRED`
+prima di inviare richieste S3. Il backend ora prova il bind della porta
+base e della corrispondente porta gRPC a +10000. Superata la prova offline
+di provisioning senza socket preinstallato. Nessun intervento sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13-c · Avvio e ricevuta SeaweedFS
+
+Riprodotti il TypeError su `socketpair()` e la perdita del grant `lake`
+dopo il fallimento di HEAD e della rilettura amministrativa. Verificati
+offline i due rami del passaggio del listener, la chiusura dei descrittori
+anche su errore e la ripresa da `LAST_CONFIRMED` senza ripetere la policy.
+Il test su loopback usa `launch` e il ciclo del custode con primitive Linux
+simulate. Restano da provare i namespace Linux e il binario `weed` sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 12 · PostgreSQL
+
+Riprodotti con doppi locali la revoca durante TLS prima e dopo la creazione
+dei ruoli, il riordino dei mount e la chiusura prematura con ID `login`.
+A2 rilegge i mandati, conserva nella ricevuta incerta gli effetti osservati
+e verifica le stesse transizioni in esecuzione e riconciliazione. Nessuna
+modifica al sito. Resta aperta la qualifica nativa PostgreSQL 17.
+
+## 15 dicembre 2026 · Sprint 04 · Task 15 · Ingresso interno
+
+Riprodotti su `3d764f05` i cinque rilievi con prove locali. A2 verifica
+unità e mount sullo stesso inventario e richiede una nuova review per
+riprendere un intento. Le prove coprono anche i listener MCP riservati,
+le riscritture di rotta e i campi CI estranei. Nessun intervento sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 14 · IAM di sito
+
+Riprodotti offline i sette rilievi della review su `728c9e9e`. Le prove
+coprono la catena locale PostgreSQL–PKI–IAM, le reti di tutti gli host
+C7, gli scambi di mandato prima e dopo la revoca, l'identità degli account,
+la ripresa dopo una revoca del mandato e il caricamento isolato.
+La [procedura](OUF_SITE_IAM.md) distingue prove simulate e qualifica
+su banco ancora aperta. Nessuna operazione sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 14-b · Binding IAM
+
+Riprodotti su `faf9dab7` l'assenza dell'IP JDBC dall'inventario e
+`FLOW_SOURCE` con il solo DB IAM remoto. Verificati gateway, listener e
+HBA nelle tre topologie gestite. Con pgJDBC 42.7.12 su loopback osservati
+la sorgente e il messaggio iniziale PostgreSQL su TLS. Il server di prova
+si ferma prima dell'autenticazione. Nessuna operazione sul sito.
+
+
+## 15 dicembre 2026 · Sprint 04 · Task 15 · Ingresso interno
+
+Riprodotti su `3d764f05` i cinque rilievi con prove locali. A2 verifica
+unità e mount sullo stesso inventario e richiede una nuova review per
+riprendere un intento. Le prove coprono anche i listener MCP riservati,
+le riscritture di rotta e i campi CI estranei. Nessun intervento sul sito.
+
+## 14 dicembre 2026 · b01c · Seed VM della PR #343
+
+Riprodotti offline i resolver locali, le risposte DNS incoerenti e la
+corruzione dei binari. Verificati il blocco prima della disponibilità e
+il rifiuto alla ripresa senza ripetere il provisioning. Superati 60 test
+seed, 75 profilo, 5 Hyper-V e 31 bootstrap A2. Sincronizzazione e servizi
+simulati, nessuna prova di reset reale.
+
+## 14 dicembre 2026 · b01d · DNS del seed della PR #343
+
+Riprodotti su `85a36ebb` il puntatore a QTYPE e gli NS malformati in
+Authority. Il guest ora registra solo i suffissi dei nomi già decodificati
+e verifica ogni RDATA entro il limite dichiarato. Per ciascun trasporto
+simulato ha rifiutato 194 troncamenti, 16.369 destinazioni illegali e
+24 variazioni di conteggi e lunghezze. Ha accettato tutte le 15 destinazioni
+valide del PTR nella fixture. Superati offline 65 test del seed e 75 del
+profilo, senza rete o VPS.
+
 ## 14 dicembre 2026 · Task 91 · D-144
 
 Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).
@@ -1794,3 +1887,48 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 21 dicembre 2026 - Task 179, D-163 A
+
+Contratto v1, sorveglianza e consegna THS in locale. Prove simulate di ripresa MCP.
+Nessun accesso al sito, modifica storage, dispatch o prova E2E.
+
+## 21 dicembre 2026 - Task 179, CI #370
+
+Registrati servizio e timer update. Entrambi i workflow manuali ripristinano il checkout completo. Timer ogni cinque minuti. 14 unittest e 23 prove pytest superate, due escluse per fcntl. Nessuna modifica runtime.
+
+
+## 21 dicembre 2026 · Task 175
+
+Predisposti workflow D-162, verifica con le classi di Semantic, confronto
+dei termini, ricevuta per il riesame THS e ritorno automatico con journal.
+Le prove locali simulano sito, database e Java. Restano da qualificare V33
+e integrazione del [profilo di installazione](ONTOPIA_SETTIMANALE.md).
+Nessun effetto sul VPS o sulle prove E2E.
+
+## 21 dicembre 2026 - Task 175, giro 2
+
+Rimosso il ponte Java. Il rilascio A2 integra profilo, servizi e timer
+per il recupero e le scadenze senza run. Verifica locale con Docker e
+systemd simulati. Il cambio effettivo dipende dagli adattatori del sito.
+
+## 21 dicembre 2026 - Task 175, giro 3
+
+A2 consegna i sei comandi [OntoPiA](ONTOPIA_SETTIMANALE.md) con il timer.
+Verificati localmente il passaggio del lock e la ripresa simulata di coorte,
+gate e profilo. Restano da provare SQL, configtree firmato e ciclo sul VPS.
+
+## 21 dicembre 2026 - Task 175, giro 4
+
+[OntoPiA](ONTOPIA_SETTIMANALE.md) verifica ogni ora intervallo e richiesta
+immediata. Prove locali di scadenza, limiti, fallback e conferma idempotente.
+Restano al piano D-163 capability amministrativa, persistenza definitiva e THS.
+
+21 dicembre 2026 - Task 175, CI 1. OntoPiA con solo dispatch manuale e timer
+locale. Registro A2 e capture.units aggiornati. In locale 15 unittest inclusa
+la parità con bb24fdba e 35 prove pytest superati. Nessun deploy.
+
+21 dicembre 2026 - Task 175, review. Ripresa da journal, migrazione al
+primo avvio A2, GET dei provider e coda THS locale. Prove di interruzione
+e recupero in pytest. Accesso autenticato sul sito e consumo D-163 da
+verificare. Nessuna modifica del VPS.

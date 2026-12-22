@@ -1,0 +1,8 @@
+{
+  "ONTOPIA_RUNNER_LABEL": "ouf-vps-test",
+  "ONTOPIA_UNIT": "ouf-ontopia-weekly.service",
+  "repository": "https://github.com/italia/daf-ontologie-vocabolari-controllati.git",
+  "operationSeconds": 45,
+  "downloadSeconds": 120,
+  "buildSeconds": 600
+}

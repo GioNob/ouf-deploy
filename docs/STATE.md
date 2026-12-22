@@ -1,5 +1,58 @@
 # Stato corrente OUF
 
+21 dicembre 2026 - Task 179, [D-163 A](OUF_UPDATE_SURVEILLANCE.md). Codice locale,
+interruttori spenti. Workflow manuali con checkout completo, timer locale ogni cinque minuti. Prima classe prevista MCP senza migrazioni. Attesi endpoint
+owner e prove integrate di recupero. Nessun rilascio o cambio dello stato storage.
+
+21 dicembre 2026 - Task 175, review. [Journal OntoPiA](ONTOPIA_SETTIMANALE.md)
+con migrazione dei binding letterali al primo giro A2, ritiro del gate
+interrotto e coda per termine. Prove locali. Restano da qualificare sul sito
+il GET autenticato della discovery, la disponibilità e rotazione della
+credenziale, la precedenza Spring e il cambio V33/R3. Consumatore THS
+previsto in D-163. Nessun deploy.
+
+21 dicembre 2026 - Task 175, CI 1. Solo il timer del sito pianifica OntoPiA.
+Dispatch manuale facoltativo, profilo e unità registrati, parità A2 verificata
+in locale. Restano le prove sul sito indicate sotto.
+
+21 dicembre 2026 - Task 175, giro 4. Il timer orario usa la cadenza
+configurata o la richiesta immediata. A2 consegna gli otto
+[comandi OntoPiA](ONTOPIA_SETTIMANALE.md). Prove locali di ripresa e di
+installazione simulata. Da verificare sul sito la release B con configtree,
+il cambio reale V33/R3, la lettura V41 e la consegna THS. Per un ambiente
+Docker già firmato con pin letterale occorre una nuova attivazione B.
+
+15 dicembre 2026 · Sprint 04, task 13. [Provisioning locale SeaweedFS](OUF_MODULE_RELEASE.md#interfaccia-di-custodia-e-prove)
+e ripresa con sessioni rinnovate verificati offline su backend simulato.
+Il fix 13-b verifica su loopback le coppie di porte base e gRPC anche
+quando Windows assegna porte effimere consecutive sopra 55535.
+Il fix 13-c copre l'avvio del custode e il passaggio del listener con
+primitive Linux simulate. Se HEAD e la rilettura falliscono dopo il grant,
+la ricevuta conserva la policy confermata e la ripresa evita di riapplicarla.
+Restano da provare il binario `weed`, i namespace Linux e il riavvio nativo
+sui tre volumi. Nessuna modifica al sito.
+
+15 dicembre 2026 · Sprint 04, task 14-b. Per [IAM di sito](OUF_SITE_IAM.md)
+il gateway del bridge ospita il listener gestito e la sorgente JDBC.
+Verificati offline il flusso con il solo DB IAM remoto e il binding
+pgJDBC su loopback fino al messaggio iniziale cifrato. Restano da
+qualificare sul banco la rete reale, l'avvio Keycloak con autenticazione
+SQL e l'importazione con gli UUID attesi. Il runtime del passo 15 resta separato.
+
+15 dicembre 2026 · Sprint 04, task 15. Corretti offline i cinque rilievi
+sull'[ingresso interno](OUF_APISIX_RUNTIME_KEY.md#prima-preparazione-interna-con-a2).
+La ripresa distingue l'assenza accertata dall'effetto confermato e si
+ferma se la prova è incerta. Per il verificatore IAM vedere il passo 14.
+
+15 dicembre 2026 · Sprint 04, task 12. Corretto offline il [provisioning
+PostgreSQL](OUF_MODULE_RELEASE.md#ricevute-e-ripresa) per revoca durante
+le sonde, ordine dei mount e avanzamento per azione esatta. Resta aperta
+la prova su PostgreSQL 17 con riavvio e volume popolato.
+
+15 dicembre 2026 · Sprint 04, task 11. Corretti offline i tre rilievi su
+[custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
+Restano da qualificare il firmatario e i servizi sul sito.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL
@@ -27,6 +80,20 @@ finché il lavoro residuo è risolto. Restano la verifica PostgreSQL e la
 qualifica della sequenza sul sito. Nessun intervento sul runtime.
 
 14 dicembre 2026 - Task 89. Verificata offline la guardia row-model con `queue.role == semanticDatabase.user` (`ouf_semantic`). Resta da ripetere sul sito il check R3 46 con il kit aggiornato.
+
+## Sprint 05 · b01d · DNS del seed · 14 dicembre 2026
+
+Corretto il [parser DNS del seed](OUF_A5_REBUILD_HYPERV.md) della PR #343.
+Su UDP e TCP simulati tutte le 16.587 mutazioni per trasporto producono
+`SEED_DNS`. Superati 65 test del seed e 75 del profilo. Le risposte valide
+sono fixture binarie sintetiche. Resta la prova del reset su una nuova VM.
+
+## Sprint 05 · b01c · Seed VM · 14 dicembre 2026
+
+Corretti offline i due blocchi DNS della review #343 e la verifica dei
+binari Docker e containerd prima dell’avvio. Il [contratto del seed](OUF_A5_REBUILD_HYPERV.md)
+distingue la riserva dalla conferma del boot. Superati 171 test locali.
+Resta da provare il reset forzato su una nuova VM con i blob approvati.
 
 ## Sprint 05 · Task 88 · ENV di origine Semantic · 14 dicembre 2026
 

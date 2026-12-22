@@ -2,6 +2,124 @@
 
 La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine su un servizio già avviato a cancello. Il profilo corrente riguarda il ramo di rilascio di Onboarding, PR 64 (PR 59, 61, 63, 65 e 66), commit `3b4f3f7fb179aa846b3a6fe51d27d825d636a9a9`, albero `894cdf31c512a0cefe0dd9f6eb3eacc91f5c21cb`. Il profilo MCP riguarda la PR 90, commit `1b086e66273ce040f4c74eaf35ede160efaf3dfe`, provata dalla CI sul commit `609051427d827b2b5d3dd6851d84f6a87c581b84`. Il CID del predecessore resta disponibile per il ritorno. [Profilo di esempio](../config/module-release/onboarding.example.json)
 
+## Prerequisiti PostgreSQL per la prima installazione
+
+L'operazione `site-postgresql` del passo 12 usa il profilo iniziale installato
+e la promozione 09 di `host-inventory` sull'host del DB. Il target è l'ID
+dell'host. La CLI root è `scripts/install-ouf-a2.py`, con `--profile-kind promotion`,
+`--operation site-postgresql` e `--target-id <hostId>`. Il runner non riceve
+un comando SQL, il socket Docker o una credenziale amministrativa. Il profilo
+completo di rilascio resta separato.
+
+### Ingressi privati e ordine
+
+- Fissare in `release.versions` la patch esatta `postgresql` della serie 17,
+  `postgresqlImage` come ID locale `sha256:<digest>` e le versioni esatte delle
+  estensioni richieste. L'immagine qualificata deve essere già presente.
+  Deve offrire `/bin/sh`, `initdb`, `postgres`, `psql` e un utente di sistema
+  postgres corrispondente a UID e GID non privilegiati del volume.
+  L'avvio usa un filesystem root in sola lettura. Nessun pull o hook di migrazione.
+- Usare un listener PostgreSQL per host, DNS TLS esplicito, porta, indirizzo
+  riservato sulla rete IPv4 di 10, CA e SAN di 11. I client devono arrivare
+  con gli indirizzi allocati nel profilo. L'A2 del DB usa il gateway del
+  bridge per le sonde. Tra host servono flussi C3 e routing coerente.
+  La prova dall'host del client e l'integrazione con le proiezioni di avvio
+  restano distinte dalla prova SQL dell'A2 del DB.
+- Richiedere la ricevuta `READY` di 10 e il digest della ricevuta di pubblicazione
+  `install` o `reconcile-install` di 11. Quest'ultima è `ISOLATED`. I file già
+  pubblicati si verificano prima della creazione. Le sonde globali di 11
+  richiedono i servizi in ascolto. Il passo 12 verifica separatamente la
+  foglia e le connessioni PostgreSQL. Non chiude la verifica globale di 11.
+- Nel mandato privato `ouf.a2-capability-mandate.v1` usare identità, pin, seed,
+  validità e scope locale di 09, `phase=apply`, `networksReceiptSha256`,
+  `pkiReceiptSha256`, `endpointId`, `container`, `volumeId`, `mount`,
+  `schemaCreation` per ID di database e `tools` con `path` e `sha256` dei
+  binari root di Docker CLI e psql con supporto SCRAM e channel binding.
+  Il volume locale di 10 è dedicato, inizialmente vuoto, modo 0700,
+  con `backupRef` proprio. Il mount coincide con l'eventuale volume dichiarato
+  dall'immagine. Chiave e certificato del listener sono due bind ro separati.
+- Il custode risolve `migrationSecretRef` e `secretRef` in passfile distinti,
+  solo sull'host DB per le sonde A2. Nella directory privata del journal,
+  `a2-postgresql-<digest>.pass` usa il digest C4 del riferimento. Una sola
+  riga libpq con nome TLS, porta, DB, ruolo e password casuale di 24–128
+  caratteri ASCII alfanumerici, trattino o underscore. File regolare root
+  0600 senza link. Escludere questi file dalle copie del journal.
+  L'amministratore locale usa peer nel container. La password in chiaro
+  non entra nel piano, nel comando, nell'ambiente o nello SQL.
+
+### Confine con 23 e 24
+
+Ogni servizio ha database UTF-8 da template0, proprietario NOLOGIN,
+migratore e applicazione indipendenti, senza membership o privilegi di
+amministrazione. La configurazione revoca gli accessi PUBLIC a DB e schema
+pubblico. I ruoli accedono solo al proprio archivio. Il runtime non ha
+CREATE o TEMP. Solo i due ruoli dei DB con estensioni ricevono USAGE su
+`public`. L'A2 installa le estensioni come amministratore e prova le funzioni
+da entrambe le sessioni autenticate.
+
+| Modulo | Schema | Estensioni | Passo successivo |
+|---|---|---|---|
+| UDP | `ouf_udp` | PostGIS almeno 3.4 e pgcrypto | 23, incluse le verifiche di SRID e griglia del modulo |
+| Semantic | `ouf_sem` | pg_trgm e pgcrypto | 23 |
+| Onboarding | `ouf_onboarding` | Nessuna | 23 |
+| Ingestion | `ouf_ingestion` | Nessuna | 23 |
+| MCP | `ouf_mcp` | Nessuna | 24 |
+
+Concordare `schemaCreation` con la versione del modulo. Con `migration`
+lo schema deve essere assente e solo il migratore tra i due login può
+crearlo nel proprio DB. Dopo la creazione, 23/24 devono rimuovere CREATE
+sul DB e verificare proprietario e USAGE. Con `prepare` lo schema appartiene
+già al migratore e l'applicazione ha USAGE. Nessun grant automatico sulle
+tabelle future. Prima dello sblocco, 23/24 devono verificare i grant puntuali
+degli oggetti migrati, la lettura protetta della storia e i dinieghi.
+Per MCP distinguere le due proiezioni private di `MCP_DATABASE_URL_FILE`,
+preservare la proprietà del migratore su `ouf_mcp.schema_migration` e le
+restrizioni del modulo sulle operazioni amministrative. Nessuna modifica
+alle migrazioni o alla procedura di compatibilità D-080.
+
+### Ricevute e ripresa
+
+Ogni effetto ha un piano e una review `ouf.site-postgresql-review.v1` propri.
+Il piano successivo segue la rilettura di quello precedente. Prima si crea
+il container, poi si avvia, quindi si preparano i ruoli senza login,
+i singoli DB e i loro prerequisiti. L'ultima transazione abilita i login.
+Lo stato intermedio rimane `ISOLATED`. Attendere fuori dal lock la
+disponibilità SQL prima del piano dei ruoli.
+
+A2 rilegge i mandati dopo le sonde e prima di ogni mutazione. Se la revoca
+interviene durante la verifica di un effetto già eseguito, la ricevuta
+`UNCERTAIN` conserva l'ultima lettura completa. La riconciliazione verifica
+che quella lettura coincida con lo stato corrente. Il confronto e l'impronta
+dei mount Docker prescindono dall'ordine e conservano i record completi.
+Solo `login` e `reconcile:login` consentono il passaggio a `READY` dopo le
+sonde per ruolo, qualunque sia l'identificativo dei database.
+
+La ricevuta privata C6 `READY` conserva CID, immagine, impronta del frame,
+volume e backup, endpoint, impronta TLS, system identifier, capacità,
+OID e proprietà di DB, ruoli e schemi, versioni e sonde SQL/TLS per ruolo.
+La mappa `readbacks` contiene un documento nativo `ouf.a2-readback.v1`
+per database, nel formato richiesto da `database-check` di 09. Il custode
+può estrarre i byte C4 della sola voce destinata al consumatore e usarne
+il digest per il riferimento alla prova di 09. La ricevuta del passo 12
+resta separata. Il consumatore verifica la provenienza dell'A2 indicato
+dal profilo, la revisione, la validità, i digest e la corrispondenza col
+journal prima di usare i fatti. Il successo riguarda i prerequisiti precedenti alle
+migrazioni. Una rilettura conforme restituisce `UNCHANGED` e il digest
+dell'ultima ricevuta. Le migrazioni cambiano la baseline dei passi 23/24.
+
+Dopo intento aperto o `UNCERTAIN`, sospendere i dipendenti. Confrontare
+sigilli, journal, volume, Engine e cataloghi. Usare `--resume-plan-sha256`
+con il digest originale in plan e apply, con nuova review sul digest di
+riconciliazione. La riconciliazione attesta solo un effetto già presente.
+Se manca, è parziale o diverge, conservare l'isolamento per un piano
+separato. Non ripetere una creazione dubbia.
+
+Prove locali con `python -B -m unittest discover -s tests -p "test_site_postgres.py"`.
+La classe Native usa esclusivamente un cluster temporaneo su loopback con
+PostgreSQL 17, PostGIS, contrib, OpenSSL e utente POSIX non root. Registrare
+gli skip. I doppi non chiudono PET-semantic-139 o PET-udp-035. Le migrazioni
+e il riavvio applicativo restano da qualificare nei moduli.
+
 ## Artefatto e installazione
 
 1. Selezionare il run riuscito di `module-ci.yml` per la PR e l'ID dell'artefatto `source-onboarding-governed-image-<runId>`. Il publisher costruisce e prova l'immagine nella CI del modulo. Nel workflow di trasporto indicare i due ID numerici. La variabile di environment `MODULE_RELEASE_INBOX` indica una directory assoluta predisposta nell'installazione. Il runner richiede Python 3.10+ e GitHub CLI.
@@ -143,6 +261,122 @@ Un diniego sul frame o sulla generazione lascia il candidato nella posizione oss
 Prima del claim `USR1`, il cancello registra in `gate-run.json` il CID, `StartedAt`, il contatore di restart, il digest completo della generazione e il digest dei campi del frame che sopravvivono allo stop. Se il processo esce dopo il segnale, l’apply restituisce `HELD`. Il rollback approvato verifica quelle prove, il claim del segnale e gli endpoint previsti dalla CREATE. Se coincidono, scollega il CID già fermo e lo rinomina in `install.failedName`, conservando il bind dati.
 
 Anche alla ripresa da `park-intent.json`, il primo inspect interno a `park` verifica la generazione prima di decidere lo stop. Un cambio già visibile in quella lettura dà `HELD` prima di ogni effetto Docker. Resta una finestra tra l’inspect e il successivo comando per CID, perché l’API Engine esegue le due chiamate separatamente.
+
+## Storage SeaweedFS e staging mediato · passo 13
+
+Il [passo 13](../tools/privileged_executor/site_seaweedfs.py) usa
+`scripts/install-ouf-a2.py`, profilo iniziale installato, `--profile-kind promotion`,
+`--operation site-seaweedfs` e `--target-id` dell'host. Il processo root prende
+i lock di 09. Il runner non riceve un comando amministrativo. Per ogni piano
+conservare in privato input, digest e decisione. L'applicazione richiede
+`--plan-sha256` e una review `ouf.site-seaweedfs-review.v1` dedicata al job,
+al commit, all'host e al digest. Non riutilizzare i job dei predecessori.
+
+### Profilo e mandato
+
+1. Dichiarare il ruolo host `seaweedfs` e l'impronta esatta `sha256:…` nella
+   voce `release.versions.seaweedfs`. Il mandato privato di 09 con fase
+   `apply` lega seed, `networksReceiptSha256` di 10 e `pkiReceiptSha256`
+   della pubblicazione installata di 11. Al primo avvio, 11 pubblica i file
+   prima che il listener possa rispondere. Verificare storia, sigilli,
+   CA, certificato, chiave e generazione installata. La prova completa
+   `verify` di 11 resta necessaria per dichiarare READY il passo 11.
+2. `volumeIds` associa `master`, `filer` e `volume` a tre volumi persistenti
+   dedicati di 10, locali, con proprietario di servizio comune, modo 0700,
+   percorsi e `backupRef` del profilo. Nessun altro writer o bind di modulo.
+   `endpointId` individua il listener S3 interno HTTPS alla radice. Usare
+   regione comune e `pathStyle` di ciascuna voce `storage.s3`. In modalità
+   virtual host occorre anche il SAN esatto del bucket.
+3. Per ogni ID S3 del listener, `policies` dichiara `instanceId`, `tenantId`,
+   `actions` ordinate e `deleteOnly`. Associare un bucket a un solo client
+   e tenant. Per UDP usare `s3Id` e GetObject, ListBucket e PutObject.
+   Per lo staging identificare il Gateway dal bind esclusivo del riferimento
+   S3 e dalla rotta di Onboarding, con GetObject e PutObject. Limitare
+   DeleteObject alla sola chiave restituita da `probe_key`. Il profilo
+   supportato colloca servizio S3 e client diretti sullo stesso host.
+   MCP e Gateway possono risiedere su host diversi. Nessuna scrittura IAM.
+4. Il custode prepara una radice `sessionRoot` dedicata tra i bind root,
+   root 0700, separata da PKI e dati. Per ogni riferimento S3 depositare
+   `<SHA-256 C4 del secretRef>.properties` con UID e GID del client, 0400.
+   Formato locale proposto per l'integrazione con 16 e 20, quattro righe
+   ASCII `nome=valore` per `accessKeyId`, `secretAccessKey`, `sessionToken`
+   ed `expiresAt` UTC. Nessuna sessione condivisa. Proiettare il file solo
+   sul target ro già dichiarato. `caTargets` indica per ID S3 la destinazione
+   ro della CA del client di 11. Per i container già presenti verificare
+   i mount effettivi. Per quelli da creare provare i mount all'installazione.
+   Non montare radici, altre sessioni o chiavi del server.
+
+### Interfaccia di custodia e prove
+
+Sul nodo Linux predisporre `sessionRoot/weed` root 0555 con il digest
+del profilo. Servono Python con `os.unshare`, procfs e la possibilità di
+creare un namespace di rete e attivarne il loopback con `/usr/sbin/ip`.
+Il piano a freddo verifica binario e volumi vuoti. Non crea il socket.
+Con volumi occupati, directory privata preesistente o socket non
+raggiungibile conservare lo stato per la riconciliazione.
+
+Lo `start` approvato crea il custode locale e il socket Unix
+`a2-seaweedfs.sock` nel journal, root 0600 con verifica del peer root in
+entrambe le direzioni. Il listener TLS usa l'IP riservato da 10 in un
+namespace separato. Una coppia veth lo collega al bridge verificato del
+profilo senza aggiungere indirizzi al bridge. Nome del link, bridge,
+prefisso e gateway sono vincolati nel digest della configurazione.
+Nel namespace isolato avvia `weed server` come UID e GID dei volumi e
+passa il binario verificato, certificato e chiave tramite descrittori.
+Master, filer LevelDB e volume hanno directory distinte. La configurazione
+privata `sessionRoot/a2-seaweedfs-private/s3.json` contiene chiavi interne
+generate localmente e policy IAM per la coppia client e bucket. Il custode
+usa l'identità di bootstrap solo sul backend privato.
+
+Il protocollo C4 `ouf.site-seaweedfs-control.v1` confronta lo stato atteso
+con l'inventario e lega ogni effetto a mandato, review, intento e marcatore.
+Il custode serializza le richieste. `create` richiede assenza confermata da
+HeadBucket e rilegge il bucket dopo la creazione. `policy` attiva il
+collegamento tra sessione e identità IAM del solo bucket posseduto.
+Ogni risorsa conserva in `createdBy` il digest dell'intento. Il custode
+verifica la configurazione nativa e rifiuta sostituzioni o adozioni.
+
+Il listener verifica token, scadenza, firma SigV4 e hash del corpo prima
+di firmare la richiesta interna con l'identità confinata. Supporta GET,
+HEAD, PUT e DELETE su oggetto e le letture di bucket per UDP. La prima
+implementazione accetta PUT a corpo singolo fino a 64 MiB, chiavi con
+caratteri URI non riservati e slash, senza multipart o firma streaming.
+Verificare sul banco la compatibilità con le richieste dei client reali.
+
+Per ogni effetto rileggere i vincoli sotto lock e registrare il marcatore
+prima della richiesta. Su S3 usare SigV4 e TLS con CA, nome e leaf verificati
+sulla stessa connessione. Per UDP verificare la regione con HeadBucket.
+Verificare l'assenza della chiave, PUT con `If-None-Match: *`, GET con
+confronto dei byte, SHA-256 e metadati, poi GET negato con `AccessDenied`
+a ogni altro client. Rileggere l'oggetto prima della DELETE condizionata
+all'ETag. Confermare l'assenza. Richiedere al provider la semantica delle
+precondizioni e l'esclusività sulle chiavi di prova prima della qualifica.
+
+La ricevuta privata C6 READY consegna in `dependencies` i parametri S3 di
+16, il binding del Gateway e per 18 solo rotta Gateway, percorso, CA
+e destinazione del token. Verificare separatamente il transito applicativo
+e la precedenza delle proprietà al passo 22. Un passaggio conforme rilegge
+le risorse e rinvia alla ricevuta senza ripetere il PUT.
+
+Su interruzione conservare journal, sigilli e oggetti. Per piano e
+applicazione di ripresa usare `--resume-plan-sha256` con il digest originale
+e nuova review sul piano residuo. Accettare solo la transizione prevista.
+La catena ricostruisce ogni tentativo con il suo `sessionsSha256` approvato.
+Il piano residuo vincola le sessioni correnti anche dopo una riemissione.
+Le identità di risorsa e sonda dipendono dal profilo e dalla configurazione
+stabile. Un cambiamento delle sessioni tra piano e apply blocca l'effetto.
+La ricevuta `UNCERTAIN` distingue rilettura completa, solo controllo
+amministrativo e ultimo stato confermato. Conservare anche i sigilli.
+Se un PUT ha perso la risposta, rileggere contenuto e metadati prima di
+proseguire. Identità ambigua, effetto mancante dopo il marcatore o risposta
+incompatibile richiedono riconciliazione del custode. Nessun retry cieco.
+
+La suite `test_site_seaweedfs.py` esegue piano, review, applicazione,
+custode e listener su loopback con backend simulato e, se presente,
+con `weed` locale e gli stessi grant. In entrambi i casi simula il confine
+privilegiato del sistema operativo. Il riavvio nativo del solo backend
+su volumi temporanei lascia aperta la prova di ripristino congiunto.
+Vedere il [registro D-065](CONFIGURATION_REGISTER.md).
 
 ## MCP D-129
 

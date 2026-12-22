@@ -220,6 +220,9 @@ Set-VMMemory -VM $vm -DynamicMemoryEnabled $false
 Set-VMProcessor -VM $vm -Count $CpuCount
 $dvd = Add-VMDvdDrive -VM $vm -Path $seed -PassThru
 Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice (Get-VMHardDiskDrive -VM $vm)
+if ($projection) {
+    Set-VMNetworkAdapter -VM $vm -StaticMacAddress ($projection.macAddress.Replace(':', ''))
+}
 Start-VM -VM $vm
 if ($projection) {
     # Guest-generated SSH host keys are authenticated separately by the custodian.

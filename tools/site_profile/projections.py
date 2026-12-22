@@ -180,6 +180,8 @@ def _gateway(profile, active, mod, bundle):
         "gateway.requiredAudience": ("string", client["audience"]),
         "gateway.oidcClientSecretRef": ("secret", client.get("secretRef")),
     }
+    for permission, role in iam.get("updateRoles", {}).items():
+        sources["iam." + permission + ".externalRole"] = ("string", role)
     consumers = [m for m in active.values() if m["module"] == "mcp"
                  and m["endpointIds"]["gateway"] == mod["endpointIds"]["listen"]]
     if len(consumers) == 1:

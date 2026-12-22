@@ -272,6 +272,15 @@ def authorize(req, policy, get, state):
                  and read(previous) == {"request": req, "review": review}, "MODULE_INSTALL_REVIEW_DRIFT")
             return review
     consume_module_approval(req, policy, state, index, review, consume_approval)
+    if req.get("operation") == "module-release" and req["module"] == "mcp":
+        title = run.get("display_title", "")
+        if title.startswith("ouf-update-"):
+            from store import read
+            from update_core import consume
+            from update_tick import owner_client, source_reader
+            config = read(state.parent / "updates.json")
+            plan = read(state / req["run"] / "plan")["plan"]
+            consume(state, req, title[len("ouf-update-"):], plan, config, owner_client(config), save, source_reader(config))
     if installing:
         save(receipt, execution)
     if installing and req["phase"] == "apply":

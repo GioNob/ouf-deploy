@@ -1,0 +1,25 @@
+name: Update schedule
+on:
+  schedule:
+    - cron: '17 * * * *'
+    - cron: '2,32,47 * * * *'
+permissions:
+  actions: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  scan:
+    if: >-
+      github.event.schedule == '17 * * * *' && vars.UPDATE_RUNNER != '' &&
+      vars.UPDATE_SCAN_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run update-surveillance.yml --ref "$GITHUB_REF_NAME"
+  dispatch:
+    if: >-
+      vars.UPDATE_RUNNER != '' &&
+      (vars.UPDATE_DISPATCH_ENABLED == 'true' || vars.UPDATE_RECONCILE_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run update-dispatch.yml --ref "$GITHUB_REF_NAME"
