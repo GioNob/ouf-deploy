@@ -5,6 +5,12 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "sitePkiTask11": {
+    "dateLocal": "2026-12-15",
+    "status": "OFFLINE_ONLY",
+    "document": "tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2",
+    "offlineChecks": ["dockerMountCustody", "installedServiceNetworks", "revocationDuringIssuance"]
+  },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",
