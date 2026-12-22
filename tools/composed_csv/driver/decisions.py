@@ -300,7 +300,9 @@ def meaning_batch(draft, offers, choice, searched):
         changes.append(change)
         if len(changes) == 8:
             break
-    require(changes, "pagina di significati vuota")
+    require(changes, "pagina di significati vuota: " + ", ".join(
+        f"{i['ordinal']} {i['disposition'].get('kind')}/{i['disposition'].get('reasonCode')}" for i in draft["items"])
+            + f"; altra pagina {bool(draft.get('nextCursor'))}; offerte {sorted(templates)}")
     first = changes[0]
     return dict(templates[first["ordinal"], first["action"]], decisions=changes)
 

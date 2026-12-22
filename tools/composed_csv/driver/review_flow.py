@@ -516,6 +516,12 @@ class Flow:
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
         if reason == "CSV_MEANING_REQUIRED":
             require(action == "BLOCKED" and self.draft, "scelta di significato senza bozza")
+            # La domanda può riguardare una colonna di una pagina non ancora letta.
+            asked = {c["ordinal"] for t, a in calls if t == DECIDE for c in a.get("decisions", [])}
+            if asked - {i["ordinal"] for i in self.items} and self.draft.get("nextCursor"):
+                return READ, {"analysisId": self.draft["analysisId"], "view": "TABLE_DRAFT",
+                              "cursor": self.draft["nextCursor"]}
+            seen = dict(self.draft, items=self.items)
             self.meaning_required = True
             if self.reading and self.revision > int(bool(self.feedback)):
                 self.defer_proposal()
@@ -524,13 +530,13 @@ class Flow:
                 self.pending_plan = self.decisions.choose(
                     self.gateway, "plan", revision=self.revision + 1, rowClass=self.draft["rowClass"]["classRef"],
                     columns=[dict(name=i["name"], meaningOptions=i["disposition"].get("meaningOptions", []))
-                             for i in self.draft["items"]], feedback=self.feedback, recheck=self.recheck)
+                             for i in seen["items"]], feedback=self.feedback, recheck=self.recheck)
             choice = self.again or self.pending_plan
             require(choice["revision"] == self.revision + 1, "revisione della decisione errata")
             if self.postponed == "search" and self.asked and self.draft["revision"] == self.asked[0]:
                 self.searched -= self.asked[1]
             before = self.searched.copy()
-            self.searching = meaning_batch(self.draft, [a for t, a in calls if t == DECIDE], choice, self.searched)
+            self.searching = meaning_batch(seen, [a for t, a in calls if t == DECIDE], choice, self.searched)
             self.asked = self.draft["revision"], self.searched - before
             self.record_exclusions(self.searching)
             self.report.exchange("meaning", "chatbot", "driver")
