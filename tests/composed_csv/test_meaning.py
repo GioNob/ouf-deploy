@@ -106,9 +106,11 @@ class MeaningTests(unittest.TestCase):
             self.assertIn(text, steps[0]["firstDivergence"]["reason"])
 
     def test_legacy_missing(self):
+        # Senza etichette e senza una scelta richiesta da MCP il significato non è provato, né smentito.
         self.server.labels.clear()
         steps = self.drive()
-        self.assertEqual(steps[0]["meaning"]["status"], "FAIL")
+        self.assertEqual(steps[0]["meaning"]["status"], "NON ESEGUITO")
+        self.assertTrue(steps[0]["meaning"]["unavailable"])
 
     def test_multiple_pages(self):
         names = [f"campo{i}" for i in range(10)]
