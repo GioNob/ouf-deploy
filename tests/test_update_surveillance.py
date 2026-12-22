@@ -1,3 +1,4 @@
+from pathlib import Path
 from copy import deepcopy
 from datetime import timedelta
 import io
@@ -153,10 +154,12 @@ def test_drift(db, endpoint, delta):
         core.check_plan(item["notice"], dict(plan, oldImage="sha256:" + "0"*64))
 
 
-def test_dispatch_response_lost(db):
+@pytest.mark.parametrize("lost", [True, False])
+def test_dispatch_response_lost(db, lost):
     site, item, _ = candidate(db)
     runs = []
     observed = []
+    visible = lost
 
     def owner(path, body):
         if path == "/release/reserve":
@@ -170,14 +173,23 @@ def test_dispatch_response_lost(db):
                              head_sha="e"*40, run_attempt=1, head_branch="stable", event="workflow_dispatch",
                              path=".github/workflows/" + core.WORKFLOW, repository=dict(full_name=site["deploy"]),
                              status="in_progress"))
-            raise TimeoutError
+            if lost:
+                raise TimeoutError
+            return
         if "/runs?" in path:
+            if not visible:
+                return dict(total_count=0, workflow_runs=[])
             return dict(total_count=len(runs), workflow_runs=runs)
         return gh(path)
 
-    with pytest.raises(TimeoutError):
+    if lost:
+        with pytest.raises(TimeoutError):
+            workflow.reconcile(site, owner, api, item, NOW, True)
+        assert not observed
+    else:
         workflow.reconcile(site, owner, api, item, NOW, True)
-    assert not observed
+        assert observed.pop()["key"] and item["delivery"] == "RESERVED"
+        visible = True
     workflow.reconcile(site, owner, api, json.loads(json.dumps(item)), NOW, False)
     assert len(runs) == 1 and observed[0]["releaseRunRef"] == "42"
 
@@ -193,7 +205,7 @@ def test_schedule():
             core.due(dict(state, intervalHours=hours), NOW)
 
 
-@pytest.mark.parametrize("point,status", [("disconnect", "RECOVERED"), ("start", "INSTALLED")])
+@pytest.mark.parametrize("point,status", [("disconnect", "RECOVERED"), ("start", "INSTALLED"), (None, "RELEASE_FAILED")])
 def test_tick_reuses_interrupted_mcp_release(point, status, tmp_path, monkeypatch):
     from test_module_release_mcp import Release
     from tools.update_surveillance import tick
@@ -201,24 +213,29 @@ def test_tick_reuses_interrupted_mcp_release(point, status, tmp_path, monkeypatc
     case.setUp()
     try:
         stamp = case.planned()["digest"]
-        original = getattr(case.rt, point)
+        original = getattr(case.rt, point) if point else None
 
         def interrupt(*args):
             if point == "disconnect":
                 original(*args)
             raise KeyboardInterrupt
 
-        with monkeypatch.context() as patch:
-            patch.setattr(case.rt, point, interrupt)
-            with pytest.raises(KeyboardInterrupt):
-                case.call("apply", stamp)
+        if point:
+            with monkeypatch.context() as patch:
+                patch.setattr(case.rt, point, interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    case.call("apply", stamp)
         # Reuse the native fixture's journal, supplying the installed state layout.
         state = tmp_path / "state" / "1"
         state.mkdir(parents=True)
         (state / "plan").write_bytes((case.root / "1" / "plan").read_bytes())
         binding = dict(releaseRunRef="1", releasePlanHash=stamp, deployCommit=case.cfg["commit"])
         receipt = tick.recover(tmp_path, case.cfg, binding)
-        assert receipt["state"] == status and receipt["ready"] is True
+        assert receipt["state"] == status
+        if point:
+            assert receipt["ready"] is True
+        else:
+            assert receipt["receiptRef"] == core.digest(binding)
         assert tick.recover(tmp_path, case.cfg, binding) == receipt
         assert case.rt.events.count("create") == int(status == "INSTALLED")
     finally:
@@ -243,35 +260,33 @@ def test_archive_is_exact(tmp_path):
         scan.inventory(c, NOW)
 
 
-def test_partial_preserves_history_and_no_duplicate_pr(db, monkeypatch):
+def test_partial_preserves_history_and_no_duplicate_pr(db, monkeypatch, tmp_path):
     for key in ("UPDATE_SCAN_ENABLED", "UPDATE_PR_ENABLED", "UPDATE_NOTICE_PUBLISH_ENABLED"):
         monkeypatch.setenv(key, "true")
     component = dict(packageRef="package", edits={"id": {"blob": "b"}}, repository="org/source")
-    site = dict(SITE, components={"instance": component}, proofs={})
-    notices, calls, reports = {}, [], []
+    site = dict(SITE, incidentStatus=tmp_path / "status", components={"instance": component}, proofs={})
+    notices, calls = {}, []
 
     def owner(path, data):
-        if path == "/scan/claim":
-            return "lease"
-        if path == "/scan/finish":
-            reports.append(data)
-        else:
-            if path == "/notices":
-                issue = data["notice"]
-                notices[issue["noticeId"], issue["revision"]] = issue
-            return data
+        assert path == "/notices"
+        issue = data["notice"]
+        notices[issue["noticeId"], issue["revision"]] = issue
+        return data
 
     monkeypatch.setattr(scan, "inventory", lambda *_: BASE)
     monkeypatch.setattr(scan, "sources", lambda *_: [])
     monkeypatch.setattr(scan, "calendar", lambda *_: [ISSUE])
     monkeypatch.setattr(workflow, "ensure_pr", lambda *args: calls.append(args) or 1)
     for i in range(2):
-        workflow.surveillance(site, db, owner, None, str(i), NOW + timedelta(hours=i))
+        workflow.surveillance(site, db, owner, None, str(i), NOW + timedelta(days=7*i))
+    status = json.loads(site["incidentStatus"].read_bytes())
+    assert status["items"] == [dict(dedupKey=next(iter(notices))[0], severity="HIGH",
+                                    firstSeenAt=int(NOW.timestamp()), treatmentVerified=False)]
     assert len(calls) == len(notices) == 1
     monkeypatch.setattr(scan, "inventory", inventory_drift)
     with pytest.raises(ValueError, match="PARTIAL"):
-        workflow.surveillance(site, db, owner, None, "3", NOW)
-    assert reports[-1]["gaps"] == [["instance", "inventory"]]
+        workflow.surveillance(site, db, owner, None, "3", NOW + timedelta(days=14))
+    assert json.loads(db.execute("SELECT payload FROM events WHERE kind='PARTIAL'").fetchone()[0])["gaps"] == [["instance", "inventory"]]
     assert journal.previous(db, next(iter(notices))[0]) == next(iter(notices.values()))
 
 
@@ -430,7 +445,7 @@ def test_replay_publication_after_interruption(tmp_path):
 
     def owner(route, payload):
         calls.setdefault(route, set()).add(payload["commandKey"])
-        if route == "/risks" and not owner.restarted:
+        if route == "/notices" and not owner.restarted:
             raise TimeoutError
         return payload
 
@@ -441,7 +456,7 @@ def test_replay_publication_after_interruption(tmp_path):
     owner.restarted = True
     db = journal.open_history(path)
     journal.deliver(db, owner)
-    assert set(calls) == {"/risks", "/incidents", "/notices"}
+    assert set(calls) == {"/notices"}
     assert all(len(keys) == 1 for keys in calls.values())
     assert not db.execute("SELECT id FROM pending").fetchall()
     db.close()
@@ -471,3 +486,115 @@ def test_outbox_reservation_has_single_winner(db):
         workflow.reconcile(site, owner, api, item, NOW, True)
     assert len(calls) == 1 and events.count("/release/unobserved") == 1
     assert "/release/run" not in events
+
+
+def test_scheduler():
+    import yaml
+    doc = yaml.safe_load(Path(".github/workflows/update-schedule.yml").read_text())
+    assert doc[True]["schedule"] and doc["permissions"] == {"actions": "write"}
+    for job, flag in [("scan", "SCAN"), ("dispatch", "DISPATCH")]:
+        spec = doc["jobs"][job]
+        assert spec["runs-on"] == "ubuntu-latest"
+        assert f"vars.UPDATE_{flag}_ENABLED == 'true'" in spec["if"]
+        target = "surveillance" if job == "scan" else job
+        assert f"gh workflow run update-{target}.yml" in spec["steps"][0]["run"]
+
+
+def test_separate_clients():
+    for name, role in [("surveillance", "PUBLISH"), ("dispatch", "RELEASE")]:
+        text = Path(f".github/workflows/update-{name}.yml").read_text()
+        assert f"secrets.UPDATE_{role}_TOKEN" in text and "UPDATE_OWNER_TOKEN" not in text
+
+
+def test_state_revision(db):
+    for state, rev in [("DETECTED", 1), ("BLOCKED", 2), ("BLOCKED", 2)]:
+        n = journal.prepare(SITE, "instance", BASE, ISSUE, "1", NOW, db)
+        n["state"] = state
+        journal.record(db, n, {}, workflow.validator(), True)
+        assert n["revision"] == rev
+
+
+def test_retry_one_row(db):
+    calls = []
+
+    def owner(route, payload):
+        calls.append(payload["notice"]["scanRunRef"])
+        if len(calls) == 1:
+            raise TimeoutError
+        return payload
+
+    for run in ("1", "2"):
+        n = journal.prepare(SITE, run, BASE, dict(ISSUE, severity="MEDIUM"), run, NOW, db)
+        journal.record(db, n, {}, workflow.validator(), True)
+    with pytest.raises(TimeoutError):
+        journal.deliver(db, owner)
+    assert calls == ["1", "2"]
+    journal.deliver(db, owner)
+    assert calls == ["1", "2", "1"]
+
+
+def test_resume_old_base():
+    import base64
+    old = "a"*40
+
+    def api(path, *args):
+        if "/branches/" in path:
+            return gh(path)
+        if "/pulls?" in path:
+            return []
+        if "/git/matching-refs/" in path:
+            return [{"ref": "refs/heads/" + path.split("/heads/")[1]}]
+        if "/compare/" in path:
+            return dict(ahead_by=1, behind_by=int(old not in path),
+                        merge_base_commit={"sha": old}, files=[dict(filename="go.mod")])
+        if path.endswith("/pulls"):
+            return {"number": 7}
+        original = "updates" not in path
+        return dict(sha="blob" if original else "new",
+                    content=base64.b64encode(b"v1" if original else b"v2").decode())
+
+    assert github.ensure_pr(api, dict(SITE, manifests=["go.mod"]),
+                            dict(ISSUE, dedupKey="key", noticeId="notice"),
+                            dict(blob="blob", path="go.mod", before="v1", after="v2")) == 7
+
+
+def test_incident_retry_between_scans(db, tmp_path, monkeypatch):
+    site = dict(SITE, components={"instance": dict(packageRef="pkg")}, proofs={},
+                incidentStatus=tmp_path / "missing" / "status")
+    monkeypatch.setenv("UPDATE_NOTICE_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("UPDATE_PR_ENABLED", "false")
+    monkeypatch.setattr(scan, "inventory", lambda *_: BASE)
+    monkeypatch.setattr(scan, "sources", lambda *_: [])
+    monkeypatch.setattr(scan, "calendar", lambda *_: [ISSUE])
+    calls = []
+
+    def owner(route, payload):
+        calls.append(route)
+        return payload
+
+    with pytest.raises(ValueError, match="PARTIAL"):
+        workflow.surveillance(site, db, owner, None, "1", NOW)
+    site["incidentStatus"].parent.mkdir()
+    workflow.surveillance(site, db, owner, None, "2", NOW + timedelta(hours=1))
+    assert calls == ["/notices"]
+    assert json.loads(site["incidentStatus"].read_bytes())["items"]
+
+
+def test_missing_owner_does_not_block_gateway(db, tmp_path, monkeypatch):
+    site = dict(SITE, components={"instance": dict(packageRef="pkg")}, proofs={},
+                incidentStatus=tmp_path / "status")
+    monkeypatch.setenv("UPDATE_NOTICE_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("UPDATE_PR_ENABLED", "false")
+    monkeypatch.setattr(scan, "inventory", lambda *_: BASE)
+    monkeypatch.setattr(scan, "sources", lambda *_: [])
+    monkeypatch.setattr(scan, "calendar", lambda *_: [ISSUE])
+
+    def unavailable(*args):
+        raise TimeoutError
+
+    with pytest.raises(ValueError, match="PARTIAL"):
+        workflow.surveillance(site, db, unavailable, None, "1", NOW)
+    assert json.loads(site["incidentStatus"].read_bytes())["items"]
+    monkeypatch.setattr(journal.os, "replace", lambda *_: pytest.fail("duplicate projection"))
+    workflow.surveillance(site, db, lambda route, payload: payload, None, "2", NOW + timedelta(hours=1))
+    assert not db.execute("SELECT id FROM pending").fetchall()

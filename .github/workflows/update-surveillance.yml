@@ -29,7 +29,7 @@ jobs:
       - run: python3 -B -m tools.update_surveillance scan
         env:
           UPDATE_PROFILE: ${{ vars.UPDATE_PROFILE }}
-          OWNER_TOKEN: ${{ secrets.UPDATE_OWNER_TOKEN }}
+          OWNER_TOKEN: ${{ secrets.UPDATE_PUBLISH_TOKEN }}
           SOURCE_TOKEN: ${{ secrets.UPDATE_SOURCE_TOKEN }}
           UPDATE_SCAN_ENABLED: ${{ vars.UPDATE_SCAN_ENABLED }}
           UPDATE_PR_ENABLED: ${{ vars.UPDATE_PR_ENABLED }}

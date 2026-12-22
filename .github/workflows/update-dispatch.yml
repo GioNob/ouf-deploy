@@ -30,7 +30,7 @@ jobs:
       - run: python3 -B -m tools.update_surveillance dispatch
         env:
           UPDATE_PROFILE: ${{ vars.UPDATE_PROFILE }}
-          OWNER_TOKEN: ${{ secrets.UPDATE_OWNER_TOKEN }}
+          OWNER_TOKEN: ${{ secrets.UPDATE_RELEASE_TOKEN }}
           SOURCE_TOKEN: ${{ secrets.UPDATE_SOURCE_TOKEN }}
           UPDATE_DISPATCH_ENABLED: ${{ vars.UPDATE_DISPATCH_ENABLED }}
           DISPATCH_TOKEN: ${{ github.token }}

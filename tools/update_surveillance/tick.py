@@ -11,9 +11,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(root / "lib"))
 
 if __package__:
-    from .core import digest, due, now, request, require
+    from .core import digest, request, require
 else:
-    from update_core import digest, due, now, request, require
+    from update_core import digest, request, require
 
 
 def source_reader(config):
@@ -66,7 +66,7 @@ def recover(root, cfg, binding):
             # Interrupted after authorization, before first effect. Never re-apply.
             require(doc["Id"] == plan["oldCid"] and doc["Image"] == plan["oldImage"] and ready,
                     "RECEIPT_MISSING")
-            return dict(binding, state="RELEASE_FAILED")
+            return dict(binding, state="RELEASE_FAILED", receiptRef=digest(binding))
         result = read(directory / "receipt.json")
         status = outcome(plan, result, doc, ready)
         if status == "INSTALLED":
@@ -102,12 +102,6 @@ def tick(root):
             save(ack, result)
         except Exception:
             failed = True
-    if config.get("UPDATE_SCAN_ENABLED") is True:
-        owner = owner_client(config)
-        schedule = owner("/scan/schedule")
-        if due(schedule, now()):
-            owner("/scan/tick", {"expectedRevision": schedule["revision"],
-                                 "reservationRef": schedule.get("reservationRef")})
     require(not failed, "RECOVERY_PENDING")
 
 

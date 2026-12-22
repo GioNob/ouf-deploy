@@ -54,15 +54,19 @@ def ensure_pr(api, c, issue, edit):
         require(len(prs) == 1 and prs[0]["base"]["ref"] == branch, "PR_CONFLICT")
         return prs[0]["number"]
     endpoint = "/contents/" + path
+    refs = get("/git/matching-refs/heads/" + ref)
+    if refs:
+        require(len(refs) == 1 and refs[0]["ref"] == "refs/heads/" + ref, "BRANCH_CONFLICT")
+        ancestry = get("/compare/" + base + "..." + quote(ref, safe=""))
+        require(ancestry["ahead_by"] in (0, 1), "DIFF_DRIFT")
+        base = ancestry["merge_base_commit"]["sha"]
+        require(re.fullmatch("[0-9a-f]{40}", base), "BASE_DRIFT")
     original = get(endpoint + "?ref=" + base)
     data = base64.b64decode(original["content"]).decode()
     require(original["sha"] == edit["blob"] and data.count(edit["before"]) == 1, "MANIFEST_DRIFT")
     updated = data.replace(edit["before"], edit["after"])
-    refs = get("/git/matching-refs/heads/" + ref)
     if not refs:
         get("/git/refs", {"ref": "refs/heads/" + ref, "sha": base})
-    else:
-        require(len(refs) == 1 and refs[0]["ref"] == "refs/heads/" + ref, "BRANCH_CONFLICT")
     current = get(endpoint + "?ref=" + quote(ref, safe=""))
     if current["sha"] == original["sha"]:
         get(endpoint, dict(message="Update " + key, branch=ref, sha=original["sha"],

@@ -6,9 +6,9 @@ import sys
 from urllib.parse import quote
 
 from . import scan
-from .core import WORKFLOW, authorize, digest, now, request, require
+from .core import WORKFLOW, authorize, digest, due, now, request, require
 from .github import ensure_pr, qualify, repository
-from .journal import deliver, event, open_history, prepare, record
+from .journal import deliver, event, open_history, prepare, project_incidents, record
 
 
 def enabled(name):
@@ -24,15 +24,35 @@ def validator():
 def surveillance(site, db, owner, api, run, clock):
     publish = enabled("UPDATE_NOTICE_PUBLISH_ENABLED")
     gaps = []
+    last = db.execute("SELECT payload FROM events WHERE kind='COMPLETE' ORDER BY seq DESC LIMIT 1").fetchone()
+    reservation = site.get("reservationRef")
+    if reservation and db.execute("SELECT 1 FROM sent WHERE id=?", ("scan:" + reservation,)).fetchone():
+        reservation = None
+    schedule = dict(intervalHours=site.get("intervalHours", 168), reservationRef=reservation,
+                    lastSuccessAt=json.loads(last[0]).get("checkedAt") if last else None)
+    if due(schedule, clock):
+        if reservation:
+            with db:
+                db.execute("INSERT INTO sent VALUES(?)", ("scan:" + reservation,))
+        gaps = collect(site, db, api, run, clock, publish)
+        report = dict(run=run, reservationRef=reservation, gaps=gaps, checkedAt=clock.isoformat(),
+                      status="PARTIAL" if gaps else "COMPLETE")
+        with db:
+            event(db, report["status"], report)
     if publish:
         try:
             deliver(db, owner)
         except Exception:
             gaps.append(["outbox", "publication"])
-    lease = owner("/scan/claim", {"run": run})
-    if not lease:
-        require(not gaps, "PUBLICATION_PENDING")
-        return
+        try:
+            project_incidents(db, site, site["incidentStatus"])
+        except Exception:
+            gaps.append(["incidents", "projection"])
+    require(not gaps, "PARTIAL")
+
+
+def collect(site, db, api, run, clock, publish):
+    gaps = []
     validate = validator()
     require(site["components"], "INVENTORY_EMPTY")
     for name, c in site["components"].items():
@@ -80,11 +100,6 @@ def surveillance(site, db, owner, api, run, clock):
             except Exception:
                 gaps.append([name, "invalid-notice"])
                 continue
-            if publish:
-                try:
-                    deliver(db, owner)
-                except Exception:
-                    gaps.append([name, "publication"])
             if enabled("UPDATE_PR_ENABLED") and problem in c["edits"] and issue["severity"] != "LOW":
                 edit = c["edits"][problem]
                 token = digest([key, edit])
@@ -96,11 +111,7 @@ def surveillance(site, db, owner, api, run, clock):
                             event(db, "PR", [key, number])
                     except Exception:
                         gaps.append([name, "pr"])
-    report = dict(run=run, lease=lease, gaps=gaps, status="PARTIAL" if gaps else "COMPLETE")
-    with db:
-        event(db, report["status"], report)
-    owner("/scan/finish", report)
-    require(not gaps, "PARTIAL")
+    return gaps
 
 
 def reconcile(site, owner, api, item, clock, dispatch):

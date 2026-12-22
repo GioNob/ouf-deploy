@@ -11,22 +11,28 @@ recupero completa, inclusa la perdita del CID alla CREATE.
 1. Il prossimo install completo A2 consegna i due moduli e le unità sotto la root privata.
    Con `updates.json` predisposto nella root A2 collega le unità e abilita il timer ogni cinque minuti.
    I workflow update-dispatch e update-surveillance accettano solo workflow_dispatch.
-   Il timer riconcilia le ricevute e richiede la scansione solo quando dovuta.
+   Il timer A2 riconcilia le ricevute. La pianificazione avviene in Actions.
    Il file e i file dei token devono appartenere a root e restare privati. Il servizio usa
    gli stessi lock di installazione ed esecuzione di A2. Nessun nuovo sudoers.
 2. Configurare il runner dedicato con `UPDATE_RUNNER` e `UPDATE_PROFILE` (file privato),
    Python 3.11+, jsonschema con controllo date, Trivy, govulncheck e OSV Scanner v2.
    Richiede una directory persistente privata per SQLite, archivi e sorgenti verificati,
    senza accesso al socket Docker. Nessuna esecuzione di script di build dal repository
-   osservato. Fornire `UPDATE_OWNER_TOKEN` e `UPDATE_SOURCE_TOKEN` tramite Actions.
-   Limitare il primo alle API tecniche del processo, il secondo alla lettura di CI e repository
-   autorizzati, con scrittura di contenuti e PR solo durante la preparazione delle correzioni.
-   Solo il workflow di dispatch ha actions:write sul repository di deploy.
-3. `UPDATE_SCAN_ENABLED` nel sito e in Actions abilita la scansione. A2 legge ogni ora
-   l'intervallo in ore (24–2160, default 168). L'owner gestisce una prenotazione immediata,
-   versiona le modifiche HUMAN con autore, data, prima e dopo e rifiuta prenotazioni durante
-   il controllo. Il timer consuma la prenotazione con CAS, senza cambiare l'intervallo.
-   Solo COMPLETE avanza l'ultimo successo. L'effettivo avvio di Actions dipende dalla coda GitHub.
+   osservato. Configurare due segreti Actions per client IAM distinti.
+   Il produttore usa `UPDATE_PUBLISH_TOKEN` con `ouf.updates.publish` solo per gli avvisi.
+   Il processo di rilascio usa `UPDATE_RELEASE_TOKEN` con `ouf.updates.release` per
+   `release/*`. Anche `ownerTokenFile` di A2 richiede il client di rilascio.
+   Limitare `UPDATE_SOURCE_TOKEN` alla lettura di CI e repository autorizzati, con
+   scrittura di contenuti e PR solo durante la preparazione delle correzioni.
+3. `update-schedule.yml` gira su ubuntu-latest con il solo permesso Actions di scrittura.
+   Con runner configurato, richiede il dispatch della scansione ogni ora se
+   `UPDATE_SCAN_ENABLED` e quello della consegna ogni 15 minuti se
+   `UPDATE_DISPATCH_ENABLED` o `UPDATE_RECONCILE_ENABLED`. Tutti spenti per default.
+   Il runner legge dal profilo privato `intervalHours` (24-2160, default 168)
+   e l'eventuale `reservationRef` univoco per un controllo immediato. Il journal
+   SQLite condiviso tra i giri registra il consumo, la copertura e l'ultimo COMPLETE.
+   Il collegamento alla modifica governata THS e allo storico amministrativo resta da qualificare.
+   I tentativi di consegna continuano anche tra scansioni.
 4. `UPDATE_PR_ENABLED` abilita la sostituzione puntuale su manifest consentiti. Verificare
    gli effetti del merge dalla root del repository con il diff completo, inclusi i file nuovi,
    su stdin di `python -m tools.update_surveillance.preflight`. Un risultato non vuoto richiede
@@ -71,14 +77,18 @@ Percorsi relativi alla base autenticata, JSON, POST salvo indicazione. Le API te
 non sono strumenti MCP. Il server deve verificare identità tecnica, ruolo, tenant,
 stato e contenuto per ogni mutazione, rendendo idempotenti le ripetizioni esatte.
 
-- GET `/scan/schedule` restituisce revision, intervalHours, lastSuccessAt, inProgress,
-  reservationRef. `/scan/tick` prenota atomicamente per expectedRevision e reservationRef.
-  `/scan/claim` restituisce un lease per run o null. Alla scadenza torna disponibile.
-  `/scan/finish` riceve run, lease, status e gaps. B e C espongono storico e risultato.
-- `/notices`, `/incidents`, `/risks` confermano commandKey. Upsert per noticeId e revision,
-  mai riaprire una decisione sulla sola osservazione. D ed E deduplicano per incidentRef
-  e riskRef, gestiscono overdue e mantengono lo storico. Il destinatario tecnico riservato
-  filtra il dettaglio nelle proiezioni. Nessuna chiusura implicita.
+- Base `/api/internal/v1/onboarding/updates`. POST `/notices` riceve commandKey, notice
+  e per HIGH/CRITICAL overdue. Conferma commandKey dopo il commit. Un errore lascia in
+  coda solo le righe senza conferma. Nessuna riapertura implicita di decisioni.
+- Per il collector Gateway configurare nel profilo `incidentStatus`, percorso privato
+  POSIX condiviso, con directory protetta e UID/GID del produttore attesi dal collector.
+  Dopo una scansione completa Deploy pubblica atomicamente il file 0600
+  `ouf.update-incident-status.v1`, senza contenuto amministrativo. Dimensionare max-age
+  sulla cadenza. La generazione deriva dal journal. Un errore di scrittura permette
+  di ritentare al giro successivo senza ripubblicare avvisi confermati. Le scansioni
+  parziali preservano il file precedente. Nessuna chiusura senza prova di trattamento.
+- Il task E aggiorna manualmente RISCHI.md nel registro privato tramite riskRef
+  e incidentRef dello storico HIGH/CRITICAL. Nessuna API HTTP di rischio o incidente.
 - GET `/release/outbox` restituisce elementi con notice, decision e delivery.
   La decisione include noticeId, revision, proposalHash, decisionRef, action
   CONFIRM_INSTALLATION, revoked, expiresAt e actor verificato con subjectRef, kind HUMAN,
@@ -95,7 +105,7 @@ stato e contenuto per ogni mutazione, rendendo idempotenti le ripetizioni esatte
   `/release/receipt` risponde con key e state. Solo ricevuta e osservazione attiva coerenti
   consentono INSTALLED o RECOVERED. Se la risposta si perde, A2 reinvia la ricevuta salvata.
   A2 salva l'intento prima del consumo remoto. Se la risposta si perde, il timer verifica
-  il predecessore attivo e segnala RELEASE_FAILED senza avviare un secondo apply.
+  il predecessore attivo e segnala RELEASE_FAILED con receiptRef pari al digest del claim, senza avviare un secondo apply.
 
 I test offline usano l'Engine simulato della suite MCP. Restano da qualificare gli endpoint
 reali, la custodia dei materiali, l'esecuzione systemd e il banco di prova reversibile.

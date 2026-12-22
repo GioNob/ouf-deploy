@@ -2,6 +2,9 @@
 from datetime import timedelta
 import json
 import sqlite3
+import os
+import tempfile
+from pathlib import Path
 
 from .core import digest, instant, proposal, require
 
@@ -45,7 +48,7 @@ def prepare(site, component, installed, finding, run, clock, db):
 
 def record(db, issue, observation, validate, publish):
     old = previous(db, issue["noticeId"])
-    if old and proposal(issue) != proposal(old):
+    if old and (issue["state"] != old["state"] or proposal(issue) != proposal(old)):
         issue["revision"] += 1
     if issue["state"] == "READY_FOR_REVIEW":
         issue["proposalHash"] = proposal(issue)
@@ -59,17 +62,57 @@ def record(db, issue, observation, validate, publish):
 
 
 def deliver(db, owner):
+    failure = None
     for key, raw in db.execute("SELECT id,payload FROM pending ORDER BY rowid").fetchall():
-        issue = json.loads(raw)
-        urgent = issue["severity"] in HOURS
-        routes = ["notices"]
-        if urgent:
-            routes += ["incidents", "risks"]
-        for route in routes:
-            message = dict(commandKey=digest([key, route]), notice=issue)
-            if urgent:
+        try:
+            issue = json.loads(raw)
+            message = dict(commandKey=digest([key, "notices"]), notice=issue)
+            if issue["severity"] in HOURS:
                 message["overdue"] = instant(issue["lastSeenAt"]) >= instant(issue["dueAt"])
-            require(owner("/" + route, message)["commandKey"] == message["commandKey"], "ACK_REQUIRED")
+            require(owner("/notices", message)["commandKey"] == message["commandKey"], "ACK_REQUIRED")
+        except Exception as exc:
+            failure = exc
+            continue
         with db:
             db.execute("DELETE FROM pending WHERE id=?", (key,))
             event(db, "DELIVERED", key)
+    if failure:
+        raise failure
+
+
+def project_incidents(db, site, path):
+    generation, raw = db.execute(
+        "SELECT seq,payload FROM events WHERE kind IN ('COMPLETE','PARTIAL') ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    report = json.loads(raw)
+    require(report["status"] == "COMPLETE", "COVERAGE_INCOMPLETE")
+    token = digest(["incidentStatus", str(path), generation])
+    if db.execute("SELECT 1 FROM sent WHERE id=?", (token,)).fetchone() and Path(path).is_file():
+        return
+    # Rebuild from durable observations. A downgrade is no proof of treatment.
+    items = {}
+    for raw, in db.execute("SELECT payload FROM events WHERE kind='OBSERVED' AND seq < ? ORDER BY seq",
+                           (generation,)):
+        issue, _ = json.loads(raw)
+        require(issue["tenantId"] == site["tenantId"] and
+                issue["installationRef"] == site["installationRef"], "SCOPE_DRIFT")
+        key = issue["dedupKey"]
+        if issue["severity"] in HOURS:
+            items[key] = dict(dedupKey=key, severity=issue["severity"],
+                              firstSeenAt=int(instant(issue["firstSeenAt"]).timestamp()),
+                              treatmentVerified=False)
+    require(len(items) <= 5000, "STATUS_LIMIT")
+    data = json.dumps(dict(schema="ouf.update-incident-status.v1", generation=generation,
+                           tenantId=site["tenantId"], installationRef=site["installationRef"],
+                           checkedAt=int(instant(report["checkedAt"]).timestamp()),
+                           complete=True, items=list(items.values()))).encode()
+    require(len(data) <= 2 * 1024**2, "STATUS_LIMIT")
+    with tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    with db:
+        db.execute("INSERT OR IGNORE INTO sent VALUES(?)", (token,))
