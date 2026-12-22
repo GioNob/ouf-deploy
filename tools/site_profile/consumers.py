@@ -86,6 +86,11 @@ def _gateway(profile, mod, projection, bundle):
                     "GATEWAY_BINDING", field + ".placeholders")
         if key == "gateway.issuerUrl":
             require(value == profile["iam"]["issuer"], "IAM_ISSUER", "$.iam.issuer")
+        if key.startswith("iam.ouf.updates."):
+            roles = profile["iam"].get("updateRoles", {})
+            require(kind == "string" and any(key == "iam." + scope + ".externalRole" and value == role
+                                            for scope, role in roles.items()),
+                    "GATEWAY_BINDING", "$.iam.updateRoles")
         if key == "gateway.requiredAudience":
             require(value == client["audience"], "AUDIENCE_MISMATCH", "$.iam.clients.*.audience")
         if key.startswith(("services.bindings.", "services.ports.")):

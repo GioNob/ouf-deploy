@@ -772,6 +772,18 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
         paths.update(references)
+        # D-163A exact working-tree seals, normalized to repository LF.
+        import hashlib
+        for path, expected in {
+            "tools/privileged_executor/host-register.json": "8b91c88bfe7efc470649ee1b449e07f9fff020af13570a773a59521126d1e506",
+            "tools/privileged_executor/mandate.py": "1f980435e30e08d2d959bc9c4283200b24f9fad7c260dfcace4ad7ad5ffbd081",
+            "scripts/install-ouf-a2.py": "7a97be3046d3672be368671dc1aac20962b31514dee61e8e8111e8c8d97ffa3f",
+            "tools/site_profile/projections.py": "d4dbe1da1cf6a4d074086ec80aa09c3ac238b1d79b80407f7afb26f81ac42a14",
+            "tools/site_profile/consumers.py": "ae056386bbec258ddf8b98f4cd31e9e7878c9a6a330e37b0550e8b4cec5bc670",
+        }.items():
+            data = (fixture.ROOT / path).read_text(encoding="utf-8").encode()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), expected, path)
+            paths.discard(path)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
             with self.subTest(path=path, reference=reference):

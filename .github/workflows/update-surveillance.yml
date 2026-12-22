@@ -1,0 +1,36 @@
+name: Update surveillance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ouf-update-scan
+  cancel-in-progress: false
+jobs:
+  check:
+    if: >-
+      github.ref_protected && github.ref_name == github.event.repository.default_branch &&
+      github.run_attempt == '1' && vars.UPDATE_RUNNER != '' &&
+      vars.UPDATE_SCAN_ENABLED == 'true'
+    runs-on: ${{ vars.UPDATE_RUNNER }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f tools/update_surveillance/__main__.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
+      - run: python3 -B -m tools.update_surveillance scan
+        env:
+          UPDATE_PROFILE: ${{ vars.UPDATE_PROFILE }}
+          OWNER_TOKEN: ${{ secrets.UPDATE_PUBLISH_TOKEN }}
+          SOURCE_TOKEN: ${{ secrets.UPDATE_SOURCE_TOKEN }}
+          UPDATE_SCAN_ENABLED: ${{ vars.UPDATE_SCAN_ENABLED }}
+          UPDATE_PR_ENABLED: ${{ vars.UPDATE_PR_ENABLED }}
+          UPDATE_NOTICE_PUBLISH_ENABLED: ${{ vars.UPDATE_NOTICE_PUBLISH_ENABLED }}

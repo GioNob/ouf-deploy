@@ -1794,3 +1794,12 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 21 dicembre 2026 - Task 179, D-163 A
+
+Contratto v1, sorveglianza e consegna THS in locale. Prove simulate di ripresa MCP.
+Nessun accesso al sito, modifica storage, dispatch o prova E2E.
+
+## 21 dicembre 2026 - Task 179, CI #370
+
+Registrati servizio e timer update. Entrambi i workflow manuali ripristinano il checkout completo. Timer ogni cinque minuti. 14 unittest e 23 prove pytest superate, due escluse per fcntl. Nessuna modifica runtime.
