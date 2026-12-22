@@ -468,11 +468,37 @@ def _rifiuti(banco: Banco, secondi: int) -> list[str]:
     return list(dict.fromkeys(trovati))[:12]
 
 
+def misura(sessioni, config):
+    print("THS = revisore sintetico incluse verifiche locali, escluse pause e richieste HTTP")
+    print("Righe  Fase             Tot ms   MCP ms  Pausa ms   THS ms  HTTP THS ms  Chiamate  POLL")
+    for sessione in sessioni:
+        percorso = sessione
+        if not percorso.exists():
+            dati = json.loads(config.read_text(encoding="utf-8"))["dati"]
+            percorso = config.parent / dati / "sessioni" / sessione
+        if percorso.is_dir():
+            percorso /= "esito.json"
+        rapporto = json.loads(percorso.read_text(encoding="utf-8"))
+        fasi = rapporto.get("phases")
+        if not fasi:
+            raise SystemExit(f"{sessione} senza misure per fase")
+        campi = ("elapsedMs", "callMs", "machineWaitMs", "humanWaitMs", "thsHttpMs", "calls", "polls")
+        totale = {k: sum(f[k] for f in fasi) for k in campi}
+        if abs(totale["elapsedMs"] - rapporto["totalMs"]) > rapporto["toleranceMs"]:
+            raise SystemExit(f"{sessione} con tempi incoerenti")
+        print(sessione)
+        for fase in [*fasi, dict(name="Totale", **totale)]:
+            print(f"{rapporto.get('rows', '-'):>6}  {fase['name']:<14}",
+                  " ".join(f"{fase[k]:>{w}}" for k, w in zip(campi, (8, 8, 9, 8, 12, 9, 5))))
+
+
 def main() -> None:
     analisi = argparse.ArgumentParser(description=__doc__)
     analisi.add_argument("--config", type=Path, default=QUI / "banco.json")
     comandi = analisi.add_subparsers(dest="comando", required=True)
     mirror.opzioni(comandi.add_parser("mirror", help="genera e verifica il mirror OntoPiA da Semantic"))
+    comando = comandi.add_parser("misura", help="confronta esiti locali per nome, cartella o file")
+    comando.add_argument("sessioni", type=Path, nargs="+")
     comando = comandi.add_parser("costruisci", help="copia i sorgenti e costruisce le immagini")
     comando.add_argument("moduli", nargs="*", choices=[*MODULI, []])
     comando.add_argument("--rif", help="commit da usare al posto dell'albero di lavoro")
@@ -522,6 +548,11 @@ def main() -> None:
         if argomenti.config == QUI / "banco.json":
             argomenti.config = QUI / "d166/banco.json"
         raise SystemExit(riprese.esegui(Banco.carica(argomenti.config), sys.modules[__name__]))
+    if argomenti.comando == "misura":
+        try:
+            return misura(argomenti.sessioni, argomenti.config)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            analisi.error(f"misure non leggibili ({error})")
     banco = Banco.carica(argomenti.config)
     if argomenti.comando == "umano":
         import umano

@@ -775,14 +775,16 @@ class Flow:
                 self.before(tool, args)
                 self.bind(human)
                 self.report.record(human)
-                self.gateway.approve_terms(human["reviewUrl"], deadline)
+                with self.report.human():
+                    self.gateway.approve_terms(human["reviewUrl"], deadline)
             else:
-                self.human(human, deadline)
+                with self.report.human():
+                    self.human(human, deadline)
         elif "pollAfterSeconds" in step:
             delay = step.get("pollAfterSeconds", 0)
             require(0 <= delay < self.gateway.end - time.monotonic(), "tempo di attesa esaurito")
             if delay:
-                time.sleep(delay)
+                self.report.sleep(delay)
         if not human and deadline is not None and tool in COMMANDS | {WAIT}:
             require(deadline > time.time(), "attesa scaduta")
         return tool, args
@@ -816,8 +818,8 @@ class Flow:
             tool, args = self.follow(step)
 
 
-def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None, opening=0, declared=()):
-    report = Report()
+def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None, opening=0, declared=(), report=None):
+    report = report or Report()
     flow = None
     try:
         require(0 < len(raw) <= cfg["limits"]["csvBytes"], "dimensione CSV fuori limite")
