@@ -6,7 +6,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=1f1869b630e8b12078e0802da6ba439394245be5
+C=155f2f037f2257ec3c22bcee3e483b378d62c705
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -134,7 +134,7 @@ MANIFEST = {
     'tools/semantic_provider_operation/supersede_gate.py': '0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10',
     'tools/semantic_provider_r3/__init__.py': '44f7a91396fbd53e601cc981747063d61ac3c8733fd69595808694d9250a61e6',
     'tools/semantic_provider_r3/adapter_v16.py': '1af794ea243bfa1d2caa8cfa702017bd5a378c49d27e6c753f52ab4f1890825a',
-    'tools/semantic_provider_r3/autostart.py': '13bcd71177aba00f2f58d57e15fd7fa352368f58954e36f2e56446bee54d7c9d',
+    'tools/semantic_provider_r3/autostart.py': '744dee3f8e6df0e2343965c0d2a2572d15a7d8741a3f935063610b8d98afeba3',
     'tools/semantic_provider_r3/cache_rollover_overlay_v23.py': '2f6596c7b1897da8f559891efed7cc2e93baaf724e56b12f03824c4d96124929',
     'tools/semantic_provider_r3/cache_watch_overlay_v24.py': 'c0c5926783393b5cbc1750230bc188de554e1357bf384598ade11f22815878bc',
     'tools/semantic_provider_r3/compose.py': '4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef',
@@ -155,7 +155,7 @@ MANIFEST = {
     'tools/semantic_provider_r3/lease_transition.py': '5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc',
     'tools/semantic_provider_r3/lease_transition_overlay.py': 'ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9',
     'tools/semantic_provider_r3/lease_transition_runtime.py': 'eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7',
-    'tools/semantic_provider_r3/operate.py': 'ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba',
+    'tools/semantic_provider_r3/operate.py': 'a571206b6988fc5f274eced65e30488cf5817513103d4796812f1a0f68dc5042',
     'tools/semantic_provider_r3/quota_observer.py': 'bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552',
     'tools/semantic_provider_r3/read_adapter_v16.py': '66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77',
     'tools/semantic_provider_r3/read_identity_provider_v13.py': '7aa1a9067f59d1fb15341d6567bd88af8eac4bbd0b027df6751235190297d4e7',

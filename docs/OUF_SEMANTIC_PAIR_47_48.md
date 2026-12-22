@@ -102,13 +102,14 @@ Con boot g3 legato alla testa occorre la procedura di rebind.
 
 ### Dipendenza obbligatoria di start e autostart
 
-Il pin sorgente `$DEPLOY` è `1f1869b630e8b12078e0802da6ba439394245be5`.
-Prima della consegna della correzione 236 verificare che il pin includa
-il driver aggiornato e il lettore della testa autenticata. Il precedente
-pin di #372 non li contiene. Usare lo SHA integrale del commit della
-correzione per aggiornare questo riferimento e rigenerare i due avvii,
-poi ripartire dal passo 1 del §4. Non usare il commit successivo degli
-artefatti come pin dei propri sorgenti.
+Il pin sorgente `$DEPLOY` è `155f2f037f2257ec3c22bcee3e483b378d62c705`,
+il commit della correzione 236. Contiene il driver aggiornato e il
+lettore della testa autenticata. Vale per i due avvii e per i quattro
+libri T2. I commit successivi del ramo cambiano solo prove, documentazione
+e artefatti. Il precedente pin di #372 non contiene la correzione e non
+va usato. Se cambia un sorgente della consegna, fissare lo SHA integrale
+del nuovo commit, rigenerare i due avvii e ripartire dal passo 1 del §4.
+Non usare il commit successivo degli artefatti come pin dei propri sorgenti.
 
 Il generatore `scripts/gen_r3_runbook_delivery.py` legge i blob LF di
 quel commit. Dall’output di `render` si pubblicano solo `r3-operate.sh`
@@ -117,11 +118,10 @@ descritto sotto. I libri issue e upgrade già consegnati restano ai loro pin.
 Distinguere il commit dei sorgenti, quello contenente i libri revisionati
 (`$BOOKS_COMMIT`) e il commit di installazione A2 su main protetto.
 
-La [comparazione del merge di prova di #372](https://github.com/GioNob/ouf-deploy/compare/1f1869b630e8b12078e0802da6ba439394245be5...9b4a7d74e63187d7f1c1d95631ccb306b39d8dd1)
-riguarda soltanto il precedente pin di #372.
-Alla verifica del 22 dicembre la PR è aperta. Un merge che conserva la
-testa come genitore ne mantiene la raggiungibilità anche dopo la rimozione
-del ramo. Dopo l’unione eseguire su una copia completa aggiornata
+Il pin sta sul ramo della PR #373, basata sul ramo di #372. Alla verifica
+del 22 dicembre entrambe le PR sono aperte. Un merge che conserva la
+testa come genitore ne mantiene la raggiungibilità anche dopo la rimozione del
+ramo. Dopo l’unione eseguire su una copia completa aggiornata
 `git merge-base --is-ancestor "$DEPLOY" origin/main` e pretendere exit 0.
 Con squash o rebase il contenuto equivalente non basta. Se il controllo
 fallisce sospendere la consegna e sottoporre i nuovi pin a review.

@@ -18,7 +18,7 @@ case "$mode" in
 esac
 
 # Claude fills this pin after review and commit (D-001).
-C=1f1869b630e8b12078e0802da6ba439394245be5
+C=155f2f037f2257ec3c22bcee3e483b378d62c705
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -172,7 +172,7 @@ delivery() {
   fetch tools/semantic_provider_r3/lease_transition.py 5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc
   fetch tools/semantic_provider_r3/lease_transition_overlay.py ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9
   fetch tools/semantic_provider_r3/lease_transition_runtime.py eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7
-  fetch tools/semantic_provider_r3/operate.py ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba
+  fetch tools/semantic_provider_r3/operate.py a571206b6988fc5f274eced65e30488cf5817513103d4796812f1a0f68dc5042
   fetch tools/semantic_provider_r3/quota_observer.py bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552
   fetch tools/semantic_provider_r3/read_adapter_v16.py 66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77
   fetch tools/semantic_provider_r3/read_identity_provider_v13.py 7aa1a9067f59d1fb15341d6567bd88af8eac4bbd0b027df6751235190297d4e7
