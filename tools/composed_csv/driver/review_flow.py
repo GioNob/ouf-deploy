@@ -619,7 +619,7 @@ class Flow:
             return self.search(self.next_search(searches, reason=reason))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         # Nella bozza MCP offre anche «cerca un'altra classe» (ABSTAIN): non è una scelta da fare se la classe c'è già.
-        if (self.draft or {}).get("phase") not in (None, "CLASS_CHOICE") and all(
+        if (self.draft or {}).get("rowClass", {}).get("classRef") and self.draft.get("phase") != "CLASS_CHOICE" and all(
                 a["rowClassChoice"].get("action") == "ABSTAIN" for a in choices):
             choices = []
         if choices:
