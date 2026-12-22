@@ -41,7 +41,9 @@ class RunbookPaths(unittest.TestCase):
             f"  fetch {name} {stamp}\n" for name, stamp in sources.items()).encode()
         row = dict(status="QUOTA_PREFLIGHT_READY", inputsSha256=STAMP, pending=[], startSources=sources)
         with tempfile.TemporaryDirectory() as tmp, patch.object(runbooks, "quota_effect", return_value=row):
-            root, unit = Path(tmp) / "boot", Path(tmp) / "boot.service"
+            root, unit = Path(tmp) / "etc/boot", Path(tmp) / "units/boot.service"
+            root.parent.mkdir()
+            unit.parent.mkdir()
             with patch.multiple(runbooks, AUTOSTART_ROOT=root, AUTOSTART_UNIT=unit):
                 plan = runbooks.quota_preflight(books, 47)
                 self.assertEqual(plan["autostart"], "ABSENT")
@@ -57,15 +59,25 @@ class RunbookPaths(unittest.TestCase):
                     drain.assert_called_once()
                 wants = unit.parent / "multi-user.target.wants"
                 wants.mkdir()
+                unit.touch()
+                for target in (FileNotFoundError(), "/altrove/boot.service"):
+                    with self.subTest(target=target), patch.object(runbooks, "autostart_link", side_effect=[target]):
+                        with self.assertRaisesRegex(runbooks.Held, "R3_AUTOSTART_LINK_DRIFT") if isinstance(
+                                target, str) else self.assertRaises(FileNotFoundError):
+                            runbooks.autostart_absent(unit, root)
+                for target in (str(unit), "../boot.service"):
+                    with patch.object(runbooks, "autostart_link", return_value=target):
+                        self.assertFalse(runbooks.autostart_absent(unit, root))
+                unit.unlink()
                 for residue in (unit, root, root.with_name("boot.retained-old"),
-                                unit.with_suffix(".service.d"), wants / unit.name):
+                                unit.with_suffix(".service.d"), unit.with_name(unit.name + "~"), wants / unit.name):
                     with self.subTest(residue=residue):
                         residue.touch()
                         with self.assertRaisesRegex(runbooks.Held, "INSTALL_R3_AUTOSTART"):
                             runbooks.quota_preflight(books, 47)
                         residue.unlink()
                 if os.name == "posix":
-                    for link in (root, unit, wants / unit.name):
+                    for link in (root, unit, unit.with_name(unit.name + "~"), wants / unit.name):
                         with self.subTest(link=link):
                             link.symlink_to(root.parent / "missing")
                             with self.assertRaisesRegex(runbooks.Held, "INSTALL_R3_AUTOSTART"):

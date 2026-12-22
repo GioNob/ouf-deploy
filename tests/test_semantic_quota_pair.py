@@ -191,7 +191,7 @@ class QuotaPair(unittest.TestCase):
                 return report
             with patch.object(books, "quota_effect", return_value=review), patch.multiple(
                     books, AUTOSTART_UNIT=unit, AUTOSTART_ROOT=root, trusted=Mock(return_value=mapped),
-                    read=mapped_receipt):
+                    read=mapped_receipt, autostart_link=Mock(return_value=str(unit))):
                 with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"):
                     books.quota_preflight(installed, 47)
                 install(47, current)

@@ -548,18 +548,24 @@ AUTOSTART_UNIT = Path("/etc/systemd/system/ouf-semantic-r3-autostart.service")
 AUTOSTART_ROOT = Path("/etc/ouf/semantic-provider-r3-autostart")
 
 
+def autostart_link(path):
+    return os.readlink(path)
+
+
 def autostart_absent(unit, root):
     # Directory entries include dangling symlinks. Never interpret a failed
     # read, a retained generation or an orphan enable link as absence.
     for parent in (unit.parent, root.parent):
         need(parent.resolve(strict=True) == parent, "R3_AUTOSTART_PATH_DRIFT")
     units = os.listdir(unit.parent)
-    need(not any(name.startswith(unit.name + ".") for name in units), "R3_AUTOSTART_UNIT_DRIFT")
+    need(not any(name.startswith(unit.name) and name != unit.name for name in units), "R3_AUTOSTART_UNIT_DRIFT")
+    wants = unit.parent / "multi-user.target.wants"
     if unit.name in units:
+        need(not wants.is_symlink() and autostart_link(wants / unit.name) in (str(unit), f"../{unit.name}"),
+             "R3_AUTOSTART_LINK_DRIFT")
         return False
     need(not any(name.startswith(root.name) for name in os.listdir(root.parent)),
          "R3_AUTOSTART_TREE_DRIFT")
-    wants = unit.parent / "multi-user.target.wants"
     if wants.name in units:
         need(not wants.is_symlink() and unit.name not in os.listdir(wants), "R3_AUTOSTART_LINK_DRIFT")
     return True
