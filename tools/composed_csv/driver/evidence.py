@@ -14,7 +14,6 @@ from .decisions import NoFitBlocked, matches_meaning, meaning_text
 def check_meanings(plan, items, expected, offers, report, required, exclusions=None, same=None):
     """Ricostruisce il termine effettivo dalla proprietà THS, senza fidarsi del FIT."""
     verified, missing = [], []
-    keys = {k for g in plan["groups"] for k in g.get("key", [])}
     report["columns"] = columns = dict(published={}, localKeys=[], excluded={})
     for leaf in plan["leaves"]:
         name = leaf["field"]
@@ -58,9 +57,12 @@ def check_meanings(plan, items, expected, offers, report, required, exclusions=N
         result["status"] = "FAIL"
         require(False, "Significato non verificabile per " + ", ".join(
             f"{name} (etichetta non disponibile, atteso «{expected.get(name)}»)" for name in missing))
-    if not set(verified) - keys:
+    # Il solo codice che distingue le righe non racconta l'oggetto. Una colonna di una chiave
+    # composta sì: per esempio la denominazione del plesso con l'ordine di scuola.
+    codes = {g["key"][0] for g in plan["groups"] if len(g.get("key", [])) == 1}
+    if not columns["published"].keys() - codes:
         result["status"] = "FAIL"
-        require(False, "Nessuna proprietà pubblicata oltre alla chiave con significato verificato")
+        require(False, "Nessuna proprietà pubblicata oltre alla chiave")
     if verified and not missing:
         result["status"] = "PASS"
 
