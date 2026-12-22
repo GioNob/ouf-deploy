@@ -408,7 +408,7 @@ def mcp(banco: Banco) -> None:
 def m8(banco: Banco) -> None:
     tls = lambda nome: {"caFile": f"{TLS}/ca.pem", "certFile": f"{TLS}/{nome}.pem", "keyFile": f"{TLS}/{nome}.key"}
     _json(banco.generati / "m8.json", {
-        "contract": MANDATO_V3, "localClock": {"mode": "linux-adjtimex", "maxErrorMs": 1000},
+        "contract": MANDATO_V3, "localClock": {"mode": "linux-adjtimex", "maxErrorMs": 1000, "holdoverMs": 10000},
         "installationId": banco.parametri["installazione"],
         "issuer": banco.emittente, "audience": banco.parametri["udienza"], "workload": "ouf-mcp-server",
         "authorization": {"url": f"https://{banco.nome('onboarding')}:{P_TLS}", **tls("m8")},
