@@ -4,7 +4,7 @@
   "moduli": {
     "mcp": {
       "sorgente": "../../../wt-mcp-banco",
-      "rif": "59ae47a978ffa68fa2f32ba2551e17944b4ae7b7",
+      "rif": "43b79b55660edbe10da7b5a299125e7fbb496a22",
       "intatto": true
     },
     "gateway": {
@@ -13,7 +13,7 @@
     },
     "onboarding": {
       "sorgente": "../../../wt-onb-banco",
-      "rif": "aee4e09c91d7e172d1ac490b13e64442b0f8172e"
+      "rif": "b89259de5268688e11921c7bca1f030de2bcf4d4"
     },
     "semantic": {
       "sorgente": "../../../wt-144",
