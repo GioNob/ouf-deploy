@@ -1,5 +1,10 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Sprint 04, task 12. Corretto offline il [provisioning
+PostgreSQL](OUF_MODULE_RELEASE.md#ricevute-e-ripresa) per revoca durante
+le sonde, ordine dei mount e avanzamento per azione esatta. Resta aperta
+la prova su PostgreSQL 17 con riavvio e volume popolato.
+
 15 dicembre 2026 · Sprint 04, task 11. Corretti offline i tre rilievi su
 [custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
 Restano da qualificare il firmatario e i servizi sul sito.

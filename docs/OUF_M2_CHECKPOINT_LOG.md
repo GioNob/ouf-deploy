@@ -1725,6 +1725,15 @@ di rete e rilegge l'autorizzazione prima di ogni CSR. Nella prova di revoca
 la ricevuta `UNCERTAIN` conserva la sola risposta ottenuta. Nessun intervento
 sul sito.
 
+## 15 dicembre 2026 · Sprint 04 · Task 12 · PostgreSQL
+
+Riprodotti con doppi locali la revoca durante TLS prima e dopo la creazione
+dei ruoli, il riordino dei mount e la chiusura prematura con ID `login`.
+A2 rilegge i mandati, conserva nella ricevuta incerta gli effetti osservati
+e verifica le stesse transizioni in esecuzione e riconciliazione. Nessuna
+modifica al sito. Resta aperta la qualifica nativa PostgreSQL 17.
+
+
 ## 14 dicembre 2026 · Task 91 · D-144
 
 Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).
