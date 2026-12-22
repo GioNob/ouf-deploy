@@ -64,7 +64,8 @@ Il timer del sito usa `OnCalendar=hourly` e `Persistent=true`. Sotto lock
 A2 riprende prima eventuali operazioni interrotte. A ogni giro ordinario
 legge `schedule`. Una richiesta in attesa ha precedenza sulla scadenza.
 Senza richiesta si prende la data più recente fra l'ultimo successo e
-l'ultimo ritorno dopo uno svuotamento. Se mancano entrambi si parte subito,
+l'ultimo ritorno o rinvio per sorgente indisponibile o discovery occupata.
+Se mancano entrambi si parte subito,
 altrimenti si attende un intervallo da quella data. Prima della scadenza
 esce in silenzio senza scritture, accessi a Docker o a GitHub.
 Un lock occupato rinvia il controllo al giro successivo.
@@ -101,7 +102,7 @@ devono essere idempotenti, serializzati e riconciliare anche timeout ambigui.
 | ack | Riceve `requestId`, `outcome` e `finishedAt` (secondi Unix). Azzera solo la richiesta corrispondente e salva `lastAck` con rename atomico. Una replica identica riesce senza scrivere. |
 | usage | `{"complete":true,"publications":[],"rules":[]}` da una lettura coerente. Ogni elemento ha `id`, `release` e `uris` (lista di URI di classe, proprietà, range, vocabolario o concetto). Solo riferimenti, nessun valore sorgente. |
 | calculate | Riceve il binding candidato e calcola `configurationDigest` con il calcolatore locale della release e i materiali effettivi. |
-| probe | Lettura del processo vivo e ricerca effettiva sul mirror. Restituisce `discovery:true`, `manifestSha256` adottato e `configurationDigest`. La sola riserva nazionale non soddisfa la prova. |
+| probe | Processo vivo, `manifestSha256` adottato e `configurationDigest`. Richiede `localMirror:true` sulla sorgente e al ritorno, `discovery:true` sul candidato. La sola riserva nazionale non soddisfa la prova. |
 | stop | Arresto governato della coorte con verifica `{"workersStopped":true}`. |
 | stage | Prepara la coorte dietro il gate sul profilo corrente. Misura nuovamente `configurationDigest` e `manifestSha256` e attesta `workersStopped:true`. |
 | start | Rilascia il gate dopo ACTIVE e risponde `{"started":true}`. |
@@ -128,7 +129,9 @@ si rileggono entrambe le proprietà e si verifica il processo prima di
 registrare il completamento. Serve il configtree importato in sola lettura
 da Semantic e scrivibile da root sul nodo, separato dalle copie del mirror.
 
-Prima di BEGIN e dopo l'avvio, `probe` invia POST
+Prima del clone, durante il controllo iniziale e al ritorno, `probe` verifica
+localmente configtree, pin, ricerca isolata, digest, processo, readiness e
+ingresso. Solo sul candidato avviato, anche alla ripresa da verified, invia POST
 `/api/semantic/v1/discovery-requests` per `CLASS comune`, lingua `it`,
 con UUID di idempotenza nuovo. La ricerca crea un job reale e consuma il
 relativo budget. Segue con GET `/{requestId}` fino a `SUCCEEDED` entro
@@ -190,6 +193,20 @@ concetti. Le pubblicazioni restano legate alla release adottata.
 
 ### Journal e recupero
 
+| Stato | Guasto | Azione automatica |
+|---|---|---|
+| Sorgente ACTIVE, prima del clone | Prova locale fallita o lavoro oltre il limite | Conservare la sorgente, saltare clone e build, riprovare alla scadenza. |
+| prepared | Lavoro arrivato durante la build | Annullare BEGIN, lasciare ACTIVE la sorgente e rinviare. |
+| Candidato ACTIVE | Caduta o lavoro lungo durante la prova | Riavviare se necessario sullo stesso frame, tentare il ritorno sotto il vincolo V33 e verificare la copia precedente. |
+| Candidato ACTIVE, ritorno negato da V33 | Esecuzione ancora registrata | Conservare il piano di ritorno e ritentarlo alla scadenza senza build o conferma. |
+| Sorgente di nuovo ACTIVE | Caduta o riga residua | Riprendere il gate se necessario e chiudere con prova locale senza attendere la quiete. |
+| Nuova scadenza | Rifiuto persistente della discovery | Provare localmente la sorgente, riprovare la discovery solo sul candidato. Al rifiuto tornare alla sorgente, al successo confermare. |
+
+Una riga orfana può sopravvivere al riavvio. V33 controlla la quiete anche
+in `activate_discovery_frame`. Se nega il cambio, il timer conserva il frame
+effettivo e il journal fino al primo tentativo ammesso. La riconciliazione
+della riga spetta a Semantic (task 218). Il timer non modifica le esecuzioni.
+
 `pending.json` conserva identificativo, stato e piano prima degli effetti.
 La tabella TRANSITIONS in ontopia_weekly.py ammette il percorso
 detected → prepared → drained → stopped → installed → started → verified →
@@ -199,8 +216,10 @@ generazione, decisione e digest. A coorte chiusa si osservano CID e PID.
 Un piano R3 fresco può avere un nuovo journal solo dopo aver osservato
 che manca l'effetto. I claim precedenti restano conservati. Con un claim
 di segnale e processo già applicativo si verifica la readiness. Con gate
-ancora in attesa si registra una decisione di ritiro, si svuota di nuovo
-e si prepara un altro PID. Con supervisore non ACTIVE si può partire solo da CLOSED, con
+ancora in attesa e frame già quieto si registra una decisione di ritiro
+e si prepara un altro PID sotto un nuovo drain. Se il frame è occupato,
+`restarting` e `regated` riaprono la stessa generazione con un gate nuovo
+e claim separati. Con supervisore non ACTIVE si può partire solo da CLOSED, con
 entrambi i ruoli fermi e il PID atteso. In caso di avvio parziale o di
 gate cambiato, RETIRE restituisce `retireGate` al journal di ritorno
 che ripete stop governato, stage e attivazione. Da ACTIVE si verifica
@@ -223,8 +242,9 @@ mantenere la chiave durante il recupero. Nessuna voce è marcata consegnata
 dal produttore. Nessuna modifica delle regole o delle pubblicazioni.
 
 D-141 usa status, command e same_drain di semantic_discovery_drain con
-psql in modalità ON_ERROR_STOP. Prima attende fino a maxSeconds che
-Semantic termini il lavoro corrente. BEGIN congela i produttori e conferma
+psql in modalità ON_ERROR_STOP. Prima di preparare la nuova copia attende
+che Semantic termini il lavoro corrente entro il minore tra `maxSeconds` e
+`operationSeconds`. BEGIN congela i produttori e conferma
 DRAINED sotto lock solo se la quiete V33 è completa. Se c'è lavoro pendente
 la transazione torna indietro e l'aggiornamento viene rinviato.
 Dopo l'arresto e il rename atomico si ricontrollano generazione, decisione,
@@ -248,10 +268,17 @@ invariata o in caso di errore. La prova riporta `reason` (`scheduled` o
 id collega impatto e journal. Solo `installed` e `unchanged` aggiornano
 `success.json` con l'ora di fine, anche per un controllo immediato.
 Il ritorno `restored` dopo uno svuotamento salva `returned.json` prima
-di archiviare il journal, anche per la migrazione. Il recupero ha sempre
-precedenza. Una nuova richiesta immediata resta ammessa. Il controllo
-conserva il primo incidente anche tra riprese. Un errore prima del drain
-consente un nuovo tentativo al giro successivo. Se manca la conferma di
+di archiviare il journal, anche per la migrazione. La stessa data di
+rinvio vale per la prova locale fallita e per `discovery_busy` prima del
+cambio. Se V33 respinge il ritorno, il controllo si chiude con `skipped`.
+`retryFrom` in `pending.json` scandisce i tentativi sullo stesso piano.
+Solo dopo la verifica della sorgente si archivia `<id>.returned`.
+Il recupero precede le nuove richieste.
+Dopo la chiusura resta ammessa una nuova richiesta immediata.
+Il controllo conserva il primo incidente tra riprese. I file
+`*-incident.json` evitano di ripetere la segnalazione della stessa causa
+alle scadenze successive e vengono rimossi al successo. Gli altri errori
+prima del drain consentono un tentativo al giro successivo. Se manca la conferma di
 `ack`, il timer riusa la prova per lo stesso UUID senza ripetere il controllo.
 
 ## Copertura delle prove

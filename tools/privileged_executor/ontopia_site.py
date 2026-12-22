@@ -263,14 +263,15 @@ WHERE request_id='{rid}'::uuid AND expires_at > transaction_timestamp();
         self.check_verified(self.sup, self.profile, self.cid, self.version)
         # verify() already ran OntopiaMirrorSearch against the pinned tree.
         # The technical subject can still be BLOCKED by the rejected candidate.
-        returning = self.txn and self.txn.get("state") == "returning"
-        if returning:
+        state = self.txn.get("state") if self.txn else "detected"
+        local = state in ("detected", "returning")
+        if state == "returning":
             require(self.binding == self.txn["old"] and result["configurationDigest"] == self.txn["source"])
-        else:
+        if not local:
             self.search(result["manifestSha256"])
         self.guard()
         require(generation == self.process("APPLICATION_RUNNING"), "process_drift")
-        return dict(result, localMirror=True) if returning else dict(result, discovery=True)
+        return dict(result, localMirror=True) if local else dict(result, discovery=True)
 
     def calculate(self, candidate):
         mirror_binding(candidate, require)

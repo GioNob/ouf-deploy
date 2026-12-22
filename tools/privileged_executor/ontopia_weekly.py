@@ -302,21 +302,30 @@ END $quiet$;
                 "frame_drift")
         return row
 
+    def quiet(self):
+        return self.psql("SELECT to_json(ouf_sem.discovery_quiescent());") is True
+
     def wait_quiet(self):
         # Advisory only. Avoid taking the fence while Semantic is still finishing
         # work. A concurrent arrival is handled by the transactional check.
-        until = time.monotonic() + self.cfg["maxSeconds"]
-        while self.psql("SELECT to_json(ouf_sem.discovery_quiescent());") is not True:
+        limit = self.cfg["maxSeconds"]
+        until = time.monotonic() + min(limit, self.cfg.get("operationSeconds", limit))
+        while not self.quiet():
             remaining = until - time.monotonic()
             require(remaining > 0, "discovery_busy")
             time.sleep(min(1, remaining))
 
     def freeze(self, row, decision):
-        self.wait_quiet()
         proof = dict(row, decision=decision, role="ontopia-weekly")
         self.begin_generation = row["generation"]
         try:
             self.drain.command(self, self.oid, proof, self.cfg["maxSeconds"], lambda: None)
+        except subprocess.CalledProcessError:
+            # Only classify a rolled-back BEGIN. Never infer the outcome of
+            # a lost COMMIT from an advisory observation alone.
+            if self.frame() == row and not self.quiet():
+                raise ValueError("discovery_busy") from None
+            raise
         finally:
             self.begin_generation = None
         return self.frozen(row, decision)
@@ -341,12 +350,20 @@ END $quiet$;
         require(row["generation"] == generation and row["state"] == "ACTIVE"
                 and row["databaseConfigurationDigest"] == digest, "activation")
 
-    def probe(self, binding, generation, digest, *, restored=False):
+    def probe(self, binding, generation, digest, *, local=False):
         result = self.call("probe")
-        evidence = "localMirror" if restored else "discovery"
-        require(result[evidence] is True and result["manifestSha256"] == binding["manifestSha256"]
+        evidence = "localMirror" if local else "discovery"
+        require(result.get(evidence) is True and result["manifestSha256"] == binding["manifestSha256"]
                 and result["configurationDigest"] == digest, "discovery")
         self.active(generation, digest)
+
+    def source_ready(self, binding, row):
+        self.phase = "verify_source"
+        require(row["state"] == "ACTIVE", "plan")
+        retry(lambda: self.probe(binding, row["generation"], row["databaseConfigurationDigest"], local=True))
+        (self.state / "source-incident.json").unlink(missing_ok=True)
+        self.phase = "drain"
+        self.wait_quiet()
 
     def move(self, txn, state):
         require(state in TRANSITIONS[txn["state"]], "transition")
@@ -405,7 +422,7 @@ END $quiet$;
         if not reverse:
             self.move(txn, "started")
         self.phase = "probe"
-        retry(lambda: self.probe(binding, proof["generation"] + 1, digest, restored=reverse))
+        retry(lambda: self.probe(binding, proof["generation"] + 1, digest, local=reverse))
 
     def resume_workers(self, txn, row, candidate):
         # A stopped worker cannot finish the probe. Reopen the identical
@@ -419,8 +436,12 @@ END $quiet$;
         if txn["state"] == "returning":
             result = self.call("start")
             if result == {"started": True}:
-                return
+                return True
             require(result == {"retireGate": True}, "start")
+            # Retire a spent gate under a new drain only if already quiet.
+            # Otherwise reopen the same ACTIVE frame without waiting.
+            if not candidate and self.quiet():
+                return False
             txn["restart"] = dict(generation=generation, id=uuid.uuid4().hex)
             self.move(txn, "restarting")
         require(txn["restart"]["generation"] == generation, "restart_frame")
@@ -437,6 +458,7 @@ END $quiet$;
         require(result == {"started": True}, "start")
         self.active(generation, digest)
         self.move(txn, "returning")
+        return True
 
     def recover(self):
         txn = parse(self.pending.read_bytes())
@@ -475,26 +497,35 @@ END $quiet$;
         # The bootstrap has the same digest on both sides. A failed
         # post-activation check must remove the two leaves under a new drain.
         undo = txn.get("migration") and n == 1 and (row["state"] == "DRAINED" or not txn.get("undoStaged"))
-        if restarting or (n and row["state"] == "ACTIVE" and
-                          self.psql("SELECT to_json(ouf_sem.discovery_quiescent());") is False):
-            self.resume_workers(txn, row, not original or undo)
-            self.wait_quiet()
+        if (not original or undo) and row["state"] == "ACTIVE" and (restarting or not self.quiet()):
+            self.resume_workers(txn, row, candidate=True)
+            if "retryFrom" not in txn and not self.quiet():
+                incident(self, ValueError("discovery_busy"))
         if row["state"] == "ACTIVE" and original and not retiring and not undo:
             require(sha(self.profile.read_bytes()) == txn["original"])
             if n:
-                result = self.call("start")
-                if result == {"retireGate": True}:
+                if self.resume_workers(txn, row, candidate=False):
+                    self.probe(txn["old"], row["generation"], txn["source"], local=True)
+                else:
                     retirement = txn["retire"] = dict(generation=row["generation"],
                         decision=sha(encode([txn["id"], "retire", row["generation"]])))
                     atomic(self.pending, encode(txn))
                     retiring = True
-                else:
-                    require(result == {"started": True})
-                    self.probe(txn["old"], row["generation"], txn["source"], restored=True)
         if retiring or undo or row["state"] != "ACTIVE" or not original:
             require(retiring or undo or n == 0 or not original)
             ref = retirement["decision"] if retiring else txn["returnDecision" if n else "decision"]
-            proof = self.freeze(row, ref) if row["state"] == "ACTIVE" else self.frozen(row, ref)
+            try:
+                proof = self.freeze(row, ref) if row["state"] == "ACTIVE" else self.frozen(row, ref)
+            except ValueError as error:
+                if str(error) != "discovery_busy":
+                    raise
+                # V33 itself vetoed the change. Keep the plan and the
+                # running frame, never declare the old digest restored.
+                if "retryFrom" not in txn:
+                    incident(self, error)
+                txn["retryFrom"] = int(time.time())
+                atomic(self.pending, encode(txn))
+                return "deferred"
             txn["drainObserved"] = True
             atomic(self.pending, encode(txn))
             self.replace(txn, proof, True)
@@ -524,7 +555,7 @@ END $quiet$;
         row = self.frame()
         digest = row["databaseConfigurationDigest"]
         self.preflight()
-        self.probe(binding, row["generation"], digest)
+        self.source_ready(binding, row)
         if literal(doc, initial):
             check_tree(tree, binding, initial, keys=DIRECT)
             if not all((tree / key).exists() for key in DIRECT):
@@ -565,7 +596,11 @@ END $quiet$;
             raise ValueError("schema_unsupported")
         unsupported.unlink(missing_ok=True)
         self.phase = "verify_source"
+        # Pin the builder to the same runtime used for the source check.
         verify(self.cfg, directory, old["manifestSha256"])
+        row = retry(self.frame)
+        source = row["databaseConfigurationDigest"]
+        self.source_ready(old, row)
         self.phase = "build_and_verify"
         new = prepare(self.cfg, commit)
         mirror_binding(new, require)
@@ -576,10 +611,8 @@ END $quiet$;
         self.phase = "plan"
         candidate = encode(dict(parse(raw), ontopia=new))
         target = retry(lambda: self.call("calculate", new))["configurationDigest"]
-        row = retry(self.frame)
-        source = row["databaseConfigurationDigest"]
-        require(row["state"] == "ACTIVE" and evidence_digest(target) and source != target, "plan")
-        retry(lambda: self.probe(old, row["generation"], source))
+        require(evidence_digest(target) and source != target, "plan")
+        self.active(row["generation"], source)
         return self.install(token, raw, candidate, old, new, row, source, target)
 
     def install(self, token, raw, candidate, old, new, row, source, target, migration=False):
@@ -600,8 +633,10 @@ END $quiet$;
             self.replace(txn, proof, False)
             self.move(txn, "verified")
             self.confirm(txn)
-        except Exception:
+        except Exception as error:
             failed = self.phase
+            if failed == "probe":
+                incident(self, error)
             if self.pending.exists():
                 retry(self.recover)
             self.phase = failed
@@ -646,13 +681,19 @@ def check(site):
     success = state / "success.json"
     if site.pending.exists():
         site.phase = "recover"
-        retry(site.recover)
-        if not current.exists():  # Transaction from an earlier release.
-            return "recovered"
+        pending = parse(site.pending.read_bytes())
+        if "retryFrom" in pending and time.time() < pending["retryFrom"] + planning(site)["intervalSeconds"]:
+            if not current.exists():
+                return "idle"
+            # Interrupted after persisting the deferral but before archiving the check.
+        else:
+            result = retry(site.recover)
+            if not current.exists():
+                return "skipped" if result == "deferred" else "recovered"
     if current.exists():
         proof = parse(current.read_bytes())
         installed = (state / (proof["id"] + ".installed")).exists()
-        outcome = proof.get("outcome", "installed" if installed else "recovered")
+        outcome = "skipped" if site.pending.exists() else proof.get("outcome", "installed" if installed else "recovered")
     else:
         plan = planning(site)
         request = plan["requestId"]
@@ -677,14 +718,18 @@ def check(site):
             outcome = site.update(proof["id"])
         except Exception as error:
             incident(site, error)
-            if site.pending.exists():
+            if site.pending.exists() and "retryFrom" not in parse(site.pending.read_bytes()):
                 raise SystemExit(75) from None
+            if site.phase == "verify_source" or str(error) == "discovery_busy":
+                atomic(state / "returned.json", encode(int(time.time())))
             outcome = "skipped"
             proof = parse(current.read_bytes())
     proof.update(outcome=outcome, finishedAt=proof.get("finishedAt", int(time.time())))
     atomic(current, encode(proof))
     if outcome in ("installed", "unchanged"):
         atomic(success, encode(proof["finishedAt"]))
+        for cause in ("source", "busy", "probe"):
+            (state / (cause + "-incident.json")).unlink(missing_ok=True)
     os.replace(current, state / (proof["id"] + ".check.json"))
     sync_dir(state)
     acknowledge(site, proof)
@@ -700,8 +745,18 @@ def incident(site, error):
             return
         atomic(current, encode(dict(proof, incident=reason)))
     if reason == "schema_unsupported":
-        marker = site.state / "unsupported.json"
-        if marker.exists():
+        name = "unsupported.json"
+    elif reason == "discovery_busy":
+        name = "busy-incident.json"
+    elif reason == "discovery" or site.phase == "probe":
+        name = "probe-incident.json"
+    elif site.phase == "verify_source":
+        name = "source-incident.json"
+    else:
+        name = None
+    if name:
+        marker = site.state / name
+        if marker.exists() and parse(marker.read_bytes())["reason"] == reason:
             return
         atomic(marker, encode({"reason": reason}))
     print("ONTOPIA_INCIDENT " + site.phase + " " + reason, flush=True)

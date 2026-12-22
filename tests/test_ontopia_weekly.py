@@ -154,7 +154,11 @@ def test_same_commit_no_effect(site, monkeypatch):
 
 @pytest.mark.parametrize("when", ["forward", "return"])
 @pytest.mark.parametrize("interruption", [None, "restarting", "regated"])
-def test_app_dies_while_probe_job_in_flight(site, monkeypatch, when, interruption):
+@pytest.mark.parametrize("orphan", [False, True])
+def test_app_dies_while_probe_job_in_flight(site, monkeypatch, capsys, when, interruption, orphan):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    monkeypatch.setattr(w.time, "time", lambda: 1000000)
     clock = [0.0]
     monkeypatch.setattr(w.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(w.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
@@ -164,7 +168,7 @@ def test_app_dies_while_probe_job_in_flight(site, monkeypatch, when, interruptio
 
     def psql(statement, **kw):
         if "discovery_quiescent" in statement:
-            if app["job"] and app["alive"]:
+            if app["job"] and app["alive"] and not orphan:
                 app["job"] = False  # Only the restarted worker can complete it.
                 return False
             return not app["job"]
@@ -180,15 +184,20 @@ def test_app_dies_while_probe_job_in_flight(site, monkeypatch, when, interruptio
             if not app.get("gate"):
                 return {"retireGate": True}
             app["alive"] = True
-        if op == "stage" and app["job"]:
+        if op == "stage" and not app["alive"]:
             assert site.row["generation"] == target and site.row["state"] == "ACTIVE"
             assert w.parse(site.profile.read_bytes())["ontopia"] == (site.new if when == "forward" else site.old)
             app["gate"] = True
+        elif op == "stage" and app["job"]:
+            assert orphan and when == "forward" and site.row["state"] == "DRAINED"
+            assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
         return call(op, payload)
 
     site.call, site.psql = adapter, psql
     with pytest.raises(SystemExit):
-        site.update()
+        w.check(site)
+    app["gate"] = False
+    recovered_at = clock[0]
     if interruption:
         write = w.atomic
 
@@ -201,9 +210,127 @@ def test_app_dies_while_probe_job_in_flight(site, monkeypatch, when, interruptio
         with pytest.raises(SystemExit):
             site.recover()
         monkeypatch.setattr(w, "atomic", write)
-    site.recover()
-    assert app["alive"] and not app["job"] and not site.pending.exists()
+    assert w.check(site) == "recovered"
+    assert app["alive"] and not site.pending.exists()
+    if orphan or when == "return":
+        assert app["job"]  # Closing the journal did not depend on cleanup.
+    else:
+        assert not app["job"]
+    assert clock[0] == recovered_at
+    assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
     assert site.row["generation"] == 9 and site.row["databaseConfigurationDigest"] == "1"*64
+    assert w.check(site) == "idle"
+    assert not (site.state / "success.json").exists()
+    if orphan or when == "return":
+        assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+
+
+@pytest.mark.parametrize("fault", ["local", "busy", "race"])
+def test_source_deferral_before_drain(site, monkeypatch, capsys, fault):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    monkeypatch.setattr(w.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(w.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    site.cfg.update(maxSeconds=7200, operationSeconds=45)
+    call, sql, commit, builds = site.call, site.psql, site.guarded_commit, []
+    busy = fault == "busy"
+
+    def adapter(op, payload=None):
+        result = call(op, payload)
+        if op == "probe" and fault == "local":
+            result.pop("localMirror")  # discovery alone is not local proof.
+        return result
+
+    def transaction(statement, guard):
+        nonlocal busy
+        if fault == "race":
+            busy = True
+            raise subprocess.CalledProcessError(3, "psql")
+        commit(statement, guard)
+
+    site.call, site.guarded_commit = adapter, transaction
+    site.psql = lambda s, **kw: not busy if "discovery_quiescent" in s else sql(s, **kw)
+    def build(*args):
+        builds.append(1)
+        return site.new
+    monkeypatch.setattr(w, "prepare", build)
+    for _ in range(2):
+        started = now[0]
+        assert w.check(site) == "skipped"
+        assert now[0] - started <= 45
+        assert not site.pending.exists() and "stop" not in site.events
+        assert site.row["state"] == "ACTIVE" and site.row["generation"] == 7
+        assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
+        assert not (site.state / "success.json").exists()
+        now[0] += w.DEFAULT_INTERVAL - 1
+        assert w.check(site) == "idle"
+        now[0] += 1
+    assert len(builds) == int(fault == "race")
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    site.call, site.guarded_commit, site.psql = call, commit, sql
+    assert w.check(site) == "installed"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_busy_candidate_v33_veto_and_automatic_retry(site, monkeypatch, capsys, interrupt):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    call, sql, commit = site.call, site.psql, site.guarded_commit
+    attempts = []
+    busy = False
+
+    def adapter(op, payload=None):
+        nonlocal busy
+        if op == "probe" and site.row["generation"] == 8:
+            busy = True
+            raise ValueError("discovery")
+        return call(op, payload)
+
+    def transaction(statement, guard):
+        if busy:
+            attempts.append(now[0])
+            assert "begin_discovery_drain" in statement
+            raise subprocess.CalledProcessError(3, "psql")
+        commit(statement, guard)
+
+    site.call, site.guarded_commit = adapter, transaction
+    site.psql = lambda s, **kw: not busy if "discovery_quiescent" in s else sql(s, **kw)
+    if interrupt:
+        write = w.atomic
+        def crash(path, data, **kw):
+            write(path, data, **kw)
+            if path == site.pending and "retryFrom" in w.parse(data):
+                raise SystemExit()
+        monkeypatch.setattr(w, "atomic", crash)
+        with pytest.raises(SystemExit):
+            w.check(site)
+        monkeypatch.setattr(w, "atomic", write)
+        monkeypatch.setattr(w, "prepare", lambda *args: pytest.fail("duplicate build"))
+    assert w.check(site) == "skipped"
+    assert not (site.state / "checking.json").exists()
+    proof, = site.state.glob("*.check.json")
+    assert w.parse(proof.read_bytes())["outcome"] == "skipped"
+    monkeypatch.setattr(w, "prepare", lambda *args: pytest.fail("duplicate build"))
+    for attempt in range(2):
+        now[0] += 7200
+        assert w.check(site) == "idle"
+        assert site.row["state"] == "ACTIVE" and site.row["generation"] == 8
+        assert w.parse(site.pending.read_bytes())["state"] == "returning"
+        assert not list(site.state.glob("*.returned")) and not list(site.state.glob("*.installed"))
+        now[0] += w.DEFAULT_INTERVAL - 7200
+        if attempt == 0:
+            assert w.check(site) == "skipped"
+    busy = False
+    assert w.check(site) == "recovered"
+    assert site.row["generation"] == 9 and site.row["databaseConfigurationDigest"] == "1"*64
+    assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
+    assert not site.pending.exists() and w.check(site) == "idle"
+    assert attempts == [1000000, 1000000 + w.DEFAULT_INTERVAL]
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
 
 
 def test_unavailable(site, monkeypatch):
@@ -217,13 +344,20 @@ def test_unavailable(site, monkeypatch):
     assert len(calls) == 3 and not site.events
 
 
-def test_rejected_snapshot_does_not_block_return(site, monkeypatch, capsys):
+@pytest.mark.parametrize("persistent", [False, True])
+def test_rejected_snapshot_does_not_block_return(site, monkeypatch, capsys, persistent):
     import ontopia_site as a
     monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
     now = [1000000]
     monkeypatch.setattr(w.time, "time", lambda: now[0])
     call = site.call
-    searches = []
+    searches, builds = [], []
+    prepare = w.prepare
+    def build(*args):
+        builds.append(now[0])
+        return prepare(*args)
+    monkeypatch.setattr(w, "prepare", build)
+    blocked = False
     c = object.__new__(a.Cohort)
     c.site, c.frame, c.cid, c.profile, c.sup, c.version = site, site.row, "cid", {}, {}, 1
     c.process = lambda kind: 42
@@ -232,9 +366,12 @@ def test_rejected_snapshot_does_not_block_return(site, monkeypatch, capsys):
                             manifestSha256=c.binding["manifestSha256"])
 
     def search(pin):
+        nonlocal blocked
         searches.append(pin)
-        if now[0] == 1000000 and site.new["manifestSha256"] in searches:
-            raise ValueError("ONTOPIA_SNAPSHOT_REJECTED" if c.binding == site.new else "BLOCKED")
+        if pin == site.new["manifestSha256"] and now[0] == 1000000:
+            blocked = True
+        if blocked:
+            raise ValueError("discovery")
 
     def adapter(op, payload=None):
         if op == "probe":
@@ -246,13 +383,59 @@ def test_rejected_snapshot_does_not_block_return(site, monkeypatch, capsys):
     c.search, site.call = search, adapter
     assert w.check(site) == "skipped"
     assert not site.pending.exists() and c.binding == site.old
-    assert searches[-1] == site.new["manifestSha256"]
-    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    assert set(searches) == {site.new["manifestSha256"]}
     assert w.check(site) == "idle"
     now[0] += w.DEFAULT_INTERVAL
+    if persistent:
+        assert w.check(site) == "skipped"
+        assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
+        assert not site.pending.exists()
+        for hour in range(1, 5):
+            now[0] += 3600
+            assert w.check(site) == "idle"
+        assert len(builds) == 2
+        now[0] = builds[-1] + w.DEFAULT_INTERVAL
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    blocked = False
     assert w.check(site) == "installed"
-    assert searches[-2:] == [site.old["manifestSha256"], site.new["manifestSha256"]]
-    assert len(list(site.state.glob("*.check.json"))) == 2
+    assert set(searches) == {site.new["manifestSha256"]}
+    assert len(list(site.state.glob("*.check.json"))) == len(builds) == 2 + int(persistent)
+    assert not (site.state / "probe-incident.json").exists()
+
+
+def test_blocked_persists_even_on_preliminary_probe(site, monkeypatch, capsys):
+    import ontopia_site as a
+    monkeypatch.setattr(a, "snapshot_mount", lambda cfg: None)
+    now = [1000000]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    builds, call = [], site.call
+    blocked = False
+
+    def build(*args):
+        builds.append(now[0])
+        return site.new
+
+    def adapter(op, payload=None):
+        nonlocal blocked
+        if op == "probe" and w.parse(site.pending.read_bytes())["state"] != "returning":
+            if w.parse(site.profile.read_bytes())["ontopia"] == site.new:
+                blocked = True
+            if blocked:
+                raise ValueError("discovery")
+        return call(op, payload)
+
+    monkeypatch.setattr(w, "prepare", build)
+    site.call = adapter
+    assert w.check(site) == "skipped"
+    now[0] += w.DEFAULT_INTERVAL
+    assert w.check(site) == "skipped"
+    for _ in range(4):
+        now[0] += 3600
+        assert w.check(site) == "idle"
+    assert builds == [1000000] and not site.pending.exists()
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
+    assert site.row["generation"] == 9 and site.row["state"] == "ACTIVE"
 
 
 def test_switch(site):
