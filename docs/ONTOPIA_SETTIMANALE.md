@@ -296,7 +296,11 @@ di archiviare il journal, anche per la migrazione. La stessa data di
 rinvio vale per la prova locale fallita e per `discovery_busy` prima del
 cambio. `returned.json` conserva la data `at`, l'immagine tentata e il
 binding della sorgente. Il rinvio vale per quella coppia. Le vecchie
-ricevute numeriche forniscono solo la data. Se V33 respinge il ritorno,
+ricevute numeriche forniscono solo la data. Un guasto dopo una costruzione
+(`build_and_verify`, `impact`, `plan`) aggiunge `wait`, un giorno: nessuna
+ricostruzione a ogni ora e un solo incidente per causa in
+`build-incident.json`. Un download non riuscito riprova al giro successivo.
+Se V33 respinge il ritorno,
 il controllo si chiude con `skipped` e il journal resta aperto per il
 giro orario successivo. Solo dopo la verifica della sorgente si archivia
 `<id>.returned`.

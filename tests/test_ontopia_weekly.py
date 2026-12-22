@@ -291,6 +291,39 @@ def test_rejected_builder_waits_until_due_or_next_release(same_commit, monkeypat
     assert w.parse(Path("builder.json").read_bytes())["image"] == ("sha256:" + "e"*64 if next_release else IMAGE)
 
 
+@pytest.mark.parametrize("failure", ["builder_pin", "download_failed", "impact", "plan"])
+@pytest.mark.parametrize("due", [False, True])
+def test_persistent_build_failure_retries_daily(same_commit, monkeypatch, capsys, failure, due):
+    site = same_commit
+    now, builds = [1000000], []
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    Path("new/label-sources").mkdir()
+    Path("new/label-sources/a.ttl").write_bytes(b"new")
+    w.atomic(Path("builder.json"), w.encode(dict(image="sha256:" + "d"*64, binding=site.old)))
+    w.atomic(Path("success.json"), w.encode(now[0] - (w.DEFAULT_INTERVAL if due else 3600)))
+    prepare, call = w.prepare, site.call
+    def build(cfg, commit):
+        builds.append(now[0])
+        if failure in ("builder_pin", "download_failed"):
+            raise ValueError(failure)
+        return prepare(cfg, commit)
+    monkeypatch.setattr(w, "prepare", build)
+    if failure == "impact":
+        monkeypatch.setattr(w, "impact", lambda *_: w.require(False, "impact"))
+    if failure == "plan":
+        site.call = lambda op, payload=None: dict(configurationDigest="bad") if op == "calculate" else call(op, payload)
+    for _ in range(26):
+        w.check(site)
+        assert not site.pending.exists()
+        now[0] += 3600
+    if failure == "download_failed":
+        assert len(builds) == 26
+    else:
+        assert builds == [1000000, 1000000 + w.BUILD_RETRY]
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT") == 1
+    assert site.row["generation"] == 7 and "stop" not in site.events
+
+
 @pytest.mark.parametrize("when", ["forward", "return"])
 @pytest.mark.parametrize("interruption", [None, "restarting", "regated"])
 @pytest.mark.parametrize("orphan", [False, True])

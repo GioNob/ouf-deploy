@@ -175,7 +175,11 @@ def prepare(cfg, commit):
             require(run(["git", "-C", checkout, "rev-parse", "HEAD"], 10).decode().strip() == commit,
                     "head_moved")
             return checkout
-        checkout = retry(download)
+        try:
+            checkout = retry(download)
+        except Exception as error:
+            # Nothing was built yet: the next hourly tick may try again.
+            raise ValueError("download_failed") from error
         # The JRE image lacks Git. Expose only its executable and the read-only checkout.
         output = Path(work) / "output"
         output.mkdir()
@@ -259,6 +263,11 @@ TRANSITIONS = {
     "regated": {"restarting", "returning"},
     "restored": set(),
 }
+
+
+# A failure in these phases has already paid for a build. Retry it once a day.
+BUILT = ("build_and_verify", "impact", "plan")
+BUILD_RETRY = 86400
 
 
 class ReturnDeferred(Exception):
@@ -604,8 +613,11 @@ END $quiet$;
                 require(all((tree / key).exists() for key in DIRECT), "binding_missing")
         atomic(marker, encode(dict(cid=doc["Id"], binding=binding)))
 
-    def defer_update(self, image, binding):
-        atomic(self.state / "returned.json", encode(dict(at=int(time.time()), image=image, binding=binding)))
+    def defer_update(self, image, binding, wait=None):
+        note = dict(at=int(time.time()), image=image, binding=binding)
+        if wait:
+            note["wait"] = wait
+        atomic(self.state / "returned.json", encode(note))
 
     def built_by(self, image, binding):
         return self.builder.exists() and parse(self.builder.read_bytes()) == dict(image=image, binding=binding)
@@ -744,7 +756,7 @@ def within_interval(site, interval):
     if type(attempt) is int:
         attempt = dict(at=attempt)
     now = time.time()
-    waiting = attempt is not None and now < attempt["at"] + interval
+    waiting = attempt is not None and now < attempt["at"] + min(interval, attempt.get("wait", interval))
     if not waiting and (last is None or now >= last + interval):
         return False
     image = runtime(site.cfg)[1].split()[-1]
@@ -800,6 +812,10 @@ def check(site):
             raise SystemExit(75) from None
         if site.phase == "verify_source" or str(error) == "discovery_busy":
             site.defer_update(site.cfg["runtimeIdentity"].split()[-1], parse(site.profile.read_bytes())["ontopia"])
+        elif site.phase in BUILT and str(error) != "download_failed":
+            # Never rebuild at every tick, but do not leave a new release without its copy for a week.
+            site.defer_update(site.cfg["runtimeIdentity"].split()[-1], parse(site.profile.read_bytes())["ontopia"],
+                              BUILD_RETRY)
         outcome = "skipped"
     return finish_check(site, parse(current.read_bytes()), outcome)
 
@@ -811,7 +827,7 @@ def finish_check(site, proof, outcome):
     atomic(current, encode(proof))
     if outcome in ("installed", "unchanged"):
         atomic(state / "success.json", encode(proof["finishedAt"]))
-        for cause in ("source", "busy", "probe"):
+        for cause in ("source", "busy", "probe", "build"):
             (state / (cause + "-incident.json")).unlink(missing_ok=True)
     os.replace(current, state / (proof["id"] + ".check.json"))
     sync_dir(state)
@@ -835,6 +851,8 @@ def incident(site, error):
         name = "probe-incident.json"
     elif site.phase == "verify_source":
         name = "source-incident.json"
+    elif site.phase in BUILT:
+        name = "build-incident.json"
     else:
         name = None
     if name:
