@@ -98,12 +98,16 @@ def pubblica(stato, voci=None):
     misure, inizio = {"stato": stato, "lotti": []}, time.monotonic()
     elenco, scartati, bozze, pronte = list(termini(stato) if voci is None else voci), {}, [], []
 
+    mirror = []
+
     def scarta(motivo, iri):
         scartati.setdefault(motivo, []).append(iri)
 
     for voce, (codice, corpo) in zip(elenco, a_gruppi(chi, elenco, lambda v: chi.invia(API + "/artifacts", v))):
         if codice in (200, 201):
             bozze.append((voce["semanticId"], corpo["revisionId"]))
+        elif codice == 409 and cerca(corpo, "code") == "SEMANTIC_MIRROR_ADOPTION_REQUIRED":
+            mirror.append(voce)
         else:
             scarta(f"proposta {codice} {cerca(corpo, 'code') or str(corpo)[:120]}", voce["semanticId"])
     misure["proposti"], misure["secondiProposte"] = len(elenco), round(time.monotonic() - inizio, 1)
@@ -140,6 +144,15 @@ def pubblica(stato, voci=None):
             insieme, riusciti = esito["publicationSetId"], riusciti + 1
         misure["lotti"].append({"termini": riusciti - prima, "secondi": round(time.monotonic() - adesso, 1)})
         print(f"lotto {len(misure['lotti'])}: {misure['lotti'][-1]}", flush=True)
+    if mirror:
+        from adotta import adotta
+        for voce in mirror:
+            etichette = voce["labels"]
+            testo = etichette.get("it") or etichette.get("en") or voce["localName"]
+            insieme = adotta("-", voce["semanticId"], testo, voce["artifactType"], iniziale=True)
+            riusciti += 1
+        misure["adottati"] = len(mirror)
+        misure["validati"] += len(mirror)
     misure.update(publicationSetId=insieme, secondiTotali=round(time.monotonic() - inizio, 1),
                   pubblicati=riusciti,
                   scartati={k: {"quanti": len(v), "esempi": v[:3]} for k, v in sorted(scartati.items())})

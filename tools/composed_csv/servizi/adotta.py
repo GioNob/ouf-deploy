@@ -20,13 +20,22 @@ SITO = [("-", CLASSE_DEL_SITO, "punto di interesse", "CLASS"), *((CLASSE_DEL_SIT
     ("CLV/fullAddress", "indirizzo completo"), ("CLV/lat", "latitudine"), ("CLV/long", "longitudine"),
     ("CLV/hasIdentifier", "ha identificativo"))),
     ("-", ONTOPIA + "POI/POIofficialName", "nome ufficiale", "PROPERTY")]  # senza dominio: cercata per la classe non si trova
-mcp = Mcp(Persona("titolare"))
+
+
+_mcp, _preso = None, 0
+
+
+def client():
+    global _mcp, _preso
+    if _mcp is None or time.monotonic() - _preso > 120:
+        _mcp, _preso = Mcp(Persona("titolare")), time.monotonic()
+    return _mcp
 
 
 def chiama(nome, argomenti, ripeti=4):
     """Si ripete, con la stessa chiave, solo una chiamata non riuscita; i comandi portano la chiave con sé."""
     for resto in range(ripeti, 0, -1):
-        bene, corpo = mcp.chiama(nome, argomenti)
+        bene, corpo = client().chiama(nome, argomenti)
         if bene:
             return corpo
         if resto > 1:  # MCP ammette un numero di chiamate al minuto, e meno se sono uguali fra loro
@@ -53,9 +62,9 @@ def nel_catalogo(iri, tipo):
                for k, e in corpo.items() if k != "next" and isinstance(e, list) for v in e if isinstance(v, dict))
 
 
-def adotta(classe, iri, testo, tipo="PROPERTY"):
+def adotta(classe, iri, testo, tipo="PROPERTY", *, iniziale=False):
     inizio = time.monotonic()
-    if nel_catalogo(iri, tipo):
+    if not iniziale and nel_catalogo(iri, tipo):
         print("già nel catalogo:", iri, flush=True)
         return
     corpo = chiama("semantic.discovery.request", {
@@ -67,7 +76,10 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
             break
         time.sleep(5)
         corpo = chiama("semantic.discovery.status", {"requestId": richiesta})
-    candidata = trova(chiama("semantic.discovery.candidates", {"requestId": richiesta}), "canonical_uri", iri)
+    if corpo.get("state") != "SUCCEEDED":
+        raise SystemExit(f"scoperta {iri}: {corpo.get('state')}")
+    risultati = chiama("semantic.discovery.candidates", {"requestId": richiesta})
+    candidata = trova(risultati, "canonical_uri", iri) or trova(risultati, "canonicalUri", iri)
     if not candidata:
         raise SystemExit(f"FAIL la scoperta ({corpo.get('state')}) non propone {iri}")
     bozza = chiama("semantic.discovery.adopt", {"requestId": richiesta, "commandKey": str(uuid.uuid4()),
@@ -87,6 +99,8 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
     codice, esito = revisore.invia(base + "/publish", {"approvalDecisionId": scheda["decisionId"], "contentHash": impronta})
     if codice != 200:
         raise SystemExit(f"FAIL pubblicazione: {codice} {str(esito)[:600]}")
+    if iniziale:  # Il banco configura e verifica il rilascio dopo l'ultima pubblicazione.
+        return esito["publicationSetId"]
     limite = time.monotonic() + 120
     while not nel_catalogo(iri, tipo):
         if time.monotonic() > limite:
@@ -95,5 +109,6 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
     print(f"PASS adottato e ritrovato in {time.monotonic() - inizio:.0f} s: {iri}", flush=True)
 
 
-for voce in SITO if sys.argv[1:] == ["sito"] else [sys.argv[1:]]:
-    adotta(*voce)
+if __name__ == "__main__":
+    for voce in SITO if sys.argv[1:] == ["sito"] else [sys.argv[1:]]:
+        adotta(*voce)

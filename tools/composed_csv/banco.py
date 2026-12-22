@@ -79,12 +79,16 @@ def sonda(banco: Banco, servizi) -> dict:
     return json.loads(esito.stdout)
 
 
-def attendi(banco: Banco, servizi, secondi: int) -> None:
+def attendi(banco: Banco, servizi, secondi: int, *, primo_catalogo=False) -> None:
     scadenza, stato = time.monotonic() + secondi, {}
     while time.monotonic() < scadenza:
         stato = sonda(banco, servizi)
         if all(v == "pronto" for v in stato.values()):
             print("pronti:", ", ".join(stato), flush=True)
+            return
+        if primo_catalogo and stato and all(v == "pronto" or (
+                s in {"semantic", "semantic-tls", "m8"} and v == "HTTP 503") for s, v in stato.items()):
+            print("readiness rinviata al primo catalogo:", stato, flush=True)
             return
         caduti = compose(banco, "ps", "-a", "--status", "exited", "--format", "{{.Service}}", *servizi,
                          capture_output=True).stdout.split()
@@ -111,12 +115,14 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
         compose(banco, "--progress", "quiet", "rm", "-sf", "iam", "keycloak", "pg-iam")
     if compose(banco, "--progress", "quiet", "run", "--rm", "custodia").returncode:
         raise SystemExit("custodia del materiale non riuscita")
+    scelto = banco.generati / "semantic/pubblicato.json"
+    primo = proposte and banco.parametri.get("riprese") and not scelto.exists()
     for indice, gruppo in enumerate(GRUPPI):
         # I moduli rinascono sempre: leggono la configurazione appena generata. I dati restano nei volumi.
         opzioni = ["--no-deps", "--force-recreate"] if indice else ["--quiet-pull"]
         if compose(banco, "--progress", "quiet", "up", "-d", *opzioni, *gruppo).returncode:
             raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
-        attendi(banco, gruppo, 300)
+        attendi(banco, gruppo, 300, primo_catalogo=primo)
         if indice == 0 and banco.parametri.get("riprese"):
             compose(banco, "up", "-d", "--no-deps", "fornitore", check=True)
         if indice == 0:
@@ -128,10 +134,10 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
             raise SystemExit("migrazione di MCP fallita")
     if proposte:
         _passo(banco, "/servizi/prova.py", "proposte")
-        scelto = banco.generati / "semantic/pubblicato.json"
-        if banco.parametri.get("riprese") and not scelto.exists():
+        if primo:
             # Solo installazione iniziale. La prova a caldo non passa dal cambio di frame.
             _primo_insieme(banco, "sito", scelto, {"epoch": 1})
+            attendi(banco, ("semantic", "semantic-tls", "m8"), 300)
 
 
 def _riavvia(banco: Banco, modulo: str) -> None:
