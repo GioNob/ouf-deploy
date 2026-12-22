@@ -486,7 +486,7 @@ def main() -> None:
     comando = comandi.add_parser("spegni", help="ferma i contenitori del banco")
     comando.add_argument("--tutto", action="store_true", help="elimina anche volumi, chiavi e configurazioni")
     comando = comandi.add_parser("umano", help="apre chatbot e browser dedicati per una persona vera")
-    comando.add_argument("--cancella", action="store_true", help="elimina tutto: servizi, dati caricati, browser e chatbot dedicati")
+    comando.add_argument("--cancella", action="store_true", help="elimina browser e chatbot dedicati; servizi e dati caricati restano (si eliminano con spegni --tutto)")
     comando = comandi.add_parser("prova", help="esegue una prova dentro la rete del banco")
     comando.add_argument("argomenti", nargs=argparse.REMAINDER)
     comando = comandi.add_parser("giro", help="driver del task 113 su un CSV, con sessioni appena aperte")
@@ -543,7 +543,6 @@ def main() -> None:
         spegni(banco, argomenti.tutto)
     elif argomenti.comando == "umano" and argomenti.cancella:
         umano.pulisci(banco)
-        spegni(banco, True)
     elif argomenti.comando == "umano":
         # m8 ritira la prontezza per qualche secondo ogni 30 (voce 107): una sola sonda non basta.
         for _ in range(12):
