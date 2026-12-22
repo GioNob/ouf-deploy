@@ -282,7 +282,8 @@ def d115_sources(base):
 def semantic_t2_delivery(base, additions, *, release=False):
     """Render a closed delivery over the sealed D-115 variant."""
     variant = runpy.run_path(str(ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
-    sources = OverlaySources(base, variant(d115_sources(base), release=release) | additions)
+    combined = release and b'def quota_pair_origin(' in additions['tools/semantic_provider_r3/semantic_t2.py']
+    sources = OverlaySources(base, variant(d115_sources(base), release=release, combined=combined) | additions)
     entry = 'scripts/semantic-t2-r3-book.py'
     names = ('r3-operate.sh', 'r3-issue-v40.sh', 'r3-upgrade-v40.sh')
     texts = {name: (RUNBOOK_DIR / name).read_text(encoding='utf-8') for name in names}
@@ -313,7 +314,7 @@ def semantic_t2_books(base):
     return books, delivery
 
 
-def quota_books(base):
+def quota_books(base, origin=42):
     """Render the D-107 books and their closed delivery from reviewed LF blobs."""
     sources = OverlaySources(base, d115_sources(base))
     roots = {
@@ -335,19 +336,22 @@ def quota_books(base):
     delivery = {name: sources.read(name) for name in files}
     sums = ''.join(f'{digest}  {name}\n' for name, digest in files.items()).encode('ascii')
     delivery['SHA256SUMS'] = sums
-    books = quota_wrappers(sources.read(shell), base.revision, sums)
+    books = quota_wrappers(sources.read(shell), base.revision, sums, origin)
     return books, delivery
 
 
-def quota_wrappers(shell, revision, sums):
+def quota_wrappers(shell, revision, sums, origin=42):
     template = shell.decode('utf-8')
     marker = 'set -euo pipefail\n'
     if template.count(marker) != 1:
         raise ValueError('D-107 book template drift')
     books = {}
-    for sequence in (43, 44):
+    if type(origin) is not int or not 0 < origin <= 254:
+        raise ValueError('D-107 pair outside chain')
+    for sequence in (origin + 1, origin + 2):
         for operation in ('issue', 'upgrade'):
             body = template.replace(marker, marker +
+                '# shellcheck disable=SC2034  # provenance pin read by the A2 installer\n'
                 f'C={revision}\n'
                 f'OUF_R3_QUOTA_MANIFEST_SHA256={sha256(sums).hexdigest()}\n'
                 f'set -- {operation} {sequence} "$@"\n', 1)
@@ -368,7 +372,8 @@ def main():
     parser.add_argument("commit", help="full reviewed source commit SHA")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--semantic-t2', action='store_true', help='render the historical Semantic T2 books')
-    modes.add_argument('--quota', action='store_true', help='render the four D-107 books for 43/44')
+    modes.add_argument('--quota', action='store_true', help='render the four D-107 books')
+    parser.add_argument('--origin', type=int, default=42)
     parser.add_argument('--books', type=Path, help='new directory for the rendered books and pins')
     parser.add_argument('--delivery', type=Path, help='new directory for the controller closure')
     args = parser.parse_args()
@@ -384,15 +389,15 @@ def main():
                 or books_dir.exists() or delivery_dir.exists()):
             parser.error('book and delivery directories must be new and separate')
         with git_sources(args.commit) as sources:
-            books, delivery = quota_books(sources)
+            books, delivery = quota_books(sources, args.origin)
         pins = {}
         for name, raw in books.items():
-            operation, sequence = re.fullmatch(r'r3-(issue|upgrade)-v(43|44)\.sh', name).groups()
+            operation, sequence = re.fullmatch(r'r3-(issue|upgrade)-v([1-9][0-9]*)\.sh', name).groups()
             digest = sha256(raw).hexdigest()
             pins[f'{operation}-{sequence}'] = {'sourceCommit': args.commit, 'sha256': digest}
             print(f'{digest}  {name}')
         write_delivery(args.delivery, delivery)
-        write_delivery(args.books, books | {'r3-runbook-pins-v43-v44-quota.json':
+        write_delivery(args.books, books | {f'r3-runbook-pins-v{args.origin+1}-v{args.origin+2}-quota.json':
             (json.dumps(pins, sort_keys=True, indent=2) + '\n').encode('ascii')})
         return
     if args.semantic_t2:

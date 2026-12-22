@@ -1221,6 +1221,34 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
     return index, raw_base, settings
 
 
+def legacy_quota_heads(last):
+    return {last - 1, last}
+
+
+def check_quota_reservation(base, check):
+    releases = base.get("releases", {})
+    for origin, release in releases.items():
+        if "quotaPair" in release:
+            check(str(int(origin) + 1) not in releases, "R3_QUOTA_RETURN_RESERVED")
+
+
+def quota_pair(books, origin, site, check):
+    if "quotaPair" not in books:
+        return
+    pair = books["quotaPair"]
+    code = "R3_QUOTA_PAIR_DRIFT"
+    check(books.get("rowRoles") == STEP_B and "imageChange" in site["rowModel"]
+          and type(pair) is dict and pair.keys() == {"origin", "headSha256", "source", "target", "window"}
+          and type(pair["origin"]) is int and pair["origin"] == origin
+          and pair["headSha256"] == site["baseAuthorization"]["sha256"]
+          and pair["source"] != pair["target"], code)
+    for side in ("source", "target"):
+        rate = pair[side]
+        check(type(rate) is dict and rate.keys() == {"count", "timeWindowSeconds"}
+              and all(type(rate[k]) is int and 0 < rate[k] <= cap
+                      for k, cap in (("count", 1000), ("timeWindowSeconds", 3600))), code)
+
+
 def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, root, existing):
     wait = cfg.get("r3RenewalWaitSeconds", 15)
     check(type(wait) is int and 1 <= wait <= 60, "R3_RENEWAL_WAIT_PROFILE")
@@ -1259,18 +1287,22 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
 
     reserved = ({41, 42} if legacy_last == 42 else {41}) if "books" in base else set()
     if quota_window:
-        reserved.update((43, 44))
+        reserved.update(legacy_quota_heads(legacy_last))
+    check_quota_reservation(base, check)
     release_images = {}
     release_versions = set()
     for origin, books in releases.items():
         check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
               and isinstance(books, dict)
               and ("retiredPins" in books) == (books.get("rowRoles") == STEP_B)
-              and set(books) - {"rowModelReplacement", "rowRoles", "retiredPins"} == {"site", "python", "delivery", "d042", "volatileSource"},
+              and set(books) - {"rowModelReplacement", "rowRoles", "retiredPins", "quotaPair"} == {"site", "python", "delivery", "d042", "volatileSource"},
               "SEMANTIC_T2_RELEASE_PROFILE")
         for name in ("site", "python", "d042"):
             book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
         site = json.loads(Path(books["site"]["path"]).read_bytes(), object_pairs_hook=unique)
+        quota_pair(books, int(origin), site, check)
+        if "quotaPair" in books:
+            book_file(books["quotaPair"]["window"], "R3_QUOTA_WINDOW_DRIFT")
         row_site = int(origin) in row_steps
         check(("rowModelReplacement" in books) == (books.get("rowRoles") == STEP_A)
               and (row_site or int(origin) not in LEGACY_EXCLUDED), ROW_DRIFT)

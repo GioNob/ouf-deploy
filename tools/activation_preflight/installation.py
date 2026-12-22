@@ -125,7 +125,7 @@ def issuance_heads(base, semantic_t2, quota, releases=None, legacy_return=False)
             heads.add(42)
         if quota:
             heads.update((43, 44))
-        for origin in releases:
+        for origin in checked_quota_origins(releases):
             require(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= 254)
             require(not quota or int(origin) >= 44)
             heads.update((int(origin) + 1, int(origin) + 2))
@@ -137,3 +137,10 @@ def issuance_heads(base, semantic_t2, quota, releases=None, legacy_return=False)
     if semantic_t2 and max(base) == 43:
         return expected - {42, 43}
     return expected
+
+
+def checked_quota_origins(releases):
+    for origin, books in releases.items():
+        if isinstance(books, dict) and "quotaPair" in books:
+            require(str(books["quotaPair"]["origin"]) == origin and str(int(origin) + 1) not in releases)
+    return releases

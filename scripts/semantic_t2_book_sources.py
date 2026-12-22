@@ -8,7 +8,7 @@ def replace(raw, old, new):
     return raw.replace(old, new)
 
 
-def variant(sources, *, release=False):
+def variant(sources, *, release=False, combined=False):
     result = dict(sources)
     compose = 'tools/semantic_provider_r3/compose.py'
     issuer = 'scripts/issue-semantic-provider-operation-authorization.py'
@@ -76,6 +76,25 @@ def variant(sources, *, release=False):
     for path, changes in edits.items():
         for old, new in changes:
             result[path] = replace(result[path], old, new)
+    if combined:
+        # A combined release runs both guards, including the detached B1
+        # verification and the operation locks on outgoing and incoming CIDs.
+        for path, condition in ((issuer, ' and not transitioning and not adapter_change'),
+                                (issuer, ' and not transitioning'), (upgrade, ' and not adapter_change'),
+                                (upgrade, '')):
+            guard = '    if C.QUOTA_INPUT in files' + condition
+            result[path] = replace(result[path], guard + ' and not semantic_change:', guard + ':')
+        # Read back under the D-107 fence after releasing the upgrade CID locks.
+        result[upgrade] = replace(result[upgrade],
+            '        finish_upgrade(args, proposal, composed, report)\n\n\ndef finish_upgrade',
+            '        finish_upgrade(args, proposal, composed, report)\n'
+            "    if T2.INPUT in proposal and 'quotaOperationLocks' in proposal:\n"
+            '        T2.quota_readback(args, proposal, composed)\n'
+            '        I.write_once(output / "result.json", canonical(report), report)\n\n\ndef finish_upgrade')
+        result[upgrade] = replace(result[upgrade],
+            '    I.write_once(output / receipt, canonical(report), report)',
+            "    if T2.INPUT not in proposal or 'quotaOperationLocks' not in proposal:\n"
+            '        I.write_once(output / receipt, canonical(report), report)')
     if release:
         # Share the pinned D-115 upgrade checks with historical adoption. Keep
         # live Docker and registry checks in the upgrade controller.

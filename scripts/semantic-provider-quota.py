@@ -27,7 +27,7 @@ def arguments(argv=None):
             command.add_argument('--window', required=True)
             command.add_argument('--window-sha256', required=True)
         if name in ('plan', 'stage', *PREPARATION_ACTIONS, 'activate', 'verify-return'):
-            command.add_argument('--r3-version', type=int, required=True)
+            M.version_arguments(command, name)
             command.add_argument('--adapter-cid', required=True)
             command.add_argument('--southbound-cid', required=True)
             for key in RUNTIME_PINS:

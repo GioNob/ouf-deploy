@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
     LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_preparation_delivery,
-    verify_row_transition)
+    quota_pair, verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -333,6 +333,55 @@ def forward_emission(native, reader, path, install, site, site_sha256, base, *, 
     return selected['selectedCid'], profile, C.A.validate(raw)
 
 
+def quota_rates(pair, plan):
+    C.require(plan['window'] == pair['window'] and plan['initial']['quota'] == pair['target']
+              and len(plan['routes']) == 2 and {r['method'] for r in plan['routes']} == {'GET', 'POST'}
+              and all(r['quota'] == pair['source'] for r in plan['routes']), 'R3_D107_SELECTION_DRIFT')
+
+
+def quota_inputs(pair, custody, direction, reader, index, base, selection):
+    """Freeze the operator's stopped D-107 candidate into this same issuance."""
+    from tools.semantic_provider_routes import quota_release as Q
+    code = 'R3_D107_SELECTION_DRIFT'
+    native = I.native_switch()
+    path = custody / f'quota-{direction}.json'
+    C.require(os.path.lexists(path), 'R3_D107_ACCEPTANCE_PENDING')
+    raw = native.custody(path, 0o600)[0]
+    bundle = C.document(reader.read(path, C.sha(raw)))
+    files = bundle['files']
+    C.require(bundle.keys() == index.keys() and bundle['schema'] == index['schema']
+              and set(files) == (C.DATA_INPUTS_V25 - {'semanticProfile'}) | {C.QUOTA_INPUT}
+              and set(bundle['sources']) == C.SOURCE_INPUTS_V25
+              and all(bundle['sources'][k] == pin for k, pin in index['sources'].items())
+              and all(files[k] == index['files'][k] for k in ('settings', 'coordinator'))
+              and files[C.QUOTA_INPUT]['path'] == str(Q.ROOT / 'migration.json'), code)
+    migration = reader.bound(files[C.QUOTA_INPUT])
+    receipt = C.document(migration)
+    plan = receipt['plan']
+    quota_rates(pair, plan)
+    if direction == 'forward':
+        b1 = Q.ROOT / 'b1' / 'result.json'
+        evidence = {k: reader.bound(pin) for k, pin in files.items()
+                    if k in ('acceptance', C.QUOTA_INPUT) or k.startswith('southbound/')}
+        quota_forward(reader, evidence, receipt, base, binding(b1, native.custody(b1, 0o600)[0]))
+        acceptance = C.document(evidence['acceptance'])
+        prior = C.document(reader.bound(index['files']['acceptance']))
+        C.require(acceptance['generation'] == prior['generation'] + 1, code)
+        selection['quotaPair'] = {'migrationSha256': C.sha(migration),
+                                  'southbound': acceptance['roles']['southbound']['containerId'],
+                                  'acceptanceSha256': files['acceptance']['sha256']}
+    else:
+        directory = custody / f"semantic-t2-{base['sequence'] + 1}"
+        metadata = C.document(native.custody(directory / 'metadata.json', 0o600)[0])
+        forward = C.document(reader.read(directory / 'inputs.json', metadata['inputsSha256']))
+        chosen = T2.selection(reader.bound(forward['files'][T2.INPUT]), C.document)
+        C.require(chosen['base'] == base and chosen['quotaPair']['migrationSha256'] == C.sha(migration)
+                  and files['acceptance'] == index['files']['acceptance'], code)
+        selection['quotaPair'] = chosen['quotaPair']
+    index['sources'] = bundle['sources']
+    index['files'].update(files)
+
+
 def freeze_release(args, site, custody, reader, index, base, settings):
     model = site.get('rowModel')
     if args.operation == 'prepare' and model and model['roles'] == STEP_B:
@@ -412,6 +461,8 @@ def freeze_release(args, site, custody, reader, index, base, settings):
                          direction=direction, role=model['roles'][direction])
         if allocation is not None:
             selection['allocationSha256'] = allocation
+    if getattr(args, 'quota', None):
+        quota_inputs(args.quota, custody, direction, reader, index, base, selection)
     T2.selection(C.canonical(selection), C.document)
     owner = C.document(reader.bound(fields['coordinator']))
     journal, _ = native.custody(owner['journalFile'], 0o600)
@@ -468,6 +519,12 @@ def command(args):
         raw_base = reader.bound(site['baseAuthorization'])
         settings = C.document(reader.bound(index['files']['settings']))
     base = C.A.validate(raw_base)
+    args.quota = None
+    if 'OUF_R3_T2_QUOTA' in os.environ:
+        args.quota = C.document(os.environ['OUF_R3_T2_QUOTA'].encode('ascii'))
+        quota_pair({'quotaPair': args.quota, 'rowRoles': site['rowModel']['roles']},
+                   base['sequence'], site, C.require)
+        reader.bound(args.quota['window'])
     install = Path(settings['installRoot'])
     origin = base['sequence']
     if not extra:
@@ -520,6 +577,7 @@ def command(args):
         if extra:
             selection = T2.selection(reader.bound(C.document(raw)['files'][T2.INPUT]), C.document)
             check_selection(site, args.site_sha256, selection)
+            C.require(('quotaPair' in selection) == bool(args.quota), SITE_DRIFT)
             C.require(selection['base'] == base and selection['sequence'] == args.sequence, SITE_DRIFT)
         if args.sequence == pair[1] and not first_plan:
             _, profile, previous = forward_emission(native, reader, home / f'semantic-t2-{pair[0]}',
@@ -532,6 +590,8 @@ def command(args):
     common = [*pinned('inputs', binding(path, raw)),
               *options(install_root=install, issued_at=stored['issuedAt'], output_directory=work / args.operation),
               '--table-name', *(f"{r}={base['roles'][r]['tableName']}" for r in C.ROLES)]
+    if args.quota:
+        common.extend(pinned('window', args.quota['window']))
     if args.operation == 'issue':
         authority = C.document(reader.bound(site['authorityProfile']))
         specific = ['--supersede', *pinned('authority_profile', site['authorityProfile']),

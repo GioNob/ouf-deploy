@@ -233,9 +233,9 @@ def inspect(profile, *, initial=False):
         check(isinstance(books, dict) and set(books) == {"python", "delivery"}, "R3_QUOTA_BOOKS")
         book_file(books["python"], "R3_QUOTA_PYTHON_BINDING")
         manifests["quota"] = delivery_pin(books, "R3_QUOTA_BOOK_DELIVERY")
-        families.update({43: "quota", 44: "quota"})
+        families.update(dict.fromkeys(helper.legacy_quota_heads(legacy_last), "quota"))
     issue_end = 42 if "semanticT2Base" in cfg and legacy_last >= 43 else legacy_last + 1
-    issue_versions = release_versions | set(range(28, issue_end)) | ({43, 44} if quota_window else set())
+    issue_versions = release_versions | set(range(28, issue_end)) | (helper.legacy_quota_heads(legacy_last) if quota_window else set())
     expected = {f"{op}-{version}" for op in ops for version in (issue_versions if op in ("issue", "upgrade") else range(27, last + 1))}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
     for role in sorted(roles):

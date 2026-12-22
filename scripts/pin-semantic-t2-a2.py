@@ -70,8 +70,19 @@ def release_delivery(repo, revision, origin, generator, sources):
     checked = ("scripts/gen_r3_runbook_delivery.py", "scripts/stage-r3-v40-adapter-controllers.py",
                "scripts/semantic_t2_book_sources.py", template, "ops/vps/r3-operate.sh",
                "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh")
+    # Historical sealed releases are reproduced by the reviewed local
+    # renderer in legacy mode. Never execute renderer code from a payload.
+    legacy = b'def quota_pair_origin(' not in sources.read("tools/semantic_provider_r3/semantic_t2.py")
+    # LF source hashes of the two historical renderers, independent of site pins.
+    historical = {
+        "scripts/gen_r3_runbook_delivery.py": "8a4adae6c23072d117b2add8c06d2239ddb0fefc69b0a2a551f4403c0c27e0f2",
+        "scripts/semantic_t2_book_sources.py": "7ac654f2865570e0ffb656ed95aeb585f470853f0dcbb8b8eac21a1238cd5fc7",
+    }
     for path in checked:
-        if (repo / path).read_bytes().replace(b"\r\n", b"\n") != sources.read(path):
+        pinned = sources.read(path)
+        if legacy and path in historical and hashlib.sha256(pinned).hexdigest() == historical[path]:
+            continue
+        if (repo / path).read_bytes().replace(b"\r\n", b"\n") != pinned:
             raise Held("SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
     delivery = generator["semantic_t2_delivery"](
         sources, {path: sources.read(path) for path in generator["HISTORICAL_T2"]}, release=True)
@@ -151,6 +162,9 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     if release:
         roles = release_roles(origin)
         required_books = RELEASE_BOOKS | ({"rowRoles"} if step else set())
+        if isinstance(release_books, dict) and "quotaPair" in release_books:
+            check(activating, rules["ROW_DRIFT"])
+            required_books = required_books | {"quotaPair"}
         if retire_return is not None:
             key = f"retiredReturn{origin + 1}"
             retired_roles = {f"{op}-{origin + 1}" for op in ("issue", "upgrade")}
@@ -204,6 +218,7 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         check(hashlib.sha256(raw).hexdigest() == binding["sha256"], "SEMANTIC_ROW_MODEL_DRIFT")
         site = json.loads(raw, object_pairs_hook=rules["unique"])
         rules["row_commitment"](site.get("rowModel"), check)
+        rules["quota_pair"](release_books, origin, site, check)
         check(site["rowModel"]["origin"] == origin and site["rowModel"]["roles"] == step, rules["ROW_DRIFT"])
         def safe(path):
             check(path.is_absolute() and path.resolve(strict=True) == path, rules["HISTORY"])

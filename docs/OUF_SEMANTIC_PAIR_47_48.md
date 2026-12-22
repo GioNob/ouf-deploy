@@ -71,7 +71,64 @@ Il renderer è quello di `scripts/pin-semantic-t2-a2.py`. I quattro
 rimane nullo fino al commit dei libri. `manifestSha256` copre
 `delivery/SHA256SUMS`. Nessun profilo A2 è emesso.
 
-## 3. Ordine dopo la preparazione
+## 3. Composizione con la quota D-107 (D-172)
+
+La 46 ? la testa OPERATE di partenza. La 47 seleziona insieme Semantic
+#92, configurazione 111 e il nuovo southbound con quota 200 richieste
+in 60 secondi per ciascuna rotta. La 48 riprende dalla 46 i CID di
+Semantic e southbound, l'acceptance e le rotte con limite 20/60.
+L'adapter rimane lo stesso. La dichiarazione del suo peer segue CID e
+hash OCI del southbound. Il database conserva la coda fino a V38.
+
+Usare i quattro libri T2 generati dalla revisione che include la composizione.
+Il parametro privato `quotaPair` appartiene alla voce di `--release-books`
+di B. La modalit? autonoma `--quota` rimane per le consegne storiche.
+Non installare due famiglie sulle stesse revisioni. L'installazione richiede
+il ritiro documentato del precedente ritorno e riserva anche N+2.
+
+| Campo di `quotaPair` | Vincolo |
+|---|---|
+| `origin` e `headSha256` | N e hash dei byte di `baseAuthorization`, verificati contro la catena |
+| `source` e `target` | Oggetti con `count` e `timeWindowSeconds`. Verificare entrambe le rotte originarie e il profilo iniziale |
+| `window` | Binding privato `path`, `sha256` della finestra D-107 verificata dai controller |
+
+La preparazione D-107 riceve `--r3-version` dalla testa e
+`--predecessor-recipe-revision` dalla ricevuta B1 conservata.
+La verifica risale ai ruoli D-115 tramite i digest `supersedes`.
+Il piano conserva il lease e gli hash delle epoche osservate a fermo.
+Il cambio di generazione del lease resta fuori da questa coppia.
+Con boot g3 legato alla testa occorre la procedura di rebind.
+
+### Passaggi del kit privato ancora da predisporre
+
+1. Nel solo fermo A2 preparare il piano D-107, il candidato fermo,
+   i mount dati in sola lettura e stato scrivibile, le prove A2 e D-042,
+   le ricette B1 e l'acceptance firmata. Conservare file, CID e ricette
+   della 46. Il kit deve fornire nella custody del sito gli indici privati
+   `quota-forward.json` e `quota-return.json` in formato
+   `ouf.semantic-provider-r3-inputs.v1`, mode 0600. Ciascuno lega
+   `SOURCE_INPUTS_V25`, `DATA_INPUTS_V25` senza `semanticProfile` e
+   `quotaMigration`. Il libro congela il profilo osservato, lo snapshot
+   della testa e il journal corrente. Il ritorno usa il binding di
+   acceptance originale e la stessa ricevuta di migrazione.
+2. Sotto il lock A2 la sequenza registra `QUIESCED`,
+   `RENEWING_ACCEPTANCE` (al ritorno `RESTORING_ACCEPTANCE`),
+   `ACCEPTED`, `SIGNED`, `SWITCHED`, `OPENING`, `OPERATE`.
+   Senza indice restare al gate. Riprendere dopo verifica con un nuovo
+   run. Il libro verifica firma B1 e finestra, l'upgrade rilegge mount
+   e testa con il fence D-107 prima dell'unica riapertura.
+3. In urgenza prima della firma riaprire N con il CID trattenuto,
+   seguendo i vincoli SQL del paragrafo seguente. Dopo la firma usare
+   N+2, vincolata alla ricevuta di emissione N+1. Se un claim ha esito
+   ignoto riconciliare il relativo effetto prima della ripresa. Non
+   ripetere una firma, uno switch o un avvio gi? consumati.
+
+Le prove offline usano fixture e sostituti degli effetti esterni. Restano
+da verificare sul sito la produzione degli indici nel fermo, il rinnovo
+firmato, gli effetti interrotti dentro i controller, la riapertura e le
+risposte effettive di search e fetch. Nessuna installazione ? attestata.
+
+## 4. Ordine dopo la preparazione
 
 1. Sottoporre a review il diff di `config/semantic-d080/pair.json` e dei
    quattro libri generati per `ops/vps/`. Dopo il commit dei file ripetere

@@ -137,7 +137,7 @@ class Books:
         t2 = release or (base.get("books") if base and t2_generation else None)
         if op in ("issue", "upgrade") and t2:
             env.update(semantic_t2_env(t2))
-        volatile = release or (base if version == 40 or t2_generation else None)
+        volatile = quota_start(self.cfg, release, version, op) or (base if version == 40 or t2_generation else None)
         if op == "start" and volatile:
             env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
                        OUF_R3_D042_SHA256=volatile["d042"]["sha256"],
@@ -286,7 +286,7 @@ def book_command(path, argv):
 
 
 def semantic_t2_env(books):
-    return {"OUF_R3_T2_DELIVERY": books["delivery"],
+    return {**quota_environment(books), "OUF_R3_T2_DELIVERY": books["delivery"],
             "OUF_R3_T2_PYTHON": str(bound(books["python"])),
             "OUF_R3_T2_PYTHON_SHA256": books["python"]["sha256"],
             "OUF_R3_T2_SITE": str(bound(books["site"])),
@@ -495,3 +495,26 @@ def observation_seconds(cfg):
     seconds = cfg.get("r3ObservationSeconds", 180)
     need(type(seconds) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
     return seconds
+
+
+def quota_environment(books):
+    pair = books.get("quotaPair")
+    return {"OUF_R3_T2_QUOTA": canonical(pair).decode("ascii")} if pair else {}
+
+
+def quota_start(cfg, release, version, op):
+    """Use the D-042 comparison for the selected cohort, including a retained return."""
+    if op != "start" or not release or "quotaPair" not in release:
+        return release
+    site = read(bound(release["site"]))
+    pins = release_probe_inputs(cfg, Path(site["custody"]), cfg["installRoot"], version, release["site"])
+    index = read(bound({"path": pins["C_R3_INPUTS"], "sha256": pins["C_R3_INPUTS_SHA256"]}))
+    files = index["files"]
+    need("quotaMigration" in files, "R3_QUOTA_MIGRATION_REQUIRED")
+    proof = read(bound(files["rootfs"]))
+    head = read(Path(cfg["installRoot"]) / "authorization" / f"{version}.json")
+    need(head["sequence"] == version and proof["rule"] == "D-042"
+         and head["acceptanceSha256"] == files["acceptance"]["sha256"]
+         and all(proof["roles"][role]["containerId"] == row["containerId"]
+                 for role, row in head["roles"].items()), "R3_QUOTA_D042_DRIFT")
+    return dict(release, d042=files["rootfs"])

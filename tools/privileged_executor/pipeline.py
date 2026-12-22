@@ -941,7 +941,7 @@ class Cutover:
                 need(observation["authorization"]["sha256"] == frame["quotaReturn"]["head"]
                      and observation["configurationSha256"] == frame["quotaReturn"]["configuration"], "RETURN_HEAD_DRIFT")
             need(r3["installRoot"] == self.cfg["installRoot"] and
-                 set(self.cfg["roleCids"]) == {v["cid"] for v in observation["candidates"].values()} and
+                 pair_roles(self, version) == {v["cid"] for v in observation["candidates"].values()} and
                  set(self.cfg["roleTables"]) == {v["tableName"] for v in observation["tables"].values()},
                  "R3_INSTALLATION_DRIFT")
         self.observe(frame["source"], frame["previous"], sup)
@@ -994,9 +994,9 @@ class Cutover:
         names = set(self.cfg["roleTables"])
         need(len(names) == 2 and sup["semanticIngress"]["table"] in names
              and not any(r.get("table", {}).get("name") in names for r in tables), "ROLE_TABLES_PRESENT")
-        for cid in self.cfg["roleCids"]:
+        for cid in stopped_pair_roles(self, sup):
             row = self.engine.inspect(cid)
-            need(row["Id"] == cid and row["State"]["Status"] == "exited"
+            need(row["Id"] == cid and stopped_pair_status(self, cid, row["State"]["Status"])
                  and row["State"]["Pid"] == 0, "COHORT_NOT_STOPPED")
 
     def prepare_stage(self, plan):
@@ -1131,7 +1131,7 @@ class Cutover:
         issue, proof = None, gated_drain_proof(self, plan, cid)
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
-            issue = self.books.call("issue", seq)
+            issue = pair_issue(self, plan, cid, seq)
             need(issue["previousHead"]["sequence"] == version and issue["payload"]["sequence"] == seq
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
                  and issue["compositionInputHashes"]["semanticProfile"] == digest(target)
@@ -1205,7 +1205,7 @@ class Cutover:
                      "UPGRADE_SCOPE_DRIFT")
             if not (log.path / "upgrade.claim").exists():
                 self.closed(self.supervisor(plan["head"]))
-            applied("upgrade", issuing_books, upgrade_scope)
+            pair_upgrade(self, plan, stage, applied, issuing_books, upgrade_scope)
         sup = self.supervisor(seq)
         need(sup["semanticIngress"]["profile"] == profile, "START_PROFILE_DRIFT")
         if recovering or stage["issue"]:
@@ -1219,7 +1219,7 @@ class Cutover:
         def before_start(proposal):
             nonlocal pending_start
             recheck_dns()
-            pending_start = proposal
+            pending_start = pair_reopen(self, plan, stage, proposal)
 
         try:
             start = applied("start", self.books, lambda row: need(
@@ -1256,7 +1256,7 @@ class Cutover:
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
                 row["observation"]["semantic"]["containerId"] == cid, "PROBE_CID_DRIFT"))
-            need(self.authority() == chain, "FINAL_HEAD_DRIFT")
+            pair_complete(self, plan, stage, chain)
             self.ready(cid, profile, generation)
             until(lambda: self.check_verified(sup, profile, cid, seq), 60, "FINAL_READBACK_HELD",
                   pause=INGRESS_PAUSE)
@@ -1603,7 +1603,7 @@ class Cutover:
              and authority["decision"] == "OPERATE"
              and observation["configurationSha256"] == original["configurationSha256"]
              and set(candidates) == set(tables) == roles
-             and {row["cid"] for row in candidates.values()} == set(self.cfg["roleCids"])
+             and {row["cid"] for row in candidates.values()} == pair_roles(self, authority["sequence"])
              and {row["tableName"] for row in tables.values()} == set(self.cfg["roleTables"])
              and all(row["tableName"] == original["tables"][role]["tableName"] for role, row in tables.items()),
              "PARTIAL_STOP_R3_SCOPE_DRIFT")
@@ -2642,10 +2642,10 @@ def probe_retry_plan(self, origin):
          and started["planSha256"] == start["plan"]["planSha256"] and started["dockerStartRequests"] == 2,
          "PROBE_RETRY_START_UNPROVEN")
     previous = historical["observation"]["r3"]
-    probe_retry_r3(previous, started["lastObservation"], self.cfg["roleCids"], head)
+    probe_retry_r3(previous, started["lastObservation"], pair_roles(self, head), head)
     reconciliation, original_stop = probe_stop_checkpoint(self, origin)
     if original_stop is not None:
-        probe_retry_r3(original_stop, previous, self.cfg["roleCids"], head, require_ready=False)
+        probe_retry_r3(original_stop, previous, pair_roles(self, head), head, require_ready=False)
     if (origin / "failure-stop.reconciliation").exists():
         need(read(origin / "failure-stop.reconciliation") == reconciliation, "PROBE_RETRY_STOP_RECONCILIATION_DRIFT")
     result, outcome = probe_outcome(self, origin, origin, "probe", historical, head)
@@ -2681,7 +2681,7 @@ def probe_retry_check(self, origin, frozen, book):
          and {k: v for k, v in book["bindings"].items() if k != "output_directory"} ==
              {k: v for k, v in historical["bindings"].items() if k != "output_directory"},
          "PROBE_RETRY_BOOK_DRIFT")
-    probe_retry_r3(observed["r3"], previous["r3"], self.cfg["roleCids"], head)
+    probe_retry_r3(observed["r3"], previous["r3"], pair_roles(self, head), head)
     epochs = {role: row["epoch"]["epoch"] for role, row in previous["r3"]["candidates"].items()}
     stage = read(origin / "stage")
     cid, profile, generation = (stage[k] for k in ("cid", "profile", "generation"))
@@ -3667,3 +3667,117 @@ def check_database_state(self, plan, signed, deadline, repair):
                 save(path, receipt)
     else:
         database.verify(database.Database(self.cfg), expected, deadline=deadline)
+
+
+def pair_config(self, version):
+    releases = self.cfg.get("semanticT2Base", {}).get("releases", {})
+    return releases.get(str(version - 1), {}).get("quotaPair")
+
+
+def pair_roles(self, version):
+    pair = pair_config(self, version)
+    if not pair:
+        return set(self.cfg["roleCids"])
+    root = Path(self.cfg["installRoot"]) / "authorization"
+    original = read(root / f"{version-1}.json")
+    current = read(root / f"{version}.json")
+    prior = {role: row["containerId"] for role, row in original["roles"].items()}
+    active = {role: row["containerId"] for role, row in current["roles"].items()}
+    need(current["sequence"] == version and current["decision"] == "OPERATE"
+         and current["supersedes"] == digest(original) == pair["headSha256"]
+         and current["lease"] == original["lease"] and current["acceptanceSha256"] != original["acceptanceSha256"]
+         and set(prior.values()) == set(self.cfg["roleCids"]) and active["adapter"] == prior["adapter"]
+         and active["southbound"] not in prior.values(), "R3_QUOTA_COHORT_DRIFT")
+    return set(active.values())
+
+
+def stopped_pair_roles(self, sup):
+    roles = set(self.cfg["roleCids"])
+    south = sup["semanticIngress"].get("containerId")
+    if south and south not in roles:
+        for release in self.cfg.get("semanticT2Base", {}).get("releases", {}).values():
+            if "quotaPair" in release:
+                current = pair_roles(self, release["quotaPair"]["origin"] + 1)
+                need(south in current, "R3_QUOTA_COHORT_DRIFT")
+                return roles | current
+    return roles
+
+
+def stopped_pair_status(self, cid, status):
+    return status == "exited" or (cid not in self.cfg["roleCids"] and status == "created")
+
+
+def pair_checkpoint(self, plan, state, evidence):
+    """The A2 entrypoint owns the lock. A replay may only confirm the same evidence."""
+    model = plan.get("rowModel")
+    if not model:
+        return
+    pair = pair_config(self, model["forward"])
+    if not pair or plan["sequence"] == model["origin"]:
+        return
+    seq = plan["sequence"]
+    need(seq in (model["forward"], model["return"]) and pair["origin"] == model["origin"],
+         "R3_QUOTA_PAIR_DRIFT")
+    states = pair_states(seq == model["forward"])
+    need(state in states, "R3_QUOTA_STATE_DRIFT")
+    position = states.index(state)
+    path = self.root / f"quota-{seq}-{state}"
+    scope = dict(pair=digest(pair), sequence=seq, original=plan["old"])
+    previous = None
+    if position:
+        prior = read(self.root / f"quota-{seq}-{states[position - 1]}")
+        need(all(prior[k] == value for k, value in scope.items())
+             and prior["state"] == states[position - 1], "R3_QUOTA_CHECKPOINT_DRIFT")
+        if state in ("SWITCHED", "OPENING", "OPERATE"):
+            need(prior["evidence"] == evidence, "R3_QUOTA_HEAD_DRIFT")
+        previous = digest(prior)
+    proof = dict(scope, state=state, evidence=evidence, previous=previous)
+    if path.exists():
+        need(read(path) == proof, "R3_QUOTA_CHECKPOINT_DRIFT")
+    else:
+        save(path, proof)
+
+
+def pair_states(forward):
+    return ("QUIESCED", "RENEWING_ACCEPTANCE" if forward else "RESTORING_ACCEPTANCE",
+            "ACCEPTED", "SIGNED", "SWITCHED", "OPENING", "OPERATE")
+
+
+def pair_issue(self, plan, cid, seq):
+    pair_checkpoint(self, plan, "QUIESCED", plan["head"])
+    pair_checkpoint(self, plan, "RENEWING_ACCEPTANCE" if self.forward else "RESTORING_ACCEPTANCE", cid)
+    issue = self.books.call("issue", seq)
+    model = plan.get("rowModel")
+    if model and pair_config(self, model["forward"]):
+        hashes = issue["compositionInputHashes"]
+        need(hex64(hashes.get("quotaMigration")) and issue["payload"]["acceptanceSha256"] == hashes["acceptance"],
+             "R3_QUOTA_ACCEPTANCE_DRIFT")
+        pair_checkpoint(self, plan, "ACCEPTED", {k: hashes[k] for k in ("acceptance", "quotaMigration")})
+    return issue
+
+
+def pair_upgrade(self, plan, stage, applied, books, check):
+    issue = stage["issue"]
+    pair_checkpoint(self, plan, "SIGNED", issue["payloadSha256"])
+    upgrade = applied("upgrade", books, check)
+    if "quotaMigration" in issue.get("compositionInputHashes", {}):
+        need(upgrade["windowSha256"] == issue["windowSha256"] and upgrade["quotaOperationLocks"],
+             "R3_QUOTA_UPGRADE_DRIFT")
+        pair_checkpoint(self, plan, "SWITCHED", issue["payloadSha256"])
+
+
+def pair_reopen(self, plan, stage, proposal):
+    issue = stage["issue"]
+    if issue and "quotaMigration" in issue.get("compositionInputHashes", {}):
+        observed = proposal["observation"]
+        need(observed["authorization"]["sha256"] == issue["payloadSha256"]
+             and {row["cid"] for row in observed["candidates"].values()} == pair_roles(self, plan["sequence"]),
+             "R3_QUOTA_REOPEN_DRIFT")
+        pair_checkpoint(self, plan, "OPENING", issue["payloadSha256"])
+    return proposal
+
+
+def pair_complete(self, plan, stage, chain):
+    need(self.authority() == chain, "FINAL_HEAD_DRIFT")
+    if stage["issue"]:
+        pair_checkpoint(self, plan, "OPERATE", stage["issue"]["payloadSha256"])

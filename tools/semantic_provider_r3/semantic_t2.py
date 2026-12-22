@@ -73,6 +73,9 @@ def manifest(files, sources, input_set):
         from .compose import DATA_INPUTS, MANDATES
 
         ordinary = {key for key in files if not key.startswith(SNAPSHOT)}
+        if 'quotaMigration' in ordinary:
+            from .compose import DATA_INPUTS_V25, SOURCE_INPUTS_V25
+            return ordinary == DATA_INPUTS_V25 | {INPUT, 'quotaMigration'} and set(sources) == SOURCE_INPUTS_V25
         return ordinary == DATA_INPUTS | {INPUT, 'semanticProfile'} and set(sources) == {
             MANDATES, 'tools/semantic_provider_operation/authorization.py'}
     return D115.INPUT in files and input_set(set(files) - {INPUT}, sources)
@@ -108,6 +111,12 @@ def release_selection(value):
     row = value['schema'] == ROW_RELEASE
     require(row or value['schema'] == RELEASE, DRIFT)
     extra = ' rowModel direction role siteSha256' if row else ''
+    if 'quotaPair' in value:
+        extra += ' quotaPair'
+        pair = value['quotaPair']
+        D115.exact(pair, 'migrationSha256 southbound acceptanceSha256', DRIFT)
+        require(row and 'imageChange' in value['rowModel']
+                and all(D115.hashed(pin) for pin in pair.values()), DRIFT)
     if row and 'allocationSha256' in value:
         require(D115.hashed(value['allocationSha256']), DRIFT)
         extra += ' allocationSha256'
@@ -136,7 +145,10 @@ def release_selection(value):
     else:
         prior = A.validate(canonical(value['forwardAuthorization']))
         require(prior['sequence'] == forward and prior['supersedes'] == sha(canonical(base)), DRIFT)
-        retained_authorization(base, prior)
+        if 'quotaPair' in value:
+            quota_authorization(base, prior, value['quotaPair'])
+        else:
+            retained_authorization(base, prior)
         check_profile(original, S.semantic_profile(value['forwardProfile']), returning=False,
                       model=value.get('rowModel'), allocation=value.get('allocationSha256'))
     return value
@@ -196,6 +208,75 @@ def retained_roles(base, roles, lease):
                 and all(roles[role][key] == old[key] for key in old.keys() - changed), DRIFT)
 
 
+def quota_readback(args, proposal, composed):
+    from types import SimpleNamespace
+    from tools.semantic_provider_routes import quota_migration as migration
+    from .compose import RUNTIME as runtime_source
+
+    payload = A.validate(composed['authorization'])
+    version = payload['sequence']
+    digest = proposal['compositionInputHashes']['quotaMigration']
+    plan = migration.staged_plan(digest)
+    roles = payload['roles']
+    pins = SimpleNamespace(
+        r3_version=version, window=args.window, window_sha256=args.window_sha256,
+        migration_sha256=digest, acceptance_sha256=payload['acceptanceSha256'],
+        adapter_cid=roles['adapter']['containerId'], southbound_cid=roles['southbound']['containerId'],
+        r3_wrapper_sha256=proposal['wrapperProposed']['sha256'],
+        r3_runtime_sha256=sha(composed['documents'][f'versions/{version}/source/{runtime_source}']),
+        r3_configuration_sha256=proposal['configurationSha256'], r3_head_sha256=sha(composed['authorization']))
+    if version == plan['predecessor']['r3']['version'] + 1:
+        return migration.activate(pins)
+    return migration.verify_return(pins)
+
+
+def quota_pair_origin(files, base, pair, sequence, document):
+    from tools.semantic_provider_routes.quota_migration import check_book_selection
+    raw = files['quotaMigration']
+    plan = document(raw)['plan']
+    prior = plan['predecessor']
+    require(sha(raw) == pair['migrationSha256']
+            and prior['r3']['version'] == base['sequence']
+            and prior['r3']['authorization']['sha256'] == sha(canonical(base))
+            and prior['cids'] == {role: row['containerId'] for role, row in base['roles'].items()}
+            and plan['predecessorAcceptanceSha256'] == base['acceptanceSha256']
+            and plan['predecessorFramePolicySha256'] == base['roles']['southbound']['framePolicySha256']
+            and plan['lease'] == base['lease'], 'R3_D107_PREDECESSOR_DRIFT')
+    check_book_selection(plan, files['acceptance'], sequence)
+
+
+def quota_transport(docs, emitted, sequence, pair, profile, forward, document):
+    """Only the sibling binding and the Semantic declaration may change."""
+    prefix = f'versions/{sequence}/'
+    adapter = 'documents/adapter/transport.json'
+    expected = document(docs[adapter])
+    south = document(docs[SOUTHBOUND])
+    if forward:
+        siblings = [flow['peerIngress']['declaration'] for flow in expected['transport']
+                    if flow['peerIngress']['kind'] == 'CREATED_CANDIDATE']
+        require(len(siblings) == 1, DRIFT)
+        policy = document(emitted[prefix + 'documents/southbound/frame-policy.json'])
+        siblings[0].update(containerId=pair['southbound'], applicationHash=sha(canonical(policy['expectedOci'])))
+        for flow in south['transport']:
+            if flow['peerIngress']['kind'] == 'SEMANTIC_PROFILE':
+                flow['peerIngress']['declaration'] = profile
+    require(emitted[prefix + adapter] == canonical(expected)
+            and emitted[prefix + SOUTHBOUND] == canonical(south), DRIFT)
+
+
+def quota_authorization(base, payload, pair):
+    south = payload['roles']['southbound']
+    original = base['roles']['southbound']
+    require(south['containerId'] == pair['southbound'] != original['containerId']
+            and payload['acceptanceSha256'] == pair['acceptanceSha256'] != base['acceptanceSha256']
+            and south['imageManifestDigest'] == original['imageManifestDigest']
+            and south['tableName'] == original['tableName'], DRIFT)
+    # The retained adapter's sibling declaration includes the new CID and OCI hash.
+    adapter = dict(payload['roles']['adapter'], transportSha256=base['roles']['adapter']['transportSha256'])
+    retained_authorization(base, {**payload, 'acceptanceSha256': base['acceptanceSha256'],
+                                 'roles': {'adapter': adapter, 'southbound': original}})
+
+
 def retained_authorization(base, payload):
     """Compare canonical bytes after removing only derived bindings and chain metadata."""
     def retained(value):
@@ -230,7 +311,7 @@ def check_head(raw, document, previous, sequence, supersedes):
 def compose(composer, inputs, version, sequence, supersedes, document):
     selected = selection(inputs['files'][INPUT], document)
     if selected['schema'] in (RELEASE, ROW_RELEASE):
-        return compose_release(inputs, selected, version, sequence, supersedes, document)
+        return compose_release(inputs, selected, version, sequence, supersedes, document, composer)
     base = selected['base']
     require(version == sequence == selected['sequence'] and D115.hashed(supersedes)
             and (sequence != 41 or supersedes == sha(canonical(base))), DRIFT)
@@ -396,7 +477,7 @@ def successor(docs, root, base, sequence, supersedes, issued, original, profile,
     return raw, documents
 
 
-def compose_release(inputs, selected, version, sequence, supersedes, document):
+def compose_release(inputs, selected, version, sequence, supersedes, document, composer=None):
     files = inputs['files']
     base = selected['base']
     settings = document(files['settings'])
@@ -409,7 +490,8 @@ def compose_release(inputs, selected, version, sequence, supersedes, document):
             and all(settings[key] == base[key] for key in scope)
             and settings.get('compositionCeiling') == base.get('compositionCeiling')
             and settings['tableNames'] == {r: row['tableName'] for r, row in base['roles'].items()}
-            and sha(files['acceptance']) == base['acceptanceSha256']
+            and sha(files['acceptance']) == (selected['quotaPair']['acceptanceSha256']
+                if 'quotaPair' in selected and previous is base else base['acceptanceSha256'])
             and sha(files['coordinator']) == base['lease']['ownerConfigurationSha256'], DRIFT)
     root = settings['installRoot']
     docs = publication(root, base, lambda name, _: files[SNAPSHOT + name], document)
@@ -417,6 +499,24 @@ def compose_release(inputs, selected, version, sequence, supersedes, document):
     require(declared == docs.keys(), DRIFT)
     check_profile(original, profile, returning=previous is not base, model=selected.get('rowModel'),
                   allocation=selected.get('allocationSha256'))
+    require(('quotaPair' in selected) == ('quotaMigration' in files), DRIFT)
+    if 'quotaPair' in selected:
+        pair = selected['quotaPair']
+        quota_pair_origin(files, base, pair, sequence, document)
+        ingress_gate(document(docs[SOUTHBOUND])['transport'], original)
+        ordinary = {k: v for k, v in files.items() if k != INPUT and not k.startswith(SNAPSHOT)}
+        result = composer({**inputs, 'files': ordinary}, version, sequence=sequence, supersedes=supersedes)
+        payload = A.validate(result['authorization'])
+        if previous is base:
+            quota_authorization(base, payload, pair)
+        else:
+            retained_authorization(base, payload)
+        emitted = result['documents']
+        quota_transport(docs, emitted, sequence, pair, profile, previous is base, document)
+        require(document(emitted[f'versions/{sequence}/{SUPERVISOR}'])['semanticIngress']['profile'] == profile, PEER)
+        result['inputHashes'].update({k: sha(v) for k, v in files.items()})
+        result['audit']['originAuthorizationSha256'] = sha(canonical(base))
+        return result
     if previous is not base:
         forward, _ = successor(docs, root, base, previous['sequence'], previous['supersedes'],
                                previous['issuedAt'], original, selected['forwardProfile'], document)
