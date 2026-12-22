@@ -50,6 +50,28 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(Divergence):
             flow.observe(dict(obs, revision=21, tableDraft=dict(draft, revision=21)), {}, dict(args, cursor="c"))
 
+    def test_corrected_model_returns_to_independent_draft(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.refs["analysisId"] = "a"
+        flow.revision = flow.model_revision = 1
+        flow.draft_revision = 69
+        model = dict(analysisId="a", view="ROW_MODEL", expectedRevision=1)
+        read = dict(analysisId="a", view="TABLE_DRAFT")
+        step = dict(action="CALL_TOOL", tool=READ, arguments=read, reasonCode="ANALYSIS_NEXT_PAGE")
+        flow.before(READ, model)
+        flow.observe(dict(analysisId="a", station="PROPOSE", revision=1), step, model)
+        flow.before(READ, read)
+        draft = dict(tableReviewId="r", profileRef=None, catalogHash="a"*64, revision=70)
+        obs = dict(analysisId="a", revision=70, tableDraft=draft)
+        flow.observe(obs, step, read)
+        self.assertEqual((flow.model_revision, flow.draft_revision), (1, 70))
+        for revision, args in [(69, read), (71, dict(read, cursor="c"))]:
+            with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+                flow.observe(dict(obs, revision=revision, tableDraft=dict(draft, revision=revision)), step, args)
+        flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=71), step, {})
+        with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+            flow.observe(dict(obs, revision=72, tableDraft=dict(draft, revision=72)), step, read)
+
     def test_class_poll_stops_on_manual_wait_block(self):
         flow = Flow(Mock(tools={DECIDE, "ouf.wait"}), "A.csv", self.raw, None, self.notes, self.oracle, None)
         poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING", tool="ouf.wait", arguments={"ref": "private"})

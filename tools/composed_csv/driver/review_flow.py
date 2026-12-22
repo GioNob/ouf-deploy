@@ -31,6 +31,7 @@ class Flow:
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
         self.model_revision = None
+        self.awaiting_draft_page = False
         self.pending_read = None
         self.terms = False
         self.terms_revision = None
@@ -78,7 +79,7 @@ class Flow:
         field = "expectedRevision" if outgoing else "revision"
         previous = self.draft_revision if draft else self.model_revision
         paging = bool(args.get("cursor") or args.get("offset"))
-        if not outgoing and "tableDraft" in obj and not self.draft and previous is not None:
+        if not outgoing and "tableDraft" in obj and self.awaiting_draft_page:
             # La prima pagina completa la proiezione della fase già ricevuta.
             paging = paging or not projected_page
         if outgoing and field not in obj:
@@ -274,6 +275,7 @@ class Flow:
                 self.bind(target)
                 args = target
             self.track_revision(obs, draft=True, request=args, projected_page=fresh)
+            self.awaiting_draft_page = "tableDraft" not in obs
             if "tableDraft" in obs:
                 self.page(obs, args)
             else:
@@ -577,6 +579,8 @@ class Flow:
                 and closed["onboardingState"] == "CHANGES_REQUESTED", "sfida R1 ancora valida")
 
         self.prepared = None
+        # Dopo la rettifica resta il limite inferiore, senza una fase da completare.
+        self.awaiting_draft_page = False
         self.draft = None
 
     def open_columns(self, challenge, session):
