@@ -156,7 +156,7 @@ diff --git a/scripts/predecessor-return/run.sh b/scripts/predecessor-return/run.
  cleanup() {
 -  docker rm -fv "$previous" "$candidate" "$fixture" "$db" >/dev/null 2>&1 || true
 -  sudo rm -rf -- "$tmp"
-+  docker rm -fv "$db-control" "$db-mirror" "$db-off" "$db-poller" "$previous" "$candidate" "$fixture" "$db" >/dev/null 2>&1 || true
++  docker rm -fv "$db-control" "$db-mirror" "$db-mirror-origin" "$db-off" "$db-poller" "$previous" "$candidate" "$fixture" "$db" >/dev/null 2>&1 || true
 +  sudo -n rm -rf -- "$tmp"
  }
  trap cleanup EXIT
@@ -210,13 +210,29 @@ diff --git a/scripts/predecessor-return/run.sh b/scripts/predecessor-return/run.
 -docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
 +docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" -e D080_RETRY_AFTER_SECONDS -e D080_DISCOVERY_RETRY_AFTER_SECONDS \
    -v "$tmp/fixture:/fixture:ro" -v "$tmp/private:/private:ro" -v "$tmp/state:/state" \
-@@ -84,5 +78,5 @@
+@@ -80,14 +74,18 @@
+   local name="$1" image="$2"
+   shift 2
++  local -a channels
++  case "$name" in
++    "$db-control"|"$db-mirror"|"$db-mirror-origin") channels=("${control_channels[@]}") ;;
++    *) channels=(-e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties
++        "${test_db[@]}" -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only') ;;
++  esac
+   docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
+-    -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
++    "${channels[@]}" \
      -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
-     "${test_db[@]}" \
+-    "${test_db[@]}" \
 -    -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
 +    -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_SEM_DISCOVERY_OPERATIONS_TENANT=tenant-a -e OUF_DISCOVERY_WORKER_DELAY=500ms \
      -e OUF_SCHEMA_GOV_GATEWAY_BASE_URL=https://127.0.0.1:9443 -e OUF_SCHEMA_GOV_SEARCH_PATH=/search -e OUF_SCHEMA_GOV_FETCH_PATH=/fetch \
      -e OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true -e OUF_SCHEMA_GOV_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
+     -e OUF_SCHEMA_GOV_CLIENT_ID=semantic-ci -e OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider \
+     -e OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke \
+-    -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only' \
+     "$@" "$image" >/dev/null
+ }
 @@ -102,5 +96,8 @@
  exhausted_retry_after() {
    # V28 stores the provider hold separately from the finite value read by old images.

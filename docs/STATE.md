@@ -14,6 +14,26 @@ sui tre volumi. Nessuna modifica al sito.
 [custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
 Restano da qualificare il firmatario e i servizi sul sito.
 
+15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
+conserva i byte della configurazione e verifica le credenziali opache
+tramite struttura e metadati stabili, anche sul CID entrante. Gli URL
+`file:` ambigui vincolano tutti i byte. Il calcolo iniziale richiede due
+letture uguali a distanza di almeno 250 ms. Al gate basta una lettura
+completa validata che confermi il pin. Le riletture ogni 25 ms rispettano
+la scadenza condivisa (700 ms su v27). Prove con orologio simulato.
+Tempi sul sito da verificare. Dopo la review rifissare
+il kit 46, rigenerare i pin dei materiali e la ricevuta di calcolo. Nessun intervento sul sito.
+
+15 dicembre 2026 · Task 91-d. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
+sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
+calcolo isolato con #88. Il [vincolo v3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#vincolo-del-sito-per-d-144)
+ammette `spring.application.name` dagli YAML attivi #85/#88. D-080
+conserva l'ordine ENV dell'origine nella CREATE del mirror B.
+Solo verifica offline. Restano D-080 hosted
+88a/88b con confronto HTTP e ritorno urgente, qualifica PostgreSQL della
+transazione A2, pin del JAR e materiali del sito, rigenerazione e
+riqualifica del kit 46. Nessun cambio sul sito.
+
 14 dicembre 2026 · Task 90. [Drain discovery D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
 verificato offline con il motore simulato per 45 → 46 → 47. A2 conferma
 la quiete V33 sotto lock durante l’apertura. Lasciare #85 su `ACTIVE/LEGACY`
