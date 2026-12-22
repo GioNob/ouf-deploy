@@ -1733,6 +1733,13 @@ A2 rilegge i mandati, conserva nella ricevuta incerta gli effetti osservati
 e verifica le stesse transizioni in esecuzione e riconciliazione. Nessuna
 modifica al sito. Resta aperta la qualifica nativa PostgreSQL 17.
 
+## 15 dicembre 2026 · Sprint 04 · Task 15 · Ingresso interno
+
+Riprodotti su `3d764f05` i cinque rilievi con prove locali. A2 verifica
+unità e mount sullo stesso inventario e richiede una nuova review per
+riprendere un intento. Le prove coprono anche i listener MCP riservati,
+le riscritture di rotta e i campi CI estranei. Nessun intervento sul sito.
+
 ## 14 dicembre 2026 · b01c · Seed VM della PR #343
 
 Riprodotti offline i resolver locali, le risposte DNS incoerenti e la
