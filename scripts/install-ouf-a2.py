@@ -503,7 +503,7 @@ def main(argv=None) -> None:
     cli.add_argument("--resume-plan-sha256")
     args = cli.parse_args(argv)
     if args.resume_plan_sha256 is not None:
-        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki")
+        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki", "site-seaweedfs")
               and re.fullmatch(r"[0-9a-f]{64}", args.resume_plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
@@ -520,7 +520,7 @@ def main(argv=None) -> None:
             helper["validate"](cfg)
             check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
             owner = helper["promotion"](cfg)
-            if args.operation in ("site-networks", "site-pki"):
+            if args.operation in ("site-networks", "site-pki", "site-seaweedfs"):
                 # Only a promoted local inventory can enter the creator.
                 journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
                 # Not "manifest": that name is the module-level function used below.
@@ -532,12 +532,19 @@ def main(argv=None) -> None:
                 module.promotion = owner
                 exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
                      vars(module))
-                if args.operation == "site-pki":
+                if args.operation in ("site-pki", "site-seaweedfs"):
                     pki = types.ModuleType("a2_site_pki")
                     pki.networks = module
                     exec(compile(helper["pinned_blob"](cfg, "site_pki"), "site_pki.py", "exec"), vars(pki))
                     module = pki
+                if args.operation == "site-seaweedfs":
+                    module = types.ModuleType("a2_site_seaweedfs")
+                    module.pki = pki
+                    exec(compile(helper["pinned_blob"](cfg, "site_seaweedfs"),
+                                 "site_seaweedfs.py", "exec"), vars(module))
                 owner = module
+                if args.mode == "apply":
+                    owner.promotion.unconsumed(journal, args.plan_sha256, owner.REVIEW)
             return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
