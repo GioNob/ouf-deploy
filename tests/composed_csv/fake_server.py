@@ -480,9 +480,10 @@ class StrictServer:
                 return self.access(json.loads(body), headers.get("X-OUF-CSV-Personal-Checked"))
             if path == base + "/confirm":
                 request = json.loads(body)
-                exact(request, "configurationHash expectedVersion")
+                exact(request, "configurationHash expectedVersion termReviewFingerprint")
                 assert not self.confirmed and self.revision == (3 if self.opened else 2)
-                assert request == dict(configurationHash=h(self.document), expectedVersion=8 + self.shift)
+                assert request == dict(configurationHash=h(self.document), expectedVersion=8 + self.shift,
+                                       termReviewFingerprint=h([self.document, 8 + self.shift]))
                 self.confirmed = True
                 self.execute()
                 reply = self.progress()
@@ -510,6 +511,7 @@ class StrictServer:
         version = progress["lockVersion"]
         card = dict(challenge_id=self.challenge, source_id=self.source, onboarding_version_id=self.practice,
                     csvPractice=True, onboardingState="IN_REVIEW", lockVersion=version, status="CREATED",
+                    termVerification="COMPLETE", termReviewFingerprint=h([self.document, version]),
                     configuration_hash=h(self.document), rowModel=self.document, progress=progress,
                     reviewSnapshot={"file": {"assetId": self.asset}})
         if self.governed:
