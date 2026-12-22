@@ -7,7 +7,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from tools.semantic_provider_config import observation as O
-from tools.semantic_provider_operation.authorization import lease_generation
+from tools.semantic_provider_operation.authorization import MAX_CHAIN, lease_generation
 from tools.semantic_provider_r3 import read_routes_v15
 
 from . import custody as C, publication as P, quota_release as Q, quota_window as W, routes as R
@@ -20,8 +20,8 @@ STATE_SOURCE = Q.ROOT / 'state'
 STATE_TARGET = '/run/ouf-semantic-provider/quota-state'
 SCHEMA = 'ouf.semantic-provider-quota-migration.v1'
 V40_PREDECESSOR = 42
-V40_FORWARD = 43
-V40_RETURN = 44
+V40_FORWARD = V40_PREDECESSOR + 1
+V40_RETURN = V40_FORWARD + 1
 GATEWAY_PIN = Path('/etc/ouf/gateway-release-pins/semantic-provider-quota.json')
 READER_MEMBER = 'tools/lua/limit_semantic_provider.lua'
 
@@ -98,13 +98,13 @@ def staged_plan(digest):
     return plan
 
 
-def check_staged_window(pins, raw):
+def check_staged_window(pins, raw, *, enforce_window=True):
     receipt = R.decode(raw)
     plan = staged_plan(R.sha(raw))
     R.require(plan == receipt['plan'], 'R3_D107_MIGRATION_DRIFT')
     R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
-    W.check(pins)
-    return receipt
+    # The return and post-switch observations still bind the staged document.
+    return checked_forward(pins, receipt) if enforce_window else receipt
 
 
 
@@ -116,14 +116,14 @@ def require_v40_lease(head):
 
 def check_book_selection(plan, acceptance, sequence):
     origin = plan['predecessor']
-    R.require(origin['r3']['version'] == V40_PREDECESSOR and sequence in (V40_FORWARD, V40_RETURN),
+    R.require(valid_book_sequence(origin['r3']['version'], sequence),
               'QUOTA_BOOK_SEQUENCE_DRIFT')
     accepted = R.decode(acceptance)
     selected = {role: row['containerId'] for role, row in accepted['roles'].items()}
     retained = origin['cids']
     R.require(set(selected) == set(retained) and selected['adapter'] == retained['adapter']
-              and (selected == retained) == (sequence == V40_RETURN)
-              and (sequence != V40_RETURN or R.sha(acceptance) == plan['predecessorAcceptanceSha256']),
+              and (selected == retained) == (sequence == origin['r3']['version'] + 2)
+              and (sequence != origin['r3']['version'] + 2 or R.sha(acceptance) == plan['predecessorAcceptanceSha256']),
               'QUOTA_BOOK_SELECTION_DRIFT')
 
 
@@ -139,13 +139,13 @@ def check_book(pins, sequence):
     plan = receipt['plan']
     check_book_selection(plan, C.read(acceptance['path'], acceptance['sha256']), sequence)
     origin = plan['predecessor']['r3']
-    original = C.read(Path(pins.install_root) / 'authorization' / f'{V40_PREDECESSOR}.json',
+    original = C.read(Path(pins.install_root) / 'authorization' / f"{origin['version']}.json",
                       origin['authorization']['sha256'])
-    require_adapter_origin(R.decode(original), Path(pins.install_root) / 'authorization')
+    require_migration_origin(origin["version"], R.decode(original), Path(pins.install_root) / 'authorization')
 
 
 def start_window(authorization, authorization_root):
-    """Find the staged window for the signed D-107 forward or immediate return."""
+    """Only a first forward activation needs the D-107 interval."""
     try:
         (Q.ROOT / 'migration.json').lstat()
     except FileNotFoundError:
@@ -157,18 +157,18 @@ def start_window(authorization, authorization_root):
     prior = predecessor['cids']
     sequence = authorization['sequence']
     selected = {role: row['containerId'] for role, row in authorization['roles'].items()}
-    if selected['adapter'] != prior['adapter']:
+    if selected == prior:
         return None
-    if sequence == version + 1 and selected != prior and authorization['supersedes'] == predecessor_sha:
-        return plan['window']
-    if sequence == version + 2 and selected == prior:
-        intervening = R.decode(C.read(Path(authorization_root) / f'{sequence - 1}.json',
-                                      authorization['supersedes']))
-        if (intervening['supersedes'] == predecessor_sha
-                and intervening['roles']['adapter']['containerId'] == prior['adapter']
-                and intervening['roles']['southbound']['containerId'] != prior['southbound']):
-            return plan['window']
-    return None
+    if sequence == version + 1:
+        # A different cohort must prove activation against this exact head.
+        same_pair = (authorization['supersedes'] == predecessor_sha
+                     and selected['adapter'] == prior['adapter'])
+        # A missing receipt never authorizes an out-of-window restart.
+        proven = same_pair and activated(authorization, selected)
+        return None if proven else plan['window']
+    # A different cohort on the reserved return slot is not a return.
+    # No later head inherits the stale migration interval.
+    return plan['window'] if sequence == version + 2 else None
 
 
 def project(pins):
@@ -259,7 +259,7 @@ def prepare(pins, *, docker=None):
                 'predecessorFramePolicySha256': auth['roles']['southbound']['framePolicySha256'],
                 'predecessor': observed, 'dataMount': mount(Q.ROOT / 'data', TARGET_DIR),
                 'stateMount': {'source': str(STATE_SOURCE), 'target': STATE_TARGET, 'readOnly': False}}
-        digest = R.sha(R.canonical(plan))
+        digest = migration_digest(pins, plan, auth)
         if pins.action == 'plan':
             return {'status': 'QUOTA_MIGRATION_PLANNED', 'planSha256': digest, 'plan': plan}
         R.require(pins.plan_sha256 == digest, 'QUOTA_MIGRATION_PLAN_DRIFT')
@@ -323,8 +323,8 @@ def activate(pins, *, docker=None):
                   'QUOTA_MIGRATION_READBACK_FAILED')
         result = {'status': 'QUOTA_ACTIVATED', 'initial': plan['initial'], 'cids': cids, 'dataMountTarget': TARGET_DIR,
                   'migrationSha256': pins.migration_sha256, 'r3HeadSha256': pins.r3_head_sha256}
-        W.check(pins)
-        C.write_document(Q.ROOT / 'active.json', result)
+        # A retry verifies the same publication, never overwrites it.
+        publish_activation(pins, result)
         return result
 
 
@@ -360,7 +360,7 @@ def verify_return(pins, *, docker=None):
                  'candidateHeadSha256': auth['supersedes'], 'r3HeadSha256': pins.r3_head_sha256,
                  'acceptanceSha256': auth['acceptanceSha256'], 'cids': cids, 'journalSha256': journal}
         path = Q.ROOT / f'verified-return-{journal}.json'
-        W.check(pins)
+        # Recovery is bound to the predecessor, independent of the clock.
         if os.path.lexists(path):
             R.require(C.read(path) == R.canonical(proof) + b'\n', 'QUOTA_RETURN_RECEIPT_DRIFT')
         else:
@@ -370,15 +370,15 @@ def verify_return(pins, *, docker=None):
                 'r3HeadSha256': pins.r3_head_sha256}
 
 
-def require_adapter_origin(head, authorization_root):
+def require_adapter_origin(head, authorization_root, version=V40_PREDECESSOR):
     """Distinguish the D-115 forward head from the historical T2 return at 42."""
-    require_v40_lease(head)
-    R.require(head['sequence'] == V40_PREDECESSOR and head['decision'] == 'OPERATE',
+    lease_generation(head['lease'])
+    R.require(head['sequence'] == version and head['decision'] == 'OPERATE',
               'QUOTA_ADAPTER_ORIGIN_DRIFT')
-    previous = R.decode(C.read(Path(authorization_root) / f'{V40_PREDECESSOR - 1}.json', head['supersedes']))
+    previous = R.decode(C.read(Path(authorization_root) / f'{version - 1}.json', head['supersedes']))
     old, new = previous['roles'], head['roles']
     retained_fields = ('containerId', 'imageManifestDigest', 'framePolicySha256', 'rootfsSealSha256', 'tableName')
-    R.require(previous['sequence'] == V40_PREDECESSOR - 1 and previous['decision'] == 'OPERATE'
+    R.require(previous['sequence'] == version - 1 and previous['decision'] == 'OPERATE'
               and previous['lease'] == head['lease']
               and all(old['southbound'][key] == new['southbound'][key] for key in retained_fields)
               and old['adapter']['containerId'] != new['adapter']['containerId']
@@ -388,6 +388,102 @@ def require_adapter_origin(head, authorization_root):
 
 def require_migration_origin(version, head, authorization_root):
     # The historical native D-107 scenario still stages above its 37.
-    R.require(version in (37, V40_PREDECESSOR), 'QUOTA_MIGRATION_ORIGIN_DRIFT')
-    if version == V40_PREDECESSOR:
-        require_adapter_origin(head, authorization_root)
+    if version == 37:
+        return
+    R.require(type(version) is int and 0 < version <= MAX_CHAIN - 2
+              and head.get('sequence') == version and head.get('decision') == 'OPERATE',
+              'QUOTA_MIGRATION_ORIGIN_DRIFT')
+    if version != V40_PREDECESSOR:
+        # The authenticated chain may contain several T2 releases since D-115.
+        # Follow the retained acceptance back to the actual adapter change.
+        current = head
+        while current['sequence'] > 1:
+            number = current['sequence'] - 1
+            previous = R.decode(C.read(Path(authorization_root) / f'{number}.json', current['supersedes']))
+            R.require(previous['sequence'] == number and previous['decision'] == 'OPERATE'
+                      and previous['lease'] == current['lease'], 'QUOTA_MIGRATION_ORIGIN_DRIFT')
+            if current['acceptanceSha256'] != previous['acceptanceSha256']:
+                return require_adapter_origin(current, authorization_root, number + 1)
+            for role in current['roles']:
+                for key in ('containerId', 'imageManifestDigest', 'framePolicySha256', 'rootfsSealSha256', 'tableName'):
+                    R.require(previous['roles'][role][key] == current['roles'][role][key],
+                              'QUOTA_MIGRATION_ORIGIN_DRIFT')
+            current = previous
+        raise R.Held('QUOTA_ADAPTER_ORIGIN_DRIFT')
+    require_v40_lease(head)
+    require_adapter_origin(head, authorization_root)
+
+
+def valid_book_sequence(version, sequence):
+    return (type(version) is int and 0 < version <= MAX_CHAIN - 2
+            and type(sequence) is int and sequence in (version + 1, version + 2))
+
+
+def migration_digest(pins, plan, auth):
+    if pins.r3_version not in (37, V40_PREDECESSOR):
+        revision = getattr(pins, 'predecessor_recipe_revision', None)
+        R.require(type(revision) is int and revision > 0, 'QUOTA_RECIPE_REVISION_REQUIRED')
+        plan['predecessorRecipeRevision'] = revision
+        plan['lease'] = auth['lease']
+    return R.sha(R.canonical(plan))
+
+
+def version_arguments(command, name):
+    command.add_argument('--r3-version', type=int, required=True)
+    if name in ('plan', 'stage'):
+        command.add_argument('--predecessor-recipe-revision', type=int)
+
+
+def checked_forward(pins, receipt):
+    W.check(pins)
+    return receipt
+
+
+def publish_activation(pins, result):
+    path = Q.ROOT / 'active.json'
+    if hasattr(pins, 'upgrade_receipt'):
+        result['upgrade'] = pins.upgrade_receipt
+        R.require(verified_upgrade(result, pins.r3_head_sha256, pins.r3_version, roles(pins)),
+                  'QUOTA_ACTIVATION_DRIFT')
+    if os.path.lexists(path):
+        R.require(C.read(path) == R.canonical(result) + b'\n', 'QUOTA_ACTIVATION_DRIFT')
+    else:
+        # The T2 readback has already authenticated the signed switch under
+        # the operation locks. Standalone D-107 still owns its own admission.
+        if not hasattr(pins, 'upgrade_receipt'):
+            W.check(pins)
+        C.write_document(path, result)
+
+
+def activated(authorization, selected):
+    # The migration receipt alone is not proof of a switch. Follow its pin
+    # to the root-owned upgrade result and verify the corresponding claim.
+    try:
+        active = R.decode(C.read(Q.ROOT / 'active.json'))
+        return verified_upgrade(active, R.sha(R.canonical(authorization)), authorization['sequence'], selected)
+    except (OSError, R.Held, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def verified_upgrade(active, stamp, sequence, selected):
+    try:
+        binding = active['upgrade']
+        path = Path(binding['path'])
+        raw = C.read(path, binding['sha256'])
+        result = R.decode(raw)
+        claim = R.decode(C.read(path.with_name('upgrade-claim.json'), limit=8388608))
+        digest = claim.pop('planSha256')
+        return (path.name in ('result.json', 'reconciled-result.json') and R.sha(raw) == binding['sha256']
+                and active['status'] == 'QUOTA_ACTIVATED' and active['cids'] == selected
+                and active['migrationSha256'] == claim['compositionInputHashes']['quotaMigration']
+                and result['status'] == 'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING'
+                and result['switchOutcome'] == 'REPLACED'
+                and result['planSha256'] == digest == R.sha(R.canonical(claim))
+                and result['versionAfter'] == claim['versionAfter'] == sequence
+                and result['authorization'] == claim['authorization']
+                and result['authorization']['sequence'] == sequence
+                and result['authorization']['sha256'] == active['r3HeadSha256'] == stamp
+                and selected['adapter'] in claim['quotaOperationLocks']
+                and result['wrapperAfter'] == claim['wrapperProposed']['sha256'])
+    except (OSError, R.Held, ValueError, TypeError, KeyError, AttributeError):
+        return False

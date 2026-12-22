@@ -29,7 +29,7 @@ def main(argv):
         operation, sequence, *options = argv
         R.require(sys.flags.isolated and sys.flags.dont_write_bytecode
                   and os.geteuid() == os.getegid() == 0
-                  and operation in {'issue', 'upgrade'} and sequence in {str(Q.V40_FORWARD), str(Q.V40_RETURN)},
+                  and operation in {'issue', 'upgrade'} and sequence.isascii() and sequence.isdecimal() and str(int(sequence)) == sequence,
                   'QUOTA_BOOK_ARGUMENTS_INVALID')
         entry, parse = load_controller(operation)
         if operation == 'issue' and '--supersede' not in options:

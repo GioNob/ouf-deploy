@@ -162,7 +162,7 @@ def execute(pins, *, docker=None):
         R.require(observed['r3'] == plan['predecessor']['r3'], 'QUOTA_B1_HEAD_DRIFT')
         index = R.decode(C.read(pins.inputs, pins.inputs_sha256))
         fields = {'acceptance', 'template', 'context'}
-        if plan['predecessor']['r3']['version'] == M.V40_PREDECESSOR:
+        if 'predecessorRecipeRevision' in plan or plan['predecessor']['r3']['version'] == M.V40_PREDECESSOR:
             fields.add('predecessorRecipes')
         if not a2:
             fields |= {'preparationA', 'rootfs', 'recreation'}
@@ -170,7 +170,7 @@ def execute(pins, *, docker=None):
         accepted = A.decode_manifest(C.read(index['acceptance']['path'], plan['predecessorAcceptanceSha256']))
         R.require(index['acceptance']['sha256'] == plan['predecessorAcceptanceSha256'], 'QUOTA_ACCEPTANCE_DRIFT')
         if 'predecessorRecipes' in fields:
-            check_recipe_binding(bound(index['predecessorRecipes']), accepted, D115_RECIPE_REVISION,
+            check_recipe_binding(bound(index['predecessorRecipes']), accepted, plan.get('predecessorRecipeRevision', D115_RECIPE_REVISION),
                                  'QUOTA_B1_PREDECESSOR_RECIPE_DRIFT')
         context = bound(index['context'])
         successor = context['containerId']

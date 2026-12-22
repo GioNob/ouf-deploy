@@ -136,8 +136,8 @@ class Books:
         release = semantic_t2_release(self.cfg, version)
         t2 = release or (base.get("books") if base and t2_generation else None)
         if op in ("issue", "upgrade") and t2:
-            env.update(semantic_t2_env(t2))
-        volatile = release or (base if version == 40 or t2_generation else None)
+            env.update(semantic_t2_env(t2), **quota_review(self, op, approved))
+        volatile = quota_start(self.cfg, release, version, op) or (base if version == 40 or t2_generation else None)
         if op == "start" and volatile:
             env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
                        OUF_R3_D042_SHA256=volatile["d042"]["sha256"],
@@ -286,7 +286,7 @@ def book_command(path, argv):
 
 
 def semantic_t2_env(books):
-    return {"OUF_R3_T2_DELIVERY": books["delivery"],
+    return {**quota_environment(books), "OUF_R3_T2_DELIVERY": books["delivery"],
             "OUF_R3_T2_PYTHON": str(bound(books["python"])),
             "OUF_R3_T2_PYTHON_SHA256": books["python"]["sha256"],
             "OUF_R3_T2_SITE": str(bound(books["site"])),
@@ -495,3 +495,91 @@ def observation_seconds(cfg):
     seconds = cfg.get("r3ObservationSeconds", 180)
     need(type(seconds) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
     return seconds
+
+
+def quota_environment(books):
+    pair = books.get("quotaPair")
+    return {"OUF_R3_T2_QUOTA": canonical(pair).decode("ascii")} if pair else {}
+
+
+def quota_start(cfg, release, version, op):
+    """Use the D-042 comparison for the selected cohort, including a retained return."""
+    if op != "start" or not release or "quotaPair" not in release:
+        return release
+    site = read(bound(release["site"]))
+    pins = release_probe_inputs(cfg, Path(site["custody"]), cfg["installRoot"], version, release["site"])
+    index = read(bound({"path": pins["C_R3_INPUTS"], "sha256": pins["C_R3_INPUTS_SHA256"]}))
+    files = index["files"]
+    need("quotaMigration" in files, "R3_QUOTA_MIGRATION_REQUIRED")
+    proof = read(bound(files["rootfs"]))
+    head = read(Path(cfg["installRoot"]) / "authorization" / f"{version}.json")
+    need(head["sequence"] == version and proof["rule"] == "D-042"
+         and head["acceptanceSha256"] == files["acceptance"]["sha256"]
+         and all(proof["roles"][role]["containerId"] == row["containerId"]
+                 for role, row in head["roles"].items()), "R3_QUOTA_D042_DRIFT")
+    return dict(release, d042=files["rootfs"])
+
+
+def quota_review(books, op, approved):
+    if op == "issue" and not approved and getattr(books, "quota_review", None):
+        return {"OUF_R3_T2_QUOTA_REVIEW": canonical(books.quota_review).decode("ascii")}
+    return {}
+
+
+def quota_effect(self, op, version, effect):
+    release = semantic_t2_release(self.cfg, version)
+    need(release and "quotaPair" in release, "R3_QUOTA_PAIR_DRIFT")
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C",
+           **semantic_t2_env(release), "OUF_R3_T2_QUOTA_EFFECT": effect}
+    result = self.invoke(self.binding(op, version), ["plan"], env, None)
+    try:
+        row = json.loads(result.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Held("R3_QUOTA_RESULT_DRIFT") from None
+    if effect == "readback":
+        save(self.home / ("quota-observation-" + uuid.uuid4().hex), row)
+    require_book_result(result.returncode == 0, result, row, True)
+    return row
+
+
+def quota_start_sources(books, version, sources):
+    required = {"tools/semantic_provider_routes/quota_migration.py", "tools/semantic_provider_r3/operate.py"}
+    operate = "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"
+    boot = "INSTALL_R3_AUTOSTART_WITH_QUOTA_PAIR"
+    need(type(sources) is dict and sources.keys() == required and all(map(hex64, sources.values())), operate)
+    for sequence in (version, version + 1):
+        try:
+            raw = books.binding("start", sequence).read_bytes()
+            for name, stamp in sources.items():
+                pattern = rb"^  fetch " + re.escape(name.encode()) + rb" (\S+)$"
+                need(re.findall(pattern, raw, re.M) == [stamp.encode()], operate)
+        except (OSError, Held):
+            raise Held(operate) from None
+    try:
+        unit = trusted("/etc/systemd/system/ouf-semantic-r3-autostart.service").read_bytes()
+        commands = re.findall(rb"^ExecStart=(.+)$", unit, re.M)
+        need(len(commands) == 1, boot)
+        _, isolated, bytecode, entry, option, config = commands[0].decode("ascii").split()
+        root = Path(config).parent
+        need((isolated, bytecode, option) == ("-I", "-B", "--config")
+             and Path(entry) == root / "source/scripts/autostart-semantic-provider-r3.py", boot)
+        receipt = read(root / "installation-result.json")
+        need(receipt["status"] == "R3_AUTOSTART_INSTALLED_ENABLED", boot)
+        for name, stamp in sources.items():
+            path = root / "source" / name
+            need(receipt["installedSha256"][str(path)] == stamp, boot)
+            bound({"path": str(path), "sha256": stamp})
+    except (OSError, Held, ValueError, KeyError, TypeError):
+        raise Held(boot) from None
+
+
+def quota_preflight(self, version):
+    row = quota_effect(self, "issue", version, "preflight")
+    need(row["status"] == "QUOTA_PREFLIGHT_READY" and hex64(row["inputsSha256"]),
+         "R3_QUOTA_PREFLIGHT_DRIFT")
+    quota_start_sources(self, version, row.get("startSources"))
+    return {"inputsSha256": row["inputsSha256"], "pending": row["pending"]}
+
+
+def quota_readback(self, version):
+    return quota_effect(self, "upgrade", version, "readback")

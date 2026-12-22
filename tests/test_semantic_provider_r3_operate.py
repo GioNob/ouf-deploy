@@ -482,7 +482,7 @@ class PortableTests(unittest.TestCase):
                 returned = {'sequence': 27, 'supersedes': R.sha(R.canonical(head)),
                             'roles': {r: {'containerId': cid} for r, cid in prior.items()}}
                 (root / '26.json').write_bytes(R.canonical(head))
-                self.assertEqual(M.start_window(returned, root), window)
+                self.assertIsNone(M.start_window(returned, root))
                 self.assertIsNone(M.start_window(head | {'sequence': 28}, root))
                 for now in (99, 200):
                     with self.subTest(now=now), patch.object(W.time, 'time', return_value=now):

@@ -10,7 +10,7 @@ from urllib.parse import quote
 from ingress import verified
 from mandate import PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
-from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
+from runbooks import Books, SUCCESS, quota_preflight, quota_readback, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
@@ -436,7 +436,7 @@ class Cutover:
                  and result["worker"] == "on" and result["readiness"] == "UP"
                  and result["ingress"] == "VERIFIED" and result["probe"] == "C_PROBE_PASSED",
                  "FORWARD_COMPLETION_UNPROVEN")
-            save(path, {"pointers": pointers, "result": digest(result), "head": plan["sequence"]})
+            save(path, pair_archive(self, plan, {"pointers": pointers, "result": digest(result), "head": plan["sequence"]}))
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         self.retire(stage, archive, keys, "completed-forward")
@@ -479,7 +479,7 @@ class Cutover:
                  and staged["cid"] == plan["old"] and staged["parent"] == digest(plan),
                  "RETURN_COMPLETION_UNPROVEN")
             saved_cid = None if "createdFrom" in plan or "beforeCreate" in plan else plan["source"]
-            save(path, return_archive(self, pointers, plan, staged, result, saved_cid))
+            save(path, pair_archive(self, plan, return_archive(self, pointers, plan, staged, result, saved_cid)))
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         completed = self.root / "completed-forward"
@@ -668,7 +668,7 @@ class Cutover:
     def restore_stage(self, plan, sup):
         need(self.with_window(self.restore_plan(plan["head"]), reviewed=plan) == plan, "RETURN_RECOVERY_DRIFT")
         source, cid = plan["source"], plan["old"]
-        candidate = plan["candidate"]
+        candidate, sup = plan["candidate"], restore_pair_upgrade(self, plan, sup)
         self.publish(plan, replace=True)
         if candidate and not candidate["failed"]:
             if "createdFrom" in plan:
@@ -729,7 +729,7 @@ class Cutover:
                 claim = read(checkpoint_owner(directory, tip, op) / (op + ".claim"))
                 need(claim["parent"] == digest(checkpoint_stage(directory, stage, tip, op)), "COMMITTED_STAGE_DRIFT")
                 checked_checkpoint_book(self, directory, tip, op, claim)
-        installed = first["sequence"] if "upgrade.claim" in checkpoint else first["head"]
+        installed = checkpoint_version(self, first, checkpoint)
         sup = self.supervisor(installed)
         state = committed_state(self, directory, tip, checkpoint, sup)
         need(state in committed_r3_states(checkpoint) and self.observe(stage["cid"], stage["profile"], sup) == stage["epoch"],
@@ -899,14 +899,14 @@ class Cutover:
         installed = version
         if not self.forward and version != source_head:
             origin = self.issuing_run(self.owner("forward-stage"))
-            if not (origin / "upgrade.receipt").exists() and (origin / "upgrade.claim").exists():
+            if legacy_pending_upgrade(self, origin, version):
                 claim = read(origin / "upgrade.claim")
                 need(claim["parent"] == digest(read(origin / "stage")), "COMMITTED_STAGE_DRIFT")
                 self.book_result(origin, "upgrade", claim)
             elif not (origin / "upgrade.receipt").exists():
                 issue = self.approved_issue(origin, read(origin / "stage"), version)
                 book = return_upgrade_book(self.cfg, origin, frame, issue["payloadSha256"])
-                reconciliation = book.call("upgrade", version)
+                reconciliation = reviewed_upgrade(book, origin, version)
                 need(reconciliation["versionBefore"] == source_head and reconciliation["versionAfter"] == version
                      and reconciliation["authorization"]["sha256"] == issue["payloadSha256"]
                      and (frame.get("rowModel", {}).get("roles") != STEP_B
@@ -930,7 +930,7 @@ class Cutover:
             r3 = None
         else:
             try:
-                r3 = self.books.call(kind, version)
+                r3 = pair_observation(self, kind, version)
             except Held as error:
                 if "quotaReturn" in frame and str(error) in ("RUNBOOK_HELD", "R3_HEAD_DRIFT"):
                     raise Held("RETURN_HEAD_DRIFT") from None
@@ -941,10 +941,10 @@ class Cutover:
                 need(observation["authorization"]["sha256"] == frame["quotaReturn"]["head"]
                      and observation["configurationSha256"] == frame["quotaReturn"]["configuration"], "RETURN_HEAD_DRIFT")
             need(r3["installRoot"] == self.cfg["installRoot"] and
-                 set(self.cfg["roleCids"]) == {v["cid"] for v in observation["candidates"].values()} and
+                 pair_roles(self, version) == {v["cid"] for v in observation["candidates"].values()} and
                  set(self.cfg["roleTables"]) == {v["tableName"] for v in observation["tables"].values()},
                  "R3_INSTALLATION_DRIFT")
-        self.observe(frame["source"], frame["previous"], sup)
+        pair_plan(self, frame, sequence, sup)
         if kind == "start":
             self.closed(sup)
         else:
@@ -994,9 +994,9 @@ class Cutover:
         names = set(self.cfg["roleTables"])
         need(len(names) == 2 and sup["semanticIngress"]["table"] in names
              and not any(r.get("table", {}).get("name") in names for r in tables), "ROLE_TABLES_PRESENT")
-        for cid in self.cfg["roleCids"]:
+        for cid in stopped_pair_roles(self, sup):
             row = self.engine.inspect(cid)
-            need(row["Id"] == cid and row["State"]["Status"] == "exited"
+            need(row["Id"] == cid and stopped_pair_status(self, cid, row["State"]["Status"])
                  and row["State"]["Pid"] == 0, "COHORT_NOT_STOPPED")
 
     def prepare_stage(self, plan):
@@ -1067,7 +1067,7 @@ class Cutover:
         failed = check_retention(self, plan)
         # Last gate before cleanup, owner publication and the initial stop.
         if "rowModel" in plan:
-            drain_before_stop(self, plan, version, sup)
+            pair_drain(self, plan, version, sup)
         if failed:
             removal = {"cid": failed, "parent": digest(plan)}
             self.log.effect("remove-archived", removal,
@@ -1131,7 +1131,7 @@ class Cutover:
         issue, proof = None, gated_drain_proof(self, plan, cid)
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
-            issue = self.books.call("issue", seq)
+            issue = pair_issue(self, plan, cid, seq)
             need(issue["previousHead"]["sequence"] == version and issue["payload"]["sequence"] == seq
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
                  and issue["compositionInputHashes"]["semanticProfile"] == digest(target)
@@ -1187,7 +1187,7 @@ class Cutover:
                 saved = read(claim)
                 need(saved["parent"] == parent, "COMMITTED_STAGE_DRIFT")
                 check(saved["plan"])
-                self.book_result(log.path, op, saved)
+                finish_book_claim(self, log, books, op, seq, saved)
                 return saved["plan"]
             proposal = books.call(op, seq)
             check(proposal)
@@ -1205,7 +1205,7 @@ class Cutover:
                      "UPGRADE_SCOPE_DRIFT")
             if not (log.path / "upgrade.claim").exists():
                 self.closed(self.supervisor(plan["head"]))
-            applied("upgrade", issuing_books, upgrade_scope)
+            pair_upgrade(self, plan, stage, applied, issuing_books, upgrade_scope)
         sup = self.supervisor(seq)
         need(sup["semanticIngress"]["profile"] == profile, "START_PROFILE_DRIFT")
         if recovering or stage["issue"]:
@@ -1219,7 +1219,7 @@ class Cutover:
         def before_start(proposal):
             nonlocal pending_start
             recheck_dns()
-            pending_start = proposal
+            pending_start = pair_reopen(self, plan, stage, proposal)
 
         try:
             start = applied("start", self.books, lambda row: need(
@@ -1256,7 +1256,7 @@ class Cutover:
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
                 row["observation"]["semantic"]["containerId"] == cid, "PROBE_CID_DRIFT"))
-            need(self.authority() == chain, "FINAL_HEAD_DRIFT")
+            pair_complete(self, plan, stage, chain)
             self.ready(cid, profile, generation)
             until(lambda: self.check_verified(sup, profile, cid, seq), 60, "FINAL_READBACK_HELD",
                   pause=INGRESS_PAUSE)
@@ -1603,7 +1603,7 @@ class Cutover:
              and authority["decision"] == "OPERATE"
              and observation["configurationSha256"] == original["configurationSha256"]
              and set(candidates) == set(tables) == roles
-             and {row["cid"] for row in candidates.values()} == set(self.cfg["roleCids"])
+             and {row["cid"] for row in candidates.values()} == pair_roles(self, authority["sequence"])
              and {row["tableName"] for row in tables.values()} == set(self.cfg["roleTables"])
              and all(row["tableName"] == original["tables"][role]["tableName"] for role, row in tables.items()),
              "PARTIAL_STOP_R3_SCOPE_DRIFT")
@@ -2642,10 +2642,10 @@ def probe_retry_plan(self, origin):
          and started["planSha256"] == start["plan"]["planSha256"] and started["dockerStartRequests"] == 2,
          "PROBE_RETRY_START_UNPROVEN")
     previous = historical["observation"]["r3"]
-    probe_retry_r3(previous, started["lastObservation"], self.cfg["roleCids"], head)
+    probe_retry_r3(previous, started["lastObservation"], pair_roles(self, head), head)
     reconciliation, original_stop = probe_stop_checkpoint(self, origin)
     if original_stop is not None:
-        probe_retry_r3(original_stop, previous, self.cfg["roleCids"], head, require_ready=False)
+        probe_retry_r3(original_stop, previous, pair_roles(self, head), head, require_ready=False)
     if (origin / "failure-stop.reconciliation").exists():
         need(read(origin / "failure-stop.reconciliation") == reconciliation, "PROBE_RETRY_STOP_RECONCILIATION_DRIFT")
     result, outcome = probe_outcome(self, origin, origin, "probe", historical, head)
@@ -2681,7 +2681,7 @@ def probe_retry_check(self, origin, frozen, book):
          and {k: v for k, v in book["bindings"].items() if k != "output_directory"} ==
              {k: v for k, v in historical["bindings"].items() if k != "output_directory"},
          "PROBE_RETRY_BOOK_DRIFT")
-    probe_retry_r3(observed["r3"], previous["r3"], self.cfg["roleCids"], head)
+    probe_retry_r3(observed["r3"], previous["r3"], pair_roles(self, head), head)
     epochs = {role: row["epoch"]["epoch"] for role, row in previous["r3"]["candidates"].items()}
     stage = read(origin / "stage")
     cid, profile, generation = (stage[k] for k in ("cid", "profile", "generation"))
@@ -2859,7 +2859,7 @@ def checkpoint_stage(original, stage, tip, op):
 def checked_checkpoint_book(self, original, tip, op, claim):
     owner = checkpoint_owner(original, tip, op)
     if op != "start" or not (owner / START_RECONCILIATION).is_file():
-        self.book_result(owner, op, claim)
+        observe_book_claim(self, owner, op, claim)
 
 
 def committed_state(self, directory, tip, checkpoint, sup):
@@ -2881,7 +2881,7 @@ def book_receipt(self, origin, op, claim):
 
 
 def restore_stop_verified(self, origin, first, version):
-    self.closed(self.supervisor(version))
+    self.closed(self.supervisor(first["installed"] if first.get("reconcileUpgrade") else version))
     if first.get("stop") and (origin / "stop.claim").is_file() and not (origin / "detach.claim").is_file():
         self.book_result(origin, "stop", first["stop"])
 
@@ -3667,3 +3667,277 @@ def check_database_state(self, plan, signed, deadline, repair):
                 save(path, receipt)
     else:
         database.verify(database.Database(self.cfg), expected, deadline=deadline)
+
+
+def pair_config(self, version):
+    releases = self.cfg.get("semanticT2Base", {}).get("releases", {})
+    return releases.get(str(version - 1), {}).get("quotaPair")
+
+
+def pair_roles(self, version):
+    pair = pair_config(self, version)
+    if not pair:
+        return set(self.cfg["roleCids"])
+    root = Path(self.cfg["installRoot"]) / "authorization"
+    original = read(root / f"{version-1}.json")
+    current = read(root / f"{version}.json")
+    prior = {role: row["containerId"] for role, row in original["roles"].items()}
+    active = {role: row["containerId"] for role, row in current["roles"].items()}
+    need(current["sequence"] == version and current["decision"] == "OPERATE"
+         and current["supersedes"] == digest(original) == pair["headSha256"]
+         and current["lease"] == original["lease"] and current["acceptanceSha256"] != original["acceptanceSha256"]
+         and set(prior.values()) == set(self.cfg["roleCids"]) and active["adapter"] == prior["adapter"]
+         and active["southbound"] not in prior.values(), "R3_QUOTA_COHORT_DRIFT")
+    return set(active.values())
+
+
+def stopped_pair_roles(self, sup):
+    roles = set(self.cfg["roleCids"])
+    south = sup["semanticIngress"].get("containerId")
+    if south and south not in roles:
+        for release in self.cfg.get("semanticT2Base", {}).get("releases", {}).values():
+            if "quotaPair" in release:
+                current = pair_roles(self, release["quotaPair"]["origin"] + 1)
+                need(south in current, "R3_QUOTA_COHORT_DRIFT")
+                return roles | current
+    return roles
+
+
+def stopped_pair_status(self, cid, status):
+    return status == "exited" or (cid not in self.cfg["roleCids"] and status == "created")
+
+
+def pair_checkpoint(self, plan, state, evidence):
+    """The A2 entrypoint owns the lock. A replay may only confirm the same evidence."""
+    model = plan.get("rowModel")
+    if not model:
+        return
+    pair = pair_config(self, model["forward"])
+    if not pair or plan["sequence"] == model["origin"]:
+        return
+    seq = plan["sequence"]
+    need(seq in (model["forward"], model["return"]) and pair["origin"] == model["origin"],
+         "R3_QUOTA_PAIR_DRIFT")
+    states = pair_states(seq == model["forward"])
+    need(state in states, "R3_QUOTA_STATE_DRIFT")
+    position = states.index(state)
+    path = self.forward_creation() / f"quota-{seq}-{state}"
+    scope = dict(pair=digest(pair), attempt=path.parent.name, sequence=seq, original=plan["old"])
+    previous = None
+    if position:
+        prior = read(path.parent / f"quota-{seq}-{states[position - 1]}")
+        need(all(prior[k] == value for k, value in scope.items())
+             and prior["state"] == states[position - 1], "R3_QUOTA_CHECKPOINT_DRIFT")
+        if state in ("SWITCHED", "READ_BACK", "OPENING", "OPERATE"):
+            need(prior["evidence"] == evidence, "R3_QUOTA_HEAD_DRIFT")
+        previous = digest(prior)
+    proof = dict(scope, state=state, evidence=evidence, previous=previous)
+    if path.exists():
+        need(read(path) == proof, "R3_QUOTA_CHECKPOINT_DRIFT")
+    else:
+        save(path, proof)
+
+
+def pair_states(forward):
+    return ("QUIESCED", "RENEWING_ACCEPTANCE" if forward else "RESTORING_ACCEPTANCE",
+            "ACCEPTANCE_READY", "SIGNED", "SWITCHED", "READ_BACK", "OPENING", "OPERATE")
+
+
+def pair_issue(self, plan, cid, seq):
+    pair_checkpoint(self, plan, "QUIESCED", plan["head"])
+    pair_checkpoint(self, plan, "RENEWING_ACCEPTANCE" if self.forward else "RESTORING_ACCEPTANCE", cid)
+    issue = reviewed_pair_issue(self, plan, seq)
+    model = plan.get("rowModel")
+    if model and pair_config(self, model["forward"]):
+        hashes = issue["compositionInputHashes"]
+        need(hex64(hashes.get("quotaMigration")) and issue["payload"]["acceptanceSha256"] == hashes["acceptance"],
+             "R3_QUOTA_ACCEPTANCE_DRIFT")
+        pair_checkpoint(self, plan, "ACCEPTANCE_READY", {k: hashes[k] for k in ("acceptance", "quotaMigration")})
+    return issue
+
+
+def pair_upgrade(self, plan, stage, applied, books, check):
+    issue = stage["issue"]
+    pair_checkpoint(self, plan, "SIGNED", issue["payloadSha256"])
+    upgrade = applied("upgrade", books, check)
+    if "quotaMigration" in issue.get("compositionInputHashes", {}):
+        need(checked_pair_upgrade(self, upgrade, issue) and upgrade["quotaOperationLocks"],
+             "R3_QUOTA_UPGRADE_DRIFT")
+        pair_readback(self, plan, books, upgrade, issue["payloadSha256"])
+
+
+def pair_reopen(self, plan, stage, proposal):
+    issue = pair_stage_issue(self, plan, stage)
+    if issue and "quotaMigration" in issue.get("compositionInputHashes", {}):
+        observed = proposal["observation"]
+        need(observed["authorization"]["sha256"] == issue["payloadSha256"]
+             and {row["cid"] for row in observed["candidates"].values()} == pair_roles(self, plan["sequence"]),
+             "R3_QUOTA_REOPEN_DRIFT")
+        pair_checkpoint(self, plan, "OPENING", issue["payloadSha256"])
+    return proposal
+
+
+def pair_complete(self, plan, stage, chain):
+    need(self.authority() == chain, "FINAL_HEAD_DRIFT")
+    if (issue := pair_stage_issue(self, plan, stage)):
+        pair_checkpoint(self, plan, "OPERATE", issue["payloadSha256"])
+
+
+def pair_stage_issue(self, plan, stage):
+    model = plan.get("rowModel")
+    if (not stage["issue"] and "committedFrom" in plan and model and pair_config(self, model["forward"])
+            and plan["sequence"] != model["origin"]):
+        return read(self.root / plan["committedFrom"] / "stage")["issue"]
+    return stage["issue"]
+
+
+def reviewed_pair_issue(self, plan, seq):
+    if self.forward and "quotaPreflight" in plan:
+        self.books.quota_review = plan["quotaPreflight"]
+    return self.books.call("issue", seq)
+
+
+def pair_plan(self, plan, sequence, sup):
+    model = plan.get("rowModel")
+    if model and self.forward and pair_config(self, sequence):
+        plan["quotaPreflight"] = quota_preflight(self.books, sequence)
+    self.observe(plan["source"], plan["previous"], sup)
+
+
+def pair_drain(self, plan, version, sup):
+    def recheck():
+        if self.forward and pair_config(self, plan["sequence"]):
+            need(quota_preflight(self.books, plan["sequence"]) == plan["quotaPreflight"],
+                 "R3_QUOTA_PREFLIGHT_DRIFT")
+    recheck()
+    drain_before_stop(self, plan, version, sup)
+    recheck()
+
+
+def checked_pair_upgrade(self, upgrade, issue):
+    if self.forward:
+        return hex64(issue.get("windowSha256")) and upgrade["windowSha256"] == issue["windowSha256"]
+    return "windowSha256" not in issue and "windowSha256" not in upgrade
+
+
+def pair_readback(self, plan, books, upgrade, head):
+    pair_checkpoint(self, plan, "SWITCHED", head)
+    seq = plan["sequence"]
+    path = self.forward_creation() / f"quota-{seq}-readback.receipt"
+    # No one-shot claim. A denied or interrupted observation can be repeated.
+    proof = read(path) if path.exists() else quota_readback(books, seq)
+    expected = "QUOTA_ACTIVATED" if self.forward else "QUOTA_PREDECESSOR_VERIFIED"
+    need(proof == dict(status=expected, planSha256=upgrade["planSha256"], r3HeadSha256=head),
+         "R3_QUOTA_READBACK_DRIFT")
+    if not path.exists():
+        save(path, proof)
+    pair_checkpoint(self, plan, "READ_BACK", head)
+
+
+def pair_archive(self, plan, archive):
+    model = plan.get("rowModel")
+    if model and pair_config(self, model["forward"]):
+        folder = self.forward_creation()
+        files = {path.name: digest(read(path)) for path in folder.glob("quota-*")}
+        if plan["sequence"] != model["origin"]:
+            prefix = f"quota-{plan['sequence']}-"
+            need(all(prefix + name in files for name in ("READ_BACK", "readback.receipt", "OPERATE")),
+                 "R3_QUOTA_READBACK_REQUIRED")
+        archive["quota"] = dict(attempt=folder.name, checkpoints=files)
+    return archive
+
+
+def pair_observation(self, kind, version):
+    if self.forward or kind != "start" or not pair_config(self, version):
+        return self.books.call(kind, version)
+    # Returning from a switched, idle cohort requires no start authorization.
+    row = self.books.call("stop", version, observe_stopped=True)
+    obs = row["lastObservation"]
+    need(row.get("reason") == "R3_STOP_NO_RUNNING_CANDIDATE"
+         and obs["authorization"]["sequence"] == version and obs["authorization"]["decision"] == "OPERATE"
+         and obs["lease"] == PARTIAL_STOP_CLOSED and obs["supervisor"]["state"] == "WAITING",
+         "R3_QUOTA_RETURN_DRIFT")
+    return dict(installRoot=self.cfg["installRoot"], observation=obs)
+
+
+def legacy_pending_upgrade(self, origin, version):
+    return ((origin / "upgrade.claim").exists() and not (origin / "upgrade.receipt").exists()
+            and not pair_config(self, version))
+
+
+def reviewed_upgrade(book, origin, version):
+    # Re-observe the signed publication even when A2 already reserved the
+    # effect. The quota controller returns the original proposal in every
+    # recoverable position, including a committed rename without a receipt.
+    proposal = book.call("upgrade", version)
+    path = origin / "upgrade.claim"
+    if path.exists():
+        claim = read(path)
+        need(claim == lifecycle_book_claim(digest(read(origin / "stage")), proposal, "upgrade"),
+             "COMMITTED_STAGE_DRIFT")
+    return proposal
+
+
+def checkpoint_version(self, first, checkpoint):
+    if "upgrade.claim" not in checkpoint:
+        return first["head"]
+    model = first.get("rowModel")
+    if "upgrade.receipt" not in checkpoint and model and pair_config(self, model["forward"]):
+        # The target directory can still be partial. Supervisor status and
+        # the lease journal are shared and checked by the upgrade controller.
+        return first["head"]
+    return first["sequence"]
+
+
+def pending_pair_upgrade(self, origin, op):
+    if op != "upgrade" or (origin / "upgrade.receipt").exists():
+        return False
+    model = read(origin / "plan").get("rowModel")
+    return model and pair_config(self, model["forward"])
+
+
+def observe_book_claim(self, owner, op, claim):
+    if pending_pair_upgrade(self, owner, op):
+        version = read(owner / "plan")["sequence"]
+        reviewed_upgrade(Books(self.cfg, owner), owner, version)
+    else:
+        self.book_result(owner, op, claim)
+
+
+def finish_book_claim(self, log, books, op, seq, claim):
+    if not pending_pair_upgrade(self, log.path, op):
+        return self.book_result(log.path, op, claim)
+    proposal = reviewed_upgrade(books, log.path, seq)
+    result = books.call("upgrade", seq, proposal["planSha256"])
+    need(result["status"] == SUCCESS["upgrade"] and result["authorization"] == proposal["authorization"]
+         and result["versionAfter"] == seq and result["switchOutcome"] == "REPLACED"
+         and result["wrapperAfter"] == proposal["wrapperProposed"]["sha256"], "RUNBOOK_RESULT_DRIFT")
+    save(log.path / "upgrade.receipt", {"planSha256": digest(claim), "result": result})
+    return result
+
+
+def restore_pair_upgrade(self, plan, sup):
+    # A return can itself be interrupted before detach. Recover the stopped
+    # predecessor before reconnecting, never after the Semantic peer changed.
+    upgrade = plan.get("reconcileUpgrade")
+    version = plan["head"]
+    if not upgrade or not pair_config(self, version):
+        return sup
+    owner = self.root / plan["returnFrom"]
+    if not (owner / "reconcile-upgrade.receipt").exists():
+        origin = self.issuing_run(self.owner("forward-stage"))
+        book = return_upgrade_book(self.cfg, origin, plan, upgrade["authorization"]["sha256"], guard=self.window_guard)
+        need(reviewed_upgrade(book, origin, version) == upgrade, "RETURN_UPGRADE_DRIFT")
+        claim = owner / "reconcile-upgrade.claim"
+        if claim.exists():
+            need(read(claim) == upgrade, "RETURN_UPGRADE_DRIFT")
+        else:
+            save(claim, upgrade)
+        result = book.call("upgrade", version, upgrade["planSha256"])
+        save(owner / "reconcile-upgrade.receipt", {"planSha256": digest(upgrade), "result": result})
+    result = self.effect_result(owner, "reconcile-upgrade", upgrade)
+    need(result["status"] == SUCCESS["upgrade"] and result["authorization"] == upgrade["authorization"]
+         and result["planSha256"] == upgrade["planSha256"], "RETURN_UPGRADE_DRIFT")
+    sup = self.supervisor(version)
+    self.closed(sup)
+    return sup

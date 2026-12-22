@@ -4,10 +4,10 @@ set -euo pipefail
 umask 077
 
 case "${1:-}:${2:-}" in
-  issue:43|issue:44|upgrade:43|upgrade:44) ;;
+  issue:*|upgrade:*) ;;
   *) exit 2 ;;
 esac
-[[ $EUID == 0 ]] || exit 2
+[[ $EUID == 0 && ${2:-} =~ ^[1-9][0-9]{0,2}$ ]] || exit 2
 delivery=${OUF_R3_QUOTA_DELIVERY:?}
 manifest=${OUF_R3_QUOTA_MANIFEST_SHA256:?}
 python=${OUF_R3_QUOTA_PYTHON:?}

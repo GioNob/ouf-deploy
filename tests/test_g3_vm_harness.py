@@ -16,7 +16,7 @@ from unittest.mock import Mock, call, patch
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
 from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, SEMANTIC_T2, offline_base, scenario_run,
-                     stage_semantic_t2_executor, stage_suite, uses_site_engine, wait_boot)
+                     stage_adapter_switch, stage_semantic_t2_executor, stage_suite, uses_site_engine, wait_boot)
 from receipts import contract, engine_observation, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -69,6 +69,22 @@ from module_release import profile_options
 assert Path(runbooks.__file__) == library / 'runbooks.py'
 assert Path(profile_options.__file__) == library / 'module_release' / 'profile_options.py'
 ''', str(destination / 'semantic-t2-executor')], cwd=destination, check=True, timeout=30)
+
+    def test_semantic_release_controller_imports_from_the_staged_delivery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp)
+            stage_adapter_switch(destination, quota=False)
+            delivery = destination / 'adapter-switch-controllers'
+            subprocess.run([sys.executable, '-I', '-B', '-c', '''
+import sys
+from pathlib import Path
+
+delivery = Path(sys.argv[1])
+sys.path.insert(0, str(delivery))
+from tools.semantic_provider_r3 import semantic_t2
+
+assert Path(semantic_t2.__file__).is_relative_to(delivery)
+''', str(delivery)], cwd=destination, check=True, timeout=30)
 
     def test_command_error_keeps_stderr_and_exit_code(self):
         sys.path.insert(0, str(VM / 'g3'))
