@@ -668,7 +668,7 @@ class Cutover:
     def restore_stage(self, plan, sup):
         need(self.with_window(self.restore_plan(plan["head"]), reviewed=plan) == plan, "RETURN_RECOVERY_DRIFT")
         source, cid = plan["source"], plan["old"]
-        candidate = plan["candidate"]
+        candidate, sup = plan["candidate"], restore_pair_upgrade(self, plan, sup)
         self.publish(plan, replace=True)
         if candidate and not candidate["failed"]:
             if "createdFrom" in plan:
@@ -729,7 +729,7 @@ class Cutover:
                 claim = read(checkpoint_owner(directory, tip, op) / (op + ".claim"))
                 need(claim["parent"] == digest(checkpoint_stage(directory, stage, tip, op)), "COMMITTED_STAGE_DRIFT")
                 checked_checkpoint_book(self, directory, tip, op, claim)
-        installed = first["sequence"] if "upgrade.claim" in checkpoint else first["head"]
+        installed = checkpoint_version(self, first, checkpoint)
         sup = self.supervisor(installed)
         state = committed_state(self, directory, tip, checkpoint, sup)
         need(state in committed_r3_states(checkpoint) and self.observe(stage["cid"], stage["profile"], sup) == stage["epoch"],
@@ -899,14 +899,14 @@ class Cutover:
         installed = version
         if not self.forward and version != source_head:
             origin = self.issuing_run(self.owner("forward-stage"))
-            if not (origin / "upgrade.receipt").exists() and (origin / "upgrade.claim").exists():
+            if legacy_pending_upgrade(self, origin, version):
                 claim = read(origin / "upgrade.claim")
                 need(claim["parent"] == digest(read(origin / "stage")), "COMMITTED_STAGE_DRIFT")
                 self.book_result(origin, "upgrade", claim)
             elif not (origin / "upgrade.receipt").exists():
                 issue = self.approved_issue(origin, read(origin / "stage"), version)
                 book = return_upgrade_book(self.cfg, origin, frame, issue["payloadSha256"])
-                reconciliation = book.call("upgrade", version)
+                reconciliation = reviewed_upgrade(book, origin, version)
                 need(reconciliation["versionBefore"] == source_head and reconciliation["versionAfter"] == version
                      and reconciliation["authorization"]["sha256"] == issue["payloadSha256"]
                      and (frame.get("rowModel", {}).get("roles") != STEP_B
@@ -1187,7 +1187,7 @@ class Cutover:
                 saved = read(claim)
                 need(saved["parent"] == parent, "COMMITTED_STAGE_DRIFT")
                 check(saved["plan"])
-                self.book_result(log.path, op, saved)
+                finish_book_claim(self, log, books, op, seq, saved)
                 return saved["plan"]
             proposal = books.call(op, seq)
             check(proposal)
@@ -2859,7 +2859,7 @@ def checkpoint_stage(original, stage, tip, op):
 def checked_checkpoint_book(self, original, tip, op, claim):
     owner = checkpoint_owner(original, tip, op)
     if op != "start" or not (owner / START_RECONCILIATION).is_file():
-        self.book_result(owner, op, claim)
+        observe_book_claim(self, owner, op, claim)
 
 
 def committed_state(self, directory, tip, checkpoint, sup):
@@ -2881,7 +2881,7 @@ def book_receipt(self, origin, op, claim):
 
 
 def restore_stop_verified(self, origin, first, version):
-    self.closed(self.supervisor(version))
+    self.closed(self.supervisor(first["installed"] if first.get("reconcileUpgrade") else version))
     if first.get("stop") and (origin / "stop.claim").is_file() and not (origin / "detach.claim").is_file():
         self.book_result(origin, "stop", first["stop"])
 
@@ -3858,3 +3858,86 @@ def pair_observation(self, kind, version):
          and obs["lease"] == PARTIAL_STOP_CLOSED and obs["supervisor"]["state"] == "WAITING",
          "R3_QUOTA_RETURN_DRIFT")
     return dict(installRoot=self.cfg["installRoot"], observation=obs)
+
+
+def legacy_pending_upgrade(self, origin, version):
+    return ((origin / "upgrade.claim").exists() and not (origin / "upgrade.receipt").exists()
+            and not pair_config(self, version))
+
+
+def reviewed_upgrade(book, origin, version):
+    # Re-observe the signed publication even when A2 already reserved the
+    # effect. The quota controller returns the original proposal in every
+    # recoverable position, including a committed rename without a receipt.
+    proposal = book.call("upgrade", version)
+    path = origin / "upgrade.claim"
+    if path.exists():
+        claim = read(path)
+        need(claim == lifecycle_book_claim(digest(read(origin / "stage")), proposal, "upgrade"),
+             "COMMITTED_STAGE_DRIFT")
+    return proposal
+
+
+def checkpoint_version(self, first, checkpoint):
+    if "upgrade.claim" not in checkpoint:
+        return first["head"]
+    model = first.get("rowModel")
+    if "upgrade.receipt" not in checkpoint and model and pair_config(self, model["forward"]):
+        # The target directory can still be partial. Supervisor status and
+        # the lease journal are shared and checked by the upgrade controller.
+        return first["head"]
+    return first["sequence"]
+
+
+def pending_pair_upgrade(self, origin, op):
+    if op != "upgrade" or (origin / "upgrade.receipt").exists():
+        return False
+    model = read(origin / "plan").get("rowModel")
+    return model and pair_config(self, model["forward"])
+
+
+def observe_book_claim(self, owner, op, claim):
+    if pending_pair_upgrade(self, owner, op):
+        version = read(owner / "plan")["sequence"]
+        reviewed_upgrade(Books(self.cfg, owner), owner, version)
+    else:
+        self.book_result(owner, op, claim)
+
+
+def finish_book_claim(self, log, books, op, seq, claim):
+    if not pending_pair_upgrade(self, log.path, op):
+        return self.book_result(log.path, op, claim)
+    proposal = reviewed_upgrade(books, log.path, seq)
+    result = books.call("upgrade", seq, proposal["planSha256"])
+    need(result["status"] == SUCCESS["upgrade"] and result["authorization"] == proposal["authorization"]
+         and result["versionAfter"] == seq and result["switchOutcome"] == "REPLACED"
+         and result["wrapperAfter"] == proposal["wrapperProposed"]["sha256"], "RUNBOOK_RESULT_DRIFT")
+    save(log.path / "upgrade.receipt", {"planSha256": digest(claim), "result": result})
+    return result
+
+
+def restore_pair_upgrade(self, plan, sup):
+    # A return can itself be interrupted before detach. Recover the stopped
+    # predecessor before reconnecting, never after the Semantic peer changed.
+    upgrade = plan.get("reconcileUpgrade")
+    version = plan["head"]
+    if not upgrade or not pair_config(self, version):
+        return sup
+    owner = self.root / plan["returnFrom"]
+    if not (owner / "reconcile-upgrade.receipt").exists():
+        origin = self.issuing_run(self.owner("forward-stage"))
+        book = return_upgrade_book(self.cfg, origin, plan, upgrade["authorization"]["sha256"], guard=self.window_guard)
+        need(reviewed_upgrade(book, origin, version) == upgrade, "RETURN_UPGRADE_DRIFT")
+        claim = owner / "reconcile-upgrade.claim"
+        if claim.exists():
+            need(read(claim) == upgrade, "RETURN_UPGRADE_DRIFT")
+        else:
+            save(claim, upgrade)
+        result = book.call("upgrade", version, upgrade["planSha256"])
+        save(owner / "reconcile-upgrade.receipt", {"planSha256": digest(upgrade), "result": result})
+    result = self.effect_result(owner, "reconcile-upgrade", upgrade)
+    need(result["status"] == SUCCESS["upgrade"] and result["authorization"] == upgrade["authorization"]
+         and result["planSha256"] == upgrade["planSha256"], "RETURN_UPGRADE_DRIFT")
+    sup = self.supervisor(version)
+    self.closed(sup)
+    return sup

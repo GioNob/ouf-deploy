@@ -542,10 +542,42 @@ def quota_effect(self, op, version, effect):
     return row
 
 
+def quota_start_sources(books, version, sources):
+    required = {"tools/semantic_provider_routes/quota_migration.py", "tools/semantic_provider_r3/operate.py"}
+    operate = "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"
+    boot = "INSTALL_R3_AUTOSTART_WITH_QUOTA_PAIR"
+    need(type(sources) is dict and sources.keys() == required and all(map(hex64, sources.values())), operate)
+    for sequence in (version, version + 1):
+        try:
+            raw = books.binding("start", sequence).read_bytes()
+            for name, stamp in sources.items():
+                pattern = rb"^  fetch " + re.escape(name.encode()) + rb" (\S+)$"
+                need(re.findall(pattern, raw, re.M) == [stamp.encode()], operate)
+        except (OSError, Held):
+            raise Held(operate) from None
+    try:
+        unit = trusted("/etc/systemd/system/ouf-semantic-r3-autostart.service").read_bytes()
+        commands = re.findall(rb"^ExecStart=(.+)$", unit, re.M)
+        need(len(commands) == 1, boot)
+        _, isolated, bytecode, entry, option, config = commands[0].decode("ascii").split()
+        root = Path(config).parent
+        need((isolated, bytecode, option) == ("-I", "-B", "--config")
+             and Path(entry) == root / "source/scripts/autostart-semantic-provider-r3.py", boot)
+        receipt = read(root / "installation-result.json")
+        need(receipt["status"] == "R3_AUTOSTART_INSTALLED_ENABLED", boot)
+        for name, stamp in sources.items():
+            path = root / "source" / name
+            need(receipt["installedSha256"][str(path)] == stamp, boot)
+            bound({"path": str(path), "sha256": stamp})
+    except (OSError, Held, ValueError, KeyError, TypeError):
+        raise Held(boot) from None
+
+
 def quota_preflight(self, version):
     row = quota_effect(self, "issue", version, "preflight")
     need(row["status"] == "QUOTA_PREFLIGHT_READY" and hex64(row["inputsSha256"]),
          "R3_QUOTA_PREFLIGHT_DRIFT")
+    quota_start_sources(self, version, row.get("startSources"))
     return {"inputsSha256": row["inputsSha256"], "pending": row["pending"]}
 
 

@@ -157,17 +157,17 @@ def start_window(authorization, authorization_root):
     prior = predecessor['cids']
     sequence = authorization['sequence']
     selected = {role: row['containerId'] for role, row in authorization['roles'].items()}
+    if selected == prior:
+        return None
     if sequence == version + 1:
-        same_pair = (authorization['supersedes'] == predecessor_sha and selected != prior
+        # A different cohort must prove activation against this exact head.
+        same_pair = (authorization['supersedes'] == predecessor_sha
                      and selected['adapter'] == prior['adapter'])
-        return None if same_pair and activated(authorization, selected) else plan['window']
-    if sequence == version + 2 and selected == prior:
-        intervening = R.decode(C.read(Path(authorization_root) / f'{sequence - 1}.json',
-                                      authorization['supersedes']))
-        if (intervening['supersedes'] == predecessor_sha
-                and intervening['roles']['adapter']['containerId'] == prior['adapter']
-                and intervening['roles']['southbound']['containerId'] != prior['southbound']):
-            return None  # The authenticated predecessor needs no new interval.
+        # A missing receipt never authorizes an out-of-window restart.
+        proven = same_pair and activated(authorization, selected)
+        return None if proven else plan['window']
+    # A different cohort on the reserved return slot is not a return.
+    # No later head inherits the stale migration interval.
     return plan['window'] if sequence == version + 2 else None
 
 
@@ -443,10 +443,15 @@ def publish_activation(pins, result):
     path = Q.ROOT / 'active.json'
     if hasattr(pins, 'upgrade_receipt'):
         result['upgrade'] = pins.upgrade_receipt
+        R.require(verified_upgrade(result, pins.r3_head_sha256, pins.r3_version, roles(pins)),
+                  'QUOTA_ACTIVATION_DRIFT')
     if os.path.lexists(path):
         R.require(C.read(path) == R.canonical(result) + b'\n', 'QUOTA_ACTIVATION_DRIFT')
     else:
-        W.check(pins)
+        # The T2 readback has already authenticated the signed switch under
+        # the operation locks. Standalone D-107 still owns its own admission.
+        if not hasattr(pins, 'upgrade_receipt'):
+            W.check(pins)
         C.write_document(path, result)
 
 
@@ -455,22 +460,28 @@ def activated(authorization, selected):
     # to the root-owned upgrade result and verify the corresponding claim.
     try:
         active = R.decode(C.read(Q.ROOT / 'active.json'))
+        return verified_upgrade(active, R.sha(R.canonical(authorization)), authorization['sequence'], selected)
+    except (OSError, R.Held, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def verified_upgrade(active, stamp, sequence, selected):
+    try:
         binding = active['upgrade']
         path = Path(binding['path'])
         raw = C.read(path, binding['sha256'])
         result = R.decode(raw)
         claim = R.decode(C.read(path.with_name('upgrade-claim.json'), limit=8388608))
         digest = claim.pop('planSha256')
-        stamp = R.sha(R.canonical(authorization))
-        return (path.name == 'result.json' and R.sha(raw) == binding['sha256']
+        return (path.name in ('result.json', 'reconciled-result.json') and R.sha(raw) == binding['sha256']
                 and active['status'] == 'QUOTA_ACTIVATED' and active['cids'] == selected
                 and active['migrationSha256'] == claim['compositionInputHashes']['quotaMigration']
                 and result['status'] == 'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING'
                 and result['switchOutcome'] == 'REPLACED'
                 and result['planSha256'] == digest == R.sha(R.canonical(claim))
-                and result['versionAfter'] == claim['versionAfter'] == authorization['sequence']
+                and result['versionAfter'] == claim['versionAfter'] == sequence
                 and result['authorization'] == claim['authorization']
-                and result['authorization']['sequence'] == authorization['sequence']
+                and result['authorization']['sequence'] == sequence
                 and result['authorization']['sha256'] == active['r3HeadSha256'] == stamp
                 and selected['adapter'] in claim['quotaOperationLocks']
                 and result['wrapperAfter'] == claim['wrapperProposed']['sha256'])

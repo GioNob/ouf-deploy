@@ -94,15 +94,48 @@ def variant(sources, *, release=False, combined=False):
         result[upgrade] = replace(result[upgrade], checks,
             "    if T2.INPUT not in proposal or 'quotaOperationLocks' not in proposal:\n"
             + ''.join('    ' + line for line in checks.splitlines(keepends=True)))
-        # Before the CAS the forward clock is mandatory. AFTER_RENAME
-        # authenticates the switch even if the interval just expired.
-        # The independent activate() checks the clock again before publication.
+        # Issue owns admission. Its exclusive output directory is the
+        # irreversible claim. A signed pair keeps the binding, never the clock.
         forward = "T2.selection(files[T2.INPUT], C.document)['direction'] == 'forward'"
-        for path, condition in ((issuer, forward), (upgrade, 'not switched and ' + forward)):
+        for path, condition in ((issuer, 'not semantic_change or ' + forward),
+                                (upgrade, 'not semantic_change')):
             result[path] = replace(result[path],
                 'Q.check_staged_window(args, files[C.QUOTA_INPUT])',
-                'Q.check_staged_window(args, files[C.QUOTA_INPUT], '
-                'enforce_window=not semantic_change or (' + condition + '))')
+                'Q.check_staged_window(args, files[C.QUOTA_INPUT], enforce_window=' + condition + ')')
+        for path, obj, count in ((issuer, 'plan', 3), (upgrade, 'proposal', 2)):
+            guard = f"if 'windowSha256' in {obj}:".encode()
+            if result[path].count(guard) != count:
+                raise ValueError('T2 window guard drift')
+            # Keep the last check before the issuer claim.
+            before, sep, after = result[path].partition(b'    os.mkdir(out, 0o700)' if path == issuer else b'def apply(')
+            if not sep or after.count(guard) != 2:
+                raise ValueError('T2 claim anchor drift')
+            result[path] = before + sep + after.replace(guard, guard[:-1] + f' and T2.INPUT not in {obj}:'.encode())
+        # A partial publication is allowed only while recomposing an existing
+        # claim. Full publication and systemd checks still precede the CAS.
+        for old, new in (
+            ('def observe(args, *, published=False, unit_switched=False, switched=False):',
+             'def observe(args, *, published=False, unit_switched=False, switched=False, recovering=False, empty_output=False):'),
+            ('root, S, absent=not published)', 'root, S, absent=not (published or recovering or empty_output))'),
+            ('            if published:\n                I.no_epochs(root, [incoming])\n            else:\n'
+             "                require(not os.path.lexists(added), 'R3_D107_REGISTRY_ALREADY_EXISTS')",
+             '            if published:\n                I.no_epochs(root, [incoming])\n            elif not recovering:\n'
+             "                require(not os.path.lexists(added), 'R3_D107_REGISTRY_ALREADY_EXISTS')"),
+            ('and rows.get("NeedDaemonReload") == "no"',
+             'and (rows.get("NeedDaemonReload") == "no" or\n'
+             '                recovering and unit_switched and not switched and rows.get("NeedDaemonReload") == "yes")'),
+            ('    if not published:\n        require(not os.path.lexists(new_root)',
+             '    if recovering:\n        require(semantic_change and receipt is not None, T2.DRIFT)\n'
+             '    elif not published:\n        require(not os.path.lexists(new_root)'),
+            ('def finish_upgrade(args, proposal, composed, report):',
+             'def finish_upgrade(args, proposal, composed, report, *, evidence=None, publish=None):'),
+            ('proposal["wrapperProposed"]["text"].encode("ascii"), output, args.lock,',
+             'proposal["wrapperProposed"]["text"].encode("ascii"), evidence or output, args.lock,'),
+            ('    I.write_once(output / receipt, canonical(report), report)',
+             '    if publish is not None:\n        publish(report)\n    else:\n'
+             '        I.write_once(output / receipt, canonical(report), report)'),
+        ):
+            result[upgrade] = replace(result[upgrade], old, new)
         result[issuer] = replace(result[issuer],
             "    if C.QUOTA_INPUT in files and not transitioning:\n        plan['windowSha256']",
             "    if C.QUOTA_INPUT in files and not transitioning and (not semantic_change or mode == 'forward'):\n"
