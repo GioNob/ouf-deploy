@@ -1,0 +1,456 @@
+{
+  "title": "ouf.update-notice.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "contract": {
+      "const": "ouf.update-notice.v1"
+    },
+    "noticeId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "tenantId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "installationRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "componentRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "scanRunRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "currentVersion": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "targetVersion": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "sourceRepository": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "ciRunRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "severityReason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "expectedImpact": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "serviceInterruption": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "migrationSummary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "compatibility": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "recoveryStrategy": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "workflowRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "releaseRunRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "receiptRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "challengeId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "decisionRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "exceptionRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "riskRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "incidentRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pullRequest": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "artifactId": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "observedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "firstSeenAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "lastSeenAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "supportEndsAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "dueAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "candidateExpiresAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "dedupKey": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "baselineFingerprint": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "profileFingerprint": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "proposalHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "releasePlanHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "currentImageId": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "targetImageId": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "targetManifestDigest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "currentManifestDigest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "artifactSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sourceCommit": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "testedCommit": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "deployCommit": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "evidenceRefs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "affectedDependencies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "uniqueItems": true
+    },
+    "advisoryRefs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "uniqueItems": true
+    },
+    "type": {
+      "enum": [
+        "SECURITY_PATCH",
+        "LIBRARY_UPDATE",
+        "NEW_LIBRARY",
+        "DEPRECATION",
+        "ABANDONMENT",
+        "PLATFORM_EOL",
+        "PLATFORM_UPDATE"
+      ]
+    },
+    "severity": {
+      "enum": [
+        "INFO",
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "CRITICAL"
+      ]
+    },
+    "state": {
+      "enum": [
+        "DETECTED",
+        "PREPARING",
+        "BLOCKED",
+        "READY_FOR_REVIEW",
+        "IN_REVIEW",
+        "CHANGES_REQUESTED",
+        "REJECTED",
+        "EXPIRED",
+        "APPROVED",
+        "DISPATCH_PENDING",
+        "RELEASE_RUNNING",
+        "INSTALLED",
+        "RECOVERED",
+        "RELEASE_FAILED",
+        "SUPERSEDED",
+        "EXCEPTED"
+      ]
+    }
+  },
+  "required": [
+    "contract",
+    "noticeId",
+    "revision",
+    "tenantId",
+    "installationRef",
+    "componentRef",
+    "dedupKey",
+    "scanRunRef",
+    "observedAt",
+    "firstSeenAt",
+    "lastSeenAt",
+    "evidenceRefs",
+    "type",
+    "currentVersion",
+    "currentImageId",
+    "baselineFingerprint",
+    "title",
+    "reason",
+    "affectedDependencies",
+    "advisoryRefs",
+    "severity",
+    "severityReason",
+    "state"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "severity": {
+            "enum": [
+              "HIGH",
+              "CRITICAL"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "dueAt",
+          "incidentRef",
+          "riskRef"
+        ]
+      },
+      "else": {
+        "properties": {
+          "dueAt": false,
+          "incidentRef": false,
+          "riskRef": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "READY_FOR_REVIEW",
+              "IN_REVIEW",
+              "CHANGES_REQUESTED",
+              "REJECTED",
+              "EXPIRED",
+              "APPROVED",
+              "DISPATCH_PENDING",
+              "RELEASE_RUNNING",
+              "INSTALLED",
+              "RECOVERED",
+              "RELEASE_FAILED"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "targetVersion",
+          "targetImageId",
+          "sourceRepository",
+          "pullRequest",
+          "sourceCommit",
+          "testedCommit",
+          "ciRunRef",
+          "artifactId",
+          "artifactSha256",
+          "expectedImpact",
+          "serviceInterruption",
+          "migrationSummary",
+          "compatibility",
+          "recoveryStrategy",
+          "workflowRef",
+          "deployCommit",
+          "profileFingerprint",
+          "proposalHash",
+          "candidateExpiresAt"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "INSTALLED",
+              "RECOVERED"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "releasePlanHash",
+          "releaseRunRef",
+          "receiptRef"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "EXCEPTED"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "exceptionRef"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "APPROVED",
+              "DISPATCH_PENDING",
+              "RELEASE_RUNNING",
+              "INSTALLED",
+              "RECOVERED",
+              "RELEASE_FAILED"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "decisionRef"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "RELEASE_RUNNING"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "releaseRunRef"
+        ]
+      }
+    }
+  ]
+}

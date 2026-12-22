@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+21 dicembre 2026 - Task 179, [D-163 A](OUF_UPDATE_SURVEILLANCE.md). Codice locale,
+interruttori spenti. Workflow manuali con checkout completo, timer locale ogni cinque minuti. Prima classe prevista MCP senza migrazioni. Attesi endpoint
+owner e prove integrate di recupero. Nessun rilascio o cambio dello stato storage.
+
 21 dicembre 2026 - Task 175, review. [Journal OntoPiA](ONTOPIA_SETTIMANALE.md)
 con migrazione dei binding letterali al primo giro A2, ritiro del gate
 interrotto e coda per termine. Prove locali. Restano da qualificare sul sito

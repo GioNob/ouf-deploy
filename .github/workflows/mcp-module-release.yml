@@ -1,7 +1,12 @@
 name: Governed MCP release
+run-name: ${{ inputs.update_key && format('ouf-update-{0}', inputs.update_key) || 'Governed MCP release' }}
 on:
   workflow_dispatch:
     inputs:
+      update_key:
+        description: Identificativo opaco della revisione THS
+        type: string
+        required: false
       retention_plan:
         description: SHA-256 del piano MCP corrente per riconciliare la retention interrotta
         type: string
@@ -28,6 +33,8 @@ jobs:
     steps:
       - id: intent
         env:
+          UPDATE_KEY: ${{ inputs.update_key }}
+          UPDATES: ${{ vars.UPDATE_DISPATCH_ENABLED }}
           RETURN_PLAN: ${{ inputs.return_plan }}
           RETENTION_PLAN: ${{ inputs.retention_plan }}
         shell: bash
@@ -35,6 +42,9 @@ jobs:
           /usr/bin/python3 -I - <<'PY'
           import hashlib, json, os, re
           e = os.environ
+          if e["UPDATE_KEY"] and (e["UPDATES"] != "true" or e["RETURN_PLAN"] or e["RETENTION_PLAN"]
+                                   or not re.fullmatch("[0-9a-f]{64}", e["UPDATE_KEY"])):
+              raise SystemExit("INVALID_UPDATE")
           scope = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                        operation="module-release", module=e["MODULE"])
           digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

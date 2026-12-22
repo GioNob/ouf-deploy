@@ -319,6 +319,15 @@
       "properties": {
         "kind": {"enum": ["keycloak-ouf", "existing-iam"]},
         "providerId": {"$ref": "#/$defs/id"},
+        "updateRoles": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ouf.updates.read", "ouf.updates.confirm"],
+          "properties": {
+            "ouf.updates.read": {"$ref": "#/$defs/id"},
+            "ouf.updates.confirm": {"$ref": "#/$defs/id"}
+          }
+        },
         "realm": {"$ref": "#/$defs/id"},
         "issuer": {"$ref": "#/$defs/https"},
         "jwks": {"$ref": "#/$defs/https"},

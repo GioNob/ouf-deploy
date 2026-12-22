@@ -502,7 +502,7 @@
     },
     {
       "id": "capture.units",
-      "version": 2,
+      "version": 3,
       "owner": "Custode piattaforma",
       "archive": "Unità, timer OUF e drop-in",
       "class": "configurazione",
@@ -520,7 +520,8 @@
           "ouf-authority-mandate-renewal.service", "ouf-authority-mandate-renewal.timer",
           "ouf-ontopia-weekly.service", "ouf-ontopia-weekly-*.service",
           "ouf-ontopia-recovery.service", "ouf-ontopia-recovery.timer",
-          "ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer"
+          "ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer",
+          "ouf-update.service", "ouf-update.timer"
         ],
         "installRoots": [
           "/etc/systemd/system",
