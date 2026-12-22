@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Sprint 04, task 11. Corretti offline i tre rilievi su
+[custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
+Restano da qualificare il firmatario e i servizi sul sito.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL
