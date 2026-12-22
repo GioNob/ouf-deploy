@@ -4,7 +4,7 @@
   "moduli": {
     "mcp": {
       "sorgente": "../../../wt-mcp-banco",
-      "rif": "14e5776",
+      "rif": "24c25a0ed3c2e010b9a24bbde964f727627d44b7",
       "intatto": true
     },
     "gateway": {
