@@ -1,6 +1,6 @@
-# Semantic R3 in due passi · D-140 e D-141
+# Semantic R3 in due passi · D-140, D-141 e D-144
 
-Sprint 05 · task 77e · 14 dicembre 2026
+Sprint 05 · task 77e, 90 e 91 · 14 dicembre 2026
 
 D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
 l’impronta delle richieste includeva i provider configurati. Al task 80
@@ -31,7 +31,7 @@ resta il divieto dei canali esterni, anche durante il merge dell’immagine.
   con slash finale. Il controllo compone i nomi delle proprietà dai percorsi
   relativi, incluse le sottodirectory, senza aprire i file.
 * `JDK_JAVA_OPTIONS` accetta un solo `@` seguito dal percorso assoluto di
-  un file regolare. Il parser scorre fino a 128 KiB in sola lettura, estrae
+  un file regolare. In ammissione il parser legge meno di 4096 byte, estrae
   esclusivamente i nomi da opzioni `-Dchiave[=valore]` e salta i valori.
   Gli spazi separano gli argomenti fuori dalle virgolette singole o doppie.
   Dentro le virgolette il backslash introduce un escape o continua la riga.
@@ -73,23 +73,27 @@ stabile. Prima del rilascio qualificare i due D-080 e la procedura di
 [ritorno urgente](#ritorno-urgente-a-85) su DB popolato. Restare sulla 45
 fino alle prove di integrazione, alla nuova review e alle approvazioni D-072.
 
-| Ruolo | Primo GET | Secondo GET | Target SQL |
-|---|---|---|---|
-| forward-A | controllo aggiornato per #85 | controllo A | digest A |
-| return-A-to-85 | A | controllo aggiornato per #85 | `LEGACY` |
-| forward-B | A | controllo B | digest B |
-| return-B-to-A | B | controllo A | digest A |
+### Stato SQL e digest locale (D-144)
 
-Il GET descrive il digest **locale** dell'istanza interrogata. #85 non ha
-l'endpoint. Per A i due controlli hanno il digest qualificato di A. In B
-il digest sorgente coincide con quello di A e differisce dal digest B.
-Per ciascun lato predisporre un accesso HTTPS alle sole operazioni sullo
-stesso DB, senza bilanciamento fra configurazioni. Le repliche di controllo
-hanno `ouf.semantic.discovery-worker.enabled=false`, senza ingressi applicativi.
-Devono essere già disponibili al rispettivo GET. A2 avvia il CID entrante
-al gate R3. In `GATE_WAITING` la shell PID 1 attende USR1 e la JVM è ferma.
-Il GET di controllo passa per la replica separata. Il sito qualifica questo
-instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
+La vista V33 decide lo stato effettivo, inclusi scadenza in `DRAINING` e
+perdita di quiete in `DRAINED`. Le repliche di controllo avrebbero letto
+la stessa vista aggiungendo soltanto il digest della propria JVM. Sul sito
+queste repliche sono assenti. D-144 separa le due prove ed elimina tale dipendenza.
+A2 usa soltanto psql per lo stato. Il confronto HTTP rimane un riscontro indipendente
+nella fixture isolata D-080. In `GATE_WAITING` la JVM entrante è ferma.
+
+| Ruolo | DB prima del cambio | Locale uscente → entrante, calcolato con #88 | Target SQL |
+|---|---|---|---|
+| forward-A | `LEGACY` oppure A | A → A | A |
+| return-A-to-85 | A | A → A | `LEGACY` |
+| forward-B | A | A → B | B |
+| return-B-to-A | B | B → A | A |
+
+Se l'andata non è stata attivata, il ritorno può ereditare esclusivamente
+il suo frame congelato, col digest DB originale e la prova di stop.
+`LEGACY` è un valore DB. Su #85 il valore locale è la proiezione degli
+stessi materiali nell'immagine #88. Il digest DB rimane identico fra le
+due osservazioni, anche quando il digest locale cambia.
 
 ### Prerequisiti
 
@@ -119,35 +123,270 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
   registro dei rischi (check R3 46 del 14/12).
 * Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
   `qualification.json` e `semantic` del profilo generato. Sono obbligatori
-  `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
-  `capability` uguale a `ouf.semantic.discovery.operations.read`,
-  `sourceHost` e `targetHost` (nomi DNS HTTPS), `sourceDigest` e
-  `targetDigest` (SHA-256 delle configurazioni discovery, distinti dai
-  digest Docker), `v33Sha256` e `v33Checksum` (CRC32 Flyway con segno).
-  In ritorno si invertono i lati. Il profilo fissa il tenant configurato
-  da Semantic. Il gestore dei grant espone in custodia privata root 0600
-  `operations-token.json` con `tenant`, `capability` e `accessToken` corrente.
-  Escluderlo da consegna, prove e report. Semantic verifica il principal
-  e la capability. Un diniego, redirect, errore TLS o risposta non valida
-  chiude il passaggio.
+  esattamente otto campi. `maxSeconds` è un intero positivo PostgreSQL
+  senza default, `v33Checksum` il CRC32 Flyway con segno. Sono SHA-256
+  esadecimali minuscoli non nulli `v33Sha256`, `harnessSha256`,
+  `sourceDigest`, `targetDigest`, `sourceMaterialsSha256` e
+  `targetMaterialsSha256`. I digest Java coincidono in A e differiscono
+  in B. I pin dei materiali sono distinti in entrambi i passi. In A cambia
+  solo l'immagine del lato, da #85 a #88. A2 verifica che sostituendo
+  unicamente questo ID nel frame sorgente si ottenga il pin destinazione.
+  In ritorno si invertono. Il lato uscente di B eredita digest, materiali
+  e harness del lato entrante di A. Rigenerare profilo, book, pin e
+  rapporti del kit 46. I vecchi profili e le prove con un solo digest
+  non soddisfano il nuovo contratto.
+
+### Vincolo del sito per D-144
+
+La [definizione del gate](../../tools/semantic_application_cutover/gated_creation_plan.py)
+genera dalla stessa tabella le assegnazioni della trap e l'ENV del
+calcolatore. La shell conserva l'attributo di export delle variabili
+ereditate. Ad esempio `OUF_APPLICATION_GATE=0` diventa `1`. Se la chiave
+mancava, l'assegnazione resta locale alla shell. Per i CID con gate anche
+il calcolatore passa da `/bin/sh` dell'immagine, direttamente alla fase
+`exec`. La fixture con ingresso Java diretto conserva il proprio ingresso.
+
+La regola D-144 per Python e Java vale per ogni riferimento `${NOME}`
+o `${NOME:default}`, anche nei default annidati inutilizzati. Il nome
+deve essere statico. Per i nomi senza punti basta una di queste condizioni.
+
+1. È presente con quel nome esatto nell'ENV effettivo post-USR1.
+2. È fornito dal configtree montato revisionato.
+3. È assente da entrambi e nessuna opzione `-D` del
+   runtime o del calcolatore lo definisce, inclusi gli argfile. In questo
+   caso Spring risolve lo stesso default nei due processi, anche quando
+   è vuoto. L'ammissione non assegna valori ai riferimenti senza default.
+
+Un nome con punti richiede una definizione esatta nei documenti YAML o
+properties attivi oppure nel configtree revisionato, che unisce con punti
+i componenti dei percorsi relativi. La sola ENV e il default non bastano.
+Sono vietati i prefissi `java.`, `jdk.`, `sun.`, `user.`, `os.`, `file.`,
+`line.`, `path.`, `loader.` e `spring.boot.loader.` e ogni nome definito
+con `-D` dal runtime o dal calcolatore, anche tramite argfile,
+`JAVA_TOOL_OPTIONS` o `JDK_JAVA_OPTIONS`.
+
+La sequenza `#{` è vietata per impedire la valutazione di SpEL. A2 controlla
+ENV, opzioni JVM, argfile anche dopo decodifica e configtree. Restano
+i vincoli R3 sui canali. Prima del binding l'harness controlla anche
+i documenti Spring attivi, inclusi quelli nell'immagine, tramite le chiavi
+e i valori grezzi delle sorgenti enumerabili, anche se coperti da altre
+sorgenti. Boot seleziona i profili e decodifica YAML e properties.
+A2 rifiuta il segnale di diniego. Confronta in memoria gli SHA-256 dei
+nomi forniti e assenti con i propri insiemi, così rileva aggiunte di
+Docker, export persi dalla shell o `-D` esclusivi del runtime. Nessun
+nome o valore privato entra nella ricevuta. Per i riferimenti puntati
+che A2 non trova nel configtree, il piano richiede la conferma di Boot
+tramite `D144-CONFIG` e vincola l'elenco al digest dei materiali.
+Su #85 si esegue anche la
+sola verifica delle sorgenti prima della proiezione su #88.
+
+I due `application.yml` ammettono gli undici default vuoti del modello
+senza aggiunte all'ENV. La password `OUF_SEM_DB_PASSWORD` proviene dal
+configtree. Entrambi gli YAML definiscono `spring.application.name` e lo
+richiamano alla riga 17. D-080 lascia la sola password nel configtree.
+Per B la fixture crea il mirror via Engine mantenendo l'ordine dell'ENV
+dell'origine e confronta l'intera lista con la proiezione A2 prima di
+applicare le assegnazioni post-USR1.
+
+#### Materiali e credenziali runtime (task 94)
+
+`ouf.discovery.materials.v5` mantiene i controlli sui placeholder di v3.
+La versione entra nello SHA-256 dei materiali. I campi di profilo, piano
+e ricevuta restano invariati. Rigenerare entrambi i pin dei materiali e
+la ricevuta di calcolo con lo stesso codice A2 usato al gate. Le ricevute
+v3 e v4 non sono riutilizzabili.
+
+In Semantic #88 (`2f3c3a81`), `DiscoveryService` costruisce il digest con
+frame, versione, policy, capacità, recovery e inventario dei provider.
+`SchemaGovProvider.gatewayIdentity` include il riferimento alla credenziale.
+La lettura per l'autenticazione avviene separatamente. L'identità di
+`OntopiaMirrorProvider` dipende invece dallo snapshot. Restano vincolati
+il percorso della credenziale nell'ENV e i byte dello snapshot referenziato.
+
+**Raccolta.** A ogni passata A2 verifica il lancio Java diretto o tramite
+il gate revisionato, l'ENV effettivo, le opzioni JVM e gli argfile decodificati.
+Inventaria i mount senza seguire link. Legge tutte le proprietà del configtree
+prima di decidere quali file siano opachi. I byte usati per estrarre i
+riferimenti del configtree sono quelli vincolati dall'impronta.
+
+**Classificazione.** A2 proietta i percorsi del container sulle sorgenti
+host canoniche. Lo stesso file resta materiale in tutte le destinazioni,
+anche se una sorgente è contenuta in un'altra. Il configtree, gli argfile,
+i trust store e i discendenti dei percorsi di configurazione restano vincolati
+per byte. Per decisione del coordinatore (94-b) valgono le seguenti regole.
+
+- Un URL con schema diverso da `file`, anche con prefisso `jdbc:`, non è
+  un percorso del filesystem. Il valore resta vincolato nella configurazione.
+  I parametri dopo `?`, `&`, `;` o `#`, decodificati, possono però citare un
+  file locale (per esempio `sslrootcert`): seguono le regole dei percorsi.
+  Per `file:` A2 riconosce solo `file:/…` e `file:///…` con percorso assoluto
+  normalizzato e caratteri ASCII alfanumerici o `_./-`. Java può ignorare
+  il frammento o decodificare il percorso. Con frammento, query, autorità
+  (anche `localhost`), codifica percentuale o altra forma ambigua A2 vincola
+  tutti i byte. Lo stesso vale per forme annidate come `jar:file:…`, per
+  l'override `-Djava.security.properties==file:…` e per file di sicurezza
+  Java relativi, anche se il nome non contiene slash.
+- A2 esamina separatamente ogni directory di `PATH`. Un percorso assoluto
+  normalizzato esterno ai mount e agli alias del kernel riguarda l'immagine
+  qualificata e vincolata per digest. Se è antenato di una o più destinazioni,
+  tutti i file dei rispettivi mount restano materiali. I mount disgiunti
+  conservano la propria classificazione.
+- Per gli alias in `/proc` (incluso `/proc/self/root`), `/dev` e `/sys`,
+  i percorsi non normalizzati, dinamici o relativi ambigui A2 conserva
+  i byte. Restano i dinieghi sui canali non ammessi.
+
+In una directory montata disgiunta da questi input, A2 vincola i nomi,
+il tipo, il mode, UID e GID senza aprire i file. Per un file montato
+singolarmente o in una directory mista serve anche un riferimento ENV
+esplicito di credenziale (`*_TOKEN_FILE`, `*_SECRET_FILE`, `*_CREDENTIAL_FILE`).
+Un uso come configurazione prevale sempre. La sostituzione atomica di una
+credenziale opaca può cambiare inode, dimensione e tempi senza invalidare
+la ricevuta. Anche la vista del processo deve conservare struttura e
+metadati stabili. Questo controllo non attesta validità o freschezza del token.
+
+**Osservazione completa.** Il digest di ogni mount copre una mappa dei percorsi
+relativi e dei rispettivi metadati, con SHA-256 per i file materiali.
+Al gate A2 legge anche `/proc/<pid>/root` con la stessa classificazione e
+confronta ogni mount. Alla fine di ogni passata ricontrolla i file materiali
+e le directory di entrambe le viste, comprese le directory miste.
+Ogni materiale deve restare invariato dalla lettura alla sua validazione
+finale (`validate_view`). Una sostituzione in questo intervallo invalida
+la passata. Le validazioni sono sequenziali. Il gate attesta l'osservazione
+completa, senza garantire uno snapshot atomico fra mount. Una sostituzione
+dopo la validazione del singolo file, anche mentre A2 valida il mount
+successivo, equivale a una modifica successiva al gate. Solo root può
+scrivere questi materiali. Cambiare l'ordine o aggiungere una passata
+sposterebbe la stessa finestra.
+
+**Calcolo iniziale.** Senza `expected` servono due passate complete consecutive
+uguali distanziate di almeno 250 ms. Una sparizione fra elenco e lettura o
+una vista instabile interrompe la coppia. Nessun nome temporaneo è escluso.
+Un temporaneo presente a 0 ms e pubblicato a 200 ms permette la conferma
+a 500 ms. Se rimane invariato per due letture può entrare nell'impronta.
+
+**Conferma.** Con `expected` basta la prima osservazione completa e valida
+con SHA-256 uguale al pin. Una vista instabile o un digest diverso richiedono
+una nuova osservazione. Due digest diversi dal pin, anche uguali fra loro,
+non lo sostituiscono. Fuori dal gate il limite per entrambi i casi resta
+di nove passate con otto pause da 250 ms. La tabella riporta le sole attese
+programmate, esclusi I/O, calcolo e ritardi dello scheduler.
+
+| Chiamante | Calcoli dell'impronta | Attesa minima per conferma | Attesa massima |
+|---|---:|---:|---:|
+| `material_frame` o `materials` senza pin | 1 | 250 ms | 2 s |
+| `material_frame`, `materials` o `verify_materials` con pin, senza scadenza | 1 | 0 ms | 2 s |
+| Kit 46, `discovery_inputs` | 3 | 750 ms | 6 s |
+| Piano, `reviewed_calculations` | 4 (prima e dopo per lato) | 0 ms | 8 s |
+| `drain_before_stop` prima di `outgoing` | 1 | 0 ms | 2 s |
+| `verify_gate_release` con vista del processo | 1 | 0 ms | Entro il residuo della scadenza condivisa |
+
+Il piano esegue le osservazioni fuori dal timeout di 90 s di ciascun
+calcolatore Java. Il controllo uscente precede la finestra del drain.
+I 60 s di `pipeline.py` coprono l'acquisizione di `ingress.verified`.
+Dopo l'acquisizione vale la scadenza condivisa `semanticTickBudgetSeconds`,
+che comprende anche i controlli di ingress, database e coda, l'attivazione
+e il segnale. I profili versionati v25 e v27 concedono 700 ms, v26 concede
+2,5 s. `verify_gate_release` passa la stessa scadenza monotona alla conferma.
+A2 riprova ogni 25 ms solo se la pausa lascia tempo per un'altra lettura.
+Verifica la scadenza prima di ogni tentativo e dopo il confronto. Una lettura
+I/O già iniziata può terminare oltre il limite. Un risultato tardivo o
+la mancata conferma comportano `SEMANTIC_DISCOVERY_MATERIALS_DRIFT`.
+Restano i controlli di `Drain.guard` e `signal_once` prima di attivazione
+e USR1. Nella prova simulata v27 i primi controlli occupano 150 ms e il
+temporaneo resta visibile fino a 350 ms. La conferma avviene entro 400 ms
+dall'inizio della finestra, senza misure di I/O sul sito.
+
+L'equivalenza degli input tutela la disponibilità. L'integrità è garantita
+da [DiscoveryFrame.enter() di #88](https://github.com/GioNob/ouf-semantic-registry/blob/2f3c3a8187feb2ef8684a9899316082d991caef0/src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java#L60-L73).
+Se `configuration_digest` del frame `ACTIVE` diverge dal digest locale
+della JVM, #88 nega la produzione con `SEM_DISCOVERY_FRAME_NOT_DRAINED`.
+La discovery si ferma in sicurezza e non produce dati nel frame errato.
+
+### Calcolo prima dello stop
+
+1. D-080 compila il solo [harness Java](../../tools/semantic_discovery_digest/DiscoveryDigest.java)
+   con JDK 21, classi e librerie estratte dal candidato ammesso. Il JAR
+   prodotto ha timestamp fisso. Verificare firma della ricevuta hosted,
+   identità dell'immagine, sorgenti e `calculation.harnessSha256` prima
+   di consegnare `discovery-digest.jar` accanto al file del sito, fuori
+   dalla custodia dei book. File ordinario root, leggibile da UID 10001
+   nel bind, senza link o scrittura di gruppo/altri. Conservare il pin
+   approvato. Le ricevute pregresse attestano soltanto la prova originale.
+2. Ricavare i pin del sito sul nodo dai materiali revisionati prima di
+   approvare il piano. Usare [`materials` e `calculate`](../../tools/privileged_executor/semantic_discovery_drain.py)
+   sul Config firmato e sulla proiezione CREATE, con gli stessi mount,
+   l'ID Docker completo di ciascun lato e il JAR verificato. `materials`
+   calcola SHA-256 del JSON canonico A2 con immagine del lato, pin JAR,
+   versione del vincolo, Entrypoint, Cmd, liste ENV Docker ed effettiva
+   complete in ordine, utente, directory di lavoro e tutti i
+   record Mounts ordinati per destinazione, inclusi origine, tipo, modo
+   e RW. Ogni sorgente vincola tipo, modo, UID, GID, nomi e impronte
+   dei figli. Per i materiali di configurazione include lo SHA-256 dei byte.
+   `calculate` esegue sempre il codice #88. Approvare solo gli
+   hash aggregati. Nessun valore privato nei rapporti. Il riferimento
+   `52e4c639…` appartiene alla sola fixture.
+3. Al piano, dopo ammissione dell'immagine PR #88 (`2f3c3a81`), A2
+   ripete il calcolo per ogni lato. Invia la CREATE all'Engine locale
+   via socket con l'ID esatto, senza pull. `PropertiesLauncher` carica JAR,
+   build-info, application.yml e dipendenze originali. Spring risolve
+   frame-id, policy, capacità, recovery, Jackson 2, entrambi i provider e
+   il verificatore di origine. Il costruttore completo di `DiscoveryService`
+   calcola il digest. Il servizio rimane fuori dal ciclo di vita Spring,
+   senza inizializzazione frame, datasource, worker o traffico applicativo.
+4. Prima dello START, A2 confronta l'inspect del calcolatore con il frame
+   di configurazione. Il JSON della CREATE conserva ogni voce dell'ENV post-USR1,
+   anche multilinea, e ogni mount. Nessuna selezione per nome di variabile,
+   profilo, estensione o destinazione. L'argfile indicato da `JDK_JAVA_OPTIONS`
+   è coperto sia dall'ENV sia dai byte del mount. Le regole di ammissione
+   R3 restano separate. Percorsi ambigui, mount sovrapposti, JAR coperti,
+   link, socket, file speciali e materiali illeggibili fermano il piano.
+
+   | Differenza ammessa nel calcolatore | Motivo |
+   |---|---|
+   | Rete `none`, nessun datasource, worker o servizio esterno | Isolamento del calcolo |
+   | Radice e ogni mount in sola lettura, nessuna capability, privilegi non elevabili | Impedire scritture e privilegi aggiuntivi |
+   | Entrypoint e comando Java con il solo bind aggiuntivo del JAR verificato | Invocare il costruttore #88 fuori dal bootstrap applicativo |
+   | Logging Docker disabilitato, output letto in memoria | Evitare persistenza di valori e messaggi della JVM |
+
+   D-080 verifica l'ENV dei controlli con `row_environment()`, inclusa la
+   proiezione B da un'origine separata. Il profilo attivo di A usa
+   `${SITE_FRAME:${OTHER_FRAME:}}`. B usa `${SITE_FRAME:fallback}` in un
+   argfile. La fixture confronta Python e Java sugli stessi casi tramite
+   un profilo attivo temporaneo nel solo calcolatore. La prova
+   hosted confronta il digest col GET dello stesso CID e conserva il pin
+   storico di A. La fixture legge anche i file root del gruppo 10001.
+5. Confrontare impronte prima e dopo il calcolo e risultato con i pin
+   della review. Il piano impegna `discoveryCalculations` per entrambi i
+   lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
+   si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
+   ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
+   di lavoro e tutti i mount, inclusi i byte dei materiali di configurazione,
+   attraverso la radice del processo entrante, anche per un bind rimasto
+   su un inode precedente. A2 ripete i controlli locali dei placeholder.
+   Per le sorgenti Spring riusa la verifica del piano solo se coincidono
+   l'immagine immutabile e l'intera impronta degli input validati, inclusi
+   i profili. Questo evita una JVM aggiuntiva nella finestra di ingress.
+   Una divergenza (`SEMANTIC_DISCOVERY_MATERIALS_DRIFT`) blocca
+   l'attivazione prima di USR1. La scrittura
+   del digest nel DB non fornisce alcuna prova del calcolo.
 
 ### Conferma della quiete in A2
 
-Il GET e `discovery_frame_state` osservano il frame. V33 (righe 210–255)
+La vista SQL applica `discovery_frame_state` al frame. V33 (righe 210–255)
 definisce `discovery_quiescent()` e il comando di apertura, senza una
 funzione di conferma. In #88 (`2f3c3a81`, `DiscoveryWorker.java` e
 `DiscoveryService.java:427-440`) spegnere il worker disabilita anche la
 manutenzione periodica. Il poller separato di
-[D-080](../../tests/fixtures/semantic-d080-v33/frames.sh#L244-L257)
+[D-080](../../tests/fixtures/semantic-d080-v33/frames.sh#L255-L269)
 operava a #85 già fermo. A2 mantiene l'ordine della pipeline reale.
 
 | Stato e condizione | Azione | Esito |
 |---|---|---|
 | `ACTIVE`, andata A, base occupata | Prima del claim A2 interroga `discovery_quiescent()` | `SEMANTIC_DISCOVERY_LEGACY_NOT_QUIESCENT`. Lasciare #85 attivo, verificare i residui e ripianificare. |
 | `ACTIVE`, apertura approvata | A2 blocca il frame e invoca `begin_discovery_drain` | `DRAINING` a generazione invariata, evento `BEGIN` e termine DB. |
-| `DRAINING`, ordinario, quiete completa entro il termine | A2 cambia solo `state` sotto lo stesso lock | `DRAINED` al commit. Sono ancora necessari entrambi i GET. |
+| `DRAINING`, ordinario, quiete completa entro il termine | A2 cambia solo `state` sotto lo stesso lock | `DRAINED` al commit. Servono ancora entrambe le letture SQL. |
 | Conferma mancata in andata A | Annullare la transazione, incluso `BEGIN` | Nessuno stop. Conservare il claim e riconciliare il fallimento prima di procedere. |
-| Conferma mancata con #88 uscente (47 verso #85, B o ritorno B) | Il poller uscente completa il lavoro entro il termine originario | GET su `DRAINING` fino a `DRAINED` o `DRAIN_FAILED`. |
+| Conferma mancata con #88 uscente (47 verso #85, B o ritorno B) | Il poller uscente completa il lavoro entro il termine originario | Polling SQL su `DRAINING` fino a `DRAINED` o `DRAIN_FAILED`. |
 | `DRAINED` confermato, coorte fermata e seconda prova valida | A2 invoca `activate_discovery_frame` prima di USR1 | `ACTIVE` a generazione successiva, digest di destinazione della tabella sopra. |
 
 Per tutti i ruoli, dopo il successo di `begin_discovery_drain` una nuova
@@ -164,26 +403,30 @@ i residui, sospendere l'andata e concordare lo smaltimento con l'owner.
 1. Il piano espone l'inventario uscente. Con `queue=empty` il revisore
    autorizza il passaggio solo a coda svuotata. Apply ricontrolla lo stesso
    inventario prima del drain. Il [controllore](../../tools/privileged_executor/semantic_discovery_drain.py)
-   legge `GET /api/semantic/v1/operations/discovery/drain` senza cache.
+   legge `ouf_sem.discovery_drain_status` con OID atteso e identità SQL
+   verificata. La stessa istruzione legge il digest DB e gli eventi,
+   collegando il BEGIN a generazione, deadline e digest del frame.
    Da `ACTIVE` registra `discovery-begin.claim` e invoca
    `ouf_sem.begin_discovery_drain(g,maxSeconds,decision)`. La decisione
    è il digest del piano approvato. PostgreSQL congela i produttori.
 2. La ricevuta del commit registra `action=BEGIN` e la generazione.
-   Le ricevute precedenti con `state=DRAINING` restano verificabili.
+   È ammesso anche `state=DRAINING` per un BEGIN con prove D-144 complete.
    Nessuna delle due prova la quiete. Durante un `DRAINING` persistente
    lasciare operativo il poller uscente #88. Rispettare lease, attese e budget originali.
-   Alla prima risposta `DRAINED` registrare generazione, digest, istante Unix
-   in ns, urgenza, decisione, run, sito e ruolo in `discovery-outgoing` e in
+   Alla prima risposta `DRAINED` registrare `databaseConfigurationDigest`,
+   `localConfigurationDigest`, `materialsSha256`, `deadlineUs`, generazione,
+   istante Unix in ns, urgenza, riferimento URGENT, decisione BEGIN, run, sito e ruolo in `discovery-outgoing` e in
    `drained-<ruolo>.json` nella custodia del book. A2 riconferma la coda
    vuota, lo storico e le prove prima dello stop. Il book richiede la
    ricevuta per issue e upgrade. La preparazione precede il drain.
 3. Fermare la coorte e il peer, conservare il CID e avviare il successore
    al gate. Lo stage impegna il digest della ricevuta. Dopo firma, upgrade
    e start R3, verificare ancora database, coda vuota e ingress. Prima
-   del segnale richiedere al controllo entrante `DRAINED`, medesimi
-   `g` e `urgent`, digest locale atteso. `discovery-activate.claim`
-   collega la seconda lettura alla prima. Sotto lock controllare anche
-   l'evento BEGIN e invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
+   del segnale rileggere la vista SQL ed esigere `DRAINED`, stessa generazione,
+   urgenza, decisione, evento urgente, scadenza e digest DB. Verificare il
+   digest locale del lato entrante. `discovery-activate.claim`
+   collega la seconda lettura alla prima. Dopo FOR UPDATE ricontrollare
+   vista V33, generazione, deadline, digest DB ed eventi prima di invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
    Solo `true` e commit confermato producono `discovery-activate.receipt`
    e consentono USR1. La generazione attiva diventa `g+1`.
    Se l'andata si è fermata al gate prima dell'attivazione, il ritorno
@@ -210,7 +453,7 @@ la generazione. Ogni nuovo apply richiede la propria review.
 | `NOT_STARTED` | Su `ACTIVE` aprire una sola volta. Per il ritorno prima dell’attivazione verificare invece lo stop dell’andata e il suo `BEGIN` ancora valido. |
 | `BEGUN` | Verificare claim, ricevuta, piano originale ed evento SQL. Continuare il polling entro il termine originario o acquisire l’esito DB già osservabile. Un claim incerto blocca la ripresa. |
 | `DRAIN_FAILED` | Conservare la prima osservazione. Solo il ritorno a #85 può passare a `DRAINED` con urgenza e riconciliazione verificata. |
-| `DRAINED` | Rileggere il controllo uscente e il frame SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
+| `DRAINED` | Rileggere la vista SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
 | `STOPPED` | Dopo la verifica di quiescenza e coorte ferma riprendere dal percorso R3 successivo allo stop. Nessun altro drain del ruolo. |
 
 Se fallisce una verifica prima dello stop, ripianificare a parità di sito,
