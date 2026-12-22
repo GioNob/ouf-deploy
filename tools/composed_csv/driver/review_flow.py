@@ -39,6 +39,7 @@ class Flow:
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
         self.model_revision = None
+        self.opened_from = None  # revisione superata dall'apertura in THS, finché MCP non rilegge quella nuova
         self.awaiting_draft_page = False
         self.analysis_revision = None
         self.terms = False
@@ -357,6 +358,13 @@ class Flow:
                 expected = args["expectedRevision"]
                 require(type(value) is int and (value >= expected if poll else value == expected),
                         "lettura di altra revisione")
+            if sequence == Sequence.ROW_MODEL:
+                if waiting and poll and self.opened_from is not None and value == self.opened_from:
+                    # MCP attende ancora sulla revisione che THS ha appena superato: nessun dato da leggere.
+                    self.bind(obs, plan_basis=False)
+                    return
+                if value == self.model_revision:
+                    self.opened_from = None
             self.track_revision(sequence, value, pinned=pinned and not poll, labels=draft and self.labelled(obs.get("tableDraft")))
         self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
@@ -786,6 +794,7 @@ class Flow:
         inspect_access(card, fresh["card"], reply, ordinals)
         self.gateway.expiries[reply["challengeId"]] = challenge_expiry(fresh["card"]["progress"], fresh["card"])
         # inspect_access ha verificato la revisione successiva nella scheda THS.
+        self.opened_from = self.model_revision
         self.track_revision(Sequence.ROW_MODEL, reply["revision"])
         self.revision = reply["revision"]
         self.version = reply["version"]

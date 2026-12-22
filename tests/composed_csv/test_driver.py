@@ -72,6 +72,22 @@ class DriverTests(unittest.TestCase):
         with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
             flow.observe(dict(obs, revision=72, tableDraft=dict(draft, revision=72)), step, read)
 
+    def test_b_161210_wait_may_still_see_the_revision_opened_in_ths(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.revision = flow.model_revision = 3
+        flow.opened_from = 2
+        stale = dict(analysisId="a", revision=2, revisionScope="ROW_MODEL")
+        poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING")
+        flow.observe(stale, poll, {}, tool=WAIT)
+        self.assertEqual(flow.model_revision, 3)
+        for obs, step, tool in ((dict(stale, revision=1), poll, WAIT), (stale, poll, READ),
+                                (stale, dict(action="WAIT_FOR_HUMAN", reasonCode="CSV_REVIEW_WAIT"), WAIT)):
+            with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+                flow.observe(obs, step, dict(analysisId="a", view="ROW_MODEL"), tool=tool)
+        flow.observe(dict(stale, revision=3), poll, {}, tool=WAIT)
+        with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+            flow.observe(stale, poll, {}, tool=WAIT)
+
     def test_a_092947_poll_then_wait_returns_to_model(self):
         flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
         flow.revision = 2
