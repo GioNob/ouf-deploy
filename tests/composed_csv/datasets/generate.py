@@ -26,6 +26,13 @@ ROW_CLASSES = {
 }
 
 
+CLASS_SEARCH = {
+    "A": ["plesso scolastico", "plesso", "scuola"],
+    "B": ["struttura ricettiva", "alloggio", "albergo"],
+    "C": ["luogo culturale", "museo", "punto di interesse", "luogo della cultura"],
+}
+
+
 def records(domain, n):
     for i in range(n):
         town = ("Trieste", "Muggia")[i % 2]
@@ -53,7 +60,39 @@ def encode(rows, layout, delimiter, edge, bom):
 
 
 # Vocabolario dei campi logici, indipendente dalle intestazioni fisiche.
-MEANINGS = {"ordine": "grado di istruzione", "cap": "codice di avviamento postale"}
+MEANINGS = {
+    "codice_plesso": "codice meccanografico del plesso",
+    "denominazione": "denominazione",
+    "comune": "denominazione del comune",
+    "indirizzo": "indirizzo completo",
+    "ordine": "grado di istruzione",
+    "cap": "codice di avviamento postale",
+    "codice_struttura": "codice della struttura ricettiva",
+    "nome": "nome della struttura ricettiva",
+    "tipologia": "tipologia di struttura ricettiva",
+    "posti_letto": "numero di posti letto",
+    "data_apertura": "data di apertura",
+    "codice_luogo": "codice del luogo culturale",
+    "categoria": "categoria del luogo culturale",
+    "accesso_gratuito": "accesso gratuito",
+}
+# Nomi diversi per lo stesso significato. Servono a riconoscere il termine giusto, non a cercarlo.
+SAME_MEANING = {
+    "codice_plesso": ["codice meccanografico", "codice del plesso", "codice identificativo", "identificativo"],
+    "denominazione": ["nome", "nome ufficiale", "denominazione ufficiale", "nome ufficiale del punto di interesse"],
+    "nome": ["nome", "denominazione", "nome ufficiale", "nome ufficiale del punto di interesse"],
+    "comune": ["comune", "nome del comune"],
+    "indirizzo": ["indirizzo"],
+    "cap": ["CAP", "codice postale"],
+    "ordine": ["ordine di scuola", "tipologia di scuola"],
+    "codice_struttura": ["codice struttura ricettiva", "codice struttura"],
+    "tipologia": ["tipologia struttura ricettiva", "ha tipologia struttura ricettiva"],
+    "posti_letto": ["posti letto", "numero di letti", "numero totale di letti"],
+    "data_apertura": ["data apertura", "data inizio attività"],
+    "codice_luogo": ["identificativo punto di interesse", "codice identificativo", "identificativo"],
+    "categoria": ["categoria del punto di interesse", "nome della categoria del punto di interesse"],
+    "accesso_gratuito": ["ingresso gratuito", "ingresso libero"],
+}
 SYNONYMS = {
     "codice_plesso": ("codice meccanografico", "identificativo"),
     "comune": ("comune", "denominazione del comune"),
@@ -61,6 +100,14 @@ SYNONYMS = {
     "cap": ("codice di avviamento postale", "CAP"),
     "ordine": ("ordine di scuola",),
     "denominazione": ("denominazione", "nome"),
+    "nome": ("nome", "nome ufficiale"),
+    "codice_struttura": ("codice struttura ricettiva", "codice struttura"),
+    "tipologia": ("tipologia struttura", "tipologia"),
+    "posti_letto": ("posti letto", "numero di letti", "letti"),
+    "data_apertura": ("data apertura", "data inizio"),
+    "codice_luogo": ("identificativo", "codice identificativo"),
+    "categoria": ("categoria",),
+    "accesso_gratuito": ("accesso gratuito", "ingresso gratuito"),
 }
 
 
@@ -90,6 +137,7 @@ def oracle(domain, rows, layout, edge):
 def choices(domain, edge, layout):
     """Esempio sostituibile, senza identificatori di sessione o pubblicazione."""
     yield {"event": "class", "intent": GRAINS[domain], "acceptable": ROW_CLASSES[domain],
+           "search": CLASS_SEARCH[domain],
            "reason": f"Oggetto della riga: {GRAINS[domain]}."}
     for revision in (1, 2):
         plan = {"grain": "Una riga identifica un " + GRAINS[domain],
@@ -135,8 +183,8 @@ def choices(domain, edge, layout):
         choice = {"event": "plan", "revision": revision, "csvPlan": plan,
                   "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
         logical = logical_fields(domain, layout)
-        choice["meaning"] = {name: MEANINGS.get(field, f"{field.replace('_', ' ')} ({GRAINS[domain]})")
-                             for name, field in logical.items()}
+        choice["meaning"] = {name: MEANINGS[field] for name, field in logical.items()}
+        choice["sameMeaning"] = {name: SAME_MEANING[field] for name, field in logical.items()}
         choice["search"] = {
             name: list(dict.fromkeys([*SYNONYMS.get(field, (field.replace("_", " "),)),
                                       choice["meaning"][name]]))
@@ -191,6 +239,8 @@ def generate(root, seed, count=12):
         manifest["files"][stem] = dict(rows=n, delimiter=sep, bom=bom,
                                       fileHash="sha256:" + hashlib.sha256(raw).hexdigest())
         proof = dict(expected[stem]["execution"], fileHash=manifest["files"][stem]["fileHash"])
+        if domain == "B":
+            proof["singleUnit"] = dict(represented=n, count=n, excluded=[])
         (root / f"{stem}.oracle.json").write_bytes(json.dumps(proof).encode())
         (root / f"{stem}.jsonl").write_bytes(b"".join(
             (json.dumps(d, ensure_ascii=False) + "\n").encode() for d in choices(domain, edge, layout)))
