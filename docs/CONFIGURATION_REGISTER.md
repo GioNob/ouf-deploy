@@ -271,6 +271,27 @@ esterne. Ripristinare prima in isolamento. Nessuna modifica SQL.
 Le prove locali in `test_site_pki.py` non certificano la custodia operativa,
 il recupero sul banco o la chiusura di PET-authorization-033.
 
+## SeaweedFS, staging e bucket · passo 13
+
+Per il [contratto di storage](OUF_MODULE_RELEASE.md#storage-seaweedfs-e-staging-mediato--passo-13)
+usare soltanto catture private cifrate secondo D-066, chiave del custode
+separata e impronte esterne. Sospendere i writer e il dispatch prima della
+cattura coerente. Ripristinare inizialmente in isolamento.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Servizio e volumi SeaweedFS, responsabile storage | Binario identificato per digest, stato master, metadati filer, volumi, indici e binding locali. Dati riservati, nessuna sessione applicativa prevista. | Seguire i tre backupRef e conservare insieme versione, identità, UID, GID, modi, stato del filer e oggetti allo stesso punto di consistenza. | Ricostruire i tre ruoli dalla stessa generazione. Verificare identità, riavvio, hash e metadati degli oggetti, poi ripristino congiunto con i riferimenti UDP. |
+| Bucket UDP e staging, responsabili UDP e Gateway con il custode S3 | Oggetti potenzialmente sensibili, metadati, proprietà, associazione tenant e grant. Nessuna chiave nei grant. | Per ciascun backupRef acquisire inventario, versioni, policy e impronte insieme alle associazioni applicative. Preservare anche sonde incerte. | Riconciliare nomi, ID e proprietari prima dei writer. Provare lettura autorizzata, diniego incrociato, oggetto preesistente invariato e confronto con i riferimenti applicativi. |
+| Custode locale A2 e listener S3 | Mandato, digest di `sessionRoot/weed`, socket root, namespace, veth sul bridge di 10, proprietà e grant. `sessionRoot/a2-seaweedfs-private` contiene `filer.toml` e `s3.json` con **chiavi segrete** interne, inclusa quella amministrativa. | Conservare versione, mandato, binding di rete e registri di proprietà insieme ai volumi. Custodire separatamente la configurazione segreta. Escludere chiavi e socket dal journal e dai log. | Riconciliare la generazione prima di riattivare il servizio. Provare isolamento, digest, peer root, creazione, policy, dinieghi e riavvio del backend. Il recupero del custode dopo la perdita del processo resta da qualificare. |
+| Sessioni e mount ro, custode dei client UDP e Gateway | File di sessione **segreti**, CA pubblica di 11, target per istanza. Per Onboarding solo riferimento al token Gateway **segreto** e rotta mediata. | Conservare riferimenti, proprietari, modi, scadenze e associazioni alla generazione PKI. Nessun valore in Git, piani o log. Custodia dei segreti presso l'emittente. | Riemettere sessioni separate e ricostruire i mount. Per un tentativo interrotto usare il digest originale in `--resume-plan-sha256` e approvare il nuovo piano residuo. Verificare ripresa dopo CREATE e PUT, scadenza, CA errata e assenza di accesso S3 diretto da Onboarding. |
+| Journal C6 e sigilli, responsabile A2 | Intenti, marcatori e digest delle risposte, prove, review e ricevute per host. Nessun segreto. | Conservare in ordine gli originali 0600 anche parziali e separatamente i sigilli root accanto alla radice A2. Acquisire insieme stato delle risorse e prove dei predecessori. | Confrontare catena, sigilli e stato osservato. Provare risposta persa, interruzione, collisione, nuova review, ripresa senza duplicati e secondo passaggio senza scritture. |
+
+Le prove locali di `test_site_seaweedfs.py` documentano controlli di
+integrazione per PET-udp-014 e PET-onboarding-016. Restano da provare
+il ripristino congiunto, la custodia effettiva e i client sul banco.
+Nessuna modifica SQL.
+
+
 ## PostgreSQL di prima installazione, passo 12 — D-065
 
 [Prerequisiti e confine di migrazione](OUF_MODULE_RELEASE.md#prerequisiti-postgresql-per-la-prima-installazione).

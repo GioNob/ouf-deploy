@@ -1725,6 +1725,32 @@ di rete e rilegge l'autorizzazione prima di ogni CSR. Nella prova di revoca
 la ricevuta `UNCERTAIN` conserva la sola risposta ottenuta. Nessun intervento
 sul sito.
 
+## 15 dicembre 2026 · Sprint 04 · Task 13 · SeaweedFS
+
+Riprodotti la collisione tra ID S3 e socket, il rifiuto dell'alias Gateway,
+la ricevuta iniziale dopo effetti osservati e la mancata ripresa dopo
+rinnovo. Il percorso A2 usa il custode locale anche nella prova con
+backend simulato. Verificati grant, dinieghi e ripresa con nuova review
+dopo CREATE e PUT. Per PET-udp-014 e PET-onboarding-016 restano aperte
+la prova nativa, la custodia sul sito e la verifica del ripristino congiunto.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13-b · Porte del backend SeaweedFS
+
+Riprodotto su Windows in sandbox il rifiuto `S3_CUSTODY` con 128 porte
+effimere consecutive da 60000. A2 sollevava `S3_RECONCILIATION_REQUIRED`
+prima di inviare richieste S3. Il backend ora prova il bind della porta
+base e della corrispondente porta gRPC a +10000. Superata la prova offline
+di provisioning senza socket preinstallato. Nessun intervento sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13-c · Avvio e ricevuta SeaweedFS
+
+Riprodotti il TypeError su `socketpair()` e la perdita del grant `lake`
+dopo il fallimento di HEAD e della rilettura amministrativa. Verificati
+offline i due rami del passaggio del listener, la chiusura dei descrittori
+anche su errore e la ripresa da `LAST_CONFIRMED` senza ripetere la policy.
+Il test su loopback usa `launch` e il ciclo del custode con primitive Linux
+simulate. Restano da provare i namespace Linux e il binario `weed` sul sito.
+
 ## 15 dicembre 2026 · Sprint 04 · Task 12 · PostgreSQL
 
 Riprodotti con doppi locali la revoca durante TLS prima e dopo la creazione
