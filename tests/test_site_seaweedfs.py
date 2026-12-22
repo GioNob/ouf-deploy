@@ -1,4 +1,5 @@
 """C7. Pinned installer, simulated local owner and S3, optional native weed on loopback."""
+from contextlib import contextmanager
 from copy import deepcopy
 import errno
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -911,6 +912,125 @@ class Loopback(unittest.TestCase):
             path.write_text("".join(f"{k}={v}\n" for k, v in self.private["lake"].items()), encoding="ascii")
             with self.assertRaisesRegex(ValueError, sw.CUSTODY):
                 sw.sessions(self.spec, self.tmp)
+
+    def session_listener(self, timeout=20):
+        """Serve the real session handler, one connection at a time, exactly as its child does."""
+        buckets = {k: {"policy": {"grant": c["policy"]}} for k, c in self.spec["clients"].items()}
+        backend = Mock(request=Mock(return_value=(200, {}, b"")))
+        spec = dict(self.spec, timeoutSeconds=timeout)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.ca, self.key)
+        listener = socket.create_server((LOOP, 0))
+        self.spec["endpoint"]["listenPort"] = spec["endpoint"]["listenPort"] = listener.getsockname()[1]
+        served = []
+
+        def worker():
+            while True:
+                try:
+                    conn, peer = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(timeout)
+                    start = time.monotonic()
+                    try:
+                        with ctx.wrap_socket(conn, server_side=True) as secure:
+                            sw.SessionRequest(secure, peer, (spec, buckets, self.private, backend))
+                    except OSError:
+                        pass
+                    served.append(time.monotonic() - start)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        def stop():
+            # Closing alone does not wake accept() on Linux, shutdown is refused on Windows.
+            if os.name != "nt":
+                listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.addCleanup(stop)
+        return backend, served
+
+    @contextmanager
+    def raw_request(self, size, method="PUT", actor="stage", target="lake", drop=(), extra=()):
+        """Send only the headers. The caller controls when, how fast and whether the body follows."""
+        ep, session = self.spec["endpoint"], self.private[actor]
+        client = self.spec["clients"][target]
+        path = "/" + client["bucket"] + "/other"
+        headers = {"host": f"{LOOP}:{ep['listenPort']}",
+                   "x-amz-date": sw.datetime.now(sw.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+                   "x-amz-security-token": session["sessionToken"], "x-amz-content-sha256": sha("body")}
+        headers["authorization"] = sw.sign(method, path, headers, session, client["region"])
+        rows = [f"{k}: {v}" for k, v in headers.items() if k not in drop]
+        rows += [f"content-length: {size}"] * (size is not None) + list(extra)
+        with socket.create_connection((LOOP, ep["listenPort"]), 20) as sock:
+            with sw.tls_peer(sock, LOOP, self.ca, self.leaf) as peer:
+                peer.sendall("\r\n".join([f"{method} {path} HTTP/1.1", *rows, "", ""]).encode())
+                yield peer
+
+    def assert_denied(self, peer, status=403):
+        with sw.http.client.HTTPResponse(peer) as response:
+            response.begin()
+            self.assertEqual(response.status, status)
+            data = response.read()
+            self.assertEqual(response.length, 0)
+        if status == 403:
+            self.assertEqual(sw.error_code(data), "AccessDenied")
+
+    def test_refused_put_always_receives_the_reply(self):
+        """The refusal precedes the body. Small, large, slow and unclear bodies cannot erase it."""
+        backend, served = self.session_listener()
+        chunk = b"x" * 65536
+        cases = {"one byte": ({"size": 1}, [b"x"], 0), "large": ({"size": 16 << 20}, [chunk] * 256, 0),
+                 "slow": ({"size": 20}, [b"x"] * 20, 0.05),
+                 "no session": ({"size": 1 << 20, "drop": ("x-amz-security-token",)}, [chunk] * 16, 0),
+                 "bad signature": ({"size": 1 << 20, "drop": ("authorization",)}, [chunk] * 16, 0),
+                 "two lengths": ({"size": 65536, "extra": ("content-length: 1",)}, [chunk], 0),
+                 "chunked": ({"size": None, "extra": ("transfer-encoding: chunked",)},
+                             [b"10000\r\n" + chunk + b"\r\n", b"0\r\n\r\n"], 0),
+                 "wrong method": ({"size": 1 << 20, "method": "POST"}, [chunk] * 16, 0)}
+        for name, (request, body, pause) in cases.items():
+            with self.subTest(name), self.raw_request(**request) as peer:
+                time.sleep(0.2)  # The server has already answered.
+                for part in body:
+                    peer.sendall(part)
+                    time.sleep(pause)
+                time.sleep(0.1)
+                self.assert_denied(peer, 501 if name == "wrong method" else 403)
+        backend.request.assert_not_called()
+
+    def test_refused_body_is_discarded_within_limits(self):
+        backend, served = self.session_listener(timeout=1)
+        with self.subTest("silent client"), self.raw_request(16 << 20) as peer:
+            self.assert_denied(peer)
+            started = time.monotonic()
+            while not served and time.monotonic() - started < 10:
+                time.sleep(0.05)
+            self.assertEqual(len(served), 1)
+            self.assertLess(served[0], 5)
+        with self.subTest("endless trickle"), self.raw_request(16 << 20) as peer:
+            self.assert_denied(peer)
+            started = time.monotonic()
+            with self.assertRaises(OSError):
+                while time.monotonic() - started < 10:
+                    peer.sendall(b"x")
+                    time.sleep(0.05)
+            self.assertLess(time.monotonic() - started, 5)
+        with self.subTest("over the limit"), patch.object(sw, "BODY_LIMIT", 1 << 20), \
+                self.raw_request(1 << 40) as peer:
+            self.assert_denied(peer)
+            with self.assertRaises(OSError):
+                for _ in range(1024):
+                    peer.sendall(b"x" * 65536)
+        backend.request.assert_not_called()
+
+    def test_authorized_put_still_reads_its_exact_body(self):
+        backend, _ = self.session_listener()
+        body = b"x" * (1 << 20)
+        self.assertEqual(self.api.request("lake", "lake", "PUT", "other", body)[0], 200)
+        self.assertEqual(backend.request.call_args.args[4], body)
 
     def launch_host(self, module, listener):
         """Run the daemon branch inline. Only the test module sees the simulated Linux primitives."""
