@@ -67,6 +67,17 @@ def strumento(banco: Banco, *argomenti: str, **opzioni):
 
 def _passo(banco: Banco, *argomenti: str) -> None:
     if strumento(banco, *argomenti).returncode:
+        if argomenti[0] in ("/servizi/catalogo.py", "/servizi/adotta.py"):
+            percorso = banco.dati / "log" / f"catalogo-{time.time_ns()}.log"
+            try:
+                percorso.parent.mkdir(parents=True, exist_ok=True)
+                with percorso.open("x", encoding="utf-8") as log:
+                    compose(banco, "logs", "--no-color", "--timestamps", "--tail", "300",
+                            "semantic", "semantic-tls", "gateway", "mcp",
+                            stdout=log, stderr=subprocess.STDOUT, timeout=30, check=True)
+                print("Log del catalogo:", percorso, flush=True)
+            except (OSError, subprocess.SubprocessError) as errore:
+                print("Raccolta log incompleta:", errore, file=sys.stderr)
         raise SystemExit(f"passo fallito: {' '.join(argomenti)}")
 
 

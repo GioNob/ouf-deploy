@@ -1,5 +1,6 @@
 ﻿import sys
 import unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -59,6 +60,21 @@ class Catalogo(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "incompleta"):
             self.pubblica("sito", [self.voce])
         self.mcp.assert_not_called()
+
+    def test_primo_errore(self):
+        self.invia.return_value = self.rifiuto
+        self.mcp.return_value = False, {"code": "ERRORE_ORIGINALE"}
+        with self.assertRaisesRegex(SystemExit, "ERRORE_ORIGINALE"):
+            self.pubblica("sito", [self.voce])
+        self.mcp.assert_called_once()
+
+    def test_log_catalogo(self):
+        with tempfile.TemporaryDirectory() as dati, patch.object(banco, "strumento", return_value=Mock(returncode=1)), patch.object(
+                banco, "compose", side_effect=lambda *args, stdout, **kw: stdout.write("diagnosi")) as logs:
+            with self.assertRaisesRegex(SystemExit, "passo fallito"):
+                banco._passo(Mock(dati=Path(dati)), "/servizi/catalogo.py", "sito")
+            self.assertIn("semantic-tls", logs.call_args.args)
+            self.assertEqual(next(Path(dati).glob("log/catalogo-*.log")).read_text(), "diagnosi")
 
     def test_attesa(self):
         with patch.object(banco, "sonda", return_value={"semantic": "HTTP 503"}), patch.object(

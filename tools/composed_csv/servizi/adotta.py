@@ -38,9 +38,15 @@ def chiama(nome, argomenti, ripeti=4):
         bene, corpo = client().chiama(nome, argomenti)
         if bene:
             return corpo
-        if resto > 1:  # MCP ammette un numero di chiamate al minuto, e meno se sono uguali fra loro
-            codice = str(corpo.get("code"))
-            pieno = codice == "TOOL_SELECTION_STALL" or codice.endswith("_WINDOW_BUDGET_EXHAUSTED")
+        codice = str(corpo.get("code"))
+        pieno = codice == "TOOL_SELECTION_STALL" or codice.endswith("_WINDOW_BUDGET_EXHAUSTED")
+        # MCP al replay di un tentativo fallito restituisce solo ATTEMPT_FAILED.
+        if (corpo.get("attemptState") == "FAILED" or corpo.get("retryable") is False
+                or (corpo.get("next") or {}).get("action") == "BLOCKED"):
+            break
+        if nome == "semantic.discovery.request" and not (pieno or corpo.get("retryWithSameKey")):
+            break
+        if resto > 1:
             time.sleep(61 - time.time() % 60 if pieno else 5)
     raise SystemExit(f"FAIL {nome}: {json.dumps(corpo, ensure_ascii=False)[:600]}")
 
