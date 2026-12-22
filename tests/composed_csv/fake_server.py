@@ -91,6 +91,11 @@ class StrictServer:
         self.meaning_rounds = {}  # ordinal -> pagine successive di candidati
         self.meaning_commands = []
         self.published = {}
+        self.class_queries = []
+        self.class_query = None
+        self.no_fit = set()
+        self.no_fit_commands = []
+        self.no_fit_offers = {}
         self.labels = {}
         self.asset, self.practice, self.model, self.handoff = uid(), uid(), uid(), uid()
         self.source = "synthetic"
@@ -144,6 +149,9 @@ class StrictServer:
         self.class_ref = "urn:fixture:" + ("PuntoDiErogazioneDelServizio" if "codice_plesso" in self.header
                                            else "Accommodation" if "codice_struttura" in self.header
                                            else "PointOfInterest")
+        labels = {"comune": "Denominazione del comune", "nome": "Nome della struttura ricettiva",
+                  "intitolazione": "Denominazione", "indirizzo": "Indirizzo completo"}
+        self.labels = {i: labels[name] for i, name in enumerate(self.header) if name in labels}
         self.chosen = False
         self.changed = False
 
@@ -274,6 +282,10 @@ class StrictServer:
             assert UUID(args["commandKey"]).version == 4
             if not self.chosen:
                 exact(args, "analysisId commandKey batchId expectedRevision rowClassChoice")
+                if args["rowClassChoice"]["action"] == "ABSTAIN":
+                    assert args["commandKey"] == self.abstain_key
+                    self.class_queries.append(args["rowClassChoice"]["reason"])
+                    return self.refresh()
                 assert args["rowClassChoice"] == self.choice
                 assert args["rowClassChoice"]["classRef"] == self.class_ref and args["commandKey"] == self.offered
                 self.chosen = True
@@ -281,6 +293,17 @@ class StrictServer:
                             decisions=[dict(ordinal=0, action="ADOPT", status="RECORDED")],
                             next=call("analysis.read", analysisId=BATCH, view="TABLE_DRAFT"))
             if "decisions" in args:
+                if args["commandKey"] in self.no_fit_offers:
+                    i, action = self.no_fit_offers[args["commandKey"]]
+                    change, = args["decisions"]
+                    assert (change["ordinal"], change["action"]) == (i, action)
+                    self.no_fit_commands.append(change)
+                    if action == "EXCLUDE":
+                        assert change["reason"].strip()
+                        self.published[i] = None
+                        self.no_fit.remove(i)
+                    self.no_fit_offers.clear()
+                    return self.refresh()
                 return self.record_meanings(args)
             exact(args, "analysisId commandKey expectedRevision rowAction csvPlan")
             assert args["expectedRevision"] == self.draft_revision
@@ -305,6 +328,17 @@ class StrictServer:
                                          commandKey=uid(), decisions=[dict(ordinal=0, action="REFORMULATE", intent="identificativo")]))
                 return dict(code="CSV_KEY_PROPERTY_REQUIRED", next=step("BLOCKED", reasonCode="CSV_KEY_PROPERTY_REQUIRED",
                                                                         actor="AGENT", alternatives=[option, other]))
+            if self.no_fit:
+                options = []
+                for i in sorted(self.no_fit):
+                    for action in ("REFORMULATE", "EXCLUDE"):
+                        key = uid()
+                        self.no_fit_offers[key] = i, action
+                        options.append(alternative(call("analysis.decide", analysisId=BATCH,
+                            expectedRevision=self.draft_revision, commandKey=key, batchId=self.review_id,
+                            decisions=[dict(ordinal=i, action=action)])))
+                return dict(code="NO_FIT_CANDIDATE", next=step("BLOCKED", reasonCode="NO_FIT_CANDIDATE",
+                                                              actor="AGENT", alternatives=options))
             self.commands.append(args["commandKey"])
             self.revision += 1
             self.build(plan)
@@ -367,6 +401,9 @@ class StrictServer:
                 self.published[i] = None
             del self.meaning_rounds[i]
         self.meaning_commands.append(args)
+        return self.refresh()
+
+    def refresh(self):
         self.draft_revision += 1
         return dict(analysisId=BATCH, batchId=self.review_id, phase="DRAFT", revision=self.draft_revision,
                     next=call("analysis.read", analysisId=BATCH, view="TABLE_DRAFT"))
@@ -381,8 +418,13 @@ class StrictServer:
                 return alternative(call("analysis.decide", analysisId=BATCH, batchId=self.review_id,
                                         commandKey=key, expectedRevision=self.draft_revision, rowClassChoice=choice))
             self.choice = dict(action="SELECT", classRef=self.class_ref)
-            nxt = step("BLOCKED", reasonCode="TABLE_ROW_CLASS_REQUIRED", actor="AGENT",
-                       alternatives=[option(uid(), action="ABSTAIN"), option(self.offered, **self.choice)])
+            self.abstain_key = uid()
+            options = [option(self.abstain_key, action="ABSTAIN")]
+            if self.class_query and self.class_query not in self.class_queries:
+                options.extend(option(uid(), action="SELECT", classRef=ref) for ref in ("CLV/Feature", "l0/Location"))
+            else:
+                options.append(option(self.offered, **self.choice))
+            nxt = step("BLOCKED", reasonCode="TABLE_ROW_CLASS_REQUIRED", actor="AGENT", alternatives=options)
         elif self.meaning_rounds:
             row["classRef"] = self.class_ref
             nxt = self.meaning_page(draft)
@@ -394,7 +436,7 @@ class StrictServer:
                 d = dict(kind="PUBLISHED", publicationRef=dict(semanticId=iri)) if iri else dict(kind="EXCLUDE")
                 if i in self.labels:
                     d["preferred"] = dict(termRef=iri, label=self.labels[i])
-                if self.header[i] == self.local_key:
+                if self.header[i] == self.local_key or i in self.no_fit:
                     d = dict(kind="OPEN")
                 draft["items"].append(dict(ordinal=i, name=self.header[i], disposition=d))
             if start == 0:
@@ -413,7 +455,7 @@ class StrictServer:
               (" answer" if self.revision == 2 else ""))
         for name, spec in p["fields"].items():
             if "target" in spec:
-                assert name in p["key"] and spec == dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+                assert name in (p.get("key") or p["groups"][0]["key"]) and spec == dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
                 assert not self.local_key or self.local_key == name
             else:
                 assert spec.keys() <= {"reason", "dependsOn", "reader"}

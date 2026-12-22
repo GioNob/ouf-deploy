@@ -81,7 +81,9 @@ def row_class(gateway, decisions, options, row, columns):
                                         recommended=row.get("recommendedRef"))
     if "acceptable" in choice:
         names = choice["acceptable"]
-        require(choice.keys() == {"event", "intent", "acceptable", "reason"}
+        texts = choice.get("search", [choice["intent"]])
+        require(choice.keys() - {"search"} == {"event", "intent", "acceptable", "reason"}
+                and isinstance(texts, list) and texts and all(isinstance(t, str) and t.strip() for t in texts)
                 and choice["intent"].strip() and choice["reason"].strip()
                 and isinstance(names, list) and all(isinstance(n, str) and n.strip() for n in names),
                 "intento della classe non valido")
@@ -97,14 +99,16 @@ def row_class(gateway, decisions, options, row, columns):
         require(len(abstain) == 1, "astensione ambigua")
         # Un rinvio sulla stessa revisione non è un nuovo esito della ricerca.
         revision = abstain[0]["expectedRevision"]
+        queries = {}
+        for text in texts:
+            queries.setdefault(normalize(text), text.strip())
         if revision != getattr(decisions, "class_revision", None):
-            decisions.class_retries = getattr(decisions, "class_retries", 0) + 1
+            decisions.class_index = getattr(decisions, "class_index", -1) + 1
             decisions.class_revision = revision
-        if decisions.class_retries > 4:
-            raise NoFitBlocked("nessuna classe accettabile dopo la ricerca con la descrizione")
-        # MCP usa reason come query letterale. La motivazione del copione può
-        # contenere testo ulteriore che non fa parte del nome cercato.
-        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=choice["intent"].strip()))
+        if decisions.class_index >= len(queries):
+            raise NoFitBlocked("nessuna classe accettabile dopo le ricerche: " + ", ".join(queries.values()))
+        query = list(queries.values())[decisions.class_index]
+        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=query))
     else:
         require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
                 "scelta della classe non valida")
@@ -215,14 +219,40 @@ def meaning_text(value):
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+def accepted_labels(choice, name):
+    """Il significato dichiarato e i nomi equivalenti ammessi dal registro."""
+    return [choice.get("meaning", {}).get(name), *choice.get("sameMeaning", {}).get(name, [])]
+
+
 def matches_meaning(expected, term):
     # Confronto di frasi intere. Le query di ricerca possono essere più generiche.
     def words(value):
         return re.findall(r"[^\W_]+", meaning_text(value).casefold())
 
-    wanted = words(expected)
-    return bool(wanted and not term.get("truncated") and
-                any(words(term.get(k)) == wanted for k in ("label", "definition")))
+    wanted = [w for w in map(words, expected if isinstance(expected, list) else [expected]) if w]
+    return bool(not term.get("truncated") and any(words(term.get(k)) in wanted for k in ("label", "definition")))
+
+
+def normalize(text):
+    return " ".join(text.split()).casefold()
+
+
+def exclusion_reason(choice, name, ordinal, searched):
+    plan = choice.get("csvPlan", {})
+    if name in key_fields(plan) or name in local_fields(plan):
+        raise NoFitBlocked(f"{name}: chiave non escludibile, serve una scelta locale")
+    intent = choice.get("noFit", {}).get(name, {})
+    reason = intent.get("reason") or plan.get("fields", {}).get(name, {}).get("reason")
+    if reason and reason.strip():
+        return reason
+    expected = choice.get("meaning", {}).get(name)
+    if not expected:
+        raise NoFitBlocked(f"{name}: significato assente per l’esclusione")
+    tried = {text for i, text in searched if i == ordinal}
+    queries = [t for t in choice.get("search", {}).get(name, []) if normalize(t) in tried]
+    queries.extend(sorted(tried - {normalize(t) for t in queries}))
+    details = ", ".join(dict.fromkeys(queries)) or "ricerca iniziale di MCP"
+    return f"Nessuna proprietà pubblicata corrisponde a «{expected}» dopo le ricerche: {details}."
 
 
 def meaning_batch(draft, offers, choice, searched):
@@ -233,7 +263,7 @@ def meaning_batch(draft, offers, choice, searched):
                 "offerta di significato di altra bozza")
         for change in args["decisions"]:
             key = change["ordinal"], change["action"]
-            require(key not in templates, "offerta di significato ambigua")
+            require(key not in templates or templates[key] == args, "offerta di significato ambigua")
             templates[key] = args
 
     changes = []
@@ -245,7 +275,7 @@ def meaning_batch(draft, offers, choice, searched):
         expected = choice.get("meaning", {}).get(name)
         require(isinstance(expected, str) and expected.strip(), f"significato assente per {name}")
         searched.update((i, " ".join(text.split()).casefold()) for text in item.get("searchedIntents", []))
-        matches = [o for o in disp.get("meaningOptions", []) if matches_meaning(expected, o)]
+        matches = [o for o in disp.get("meaningOptions", []) if matches_meaning(accepted_labels(choice, name), o)]
         reason = f"Per {name} il registro indica «{expected}»."
         if len(matches) == 1 and (i, "ADOPT") in templates:
             term = matches[0]
@@ -261,7 +291,7 @@ def meaning_batch(draft, offers, choice, searched):
                 change = dict(ordinal=i, action="REFORMULATE", intent=intent, reason=reason)
                 searched.add((i, " ".join(intent.split()).casefold()))
             else:
-                change = dict(ordinal=i, action="EXCLUDE", reason=reason)
+                change = dict(ordinal=i, action="EXCLUDE", reason=exclusion_reason(choice, name, i, searched))
         require((i, change["action"]) in templates, f"decisione non offerta per {name}")
         changes.append(change)
         if len(changes) == 8:
@@ -271,7 +301,7 @@ def meaning_batch(draft, offers, choice, searched):
     return dict(templates[first["ordinal"], first["action"]], decisions=changes)
 
 
-def search_again(report, options, items, texts, searched, refused=True, local=(), reason=None):
+def search_again(report, options, items, texts, searched, refused=True, local=(), reason=None, suggestions=False):
     """Nuova ricerca delle colonne senza proprietà, mai due volte con lo stesso testo.
 
     Il testo è quello del registro del chatbot per quella colonna, oppure quello che MCP propone già scritto.
@@ -281,7 +311,7 @@ def search_again(report, options, items, texts, searched, refused=True, local=()
     def fresh(ordinal, text):
         return (ordinal, " ".join(text.split()).casefold()) not in searched
     chosen, offered, missing, exhausted = [], [], [], []
-    for args in options:
+    for args in compatible_batches(options, "REFORMULATE"):
         own, suggested = [], []
         for d in args["decisions"]:
             name = names[d["ordinal"]]
@@ -300,7 +330,7 @@ def search_again(report, options, items, texts, searched, refused=True, local=()
             chosen.append(dict(args, decisions=own))
         elif suggested:
             offered.append(dict(args, decisions=suggested))
-    if not chosen and not refused:
+    if not chosen and not refused and not (suggestions and offered):
         return None
     ready = chosen or offered
     if not ready:
@@ -311,7 +341,7 @@ def search_again(report, options, items, texts, searched, refused=True, local=()
                                ", ".join(dict.fromkeys(exhausted)))
         if options and all(names[d["ordinal"]] in local for a in options for d in a["decisions"]):
             raise NoFitBlocked((reason or "REFORMULATE") + ": ricerca offerta solo per chiavi locali")
-    require(len(ready) == 1, "nuova ricerca assente o ambigua")
+    require(ready, "nuova ricerca assente")
     searched.update((d["ordinal"], " ".join(d["intent"].split()).casefold()) for d in ready[0]["decisions"])
     report.exchange("search", "chatbot", "driver")
     report.current["observed"].append(dict(searchAgain=len(searched)))
@@ -366,35 +396,47 @@ def linked_choice(options, items, reading, intents, attempted, roots):
     return args
 
 
-def no_fit(options, items, reading, intents):
-    # Le ricerche consentite sono già state tentate dal chiamante.
-    keys = key_fields(reading)
-    names = {item["ordinal"]: item["name"] for item in items}
-    exclusions = []
+def compatible_batches(options, action):
+    """Una sola autorizzazione per posizione. Ogni invio conserva la propria commandKey."""
+    seen, batches = {}, []
     for args in options:
         batch = []
+        envelope = {k: v for k, v in args.items() if k != "decisions"}
         for change in args.get("decisions", []):
-            if change["action"] != "EXCLUDE":
+            if change["action"] != action:
                 continue
-            name = names.get(change["ordinal"])
+            ordinal = change["ordinal"]
+            if ordinal in seen:
+                if seen[ordinal] != (envelope, change):
+                    raise NoFitBlocked(f"{action} ambiguo: comandi diversi per la posizione {ordinal}")
+                continue
+            seen[ordinal] = envelope, change
+            batch.append(change)
+        if batch:
+            batches.append(dict(envelope, decisions=batch))
+    return batches
+
+
+def no_fit(options, items, reading, choice, searched):
+    keys = key_fields(reading) | local_fields(reading)
+    names = {item["ordinal"]: item["name"] for item in items}
+    excluded = {item["name"] for item in items if item.get("disposition", {}).get("kind") == "EXCLUDE"}
+    for args in compatible_batches(options, "EXCLUDE"):
+        batch = []
+        for change in args["decisions"]:
+            ordinal = change["ordinal"]
+            name = names.get(ordinal)
             if name is None:
                 raise NoFitBlocked("NO_FIT_CANDIDATE: posizione estranea alla bozza")
-            if name not in keys and name in intents:
-                batch.append(dict(change, reason=intents[name]["reason"]))
+            if name not in keys and name not in excluded:
+                batch.append(dict(change, reason=exclusion_reason(choice, name, ordinal, searched)))
         if batch:
-            exclusions.append(dict(args, decisions=batch))
-    if len(exclusions) != 1:
-        # Solo su stderr: forma delle alternative offerte, per capire il blocco senza tentativi.
-        import json, sys
-        shape = [[sorted(a), [(c.get("action"), names.get(c.get("ordinal"))) for c in a.get("decisions", [])], {k: v for k, v in a.items() if isinstance(v, str) and k in ("rowAction", "action", "reasonCode")}] for a in options]
-        print("NOFIT alternative:", json.dumps(shape, ensure_ascii=False), "intenti:", sorted(intents),
-              "chiave:", sorted(keys), file=sys.stderr)
-        changes = [d for a in options for d in a.get("decisions", [])]
-        if changes and all(d["action"] == "REFORMULATE" and names.get(d["ordinal"]) in keys for d in changes):
-            exhausted = dict.fromkeys(names[d["ordinal"]] for d in changes)
-            raise NoFitBlocked("NO_FIT_CANDIDATE: testi di ricerca esauriti per " + ", ".join(exhausted))
-        raise NoFitBlocked("NO_FIT_CANDIDATE: esclusione assente o ambigua")
-    return exclusions[0]
+            return dict(args, decisions=batch)
+    changes = [d for a in options for d in a.get("decisions", [])]
+    if changes and all(d["action"] == "REFORMULATE" and names.get(d["ordinal"]) in keys for d in changes):
+        exhausted = dict.fromkeys(names[d["ordinal"]] for d in changes)
+        raise NoFitBlocked("NO_FIT_CANDIDATE: testi di ricerca esauriti per " + ", ".join(exhausted))
+    raise NoFitBlocked("NO_FIT_CANDIDATE: esclusione assente per colonne non chiave")
 
 
 def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, choice=None):
@@ -414,6 +456,10 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
     meanings = choice.pop("meaning", {})
     require(isinstance(meanings, dict) and meanings.keys() <= columns.keys() and all(
         isinstance(m, str) and m.strip() for m in meanings.values()), "significati non validi")
+    same = choice.pop("sameMeaning", {})
+    require(isinstance(same, dict) and same.keys() <= meanings.keys() and all(
+        isinstance(v, list) and all(isinstance(m, str) and m.strip() for m in v) for v in same.values()),
+        "nomi equivalenti non validi")
     texts = choice.pop("search", {})
     require(texts.keys() <= columns.keys() and all(
         isinstance(t, list) and t and all(isinstance(x, str) and x.strip() for x in t) for t in texts.values()),

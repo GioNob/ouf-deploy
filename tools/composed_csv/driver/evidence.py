@@ -11,9 +11,20 @@ from .common import digest, fingerprint, require, sha, uuid
 from .decisions import NoFitBlocked, matches_meaning, meaning_text
 
 
-def check_meanings(plan, items, expected, offers, report, required):
+def check_meanings(plan, items, expected, offers, report, required, exclusions=None, same=None):
     """Ricostruisce il termine effettivo dalla proprietà THS, senza fidarsi del FIT."""
     verified, missing = [], []
+    keys = {k for g in plan["groups"] for k in g.get("key", [])}
+    report["columns"] = columns = dict(published={}, localKeys=[], excluded={})
+    for leaf in plan["leaves"]:
+        name = leaf["field"]
+        target = leaf.get("target") or {}
+        if leaf["action"] == "EXCLUDE":
+            columns["excluded"][name] = (exclusions or {}).get(name) or leaf.get("reason")
+        elif target.get("role") == "LOCAL_KEY":
+            columns["localKeys"].append(name)
+        elif target.get("propertyIri"):
+            columns["published"][name] = target["propertyIri"]
     report["meaning"] = result = dict(status="NON ESEGUITO", verified=verified, unavailable=missing)
     for leaf, item in zip(plan["leaves"], items, strict=True):
         target = leaf.get("target") or {}
@@ -38,7 +49,7 @@ def check_meanings(plan, items, expected, offers, report, required):
             missing.append(name)
             continue
         wanted = expected.get(name)
-        if not matches_meaning(wanted, term):
+        if not matches_meaning([wanted, *(same or {}).get(name, [])], term):
             result["status"] = "FAIL"
             label = term.get("label") or "etichetta non disponibile"
             require(False, f"{name} — termine «{label}», significato atteso «{wanted or 'non dichiarato'}»")
@@ -47,6 +58,9 @@ def check_meanings(plan, items, expected, offers, report, required):
         result["status"] = "FAIL"
         require(False, "Significato non verificabile per " + ", ".join(
             f"{name} (etichetta non disponibile, atteso «{expected.get(name)}»)" for name in missing))
+    if not set(verified) - keys:
+        result["status"] = "FAIL"
+        require(False, "Nessuna proprietà pubblicata oltre alla chiave con significato verificato")
     if verified and not missing:
         result["status"] = "PASS"
 
