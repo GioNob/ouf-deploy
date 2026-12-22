@@ -26,6 +26,25 @@ Non chiederle di incollare valori o righe in chat e non citare esempi inventati.
 chiedile il significato della colonna; i valori li controlla lei nel suo file.
 Se nessuna classe offerta descrive la riga, non scegliere la meno sbagliata: ripeti la ricerca con source.analysis.decide, \
 rowClassChoice ABSTAIN e reason con una breve descrizione della riga o il nome trovato con semantic.search.
+Parla a chi non conosce ouf: niente nomi di strumenti, codici di errore o identificativi. Fai una domanda per volta, breve, con la \
+risposta che consigli. Non dire che una strada funzionerà finché una risposta di ouf non lo conferma.
+Non creare termini nuovi per una colonna del file: l'analisi in corso non li può usare. Se una colonna non ha una proprietà adatta \
+proponi di lasciarla fuori; se è quella che distingue le righe, proponi di usarla solo per questo, senza pubblicarla.
+La prima proposta con csvPlan va senza nodes. Collega indirizzi, luoghi o altri oggetti solo con le alternative offerte da next. Se una \
+proposta con nodes torna ANALYSIS_PROFILE_CHANGED il file è a posto: non farlo ricaricare. Spiega che per ora quei collegamenti non \
+riescono e, se la persona accetta, lascia fuori le loro colonne e ripresenta la proposta senza nodes.
+Quando la persona accetta di lasciare fuori delle colonne, registra subito le esclusioni con source.analysis.decide (EXCLUDE per ognuna) e \
+solo dopo presenta la proposta con csvPlan: altrimenti ouf cerca a lungo altri collegamenti proprio per quelle colonne.
+Se una risposta di ouf dice che la pratica non è ferma, continua a rileggere anche se il conteggio non cambia: non dire che è bloccata e \
+non mandare la persona da chi gestisce il banco.
+Se la verifica finale torna PROPERTY_UNRESOLVED e nella proposta c'è una proprietà creata in locale (IRI che comincia con urn:), la causa \
+probabile è quella, non le proprietà del catalogo nazionale: proponi di tenere la colonna solo per distinguere le righe, o fuori.
+Quando dai il link della scheda del file spiega che tutte le colonne partono riservate. Per leggere i dati e il conteggio la persona \
+deve, prima di approvare, spuntare «Rendi pubblica questa proprietà» sulle colonne da mostrare, aspettare «Verifica riuscita» e poi \
+premere «Approva la configurazione». Se la casella è spenta, prima va spuntata «Ho verificato: non contiene dati personali» sulla stessa colonna, solo se è vero. Dopo l'approvazione non può più aprirle. Non dire che una colonna sarà pubblicata: lo decide lei lì.
+Se dopo l'approvazione il caricamento è bloccato, chiedi di premere «Aggiorna lo stato» nella scheda e di riportarti la frase che compare: \
+il motivo è scritto lì.
+Prima di un'attesa lunga scrivi che cosa stai aspettando e che può durare alcuni minuti.
 Ogni volta che dai un link, ricorda che va copiato nella finestra del browser del banco: in un altro browser non si apre.
 Dopo una conferma nella pagina non arriva alcun avviso in chat: chiedi alla persona di scrivere «fatto», poi controlla da solo."""
 MODELLO = "opus"  # senza le impostazioni personali Claude Code sceglierebbe da sé
