@@ -61,7 +61,8 @@ def bundle(banco: Banco) -> dict:
     programma = ("import pathlib,sys;sys.path.insert(0,'.');from tools.gateway_release_bundle import generate;"
                  "generate(pathlib.Path(sys.argv[1]),sys.argv[2],'.github/workflows/ci.yml','1',"
                  "include_analysis_batch_start=True,include_row_model=True,include_row_model_v2=True,"
-                 "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r},csv_local_key={banco.opzioni_csv})")
+                 "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r},csv_local_key={banco.opzioni_csv}"
+                 + (",publishedData=True)" if banco.dati_pubblicati else ")"))
     esegui(sys.executable, "-c", programma, uscita, (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
     return json.loads((uscita / "bundle.json").read_text(encoding="utf-8"))
 
@@ -240,7 +241,7 @@ def onboarding(banco: Banco, voci: list) -> None:
             "resolution": {"ths": {"gateway-base-url": banco.pubblica}},
             "managed-file-picker": {"gateway-upload-url": banco.pubblica + "/api/managed-sources/v1/files"},
             "onboarding": {
-                "default-owner": "ufficio-di-prova",
+                "default-owner": "ufficio-di-prova", "published-data": {"enabled": banco.dati_pubblicati},
                 "object-store": {"gateway-base-url": banco.pubblica, "token-file": f"{TOKEN}/onboarding-oggetti"},
                 "staging": {"endpoint": f"http://{banco.nome('oggetti')}:9000", "bucket": "staging",
                             "access-key-file": f"{CHIAVI}/s3-accesso", "secret-key-file": f"{CHIAVI}/s3-segreto"},
@@ -371,7 +372,7 @@ def udp(banco: Banco) -> None:
                       "token-file": f"{TOKEN}/udp/base",
                       "csv-token-directory": f"{TOKEN}/udp/csv",
                       "gateway-certificate-sha256": "sha256:" + impronta(banco, "gateway-privato")},
-        "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
+        "published-data": {"enabled": banco.dati_pubblicati}, "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
         "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True, "csv-local-key-enabled": banco.opzioni_csv},
         "materialization-recovery": {"enabled": True}}}}, {})
 

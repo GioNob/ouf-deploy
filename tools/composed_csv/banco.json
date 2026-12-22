@@ -4,16 +4,16 @@
   "moduli": {
     "mcp": {
       "sorgente": "../../../wt-mcp-banco",
-      "rif": "24c25a0ed3c2e010b9a24bbde964f727627d44b7",
+      "rif": "dccdec3559cdd7f2fac13f79ff3615038fb35dc9",
       "intatto": true
     },
     "gateway": {
-      "sorgente": "../../../wt-239",
-      "rif": "345cc41"
+      "sorgente": "../../../wt-246g",
+      "rif": "82fa481"
     },
     "onboarding": {
-      "sorgente": "../../../wt-128o",
-      "rif": "939d2c2"
+      "sorgente": "../../../wt-onb-banco",
+      "rif": "bcfbcda"
     },
     "semantic": {
       "sorgente": "../../../wt-144",
@@ -24,11 +24,12 @@
       "rif": "26832a6"
     },
     "udp": {
-      "sorgente": "../../../wt-128u",
-      "rif": "5c6f94d"
+      "sorgente": "../../../wt-246u",
+      "rif": "071be23"
     }
   },
   "opzioniCsv": true,
+  "datiPubblicati": true,
   "catalogoVivo": true,
   "terminiMancanti": true,
   "ontopia": "../../../_corsie/banco/ontopia/696a5b5-3631fc8-default",

@@ -49,6 +49,11 @@ class Banco:
         return bool(self.parametri["opzioniCsv"])
 
     @property
+    def dati_pubblicati(self) -> bool:
+        """Pagina THS con i dati appena pubblicati; la chat riceve solo il link."""
+        return bool(self.parametri.get("datiPubblicati", False))
+
+    @property
     def catalogo_vivo(self) -> bool:
         """Semantic segue l'ultimo insieme pubblicato invece del solo rilascio su file. Nei moduli è spento per difetto."""
         return bool(self.parametri["catalogoVivo"])
