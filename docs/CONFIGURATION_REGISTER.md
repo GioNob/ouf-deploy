@@ -270,3 +270,21 @@ esterne. Ripristinare prima in isolamento. Nessuna modifica SQL.
 
 Le prove locali in `test_site_pki.py` non certificano la custodia operativa,
 il recupero sul banco o la chiusura di PET-authorization-033.
+
+## PostgreSQL di prima installazione, passo 12 — D-065
+
+[Prerequisiti e confine di migrazione](OUF_MODULE_RELEASE.md#prerequisiti-postgresql-per-la-prima-installazione).
+Conservare le catture private cifrate secondo D-066 con impronte esterne e
+chiave separata presso il custode. Per la prova di ripristino isolare
+scrittori, job e accessi applicativi. I record incompleti restano acquisiti.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Volume PostgreSQL e WAL, amministratore DB | Cluster, cataloghi, verificatori SCRAM, estensioni, configurazione di autenticazione e dati dei DB selezionati. Contiene segreti e dati riservati. | Seguire il `backupRef` del volume e quelli dei DB. Acquisire una copia fisica coerente con WAL necessario, ruoli globali, metadati, inventario degli archivi e pin dei binari. | Ripristinare in isolamento con la stessa versione e le librerie corrispondenti. Confrontare system identifier, OID, proprietari, storia e dati campione dopo riavvio. Provare letture consentite e dinieghi incrociati e DDL. Identità nuove richiedono piano separato. |
+| Binding Engine e TLS, A2 DB e custode PKI | Immagine, UID/GID, rete, volume, policy di accesso, bind ro di certificato e chiave segreta di 11. | Acquisire mandato, distinta, immagine verificata, riferimenti e impronte del frame. Catturare il materiale segreto con il lotto PKI di 11. | Ricostruire sotto review su rete isolata, controllare mount, proprietari e impronta TLS. Provare il diniego con chiave scrivibile, CA o nome estraneo, volume o immagine differenti. |
+| Credenziali SQL e passfile, custode delle identità | Oggetti segreti di migrazione e applicazione distinti per archivio, file locali root 0600. Nessuna credenziale amministrativa ai client. | Conservare riferimenti e versioni con il mandato. Recupero dei valori solo dalla custodia cifrata dedicata. Escludere passfile da log, journal esportati e copie del codice. | Rimaterializzare dal custode e verificare uid, modo, unicità, validità SCRAM, verify-full e separazione dei due login. Ripianificare dopo rotazione o cambio di binding. |
+| Journal C6 e sigilli, responsabile A2 DB | Intenti, review, risposta di creazione, impronte, prove SQL/TLS ed esiti per tentativo. Metadati privati senza valori segreti. | Catturare record JSON originali in ordine, inclusi i parziali, con sigilli root separati accanto alla radice A2 e ricevute 09–11. | Rileggere la catena contro profilo, mandato, sigilli e cataloghi. Provare sigillo alterato, arresto dopo un effetto e nuova review senza ripetere la creazione. |
+
+Il riavvio con volume conservato e la riconciliazione del journal non
+certificano il recupero da backup. La prova di ripristino operativo resta
+da acquisire separatamente.

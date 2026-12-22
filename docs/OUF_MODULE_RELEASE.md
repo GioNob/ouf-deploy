@@ -2,6 +2,124 @@
 
 La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine su un servizio già avviato a cancello. Il profilo corrente riguarda il ramo di rilascio di Onboarding, PR 64 (PR 59, 61, 63, 65 e 66), commit `3b4f3f7fb179aa846b3a6fe51d27d825d636a9a9`, albero `894cdf31c512a0cefe0dd9f6eb3eacc91f5c21cb`. Il profilo MCP riguarda la PR 90, commit `1b086e66273ce040f4c74eaf35ede160efaf3dfe`, provata dalla CI sul commit `609051427d827b2b5d3dd6851d84f6a87c581b84`. Il CID del predecessore resta disponibile per il ritorno. [Profilo di esempio](../config/module-release/onboarding.example.json)
 
+## Prerequisiti PostgreSQL per la prima installazione
+
+L'operazione `site-postgresql` del passo 12 usa il profilo iniziale installato
+e la promozione 09 di `host-inventory` sull'host del DB. Il target è l'ID
+dell'host. La CLI root è `scripts/install-ouf-a2.py`, con `--profile-kind promotion`,
+`--operation site-postgresql` e `--target-id <hostId>`. Il runner non riceve
+un comando SQL, il socket Docker o una credenziale amministrativa. Il profilo
+completo di rilascio resta separato.
+
+### Ingressi privati e ordine
+
+- Fissare in `release.versions` la patch esatta `postgresql` della serie 17,
+  `postgresqlImage` come ID locale `sha256:<digest>` e le versioni esatte delle
+  estensioni richieste. L'immagine qualificata deve essere già presente.
+  Deve offrire `/bin/sh`, `initdb`, `postgres`, `psql` e un utente di sistema
+  postgres corrispondente a UID e GID non privilegiati del volume.
+  L'avvio usa un filesystem root in sola lettura. Nessun pull o hook di migrazione.
+- Usare un listener PostgreSQL per host, DNS TLS esplicito, porta, indirizzo
+  riservato sulla rete IPv4 di 10, CA e SAN di 11. I client devono arrivare
+  con gli indirizzi allocati nel profilo. L'A2 del DB usa il gateway del
+  bridge per le sonde. Tra host servono flussi C3 e routing coerente.
+  La prova dall'host del client e l'integrazione con le proiezioni di avvio
+  restano distinte dalla prova SQL dell'A2 del DB.
+- Richiedere la ricevuta `READY` di 10 e il digest della ricevuta di pubblicazione
+  `install` o `reconcile-install` di 11. Quest'ultima è `ISOLATED`. I file già
+  pubblicati si verificano prima della creazione. Le sonde globali di 11
+  richiedono i servizi in ascolto. Il passo 12 verifica separatamente la
+  foglia e le connessioni PostgreSQL. Non chiude la verifica globale di 11.
+- Nel mandato privato `ouf.a2-capability-mandate.v1` usare identità, pin, seed,
+  validità e scope locale di 09, `phase=apply`, `networksReceiptSha256`,
+  `pkiReceiptSha256`, `endpointId`, `container`, `volumeId`, `mount`,
+  `schemaCreation` per ID di database e `tools` con `path` e `sha256` dei
+  binari root di Docker CLI e psql con supporto SCRAM e channel binding.
+  Il volume locale di 10 è dedicato, inizialmente vuoto, modo 0700,
+  con `backupRef` proprio. Il mount coincide con l'eventuale volume dichiarato
+  dall'immagine. Chiave e certificato del listener sono due bind ro separati.
+- Il custode risolve `migrationSecretRef` e `secretRef` in passfile distinti,
+  solo sull'host DB per le sonde A2. Nella directory privata del journal,
+  `a2-postgresql-<digest>.pass` usa il digest C4 del riferimento. Una sola
+  riga libpq con nome TLS, porta, DB, ruolo e password casuale di 24–128
+  caratteri ASCII alfanumerici, trattino o underscore. File regolare root
+  0600 senza link. Escludere questi file dalle copie del journal.
+  L'amministratore locale usa peer nel container. La password in chiaro
+  non entra nel piano, nel comando, nell'ambiente o nello SQL.
+
+### Confine con 23 e 24
+
+Ogni servizio ha database UTF-8 da template0, proprietario NOLOGIN,
+migratore e applicazione indipendenti, senza membership o privilegi di
+amministrazione. La configurazione revoca gli accessi PUBLIC a DB e schema
+pubblico. I ruoli accedono solo al proprio archivio. Il runtime non ha
+CREATE o TEMP. Solo i due ruoli dei DB con estensioni ricevono USAGE su
+`public`. L'A2 installa le estensioni come amministratore e prova le funzioni
+da entrambe le sessioni autenticate.
+
+| Modulo | Schema | Estensioni | Passo successivo |
+|---|---|---|---|
+| UDP | `ouf_udp` | PostGIS almeno 3.4 e pgcrypto | 23, incluse le verifiche di SRID e griglia del modulo |
+| Semantic | `ouf_sem` | pg_trgm e pgcrypto | 23 |
+| Onboarding | `ouf_onboarding` | Nessuna | 23 |
+| Ingestion | `ouf_ingestion` | Nessuna | 23 |
+| MCP | `ouf_mcp` | Nessuna | 24 |
+
+Concordare `schemaCreation` con la versione del modulo. Con `migration`
+lo schema deve essere assente e solo il migratore tra i due login può
+crearlo nel proprio DB. Dopo la creazione, 23/24 devono rimuovere CREATE
+sul DB e verificare proprietario e USAGE. Con `prepare` lo schema appartiene
+già al migratore e l'applicazione ha USAGE. Nessun grant automatico sulle
+tabelle future. Prima dello sblocco, 23/24 devono verificare i grant puntuali
+degli oggetti migrati, la lettura protetta della storia e i dinieghi.
+Per MCP distinguere le due proiezioni private di `MCP_DATABASE_URL_FILE`,
+preservare la proprietà del migratore su `ouf_mcp.schema_migration` e le
+restrizioni del modulo sulle operazioni amministrative. Nessuna modifica
+alle migrazioni o alla procedura di compatibilità D-080.
+
+### Ricevute e ripresa
+
+Ogni effetto ha un piano e una review `ouf.site-postgresql-review.v1` propri.
+Il piano successivo segue la rilettura di quello precedente. Prima si crea
+il container, poi si avvia, quindi si preparano i ruoli senza login,
+i singoli DB e i loro prerequisiti. L'ultima transazione abilita i login.
+Lo stato intermedio rimane `ISOLATED`. Attendere fuori dal lock la
+disponibilità SQL prima del piano dei ruoli.
+
+A2 rilegge i mandati dopo le sonde e prima di ogni mutazione. Se la revoca
+interviene durante la verifica di un effetto già eseguito, la ricevuta
+`UNCERTAIN` conserva l'ultima lettura completa. La riconciliazione verifica
+che quella lettura coincida con lo stato corrente. Il confronto e l'impronta
+dei mount Docker prescindono dall'ordine e conservano i record completi.
+Solo `login` e `reconcile:login` consentono il passaggio a `READY` dopo le
+sonde per ruolo, qualunque sia l'identificativo dei database.
+
+La ricevuta privata C6 `READY` conserva CID, immagine, impronta del frame,
+volume e backup, endpoint, impronta TLS, system identifier, capacità,
+OID e proprietà di DB, ruoli e schemi, versioni e sonde SQL/TLS per ruolo.
+La mappa `readbacks` contiene un documento nativo `ouf.a2-readback.v1`
+per database, nel formato richiesto da `database-check` di 09. Il custode
+può estrarre i byte C4 della sola voce destinata al consumatore e usarne
+il digest per il riferimento alla prova di 09. La ricevuta del passo 12
+resta separata. Il consumatore verifica la provenienza dell'A2 indicato
+dal profilo, la revisione, la validità, i digest e la corrispondenza col
+journal prima di usare i fatti. Il successo riguarda i prerequisiti precedenti alle
+migrazioni. Una rilettura conforme restituisce `UNCHANGED` e il digest
+dell'ultima ricevuta. Le migrazioni cambiano la baseline dei passi 23/24.
+
+Dopo intento aperto o `UNCERTAIN`, sospendere i dipendenti. Confrontare
+sigilli, journal, volume, Engine e cataloghi. Usare `--resume-plan-sha256`
+con il digest originale in plan e apply, con nuova review sul digest di
+riconciliazione. La riconciliazione attesta solo un effetto già presente.
+Se manca, è parziale o diverge, conservare l'isolamento per un piano
+separato. Non ripetere una creazione dubbia.
+
+Prove locali con `python -B -m unittest discover -s tests -p "test_site_postgres.py"`.
+La classe Native usa esclusivamente un cluster temporaneo su loopback con
+PostgreSQL 17, PostGIS, contrib, OpenSSL e utente POSIX non root. Registrare
+gli skip. I doppi non chiudono PET-semantic-139 o PET-udp-035. Le migrazioni
+e il riavvio applicativo restano da qualificare nei moduli.
+
 ## Artefatto e installazione
 
 1. Selezionare il run riuscito di `module-ci.yml` per la PR e l'ID dell'artefatto `source-onboarding-governed-image-<runId>`. Il publisher costruisce e prova l'immagine nella CI del modulo. Nel workflow di trasporto indicare i due ID numerici. La variabile di environment `MODULE_RELEASE_INBOX` indica una directory assoluta predisposta nell'installazione. Il runner richiede Python 3.10+ e GitHub CLI.
