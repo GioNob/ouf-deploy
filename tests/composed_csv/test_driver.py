@@ -350,7 +350,8 @@ class DriverTests(unittest.TestCase):
 
     def test_terms_without_human_and_session_log(self):
         verdict = Flow.verdict
-        for iri in ("urn:fixture:f0", "urn:wrong"):
+        for case in ("match", "propertyIri", "role"):
+            iri = "urn:wrong" if case == "propertyIri" else "urn:fixture:f0"
             self.load("A")
             self.cfg()
             log = self.root / "registro.jsonl"
@@ -360,23 +361,27 @@ class DriverTests(unittest.TestCase):
                     flow.terms = True
                     flow.model(dict(status="CSV_TERMS"), {}, {})
                     flow.terms = False
+                    if case == "role":
+                        flow.reading["fields"].setdefault(flow.items[0]["name"], {})["nativeList"] = [TRAP]
                     flow.items[0]["disposition"] = dict(kind="CANDIDATE", preferred=dict(
                         termRef=iri, path=["hasAddress", "hasCity", iri], sample=TRAP))
                 verdict(flow)
-            path = self.root / (iri.split(":")[-1] + ".json")
+            path = self.root / (case + ".json")
             argv = ["driver", str(self.root / "cfg.json"), str(self.files / "A.csv"),
                     str(self.files / "A.human.json"), str(path), "--registry", str(log), "--session-log", str(log)]
             with patch("sys.argv", argv), patch.object(Flow, "verdict", automatic), patch(
                     "tools.composed_csv.driver.mcp.material", self.fake_material), patch(
                     "tools.composed_csv.driver.__main__.run", side_effect=lambda *a, **k: run(*a, transport=self.server, **k)):
                 main()
-            if iri == "urn:fixture:f0":
+            if case == "match":
                 self.assertEqual(parse(path.read_bytes())["steps"][0]["outcome"], "PASS")
                 self.assertEqual(log.read_bytes(), self.lines)
             else:
                 extra = log.read_bytes()[len(self.lines):]
                 self.assertNotIn(TRAP.encode(), extra)
                 columns = parse(extra)["columns"]
+                self.assertTrue(parse(extra)["termsObserved"])
+                self.assertEqual(columns[0]["differences"], [case])
                 self.assertEqual(len(columns), len(self.server.header))
                 self.assertEqual(columns[0]["expected"]["propertyIri"], iri)
                 self.assertEqual(columns[0]["received"]["propertyIri"], "urn:fixture:f0")

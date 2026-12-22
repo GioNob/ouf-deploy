@@ -245,18 +245,20 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
         role = "IDENTITY" if key else "METADATA" if spec.get("node") == "dataset" else "PROPERTY"
         if disp.get("kind") == "CODELIST" or spec.get("nativeList"):
             role = "CONCEPT"
-        excluded = not local and disp.get("kind") in ("EXCLUDE", "OPEN") and not iri
+        excluded = not local and disp.get("kind") in ("EXCLUDE", "OPEN", "PROPOSE", "CANDIDATE") and not iri
         expected = dict(action="EXCLUDE" if excluded else "INCLUDE",
                         node=None if excluded else spec.get("node", "record"),
                         role=None if excluded else "LOCAL_KEY" if local else role,
                         propertyIri=None if local or excluded else iri)
         target = leaf.get("target") or {}
         received = dict(action=leaf.get("action"), **{k: target.get(k) for k in ("node", "role", "propertyIri")})
-        comparisons.append(dict(field=field, disposition=disp.get("kind"), expected=expected, received=received))
+        comparisons.append(dict(field=field, disposition=disp.get("kind"), expected=expected, received=received,
+                                differences=[k for k in expected if expected[k] != received[k]]))
     abstained = 0
     confirmed = 0
     if diagnostics is not None:
-        diagnostics["columnMismatch"] = dict(event="columnMismatch", revision=revision, columns=comparisons)
+        diagnostics["columnMismatch"] = dict(event="columnMismatch", revision=revision,
+                                             termsObserved=terms_published, columns=comparisons)
     for leaf, item, comparison in zip(plan["leaves"], items, comparisons, strict=True):
         field = leaf["field"]
         spec = proposal["fields"].get(field, {})
