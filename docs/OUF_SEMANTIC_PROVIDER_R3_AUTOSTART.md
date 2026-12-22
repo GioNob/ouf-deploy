@@ -71,8 +71,9 @@ Schema JSON `ouf.semantic-provider-r3-autostart.v1`, campi ammessi:
 - `bindings`: esattamente `docker`, `nft`, `systemctl`, `wrapper`, ognuno con
   `path` assoluto e `sha256`;
 - `dockerSocket`: esclusivamente `unix:///...`; `installRoot` e `outputRoot`;
-- `volatileRestore`: `result`, `sha256`, `source` storica D-042, passati senza
-  modifiche agli argomenti `--volatile-*` di `operate`;
+- `volatileRestore`: `result`, `sha256`, `source` D-042 presenti all'installazione.
+  Restano nella configurazione per compatibilità e non scelgono la prova di un
+  riavvio (vedi «Prova D-042 della coorte installata»);
 - `attempts`: default 3, valore ammesso 3; `waitSeconds`: default `[30,90,180]`,
   esattamente tre interi strettamente crescenti, fra 1 e 180 secondi.
 
@@ -80,6 +81,20 @@ Nessuna credenziale, chiave o token. Campi estranei, duplicati e socket TCP veng
 rifiutati. L'installer conserva i percorsi e i pin D-042 di `VOLATILE_ARGS` nel
 runbook `r3-operate.sh`; wrapper e systemctl vengono rilevati durante il plan e
 vincolati nel suo hash. Docker, nft e Python conservano i pin di quel runbook.
+
+## Prova D-042 della coorte installata
+
+La prova D-042 descrive due CID precisi, quindi cambia con la coorte. Il driver
+la prende dal claim dell'ultimo start riuscito della testa installata, già legato
+a sequenza, autorizzazione, CID e wrapper. Fra gli input registrati in
+`volatileRestore.inputHashes` deve esserci un solo risultato D-042, con impronta
+invariata e con gli stessi due CID. La sorgente storica è `sourceRoot` dello
+stesso claim. Andata, ritorno e testa di partenza seguono la stessa regola.
+
+Una testa senza un proprio start riuscito, un file cambiato, un risultato assente
+o doppio, oppure CID diversi danno `R3_AUTOSTART_D042_UNPROVEN` prima di ogni
+tentativo. Non si ripiega sulla configurazione. `operate` ripete comunque tutte
+le verifiche del ripristino.
 
 ## Tentativi, interruzioni e incidente
 

@@ -57,11 +57,26 @@ def receipt(cfg, action="start", epochs=(12, 12), name=None, cids=("a" * 64, "b"
     claim = dict(schema=A.OPERATE_SCHEMA, action=action, installRoot=cfg["installRoot"],
                  bindings=dict(wrapper=cfg["bindings"]["wrapper"]["path"], wrapper_sha256=wrapper),
                  observation=observation)
+    if action == "start":
+        claim["volatileRestore"] = d042(folder.with_name("d042-" + folder.name), cids)
     claim["planSha256"] = hashlib.sha256(A.canonical(claim)).hexdigest()
     A.write_once(folder / "operate-claim.json", claim)
     A.write_once(folder / "result.json", dict(schema=A.OPERATE_SCHEMA, action=action, status=A.SUCCESS[action],
                  planSha256=claim["planSha256"], lastObservation=observation))
     return folder
+
+
+def d042(folder, cids):
+    """Hashes that operate records in the claim: the result, a comparison and the installed configuration."""
+    folder.mkdir()
+    rows = {role: dict(containerId=cid) for role, cid in zip(("adapter", "southbound"), cids)}
+    documents = {"result.json": dict(rule="D-042", roles=rows), "configuration.json": {},
+                 "comparison.json": dict(rule="D-042", role="adapter", containerId=cids[0])}
+    hashes = {}
+    for name, value in documents.items():
+        A.write_once(folder / name, value)
+        hashes[str(folder / name)] = hashlib.sha256(A.canonical(value)).hexdigest()
+    return dict(rule="D-047", sourceRoot="/historical/" + cids[1][:1], inputHashes=hashes)
 
 
 class FakeOperate:
@@ -114,6 +129,58 @@ class AutostartTests(unittest.TestCase):
         receipt(self.cfg, "start", (14, 13), "semantic-provider-r3-operate-start-R",
                 sequence=3, stamp="d"*64, wrapper="c"*64)
         self.assertEqual(A.desired(self.cfg)["epochs"], [14, 13])
+
+    def test_volatile_evidence_follows_the_installed_cohort(self):
+        first = A.desired(self.cfg)["volatileRestore"]
+        self.assertEqual(first["source"], "/historical/b")
+        self.assertNotEqual(first["result"], self.cfg["volatileRestore"]["result"])
+        other = ("a"*64, "c"*64)
+        folder = receipt(self.cfg, "start", (13, 1), "semantic-provider-r3-operate-start-B", other,
+                         sequence=2, stamp="f"*64, wrapper="b"*64)
+        self.history[2] = ("f"*64, other)
+        self.installed.return_value = (2, "b"*64, self.history)
+        second = A.desired(self.cfg)["volatileRestore"]
+        self.assertEqual((second["source"], Path(second["result"]).parent.name),
+                         ("/historical/c", "d042-" + folder.name))
+        args = A.argv(self.cfg, "/output", A.desired(self.cfg))
+        self.assertEqual(args[-5::2], [second["result"], second["sha256"], second["source"]])
+        # A later head without its own governed start never borrows older evidence.
+        self.history[3] = ("d"*64, other)
+        self.installed.return_value = (3, "c"*64, self.history)
+        with self.assertRaisesRegex(A.Denied, "DESIRED_STATE_UNPROVEN"):
+            A.desired(self.cfg)
+
+    def test_unproven_volatile_evidence_is_held(self):
+        root = Path(self.cfg["outputRoot"])
+        proof = next(root.glob("d042-*/result.json"))
+        proof.write_bytes(proof.read_bytes() + b" ")
+        with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+            A.desired(self.cfg)
+        proof.unlink()
+        with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+            A.desired(self.cfg)
+        receipt(self.cfg, "stop")
+        self.assertEqual(A.desired(self.cfg)["action"], "stop")
+        original = d042
+        def rewrite(change):
+            def build(folder, cids):
+                row = original(folder, cids)
+                return change(row, folder) or row
+            return build
+        def second(row, folder):
+            A.write_once(folder / "other.json", dict(rule="D-042", roles={}))
+            row["inputHashes"][str(folder / "other.json")] = hashlib.sha256(
+                (folder / "other.json").read_bytes()).hexdigest()
+        def none(row, folder):
+            del row["inputHashes"][str(folder / "result.json")]
+        cases = (second, none, lambda row, _: row.pop("sourceRoot") and None,
+                 lambda row, folder: original(folder / "foreign", ("a"*64, "9"*64)))
+        for change in cases:
+            with tempfile.TemporaryDirectory() as folder, patch.dict(receipt.__globals__, d042=rewrite(change)):
+                cfg = configuration(folder)
+                receipt(cfg)
+                with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+                    A.desired(cfg)
 
     def test_later_head_cannot_reset_retained_epoch_or_hide_bad_hash(self):
         other = ("a"*64, "c"*64)

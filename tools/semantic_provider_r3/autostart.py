@@ -186,7 +186,7 @@ def argv(cfg, output, intent):
             "--docker-socket", cfg["dockerSocket"], "--output-directory", str(output)]
     for name, binding in sorted(boot_bindings(cfg, intent).items()):
         args += ["--" + name, binding["path"], "--" + name + "-sha256", binding["sha256"]]
-    vr = cfg["volatileRestore"]
+    vr = intent["volatileRestore"]
     return args + ["--volatile-rootfs-result", vr["result"], "--volatile-rootfs-result-sha256", vr["sha256"],
                    "--volatile-source", vr["source"]]
 
@@ -324,7 +324,7 @@ def installed_history(cfg, oldest):
 
 
 class Success:
-    def __init__(self, cids, epochs, action, folder, sequence, stamp, wrapper):
+    def __init__(self, cids, epochs, action, folder, sequence, stamp, wrapper, restore):
         self.cids = tuple(cids)
         self.epochs = tuple(epochs)
         self.action = action
@@ -332,9 +332,37 @@ class Success:
         self.sequence = sequence
         self.stamp = stamp
         self.wrapper = wrapper
+        self.restore = restore
 
     def intent(self, binding):
-        return dict(action=self.action, receipt=self.folder, epochs=list(self.epochs), **binding)
+        evidence = dict(volatileRestore=self.evidence()) if self.action == "start" else {}
+        return dict(action=self.action, receipt=self.folder, epochs=list(self.epochs), **evidence, **binding)
+
+    def evidence(self):
+        """The D-042 inputs proven by this cohort's last governed start.
+
+        The claim is already bound to the installed head. An install-time pin
+        describes one cohort only and cannot follow a switch or a return.
+        operate checks every byte again before removing anything.
+        """
+        roles = ("adapter", "southbound")
+        try:
+            accepted = []
+            for path, digest in self.restore["inputHashes"].items():
+                raw = read(path)
+                require(hashlib.sha256(raw).hexdigest() == digest, "R3_AUTOSTART_D042_UNPROVEN")
+                document = decode(raw)
+                # Comparisons also carry the rule. Only the result covers both roles.
+                if document.get("rule") == "D-042" and "roles" in document:
+                    accepted.append((path, digest, document["roles"]))
+            require(len(accepted) == 1, "R3_AUTOSTART_D042_UNPROVEN")
+            path, digest, rows = accepted[0]
+            source = self.restore["sourceRoot"]
+            require(set(rows) == set(roles) and tuple(rows[r]["containerId"] for r in roles) == self.cids
+                    and type(source) is str, "R3_AUTOSTART_D042_UNPROVEN")
+            return dict(result=path, sha256=digest, source=source)
+        except (Denied, OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise Denied("R3_AUTOSTART_D042_UNPROVEN") from None
 
 
 def success(cfg, claim, report, cids, epochs, action, folder):
@@ -344,7 +372,8 @@ def success(cfg, claim, report, cids, epochs, action, folder):
             and observed == claim["observation"]["authorization"]
             and claim["bindings"]["wrapper"] == cfg["bindings"]["wrapper"]["path"],
             "R3_AUTOSTART_HISTORY_INVALID")
-    return Success(cids, epochs, action, folder, seq, observed["sha256"], claim["bindings"]["wrapper_sha256"])
+    return Success(cids, epochs, action, folder, seq, observed["sha256"], claim["bindings"]["wrapper_sha256"],
+                   claim.get("volatileRestore"))
 
 
 def current_successes(cfg, successes):

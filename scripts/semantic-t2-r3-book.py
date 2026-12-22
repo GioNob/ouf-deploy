@@ -360,6 +360,12 @@ def quota_index(custody, direction, reader, index):
     return bundle
 
 
+def quota_deferred(key):
+    """Only observations of the stopped epochs and of the new southbound can be outstanding."""
+    return key.startswith('southbound/') or key in {
+        'acceptance', 'rootfs', 'a2Manifest', 'successors', 'identityProviderPeer', 'coordinationJournal', C.QUOTA_INPUT}
+
+
 def quota_preflight(args, site, home, reader, index, base, settings):
     from tools.semantic_provider_routes import quota_migration as Q, quota_release
     pair = args.quota
@@ -378,13 +384,11 @@ def quota_preflight(args, site, home, reader, index, base, settings):
     files = bundle['files']
     C.require(files['coordinator']['sha256'] == base['lease']['ownerConfigurationSha256']
               and C.sha(reader.bound(index['files']['acceptance'])) == base['acceptanceSha256'], code)
-    # Only observations derived from the stopped epochs can be outstanding.
-    deferred = {'acceptance', 'rootfs', 'a2Manifest', 'successors', 'coordinationJournal', C.QUOTA_INPUT}
     for key, pin in {**bundle['sources'], **files}.items():
         C.require(type(pin) is dict and pin.keys() == {'path', 'sha256'}, code)
         I.V.absolute(pin['path'])
         if pin['sha256'] is None:
-            C.require(key in deferred or key.startswith('southbound/'), code)
+            C.require(quota_deferred(key), code)
         else:
             reader.bound(pin)
     pending = sorted(key for key, pin in files.items() if pin['sha256'] is None)

@@ -177,8 +177,9 @@ l’andata è negata a servizio acceso.
    `SOURCE_INPUTS_V25`, i `DATA_INPUTS_V25` senza `semanticProfile` e
    `quotaMigration`. Preparare già percorsi, sorgenti e materiali statici.
    Solo per dati prodotti a fermo il piano ammette `sha256: null` su
-   `acceptance`, `rootfs`, `a2Manifest`, `successors`, `coordinationJournal`,
-   `quotaMigration` e `southbound/*`. Senza migrazione anche l'acceptance
+   `acceptance`, `rootfs`, `a2Manifest`, `successors`, `identityProviderPeer`,
+   `coordinationJournal`, `quotaMigration` e `southbound/*`. Tutti contengono
+   il nuovo southbound o derivano dal fermo. Senza migrazione anche l'acceptance
    deve essere in attesa. Preparare separatamente il ritorno con i
    materiali conservati della 46.
 2. Il piano A2 usa il libro issue in sola lettura. Verifica la testa
