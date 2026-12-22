@@ -2,15 +2,17 @@
 # D-045 / task-61. Consegna LOCALE; nessun download. Non avvia il provider.
 # Uso da checkout locale verificata: sudo bash ops/vps/r3-autostart-install.sh plan
 #                              sudo bash ops/vps/r3-autostart-install.sh apply <planSha256>
+# Consegna presente: replace-plan | replace <planSha256> | rollback-plan | rollback <planSha256>
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=6e44374791e9d55dd3969d588ec9e52b4fc5d3b7
+C=7c152dcd9dc31c34e1abd09bac7c8ad81da993c3
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C OPENSSL_CONF=/dev/null \
   /usr/bin/python3.13 -I -B - "$C" "$SOURCE" "${1:-}" "${2:-}" <<'PY'
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -132,7 +134,7 @@ MANIFEST = {
     'tools/semantic_provider_operation/supersede_gate.py': '0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10',
     'tools/semantic_provider_r3/__init__.py': '44f7a91396fbd53e601cc981747063d61ac3c8733fd69595808694d9250a61e6',
     'tools/semantic_provider_r3/adapter_v16.py': '1af794ea243bfa1d2caa8cfa702017bd5a378c49d27e6c753f52ab4f1890825a',
-    'tools/semantic_provider_r3/autostart.py': '13bcd71177aba00f2f58d57e15fd7fa352368f58954e36f2e56446bee54d7c9d',
+    'tools/semantic_provider_r3/autostart.py': 'da336dc37c930a9164d343bdebdbd46c0a9102f90ea3654bc389d6e981eec101',
     'tools/semantic_provider_r3/cache_rollover_overlay_v23.py': '2f6596c7b1897da8f559891efed7cc2e93baaf724e56b12f03824c4d96124929',
     'tools/semantic_provider_r3/cache_watch_overlay_v24.py': 'c0c5926783393b5cbc1750230bc188de554e1357bf384598ade11f22815878bc',
     'tools/semantic_provider_r3/compose.py': '4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef',
@@ -153,7 +155,7 @@ MANIFEST = {
     'tools/semantic_provider_r3/lease_transition.py': '5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc',
     'tools/semantic_provider_r3/lease_transition_overlay.py': 'ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9',
     'tools/semantic_provider_r3/lease_transition_runtime.py': 'eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7',
-    'tools/semantic_provider_r3/operate.py': 'ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba',
+    'tools/semantic_provider_r3/operate.py': 'a571206b6988fc5f274eced65e30488cf5817513103d4796812f1a0f68dc5042',
     'tools/semantic_provider_r3/quota_observer.py': 'bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552',
     'tools/semantic_provider_r3/read_adapter_v16.py': '66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77',
     'tools/semantic_provider_r3/read_identity_provider_v13.py': '7aa1a9067f59d1fb15341d6567bd88af8eac4bbd0b027df6751235190297d4e7',
@@ -166,8 +168,8 @@ MANIFEST = {
     'tools/semantic_provider_r3/volatile_restore.py': '00b6672df09758bb7f5b73f60aed0a17ba59780691ca1713d6a73409f15b4481',
     'tools/semantic_provider_routes/custody.py': '2ab7177f21fb5b330473895798c141282cdabc85c245142f96511fa13e848db3',
     'tools/semantic_provider_routes/publication.py': 'eafd9bae591d1b3715dd0f79c5ca9904a1b761e57eb69989d6db7e3c2f9948ba',
-    'tools/semantic_provider_routes/quota_b1.py': 'e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4',
-    'tools/semantic_provider_routes/quota_migration.py': 'fc6df241d1025f22c559cfcc0427fb1abfbb77c10e0855e7d588f1c531c54a26',
+    'tools/semantic_provider_routes/quota_b1.py': '544287e41857a0c727347cbbdfaad1c748bb957d57570e42d060406244f0ce6d',
+    'tools/semantic_provider_routes/quota_migration.py': 'b7b2168091d024d6a8e0682d62019e5a7694702c0b1c0c94d4d6439bdf5648fa',
     'tools/semantic_provider_routes/quota_release.py': 'c5aae31d79350f220029682543d4f4379d70b17cb8b0f4b8a31423d13fa1ce3f',
     'tools/semantic_provider_routes/quota_window.py': 'cb185f2a78c500a0d6ea90bae0f5fbb8944a4720ac0f5fcf6c6e60d5f97b34fa',
     'tools/semantic_provider_routes/routes.py': '305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997',
@@ -221,16 +223,188 @@ def write(path, raw, mode):
         stream.flush()
         os.fsync(stream.fileno())
 
+@contextmanager
+def boot_lock():
+    import fcntl
+    custody(S, directory=True)
+    with open(Path(S) / '.r3-autostart.lock', 'a+b', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
+        custody(lock.name)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+def enabled(cfg):
+    ctl = cfg['bindings']['systemctl']
+    bound(ctl['path'], ctl['sha256'])
+    require(command([ctl['path'], 'is-enabled', UNIT.name]).strip() == b'enabled',
+            'R3_AUTOSTART_INSTALL_NOT_ENABLED')
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def exchange(left, right):
+    # Linux renameat2(RENAME_EXCHANGE). Never leave ExecStart without a tree.
+    import ctypes
+    swap = ctypes.CDLL(None, use_errno=True).renameat2
+    require(swap(-100, os.fsencode(left), -100, os.fsencode(right), 2) == 0,
+            'R3_AUTOSTART_INSTALL_EXCHANGE_FAILED')
+    sync_dir(left.parent)
+
+def snapshot(root, cfg_hash):
+    drift = 'R3_AUTOSTART_INSTALL_RECEIPT_DRIFT'
+    receipt = root / 'installation-result.json'
+    stamp = bound(receipt)['sha256']
+    raw = receipt.read_bytes()
+    report = json.loads(raw)
+    require(sha(raw) == stamp and canonical(report) == raw
+            and report['schema'] == 'ouf.semantic-provider-r3-autostart-install.v1'
+            and report['status'] == 'R3_AUTOSTART_INSTALLED_ENABLED'
+            and report['providerStarted'] is False
+            and re.fullmatch('[0-9a-f]{64}', report['planSha256']), drift)
+    # This operation changes only the delivered sources. The unit, live
+    # bindings, configuration and set of file names must remain identical.
+    expected = {str(UNIT): bound(UNIT, UNIT_SHA)['sha256'],
+                str(DEST / 'config.json'): bound(root / 'config.json', cfg_hash)['sha256']}
+    for name in MANIFEST:
+        expected[str(DEST / 'source' / name)] = bound(root / 'source' / name)['sha256']
+    require(report['installedSha256'] == expected, drift)
+    paths = {receipt, root / 'config.json'} | {root / 'source' / name for name in MANIFEST}
+    children = {}
+    for path in paths:
+        while path != root:
+            children.setdefault(path.parent, set()).add(path)
+            path = path.parent
+    for parent, items in children.items():
+        custody(parent, directory=True)
+        require(set(parent.iterdir()) == items, drift)
+    return stamp, report
+
+def stage(root, payload, raw_cfg):
+    root.mkdir(mode=0o700)
+    delivery = root / 'source'
+    delivery.mkdir(mode=0o700)
+    for name in sorted(MANIFEST):
+        target = delivery / name
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write(target, payload[name], 0o600)
+    write(root / 'config.json', raw_cfg, 0o600)
+
+def staging_state(root, files):
+    # A crash can leave directories and an exact prefix of the next file.
+    # Never adopt an unrelated tree, truncate a partial or repair a receipt
+    # whose preceding files are no longer complete.
+    if not os.path.lexists(root):
+        return 'ABSENT'
+    directories = {root}
+    for path in files:
+        while path.parent != root:
+            directories.add(path.parent)
+            path = path.parent
+    drift = 'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT'
+    for folder in directories:
+        if os.path.lexists(folder):
+            custody(folder, directory=True)
+            require(all(p in directories or p in files for p in folder.iterdir()), drift)
+    complete = True
+    for path, expected in files.items():
+        if not os.path.lexists(path):
+            complete = False
+            continue
+        custody(path)
+        require(complete and path.stat().st_size <= len(expected), drift)
+        raw = path.read_bytes()
+        require(expected.startswith(raw), drift)
+        complete = raw == expected
+    return 'STAGED' if complete else 'STAGING'
+
+def finish_staging(root, files):
+    root.mkdir(mode=0o700, exist_ok=True)
+    for path, raw in files.items():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not os.path.lexists(path):
+            write(path, raw, 0o600)
+        else:
+            custody(path)
+            with open(path, 'ab', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as stream:
+                stream.write(raw[stream.tell():])
+                stream.flush()
+                os.fsync(stream.fileno())
+
+def change(plan, payload, raw_cfg):
+    enabled(plan['configuration'])
+    cfg_hash = sha(raw_cfg)
+    current, report = snapshot(DEST, cfg_hash)
+    new = {str(DEST / 'source' / name): digest for name, digest in MANIFEST.items()}
+    new.update({str(DEST / 'config.json'): cfg_hash, str(UNIT): UNIT_SHA})
+    active = report['installedSha256'] == new
+    previous = report.get('previousReceiptSha256') if active else current
+    require(isinstance(previous, str) and re.fullmatch('[0-9a-f]{64}', previous),
+            'R3_AUTOSTART_INSTALL_PREVIOUS_REQUIRED')
+    archive = DEST.with_name(DEST.name + '.retained-' + previous)
+    # Both approvals describe the same ordered pair, independent of which
+    # directory currently occupies ExecStart. Only their direction differs.
+    plan.update(operation='replace', archive=str(archive), currentReceiptSha256=previous,
+                previousReceiptSha256=previous, destinationsAbsent=False, daemonReload=False, enable=False)
+    digest = sha(canonical(plan))
+    raw = canonical(dict(schema=plan['schema'], status='R3_AUTOSTART_INSTALLED_ENABLED',
+                         planSha256=digest, previousReceiptSha256=previous,
+                         installedSha256=new, providerStarted=False))
+    replacement = sha(raw)
+    files = {archive / 'source' / name: payload[name] for name in sorted(MANIFEST)}
+    files[archive / 'config.json'] = raw_cfg
+    files[archive / 'installation-result.json'] = raw
+    drift = 'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT'
+    if active:
+        require(current == replacement and snapshot(archive, cfg_hash)[0] == previous, drift)
+        state = 'REPLACED'
+    else:
+        state = staging_state(archive, files)
+        if state == 'STAGED':
+            require(snapshot(archive, cfg_hash)[0] == replacement, drift)
+    rollback = MODE.startswith('rollback')
+    if rollback:
+        require(state in ('REPLACED', 'STAGED'), 'R3_AUTOSTART_INSTALL_PREVIOUS_REQUIRED')
+        plan.update(operation='rollback', currentReceiptSha256=replacement)
+        digest = sha(canonical(plan))
+    if MODE.endswith('-plan'):
+        print(canonical({**plan, 'status': 'PLAN_READY', 'state': state, 'planSha256': digest}).decode())
+        return
+    require(REQUESTED == digest, 'R3_AUTOSTART_INSTALL_PLAN_CHANGED')
+    target, retained = (previous, replacement) if rollback else (replacement, previous)
+    if current != target:
+        if state in ('ABSENT', 'STAGING'):
+            finish_staging(archive, files)
+        require(snapshot(archive, cfg_hash)[0] == target and snapshot(DEST, cfg_hash)[0] == retained, drift)
+        for directory, _, _ in os.walk(archive, topdown=False):
+            sync_dir(directory)
+        sync_dir(archive.parent)
+        exchange(DEST, archive)
+    sync_dir(DEST.parent)
+    require(snapshot(DEST, cfg_hash)[0] == target and snapshot(archive, cfg_hash)[0] == retained,
+            'R3_AUTOSTART_INSTALL_EXCHANGE_DRIFT')
+    print(canonical(dict(status='R3_AUTOSTART_RESTORED' if rollback else 'R3_AUTOSTART_REPLACED',
+                         planSha256=digest, installedReceiptSha256=target, retainedReceiptSha256=retained,
+                         providerStarted=False)).decode())
+
 def install():
     require(sys.platform == 'linux' and os.geteuid() == os.getegid() == 0, 'ROOT_CUSTODY_REQUIRED')
-    require(MODE in ('plan', 'apply') and (MODE != 'apply' or re.fullmatch('[0-9a-f]{64}', REQUESTED))
-            and (MODE != 'plan' or not REQUESTED), 'uso: plan | apply <planSha256>')
+    require((MODE in ('plan', 'replace-plan', 'rollback-plan') and not REQUESTED)
+            or (MODE in ('apply', 'replace', 'rollback') and re.fullmatch('[0-9a-f]{64}', REQUESTED)),
+            'R3_AUTOSTART_INSTALL_ARGUMENTS')
+    with boot_lock() if MODE in ('replace', 'rollback') else nullcontext():
+        qualify()
+
+def qualify():
     require(command(['/usr/bin/git', '-C', str(SOURCE), 'rev-parse', 'HEAD']).decode().strip() == PIN,
             'R3_AUTOSTART_INSTALL_COMMIT_DRIFT')
     bound('/usr/bin/python3.13', PYTHON_SHA)
     custody(DEST.parent, directory=True)
     custody(UNIT.parent, directory=True)
-    require(not os.path.lexists(DEST) and not os.path.lexists(UNIT), 'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
+    if MODE in ('plan', 'apply'):
+        require(not os.path.lexists(DEST) and not os.path.lexists(UNIT), 'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
     payload = {}
     for name, expected in {**MANIFEST, UNIT_SOURCE: UNIT_SHA}.items():
         raw = (SOURCE / name).read_bytes()
@@ -266,20 +440,16 @@ def install():
             'files': MANIFEST, 'unitSha256': UNIT_SHA, 'configuration': cfg,
             'configurationSha256': sha(raw_cfg), 'daemonReload': True, 'enable': True,
             'start': False, 'destinationsAbsent': True}
+    if MODE not in ('plan', 'apply'):
+        return change(plan, payload, raw_cfg)
     digest = sha(canonical(plan))
     if MODE == 'plan':
         print(canonical({**plan, 'status': 'PLAN_READY', 'planSha256': digest}).decode())
         return
     require(REQUESTED == digest, 'R3_AUTOSTART_INSTALL_PLAN_CHANGED')
     # Exclusive creation: preserve any partial install for review, never overwrite.
-    DEST.mkdir(mode=0o700)
+    stage(DEST, payload, raw_cfg)
     delivery = DEST / 'source'
-    delivery.mkdir(mode=0o700)
-    for name in sorted(MANIFEST):
-        target = delivery / name
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write(target, payload[name], 0o600)
-    write(DEST / 'config.json', raw_cfg, 0o600)
     write(UNIT, payload[UNIT_SOURCE], 0o644)
     installed = {str(delivery / name): bound(delivery / name, expected)['sha256']
                  for name, expected in MANIFEST.items()}

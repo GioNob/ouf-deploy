@@ -118,7 +118,7 @@ def config(raw):
 def desired(cfg):
     """Order successful receipts by monotonic per-CID epochs, stop after start
     at equal epochs. Never infer intent from directory names, mtime or HELD.
-    A new cohort or incomparable epoch pairs requires human reconciliation.
+    Validate every cohort against the chain and select only the installed head.
     """
     root = Path(cfg["outputRoot"])
     custody(root, directory=True)
@@ -154,14 +154,14 @@ def desired(cfg):
                     "R3_AUTOSTART_HISTORY_INVALID")
             cids.append(row["cid"])
             epochs.append(row["epoch"]["epoch"])
-        successes.append((tuple(cids), tuple(epochs), action, folder.name))
+        successes.append(success(cfg, claim, report, cids, epochs, action, folder.name))
     require(successes, "R3_AUTOSTART_DESIRED_STATE_UNPROVEN")
-    require(len({s[0] for s in successes}) == 1, "R3_AUTOSTART_HISTORY_COHORT_AMBIGUOUS")
+    successes, binding = current_successes(cfg, successes)
     latest = [s for s in successes if all(
-        all(a >= b for a, b in zip(s[1], other[1]))
-        and (s[1] != other[1] or s[2] == "stop" or other[2] == "start") for other in successes)]
+        all(a >= b for a, b in zip(s.epochs, other.epochs))
+        and (s.epochs != other.epochs or s.action == "stop" or other.action == "start") for other in successes)]
     require(latest, "R3_AUTOSTART_HISTORY_ORDER_AMBIGUOUS")
-    return {"action": latest[0][2], "receipt": latest[0][3], "epochs": list(latest[0][1])}
+    return latest[0].intent(binding)
 
 
 def require_platform(cfg, boot):
@@ -181,12 +181,12 @@ def require_platform(cfg, boot):
     raise Denied("R3_PLATFORM_NOT_READY")
 
 
-def argv(cfg, output):
+def argv(cfg, output, intent):
     args = ["--action", "start", "--install-root", cfg["installRoot"],
             "--docker-socket", cfg["dockerSocket"], "--output-directory", str(output)]
-    for name, binding in sorted(cfg["bindings"].items()):
+    for name, binding in sorted(boot_bindings(cfg, intent).items()):
         args += ["--" + name, binding["path"], "--" + name + "-sha256", binding["sha256"]]
-    vr = cfg["volatileRestore"]
+    vr = intent["volatileRestore"]
     return args + ["--volatile-rootfs-result", vr["result"], "--volatile-rootfs-result-sha256", vr["sha256"],
                    "--volatile-source", vr["source"]]
 
@@ -243,7 +243,7 @@ def run(cfg, boot, *, operate=invoke, sleep=time.sleep, emit=journal):
             return 0, {"schema": SCHEMA, "status": "R3_AUTOSTART_NOT_DESIRED", "desired": intent}
         output = root / f"semantic-provider-r3-autostart-start-{boot}-{number}"
         require(not os.path.lexists(output), "R3_AUTOSTART_OUTPUT_ALREADY_EXISTS")
-        args = argv(cfg, output)
+        args = argv(cfg, output, intent)
         applying = False
         try:
             require_platform(cfg, boot)
@@ -252,7 +252,7 @@ def run(cfg, boot, *, operate=invoke, sleep=time.sleep, emit=journal):
             if plan["status"] == "PLAN_READY":
                 digest = plan.get("planSha256")
                 require(type(digest) is str and HEX.fullmatch(digest), "R3_AUTOSTART_PLAN_INVALID")
-                intent = desired(cfg)
+                intent = recheck_intent(cfg, intent)
                 if intent["action"] == "stop":
                     return 0, {"schema": SCHEMA, "status": "R3_AUTOSTART_NOT_DESIRED", "desired": intent}
                 applying = True
@@ -302,3 +302,109 @@ def main(argv=None):
         journal(report)
     print(canonical(report).decode("ascii"), flush=True)
     return code
+
+
+def installed_history(cfg, oldest):
+    """Authenticate the tip, then follow its hash links down to the oldest receipt."""
+    from tools.semantic_provider_r3.operate import installed_head
+    head, wrapper = installed_head(cfg["installRoot"], cfg["bindings"]["wrapper"]["path"])
+    history = {}
+    stamp, payload = head["sha256"], head["authorization"]
+    for seq in range(head["sequence"], oldest - 1, -1):
+        if seq != head["sequence"]:
+            raw = read(Path(cfg["installRoot"]) / "authorization" / f"{seq}.json")
+            require(hashlib.sha256(raw).hexdigest() == stamp, "R3_AUTOSTART_HISTORY_CHAIN_DRIFT")
+            payload = decode(raw)
+        require(payload["sequence"] == seq, "R3_AUTOSTART_HISTORY_CHAIN_DRIFT")
+        if payload["decision"] == "OPERATE":
+            cids = tuple(payload["roles"][role]["containerId"] for role in ("adapter", "southbound"))
+            history[seq] = (stamp, cids)
+        stamp = payload["supersedes"]
+    return head["sequence"], wrapper, history
+
+
+class Success:
+    def __init__(self, cids, epochs, action, folder, sequence, stamp, wrapper, restore):
+        self.cids = tuple(cids)
+        self.epochs = tuple(epochs)
+        self.action = action
+        self.folder = folder
+        self.sequence = sequence
+        self.stamp = stamp
+        self.wrapper = wrapper
+        self.restore = restore
+
+    def intent(self, binding):
+        evidence = dict(volatileRestore=self.evidence()) if self.action == "start" else {}
+        return dict(action=self.action, receipt=self.folder, epochs=list(self.epochs), **evidence, **binding)
+
+    def evidence(self):
+        """The D-042 inputs proven by this cohort's last governed start.
+
+        The claim is already bound to the installed head. An install-time pin
+        describes one cohort only and cannot follow a switch or a return.
+        operate checks every byte again before removing anything.
+        """
+        roles = ("adapter", "southbound")
+        try:
+            accepted = []
+            for path, digest in self.restore["inputHashes"].items():
+                raw = read(path)
+                require(hashlib.sha256(raw).hexdigest() == digest, "R3_AUTOSTART_D042_UNPROVEN")
+                document = decode(raw)
+                # Comparisons also carry the rule. Only the result covers both roles.
+                if document.get("rule") == "D-042" and "roles" in document:
+                    accepted.append((path, digest, document["roles"]))
+            require(len(accepted) == 1, "R3_AUTOSTART_D042_UNPROVEN")
+            path, digest, rows = accepted[0]
+            source = self.restore["sourceRoot"]
+            require(set(rows) == set(roles) and tuple(rows[r]["containerId"] for r in roles) == self.cids
+                    and type(source) is str, "R3_AUTOSTART_D042_UNPROVEN")
+            return dict(result=path, sha256=digest, source=source)
+        except (Denied, OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise Denied("R3_AUTOSTART_D042_UNPROVEN") from None
+
+
+def success(cfg, claim, report, cids, epochs, action, folder):
+    observed = report["lastObservation"]["authorization"]
+    seq = observed["sequence"]
+    require(type(seq) is int and seq > 0 and observed["decision"] == "OPERATE"
+            and observed == claim["observation"]["authorization"]
+            and claim["bindings"]["wrapper"] == cfg["bindings"]["wrapper"]["path"],
+            "R3_AUTOSTART_HISTORY_INVALID")
+    return Success(cids, epochs, action, folder, seq, observed["sha256"], claim["bindings"]["wrapper_sha256"],
+                   claim.get("volatileRestore"))
+
+
+def current_successes(cfg, successes):
+    current, wrapper, history = installed_history(cfg, min(s.sequence for s in successes))
+    by_sequence = {}
+    for item in successes:
+        require(history.get(item.sequence) == (item.stamp, item.cids), "R3_AUTOSTART_HISTORY_COHORT_AMBIGUOUS")
+        require(item.sequence != current or item.wrapper == wrapper, "R3_WRAPPER_DRIFT")
+        by_sequence.setdefault(item.sequence, []).append(item)
+    # A CID can survive a switch or reappear on return. Its counter must
+    # never move backwards. Counters of unrelated CIDs are independent.
+    previous = {}
+    for seq, items in sorted(by_sequence.items()):
+        require(len({item.wrapper for item in items}) == 1, "R3_WRAPPER_DRIFT")
+        ordered = sorted(items, key=lambda x: x.epochs)
+        for prior, later in zip(ordered, ordered[1:]):
+            require(prior.epochs[1] <= later.epochs[1], "R3_AUTOSTART_HISTORY_ORDER_AMBIGUOUS")
+        for cid, low, high in zip(items[0].cids, ordered[0].epochs, ordered[-1].epochs):
+            require(low >= previous.get(cid, 0), "R3_AUTOSTART_HISTORY_ORDER_AMBIGUOUS")
+            previous[cid] = high
+    selected = by_sequence.get(current)
+    require(selected, "R3_AUTOSTART_DESIRED_STATE_UNPROVEN")
+    return selected, dict(sequence=current, authorizationSha256=history[current][0], wrapperSha256=wrapper)
+
+
+def boot_bindings(cfg, intent):
+    bindings = cfg["bindings"]
+    return {**bindings, "wrapper": {**bindings["wrapper"], "sha256": intent["wrapperSha256"]}}
+
+
+def recheck_intent(cfg, approved):
+    current = desired(cfg)
+    require(current["action"] == "stop" or current == approved, "R3_AUTOSTART_INTENT_CHANGED")
+    return current

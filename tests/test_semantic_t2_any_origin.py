@@ -1014,7 +1014,7 @@ class AnyOrigin(unittest.TestCase):
         # 46 keeps its own sealed delivery. 47 and 48 belong to the later pair (D-146).
         for origin, numbers, manifest in (
                 (45, (46,), "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5"),
-                (46, (47, 48), "9c54aec3c406da6968129d9df6bed36accd63f6b6620bc5bcd66282259646b34")):
+                (46, (47, 48), "9f48e267eafaf729dcc6da8a372fde614de931cf147c0148d4dc1bdaff0c2b7c")):
             revision = re.search(rb"^C=([0-9a-f]{40})$", (folder / f"r3-issue-v{numbers[0]}.sh").read_bytes(), re.M)[1].decode()
             books, delivery = self.pin["reviewed_delivery"](ROOT, revision, origin)
             self.assertEqual(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest(), manifest)

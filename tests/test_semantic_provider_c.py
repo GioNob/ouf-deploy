@@ -734,20 +734,31 @@ class Contracts(unittest.TestCase):
         r3_release = (ROOT / 'ops/vps/r3-operate.sh').read_text(encoding='utf-8')
         r3_sources = dict(re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", r3_release, re.M))
         self.assertLessEqual(candidates.keys(), dict(rows).keys() | r3_sources.keys())
-        # The sealed probe and operate deliveries still serve their published
-        # quota blobs. The two revised controllers ship in the D-107 closure.
-        quota_sources = {"tools/semantic_provider_routes/quota_b1.py",
-                         "tools/semantic_provider_routes/quota_migration.py"}
-        for path in (candidates.keys() & r3_sources.keys()) - quota_sources:
-            self.assertEqual(candidates[path], r3_sources[path], path)
-        for path in quota_sources:
-            self.assertEqual(dict(rows)[path], r3_sources[path], path)
-            self.assertIn(path, candidates)
+        # Probe retains its historical quota controllers. Check both
+        # deliveries against their own Git blobs, and the candidate against
+        # the working LF bytes even before its new operate pin is published.
+        from test_r3_runbooks import generation, PIN
+        deploy = PIN.search(r3_release)[1]
+        with generation.git_sources(deploy) as source:
+            for path, digest in r3_sources.items():
+                self.assertEqual(hashlib.sha256(source.read(path)).hexdigest(), digest, path)
+        from test_semantic_provider_r3_autostart import OLD_BOOKS
+        for path, expected in candidates.items():
+            if path in r3_sources:
+                # The pre-correction operate still matches the published probe.
+                pending = deploy == OLD_BOOKS and path == "tools/semantic_provider_r3/operate.py"
+                self.assertEqual(r3_sources[path], dict(rows)[path] if pending else expected, path)
+            raw = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, path)
+        for path in ("tools/semantic_provider_routes/quota_b1.py",
+                     "tools/semantic_provider_routes/quota_migration.py"):
+            self.assertIn(path, dict(rows))
+            self.assertEqual(r3_sources[path], candidates[path], path)
         with tempfile.TemporaryDirectory() as temp:
             for path, expected in rows:
                 raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit[1]}:{path}"], cwd=ROOT)
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, path)
-                # The two evolving host tools have separate candidate pins until release.
+                # Host tools may have a separate candidate seal until release.
                 current = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
                 self.assertEqual(hashlib.sha256(current).hexdigest(), candidates.get(path, expected), path)
                 target = Path(temp) / path

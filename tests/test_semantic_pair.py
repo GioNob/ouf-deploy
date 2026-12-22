@@ -1,6 +1,9 @@
 """Offline preparation, with synthetic publisher ZIPs and Boot JARs."""
 import hashlib
 import json
+import re
+import shlex
+from string import Template
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +21,59 @@ def sha(data):
 
 
 class PairPreparation(unittest.TestCase):
+    def procedure(self, candidate=None):
+        """Drive the table itself. The only simulated Git writes are into published."""
+        self.fixture()
+        doc = (self.pair.ROOT / "docs/OUF_SEMANTIC_PAIR_47_48.md").read_text(encoding="utf-8")
+        self.deploy = re.search(r"Il pin sorgente .*?è `([a-f0-9]{40})`", doc)[1]
+        rows = re.findall(r"^\| (\d+)\. ([^|]+?) \| ([^|]+) \|", doc.split("## 4. ")[1], re.M)
+        self.instructions = {}
+        published = {}
+        artifact = "9" * 40
+        git = self.pair.PIN["git"]
+        def read(repo, operation, kind, ref):
+            if ref == artifact:
+                return b"commit"
+            if ref.startswith(artifact + ":"):
+                return published[ref.split(":", 1)[1]]
+            return git(repo, operation, kind, ref)
+
+        def delivery(repo, revision, origin):
+            from test_r3_runbooks import generation
+            with generation.git_sources(revision) as src:
+                return self.pair.PIN["release_delivery"](repo, revision, origin, vars(generation),
+                                                         generation.OverlaySources(src, candidate or {}))
+
+        def render(command):
+            env = dict(CI=str(self.root), DEPLOY=self.deploy, OUT=str(self.output),
+                       SEALED=str(self.root / "sealed"), BOOKS_COMMIT=artifact if published else self.deploy)
+            args = [Template(v).substitute(env) for v in shlex.split(command)]
+            self.assertEqual(args[:4], ["python3", "-B", "-m", "tools.semantic_pair"])
+            (self.root / "spec.json").write_text(json.dumps(self.spec))
+            with patch.object(self.pair, "compile_digest", side_effect=lambda app, src, dest: dest.write_bytes(b"jar")), \
+                    patch.dict(self.pair.PIN, git=read, reviewed_delivery=delivery), \
+                    patch.dict(self.pair.PIN["commit"].__globals__, git=read):
+                self.assertEqual(self.pair.main(args[4:]), 0)
+
+        for i, (number, title, instructions) in enumerate(rows, 1):
+            self.assertEqual(int(number), i)
+            self.instructions[title] = instructions
+            if title == "Sorgenti e libri":
+                render(doc.split("```bash\n")[1].split("```")[0].replace("\\\n", " "))
+            elif title == "Pubblicazione":
+                for src, dst in re.findall(r"`\$OUT/(\S+?)` → `(\S+?)`", instructions):
+                    published[dst] = (self.output / src).read_bytes()
+                self.assertEqual(len(published), 5)
+            elif title == "Verifica libri":
+                render(re.search(r"`(python3 .*?)`", instructions)[1])
+                self.assertEqual(set(d080.load(self.root / "sealed/artifacts.json").values()), {artifact})
+            else:
+                yield title
+
+    def test_documented_publication(self):
+        self.assertEqual(list(self.procedure()), ["Prova D-080", "Trasporto", "Kit privato", "Autostart",
+                                                 "Libri A2", "Piano a caldo", "Andata", "Riavvio", "Rientro"])
+
     def test_reviewed_inventory(self):
         spec = d080.load(d080.PIN_DIR / "pair.json")
         a, b = (spec["imageChange"][role] for role in ("source", "target"))
@@ -121,7 +177,7 @@ class PairPreparation(unittest.TestCase):
         self.output = self.root / "sealed"
         with patch.dict(self.pair.PIN, git=read), patch.dict(self.pair.PIN["commit"].__globals__, git=read):
             self.assertEqual(self.prepare("--artifact-commit", artifact), 0)
-        roles = set(pins["runbooks"]) | {"start-48", "stop-48", "probe-48"}
+        roles = set(pins["runbooks"]) | {"start-47", "start-48", "stop-48", "probe-48"}
         self.assertEqual(d080.load(self.output / "artifacts.json"), dict.fromkeys(roles, artifact))
 
     def test_digest_compiler_inputs(self):

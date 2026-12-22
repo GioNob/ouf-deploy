@@ -117,7 +117,7 @@ def blob(rev, path):
 
 
 CURRENT_RUNBOOKS = generation.current_books()
-RUNBOOK_GROUPS = (CURRENT_RUNBOOKS, LEGACY_RUNBOOKS)
+RUNBOOK_GROUPS = (CURRENT_RUNBOOKS[:1], CURRENT_RUNBOOKS[1:], LEGACY_RUNBOOKS)
 
 
 class R3Runbooks(unittest.TestCase):
@@ -125,7 +125,7 @@ class R3Runbooks(unittest.TestCase):
         self.texts = {path: path.read_text(encoding="utf-8") for group in RUNBOOK_GROUPS for path in group}
         self.deliveries = {path: FETCH.findall(text) for path, text in self.texts.items()}
 
-    def test_same_delivery_in_all_three(self):
+    def test_same_delivery_within_each_generation(self):
         for reference, *others in RUNBOOK_GROUPS:
             self.assertTrue(self.deliveries[reference], reference.name)
             for other in others:
@@ -160,12 +160,13 @@ class R3Runbooks(unittest.TestCase):
         texts = {path.name: self.texts[path] for path in CURRENT_RUNBOOKS}
         installer = RUNBOOK_DIR / generation.AUTOSTART
         texts[installer.name] = installer.read_text(encoding="utf-8")
-        commit = PIN.search(self.texts[CURRENT_RUNBOOKS[0]])[1]
-        with generation.git_sources(commit) as sources:
-            rendered = generation.render(sources, texts)
-        for name, text in rendered.items():
-            with self.subTest(wrapper=name):
-                self.assertEqual(texts[name], text)
+        for commit in {PIN.search(text)[1] for text in texts.values()}:
+            with generation.git_sources(commit) as sources:
+                rendered = generation.render(sources, texts)
+            for name, text in rendered.items():
+                if PIN.search(texts[name])[1] == commit:
+                    with self.subTest(wrapper=name):
+                        self.assertEqual(texts[name], text)
 
     def test_sealed_hashes_are_lf_blobs_at_head(self):
         candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())
@@ -181,11 +182,11 @@ class R3Runbooks(unittest.TestCase):
 
     def test_semantic_t2_windows_a_and_b_match_reviewed_wrappers(self):
         # Rendered from task 88 (row-model ENV guard): the sealed delivery carries its books.
-        # 47 and 48 come from the later delivery of the #92/#88 pair (D-146).
+        # 47 and 48 come from the quota-aware delivery of the #93/#88 pair (task 236).
         first = ("e2d7cb0227889876437608f1f9d648b7c887f336",
                  "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5")
-        pair = ("d851c7ae18c46b723dec939d4bf82ff23035428d",
-                "9c54aec3c406da6968129d9df6bed36accd63f6b6620bc5bcd66282259646b34")
+        pair = ("7c152dcd9dc31c34e1abd09bac7c8ad81da993c3",
+                "9f48e267eafaf729dcc6da8a372fde614de931cf147c0148d4dc1bdaff0c2b7c")
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
         for sequence, (source, manifest) in ((46, first), (47, pair), (48, pair)):
             template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")

@@ -1,10 +1,10 @@
 # Semantic 47 e ritorno 48
 
-Preparazione offline per #92 sulla 47 e ritorno al CID originale della 46
+Preparazione offline per il candidato sulla 47 e ritorno al CID originale della 46
 con #88 sulla 48. La [bozza](../config/semantic-d080/pair.json) contiene
 i due inventari sotto `imageChange.{source,target}.migrations`. Sono ricavati
 dai blob Git in `src/main/resources/db/migration` dei commit indicati in
-`ci.sourceCommit`. V1–33 coincidono byte per byte. La coda di #92 è V34
+`ci.sourceCommit`. V1–33 coincidono byte per byte. La coda del candidato è V34
 dynamic row model, V35 CSV delivery, V36 ammissione CSV e caricamento
 catalogo, V37 catalogo vivo e V38 asserzioni mirror. SHA-256 copre i byte
 originali. Il checksum Flyway è il CRC32 con segno calcolato da
@@ -22,7 +22,7 @@ del seed #85 fissato da [88b](../config/semantic-d080/88b.json).
 
 | Campo per lato | Origine |
 |---|---|
-| `baseBranches`, `sourceBranch`, `ci.pullRequest`, `ci.sourceCommit`, `ci.sourceTree` | PR, `base.ref`, `head.ref`, numero e `head.sha`, albero Git della testa. Confermare la base di #92 dalla PR. |
+| `baseBranches`, `sourceBranch`, `ci.pullRequest`, `ci.sourceCommit`, `ci.sourceTree` | PR, `base.ref`, `head.ref`, numero e `head.sha`, albero Git della testa. Confermare la base del candidato dalla PR. |
 | `ci.runId`, `ci.runAttempt` | Actions, run selezionato, `id` e `run_attempt`. |
 | `ci.artifactId`, `ci.zipSha256` | Artefatto `semantic-registry-governed-image-<runId>`, `id` e `digest` senza prefisso. Controllare tentativo e scadenza. |
 | `testedCommit`, `archiveSha256`, config ID per il dispatch | Il comando legge `testedCommit`, SHA di `image.tar.gz` e `imageId` nel `manifest.json` dello ZIP. |
@@ -47,8 +47,9 @@ run e tentativo per ciascun lato.
 
 ## 2. Un comando offline
 
-Dalla radice Deploy, con Python 3, Git locale e JDK 21 come nel runner,
-usare il commit integrale della consegna Deploy revisionata in `$DEPLOY`.
+Da un checkout pulito della revisione Deploy che include il compositore
+aggiornato, con Python 3, Git locale e JDK 21 come nel runner, impostare
+`$DEPLOY` al commit integrale dei sorgenti indicato nel §3.
 `--origin` è la testa prima del cambio. `--output` deve essere una directory
 nuova in una cartella di lavoro privata esistente.
 
@@ -74,7 +75,7 @@ rimane nullo fino al commit dei libri. `manifestSha256` copre
 ## 3. Composizione con la quota D-107 (D-172)
 
 La 46 è la testa OPERATE di partenza. La 47 seleziona insieme Semantic
-#92, configurazione 111 e il nuovo southbound con quota 200 richieste
+candidato, configurazione 111 e il nuovo southbound con quota 200 richieste
 in 60 secondi per ciascuna rotta. La 48 riprende dalla 46 i CID di
 Semantic e southbound, l'acceptance e le rotte con limite 20/60.
 L'adapter rimane lo stesso. La dichiarazione del suo peer segue CID e
@@ -101,24 +102,69 @@ Con boot g3 legato alla testa occorre la procedura di rebind.
 
 ### Dipendenza obbligatoria di start e autostart
 
-I pin di `r3-operate.sh` e `r3-autostart-install.sh` già emessi puntano
-alla vecchia regola. Dopo il commit dei sorgenti revisionati, in un
-checkout di preparazione pulito di quel commit, eseguire
-`python3 -B scripts/gen_r3_runbook_delivery.py "$DEPLOY"`. Il generatore
-legge i blob Git e rigenera anche altri libri correnti. Separare i due
-artefatti di esercizio per la review, senza sostituire le consegne
-storiche. Generare la coppia T2 dalla stessa revisione in un checkout
-pulito (sezione 2). Conservare separatamente il commit degli artefatti.
+Il pin sorgente `$DEPLOY` è `7c152dcd9dc31c34e1abd09bac7c8ad81da993c3`,
+il commit della correzione 236d. Contiene il driver che segue la prova
+D-042 della coorte installata, il lettore della testa autenticata e il
+libro che ammette `identityProviderPeer` in attesa. Vale per i due avvii
+e per i quattro libri T2. I commit successivi del ramo cambiano solo prove, documentazione
+e artefatti. I pin precedenti di #372 e #373 non contengono le correzioni e non
+vanno usati. Se cambia un sorgente della consegna, fissare lo SHA integrale
+del nuovo commit, rigenerare i due avvii e ripartire dal passo 1 del §4.
+Non usare il commit successivo degli artefatti come pin dei propri sorgenti.
 
-Installare il nuovo operate per **entrambi** i ruoli di start e la
-consegna autostart rigenerata, con unit e ricevuta di installazione.
-L’installer autostart richiede destinazioni libere. Se esiste già una
-consegna serve la procedura governata di sostituzione. Anche il profilo
-A2 corrente conserva il pin di start della precedente riserva 47
-(`semantic_t2_install_books.py`, verifica del ritiro). Il solo
-`artifacts.json` aggiunge i ruoli generici della 48. Occorre quindi
-qualificare il cambio del pin di start della 47 prima dell’attivazione.
-Non modificare una ricevuta storica per superare questo controllo.
+Il generatore `scripts/gen_r3_runbook_delivery.py` legge i blob LF di
+quel commit. Dall’output di `render` si pubblicano solo `r3-operate.sh`
+e `r3-autostart-install.sh`, quest’ultimo con il protocollo di sostituzione
+descritto sotto. I libri issue e upgrade già consegnati restano ai loro pin.
+Distinguere il commit dei sorgenti, quello contenente i libri revisionati
+(`$BOOKS_COMMIT`) e il commit di installazione A2 su main protetto.
+
+Il pin sta sul ramo della PR #373, basata sul ramo di #372. Alla verifica
+del 22 dicembre entrambe le PR sono aperte. Un merge che conserva la
+testa come genitore ne mantiene la raggiungibilità anche dopo la rimozione del
+ramo. Dopo l’unione eseguire su una copia completa aggiornata
+`git merge-base --is-ancestor "$DEPLOY" origin/main` e pretendere exit 0.
+Con squash o rebase il contenuto equivalente non basta. Se il controllo
+fallisce sospendere la consegna e sottoporre i nuovi pin a review.
+
+Per B con `quotaPair`, `artifacts.json` assegna lo stesso operate alle
+due partenze. Il compositore e l’installer verificano il ritiro, il
+completamento di A, la testa firmata, gli slot liberi, le due custodie
+T2 e i registri A2. Bastano il piano della nuova sequenza, una review
+di apply senza piano verificabile, un claim o una ricevuta, anche prima
+della pubblicazione del puntatore. Il
+profilo e il piano di installazione conservano in `retiredPins` i tre
+vecchi pin issue, upgrade e start della 47. Stop e probe della 47
+rimangono invariati. La reinstallazione verifica la storia già acquisita.
+
+Per l’autostart usare la copia revisionata dell’installer da
+`$BOOKS_COMMIT` in `ops/vps/` con nome distinto in un checkout dedicato
+con HEAD uguale a `$DEPLOY`. Controllare i byte dello script contro il
+blob revisionato. Mantenere separato il checkout pulito di preparazione.
+Serializzare con boot e cambi A2. Con destinazioni libere usare `plan`
+e `apply <planSha256>`. Con consegna presente usare `replace-plan` e
+`replace <planSha256>`. Occorrono unit identica e abilitata, configurazione
+e binding coerenti, ricevuta e albero completi. Sotto il lock del driver
+l’installer ricalcola il piano, prepara e verifica la nuova directory,
+scambia atomicamente le due directory e rilegge entrambe. Mantiene
+unit e abilitazione senza avviare servizi. Conservare il rapporto e
+la directory indicata da `archive`. Per annullare, finché la 46 è ancora
+attiva e compatibile, usare `rollback-plan` e `rollback <planSha256>`
+con un nuovo digest approvato. Restano entrambe le ricevute originali.
+Dopo un’interruzione ripetere lo stesso comando con il digest approvato.
+`ABSENT` e `STAGING` consentono di completare il solo prefisso identico.
+`STAGED` identifica la nuova consegna in archivio, anche dopo il ritorno.
+`REPLACED` la identifica attiva. A scambio già avvenuto si verificano
+entrambi gli alberi senza scambiarli di nuovo. Per una nuova sostituzione
+dopo il ritorno ripartire da `replace-plan`. Conservare ogni discordanza.
+Il driver autentica la testa installata e verifica i CID e le impronte
+di ciascuna ricevuta contro la catena. Esclude regressioni delle epoche
+per lo stesso CID. Per decidere l’avvio usa le sole ricevute della testa
+corrente e richiede il wrapper del relativo claim anche al ritorno.
+Dallo stesso claim prende la prova D-042 della coorte, perché 47 e 48
+hanno southbound diversi. Serve quindi uno start riuscito della testa
+installata prima della prova di riavvio.
+Non ripristinare il vecchio avvio su una testa che richiede la nuova regola.
 
 Prima del drain e di nuovo prima del fermo A2 confronta gli SHA-256
 di `operate.py` e `quota_migration.py` della consegna T2 sigillata con
@@ -135,8 +181,9 @@ l’andata è negata a servizio acceso.
    `SOURCE_INPUTS_V25`, i `DATA_INPUTS_V25` senza `semanticProfile` e
    `quotaMigration`. Preparare già percorsi, sorgenti e materiali statici.
    Solo per dati prodotti a fermo il piano ammette `sha256: null` su
-   `acceptance`, `rootfs`, `a2Manifest`, `successors`, `coordinationJournal`,
-   `quotaMigration` e `southbound/*`. Senza migrazione anche l'acceptance
+   `acceptance`, `rootfs`, `a2Manifest`, `successors`, `identityProviderPeer`,
+   `coordinationJournal`, `quotaMigration` e `southbound/*`. Tutti contengono
+   il nuovo southbound o derivano dal fermo. Senza migrazione anche l'acceptance
    deve essere in attesa. Preparare separatamente il ritorno con i
    materiali conservati della 46.
 2. Il piano A2 usa il libro issue in sola lettura. Verifica la testa
@@ -211,54 +258,46 @@ le risposte di search e fetch. Nessuna installazione è attestata.
 
 ## 4. Ordine dopo la preparazione
 
-1. Sottoporre a review il diff di `config/semantic-d080/pair.json` e dei
-   quattro libri generati per `ops/vps/`. Dopo il commit dei file ripetere
-   lo stesso comando con `--artifact-commit "$BOOKS_COMMIT"` e un altro
-   `--output`, mantenendo `$DEPLOY`. Controlla coppia e blob dei libri e
-   aggiunge `artifacts.json` per il pin privato A2. Verificare il cambio del pin di start
-   della 47 come richiesto nella sezione 3. Mantenere in custodia separata i materiali di sito.
-2. Sulla ref Deploy revisionata lanciare **semantic-t2-d080.yml** con
-   gli input esatti di `dispatch.json`. Usare `predecessor_pr=pair`,
-   `candidate_commit`, `candidate_run`, `candidate_artifact`,
-   `candidate_zip_sha256` di #92, `candidate_image_id` uguale al **config ID**
-   pubblicato da #92, `rebuild_expired=false` e i due
-   `predecessor_tested_commit` (#88) e `candidate_tested_commit` (#92).
-   Niente `auto`. L'artefatto `semantic-t2-d080-<run>-<attempt>` deve contenere
-   `semantic-t2-d080.json`, `semantic-t2-d080.sigstore.json` e i due JAR dei
-   calcolatori. Verificare attestazione sulla ref e SHA attesi, PASS,
-   `imageChange`, transizioni 46/47/48, ritorno allo stesso CID A su V38,
-   prove `missing` e `corrupt` su DB distinti e hash dei JAR.
-3. Prima delle operazioni sul sito acquisire la decisione sul cambio
-   immagine e sulla coda V34–38. Dopo ogni merge Deploy su main reinstallare
-   A2 e rileggere il profilo. Lanciare **semantic-release-artifact-transport.yml**
-   su main protetto al primo tentativo, con `source_run` e `source_artifact`
-   di #92 e `row_model_ci` uguale al contenuto JSON di `row_model_ci.json`
-   (solo involucro `imageChange`). Approvare il trasporto. Confrontare lo
-   ZIP in inbox e la ricevuta `semantic-transport-<run>-<attempt>` con i pin.
-4. Adattare il kit privato a due immagini, due calcolatori e V38. Confermare
-   OPERATE 46, lease, assenza di run pendenti e disponibilità di 47/48.
-   Custodire origine, CID, profilo, ritorno precedente e rapporti. Preparare
-   mirror, catalogo, release separata, canali e binding applicativi. Seguire
-   i [vincoli di qualification.json](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine)
-   inclusi `d080Sha256`, `returnAdvancedSha256`, `missingMaterialsSha256`
-   e `corruptMaterialsSha256`. La ricevuta D-080 è solo una delle evidenze.
-5. Blocchi umani 4–11 in ordine. Sincronizzare, controllare, calcolare sulle
-   due immagini, ricontrollare, depositare rapporti e finestra con review
-   per ultima. Comporre il profilo privato con `pin-semantic-t2-a2.py`,
-   ricevuta e profilo installati, `--origin 46`, `--artifacts` dal punto 1,
-   binding `--release-books` e prova `--retire-return`. Fare il plan A2,
-   approvare esplicitamente il ritiro del vecchio ritorno 47 verso #85
-   sul digest del piano, applicare e rileggere mantenendo la 46. Eseguire
-   prepare della 47. Nessuna accensione CSV senza le decisioni e verifiche
-   di integrazione ancora aperte.
-6. Nella finestra autorizzata lanciare **semantic-a2-cutover.yml** sulla
-   ref protetta, primo tentativo, `release=next`, `direction=forward`,
-   `queue=empty`, `worker_proof=false`, campi failure assenti.
-   Controllare intent e plan, poi approvare separatamente apply, migrate
-   e sign. Verificare OPERATE 47, #92, 111, V38, lease, worker, catalogo e
-   callback. Per rientrare dopo firma aprire un nuovo run con gli stessi
-   input e `direction=return`. Verificare OPERATE 48, CID della 46, #88,
-   000 e V38 conservata. Prima della firma seguire la
-   [tabella di ripresa](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql).
-   Con prefisso parziale completare solo la coda mancante e fermarsi prima
-   di sign per il ritorno. Non annullare la storia SQL.
+Le durate sono stime di pianificazione per un tentativo con materiali
+pronti, escluse code CI, attese delle approvazioni e riconciliazioni.
+Misurare la prova e concordare margine e tempo di recupero prima del
+fermo. Le durate sotto non determinano i timeout né autorizzano un run.
+
+| Passo | Esecutore e risultato da verificare | Approvazione umana | Stima | Ritorno |
+|---|---|---|---|---|
+| 1. Sorgenti e libri | Maintainer Deploy verifica l’ascendenza del §3, esegue il comando del §2 e confronta la coppia, i quattro libri T2 e i due artefatti di avvio con le revisioni attese. | Reviewer conferma provenienza, inventari, pin e manifest. | 20–40 min | Scartare la proposta e conservare le consegne emesse. |
+| 2. Pubblicazione | Maintainer pubblica insieme `$OUT/books/r3-issue-v47.sh` → `ops/vps/r3-issue-v47.sh`, `$OUT/books/r3-upgrade-v47.sh` → `ops/vps/r3-upgrade-v47.sh`, `$OUT/books/r3-issue-v48.sh` → `ops/vps/r3-issue-v48.sh`, `$OUT/books/r3-upgrade-v48.sh` → `ops/vps/r3-upgrade-v48.sh` e `$OUT/pair.json` → `config/semantic-d080/pair.json`. Fissa `$BOOKS_COMMIT` allo SHA integrale del commit pubblicato che contiene anche i due avvii del §3. | Reviewer verifica i cinque blob e l’invarianza delle consegne 42–46. | 10–20 min | Sospendere la consegna e conservare la revisione precedente. |
+| 3. Verifica libri | Maintainer usa una directory nuova e gli stessi input. Esegue `python3 -B -m tools.semantic_pair --spec "$CI/spec.json" --ci "$CI" --origin 46 --deploy-commit "$DEPLOY" --output "$SEALED" --artifact-commit "$BOOKS_COMMIT"`. Usa gli output verificati in `$SEALED`, incluso `artifacts.json`, per i passi successivi. | Reviewer confronta i pin e le otto associazioni con il commit pubblicato. | 5–10 min | Fermarsi su qualsiasi discordanza. |
+| 4. Prova D-080 | Operatore CI esegue `semantic-t2-d080.yml` sulla ref revisionata con `dispatch.json` e verifica le evidenze sotto. | Owner conferma immagine, coda V34–38 e rientro qualificato. | 20–45 min | Sospendere il trasporto, mantenere la 46. |
+| 5. Trasporto | Operatore reinstalla A2 dopo ogni merge su main e rilegge il profilo. Esegue `semantic-release-artifact-transport.yml` su main protetto al primo tentativo. Verifica ZIP in inbox e ricevuta contro i pin. | Reviewer autorizza quel run, artefatto e inventario. | 10–20 min | Isolare l’artefatto senza attivarlo. |
+| 6. Kit privato | Operatore conferma OPERATE 46, lease, assenza di run pendenti, ritorno e slot liberi. Prepara materiali, indici e rapporti del §3. Esegue i blocchi 4–11 in ordine. | Owner verifica le due immagini, i calcolatori, la qualificazione, i limiti e le finestre con recupero. Review per ultima. | 45–90 min | Conservare i parziali, restare su 46. |
+| 7. Autostart | Operatore esegue la procedura del §3, verifica unit, albero e ricevuta attivi. | Reviewer approva il digest del piano e la conservazione del precedente. | 5–15 min | Se sostituito, approvare il piano di rollback sulla 46. Per prima installazione sospendere il cambio e conservare la ricevuta. |
+| 8. Libri A2 | Operatore compone il profilo come sotto. A2 ricalcola il piano sotto lock, installa e rilegge entrambi gli start. Operatore esegue `46 prepare plan` per la 47 e attende `SEMANTIC_T2_ORIGIN_PREPARED`. | Owner approva sul digest il ritiro del ritorno 47 verso #85, i tre pin dismessi e la nuova riserva 47/48. | 10–20 min | Prima dell’apply lasciare la riserva. Dopo l’apply tenere la 46 e il ritiro registrato. |
+| 9. Piano a caldo | Operatore apre il run forward indicato sotto. A2 verifica entrambi gli avvii, indice, ascendenza, lease e margine D-107 prima del drain. | Reviewer confronta intent, digest, piano e tempo residuo. | 5–10 min | Negare apply e mantenere il servizio acceso. |
+| 10. Andata | A2 ricontrolla attorno al drain, ferma, completa i materiali e la migrazione, emette, pubblica, rilegge e apre la 47. Operatore verifica 111, V38, lease, worker, catalogo, callback, search e fetch. | Reviewer approva separatamente apply, migrate e sign sui rispettivi digest. | 15–30 min | Prima della firma rientrare sulla 46 secondo §3. Dopo la firma passare al passo 12. |
+| 11. Riavvio | Operatore verifica la ricevuta di attivazione, il rebind g3 se necessario e il riavvio a D-107 chiusa. Controlla coorte e probe. | Owner autorizza la prova di reboot e valuta l’esito. | 10–20 min | In caso di discordanza conservare i riscontri, riconciliare e seguire il §3. |
+| 12. Rientro | Operatore apre un nuovo run return. A2 ripristina i CID originari, #88, 000, acceptance e rotte di origine sulla 48. Verificare OPERATE, V38, probe e riavvio della 48 a finestra D-107 chiusa. | Owner approva il rientro e il reviewer le fasi richieste dal nuovo piano. | 15–30 min | Riprendere la stessa direzione secondo §3 fino a OPERATE 48. Conservare V38. |
+
+**Parametri vincolanti**
+
+- Il riferimento al candidato nelle istruzioni segue la coppia revisionata.
+  La bozza corrente indica #93 come target. In review confrontare con
+  l’owner la precedente indicazione #92. Non scambiare artefatti tra run. D-080 usa `predecessor_pr=pair`, i campi `candidate_*` del
+  dispatch con il config ID pubblicato, entrambi i tested commit e
+  `rebuild_expired=false`. Verificare ref, SHA, attestazione Sigstore,
+  PASS, `imageChange`, 46→47→48, ritorno sullo stesso CID A con V38,
+  `missing` e `corrupt` su DB distinti e hash dei due JAR. Il trasporto
+  usa `source_run`, `source_artifact` e il contenuto di `row_model_ci.json`.
+- Custodire separatamente origine, profilo, rapporti e vecchio ritorno.
+  Preparare mirror, catalogo, release separata, canali e binding secondo i
+  [vincoli di qualification.json](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine).
+  Usare `pin-semantic-t2-a2.py` dalla revisione aggiornata con ricevuta
+  installata, relativo hash e profilo, commit Deploy di installazione,
+  `--origin 46`, `--artifacts` del passo 3, `--release-books` con
+  `quotaPair` e `--retire-return`. Tenere separata la decisione CSV.
+- Per entrambi i run usare `semantic-a2-cutover.yml` sulla ref protetta,
+  primo tentativo, `release=next`, `queue=empty`, `worker_proof=false`,
+  campi failure assenti e `direction=forward` oppure `direction=return`.
+  Con prefisso SQL parziale seguire la [ripresa della coda](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql).
+  Completare solo la parte mancante e fermarsi prima di sign per il
+  rientro senza emissione. Nessuna riscrittura della storia SQL.

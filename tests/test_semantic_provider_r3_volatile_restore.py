@@ -123,6 +123,73 @@ class Tree:
         return V.removals(self.read()[1], self.image, self.context["user"], self.expected, encoded, self.H.physical)
 
 
+class D042:
+    """Accepted evidence of installed cohorts. The production loader reads every byte."""
+    def __init__(self):
+        self.tree, self.docs, self.bindings = Tree(False), {}, {}
+
+    def put(self, path, value):
+        path = Path(path).as_posix()
+        self.docs[path] = V.canonical(value)
+        return dict(path=path, sha256=V.sha(self.docs[path]))
+
+    def raw(self, path):
+        return self.docs[Path(path).as_posix()]
+
+    def result(self, name, cids):
+        """One D-042 result, with its own comparisons, for this exact cohort."""
+        seal, image = self.tree.expected, "sha256:" + "b"*64
+        doc = dict(status="PREPARED", rule="D-042", sourceManifestSha256="a"*64,
+                   engine=dict(dockerSocket="unix:///var/run/docker.sock", dockerRoot="/docker"), roles={})
+        for role, cid in cids.items():
+            root = str(Path("/docker") / "rootfs/overlayfs" / cid)
+            self.bindings[root] = dict(self.tree.snapshot, root=root, options=[])
+            oci = dict(root=dict(path=root), process=dict(user=dict(uid=987, gid=654)))
+            folder = f"/inputs/{name}/{role}"
+            comparison = dict(containerId=cid, imageId=image, rule="D-042", effectiveSeal=seal, expectedSeal=seal,
+                              expectedUpperSeal=seal, snapshot=self.bindings[root],
+                              ociConfig=self.put(folder + "/oci.json", oci))
+            doc["roles"][role] = dict(
+                containerId=cid, imageId=image, effectiveSeal=seal,
+                comparison=self.put(folder + "/comparison.json", comparison),
+                offlineDockerReceipt=self.put(folder + "/receipt.json", dict(rootfsLimits={}, rootfsSeal=seal)))
+        return self.put(f"/inputs/{name}/result.json", doc)
+
+    def install(self, root, cids):
+        """Runtime documents that the installed head binds for its cohort."""
+        brokers = {}
+        for role, cid in cids.items():
+            place = str(Path("/docker") / "rootfs/overlayfs" / cid)
+            oci = dict(root=dict(path=place), process=dict(user=dict(uid=987, gid=654)))
+            folder = Path(root) / role
+            brokers[cid] = self.put(folder / "broker.json", dict(
+                framePolicyBinding=self.put(folder / "policy.json", dict(expectedOci=oci)),
+                rootfsSealBinding=self.put(folder / "seal.json", self.tree.expected), rootfsLimits={}))
+        return self.put(Path(root) / "runtime-configuration.json", dict(admissionConfigurations=brokers))["sha256"]
+
+    @contextmanager
+    def native(self):
+        """Replace custody, the overlay walker and the engine view. Bindings remain real."""
+        fixture = self
+        class Reader:
+            def __init__(self): self.hashes = {}
+            def read(self, path, expected):
+                V.require(V.sha(fixture.raw(path)) == expected, "R3_INPUT_HASH_DRIFT")
+                self.hashes[Path(path).as_posix()] = expected
+                return fixture.raw(path)
+            def bound(self, binding): return self.read(binding["path"], binding["sha256"])
+            def verify(self):
+                for path, digest in list(self.hashes.items()): self.read(path, digest)
+        H = SimpleNamespace(decode=json.loads, PREPARED="PREPARED", mount_rows=lambda: [],
+                            load_sealer=lambda *_: sealer, entries=self.tree.read, physical=self.tree.H.physical,
+                            overlay_binding=types.FunctionType(retained_binding.__code__,
+                                                               {"RETAINED_BINDINGS": self.bindings}))
+        with patch.object(V, "historical", return_value=H), patch.object(V.I, "Reader", Reader), \
+                patch.object(V, "confirm_snapshot"), \
+                patch.object(V, "inspect_upper", return_value=(self.tree.expected, {})):
+            yield
+
+
 class PortableTests(unittest.TestCase):
     def test_loader_binds_result_oci_user_image_and_installed_seal(self):
         from test_semantic_provider_r3_operate import observation

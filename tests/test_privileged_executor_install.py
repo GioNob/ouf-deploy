@@ -463,6 +463,10 @@ class Bootstrap(unittest.TestCase):
     def test_image_change_retirement_and_reinstall(self):
         self.row_install(True)
 
+    def test_quota_start_retirement_and_reinstall(self):
+        self.quota_start = True
+        self.row_install(True)
+
     def row_install(self, change):
         self.row_sql = dict(name="V32__fixture.sql", sha256="2"*64) if change else "V32__fixture.sql"
         cfg, state = self.retirement_profile(45)
@@ -525,10 +529,14 @@ class Bootstrap(unittest.TestCase):
 
         def render(*args):
             if "e"*40 in args:
-                return second_wrappers, {"SHA256SUMS": b"second manifest"}
+                return second_wrappers, second_delivery
             return wrappers, {"SHA256SUMS": raw}
 
         second_wrappers = {}
+        second_delivery = {"SHA256SUMS": b"second manifest"}
+        if getattr(self, "quota_start", False):
+            for name in ("tools/semantic_provider_r3/operate.py", "tools/semantic_provider_routes/quota_migration.py"):
+                second_delivery[name] = (ROOT / name).read_bytes()
 
         pins = pin["pins"]
         with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
@@ -733,6 +741,18 @@ class Bootstrap(unittest.TestCase):
         (delivery / "SHA256SUMS").write_bytes(manifest)
         bindings["delivery"] = str(delivery)
         bindings["site"] = bind(root / "site-b.json", new)
+        if getattr(self, "quota_start", False):
+            bindings["quotaPair"] = dict(origin=46, headSha256=head["sha256"],
+                source=dict(count=1, timeWindowSeconds=10), target=dict(count=2, timeWindowSeconds=10),
+                window=bind(second / "window", {}))
+            roles["start-47"] = artifact
+            raw = b"C=" + programs["sourceCommit"].encode() + b"\n"
+            for name in ("tools/semantic_provider_r3/operate.py", "tools/semantic_provider_routes/quota_migration.py"):
+                path = delivery / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((ROOT / name).read_bytes())
+                raw += f"  fetch {name} {self.inst.sha(path.read_bytes())}\n".encode()
+            self.artifacts[artifact + ":ops/vps/r3-operate.sh"] = raw
         def select(cfg=installed):
             return pin["pins"](ROOT, cfg, roles, cfg["commit"], origin=46, release_books=bindings,
                                retire_return=retire, state=state)
@@ -809,6 +829,85 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(desired["nextSuccessorImage"]["predecessorMigrations"], spec["predecessorMigrations"])
         self.assertEqual(delta["retainedIssuance"], 46)
         self.assertEqual(delta["retired"], {"origin": 45, "return": 47})
+        if "quotaPair" in bindings:
+            self.assertEqual(delta["retiredPins"]["start-47"], installed["runbooks"]["start-47"])
+            self.assertEqual(desired["runbooks"]["start-47"], desired["runbooks"]["start-48"])
+            pending = state / "301"
+            pending.mkdir()
+            def denied():
+                with self.assertRaisesRegex(pin["Held"], "OCCUPIED"):
+                    select()
+                with self.assertRaisesRegex(ValueError, "OCCUPIED"):
+                    self.inst.inspect(self.path)
+            with self.subTest(orphan="empty run"):
+                denied()
+            bind(pending / "gateway.plan.review", dict(request=dict(operation="gateway-release")))
+            bind(pending / "gateway.apply.0.receipt", {})
+            self.assertEqual(select(), desired)
+            bind(pending / "discovery-begin.claim", {})
+            denied()
+            for path in pending.iterdir():
+                path.unlink()
+            bind(pending / "plan.review", dict(request=dict(direction="compensate")))
+            bind(pending / "plan", dict(scope=dict(head=46)))
+            self.assertEqual(select(), desired)
+            bind(pending / "plan", dict(scope=dict(head=47)))
+            denied()
+            (pending / "plan.review").unlink()
+            # Interrupted return, before any active pointer is published.
+            for name, body in (("plan", dict(direction="return", head=46, sequence=47)),
+                               ("apply.review", dict(request=dict(direction="return", phase="apply"))),
+                               ("discovery-begin.claim", {}), ("discovery-begin.receipt", {})):
+                bind(pending / name, body)
+                with self.subTest(prefix=name):
+                    denied()
+            for path in pending.iterdir():
+                path.unlink()
+            for name in ("apply.review", "discovery-begin.claim", "future.claim", "future.receipt",
+                         "future.failure", "quota-47-QUIESCED"):
+                with self.subTest(orphan=name):
+                    bind(pending / name, {})
+                    denied()
+                    (pending / name).unlink()
+            for name in ("issue.claim", "upgrade.receipt", "start.claim", "start.receipt"):
+                bind(pending / "plan", {"sequence": 47})
+                path = pending / name
+                bind(path, {})
+                with self.assertRaisesRegex(pin["Held"], "OCCUPIED"):
+                    select()
+                with self.assertRaisesRegex(ValueError, "OCCUPIED"):
+                    self.inst.inspect(self.path)
+                path.unlink()
+            # A prior plan cannot conceal evidence of a different head.
+            bind(pending / "plan", {"sequence": 46})
+            for name, body in (
+                ("book-" + "0"*32, {"operation": "start", "version": 47}),
+                ("start.claim", {"plan": {"observation": {"authorization": {"sequence": 47}}}}),
+                ("start.receipt", {"result": {"lastObservation": {"authorization": {"sequence": 47}}}}),
+                ("issue.receipt", {"result": {"sequence": 47}}),
+                ("upgrade.claim", {"plan": {"versionAfter": 47}}),
+                ("upgrade.receipt", {"result": {"versionAfter": 47}}),
+                ("reconcile-upgrade.claim", {"versionAfter": 47}),
+                ("reconcile-upgrade.receipt", {"result": {"versionAfter": 47}}),
+                ("stage", {"issue": {"payload": {"sequence": 47}}}),
+            ):
+                with self.subTest(evidence=name):
+                    bind(pending / name, body)
+                    with self.assertRaisesRegex(pin["Held"], "OCCUPIED"):
+                        select()
+                    (pending / name).unlink()
+            occupied = Path(first["custody"]) / "semantic-t2-47"
+            occupied.mkdir()
+            with self.assertRaisesRegex(ValueError, "OCCUPIED"):
+                self.inst.inspect(self.path)
+            occupied.rmdir()
+            retired = desired["semanticT2Base"]["releases"]["46"]["retiredPins"]
+            for pins, role in ((retired, "start-47"), (desired["runbooks"], "start-48"),
+                               (desired["runbooks"], "stop-47")):
+                with patch.dict(pins[role], sha256="0"*64), self.assertRaises(ValueError):
+                    self.path.write_text(json.dumps(desired))
+                    self.inst.inspect(self.path)
+            self.path.write_text(json.dumps(desired))
         bind(tip / "result", dict(result, probe="HELD"))
         with self.assertRaises(ValueError):
             self.inst.inspect(self.path)

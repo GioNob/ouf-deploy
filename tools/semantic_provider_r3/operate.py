@@ -141,12 +141,12 @@ def broker_denials(runtime, registry, cid, current):
     return found
 
 
-def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_submission=False, stop_cleanup=None):
-    """Use the installed, verified readers. Only a claimed stop can request rollback."""
+def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_submission=False,
+            stop_cleanup=None, head_only=False):
     S = I.native_switch()
     root = V.absolute(args.install_root)
     V.private_directory(root)
-    I.output_directory(args.output_directory, root, S, absent=not output_exists)
+    if not head_only: I.output_directory(args.output_directory, root, S, absent=not output_exists)
     wrapper = S.custody(args.wrapper, 0o755)[0]
     require(sha(wrapper) == args.wrapper_sha256, "R3_WRAPPER_DRIFT")
     code_root = I.wrapper_code_root(root, wrapper)
@@ -163,8 +163,8 @@ def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_sub
     require(cfg["registryRoot"] == str(root / "registry")
             and cfg["operation"]["authorizationRoot"] == str(root / "authorization"),
             "R3_INSTALLED_ROOT_DRIFT")
-    require(sha(wrapper) == args.wrapper_sha256
-            and wrapper == I.wrapper_bytes(cfg["pythonPath"], code_root), "R3_WRAPPER_DRIFT")
+    require(wrapper == I.wrapper_bytes(cfg["pythonPath"], code_root), "R3_WRAPPER_DRIFT")
+    if head_only: return authenticated_head(runtime, cfg, raw, S, args, wrapper)
     auth, epochs = runtime.operation_modules(cfg)
     cids = sorted(cfg["candidates"])
     sup = C.document(runtime.bound_bytes(cfg["leaseQuiesce"]["configuration"]))
@@ -209,9 +209,9 @@ def prove_previous_epoch(runtime, cfg, raw, head, cid, role, row, frame):
 
 def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery, *, for_submission, stop_cleanup=None):
     S = I.native_switch()
-    heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
-    require(heads[0] == heads[1], "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
-    head = heads[0]
+    # The boot driver reads this same authenticated pair before selecting
+    # a receipt. Recheck both roles on every operate observation.
+    head = cohort_head(runtime, cfg, raw, auth)
     version = C.composition_version(head['sequence'], head['authorization'])
     starting = getattr(args, 'action', None) in {'start', 'restart-one'}
     if starting and version >= 25:
@@ -969,3 +969,28 @@ def finish_lifecycle_readback(args, before, report, errors):
 def stop_tables_reached(tables, residue_role):
     return all(not table[family] for role, table in tables.items()
                if role != residue_role for family in ("inet", "bridge"))
+
+
+def cohort_head(runtime, cfg, raw, auth):
+    heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
+    require(len(heads) == 2 and heads[0] == heads[1], "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
+    return heads[0]
+
+
+def authenticated_head(runtime, cfg, raw, switch, args, wrapper):
+    auth, _ = runtime.operation_modules(cfg)
+    head = cohort_head(runtime, cfg, raw, auth)
+    signed = head["authorization"]
+    require(head["decision"] == "OPERATE" and signed["sequence"] == head["sequence"]
+            and sorted(row["containerId"] for row in signed["roles"].values()) == sorted(cfg["candidates"]),
+            "R3_EPOCH_AUTHORIZATION_DRIFT")
+    require(switch.custody(args.wrapper, 0o755)[0] == wrapper, "R3_WRAPPER_DRIFT")
+    return head, sha(wrapper)
+
+
+def installed_head(install_root, wrapper_path):
+    """Authenticate the live wrapper and its head before choosing a boot intent."""
+    with I.module_scope():
+        wrapper = I.native_switch().custody(wrapper_path, 0o755)[0]
+        args = SimpleNamespace(install_root=install_root, wrapper=wrapper_path, wrapper_sha256=sha(wrapper))
+        return observe(args, head_only=True)

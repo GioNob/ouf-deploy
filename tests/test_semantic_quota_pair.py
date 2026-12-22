@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import os
 import runpy
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -37,7 +38,7 @@ class QuotaPair(unittest.TestCase):
         executor.RoundTrip().round_trip(signed=True, migrations=[], source_sequence=46,
                                         exercise=exercise, change=True, tail_size=5)
 
-    def roundtrip(self, n, f):
+    def roundtrip(self, n, f, lifecycle=None):
         x = self.fixture
         C = x.C
         model = deepcopy(f.model)
@@ -51,6 +52,15 @@ class QuotaPair(unittest.TestCase):
         base = C.compose(inputs, n, sequence=n, supersedes=C.sha(self.previous['authorization']))
         auth = C.document(base['authorization'])
         fw, bw, receipt, _, _ = t.d115.quota_fixture.Migration().quota_inputs(inputs, base)
+        # Every input that carries the new southbound must be able to wait for it.
+        changed = {key for key in fw if fw[key] != src.get(key)}
+        self.assertIn('identityProviderPeer', changed)
+        self.assertEqual({key for key in changed if not x.book['quota_deferred'](key)}, set())
+        retained = fw | {'identityProviderPeer': src['identityProviderPeer']}
+        with self.assertRaisesRegex(Exception, 'R3_IDENTITY_PROVIDER_SOUTHBOUND_DRIFT'):
+            C.compose({**inputs, 'files': retained}, n + 1, sequence=n + 1, supersedes=C.sha(base['authorization']))
+        for key in ('settings', 'coordinator', 'semanticPeer', 'adapter/policy', 'other'):
+            self.assertFalse(x.book['quota_deferred'](key))
         source = dict(count=20, timeWindowSeconds=60)
         target_rate = dict(count=200, timeWindowSeconds=60)
         window = dict(path="/fixture/window", sha256="d"*64)
@@ -81,6 +91,8 @@ class QuotaPair(unittest.TestCase):
             x.book["quota_rates"](rates, chosen)
             with self.assertRaises(t.T2.A.OperationDenied):
                 x.book["quota_rates"](dict(rates, target=source), chosen)
+            if lifecycle:
+                lifecycle(auth, signed, receipt)
             role = signed['roles']['southbound']
             prefix = f"versions/{signed['sequence']}/"
             policy = C.document(result['documents'][prefix + 'documents/southbound/frame-policy.json'])
@@ -98,6 +110,301 @@ class QuotaPair(unittest.TestCase):
                 selection['quotaPair'] = dict(pair, southbound='f'*64)
                 with self.assertRaises(t.T2.A.OperationDenied):
                     t.T2.selection(C.canonical(selection), C.document)
+
+    def test_installed_start_pair_and_boot_roundtrip(self):
+        import test_semantic_provider_r3_operate as operate
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import PurePosixPath
+        from test_semantic_pair import PairPreparation, d080, row_transport_profile
+        from test_semantic_provider_r3_volatile_restore import D042
+        from test_semantic_provider_r3_autostart import InstallerTests, OLD_BOOKS, PIN, generation, receipt as history
+
+        # Overlay the uncommitted candidate in memory. No Git writes and no
+        # modification of the published delivery pins.
+        O = operate.O
+        C, books, p = self.fixture.C, executor.runbooks, executor.pipeline
+        case = PairPreparation()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        candidate = {f"tools/semantic_provider_r3/{name}.py": (t.ROOT / f"tools/semantic_provider_r3/{name}.py")
+                     .read_bytes().replace(b"\r\n", b"\n") for name in ("autostart", "operate")}
+        steps = case.procedure(candidate)
+        def step(expected):
+            self.assertEqual(next(steps), expected)
+
+        step("Prova D-080")
+        sealed = case.root / "sealed"
+        dispatch = d080.load(sealed / "dispatch.json")
+        spec = d080.load(sealed / "pair.json")
+        d080.candidate_pins({"D080_" + k.upper(): str(v) for k, v in dispatch.items()},
+                            d080.validate_change(spec, {}))
+        step("Trasporto")
+        transported = row_transport_profile((sealed / "row_model_ci.json").read_bytes())
+        for key, value in spec["imageChange"]["target"]["ci"].items():
+            self.assertEqual(transported["ci"][key], value)
+        step("Kit privato")
+        for role, pin in d080.load(sealed / "pins.json")["runbooks"].items():
+            op, seq = role.split("-")
+            self.assertEqual(C.sha((sealed / "books" / f"r3-{op}-v{seq}.sh").read_bytes()), pin["sha256"])
+        platform = sys.platform
+        installer = InstallerTests()
+        self.addCleanup(installer.doCleanups)
+        installer.setUp()
+        installer.install_previous()
+        root, unit = installer.ns["DEST"], installer.ns["UNIT"]
+        mapped = installer.base / "mapped.service"
+        mapped.write_text(unit.read_text().replace("/etc/ouf/semantic-provider-r3-autostart", root.as_posix()))
+        rev = installer.ns["PIN"]
+        self.assertEqual(rev, case.deploy)
+        with generation.git_sources(OLD_BOOKS) as src:
+            previous = src.read("ops/vps/r3-operate.sh")
+        for name, raw in candidate.items():
+            installer.payload[name] = raw
+            (installer.ns["SOURCE"] / name).write_bytes(raw)
+            installer.ns["MANIFEST"][name] = C.sha(raw)
+        paths = (*generation.current_books(), generation.RUNBOOK_DIR / generation.AUTOSTART)
+        with generation.git_sources(rev) as src:
+            rendered = generation.render(generation.OverlaySources(src, candidate),
+                                         {path.name: path.read_text(encoding="utf-8") for path in paths})
+        current = rendered["r3-operate.sh"].encode()
+        sources = {key: C.sha((sealed / "delivery" / key).read_bytes())
+                   for key in ("tools/semantic_provider_r3/operate.py", "tools/semantic_provider_routes/quota_migration.py")}
+        review = dict(status="QUOTA_PREFLIGHT_READY", inputsSha256="a"*64, pending=[], startSources=sources)
+        def exercise(f):
+            pair = dict(origin=46)
+            f.cfg["semanticT2Base"]["releases"]["46"]["quotaPair"] = pair
+            cut, _, _ = f.make_cutover("105", "forward", f.new, True)
+            installed = books.Books(f.cfg, f.root)
+            def install(seq, raw):
+                path = f.root / f"start-{seq}"
+                path.write_bytes(raw)
+                f.cfg.setdefault("runbooks", {})[path.name] = dict(path=str(path), sha256=C.sha(raw),
+                                                                  sourceCommit=PIN.search(raw.decode())[1])
+            install(47, previous)
+            install(48, current)
+            cut.books.binding.side_effect = lambda op, seq: installed.binding(op, seq) if op == "start" and seq > 46 else None
+            with patch.object(books, "quota_effect", return_value=review), patch.object(books, "trusted", return_value=mapped):
+                with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_OPERATE_WITH_QUOTA_PAIR"):
+                    books.quota_preflight(installed, 47)
+                install(47, current)
+                with self.assertRaisesRegex(executor.mandate.Held, "INSTALL_R3_AUTOSTART_WITH_QUOTA_PAIR"):
+                    books.quota_preflight(installed, 47)
+                self.assertFalse(f.head.waiting)
+                step("Autostart")
+                plan = installer.change("replace-plan")
+                installer.change("replace", plan["planSha256"])
+                step("Libri A2")
+                for seq in (47, 48):
+                    install(seq, current)
+                    self.assertEqual(installed.binding("start", seq).read_bytes(), current)
+                sequence, operation, mode = case.instructions["Libri A2"].split("`")[1].split()
+                with executor.preparation_book(f, int(sequence), operation, mode) as (command, args, publish):
+                    self.assertIsNone(command(args))
+                    publish.assert_called_once()
+                    stamp = C.document(publish.call_args.args[1])
+                    self.assertEqual(stamp["preparedManifestSha256"], f.model["programs"]["manifestSha256"])
+                step("Piano a caldo")
+                cut.execute("review-plan")
+                self.assertEqual(cut.record("plan")["quotaPreflight"]["inputsSha256"], review["inputsSha256"])
+                self.assertFalse(f.head.waiting)
+            migration_root = f.root / "migration"
+            migration_root.mkdir()
+            (migration_root / "migration.json").touch()
+            self.enterContext(patch.object(sys, "platform", platform))
+            # Load the actual installed driver. Only the native runtime,
+            # clock, custody and external effects are fixture boundaries.
+            driver = runpy.run_path(str(root / "source/tools/semantic_provider_r3/autostart.py"))
+            cfg = driver["config"]((root / "config.json").read_bytes())
+            output = installer.base / "receipts"
+            output.mkdir()
+            cfg.update(outputRoot=str(output))
+            install_root = PurePosixPath(cfg["installRoot"])
+            chain = Path(f.cfg["installRoot"]) / "authorization"
+            starts, epochs = [], {}
+            evidence, proofs = D042(), {}
+            self.enterContext(evidence.native())
+            runtime, switch = Mock(), Mock()
+            native = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+            self.enterContext(patch.object(O, "sys", native))
+            self.enterContext(patch.object(O.os, "umask"))
+            self.enterContext(patch.object(O.I, "native_switch", return_value=switch))
+            self.enterContext(patch.object(O.V, "absolute", return_value=install_root))
+            self.enterContext(patch.object(O.V, "private_directory"))
+            self.enterContext(patch.object(O.I, "output_directory"))
+            self.enterContext(patch.object(O.I, "installed_runtime_hashes", return_value={C.sha(b"runtime")}))
+            self.enterContext(patch.object(O.I, "compiled", return_value=runtime))
+            self.enterContext(patch.object(O.I, "write_once", side_effect=lambda path, raw, _: path.write_bytes(raw)))
+            self.enterContext(patch.object(O.VR, "apply"))
+            docker = self.enterContext(patch.object(O, "docker"))
+            journal = Mock()
+            journal.current.return_value = None
+            runtime.operation_modules.return_value = (Mock(), journal)
+            runtime.bound_bytes.return_value = b"{}"
+            def read(path):
+                path = Path(path)
+                if path.as_posix() in evidence.docs:
+                    return evidence.raw(path)
+                return ((chain / path.name) if path.parent.name == "authorization" else path).read_bytes()
+            self.enterContext(patch.dict(driver["run"].__globals__, read=read, custody=Mock(),
+                                         sys=SimpleNamespace(platform="fixture")))
+            def d042(name, cids):
+                row = evidence.result(name, cids)
+                return dict(result=row["path"], sha256=row["sha256"], source="/historical/source")
+
+            def select(args, chosen):
+                args = list(args)
+                for name, key in (("rootfs-result", "result"), ("rootfs-result-sha256", "sha256"), ("source", "source")):
+                    args[args.index("--volatile-" + name) + 1] = chosen[key]
+                return args
+
+            def live_wrapper(seq):
+                return O.I.wrapper_bytes("/usr/bin/python3.13", install_root / "versions" / str(seq))
+
+            def start(signed, plan, stage, *, reboot=False):
+                seq = signed["sequence"]
+                stamp = C.sha(C.canonical(signed))
+                wrapper = live_wrapper(seq)
+                switch.custody.side_effect = lambda path, mode: (wrapper if mode == 0o755 else b"runtime",)
+                rows = {row["containerId"]: dict(role=role) for role, row in signed["roles"].items()}
+                runtime.load_configuration.return_value = (dict(candidates=rows, pythonPath="/usr/bin/python3.13",
+                    registryRoot=str(install_root / "registry"), operation=dict(authorizationRoot=str(install_root / "authorization")),
+                    leaseQuiesce=dict(configuration={})), b"configuration")
+                runtime.authorization_head.return_value = dict(sequence=seq, sha256=stamp,
+                                                               decision="OPERATE", authorization=signed)
+                before = operate.observation()
+                before["authorization"].update(sequence=seq, sha256=stamp)
+                before["supervisor"]["authorizationSequence"] = seq
+                cids = {role: row["containerId"] for role, row in signed["roles"].items()}
+                before["configurationSha256"] = evidence.install(install_root / "versions" / str(seq), cids)
+                for cid, item in rows.items():
+                    row = before["candidates"][item["role"]]
+                    row["cid"] = cid
+                    if cid in epochs:
+                        row["epoch"] = dict(epoch=epochs[cid], live=False, state="DELETED")
+                gate = migration.start_window(signed, chain)
+                if gate:
+                    before["authorization"]["quotaWindow"] = gate
+                after = operate.successful("start", before)
+                after["authorization"] = before["authorization"]
+                after["configurationSha256"] = before["configurationSha256"]
+                after["supervisor"]["authorizationSequence"] = seq
+                for role in before["candidates"]:
+                    after["candidates"][role]["cid"] = before["candidates"][role]["cid"]
+                def invoke(args):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = O.main(args)
+                    result = C.document(out.getvalue().strip().encode())
+                    self.assertEqual(code, int(result["status"] == "HELD"))
+                    return result
+                docker.reset_mock()
+                with patch.object(O, "observe_operation", side_effect=lambda *a, **k: after if docker.call_count == 2 else before):
+                    if reboot:
+                        boot = f"00000000-0000-0000-0000-{seq:012d}"
+                        # Repeat the old install-time binding against the live
+                        # wrapper, then require the driver to select the right one.
+                        stale = O.arguments(["--plan", *driver["argv"](cfg, output / "stale",
+                                            dict(wrapperSha256=cfg["bindings"]["wrapper"]["sha256"],
+                                                 volatileRestore=proofs[seq]))])
+                        with self.assertRaisesRegex(O.A.OperationDenied, "R3_WRAPPER_DRIFT"):
+                            O.observe(stale)
+                        code, result = driver["run"](cfg, boot, operate=invoke, sleep=lambda _: None, emit=Mock())
+                        self.assertEqual((code, result["status"]), (0, O.SUCCESS["start"]), result)
+                    else:
+                        args = driver["argv"](cfg, output / f"semantic-provider-r3-operate-start-{seq}",
+                                              dict(wrapperSha256=C.sha(wrapper), volatileRestore=proofs[seq]))
+                        if not plan:
+                            # Same loader as the boot, but evidence of another cohort.
+                            wrong = select(args, d042("foreign", dict(cids, southbound="8"*64)))
+                            with self.assertRaisesRegex(O.A.OperationDenied, "R3_VOLATILE_ACCEPTANCE_DRIFT"):
+                                O.VR.plan(O.arguments(["--plan", *wrong]), before)
+                        # A2 passes the evidence of the selected cohort to the start book.
+                        args = select(args, proofs[seq])
+                        proposal = invoke(["--plan", *args])
+                        self.assertEqual(proposal["status"], "PLAN_READY", proposal)
+                        if plan:
+                            p.pair_reopen(cut, plan, stage, proposal)
+                        result = invoke(["--apply", "--plan-sha256", proposal["planSha256"], *args])
+                        self.assertEqual(result["status"], O.SUCCESS["start"], result)
+                self.assertEqual(docker.call_count, 2)
+                for row in after["candidates"].values():
+                    epochs[row["cid"]] = row["epoch"]["epoch"]
+                starts.append(seq)
+
+            def lifecycle(base, signed, receipt):
+                seq = signed["sequence"]
+                original = {key: row["containerId"] for key, row in base["roles"].items()}
+                active = {key: row["containerId"] for key, row in signed["roles"].items()}
+                pair["headSha256"] = C.sha(C.canonical(base))
+                f.cfg["roleCids"] = list(original.values())
+                if seq == 47:
+                    step("Andata")
+                    ids = tuple(original[role] for role in O.ROLES)
+                    chain.mkdir(exist_ok=True, parents=True)
+                    (chain / "46.json").write_bytes(C.canonical(base))
+                    # The install-time pin belongs to a cohort that no head selects any more.
+                    cfg["volatileRestore"] = d042("installed", dict(original, adapter="6"*64))
+                    proofs[46] = proofs[48] = d042("original", original)
+                    proofs[47] = d042("successor", active)
+                    with patch.object(migration, "start_window", return_value=None):
+                        start(base, None, None)
+                        start(base, None, None, reboot=True)
+                    history(cfg, "stop", [epochs[cid] for cid in ids], cids=ids, sequence=46,
+                            stamp=pair["headSha256"], wrapper=C.sha(live_wrapper(46)))
+                else:
+                    step("Rientro")
+                (chain / f"{seq}.json").write_bytes(C.canonical(signed))
+                window = receipt["plan"]["window"]
+                predecessor = dict(cids=original, r3=dict(version=46, authorization=dict(sha256=pair["headSha256"])))
+                plan = dict(rowModel=f.model, sequence=seq, old=f.old, head=seq-1)
+                stamp = C.sha(C.canonical(signed))
+                auth = dict(sequence=seq, sha256=stamp)
+                hashes = dict(acceptance=signed["acceptanceSha256"], quotaMigration=C.sha(C.canonical(receipt)))
+                issue = dict(payload=signed, payloadSha256=stamp, compositionInputHashes=hashes)
+                claim = dict(versionAfter=seq, authorization=auth, wrapperProposed=dict(sha256=C.sha(live_wrapper(seq))),
+                             quotaOperationLocks=sorted(active.values()), compositionInputHashes=hashes)
+                cut.forward = seq == 47
+                cut.forward_creation = lambda: cut.path
+                cut.books.call.return_value = issue
+                cut.books.call.side_effect = None
+                with patch.object(migration, "staged_plan", return_value=dict(predecessor=predecessor, window=window)):
+                    if cut.forward:
+                        issue["windowSha256"] = claim["windowSha256"] = window["sha256"]
+                        self.assertEqual(migration.start_window(signed, chain), window)
+                    stage = dict(issue=p.pair_issue(cut, plan, f.new if cut.forward else f.old, seq))
+                    claim["planSha256"] = C.sha(C.canonical(claim))
+                    if cut.forward:
+                        (migration_root / "upgrade-claim.json").write_bytes(C.canonical(claim))
+                        result = dict(versionAfter=seq, authorization=auth, status="SEMANTIC_PROVIDER_R3_UPGRADED_WAITING",
+                                      switchOutcome="REPLACED", wrapperAfter=C.sha(live_wrapper(seq)), planSha256=claim["planSha256"])
+                        raw = C.canonical(result)
+                        path = migration_root / "result.json"
+                        path.write_bytes(raw)
+                        proof = dict(status="QUOTA_ACTIVATED", cids=active, migrationSha256=hashes["quotaMigration"],
+                                     r3HeadSha256=stamp, upgrade=dict(path=str(path), sha256=C.sha(raw)))
+                        (migration_root / "active.json").write_bytes(C.canonical(proof))
+                    status = "QUOTA_ACTIVATED" if cut.forward else "QUOTA_PREDECESSOR_VERIFIED"
+                    readback = dict(status=status, r3HeadSha256=stamp, planSha256=claim["planSha256"])
+                    with patch.object(p, "quota_readback", return_value=readback):
+                        p.pair_upgrade(cut, plan, stage, lambda *args: claim, cut.books, None)
+                    with patch.object(migration.W, "check", side_effect=migration.R.Held("QUOTA_WINDOW_CLOSED")):
+                        start(signed, plan, stage)
+                        p.pair_complete(cut, plan, stage, cut.authority())
+                        if cut.forward:
+                            step("Riavvio")
+                        start(signed, plan, stage, reboot=True)
+                    self.assertTrue((cut.path / f"quota-{seq}-OPERATE").is_file())
+            with patch.object(migration.Q, "ROOT", migration_root), \
+                    patch.object(migration.C, "read", side_effect=lambda path, *a, **kw: Path(path).read_bytes()):
+                self.roundtrip(46, f, lifecycle)
+            self.assertEqual(starts, [46, 46, 47, 47, 48, 48])
+            with patch.dict(driver["run"].__globals__, read=lambda path: b"{}" if path.name == "47.json" else read(path)):
+                with self.assertRaisesRegex(driver["Denied"], "HISTORY_CHAIN_DRIFT"):
+                    driver["desired"](cfg)
+            self.assertEqual(list(steps), [])
+        executor.RoundTrip().round_trip(signed=True, migrations=[], source_sequence=46,
+                                        exercise=exercise, change=True, tail_size=5)
 
     def test_interruption_during_acceptance_and_emergency_return(self):
         def exercise(f):

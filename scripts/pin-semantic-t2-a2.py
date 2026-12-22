@@ -82,7 +82,21 @@ def release_delivery(repo, revision, origin, generator, sources):
         pinned = sources.read(path)
         if legacy and path in historical and hashlib.sha256(pinned).hexdigest() == historical[path]:
             continue
-        if (repo / path).read_bytes().replace(b"\r\n", b"\n") != pinned:
+        local = (repo / path).read_bytes().replace(b"\r\n", b"\n")
+        if path == "ops/vps/r3-operate.sh" and local != pinned:
+            # Keep the entire sealed shell and ordered list of paths. Only
+            # the commit and hashes may advance. Read blobs, never execute a
+            # composer selected by a working-tree book.
+            pins = generator["PIN"].findall(local.decode("utf-8"))
+            if len(pins) != 1:
+                raise Held("SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
+            template = generator["replace_once"](generator["PIN"], "C=" + pins[0], pinned.decode("utf-8"))
+            with generator["git_sources"](pins[0]) as current:
+                def fetch(match):
+                    name = match[1]
+                    return f"  fetch {name} {hashlib.sha256(current.read(name)).hexdigest()}"
+                pinned = generator["FETCH"].sub(fetch, template).encode()
+        if local != pinned:
             raise Held("SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
     delivery = generator["semantic_t2_delivery"](
         sources, {path: sources.read(path) for path in generator["HISTORICAL_T2"]}, release=True)
@@ -168,6 +182,8 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         if retire_return is not None:
             key = f"retiredReturn{origin + 1}"
             retired_roles = {f"{op}-{origin + 1}" for op in ("issue", "upgrade")}
+            if activating and "quotaPair" in release_books:
+                retired_roles.add(f"start-{origin + 1}")
             required = retired_roles | {f"{op}-{origin}" for op in ("issue", "upgrade")}
             stamps = {"completedForwardSha256", "authorizationSha256", "signatureSha256"}
             if (not isinstance(retire_return, dict) or set(retire_return) != stamps | {"inputs", "metadata"}
@@ -252,6 +268,8 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         rules["check_signed_origin"](site, retire_return, chain, check, safe, previous=first)
         if not repeat_row:
             rules["vacant_pair"](chain, origin, check)
+            if "quotaPair" in release_books:
+                rules["unused_start"](state, first, site, origin, check, safe)
         custody = Path(site["custody"])
         manifest = (custody / "ontopia-manifest.json").read_bytes() if activating else None
         rules["qualification"]((custody / "qualification.json").read_bytes(), site["rowModel"], check, manifest=manifest)
@@ -319,7 +337,7 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             release_books = {**release_books, "rowModelReplacement": replacement}
         if activating:
             if not repeat_row:
-                displaced = rules["retired_pins"](origin, installed)
+                displaced = rules["retired_pins"](origin, installed, release_books)
             release_books = {**release_books, "retiredPins": displaced}
             rules["activation_pins"](origin, site["rowModel"]["programs"], release_books, selected,
                                      lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),

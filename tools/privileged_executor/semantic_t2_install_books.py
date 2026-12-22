@@ -614,8 +614,10 @@ def row_replacement(origin, before, selected, books, old_books, blob, render, ch
             "oldManifest": old_manifest, "newManifest": new_manifest, "family": f"t2-release-{origin}"}
 
 
-def retired_pins(origin, installed):
-    roles = (f"issue-{origin + 1}", f"upgrade-{origin + 1}")
+def retired_pins(origin, installed, books):
+    roles = [f"issue-{origin + 1}", f"upgrade-{origin + 1}"]
+    if "quotaPair" in books:
+        roles.append(f"start-{origin + 1}")
     return {role: {k: v for k, v in installed[role].items() if k != "path"} for role in roles}
 
 
@@ -625,6 +627,20 @@ def activation_pins(origin, programs, books, selected, blob, render, check):
     check(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest() == programs["manifestSha256"], HISTORY)
     for name, raw in delivery.items():
         check((Path(books["delivery"]) / name).read_bytes() == raw, HISTORY)
+    if "quotaPair" in books:
+        role = f"start-{origin + 1}"
+        old, new = books["retiredPins"][role], selected[role]
+        check(old.keys() == {"artifactCommit", "sourceCommit", "sha256"}
+              and all(re.fullmatch("[0-9a-f]{40}", old[k]) for k in ("artifactCommit", "sourceCommit"))
+              and old["sha256"] != new["sha256"] and old["sourceCommit"] != source
+              and new["sourceCommit"] == source and new == selected[f"start-{origin + 2}"], HISTORY)
+        for pin in (old, new):
+            raw = blob(pin["artifactCommit"], "ops/vps/r3-operate.sh")
+            check(hashlib.sha256(raw).hexdigest() == pin["sha256"]
+                  and re.findall(rb"^C=([0-9a-f]{40})$", raw, re.M) == [pin["sourceCommit"].encode()], HISTORY)
+        for name in ("tools/semantic_provider_r3/operate.py", "tools/semantic_provider_routes/quota_migration.py"):
+            pattern = rb"^  fetch " + re.escape(name.encode()) + rb" (\S+)$"
+            check(re.findall(pattern, raw, re.M) == [hashlib.sha256(delivery[name]).hexdigest().encode()], HISTORY)
     for op in ("issue", "upgrade"):
         for n in (origin + 1, origin + 2):
             pin = selected[f"{op}-{n}"]
@@ -705,6 +721,88 @@ def vacant_pair(chain, n, check):
     }, HISTORY)
 
 
+def attempt_files(directory, *, effects_only=False):
+    """Common journal inventory for retirement and dispatch recovery."""
+    for path in directory.iterdir():
+        if path.suffix in (".claim", ".receipt", ".failure"):
+            yield path
+        elif not effects_only and (path.suffix == ".review"
+                                   or path.name in {"approvals", "plan", "stage", "result", "start.reconciliation"}
+                                   or path.name.startswith(("book-", "quota-"))):
+            yield path
+
+
+def unused_start(state, previous, current, n, check, safe):
+    """Both T2 owners and the A2 journal must agree with the vacant chain."""
+    for site in (previous, current):
+        home = Path(site["custody"])
+        safe(home)
+        check(home.is_dir(), HISTORY)
+        for seq in (n + 1, n + 2):
+            check(not os.path.lexists(home / f"semantic-t2-{seq}"), OCCUPIED)
+    safe(state)
+    for run in state.iterdir():
+        if not run.name.isdecimal():
+            continue
+        safe(run)
+        files = {path.name for path in attempt_files(run)}
+
+        def document(name):
+            return json.loads(private_file(run / name, check, safe), object_pairs_hook=unique)
+
+        def historical(version):
+            check(type(version) is int and 0 < version <= n, OCCUPIED)
+
+        # Other mandates share the numeric run namespace. A gateway run
+        # can only explain its own prefixed entries, never a stray A2 claim.
+        if ("gateway.plan.review" in files
+                and all(name == "approvals" or name.startswith("gateway.") for name in files)
+                and document("gateway.plan.review")["request"].get("operation") == "gateway-release"):
+            continue
+        plan = document("plan") if "plan" in files else {}
+        review = document("plan.review")["request"] if "plan.review" in files else {}
+        if ("sequence" not in plan and review.get("operation") and "direction" not in review
+                and not any(attempt_files(run, effects_only=True))
+                and not any(name.startswith(("book-", "quota-")) for name in files)):
+            continue
+        check("plan" in files, OCCUPIED)
+        # Recovery plans refer to an existing head instead of issuing a
+        # sequence. Never infer that a forward or return is such a recovery.
+        direction = review.get("direction")
+        if direction == "compensate":
+            historical(plan.get("scope", {}).get("head"))
+        if "head" in plan or direction == "retry-probe":
+            historical(plan.get("head"))
+        if "sequence" in plan or direction not in ("compensate", "retry-probe"):
+            historical(plan.get("sequence"))
+        if "apply.review" in files:
+            check(document("apply.review")["request"].get("digest") == digest(plan), OCCUPIED)
+        for name in files:
+            if name.startswith("book-"):
+                historical(document(name).get("version"))
+            if name.startswith("quota-"):
+                checkpoint = re.fullmatch(r"quota-([1-9][0-9]*)-.+", name)
+                check(checkpoint, OCCUPIED)
+                historical(int(checkpoint[1]))
+        if "stage" in files:
+            issue = document("stage").get("issue")
+            if issue:
+                historical(issue["payload"].get("sequence"))
+        if "start.claim" in files:
+            historical(document("start.claim")["plan"]["observation"]["authorization"].get("sequence"))
+        if "start.receipt" in files:
+            historical(document("start.receipt")["result"]["lastObservation"]["authorization"].get("sequence"))
+        if "issue.receipt" in files:
+            historical(document("issue.receipt")["result"].get("sequence"))
+        if "upgrade.claim" in files:
+            historical(document("upgrade.claim")["plan"].get("versionAfter"))
+        if "reconcile-upgrade.claim" in files:
+            historical(document("reconcile-upgrade.claim").get("versionAfter"))
+        for name in files & {"upgrade.receipt", "reconcile-upgrade.receipt"}:
+            historical(document(name)["result"].get("versionAfter"))
+
+
+
 def validate_retirement(cfg, previous, state, check, safe, book_file):
     base = cfg.get("semanticT2Base", {})
     installed = previous.get("semanticT2Base", {})
@@ -743,7 +841,7 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     activation = roles == STEP_B
     check((roles == STEP_A) == (replacement is not None), ROW_DRIFT)
     if activation and fresh:
-        check(releases[retained]["retiredPins"] == retired_pins(n, previous["runbooks"]), HISTORY)
+        check(releases[retained]["retiredPins"] == retired_pins(n, previous["runbooks"], releases[retained]), HISTORY)
     for op in ("issue", "upgrade"):
         role = f"{op}-{n + 1}"
         if activation and fresh:
@@ -782,6 +880,9 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     if roles:
         for op in ("start", "stop", "probe"):
             role = f"{op}-{n + 1}"
+            if fresh and activation and op == "start" and "quotaPair" in releases[retained]:
+                unused_start(state, old_site, new_site, n, check, safe)
+                continue
             check(cfg["runbooks"][role] == {k: v for k, v in previous["runbooks"][role].items()
                                             if k != "path"}, HISTORY)
         custody = Path(new_site["custody"])
@@ -1398,7 +1499,8 @@ def verify_row_books(previous, cfg, blob, render, check):
     original = cfg["runbooks"]
     if active:
         retired = active["retiredPins"]
-        check(retired.keys() == {f"{op}-{origin + 2}" for op in ("issue", "upgrade")}, HISTORY)
+        ops = ("issue", "upgrade", "start") if "quotaPair" in active else ("issue", "upgrade")
+        check(retired.keys() == {f"{op}-{origin + 2}" for op in ops}, HISTORY)
         original = {**original, **retired}
     check(row_replacement(origin, before, original, books, releases[str(origin - 1)], blob,
                           lambda source: render(source, origin), check) == proof, HISTORY)

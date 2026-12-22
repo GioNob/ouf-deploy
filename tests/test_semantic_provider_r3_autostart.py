@@ -1,6 +1,6 @@
 """Portable D-045 contracts: fake operate, local receipts, simulated time."""
 import ast
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import copy
 from functools import cache
 import hashlib
@@ -14,21 +14,28 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.semantic_provider_r3 import autostart as A
-from test_r3_runbooks import PIN, blob, generation
+from test_r3_runbooks import PIN, generation
 
 ROOT = Path(__file__).resolve().parents[1]
+OLD_BOOKS = "1f1869b630e8b12078e0802da6ba439394245be5"  # last pre-pair delivery
 BOOT = "11111111-2222-3333-4444-555555555555"
 
 
 @cache
-def delivery_blob(path):
-    """Return the blob from the autostart installer's own pinned revision."""
+def delivery_blobs():
+    """Read the exact pinned Git blobs in one batch."""
     installer = (ROOT / "ops/vps/r3-autostart-install.sh").read_text(encoding="utf-8")
-    return blob(PIN.search(installer)[1], path)
+    paths = re.findall(r"^    '([^']+)': '[0-9a-f]{64}',", installer, re.M)
+    with generation.git_sources(PIN.search(installer)[1]) as sources:
+        return {name: sources.read(name) for name in paths + [generation.AUTOSTART_UNIT]}
+
+
+def delivery_blob(path):
+    return delivery_blobs()[path]
 
 
 def configuration(output="/etc/ouf/deploy-snapshots"):
@@ -40,18 +47,36 @@ def configuration(output="/etc/ouf/deploy-snapshots"):
                 attempts=3, waitSeconds=[30, 90, 180])
 
 
-def receipt(cfg, action="start", epochs=(12, 12), name=None, cids=("a" * 64, "b" * 64)):
+def receipt(cfg, action="start", epochs=(12, 12), name=None, cids=("a" * 64, "b" * 64),
+            sequence=1, stamp="e"*64, wrapper="a"*64):
     folder = Path(cfg["outputRoot"]) / (name or f"semantic-provider-r3-operate-{action}-20261116T120000")
     folder.mkdir(mode=0o700)
     rows = {role: {"cid": cid, "epoch": {"epoch": epoch}}
             for role, cid, epoch in zip(("adapter", "southbound"), cids, epochs)}
+    observation = dict(candidates=rows, authorization=dict(sequence=sequence, sha256=stamp, decision="OPERATE"))
     claim = dict(schema=A.OPERATE_SCHEMA, action=action, installRoot=cfg["installRoot"],
-                 observation={"candidates": rows})
+                 bindings=dict(wrapper=cfg["bindings"]["wrapper"]["path"], wrapper_sha256=wrapper),
+                 observation=observation)
+    if action == "start":
+        claim["volatileRestore"] = d042(folder.with_name("d042-" + folder.name), cids)
     claim["planSha256"] = hashlib.sha256(A.canonical(claim)).hexdigest()
     A.write_once(folder / "operate-claim.json", claim)
     A.write_once(folder / "result.json", dict(schema=A.OPERATE_SCHEMA, action=action, status=A.SUCCESS[action],
-                 planSha256=claim["planSha256"], lastObservation={"candidates": rows}))
+                 planSha256=claim["planSha256"], lastObservation=observation))
     return folder
+
+
+def d042(folder, cids):
+    """Hashes that operate records in the claim: the result, a comparison and the installed configuration."""
+    folder.mkdir()
+    rows = {role: dict(containerId=cid) for role, cid in zip(("adapter", "southbound"), cids)}
+    documents = {"result.json": dict(rule="D-042", roles=rows), "configuration.json": {},
+                 "comparison.json": dict(rule="D-042", role="adapter", containerId=cids[0])}
+    hashes = {}
+    for name, value in documents.items():
+        A.write_once(folder / name, value)
+        hashes[str(folder / name)] = hashlib.sha256(A.canonical(value)).hexdigest()
+    return dict(rule="D-047", sourceRoot="/historical/" + cids[1][:1], inputHashes=hashes)
 
 
 class FakeOperate:
@@ -81,6 +106,110 @@ class AutostartTests(unittest.TestCase):
         self.enterContext(patch.object(A, "custody"))
         receipt(self.cfg)
         self.waits, self.incidents = [], []
+        self.history = {1: ("e"*64, ("a"*64, "b"*64))}
+        self.installed = self.enterContext(patch.object(A, "installed_history", return_value=(1, "a"*64, self.history)))
+
+    def test_selected_success_and_return(self):
+        other = ("a"*64, "c"*64)
+        receipt(self.cfg, "stop")
+        receipt(self.cfg, "start", (13, 1), "semantic-provider-r3-operate-start-B", other,
+                sequence=2, stamp="f"*64, wrapper="b"*64)
+        with self.assertRaisesRegex(A.Denied, "COHORT_AMBIGUOUS"):
+            A.desired(self.cfg)  # future receipt
+        self.history[2] = ("f"*64, other)
+        self.installed.return_value = (2, "b"*64, self.history)
+        self.assertEqual(A.desired(self.cfg)["epochs"], [13, 1])
+        receipt(self.cfg, "stop", (13, 1), "semantic-provider-r3-operate-stop-B", other,
+                sequence=2, stamp="f"*64, wrapper="b"*64)
+        self.assertEqual(A.desired(self.cfg)["action"], "stop")
+        self.history[3] = ("d"*64, self.history[1][1])
+        self.installed.return_value = (3, "c"*64, self.history)
+        with self.assertRaisesRegex(A.Denied, "DESIRED_STATE_UNPROVEN"):
+            A.desired(self.cfg)  # same CIDs, no receipt for the return yet
+        receipt(self.cfg, "start", (14, 13), "semantic-provider-r3-operate-start-R",
+                sequence=3, stamp="d"*64, wrapper="c"*64)
+        self.assertEqual(A.desired(self.cfg)["epochs"], [14, 13])
+
+    def test_volatile_evidence_follows_the_installed_cohort(self):
+        first = A.desired(self.cfg)["volatileRestore"]
+        self.assertEqual(first["source"], "/historical/b")
+        self.assertNotEqual(first["result"], self.cfg["volatileRestore"]["result"])
+        other = ("a"*64, "c"*64)
+        folder = receipt(self.cfg, "start", (13, 1), "semantic-provider-r3-operate-start-B", other,
+                         sequence=2, stamp="f"*64, wrapper="b"*64)
+        self.history[2] = ("f"*64, other)
+        self.installed.return_value = (2, "b"*64, self.history)
+        second = A.desired(self.cfg)["volatileRestore"]
+        self.assertEqual((second["source"], Path(second["result"]).parent.name),
+                         ("/historical/c", "d042-" + folder.name))
+        args = A.argv(self.cfg, "/output", A.desired(self.cfg))
+        self.assertEqual(args[-5::2], [second["result"], second["sha256"], second["source"]])
+        # A later head without its own governed start never borrows older evidence.
+        self.history[3] = ("d"*64, other)
+        self.installed.return_value = (3, "c"*64, self.history)
+        with self.assertRaisesRegex(A.Denied, "DESIRED_STATE_UNPROVEN"):
+            A.desired(self.cfg)
+
+    def test_unproven_volatile_evidence_is_held(self):
+        root = Path(self.cfg["outputRoot"])
+        proof = next(root.glob("d042-*/result.json"))
+        proof.write_bytes(proof.read_bytes() + b" ")
+        with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+            A.desired(self.cfg)
+        proof.unlink()
+        with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+            A.desired(self.cfg)
+        receipt(self.cfg, "stop")
+        self.assertEqual(A.desired(self.cfg)["action"], "stop")
+        original = d042
+        def rewrite(change):
+            def build(folder, cids):
+                row = original(folder, cids)
+                return change(row, folder) or row
+            return build
+        def second(row, folder):
+            A.write_once(folder / "other.json", dict(rule="D-042", roles={}))
+            row["inputHashes"][str(folder / "other.json")] = hashlib.sha256(
+                (folder / "other.json").read_bytes()).hexdigest()
+        def none(row, folder):
+            del row["inputHashes"][str(folder / "result.json")]
+        cases = (second, none, lambda row, _: row.pop("sourceRoot") and None,
+                 lambda row, folder: original(folder / "foreign", ("a"*64, "9"*64)))
+        for change in cases:
+            with tempfile.TemporaryDirectory() as folder, patch.dict(receipt.__globals__, d042=rewrite(change)):
+                cfg = configuration(folder)
+                receipt(cfg)
+                with self.assertRaisesRegex(A.Denied, "D042_UNPROVEN"):
+                    A.desired(cfg)
+
+    def test_later_head_cannot_reset_retained_epoch_or_hide_bad_hash(self):
+        other = ("a"*64, "c"*64)
+        self.history[2] = ("f"*64, other)
+        self.installed.return_value = (2, "b"*64, self.history)
+        receipt(self.cfg, "start", (11, 1), "semantic-provider-r3-operate-start-B", other,
+                sequence=2, stamp="f"*64, wrapper="b"*64)
+        with self.assertRaisesRegex(A.Denied, "ORDER_AMBIGUOUS"):
+            A.desired(self.cfg)
+        self.history[1] = ("0"*64, self.history[1][1])
+        with self.assertRaisesRegex(A.Denied, "COHORT_AMBIGUOUS"):
+            A.desired(self.cfg)
+
+    def test_wrapper_after_switch(self):
+        from tools.semantic_provider_r3 import operate as O
+        live = b"switched"
+        wrapper = hashlib.sha256(live).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            cfg = configuration(root)
+            receipt(cfg, wrapper=wrapper)
+            with self.assertRaisesRegex(A.Denied, "R3_WRAPPER_DRIFT"):
+                A.desired(cfg)
+            self.installed.return_value = (1, wrapper, self.history)
+            def plan(args):
+                parsed = O.arguments(args)
+                self.assertEqual(parsed.wrapper_sha256, wrapper, "R3_WRAPPER_DRIFT")
+                return READY
+            code, result = A.run(cfg, BOOT, operate=FakeOperate([plan, STARTED]), sleep=lambda _: None)
+            self.assertEqual(code, 0, result)
 
     def run_driver(self, replies):
         self.fake = FakeOperate(replies)
@@ -415,6 +544,7 @@ class InstallerTests(unittest.TestCase):
             return b""
         self.ns.update(custody=lambda *a, **k: None, bound=bound, command=command)
         self.enterContext(patch.object(sys, "platform", "linux"))
+        self.enterContext(patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True))
         self.enterContext(patch.object(os, "geteuid", return_value=0, create=True))
         self.enterContext(patch.object(os, "getegid", return_value=0, create=True))
 
@@ -448,6 +578,135 @@ class InstallerTests(unittest.TestCase):
             self.plan()
         self.assertFalse(self.ns["DEST"].exists())
         self.assertEqual(self.calls, [])
+
+    def change(self, mode, digest=""):
+        self.ns.update(MODE=mode, REQUESTED=digest)
+        return self.plan()
+
+    def install_previous(self):
+        name = "tools/semantic_provider_routes/quota_migration.py"
+        with generation.git_sources(OLD_BOOKS) as src:
+            previous = src.read("ops/vps/" + generation.AUTOSTART).decode()
+        revision = PIN.search(previous)[1]
+        with generation.git_sources(revision) as src:
+            old = {key: src.read(key) for key in self.ns["MANIFEST"]
+                   if src.read(key) != self.payload[key]}
+        hashes = {key: hashlib.sha256(raw).hexdigest() for key, raw in old.items()}
+        for key, raw in old.items():
+            self.assertIn(f"'{key}': '{hashes[key]}'", previous)
+            (self.ns["SOURCE"] / key).write_bytes(raw)
+        with patch.dict(self.payload, old), patch.dict(self.ns["MANIFEST"], hashes):
+            self.change("apply", self.plan()["planSha256"])
+        for key in old:
+            (self.ns["SOURCE"] / key).write_bytes(self.payload[key])
+        self.calls.clear()
+        def exchange(left, right):
+            tmp = self.base / "exchange"
+            left.rename(tmp)
+            right.rename(left)
+            tmp.rename(right)
+        self.ns.update(exchange=exchange, boot_lock=lambda: nullcontext(), enabled=lambda cfg: None,
+                       sync_dir=lambda path: None)
+        return self.ns["DEST"] / "source" / name
+
+    def test_qualified_replace_and_rollback(self):
+        path = self.install_previous()
+        receipt = self.ns["DEST"] / "installation-result.json"
+        old = receipt.read_bytes()
+        plan = self.change("replace-plan")
+        self.assertEqual(receipt.read_bytes(), old)
+        with self.assertRaisesRegex(RuntimeError, "PLAN_CHANGED"):
+            self.change("replace", "0"*64)
+        self.change("replace", plan["planSha256"])
+        retained = Path(plan["archive"])
+        self.assertEqual((retained / receipt.name).read_bytes(), old)
+        self.assertEqual(path.read_bytes(), self.payload["tools/semantic_provider_routes/quota_migration.py"])
+        new = receipt.read_bytes()
+        plan = self.change("rollback-plan")
+        previous = retained / path.relative_to(self.ns["DEST"])
+        raw = previous.read_bytes()
+        previous.write_bytes(b"drift")
+        with self.assertRaisesRegex(RuntimeError, "DRIFT"):
+            self.change("rollback", plan["planSha256"])
+        self.assertEqual(receipt.read_bytes(), new)
+        previous.write_bytes(raw)
+        self.change("rollback", plan["planSha256"])
+        self.assertEqual(receipt.read_bytes(), old)
+        self.assertEqual((retained / receipt.name).read_bytes(), new)
+        self.assertFalse(self.calls)
+        self.change("rollback", plan["planSha256"])
+        self.assertEqual(receipt.read_bytes(), old)
+        again = self.change("replace-plan")
+        self.change("replace", again["planSha256"])
+        self.assertEqual(receipt.read_bytes(), new)
+
+    def test_interrupted_exchange_resumes_same_approval(self):
+        self.install_previous()
+        receipt = self.ns["DEST"] / "installation-result.json"
+        initial = receipt.read_bytes()
+        replace = self.change("replace-plan")
+        archive = Path(replace["archive"])
+        self.assertEqual(replace["state"], "ABSENT")
+        archive.mkdir()
+        digest = replace["planSha256"]
+        write = self.ns["write"]
+
+        def partial(path, raw, mode):
+            if raw and (cut is None or path == archive / cut):
+                write(path, raw[:2], mode)
+                raise InterruptedError
+            write(path, raw, mode)
+
+        for cut in (None, "config.json", receipt.name):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.change("replace-plan")["state"], "STAGING")
+                with patch.dict(self.ns, write=partial), self.assertRaises(InterruptedError):
+                    self.change("replace", digest)
+                self.assertEqual(receipt.read_bytes(), initial)
+        with patch.dict(self.ns, exchange=Mock(side_effect=InterruptedError)), self.assertRaises(InterruptedError):
+            self.change("replace", digest)
+        staged = self.change("replace-plan")
+        self.assertEqual((staged["state"], staged["planSha256"]), ("STAGED", digest))
+        swap = self.ns["exchange"]
+        def interrupted(*args):
+            swap(*args)
+            raise InterruptedError
+        for action in ("replace", "rollback", "replace"):
+            planned = self.change(action + "-plan")
+            self.assertEqual(planned["state"], "REPLACED" if action == "rollback" else "STAGED")
+            approved = planned["planSha256"]
+            with patch.dict(self.ns, exchange=interrupted), self.assertRaises(InterruptedError):
+                self.change(action, approved)
+            active = receipt.read_bytes()
+            self.assertEqual(active == initial, action == "rollback")
+            for _ in range(2):
+                result = self.change(action, approved)
+                self.assertEqual(result["installedReceiptSha256"], hashlib.sha256(active).hexdigest())
+                self.assertEqual(receipt.read_bytes(), active)
+
+    def test_unrelated_partial_archive_is_preserved(self):
+        self.install_previous()
+        plan = self.change("replace-plan")
+        root = Path(plan["archive"])
+        root.mkdir()
+        foreign = root / "foreign"
+        foreign.write_bytes(b"keep")
+        with self.assertRaisesRegex(RuntimeError, "DRIFT"):
+            self.change("replace", plan["planSha256"])
+        self.assertEqual(foreign.read_bytes(), b"keep")
+
+    def test_replace_rechecks_live_tree_under_lock(self):
+        path = self.install_previous()
+        plan = self.change("replace-plan")
+        for item in (path, self.ns["UNIT"], self.ns["DEST"] / "config.json", self.ns["DEST"] / "extra"):
+            with self.subTest(path=item):
+                raw = item.read_bytes() if item.exists() else None
+                item.write_bytes(b"drift")
+                with self.assertRaisesRegex(RuntimeError, "DRIFT"):
+                    self.change("replace", plan["planSha256"])
+                if raw is not None:
+                    item.write_bytes(raw)
+        self.assertFalse(Path(plan["archive"]).exists())
 
     def test_delivery_drift_denies_before_installation(self):
         target = self.ns["SOURCE"] / "tools/semantic_provider_r3/autostart.py"

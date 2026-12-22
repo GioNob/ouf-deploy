@@ -22,7 +22,7 @@
   "tools/semantic_provider_r3/lease_transition.py": "5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc",
   "tools/semantic_provider_r3/lease_transition_overlay.py": "ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9",
   "tools/semantic_provider_r3/lease_transition_runtime.py": "eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7",
-  "tools/semantic_provider_r3/operate.py": "ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba",
+  "tools/semantic_provider_r3/operate.py": "a571206b6988fc5f274eced65e30488cf5817513103d4796812f1a0f68dc5042",
   "tools/semantic_provider_r3/upgrade.py": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
   "tools/semantic_provider_routes/quota_b1.py": "544287e41857a0c727347cbbdfaad1c748bb957d57570e42d060406244f0ce6d",
   "tools/semantic_provider_routes/quota_migration.py": "b7b2168091d024d6a8e0682d62019e5a7694702c0b1c0c94d4d6439bdf5648fa",
