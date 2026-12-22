@@ -4,12 +4,12 @@
   "moduli": {
     "mcp": {
       "sorgente": "../../../wt-mcp-banco",
-      "rif": "3619a97",
+      "rif": "731d8c0",
       "intatto": true
     },
     "gateway": {
       "sorgente": "../../../wt-239",
-      "rif": "7e13d7f"
+      "rif": "b49dcc3"
     },
     "onboarding": {
       "sorgente": "../../../wt-128o",
