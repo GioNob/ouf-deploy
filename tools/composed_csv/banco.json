@@ -3,8 +3,9 @@
   "dati": "../../../_corsie/banco",
   "moduli": {
     "mcp": {
-      "sorgente": "../../../wt-165",
-      "rif": "368caed"
+      "sorgente": "../../../wt-mcp-banco",
+      "rif": "3619a97",
+      "intatto": true
     },
     "gateway": {
       "sorgente": "../../../wt-152",
