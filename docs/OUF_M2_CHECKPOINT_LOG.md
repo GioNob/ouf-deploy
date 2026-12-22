@@ -1733,3 +1733,82 @@ simulato ha rifiutato 194 troncamenti, 16.369 destinazioni illegali e
 24 variazioni di conteggi e lunghezze. Ha accettato tutte le 15 destinazioni
 valide del PTR nella fixture. Superati offline 65 test del seed e 75 del
 profilo, senza rete o VPS.
+
+## 14 dicembre 2026 · Task 91 · D-144
+
+Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).
+A2 osserva la vista V33 e vincola i digest locali del piano alle classi #88
+e ai materiali dei due lati. La fixture D-080 confronta la prova SQL e il
+calcolo con le osservazioni HTTP. Prove locali simulate. Restano qualifica
+hosted, transazione PostgreSQL reale, kit 46 e sito. Nessun effetto runtime.
+
+## 14 dicembre 2026 · Task 91 · Correzione della review D-144
+
+A2 trasferisce l'ENV intero e tutti i mount al calcolatore e confronta
+l'inspect prima dello START. Il gate confronta anche gli alberi montati
+attraverso la radice del processo. In A i pin distinguono le immagini e
+la proiezione su #88 deve coincidere. Aggiunte regressioni per profilo
+Spring, placeholder nell'argfile e deriva di una variabile arbitraria.
+Prove offline. D-080 hosted e verifica sul sito ancora da eseguire.
+
+## 14 dicembre 2026 · Task 91-b · ENV dopo USR1 e placeholder Spring
+
+La trap e il calcolatore condividono le assegnazioni di rilascio. Il piano
+verifica i riferimenti all'ENV anche nei default annidati e nelle sorgenti
+caricate da Spring sulle due immagini. Il gate ricontrolla gli input
+vincolati dal piano. D-080 aggiunge una prova di rifiuto sul profilo attivo
+e conserva il confronto col GET dello stesso CID e col digest storico di A.
+Verifiche locali soltanto. Restano la prova hosted e i nuovi pin del sito.
+
+## 14 dicembre 2026 · Task 91-c · Placeholder e SpEL
+
+Il controllo Python ammette gli YAML originali #85 e #88 con password e
+`spring.application.name` nel configtree e gli undici default del modello
+assenti dall'ENV. D-080 confronta la regola Python e Java sul profilo
+attivo, incluso il rifiuto di SpEL, e applica l'ammissione A2 agli ENV
+dei controlli. Verifica Java e Docker ancora da eseguire in CI hosted.
+
+## 15 dicembre 2026 · Task 91-d · Configurazione attiva e ordine ENV
+
+Il controllo Python ammette gli YAML originali #85 e #88 con la sola
+password nel configtree. D-080 verifica i medesimi casi con Boot.
+Il [run 88b](https://github.com/GioNob/ouf-deploy/actions/runs/49414332687)
+si è fermato al confronto ENV. La CLI Docker 29.5.3 locale ha inviato
+ordini diversi a parità di chiavi. La fixture usa la CREATE Engine per B
+e verifica la lista completa contro A2. Restano da provare in CI la
+compilazione Java e le transizioni con i CID reali.
+
+## 15 dicembre 2026 · Task 94 · Rotazione delle credenziali e D-144
+
+Verificato nel sorgente #88 il confine tra riferimenti di configurazione
+e credenziali usate durante le richieste. A2 vincola la politica v4
+ai pin dei materiali. Le prove locali coprono sostituzione atomica,
+calcolo simulato, deriva dei materiali e confronto con la vista del
+processo entrante. Restano il nuovo pin del kit e la prova sul sito.
+
+## 15 dicembre 2026 · Task 94 · Correzione della PR #354
+
+D-144 passa alla politica v5. La raccolta termina prima della classificazione
+di ogni mount. Le prove sintetiche riproducono gli alias, i mount sovrapposti
+sull'host, la sostituzione di un materiale in una directory mista e la
+pubblicazione atomica durante la scansione. A2 richiede due letture complete
+consecutive uguali, anche al gate. Dopo il merge rigenerare pin e ricevuta
+di calcolo e rifissare il kit. Nessuna operazione sul sito.
+
+## 15 dicembre 2026 · Task 94-b · Impronta dei materiali
+
+La v5 distingue gli URL remoti e i percorsi dell'immagine dai riferimenti
+ai mount. Un antenato vincola tutti i file dei mount sottostanti. Le prove
+locali coprono il lancio a sette mount e il temporaneo visibile per 200 ms
+al calcolo iniziale. Il [design](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
+riporta le attese per chiamante e il limite dei 700 ms condivisi del gate v27.
+Nessuna installazione o modifica delle scadenze.
+
+## 15 dicembre 2026 · Task 94-c · Conferma al gate
+
+Il gate usa la scadenza di ingress per rileggere i materiali e accetta
+subito la prima osservazione completa che conferma il pin. La coppia a
+250 ms resta per il calcolo iniziale. I test simulano il rinnovo fra
+150 e 350 ms, la scadenza e una sostituzione prima della validazione
+del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
+Il design precisa il limite della validazione sequenziale. Solo prove locali.

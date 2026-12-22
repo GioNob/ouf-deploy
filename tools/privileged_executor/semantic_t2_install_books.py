@@ -23,22 +23,15 @@ ROW_FIELDS = ("enabled", "remoteEnabled", "v2Enabled")
 ROW_KEYS = tuple("OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED"))
 ROW_DRIFT = "SEMANTIC_ROW_MODEL_DRIFT"
 V33 = "V33__discovery_frame.sql"
-DISCOVERY_READ = "ouf.semantic.discovery.operations.read"
 
 
 def drain_profile(value, check):
     check(type(value) is dict and value.keys() == {
-        "maxSeconds", "operationsTenant", "capability", "sourceHost", "targetHost",
-        "sourceDigest", "targetDigest", "v33Sha256", "v33Checksum"}
+        "maxSeconds", "sourceDigest", "targetDigest", "sourceMaterialsSha256",
+        "targetMaterialsSha256", "harnessSha256", "v33Sha256", "v33Checksum"}
         and type(value["maxSeconds"]) is int and 0 < value["maxSeconds"] < 2**31
         and type(value["v33Checksum"]) is int and -2**31 <= value["v33Checksum"] < 2**31
-        and value["capability"] == DISCOVERY_READ
-        and type(value["operationsTenant"]) is str
-        and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value["operationsTenant"])
-        and all(type(value[k]) is str and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", value[k])
-                for k in ("sourceHost", "targetHost"))
-        and all(type(value[k]) is str and re.fullmatch("[0-9a-f]{64}", value[k]) and value[k] != "0"*64
-                for k in ("sourceDigest", "targetDigest", "v33Sha256")), ROW_DRIFT)
+        and all(evidence_digest(value[k]) for k in value.keys() - {"maxSeconds", "v33Checksum"}), ROW_DRIFT)
 
 
 def predecessor_migrations(spec, drain, legacy, check):
@@ -101,7 +94,8 @@ def row_commitment(model, check):
     activate = model["roles"] == STEP_B
     drain = model.get("discoveryDrain")
     drain_profile(drain, check)
-    check((drain["sourceDigest"] != drain["targetDigest"]) == activate, ROW_DRIFT)
+    check((drain["sourceDigest"] != drain["targetDigest"]) == activate
+          and drain["sourceMaterialsSha256"] != drain["targetMaterialsSha256"], ROW_DRIFT)
     if activate:
         mirror_binding(model.get("ontopia"), check)
     hashes = ROW_HASHES | {"qualificationSha256"}
@@ -175,7 +169,7 @@ def channel_source(value, tree, mounts, check):
     return source
 
 
-def check_configtree(directory, check, prefix=""):
+def check_configtree(directory, check, prefix="", *, names=None):
     # Spring flattens subdirectories into dotted keys. Never open a configtree leaf.
     before = directory.lstat()
     check(stat.S_ISDIR(before.st_mode), ROW_DRIFT)
@@ -183,9 +177,11 @@ def check_configtree(directory, check, prefix=""):
         name = prefix + child.name
         info = child.lstat()
         if stat.S_ISDIR(info.st_mode):
-            check_configtree(child, check, name + ".")
+            check_configtree(child, check, name + ".", names=names)
         else:
             check(stat.S_ISREG(info.st_mode) and not competing_property(name), ROW_DRIFT)
+            if names is not None:
+                names.add(name)
     after = directory.lstat()
     check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns, ROW_DRIFT)
 
@@ -194,9 +190,11 @@ JAVA_SPACE = b" \t\r\n\f"
 JAVA_ESCAPES = dict(zip(b"nrtf", b"\n\r\t\f"))
 
 
-def check_java_arguments(data, check):
-    """Scan launcher tokens in place, retaining only the part before the first '='."""
+def check_java_arguments(data, check, *, inspect_property=None):
+    """Keep only keys for admission. D-144 also checks decoded -D values in memory."""
     check(data.find(b"\0") < 0, ROW_DRIFT)
+    if inspect_property is not None:
+        check(data.find(b"#{") < 0, ROW_DRIFT)
     pos = 0
     while pos < len(data):
         if data[pos] in JAVA_SPACE:
@@ -208,6 +206,7 @@ def check_java_arguments(data, check):
             continue
 
         name = bytearray()
+        decoded = bytearray()
         value = False
         quote = None
         while pos < len(data):
@@ -234,15 +233,21 @@ def check_java_arguments(data, check):
                         pos += 1
                     continue
                 char = JAVA_ESCAPES.get(char, char)
-            if char == ord("="):
+            if value:
+                if inspect_property is not None:
+                    decoded.append(char)
+            elif char == ord("="):
                 value = True
-            elif not value:
+            else:
                 name.append(char)
         check(re.fullmatch(rb"-D[A-Za-z0-9_.-]+", name), ROW_DRIFT)
-        check(not competing_property(name[2:].decode("ascii")), ROW_DRIFT)
+        key = name[2:].decode("ascii")
+        check(not competing_property(key), ROW_DRIFT)
+        if inspect_property is not None:
+            inspect_property(key, decoded.decode("utf-8", "surrogateescape"))
 
 
-def check_java_keys(path, check):
+def check_java_keys(path, check, *, inspect_property=None):
     before = path.lstat()
     # One launcher read buffer (4096 bytes): no token can straddle a refill.
     check(stat.S_ISREG(before.st_mode) and 0 < before.st_size < 4096, ROW_DRIFT)
@@ -250,7 +255,7 @@ def check_java_keys(path, check):
     try:
         check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
         with mmap.mmap(fd, before.st_size, access=mmap.ACCESS_READ) as data:
-            check_java_arguments(data, check)
+            check_java_arguments(data, check, inspect_property=inspect_property)
         after = path.lstat()
         check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
               and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, ROW_DRIFT)
@@ -712,7 +717,8 @@ def verify_a_retries(issuing, closed, closing, stage, plan, run, document, check
 def check_drain_chain(prior, model, check):
     a, b = prior["discoveryDrain"], model["discoveryDrain"]
     check(a["targetDigest"] == b["sourceDigest"]
-          and all(a[k] == b[k] for k in ("operationsTenant", "v33Sha256", "v33Checksum")), HISTORY)
+          and a["targetMaterialsSha256"] == b["sourceMaterialsSha256"]
+          and all(a[k] == b[k] for k in ("harnessSha256", "v33Sha256", "v33Checksum")), HISTORY)
 
 
 def verify_activation_source(site, authorization_hash, document, check):
@@ -784,7 +790,8 @@ def check_drain_observation(proof, role, model, site_hash, state, check):
     drain = model["discoveryDrain"]
     source = "source" if role == model["roles"]["forward"] else "target"
     check(type(proof) is dict and proof.keys() == {"role", "siteSha256", "state", "generation",
-          "configurationDigest", "urgent", "observedAtNs", "decision", "run"}
+          "localConfigurationDigest", "databaseConfigurationDigest", "materialsSha256", "deadlineUs",
+          "urgentEvent", "urgent", "observedAtNs", "decision", "run"}
           and type(proof["run"]) is str and re.fullmatch("[1-9][0-9]{0,20}", proof["run"])
           and proof["role"] == role and proof["siteSha256"] == site_hash
           and proof["state"] == state and type(proof["urgent"]) is bool
@@ -792,7 +799,17 @@ def check_drain_observation(proof, role, model, site_hash, state, check):
           and type(proof["generation"]) is int and 0 <= proof["generation"] < 2**63 - 1
           and type(proof["observedAtNs"]) is int and proof["observedAtNs"] > 0
           and evidence_digest(proof["decision"])
-          and proof["configurationDigest"] == drain[source + "Digest"], ROW_DRIFT)
+          and (evidence_digest(proof["urgentEvent"]) if proof["urgent"] else proof["urgentEvent"] is None)
+          and (proof["deadlineUs"] is None if state == "ACTIVE"
+               else type(proof["deadlineUs"]) is int and proof["deadlineUs"] > 0)
+          and proof["localConfigurationDigest"] == drain[source + "Digest"]
+          and proof["materialsSha256"] == drain[source + "MaterialsSha256"]
+          and (proof["databaseConfigurationDigest"] == drain[source + "Digest"]
+               or (role == STEP_A["forward"] and proof["databaseConfigurationDigest"] == "LEGACY")
+               # An unactivated forward may lend its original BEGIN to the return.
+               or (role == model["roles"]["return"] and state == "DRAINED" and not proof["urgent"]
+                   and proof["databaseConfigurationDigest"] in
+                   (drain["sourceDigest"], "LEGACY" if model["roles"] == STEP_A else drain["sourceDigest"]))), ROW_DRIFT)
 
 
 def row_prerequisites(role, *, preparing=False, installed=False, drained=False):

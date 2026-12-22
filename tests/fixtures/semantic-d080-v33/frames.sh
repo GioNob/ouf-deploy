@@ -191,11 +191,21 @@ urgent_return() {
     '{failure:$failure,stopProof:$proof,requestId:$job,callsBefore:$calls}' > "$trace/failure.json"
 }
 
+# Reuse A2's SELECT verbatim. Compare both independent reads with the fixture
+# oracle before activation, including the original BEGIN and the optional URGENT.
+sql_observation() {
+  sql "$drain_query" | jq -ce --argjson generation "$g" --argjson urgent "$failed" \
+    --argjson deadline "$deadline_us" --arg decision "ci-$role" --arg proof "$proof" --arg db "$source" '
+      select(.state == "DRAINED" and .generation == $generation and .urgent == $urgent
+         and .deadlineUs == $deadline and .databaseConfigurationDigest == $db
+         and .beginDecision == $decision and .urgentEvent == (if $urgent then $proof else null end))'
+}
+
 # V33 owns the lock, absolute deadline, producer fence, quiescence predicate and events.
 # The LEGACY generation has no HTTP endpoint of its own. Use #88 for both readings.
 transition() {
   local role="$1" g="$2" out="$3" incoming="$4" seconds="$D080_DRAIN_SECONDS"
-  local origin=candidate control_id
+  local origin=candidate control_id first_sql second_sql calculation
   if [[ "$role" == 46 ]]; then origin="$seed"; fi
   if [[ "$role" == 48 ]]; then origin=baseline; fi
   local failed=false initial first second target source cid deadline job before events proof=ordinary after=null
@@ -250,6 +260,7 @@ transition() {
   fi
   wait_frame DRAINED "$failed" "$first_limit"
   first="$observation"
+  first_sql="$(sql_observation)"
   first_us="$observed_us"
   quiet
   scenario freeze "$origin"
@@ -259,6 +270,11 @@ transition() {
   [[ "$control_id" != "$cid" ]]
   second="$(read_frame DRAINED "$failed")"
   second_us="$(pg_now)"
+  second_sql="$(sql_observation)"
+  [[ "$first_sql" == "$second_sql" ]]
+  calculation="$(cat "$tmp/$incoming.digest")"
+  jq -e --arg cid "$control_id" --argjson http "$second" '
+    .cid == $cid and .localConfigurationDigest == $http.configurationDigest' <<<"$calculation" >/dev/null
   if [[ "$failed" == false ]]; then (( second_us <= test_limit )); fi
   jq -e '.state == "DRAINED"' <<<"$second" >/dev/null
   quiet
@@ -287,12 +303,14 @@ transition() {
   events="$(sql "select jsonb_object_agg(action,decision_ref) from ouf_sem.discovery_frame_event where generation=$g")"
   if [[ "$failed" == true ]]; then after="$(calls)"; [[ "$after" == "$before" ]]; fi
   jq -n --argjson initial "$initial" --argjson first "$first" --argjson second "$second" \
+    --argjson firstSQL "$first_sql" --argjson secondSQL "$second_sql" --argjson calculation "$calculation" \
     --argjson deadline "$deadline" --argjson seconds "$seconds" --argjson events "$events" \
     --arg source "$source" --arg target "$target" --arg stopped "$cid" --arg control "$control_id" --argjson callsAfter "$after" \
     --argjson start "$before_us" --argjson finish "$after_us" --argjson deadlineUs "$deadline_us" \
     --argjson timeout "$test_timeout" --argjson firstUs "$first_us" --argjson secondUs "$second_us" \
     --argjson urgentTiming "$urgent_timing" --argjson freeze "$freeze" --argjson retry "$retry" --argjson pre "$pre" \
-    '{initial:$initial,first:$first,second:$second,deadline:$deadline,maxSeconds:$seconds,events:$events,
+    '{initial:$initial,first:$first,second:$second,firstSQL:$firstSQL,secondSQL:$secondSQL,
+      calculation:$calculation,deadline:$deadline,maxSeconds:$seconds,events:$events,
       timing:({beforeUs:$start,afterUs:$finish,deadlineUs:$deadlineUs,testTimeoutSeconds:$timeout,
         firstUs:$firstUs,secondUs:$secondUs} + $urgentTiming),freeze:$freeze,retry:$retry,preDrain:$pre,
       source:$source,target:$target,stopped:$stopped,control:$control,callsAfter:$callsAfter}' > "$trace/$role.json"
@@ -308,26 +326,85 @@ snapshot_frame_jobs() {
 }
 common=(-e OUF_SEM_REVIEW_BATCH_ENABLED=true -e OUF_SEM_DISCOVERY_SOURCE_POLICY=MIRROR_THEN_NATIONAL
         -e "OUF_SEM_DISCOVERY_RECOVERY_BUDGET=${D080_RECOVERY_BUDGET_SECONDS}s")
-off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false -e OUF_SEM_ROW_MODEL_ENABLED=false
-     -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false -e OUF_SEM_ROW_MODEL_V2_ENABLED=false)
+rows_off=(-e OUF_SEM_ROW_MODEL_ENABLED=false -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false
+          -e OUF_SEM_ROW_MODEL_V2_ENABLED=false)
+off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false "${rows_off[@]}")
 worker=(-e OUF_DISCOVERY_WORKER_ENABLED=true)
 off_frame=(-e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-off "${common[@]}" "${off[@]}")
 create_app "$previous" "$old_id" "${common[@]}" "${off[@]}" "${worker[@]}"
-create_app "$db-control" "$new_id" "${off_frame[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false
+# The digest controls use the A2 channels, including the mandatory file secret.
+mkdir "$tmp/tree"
+printf '%s' ci-only > "$tmp/tree/OUF_SEM_DB_PASSWORD"
+printf '%s\n' '-Djavax.net.ssl.trustStore=/fixture/trust.p12' \
+  '-Djavax.net.ssl.trustStorePassword=fixture-only' '-DD144_OPTION=fixture' '-Dd144.option=fixture' > "$tmp/control.args"
+control_channels=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic
+  -e SPRING_CONFIG_IMPORT=configtree:/run/tree/ -v "$tmp/tree:/run/tree:ro"
+  -e JDK_JAVA_OPTIONS=@/run/launch.args
+  -v "$tmp/fixture/application.properties:/app/application.properties:ro")
+printf '%s\n' 'ouf.semantic.discovery-worker.frame-id=${SITE_FRAME:${OTHER_FRAME:}}' > "$tmp/application-prod.properties"
+create_app "$db-control" "$new_id" "${common[@]}" "${off[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false \
+  -e SITE_FRAME=ci-88-off -e SPRING_PROFILES_ACTIVE=prod -v "$tmp/control.args:/run/launch.args:ro" \
+  -v "$tmp/application-prod.properties:/app/application-prod.properties:ro"
 create_app "$db-poller" "$new_id" "${off_frame[@]}" "${worker[@]}"
 seed=baseline
 if [[ "$step" == 88b ]]; then
   seed=seed
   source "$here/row-model.sh"
   create_app "$db-off" "$new_id" "${off_frame[@]}" "${worker[@]}"
-  create_app "$db-mirror" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
-    -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro" \
-    -e OUF_ONTOPIA_MIRROR_ENABLED=true -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror \
-    -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin"
+  # B projects the six switches from a real, stopped origin. Supply the
+  # remote callback bindings needed by the enabled model in the active profile.
+  cp "$tmp/control.args" "$tmp/mirror.args"
+  printf '%s\n' '-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}' >> "$tmp/mirror.args"
+  cat > "$tmp/application-mirror.properties" <<EOF
+ouf.semantic.row-model.remote.tenant=tenant-a
+ouf.semantic.row-model.remote.onboarding-client=onboarding-fixture
+ouf.semantic.row-model.remote.release-file=/switch/release
+ouf.semantic.row-model.remote.catalog-file=/switch/catalog
+ouf.semantic.row-model.remote.attest-uri=$callback/attest
+ouf.semantic.row-model.remote.invalidate-uri=$callback/catalog-changed
+ouf.semantic.row-model.remote.token-endpoint=$endpoint/token
+ouf.semantic.row-model.remote.client-id=semantic-ci
+ouf.semantic.row-model.remote.client-secret-file=/fixture/provider
+EOF
+  mirror_control=("${common[@]}" -e SITE_FRAME=ci-88-on -e SPRING_PROFILES_ACTIVE=mirror
+    -v "$tmp/mirror.args:/run/launch.args:ro"
+    -v "$tmp/application-mirror.properties:/app/application-mirror.properties:ro"
+    -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro"
+    -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin")
+  create_app "$db-mirror-origin" "$new_id" "${mirror_control[@]}" "${off[@]}"
+  # digest.py creates the mirror via the Engine, preserving the origin's ENV order.
   create_app "$candidate" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
     "${worker[@]}" "${row_args[@]}"
 else
   create_app "$candidate" "$new_id" "${off_frame[@]}" "${worker[@]}"
+fi
+
+# Compile only the harness, against the classes and libraries extracted by
+# images.py. Runtime classpath and build-info come from the original Boot JAR.
+mkdir "$tmp/digest"
+"$JAVA_HOME_21_X64/bin/javac" --release 21 -proc:none -parameters -g:none \
+  -cp "$tmp/new-sql/classes:$tmp/new-sql/lib/*" -d "$tmp/digest" "$D144_SOURCE"
+jar="$tmp/discovery-digest.jar"
+"$JAVA_HOME_21_X64/bin/jar" --create --no-manifest --date=2026-01-01T00:00:00Z \
+  --file "$jar" -C "$tmp/digest" .
+chmod 0644 "$jar"
+if [[ "$urgent" == true ]]; then
+  cmp "$jar" "$D144_JAR"
+else
+  cp "$jar" "$D144_JAR"
+fi
+digest_path="$D144_TOOLS/privileged_executor:$D144_TOOLS/semantic_application_cutover:$D144_TOOLS"
+digest_driver() { PYTHONPATH="$digest_path" python3 -B "$here/digest.py" "$@"; }
+drain_query="$(digest_driver sql "${database##* }")"
+# Hash the entire fixture, including root:10001 files, without changing permissions.
+digest_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+digest_frame() {
+  sudo -n env PYTHONPATH="$digest_path" \
+    python3 -B "$here/digest.py" "$digest_endpoint" "$@"
+}
+digest_frame "$db-control" "$new_id" "$jar" "$old_id" > "$tmp/$db-control.digest"
+if [[ "$step" == 88b ]]; then
+  digest_frame "$db-mirror" "$new_id" "$jar" "$db-mirror-origin" "$mirror_pin" > "$tmp/$db-mirror.digest"
 fi
 
 migrate "$tmp/old-sql" "$old_id"

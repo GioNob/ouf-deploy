@@ -18,9 +18,11 @@ ROOT, T2 = historical.ROOT, historical.T2
 AUTH = 'tools/semantic_provider_operation/authorization.py'
 
 
-DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
-             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+DRAIN = dict(maxSeconds=17, harnessSha256="7"*64, sourceMaterialsSha256="4"*64,
+             targetMaterialsSha256="5"*64, sourceDigest="a"*64, targetDigest="a"*64,
              v33Sha256="3"*64, v33Checksum=33)
+DRAIN_B = dict(DRAIN, sourceMaterialsSha256=DRAIN["targetMaterialsSha256"],
+               targetMaterialsSha256="6"*64, targetDigest="b"*64)
 
 
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
@@ -643,7 +645,7 @@ class AnyOrigin(unittest.TestCase):
         root = C.document(fields["settings"])["installRoot"]
         docs = T2.publication(root, auth, lambda name, _: issued["documents"]["versions/46/"+name], C.document)
         active = dict(peer, configurationSha256="9"*64)
-        second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
+        second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
                       after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))

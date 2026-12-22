@@ -123,6 +123,9 @@ jobs:
           for image in "${support[@]}"; do docker pull "$image"; done
           postgres_id="$(docker image inspect --format '{{.Id}}' "${support[0]}")"
           node_id="$(docker image inspect --format '{{.Id}}' "${support[1]}")"
+          export D144_SOURCE="$PWD/tools/semantic_discovery_digest/DiscoveryDigest.java"
+          export D144_TOOLS="$PWD/tools"
+          export D144_JAR="$RUNNER_TEMP/discovery-digest.jar"
           export D080_TRACE_DIR="$RUNNER_TEMP/semantic-d080-trace"
           mkdir "$D080_TRACE_DIR"
           export D080_SLOT_SQL="$PWD/${{ steps.profile.outputs.slot }}"
@@ -135,6 +138,17 @@ jobs:
           mkdir d080-evidence
           python3 -B -m tools.semantic_d080 receipt semantic-fixture/target "$D080_TRACE_DIR" \
             d080-evidence/semantic-t2-d080.json
+      - name: Verify isolated Java digest against the same Semantic HTTP observations
+        if: steps.profile.outputs.frames == 'true'
+        run: |
+          cp "$RUNNER_TEMP/discovery-digest.jar" d080-evidence/
+          pin="$(sha256sum d080-evidence/discovery-digest.jar | cut -d' ' -f1)"
+          jq -e --arg pin "$pin" --arg expected "52e4c639b60f0647e15aab7d0fab260274e8c872ac8d4462026ab776e04d68bd" '
+            .transitions["46"].calculation.localConfigurationDigest == $expected and
+            ([.transitions[], .urgent47.transitions[]?] | all(
+              .calculation.harnessSha256 == $pin and .calculation.cid == .control and
+              .calculation.localConfigurationDigest == .second.configurationDigest and
+              .firstSQL == .secondSQL))' d080-evidence/semantic-t2-d080.json
       - name: Sign the receipt with the hosted job identity
         id: receipt
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
