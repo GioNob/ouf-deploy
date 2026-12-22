@@ -33,6 +33,7 @@ class Flow:
         self.model_revision = None
         self.pending_read = None
         self.terms = False
+        self.terms_revision = None
         self.link_attempts, self.link_roots = set(), {}
         self.link_pages, self.link_offset = [], 0
         self.keys, self.cycles = {}, {}
@@ -518,7 +519,8 @@ class Flow:
         self.bind(card["reviewSnapshot"]["file"])
         self.report.record(*card["rowModel"]["result"].get("rules", []))
         details = inspect_card(card, self.raw, self.refs["assetId"], self.unit, self.station, challenge,
-                               self.reading, self.items, self.version, compact_local=self.proposal_action == "PROPOSE_LOCAL")
+                               self.reading, self.items, self.version, compact_local=self.proposal_action == "PROPOSE_LOCAL",
+                               terms_published=self.terms_revision == self.revision)
         require(details["catalogHash"] == self.catalog
                 and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
                 "revisione, catalogo o classe discordante dalla preparazione")
@@ -691,6 +693,7 @@ class Flow:
                 self.bind(human)
                 self.report.record(human)
                 self.gateway.approve_terms(human["reviewUrl"], deadline)
+                self.terms_revision = self.revision
             else:
                 self.human(human, deadline)
         elif "pollAfterSeconds" in step:

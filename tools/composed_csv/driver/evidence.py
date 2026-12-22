@@ -188,7 +188,8 @@ def challenge_expiry(progress, card=None, previous=None):
     return min(dates, default=None)
 
 
-def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *, compact_local=False):
+def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *,
+                 compact_local=False, terms_published=False):
     data = station["data"]
     model, progress = card["rowModel"], card["progress"]
     version = card["lockVersion"]
@@ -254,11 +255,16 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                     and leaf["dataAccessLabel"] == "RESTRICTED" and any(field in key for key in keys),
                     "chiave locale discordante o non riservata")
         else:
+            # La pagina TABLE_DRAFT precede la pubblicazione TERMS. MCP conserva
+            # il termRef del candidato nel percorso rivalutato (CSVTerms.path).
+            iri = (disp.get("publicationRef") or {}).get("semanticId")
+            if terms_published and disp.get("kind") == "CANDIDATE" and not disp.get("publicationRef"):
+                iri = (disp.get("preferred") or {}).get("termRef")
             if spec.get("node") and spec["node"] not in ("record", "dataset"):
                 require(leaf["target"].get("node") == spec["node"], "oggetto collegato discordante")
-                if not disp.get("publicationRef"):
+                if not iri:
                     raise NoFitBlocked(f"Proprietà collegata di {field} non verificabile nella bozza MCP")
-            require(leaf["action"] == "INCLUDE" and leaf["target"]["propertyIri"] == disp["publicationRef"]["semanticId"]
+            require(isinstance(iri, str) and iri and leaf["action"] == "INCLUDE" and leaf["target"].get("propertyIri") == iri
                     and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),
                     "proprietà o ruolo discordante")
     require(not compact_local or confirmed, "chiave locale assente")

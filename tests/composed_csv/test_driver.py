@@ -328,6 +328,26 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn(TRAP.encode(), self.view.getvalue())
         return steps
 
+    def test_review_candidate_after_terms(self):
+        review = Flow.review
+        for revision, iri, valid in ((1, "urn:fixture:f0", True), (2, "urn:fixture:f0", False),
+                                     (1, "urn:other", False)):
+            with self.subTest(revision=revision, iri=iri):
+                self.load("A")
+
+                def retained_page(flow, challenge, deadline):
+                    if flow.revision == 1:
+                        flow.terms_revision = revision
+                        flow.items[0]["disposition"] = dict(kind="CANDIDATE", preferred=dict(termRef=iri))
+                    return review(flow, challenge, deadline)
+
+                with patch.object(Flow, "review", retained_page):
+                    first = self.drive()[0]
+                if valid:
+                    self.assertEqual(first["outcome"], "PASS", first["firstDivergence"])
+                else:
+                    self.assertEqual(first["firstDivergence"]["reason"], "proprietà o ruolo discordante")
+
     def test_roundtrip(self):
         for case in ("A", "B", "C", "B-lotto-bom", "A-semi", "A-comma", "A-semi-bom", "A-comma-bom"):
             with self.subTest(case=case):
