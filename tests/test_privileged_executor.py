@@ -44,6 +44,32 @@ STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
 
 
+@contextmanager
+def preparation_book(f, sequence, operation, mode):
+    """Run the T2 prepare command against the offline A2 origin and native readers."""
+    book = f.book
+    C, I, command = (book[k] for k in ("C", "I", "command"))
+    site = f.cfg["semanticT2Base"]["releases"][str(sequence)]["site"]
+    args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=sequence,
+                           operation=operation, mode=mode)
+    reader = Mock(hashes={})
+    reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
+    reader.bound.return_value = b"fixture"
+    native = Mock()
+    native.custody.return_value = (b"wrapper", None)
+    base = store.read(f.root / f"authorization/{sequence}.json")
+    base.update(acceptanceSha256=C.sha(b"fixture"), lease=dict(ownerConfigurationSha256=C.sha(b"fixture")))
+    with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
+          patch.object(I, "output_directory", return_value=f.root), patch.object(I.V, "private_directory"),
+          patch.object(I.V, "absolute", side_effect=Path), patch.object(I, "write_once") as publish,
+          patch.object(C.A, "validate", return_value=base),
+          patch.object(book["T2"], "origin_pair", return_value=(sequence + 1, sequence + 2)),
+          patch.object(book["T2"], "publication"), patch.object(book["T2"], "check_row_frame"),
+          patch.dict(command.__globals__, ROOT=f.root / "delivery", require_head=Mock(), observed_peer=Mock(),
+                     release_commands=Mock(return_value=({"image": f.model["sourceImage"]}, {})))):
+        yield command, args, publish
+
+
 def row_files(patches):
     """Supply POSIX ownership on Windows, preserving actual file identity, size and links."""
     metadata = {}
@@ -3009,30 +3035,12 @@ class RoundTrip(unittest.TestCase):
 
     def test_d146_prepare_refuses_another_delivery_before_publication(self):
         def exercise(f):
-            book = f.book
-            C, I, command = (book[k] for k in ("C", "I", "command"))
-            site = f.cfg["semanticT2Base"]["releases"]["46"]["site"]
-            args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=46,
-                                   operation="prepare", mode="plan")
+            C = f.book["C"]
             prepared = f.root / "origin.json"
             prepared.unlink()
             other = f.root / "other"
             self.assertNotEqual(row_delivery(other, b"\n# other\n"), f.model["programs"]["manifestSha256"])
-            reader = Mock(hashes={})
-            reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
-            reader.bound.return_value = b"fixture"
-            native = Mock()
-            native.custody.return_value = (b"wrapper", None)
-            base = store.read(f.root / "authorization/46.json")
-            base.update(acceptanceSha256=C.sha(b"fixture"), lease=dict(ownerConfigurationSha256=C.sha(b"fixture")))
-            with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
-                  patch.object(I, "output_directory", return_value=f.root), patch.object(I.V, "private_directory"),
-                  patch.object(I.V, "absolute", side_effect=Path), patch.object(I, "write_once") as publish,
-                  patch.object(C.A, "validate", return_value=base),
-                  patch.object(book["T2"], "origin_pair", return_value=(47, 48)),
-                  patch.object(book["T2"], "publication"), patch.object(book["T2"], "check_row_frame"),
-                  patch.dict(command.__globals__, ROOT=other, require_head=Mock(), observed_peer=Mock(),
-                             release_commands=Mock(return_value=({"image": f.model["sourceImage"]}, {})))):
+            with preparation_book(f, 46, "prepare", "plan") as (command, args, publish):
                 for case in ("another", "replaced", "extra", "valid"):
                     root = f.root / "delivery"
                     entry = root / "scripts/semantic-t2-r3-book.py"

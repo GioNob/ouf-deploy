@@ -721,6 +721,17 @@ def vacant_pair(chain, n, check):
     }, HISTORY)
 
 
+def attempt_files(directory, *, effects_only=False):
+    """Common journal inventory for retirement and dispatch recovery."""
+    for path in directory.iterdir():
+        if path.suffix in (".claim", ".receipt", ".failure"):
+            yield path
+        elif not effects_only and (path.suffix == ".review"
+                                   or path.name in {"approvals", "plan", "stage", "result", "start.reconciliation"}
+                                   or path.name.startswith(("book-", "quota-"))):
+            yield path
+
+
 def unused_start(state, previous, current, n, check, safe):
     """Both T2 owners and the A2 journal must agree with the vacant chain."""
     for site in (previous, current):
@@ -734,7 +745,7 @@ def unused_start(state, previous, current, n, check, safe):
         if not run.name.isdecimal():
             continue
         safe(run)
-        files = {path.name for path in run.iterdir()}
+        files = {path.name for path in attempt_files(run)}
 
         def document(name):
             return json.loads(private_file(run / name, check, safe), object_pairs_hook=unique)
@@ -742,18 +753,41 @@ def unused_start(state, previous, current, n, check, safe):
         def historical(version):
             check(type(version) is int and 0 < version <= n, OCCUPIED)
 
+        # Other mandates share the numeric run namespace. A gateway run
+        # can only explain its own prefixed entries, never a stray A2 claim.
+        if ("gateway.plan.review" in files
+                and all(name == "approvals" or name.startswith("gateway.") for name in files)
+                and document("gateway.plan.review")["request"].get("operation") == "gateway-release"):
+            continue
+        plan = document("plan") if "plan" in files else {}
+        review = document("plan.review")["request"] if "plan.review" in files else {}
+        if ("sequence" not in plan and review.get("operation") and "direction" not in review
+                and not any(attempt_files(run, effects_only=True))
+                and not any(name.startswith(("book-", "quota-")) for name in files)):
+            continue
+        check("plan" in files, OCCUPIED)
+        # Recovery plans refer to an existing head instead of issuing a
+        # sequence. Never infer that a forward or return is such a recovery.
+        direction = review.get("direction")
+        if direction == "compensate":
+            historical(plan.get("scope", {}).get("head"))
+        if "head" in plan or direction == "retry-probe":
+            historical(plan.get("head"))
+        if "sequence" in plan or direction not in ("compensate", "retry-probe"):
+            historical(plan.get("sequence"))
+        if "apply.review" in files:
+            check(document("apply.review")["request"].get("digest") == digest(plan), OCCUPIED)
         for name in files:
             if name.startswith("book-"):
                 historical(document(name).get("version"))
+            if name.startswith("quota-"):
+                checkpoint = re.fullmatch(r"quota-([1-9][0-9]*)-.+", name)
+                check(checkpoint, OCCUPIED)
+                historical(int(checkpoint[1]))
         if "stage" in files:
             issue = document("stage").get("issue")
             if issue:
                 historical(issue["payload"].get("sequence"))
-        effects = {op + suffix for op in ("issue", "upgrade", "start", "start-retry", "reconcile-upgrade")
-                   for suffix in (".claim", ".receipt")}
-        if files & effects:
-            check("plan" in files, OCCUPIED)
-            historical(document("plan").get("sequence"))
         if "start.claim" in files:
             historical(document("start.claim")["plan"]["observation"]["authorization"].get("sequence"))
         if "start.receipt" in files:

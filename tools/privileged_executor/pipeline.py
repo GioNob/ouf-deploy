@@ -14,7 +14,7 @@ from runbooks import Books, SUCCESS, quota_preflight, quota_readback, origin_pre
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import (ROW_SITE, ROW_DRIFT, STEP_B, V33, predecessor_migrations,
+from semantic_t2_install_books import (ROW_SITE, ROW_DRIFT, STEP_B, V33, attempt_files, predecessor_migrations,
                                        check_image_side, ci_inventory, row_candidate, row_environment, row_origin, sql_rows)
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
@@ -3171,8 +3171,8 @@ def stop_dispatch_unattempted(directory, plan):
 
 
 def dispatch_effect_files(directory, *, allowed):
-    return any(path.name not in allowed and path.suffix in (".claim", ".receipt", ".failure")
-               for path in directory.iterdir())
+    return any(path.name not in allowed
+               for path in attempt_files(directory, effects_only=True))
 
 
 def stop_admission_evidence(directory, plan):

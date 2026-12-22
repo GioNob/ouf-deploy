@@ -292,49 +292,101 @@ def stage(root, payload, raw_cfg):
         write(target, payload[name], 0o600)
     write(root / 'config.json', raw_cfg, 0o600)
 
+def staging_state(root, files):
+    # A crash can leave directories and an exact prefix of the next file.
+    # Never adopt an unrelated tree, truncate a partial or repair a receipt
+    # whose preceding files are no longer complete.
+    if not os.path.lexists(root):
+        return 'ABSENT'
+    directories = {root}
+    for path in files:
+        while path.parent != root:
+            directories.add(path.parent)
+            path = path.parent
+    drift = 'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT'
+    for folder in directories:
+        if os.path.lexists(folder):
+            custody(folder, directory=True)
+            require(all(p in directories or p in files for p in folder.iterdir()), drift)
+    complete = True
+    for path, expected in files.items():
+        if not os.path.lexists(path):
+            complete = False
+            continue
+        custody(path)
+        require(complete and path.stat().st_size <= len(expected), drift)
+        raw = path.read_bytes()
+        require(expected.startswith(raw), drift)
+        complete = raw == expected
+    return 'STAGED' if complete else 'STAGING'
+
+def finish_staging(root, files):
+    root.mkdir(mode=0o700, exist_ok=True)
+    for path, raw in files.items():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not os.path.lexists(path):
+            write(path, raw, 0o600)
+        else:
+            custody(path)
+            with open(path, 'ab', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as stream:
+                stream.write(raw[stream.tell():])
+                stream.flush()
+                os.fsync(stream.fileno())
+
 def change(plan, payload, raw_cfg):
     enabled(plan['configuration'])
     cfg_hash = sha(raw_cfg)
     current, report = snapshot(DEST, cfg_hash)
     new = {str(DEST / 'source' / name): digest for name, digest in MANIFEST.items()}
     new.update({str(DEST / 'config.json'): cfg_hash, str(UNIT): UNIT_SHA})
-    rollback = MODE.startswith('rollback')
-    previous = report.get('previousReceiptSha256') if rollback else current
+    active = report['installedSha256'] == new
+    previous = report.get('previousReceiptSha256') if active else current
     require(isinstance(previous, str) and re.fullmatch('[0-9a-f]{64}', previous),
             'R3_AUTOSTART_INSTALL_PREVIOUS_REQUIRED')
     archive = DEST.with_name(DEST.name + '.retained-' + previous)
-    if rollback:
-        require(report['installedSha256'] == new and snapshot(archive, cfg_hash)[0] == previous,
-                'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT')
-    else:
-        require(report['installedSha256'] != new and not os.path.lexists(archive),
-                'R3_AUTOSTART_INSTALL_ALREADY_PRESENT')
-    plan.update(operation='rollback' if rollback else 'replace', archive=str(archive),
-                currentReceiptSha256=current, previousReceiptSha256=previous,
-                destinationsAbsent=False, daemonReload=False, enable=False)
+    # Both approvals describe the same ordered pair, independent of which
+    # directory currently occupies ExecStart. Only their direction differs.
+    plan.update(operation='replace', archive=str(archive), currentReceiptSha256=previous,
+                previousReceiptSha256=previous, destinationsAbsent=False, daemonReload=False, enable=False)
     digest = sha(canonical(plan))
+    raw = canonical(dict(schema=plan['schema'], status='R3_AUTOSTART_INSTALLED_ENABLED',
+                         planSha256=digest, previousReceiptSha256=previous,
+                         installedSha256=new, providerStarted=False))
+    replacement = sha(raw)
+    files = {archive / 'source' / name: payload[name] for name in sorted(MANIFEST)}
+    files[archive / 'config.json'] = raw_cfg
+    files[archive / 'installation-result.json'] = raw
+    drift = 'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT'
+    if active:
+        require(current == replacement and snapshot(archive, cfg_hash)[0] == previous, drift)
+        state = 'REPLACED'
+    else:
+        state = staging_state(archive, files)
+        if state == 'STAGED':
+            require(snapshot(archive, cfg_hash)[0] == replacement, drift)
+    rollback = MODE.startswith('rollback')
+    if rollback:
+        require(state in ('REPLACED', 'STAGED'), 'R3_AUTOSTART_INSTALL_PREVIOUS_REQUIRED')
+        plan.update(operation='rollback', currentReceiptSha256=replacement)
+        digest = sha(canonical(plan))
     if MODE.endswith('-plan'):
-        print(canonical({**plan, 'status': 'PLAN_READY', 'planSha256': digest}).decode())
+        print(canonical({**plan, 'status': 'PLAN_READY', 'state': state, 'planSha256': digest}).decode())
         return
     require(REQUESTED == digest, 'R3_AUTOSTART_INSTALL_PLAN_CHANGED')
-    target = previous
-    if not rollback:
-        stage(archive, payload, raw_cfg)
-        raw = canonical(dict(schema=plan['schema'], status='R3_AUTOSTART_INSTALLED_ENABLED',
-                             planSha256=digest, previousReceiptSha256=previous,
-                             installedSha256=new, providerStarted=False))
-        write(archive / 'installation-result.json', raw, 0o600)
-        target = sha(raw)
+    target, retained = (previous, replacement) if rollback else (replacement, previous)
+    if current != target:
+        if state in ('ABSENT', 'STAGING'):
+            finish_staging(archive, files)
+        require(snapshot(archive, cfg_hash)[0] == target and snapshot(DEST, cfg_hash)[0] == retained, drift)
         for directory, _, _ in os.walk(archive, topdown=False):
             sync_dir(directory)
         sync_dir(archive.parent)
-    require(snapshot(archive, cfg_hash)[0] == target and snapshot(DEST, cfg_hash)[0] == current,
-            'R3_AUTOSTART_INSTALL_ARCHIVE_DRIFT')
-    exchange(DEST, archive)
-    require(snapshot(DEST, cfg_hash)[0] == target and snapshot(archive, cfg_hash)[0] == current,
+        exchange(DEST, archive)
+    sync_dir(DEST.parent)
+    require(snapshot(DEST, cfg_hash)[0] == target and snapshot(archive, cfg_hash)[0] == retained,
             'R3_AUTOSTART_INSTALL_EXCHANGE_DRIFT')
     print(canonical(dict(status='R3_AUTOSTART_RESTORED' if rollback else 'R3_AUTOSTART_REPLACED',
-                         planSha256=digest, installedReceiptSha256=target, retainedReceiptSha256=current,
+                         planSha256=digest, installedReceiptSha256=target, retainedReceiptSha256=retained,
                          providerStarted=False)).decode())
 
 def install():

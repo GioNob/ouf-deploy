@@ -103,6 +103,13 @@ Con boot g3 legato alla testa occorre la procedura di rebind.
 ### Dipendenza obbligatoria di start e autostart
 
 Il pin sorgente `$DEPLOY` è `1f1869b630e8b12078e0802da6ba439394245be5`.
+Prima della consegna della correzione 236 verificare che il pin includa
+il driver aggiornato e il lettore della testa autenticata. Il precedente
+pin di #372 non li contiene. Usare lo SHA integrale del commit della
+correzione per aggiornare questo riferimento e rigenerare i due avvii,
+poi ripartire dal passo 1 del §4. Non usare il commit successivo degli
+artefatti come pin dei propri sorgenti.
+
 Il generatore `scripts/gen_r3_runbook_delivery.py` legge i blob LF di
 quel commit. Dall’output di `render` si pubblicano solo `r3-operate.sh`
 e `r3-autostart-install.sh`, quest’ultimo con il protocollo di sostituzione
@@ -111,7 +118,7 @@ Distinguere il commit dei sorgenti, quello contenente i libri revisionati
 (`$BOOKS_COMMIT`) e il commit di installazione A2 su main protetto.
 
 La [comparazione del merge di prova di #372](https://github.com/GioNob/ouf-deploy/compare/1f1869b630e8b12078e0802da6ba439394245be5...9b4a7d74e63187d7f1c1d95631ccb306b39d8dd1)
-ha come antenato comune il pin stesso, un commit avanti e zero indietro.
+riguarda soltanto il precedente pin di #372.
 Alla verifica del 22 dicembre la PR è aperta. Un merge che conserva la
 testa come genitore ne mantiene la raggiungibilità anche dopo la rimozione
 del ramo. Dopo l’unione eseguire su una copia completa aggiornata
@@ -122,7 +129,9 @@ fallisce sospendere la consegna e sottoporre i nuovi pin a review.
 Per B con `quotaPair`, `artifacts.json` assegna lo stesso operate alle
 due partenze. Il compositore e l’installer verificano il ritiro, il
 completamento di A, la testa firmata, gli slot liberi, le due custodie
-T2 e i registri A2. Anche un claim senza esito blocca il cambio. Il
+T2 e i registri A2. Bastano il piano della nuova sequenza, una review
+di apply senza piano verificabile, un claim o una ricevuta, anche prima
+della pubblicazione del puntatore. Il
 profilo e il piano di installazione conservano in `retiredPins` i tre
 vecchi pin issue, upgrade e start della 47. Stop e probe della 47
 rimangono invariati. La reinstallazione verifica la storia già acquisita.
@@ -141,8 +150,16 @@ unit e abilitazione senza avviare servizi. Conservare il rapporto e
 la directory indicata da `archive`. Per annullare, finché la 46 è ancora
 attiva e compatibile, usare `rollback-plan` e `rollback <planSha256>`
 con un nuovo digest approvato. Restano entrambe le ricevute originali.
-In caso di interruzione identificare la directory attiva dai due digest
-delle ricevute. Conservare ogni parziale e riconciliare prima di procedere.
+Dopo un’interruzione ripetere lo stesso comando con il digest approvato.
+`ABSENT` e `STAGING` consentono di completare il solo prefisso identico.
+`STAGED` identifica la nuova consegna in archivio, anche dopo il ritorno.
+`REPLACED` la identifica attiva. A scambio già avvenuto si verificano
+entrambi gli alberi senza scambiarli di nuovo. Per una nuova sostituzione
+dopo il ritorno ripartire da `replace-plan`. Conservare ogni discordanza.
+Il driver autentica la testa installata e verifica i CID e le impronte
+di ciascuna ricevuta contro la catena. Esclude regressioni delle epoche
+per lo stesso CID. Per decidere l’avvio usa le sole ricevute della testa
+corrente e richiede il wrapper del relativo claim anche al ritorno.
 Non ripristinare il vecchio avvio su una testa che richiede la nuova regola.
 
 Prima del drain e di nuovo prima del fermo A2 confronta gli SHA-256
@@ -243,16 +260,18 @@ fermo. Le durate sotto non determinano i timeout né autorizzano un run.
 
 | Passo | Esecutore e risultato da verificare | Approvazione umana | Stima | Ritorno |
 |---|---|---|---|---|
-| 1. Sorgenti e libri | Maintainer Deploy verifica l’ascendenza del §3, esegue il §2, controlla il diff della coppia, dei quattro libri T2 e dei due artefatti di avvio. Ripete il §2 con lo stesso `$DEPLOY`, nuovo output e `--artifact-commit "$BOOKS_COMMIT"` per ottenere `artifacts.json`. | Reviewer conferma provenienza, inventari, pin e manifest. | 20–40 min | Scartare la proposta, conservare le consegne emesse. |
-| 2. Prova D-080 | Operatore CI esegue `semantic-t2-d080.yml` sulla ref revisionata con `dispatch.json` e verifica le evidenze sotto. | Owner conferma immagine, coda V34–38 e rientro qualificato. | 20–45 min | Sospendere il trasporto, mantenere la 46. |
-| 3. Trasporto | Operatore reinstalla A2 dopo ogni merge su main e rilegge il profilo. Esegue `semantic-release-artifact-transport.yml` su main protetto al primo tentativo. Verifica ZIP in inbox e ricevuta contro i pin. | Reviewer autorizza quel run, artefatto e inventario. | 10–20 min | Isolare l’artefatto senza attivarlo. |
-| 4. Kit privato | Operatore conferma OPERATE 46, lease, assenza di run pendenti, ritorno e slot liberi. Prepara materiali, indici e rapporti del §3. Esegue i blocchi 4–11 in ordine. | Owner verifica le due immagini, i calcolatori, la qualificazione, i limiti e le finestre con recupero. Review per ultima. | 45–90 min | Conservare i parziali, restare su 46. |
-| 5. Autostart | Operatore esegue la procedura del §3, verifica unit, albero e ricevuta attivi. | Reviewer approva il digest del piano e la conservazione del precedente. | 5–15 min | Se sostituito, approvare il piano di rollback sulla 46. Per prima installazione sospendere il cambio e conservare la ricevuta. |
-| 6. Libri A2 | Operatore compone il profilo come sotto. A2 ricalcola il piano sotto lock, installa e rilegge entrambi gli start. Operatore esegue `46 prepare plan` per la 47 e attende `SEMANTIC_T2_ORIGIN_PREPARED`. | Owner approva sul digest il ritiro del ritorno 47 verso #85, i tre pin dismessi e la nuova riserva 47/48. | 10–20 min | Prima dell’apply lasciare la riserva. Dopo l’apply tenere la 46 e il ritiro registrato. |
-| 7. Piano a caldo | Operatore apre il run forward indicato sotto. A2 verifica entrambi gli avvii, indice, ascendenza, lease e margine D-107 prima del drain. | Reviewer confronta intent, digest, piano e tempo residuo. | 5–10 min | Negare apply e mantenere il servizio acceso. |
-| 8. Andata | A2 ricontrolla attorno al drain, ferma, completa i materiali e la migrazione, emette, pubblica, rilegge e apre la 47. Operatore verifica 111, V38, lease, worker, catalogo, callback, search e fetch. | Reviewer approva separatamente apply, migrate e sign sui rispettivi digest. | 15–30 min | Prima della firma rientrare sulla 46 secondo §3. Dopo la firma passare al passo 10. |
-| 9. Riavvio | Operatore verifica la ricevuta di attivazione, il rebind g3 se necessario e il riavvio a D-107 chiusa. Controlla coorte e probe. | Owner autorizza la prova di reboot e valuta l’esito. | 10–20 min | In caso di discordanza conservare i riscontri, riconciliare e seguire il §3. |
-| 10. Rientro | Operatore apre un nuovo run return. A2 ripristina i CID originari, #88, 000, acceptance e rotte di origine sulla 48. Verificare OPERATE, V38 e probe. | Owner approva il rientro e il reviewer le fasi richieste dal nuovo piano. | 15–30 min | Riprendere la stessa direzione secondo §3 fino a OPERATE 48. Conservare V38. |
+| 1. Sorgenti e libri | Maintainer Deploy verifica l’ascendenza del §3, esegue il comando del §2 e confronta la coppia, i quattro libri T2 e i due artefatti di avvio con le revisioni attese. | Reviewer conferma provenienza, inventari, pin e manifest. | 20–40 min | Scartare la proposta e conservare le consegne emesse. |
+| 2. Pubblicazione | Maintainer pubblica insieme `$OUT/books/r3-issue-v47.sh` → `ops/vps/r3-issue-v47.sh`, `$OUT/books/r3-upgrade-v47.sh` → `ops/vps/r3-upgrade-v47.sh`, `$OUT/books/r3-issue-v48.sh` → `ops/vps/r3-issue-v48.sh`, `$OUT/books/r3-upgrade-v48.sh` → `ops/vps/r3-upgrade-v48.sh` e `$OUT/pair.json` → `config/semantic-d080/pair.json`. Fissa `$BOOKS_COMMIT` allo SHA integrale del commit pubblicato che contiene anche i due avvii del §3. | Reviewer verifica i cinque blob e l’invarianza delle consegne 42–46. | 10–20 min | Sospendere la consegna e conservare la revisione precedente. |
+| 3. Verifica libri | Maintainer usa una directory nuova e gli stessi input. Esegue `python3 -B -m tools.semantic_pair --spec "$CI/spec.json" --ci "$CI" --origin 46 --deploy-commit "$DEPLOY" --output "$SEALED" --artifact-commit "$BOOKS_COMMIT"`. Usa gli output verificati in `$SEALED`, incluso `artifacts.json`, per i passi successivi. | Reviewer confronta i pin e le otto associazioni con il commit pubblicato. | 5–10 min | Fermarsi su qualsiasi discordanza. |
+| 4. Prova D-080 | Operatore CI esegue `semantic-t2-d080.yml` sulla ref revisionata con `dispatch.json` e verifica le evidenze sotto. | Owner conferma immagine, coda V34–38 e rientro qualificato. | 20–45 min | Sospendere il trasporto, mantenere la 46. |
+| 5. Trasporto | Operatore reinstalla A2 dopo ogni merge su main e rilegge il profilo. Esegue `semantic-release-artifact-transport.yml` su main protetto al primo tentativo. Verifica ZIP in inbox e ricevuta contro i pin. | Reviewer autorizza quel run, artefatto e inventario. | 10–20 min | Isolare l’artefatto senza attivarlo. |
+| 6. Kit privato | Operatore conferma OPERATE 46, lease, assenza di run pendenti, ritorno e slot liberi. Prepara materiali, indici e rapporti del §3. Esegue i blocchi 4–11 in ordine. | Owner verifica le due immagini, i calcolatori, la qualificazione, i limiti e le finestre con recupero. Review per ultima. | 45–90 min | Conservare i parziali, restare su 46. |
+| 7. Autostart | Operatore esegue la procedura del §3, verifica unit, albero e ricevuta attivi. | Reviewer approva il digest del piano e la conservazione del precedente. | 5–15 min | Se sostituito, approvare il piano di rollback sulla 46. Per prima installazione sospendere il cambio e conservare la ricevuta. |
+| 8. Libri A2 | Operatore compone il profilo come sotto. A2 ricalcola il piano sotto lock, installa e rilegge entrambi gli start. Operatore esegue `46 prepare plan` per la 47 e attende `SEMANTIC_T2_ORIGIN_PREPARED`. | Owner approva sul digest il ritiro del ritorno 47 verso #85, i tre pin dismessi e la nuova riserva 47/48. | 10–20 min | Prima dell’apply lasciare la riserva. Dopo l’apply tenere la 46 e il ritiro registrato. |
+| 9. Piano a caldo | Operatore apre il run forward indicato sotto. A2 verifica entrambi gli avvii, indice, ascendenza, lease e margine D-107 prima del drain. | Reviewer confronta intent, digest, piano e tempo residuo. | 5–10 min | Negare apply e mantenere il servizio acceso. |
+| 10. Andata | A2 ricontrolla attorno al drain, ferma, completa i materiali e la migrazione, emette, pubblica, rilegge e apre la 47. Operatore verifica 111, V38, lease, worker, catalogo, callback, search e fetch. | Reviewer approva separatamente apply, migrate e sign sui rispettivi digest. | 15–30 min | Prima della firma rientrare sulla 46 secondo §3. Dopo la firma passare al passo 12. |
+| 11. Riavvio | Operatore verifica la ricevuta di attivazione, il rebind g3 se necessario e il riavvio a D-107 chiusa. Controlla coorte e probe. | Owner autorizza la prova di reboot e valuta l’esito. | 10–20 min | In caso di discordanza conservare i riscontri, riconciliare e seguire il §3. |
+| 12. Rientro | Operatore apre un nuovo run return. A2 ripristina i CID originari, #88, 000, acceptance e rotte di origine sulla 48. Verificare OPERATE, V38, probe e riavvio della 48 a finestra D-107 chiusa. | Owner approva il rientro e il reviewer le fasi richieste dal nuovo piano. | 15–30 min | Riprendere la stessa direzione secondo §3 fino a OPERATE 48. Conservare V38. |
 
 **Parametri vincolanti**
 
@@ -269,7 +288,7 @@ fermo. Le durate sotto non determinano i timeout né autorizzano un run.
   [vincoli di qualification.json](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine).
   Usare `pin-semantic-t2-a2.py` dalla revisione aggiornata con ricevuta
   installata, relativo hash e profilo, commit Deploy di installazione,
-  `--origin 46`, `--artifacts` del passo 1, `--release-books` con
+  `--origin 46`, `--artifacts` del passo 3, `--release-books` con
   `quotaPair` e `--retire-return`. Tenere separata la decisione CSV.
 - Per entrambi i run usare `semantic-a2-cutover.yml` sulla ref protetta,
   primo tentativo, `release=next`, `queue=empty`, `worker_proof=false`,

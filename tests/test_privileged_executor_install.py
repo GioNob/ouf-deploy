@@ -832,9 +832,44 @@ class Bootstrap(unittest.TestCase):
         if "quotaPair" in bindings:
             self.assertEqual(delta["retiredPins"]["start-47"], installed["runbooks"]["start-47"])
             self.assertEqual(desired["runbooks"]["start-47"], desired["runbooks"]["start-48"])
+            pending = state / "301"
+            pending.mkdir()
+            def denied():
+                with self.assertRaisesRegex(pin["Held"], "OCCUPIED"):
+                    select()
+                with self.assertRaisesRegex(ValueError, "OCCUPIED"):
+                    self.inst.inspect(self.path)
+            with self.subTest(orphan="empty run"):
+                denied()
+            bind(pending / "gateway.plan.review", dict(request=dict(operation="gateway-release")))
+            bind(pending / "gateway.apply.0.receipt", {})
+            self.assertEqual(select(), desired)
+            bind(pending / "discovery-begin.claim", {})
+            denied()
+            for path in pending.iterdir():
+                path.unlink()
+            bind(pending / "plan.review", dict(request=dict(direction="compensate")))
+            bind(pending / "plan", dict(scope=dict(head=46)))
+            self.assertEqual(select(), desired)
+            bind(pending / "plan", dict(scope=dict(head=47)))
+            denied()
+            (pending / "plan.review").unlink()
+            # Interrupted return, before any active pointer is published.
+            for name, body in (("plan", dict(direction="return", head=46, sequence=47)),
+                               ("apply.review", dict(request=dict(direction="return", phase="apply"))),
+                               ("discovery-begin.claim", {}), ("discovery-begin.receipt", {})):
+                bind(pending / name, body)
+                with self.subTest(prefix=name):
+                    denied()
+            for path in pending.iterdir():
+                path.unlink()
+            for name in ("apply.review", "discovery-begin.claim", "future.claim", "future.receipt",
+                         "future.failure", "quota-47-QUIESCED"):
+                with self.subTest(orphan=name):
+                    bind(pending / name, {})
+                    denied()
+                    (pending / name).unlink()
             for name in ("issue.claim", "upgrade.receipt", "start.claim", "start.receipt"):
-                pending = state / "301"
-                pending.mkdir(exist_ok=True)
                 bind(pending / "plan", {"sequence": 47})
                 path = pending / name
                 bind(path, {})
