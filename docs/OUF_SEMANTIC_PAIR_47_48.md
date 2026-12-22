@@ -102,12 +102,13 @@ Con boot g3 legato alla testa occorre la procedura di rebind.
 
 ### Dipendenza obbligatoria di start e autostart
 
-Il pin sorgente `$DEPLOY` è `155f2f037f2257ec3c22bcee3e483b378d62c705`,
-il commit della correzione 236. Contiene il driver aggiornato e il
-lettore della testa autenticata. Vale per i due avvii e per i quattro
-libri T2. I commit successivi del ramo cambiano solo prove, documentazione
-e artefatti. Il precedente pin di #372 non contiene la correzione e non
-va usato. Se cambia un sorgente della consegna, fissare lo SHA integrale
+Il pin sorgente `$DEPLOY` è `7c152dcd9dc31c34e1abd09bac7c8ad81da993c3`,
+il commit della correzione 236d. Contiene il driver che segue la prova
+D-042 della coorte installata, il lettore della testa autenticata e il
+libro che ammette `identityProviderPeer` in attesa. Vale per i due avvii
+e per i quattro libri T2. I commit successivi del ramo cambiano solo prove, documentazione
+e artefatti. I pin precedenti di #372 e #373 non contengono le correzioni e non
+vanno usati. Se cambia un sorgente della consegna, fissare lo SHA integrale
 del nuovo commit, rigenerare i due avvii e ripartire dal passo 1 del §4.
 Non usare il commit successivo degli artefatti come pin dei propri sorgenti.
 
@@ -160,6 +161,9 @@ Il driver autentica la testa installata e verifica i CID e le impronte
 di ciascuna ricevuta contro la catena. Esclude regressioni delle epoche
 per lo stesso CID. Per decidere l’avvio usa le sole ricevute della testa
 corrente e richiede il wrapper del relativo claim anche al ritorno.
+Dallo stesso claim prende la prova D-042 della coorte, perché 47 e 48
+hanno southbound diversi. Serve quindi uno start riuscito della testa
+installata prima della prova di riavvio.
 Non ripristinare il vecchio avvio su una testa che richiede la nuova regola.
 
 Prima del drain e di nuovo prima del fermo A2 confronta gli SHA-256

@@ -185,8 +185,8 @@ class R3Runbooks(unittest.TestCase):
         # 47 and 48 come from the quota-aware delivery of the #93/#88 pair (task 236).
         first = ("e2d7cb0227889876437608f1f9d648b7c887f336",
                  "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5")
-        pair = ("155f2f037f2257ec3c22bcee3e483b378d62c705",
-                "8e04f19e3452214f213b466afa4fd71b9a5ae679f034158908f9e930e7f04a11")
+        pair = ("7c152dcd9dc31c34e1abd09bac7c8ad81da993c3",
+                "9f48e267eafaf729dcc6da8a372fde614de931cf147c0148d4dc1bdaff0c2b7c")
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
         for sequence, (source, manifest) in ((46, first), (47, pair), (48, pair)):
             template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")

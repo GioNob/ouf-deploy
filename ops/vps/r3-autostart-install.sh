@@ -6,7 +6,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=155f2f037f2257ec3c22bcee3e483b378d62c705
+C=7c152dcd9dc31c34e1abd09bac7c8ad81da993c3
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -134,7 +134,7 @@ MANIFEST = {
     'tools/semantic_provider_operation/supersede_gate.py': '0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10',
     'tools/semantic_provider_r3/__init__.py': '44f7a91396fbd53e601cc981747063d61ac3c8733fd69595808694d9250a61e6',
     'tools/semantic_provider_r3/adapter_v16.py': '1af794ea243bfa1d2caa8cfa702017bd5a378c49d27e6c753f52ab4f1890825a',
-    'tools/semantic_provider_r3/autostart.py': '744dee3f8e6df0e2343965c0d2a2572d15a7d8741a3f935063610b8d98afeba3',
+    'tools/semantic_provider_r3/autostart.py': 'da336dc37c930a9164d343bdebdbd46c0a9102f90ea3654bc389d6e981eec101',
     'tools/semantic_provider_r3/cache_rollover_overlay_v23.py': '2f6596c7b1897da8f559891efed7cc2e93baaf724e56b12f03824c4d96124929',
     'tools/semantic_provider_r3/cache_watch_overlay_v24.py': 'c0c5926783393b5cbc1750230bc188de554e1357bf384598ade11f22815878bc',
     'tools/semantic_provider_r3/compose.py': '4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef',
