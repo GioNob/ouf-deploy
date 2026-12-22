@@ -85,10 +85,17 @@ class Flow:
             for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
                 require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
 
-    def track_revision(self, sequence, value, *, pinned=False):
+    @staticmethod
+    def labelled(draft):
+        return any(i.get("disposition", {}).get("reasonCode") in ("CSV_LABEL_MATCH", "CSV_MEANING_REQUIRED")
+                   for i in (draft or {}).get("items") or [])
+
+    def track_revision(self, sequence, value, *, pinned=False, labels=False):
+        """Con `labels` una pagina della bozza può avanzare di uno: MCP completa alla lettura le etichette mancanti."""
         previous = getattr(self, sequence.value)
         require(type(value) is int and (previous is None or value >= previous)
-                and (not pinned or value == previous), "osservazione di altra revisione")
+                and (not pinned or value == previous or labels and value == previous + 1),
+                "osservazione di altra revisione")
         setattr(self, sequence.value, value)
 
     @staticmethod
@@ -212,7 +219,7 @@ class Flow:
             self.items = []
             self.terms_revision = None
         else:
-            require(self.draft["revision"] == draft["revision"]
+            require(draft["revision"] - self.draft["revision"] in ((0, 1) if self.labelled(draft) else (0,))
                     and self.draft["rowClass"].get("classRef") == draft["rowClass"].get("classRef"),
                     "bozza cambiata fra pagine")
         self.draft = draft
@@ -348,7 +355,7 @@ class Flow:
                 expected = args["expectedRevision"]
                 require(type(value) is int and (value >= expected if poll else value == expected),
                         "lettura di altra revisione")
-            self.track_revision(sequence, value, pinned=pinned and not poll)
+            self.track_revision(sequence, value, pinned=pinned and not poll, labels=draft and self.labelled(obs.get("tableDraft")))
         self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
@@ -444,7 +451,10 @@ class Flow:
             self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck,
             self.again or self.pending_plan)
         self.again = self.pending_plan = None
-        optional = self.next_search(searches, refused=not plans, reason=reason)
+        # Se MCP accetta il piano con la nota ancora aperta, il significato resta quello:
+        # le segnalazioni del driver riguardano chiave, lettore e dipendenze.
+        optional = None if plans and reason == "CSV_REVIEW_COLUMNS" else self.next_search(
+            searches, refused=not plans, reason=reason)
         if optional:
             return self.search(optional)
         self.adapt_groups()
@@ -575,7 +585,8 @@ class Flow:
             self.asked = reopen[0]["expectedRevision"], set()
             return self.search(reopen[0])
         if local and self.reading:
-            args = local_key(self.report, local, self.reading, self.local_answer)
+            excluded = {i["name"] for i in self.items if i.get("disposition", {}).get("kind") == "EXCLUDE"}
+            args = local_key(self.report, local, self.reading, self.local_answer, excluded)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             self.proposal_action = args["rowAction"]
             if self.proposal_action == "PROPOSE_LOCAL":

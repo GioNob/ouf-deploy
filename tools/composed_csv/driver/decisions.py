@@ -179,7 +179,7 @@ def key_fields(plan):
     return set(plan.get("key", [])).union(*(g.get("key", []) for g in plan.get("groups", [])))
 
 
-def local_key(report, options, reading, answer):
+def local_key(report, options, reading, answer, excluded=frozenset()):
     """MCP chiede se un codice senza proprietà pubblicata può distinguere le righe senza essere pubblicato."""
     require(len(options) == 1, "chiave locale ambigua")
     option = options[0]
@@ -192,15 +192,19 @@ def local_key(report, options, reading, answer):
     local = local_fields(plan)
     # csv_local_key.go:58-85 (withLocalKeys) sostituisce per intero solo
     # componenti della chiave, senza cambiare il resto della lettura TERMS.
+    # Se la lettura è già passata dalle esclusioni, le colonne escluse sono staccate.
     keys = set(reading.get("key", []))
     for group in reading.get("groups", []):
         if group["action"] == "INCLUDE":
             keys.update(group["key"])
-    fields = reading["fields"].copy()
-    for name in local:
-        fields[name] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+    def with_keys(base):
+        fields = base["fields"].copy()
+        for name in local:
+            fields[name] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+        return dict(base, fields=fields)
     require(local and local <= keys and not any("target" in reading["fields"].get(k, {}) for k in local)
-            and not local_fields(reading) and plan == dict(reading, fields=fields),
+            and not local_fields(reading)
+            and plan in (with_keys(reading), with_keys(after_exclusions(reading, set(excluded)))),
             "la chiave locale cambia anche altre scelte")
     return option
 
