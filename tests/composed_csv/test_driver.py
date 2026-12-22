@@ -590,6 +590,29 @@ class DriverTests(unittest.TestCase):
             with self.assertRaisesRegex(Divergence, f"2 offerte, {count} distinte"):
                 row_class(gateway, decisions, options, dict(recommendedRef="A"), [])
 
+    def test_a_100000_terms_after_ths(self):
+        flow = Flow(Mock(report=Report()), "A.csv", self.raw, None, self.notes, None, None)
+        self.server.revision = flow.revision = 1
+        self.server.basis = "sha256:" + "c"*64
+        model = self.server.station("VERIFYING")
+        flow.observe(model, {}, {})
+        flow.first = {"progress": {"basisHash": model["basisHash"]}}
+        flow.feedback, flow.version = self.notes, 5
+        flow.revision, flow.draft_revision = 2, 83
+        terms = dict(model, station="TERMS", revision=83, revisionScope="ROW_MODEL",
+                     basisHash="sha256:" + "a"*64, data=dict(model["data"], status="CSV_TERMS"))
+        read = dict(action="CALL_TOOL", reasonCode="ANALYSIS_CONTINUE", tool=READ,
+                    arguments=dict(analysisId=model["analysisId"], view="ROW_MODEL"))
+        flow.observe(terms, read, dict(expectedRevision=83), tool=DECIDE)
+        self.assertEqual(flow.version, 5)
+        for key in ("practiceRef", "modelId", "batchId", "version"):
+            bad = 1 if key == "version" else "88888888-8888-4888-8888-888888888888"
+            with self.subTest(key=key), self.assertRaises(Divergence):
+                flow.model(dict(terms, data=dict(terms["data"], **{key: bad})), {}, {})
+        flow.terms = False
+        with self.assertRaisesRegex(Divergence, "versione discordante"):
+            flow.model(model, {}, {})
+
     def test_terms_then_row_model(self):
         from tools.composed_csv.driver.mcp import READ, WAIT
         gateway = Mock(report=Report(), tools={READ, WAIT}, resuming=False, end=float("inf"))

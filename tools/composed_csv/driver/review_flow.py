@@ -41,6 +41,7 @@ class Flow:
         self.awaiting_draft_page = False
         self.analysis_revision = None
         self.terms = False
+        self.terms_version = 0
         self.terms_read = None
         self.terms_revision = None
         self.link_attempts, self.link_roots = set(), {}
@@ -97,6 +98,11 @@ class Flow:
         if "revisionScope" in obs:
             scope = obs["revisionScope"]
             require(isinstance(scope, str) and scope in Sequence.__members__, "revisionScope sconosciuto")
+            # csvStation usa l'involucro ROW_MODEL anche per CSVTerms.progress,
+            # che restituisce la revisione della bozza.
+            if (scope == "ROW_MODEL" and obs.get("station") == "TERMS" and "tableDraft" not in obs
+                    and (obs.get("data") or {}).get("status") == "CSV_TERMS"):
+                return Sequence.TABLE_DRAFT
             if "tableDraft" in obs or obs.get("station") == "TERMS":
                 require(scope == "TABLE_DRAFT", "revisionScope discordante")
             return Sequence[scope]
@@ -221,11 +227,19 @@ class Flow:
         if data is not None:
             self.bind(data, plan_basis=not self.terms)
             identity = data["sourceId"], uuid(data["practiceRef"]), uuid(data["modelId"])
+            # CSVTerms.progress espone PracticeVersion del piano, che può
+            # precedere il lock THS. Non arretrare il lock della pratica.
+            version = data["version"]
+            minimum = self.version
+            if self.terms and self.revision == 2 and self.feedback:
+                minimum = self.terms_version
             require(self.identity in (None, identity) and data["batchId"] == obs["analysisId"]
-                    and type(data["version"]) is int and data["version"] >= self.version,
+                    and type(version) is int and version > 0 and version >= minimum,
                     "pratica, modello, batch o versione discordante")
-            self.identity, self.version = identity, data["version"]
+            self.identity = identity
+            self.version = max(self.version, version)
             if self.terms:
+                self.terms_version = version
                 return
             if self.revision == 2:
                 require(obs["basisHash"] != self.first["progress"]["basisHash"], "base R1 riutilizzata")
