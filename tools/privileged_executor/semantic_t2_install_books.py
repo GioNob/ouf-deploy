@@ -79,7 +79,8 @@ SOURCE_POLICY = "OUF_SEM_DISCOVERY_SOURCE_POLICY"
 
 
 def mirror_binding(value, check):
-    check(type(value) is dict and value.keys() == {"snapshotDirectory", "manifestSha256"}, ROW_DRIFT)
+    check(type(value) is dict and value.keys() == {"enabled", "snapshotDirectory", "manifestSha256"}
+          and value["enabled"] is True, ROW_DRIFT)
     path, pin = value["snapshotDirectory"], value["manifestSha256"]
     check(type(path) is str and path.startswith("/") and not path.startswith("//") and path != "/"
           and str(PurePosixPath(path)) == path and ".." not in PurePosixPath(path).parts
@@ -278,6 +279,43 @@ def check_row_channel(key, value, mounts, check):
     check(False, ROW_DRIFT)
 
 
+# Stable R3 entry. The initial values remain the defaults until the first switch.
+WEEKLY_FILES = ("oufweeklydirectory", "oufweeklypin")
+DIRECT = tuple("ouf.semantic.providers.ontopia-mirror." + suffix
+               for suffix in ("snapshot-directory", "manifest-sha256"))
+
+
+def retire_weekly(doc, mirror, check):
+    """Undo only the signed literal bootstrap, including a torn unlink."""
+    env = dict(item.split("=", 1) for item in doc["Config"]["Env"])
+    if "SPRING_CONFIG_IMPORT" not in env:
+        return
+    tree = channel_source(env["SPRING_CONFIG_IMPORT"], True, doc["Mounts"], check)
+    values = mirror["snapshotDirectory"], mirror["manifestSha256"]
+    if tuple(env.get(k) for k in MIRROR_KEYS) != ("true", *values):
+        return
+    paths = []
+    for key, value in zip(DIRECT, values):
+        path = tree / key
+        check(not path.is_symlink(), ROW_DRIFT)
+        if path.exists():
+            check(row_bytes(path, check, private=False) == value.encode(), ROW_DRIFT)
+            paths.append(path)
+    for path in paths:
+        path.unlink()
+    if paths and os.name == "posix":
+        fd = os.open(tree, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def weekly_values(mirror):
+    return tuple("${" + name + ":" + mirror[key] + "}" for name, key in
+                 zip(WEEKLY_FILES, ("snapshotDirectory", "manifestSha256")))
+
+
 def row_environment(env, check, *, origin=None, mirror=None):
     """Only callers that verified the signed frame may provide origin. Image defaults never do."""
     if origin is not None:
@@ -286,7 +324,14 @@ def row_environment(env, check, *, origin=None, mirror=None):
     if mirror is not None:
         mirror_binding(mirror, check)
         changes = dict.fromkeys(ROW_KEYS, "true")
-        changes.update(zip(MIRROR_KEYS, ("true", mirror["snapshotDirectory"], mirror["manifestSha256"])))
+        values = mirror["snapshotDirectory"], mirror["manifestSha256"]
+        if origin and any(v.startswith("SPRING_CONFIG_IMPORT=") for v in env):
+            tree = channel_source(next(v.split("=", 1)[1] for v in env if v.startswith("SPRING_CONFIG_IMPORT=")),
+                                  True, origin["Mounts"], check)
+            check(not any((tree / key).exists() for key in (*WEEKLY_FILES, *DIRECT))
+                  and not any(v.partition("=")[0].lower() in WEEKLY_FILES for v in env), ROW_DRIFT)
+            values = weekly_values(mirror)
+        changes.update(zip(MIRROR_KEYS, ("true", *values)))
     result = list(env)
     seen = set()
     for pos, entry in enumerate(env):
@@ -1081,3 +1126,33 @@ def verify_row_books(previous, cfg, blob, render, check):
     if str(origin + 1) in releases:
         activation_pins(origin + 1, books, releases[str(origin + 1)], cfg["runbooks"], blob,
                         lambda source: render(source, origin + 1), check)
+
+
+SYSTEMD = Path("/etc/systemd/system")
+WATCH = "ouf-ontopia-recovery.timer"
+
+
+def weekly_files(cfg, files, blob, root, rule_path, check, unique_keys):
+    settings = json.loads(blob("profiles/ontopia-weekly.json"), object_pairs_hook=unique_keys)
+    unit = settings["ONTOPIA_UNIT"]
+    check(re.fullmatch(r"ouf-ontopia-weekly(?:-[a-z0-9-]+)?\.service", unit)
+          and re.fullmatch(r"[a-zA-Z0-9_-]+", settings["ONTOPIA_RUNNER_LABEL"]), "ONTOPIA_PROFILE")
+    settings["scheduleFile"] = str(root / "state/ontopia/schedule.json")
+    settings["ontopiaCommands"] = {
+        op: ["/usr/bin/python3", "-I", "-B", str(root / "lib/ontopia_site.py"), op]
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start", "schedule", "ack")}
+    files[root / "lib/ontopia-weekly.json"] = (json.dumps(settings).encode(), 0o600)
+    rule, mode = files[rule_path]
+    files[rule_path] = (rule + f'{cfg["runner"]} ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}\n'.encode(), mode)
+    for name, target in (("ouf-ontopia-weekly.service", unit),
+                         ("ouf-ontopia-recovery.service", "ouf-ontopia-recovery.service"), (WATCH, WATCH)):
+        files[SYSTEMD / target] = (blob("ops/systemd/" + name), 0o644)
+
+
+def activate_weekly(files, root):
+    import subprocess
+    if SYSTEMD / WATCH in files:
+        (root / "state/ontopia").mkdir(mode=0o700, exist_ok=True)
+        for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH),
+                     ("start", "--no-block", "ouf-ontopia-recovery.service")):
+            subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=60)

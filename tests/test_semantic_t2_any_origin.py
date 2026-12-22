@@ -648,7 +648,7 @@ class AnyOrigin(unittest.TestCase):
         second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
-                      after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
+                      after=dict.fromkeys(off, True), ontopia=dict(enabled=True, snapshotDirectory="/fixture", manifestSha256="a"*64))
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
         intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,

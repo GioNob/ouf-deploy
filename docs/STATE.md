@@ -1,5 +1,23 @@
 # Stato corrente OUF
 
+21 dicembre 2026 - Task 175, review. [Journal OntoPiA](ONTOPIA_SETTIMANALE.md)
+con migrazione dei binding letterali al primo giro A2, ritiro del gate
+interrotto e coda per termine. Prove locali. Restano da qualificare sul sito
+il GET autenticato della discovery, la disponibilità e rotazione della
+credenziale, la precedenza Spring e il cambio V33/R3. Consumatore THS
+previsto in D-163. Nessun deploy.
+
+21 dicembre 2026 - Task 175, CI 1. Solo il timer del sito pianifica OntoPiA.
+Dispatch manuale facoltativo, profilo e unità registrati, parità A2 verificata
+in locale. Restano le prove sul sito indicate sotto.
+
+21 dicembre 2026 - Task 175, giro 4. Il timer orario usa la cadenza
+configurata o la richiesta immediata. A2 consegna gli otto
+[comandi OntoPiA](ONTOPIA_SETTIMANALE.md). Prove locali di ripresa e di
+installazione simulata. Da verificare sul sito la release B con configtree,
+il cambio reale V33/R3, la lettura V41 e la consegna THS. Per un ambiente
+Docker già firmato con pin letterale occorre una nuova attivazione B.
+
 15 dicembre 2026 · Sprint 04, task 13. [Provisioning locale SeaweedFS](OUF_MODULE_RELEASE.md#interfaccia-di-custodia-e-prove)
 e ripresa con sessioni rinnovate verificati offline su backend simulato.
 Il fix 13-b verifica su loopback le coppie di porte base e gRPC anche

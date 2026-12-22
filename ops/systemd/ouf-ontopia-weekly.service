@@ -1,0 +1,9 @@
+[Unit]
+Description=OUF OntoPiA scheduled check
+After=docker.service
+
+[Service]
+Type=oneshot
+UMask=0022
+TimeoutStartSec=44min
+ExecStart=/usr/bin/python3 -I -B /opt/ouf-a2/lib/ontopia_weekly.py /opt/ouf-a2/profile.json

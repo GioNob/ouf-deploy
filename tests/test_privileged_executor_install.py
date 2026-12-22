@@ -671,7 +671,7 @@ class Bootstrap(unittest.TestCase):
         second.mkdir()
         manifest_path = second / "ontopia-manifest.json"
         pin_hash = bind(manifest_path, {"fixture": "snapshot"})["sha256"]
-        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
         model = dict(prior, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
                      sourceImage=first["image"], sourceSha256=prior["targetSha256"], targetSha256="8"*64,
                      sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],

@@ -47,9 +47,9 @@
     },
     {
       "id": "deploy.a2.semantic-row-model",
-      "version": 5,
+      "version": 6,
       "owner": "ouf-deploy",
-      "archive": "Profilo A2 semantic.rowModel, discoveryDrain, ontopia e reviewBatch, rowRoles e releases 44/45/46, ritiri 46/47, rowModelReplacement, wrapper 46–48, siti v5, chiusura di A, manifest OntoPiA, qualifiche, ricevute di trasporto e drain, pin CI e ZIP di #85 e task 80. Escludere operations-token.json.",
+      "archive": "Profilo A2 semantic.rowModel, discoveryDrain, ontopia e reviewBatch, rowRoles e releases 44/45/46, ritiri 46/47, rowModelReplacement, wrapper 46–48, siti v5, chiusura di A, manifest OntoPiA, profilo profiles/ontopia-weekly.json e configurazione installata /opt/ouf-a2/lib/ontopia-weekly.json, qualifiche, ricevute di trasporto e drain, pin CI e ZIP di #85 e task 80. Escludere operations-token.json.",
       "class": "configurazione",
       "secrets": true,
       "capture": "Cifrare sotto lock profilo, pin storici e nuovi, indici, journal, prove D-080 e di avvio, ricevute issue e catena firmata. Custodire le chiavi separatamente.",
@@ -502,7 +502,7 @@
     },
     {
       "id": "capture.units",
-      "version": 1,
+      "version": 2,
       "owner": "Custode piattaforma",
       "archive": "Unità, timer OUF e drop-in",
       "class": "configurazione",
@@ -517,10 +517,10 @@
           "paths"
         ],
         "unitPatterns": [
-          "ouf-authority-mandate-renewal.service",
-          "ouf-authority-mandate-renewal.timer",
-          "ouf-seaweedfs-cert-renewal.service",
-          "ouf-seaweedfs-cert-renewal.timer"
+          "ouf-authority-mandate-renewal.service", "ouf-authority-mandate-renewal.timer",
+          "ouf-ontopia-weekly.service", "ouf-ontopia-weekly-*.service",
+          "ouf-ontopia-recovery.service", "ouf-ontopia-recovery.timer",
+          "ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer"
         ],
         "installRoots": [
           "/etc/systemd/system",

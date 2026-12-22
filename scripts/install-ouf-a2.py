@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
+LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain", "ontopia_weekly", "ontopia_site")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
@@ -129,7 +129,7 @@ def inspect(profile, *, initial=False):
         required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                     "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                     "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-        optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+        optional = {"ontopiaCommands", "successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
                     "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
         check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
               and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
@@ -322,8 +322,8 @@ def inspect(profile, *, initial=False):
         check(all(f"{cfg['retainedName']}-v{head}" not in (cfg["failedName"], cfg["originalProfile"]["containerName"])
                   for head in (28, *range(29, last - 1))),
               "INSTALLATION_IDENTITIES")
-    # Older installers delivered these same lib/books paths without an inventory.
-    # Adopt only the reviewed paths on the first upgrade, never scan the tree.
+    if "ontopia" in cfg.get("semantic", {}):
+        helper.weekly_files(cfg, files, blob, ROOT, RULE, check, unique_keys)
     owned = sorted(p.relative_to(ROOT).as_posix() for p in files
                    if p.is_relative_to(ROOT / "lib") or p.is_relative_to(ROOT / "books"))
     files[ROOT / "managed-files.json"] = (json.dumps(owned).encode(), 0o600)
@@ -573,9 +573,9 @@ def main(argv=None) -> None:
               and not (existing(current) and json.loads(current.read_bytes()).get("contract") == "ouf.a2-initial.v1"),
               "PROMOTION_REQUIRED")
         install(files, spec)
-    print("OUF_A2_INSTALLED")
-
-
+        if ROOT / "lib/ontopia-weekly.json" in files:
+            sys.modules["semantic_t2_install_books"].activate_weekly(files, ROOT)
+    print("OUF_A2_INSTALLED", flush=True)
 if __name__ == "__main__":
     try:
         main()
