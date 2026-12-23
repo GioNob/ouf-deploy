@@ -8,7 +8,7 @@ import tempfile
 from . import PACCHETTO, sha, proposta
 
 MODULI = dict(O="onboarding", M="mcp", S="semantic", I="ingestion", U="udp")
-PIN = "3ee009dbd43f6eb340e46b304d0086e5b496e8a45a7fe012ba8e0205531eaaa3"
+PIN = "6b2302dc9cc1ef5ccedd639c58f63e7e60f8f0af956b43ef01be9f6cd5e07cad"
 
 
 def verifica_gateway(banco, temp, rotte):
