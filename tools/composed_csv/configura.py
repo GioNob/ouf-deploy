@@ -147,8 +147,9 @@ def gateway(banco: Banco, documento: dict) -> None:
             rotte = [tls if tls.get("upstream", {}).get("scheme") == "https" else storica
                      for storica, tls in zip(rotte, risolvi(documento, profilo(banco, True)))]
         if banco.vocabolari:
-            from vocabolari.impianto import private, lettura
-            (private if privato else lettura)(banco, rotte)
+            from vocabolari.impianto import lettura
+            if not privato:
+                lettura(banco, rotte)
         plugin = sorted({p for r in rotte for p in r["plugins"]})
         configurazione = {
             "apisix": {"node_listen": [9080], "dns_resolver_valid": 5, "enable_admin": False,
@@ -430,7 +431,7 @@ def mcp(banco: Banco) -> None:
     if banco.vocabolari:
         from vocabolari.impianto import origine
         ambiente.update(OUF_MCP_CODELIST_V1_ENABLED="true", OUF_MCP_CSV_READER_PROOFS_V1_ENABLED="false",
-                        MCP_GATEWAY_PRIVATE_ENDPOINT=origine(banco))
+                        MCP_CODELIST_GATEWAY_ENDPOINT=origine(banco))
     _scrivi(banco.generati / "mcp.env", "".join(f"{k}={v}\n" for k, v in ambiente.items()))
 
 

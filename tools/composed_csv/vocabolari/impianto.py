@@ -29,12 +29,12 @@ def configura(banco, servizio, valori):
         pin = json.loads((banco.generati / "semantic/rilascio.json").read_bytes())
         valori["index-readers"] = "ouf-ingestion,ouf-udp"
         valori["vocabularies"] = [rilascio(banco.parametri["ontopia"], pin["catalogHash"])]
-        valori["remote"]["attest-uri"] = url("PIN_CSV").rsplit("/", 1)[0] + "/attest"
+        valori["remote"]["pin-uri"] = url("PIN_CSV")
     elif servizio == "udp":
         valori.update({"codelist-index-directory": "/stato/indice",
                        "codelist-identity-key": leggi(banco, "chiavi", "identita-udp"),
                        "codelist-recovery-enabled": True, "codelist-recheck-path": rotte["RECHECK"]["path"]})
-        valori["execution"]["gateway-url"] = origine(banco)
+        valori["codelist-gateway-url"] = origine(banco)
     elif servizio == "ingestion":
         valori.update({"codelist-semantic-enabled": True,
                        "codelist-first-lot-client": "ouf-onboarding", "codelist-recovery-client": "ouf-udp",
@@ -59,21 +59,6 @@ def completa(banco, documento):
             body = r["body"]
             callers = {ruoli[v["from"]] for v in routes if v["path"] == body["uri"] and v["method"] in body["methods"]}
             body["labels"]["ouf-caller"] = "-or-".join(sorted(callers))
-
-
-def private(banco, rotte):
-    # I client con una sola origine devono raggiungere anche le rotte ordinarie.
-    # A parità di metodo e percorso vince sempre la matrice, senza retry legacy.
-    host = banco.nome("scambio")
-    def chiavi(r):
-        return {(m, p) for m in r.get("methods", []) for p in r.get("uris", [r.get("uri")])}
-    usate = set().union(*(chiavi(r) for r in rotte if r.get("host") == host))
-    for r in list(rotte):
-        if r.get("host") != banco.nome("interno") or not chiavi(r).isdisjoint(usate):
-            continue
-        if not r["id"].startswith("row-model-"):
-            continue
-        rotte.append(dict(r, id="v-" + r["id"], host=host))
 
 
 def lettura(banco, rotte):
