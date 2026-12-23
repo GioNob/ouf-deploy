@@ -28,11 +28,17 @@ class Banco:
     def carica(cls, percorso: Path) -> "Banco":
         parametri = json.loads(percorso.read_text(encoding="utf-8"))
         dati = (percorso.parent / parametri["dati"]).resolve()
-        dati.mkdir(parents=True, exist_ok=True)
+        if parametri.get("vocabolari") is not True:
+            dati.mkdir(parents=True, exist_ok=True)
         for modulo in parametri["moduli"].values():
             modulo["sorgente"] = (percorso.parent / modulo["sorgente"]).resolve()
         for nome in ("ontopia", "driver"):
             parametri[nome] = (percorso.parent / parametri[nome]).resolve()
+        if parametri.get("vocabolari") is True and (
+                parametri["progetto"] != "ouf-banco-vocabolari"
+                or dati.name != "banco-vocabolari" or parametri["ontopia"] != dati / "ontopia"
+                or not {18443, 18446, 28443, 28446}.isdisjoint(parametri["porte"].values())):
+            raise ValueError("Il banco vocabolari richiede progetto, directory e porte separati")
         return cls(parametri, dati)
 
     @property
@@ -42,6 +48,10 @@ class Banco:
     @property
     def moduli(self) -> dict:
         return self.parametri["moduli"]
+
+    @property
+    def vocabolari(self) -> bool:
+        return self.parametri.get("vocabolari") is True
 
     @property
     def opzioni_csv(self) -> bool:

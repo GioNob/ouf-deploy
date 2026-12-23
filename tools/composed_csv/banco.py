@@ -55,7 +55,9 @@ SONDE = {
 
 def compose(banco: Banco, *argomenti: str, **opzioni):
     return subprocess.run(["docker", "compose", "--env-file", str(banco.generati / "compose.env"), "-f",
-                           str(QUI / "compose.yaml"), *argomenti], text=True, encoding="utf-8", **opzioni)
+                           str(QUI / "compose.yaml"),
+                           *(("-f", str(banco.generati / "vocabolari.json")) if banco.vocabolari else ()),
+                           *argomenti], text=True, encoding="utf-8", **opzioni)
 
 
 def strumento(banco: Banco, *argomenti: str, **opzioni):
@@ -124,6 +126,9 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
             raise SystemExit("migrazione di MCP fallita")
     if proposte:
         _passo(banco, "/servizi/prova.py", "proposte")
+    # Dopo le proposte: Onboarding legge il catalogo e Semantic lo notifica solo con quei permessi.
+    if banco.vocabolari and not (banco.generati / "semantic/pubblicato.json").exists():
+        catalogo(banco, "ontopia")
 
 
 def _riavvia(banco: Banco, modulo: str) -> None:
@@ -182,8 +187,14 @@ def catalogo(banco: Banco, stato: str) -> None:
         compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
         configura.tutto(banco)
         _riavvia(banco, "semantic")  # volume appena creato, V33 e frame ancora assenti
-    _passo(banco, "/servizi/catalogo.py", stato)
-    insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
+    if banco.vocabolari:  # un indirizzo del mirror si adotta, non si propone a mano
+        _passo(banco, "/servizi/adotta.py", "vocabolari")
+    else:
+        _passo(banco, "/servizi/catalogo.py", stato)
+    pubblicazione = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))
+    if banco.vocabolari and (pubblicazione.get("pubblicati") != 4 or pubblicazione.get("scartati")):
+        raise SystemExit("Catalogo D-158 incompleto: attesi la classe Campione e i tre campi")
+    insieme = pubblicazione["publicationSetId"]
     scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
     configura.tutto(banco)  # Semantic rilegge il rilascio da sé; MCP lo riceve nell'ambiente
     _attendi_catalogo(banco)
@@ -220,6 +231,9 @@ def giro(banco: Banco, argomenti) -> int:
                "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json", "--session-log", interno + "registro.jsonl",
                "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri),
                *(f"--declare={colonna}" for colonna in argomenti.dichiara))
+    if banco.vocabolari and argomenti.csv.stem == "V":
+        from vocabolari.esame import giro as giro_v
+        return giro_v(banco, comando, interno + "registro.jsonl", compose, strumento)
     if argomenti.guasto:
         return _giro_con_guasto(banco, comando, cartella / nome / "registro.jsonl")
     return compose(banco, "--progress", "quiet", *comando, "--registry", interno + "registro.jsonl").returncode
@@ -264,8 +278,16 @@ def percorso(banco: Banco, argomenti) -> int:
     ultima = max((banco.dati / "sessioni").glob(argomenti.csv.stem + "-*/esito.json"), key=lambda p: p.stat().st_mtime)
     passi = json.loads(ultima.read_text(encoding="utf-8"))["steps"]
     unita = next((p["unit"] for p in passi if "unit" in p), None)
+    if banco.vocabolari and argomenti.csv.stem == "W":
+        if esito != 2 or not any(p.get("decisioneW") and p["outcome"] == "BLOCKED" for p in passi):
+            return 1
+        print("W: copertura parziale, una riga irrisolta. Decisione richiesta alla persona in THS.")
+        esito = 0
     if unita:
         esito |= strumento(banco, "/servizi/estraneo.py", unita["profileId"], str(unita["profileVersion"])).returncode
+    if banco.vocabolari and argomenti.csv.stem == "V" and not (
+            any(p.get("copertura") == "V" for p in passi) and any("canonicalType" in p for p in passi)):
+        return 1
     if any("canonicalType" in p for p in passi):
         esito |= righe(banco, ultima.parent.name)
     return esito
@@ -287,6 +309,17 @@ def righe(banco: Banco, nome: str) -> int:
     impronta = next((p["fingerprints"]["publication"] for p in passi if "publication" in p["fingerprints"]), None)
     if not impronta:
         raise SystemExit("il giro non ha una pubblicazione")
+    if banco.vocabolari and nome.startswith("V-"):
+        from vocabolari.esame import verifica as verifica_v
+        if not any(o.get("state") == "VISIBLE" and o.get("count") == 24
+                   for p in passi for o in p["observed"] if isinstance(o, dict)):
+            return 1
+        sql = """begin read only;
+select urban_object_id from ouf_udp.codelist_visible_object
+where 'sha256:' || encode(sha256(convert_to(to_json(bundle_ref)::text,'UTF8')), 'hex') = :'impronta';"""
+        ids = compose(banco, "exec", "-T", "pg-udp", "psql", "-U", "udp", "-d", "udp", "-qAt",
+                      "-v", "ON_ERROR_STOP=1", "-v", "impronta=" + impronta, input=sql, capture_output=True)
+        return ids.returncode or verifica_v(cartella, ids.stdout.splitlines(), banco, strumento)
     letto = compose(banco, "exec", "-T", "pg-udp", "psql", "-U", "udp", "-d", "udp", "-qAt", "-v", "ON_ERROR_STOP=1",
                     "-v", "impronta=" + impronta, input=ARCHIVIO, capture_output=True)
     if letto.returncode or not letto.stdout.strip() or json.loads(letto.stdout)["oggetti"] is None:
@@ -357,7 +390,14 @@ def dati_sintetici(banco: Banco, seme: int, righe: int) -> Path:
 
 def esame(banco: Banco, argomenti) -> int:
     """Percorso intero con il driver per ogni CSV richiesto."""
-    dati = dati_sintetici(banco, argomenti.seme, argomenti.righe)
+    if set(argomenti.csv) & {"V", "W"}:
+        if not banco.vocabolari or set(argomenti.csv) - {"V", "W"} or argomenti.guasto:
+            raise SystemExit("V e W richiedono il banco vocabolari e un esame dedicato")
+        from vocabolari import dati as dati_v
+        dati = dati_v(banco.dati / "verifiche" / f"vocabolari-{argomenti.seme}", argomenti.seme)
+        argomenti.apri = 3
+    else:
+        dati = dati_sintetici(banco, argomenti.seme, argomenti.righe)
     esiti = {}
     for nome in argomenti.csv:
         esiti[nome] = percorso(banco, argparse.Namespace(csv=dati / f"{nome}.csv", umano=dati / f"{nome}.human.json",
@@ -467,7 +507,7 @@ def main() -> None:
     comando = comandi.add_parser("ciclo", help="costruisci, accendi e verifica in un solo comando")
     comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
     comando = comandi.add_parser("esame", help="percorso intero con il driver, da CSV mai visti a VISIBLE")
-    comando.add_argument("csv", nargs="+", choices=["A", "B", "C"])
+    comando.add_argument("csv", nargs="+", choices=["A", "B", "C", "V", "W"])
     comando.add_argument("--seme", type=int, default=secrets.randbelow(10**6))
     comando.add_argument("--righe", type=int, default=240)
     comando.add_argument("--apri", type=int, default=0, metavar="N", help="colonne che la persona rende pubbliche nella scheda")
@@ -506,6 +546,8 @@ def main() -> None:
         except (OSError, ValueError, KeyError, TypeError) as error:
             analisi.error(f"misure non leggibili ({error})")
     banco = Banco.carica(argomenti.config)
+    if banco.vocabolari and argomenti.comando != "contratti":
+        banco.dati.mkdir(parents=True, exist_ok=True)
     if argomenti.comando == "umano":
         import umano
 
@@ -522,6 +564,9 @@ def main() -> None:
             if modulo not in catena.COPIE or not rif:
                 analisi.error(f"--rif {scelta}: atteso MODULO=COMMIT con un modulo fra {', '.join(catena.COPIE)}")
             banco.moduli[modulo].update(rif=rif, intatto=True)
+        if banco.vocabolari:
+            from vocabolari.contratti import prova
+            raise SystemExit(prova(banco))
         raise SystemExit(catena.prova(banco, argomenti.csv130))
     elif argomenti.comando == "accendi":
         accendi(banco, not argomenti.senza_proposte)

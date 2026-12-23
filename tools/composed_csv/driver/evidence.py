@@ -1,5 +1,6 @@
 """Verifiche indipendenti sui dati visibili, senza serializzare risposte private."""
 from contextlib import contextmanager
+import copy
 import csv
 import io
 import re
@@ -312,6 +313,21 @@ def challenge_expiry(progress, card=None, previous=None):
     return min(dates, default=None)
 
 
+def verificato(plan):
+    return any("rule" in leaf.get("codelist", {}) for leaf in plan["leaves"])
+
+
+def decisioni(plan):
+    """Il piano senza ciò che ogni verifica rigenera: ricevuta, versione della regola e impronta che ne deriva."""
+    plan = copy.deepcopy(plan)
+    for leaf in plan["leaves"]:
+        if "rule" in leaf.get("codelist", {}):
+            for key in ("verification", "evidenceRef", "ruleHash"):
+                leaf["codelist"].pop(key, None)
+            leaf["codelist"]["rule"].pop("ruleVersion", None)
+    return plan
+
+
 def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *,
                  compact_local=False, terms_published=False, diagnostics=None):
     data = station["data"]
@@ -341,9 +357,13 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
     require(source["schemaHash"] == schema, "schemaHash discordante")
     binding = dict(planHash=fingerprint(plan), profileHash=fingerprint(source),
                    basisHash=fingerprint({k: v for k, v in model.items() if k != "result"}))
-    require(all(model["result"]["binding"][k] == v for k, v in binding.items())
-            and binding["basisHash"] == progress["basisHash"]
-            == station["basisHash"] and binding["profileHash"] == progress["profileHash"], "binding discordante")
+    confronti = {"modello " + k: model["result"]["binding"][k] == v for k, v in binding.items()}
+    confronti["scheda profileHash"] = progress["profileHash"] == binding["profileHash"]
+    # Con un vocabolario stato e chat riportano l'impronta della proposta, il modello quella verificata.
+    confronti["scheda basisHash"] = (progress["basisHash"] == binding["basisHash"]) != verificato(plan)
+    confronti["chat basisHash"] = station["basisHash"] == progress["basisHash"]
+    discordi = [k for k, uguale in confronti.items() if not uguale]
+    require(not discordi, "binding discordante: " + ", ".join(discordi))
     rules = model["result"]["rules"]
     require(rules and all(r["status"] == "PASS" for r in rules)
             and any(r.get("owner") == "SEMANTIC" for r in rules), "verifica Semantic non positiva")
@@ -367,7 +387,11 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
         if terms_published and disp.get("kind") == "CANDIDATE" and not disp.get("publicationRef"):
             iri = (disp.get("preferred") or {}).get("termRef")
         role = "IDENTITY" if key else "METADATA" if spec.get("node") == "dataset" else "PROPERTY"
-        if disp.get("kind") == "CODELIST" or spec.get("nativeList"):
+        if spec.get("codelist"):
+            iri = iri or (disp.get("preferred") or {}).get("termRef")
+            require(leaf.get("reader") == "VALUE_MAP_V2" and iri == spec["codelist"]["propertyIri"],
+                    "D-158: proprietà o lettore discordante")
+        if disp.get("kind") == "CODELIST" or spec.get("nativeList") or spec.get("codelist"):
             role = "CONCEPT"
         excluded = not local and disp.get("kind") in ("EXCLUDE", "OPEN", "PROPOSE", "CANDIDATE") and not iri
         expected = dict(action="EXCLUDE" if excluded else "INCLUDE",
@@ -441,15 +465,23 @@ def openable(card, count, declared=()):
     return chosen[:count]
 
 
-def inspect_access(before, after, reply, ordinals):
+def inspect_access(before, after, reply, ordinals, *, vocabolari=False):
     """La nuova revisione cambia soltanto l'accesso delle colonne scelte e ha una propria verifica."""
     old, new = before["rowModel"], after["rowModel"]
     header = old["source"]["projection"]["header"]
     opened = {header[i] for i in ordinals}
     access = ("dataAccessLabel", "accessReason")
     def rest(model):
-        plan = {k: v for k, v in model["plan"].items() if k not in ("leaves", "change")}
-        leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in model["plan"]["leaves"]]
+        source = model["plan"]
+        for leaf in source["leaves"] if vocabolari else ():
+            c = leaf.get("codelist", {})
+            if "rule" in c:
+                sha(c["verification"]["receiptHash"])
+                uuid(c["verification"]["assessmentRef"])
+                require(c["ruleHash"] == fingerprint(c["rule"]), "regola D-158 discordante")
+        source = decisioni(source) if vocabolari else source
+        plan = {k: v for k, v in source.items() if k not in ("leaves", "change")}
+        leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in source["leaves"]]
         return {k: v for k, v in model.items() if k not in ("plan", "result", "revision")}, plan, leaves
     require(rest(old) == rest(new) and new["revision"] == old["revision"] + 1 == reply["revision"],
             "l'apertura cambia anche altre scelte")
@@ -460,7 +492,7 @@ def inspect_access(before, after, reply, ordinals):
                    basisHash=fingerprint({k: v for k, v in new.items() if k != "result"}))
     require(result["status"] == "PASS" and all(r["status"] == "PASS" for r in result["rules"])
             and all(result["binding"][k] == v for k, v in binding.items())
-            and progress["basisHash"] == binding["basisHash"]
+            and (progress["basisHash"] == binding["basisHash"]) != verificato(new["plan"])
             and progress["receiptRef"] != before["progress"]["receiptRef"], "apertura senza nuova verifica")
     require(after["challenge_id"] == reply["challengeId"] != before["challenge_id"]
             and after["status"] == "CREATED" and after["onboardingState"] == "IN_REVIEW"
@@ -469,10 +501,15 @@ def inspect_access(before, after, reply, ordinals):
 
 
 def same_notes(received, notes):
+    """Confronta le segnalazioni. Con i vocabolari Onboarding toglie il commento libero, che può contenere valori."""
     # La serializzazione del record Java può esplicitare il null.
     def normalize(note):
         return {k: v for k, v in note.items() if k != "comment" or v is not None}
-    return list(map(normalize, received)) == list(map(normalize, notes))
+
+    def projected(note):
+        return dict(section=note["section"], target=note["target"], reason="CHANGES_REQUESTED")
+    received = list(map(normalize, received))
+    return received in (list(map(normalize, notes)), list(map(projected, notes)))
 
 
 def compare(first, second, notes, answer, feedback):
@@ -484,12 +521,15 @@ def compare(first, second, notes, answer, feedback):
             and first["progress"]["receiptRef"] != second["progress"]["receiptRef"]
             and first["configuration_hash"] != second["configuration_hash"]
             and first["challenge_id"] != second["challenge_id"], "continuità o nuova attestazione assente")
-    require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes)
-            and change["previousRevision"] == a["revision"] == b["revision"] - 1
-            and change["previousBasisHash"] == first["progress"]["basisHash"]
-            and change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS"
-            and change["question"] == " ".join(n["comment"] for n in feedback)
-            and change["answer"] == answer, "storico o risposta THS discordante")
+    require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes), "storico THS discordante")
+    require(change["previousRevision"] == a["revision"] == b["revision"] - 1
+            and change["previousBasisHash"] == a["result"]["binding"]["basisHash"], "revisione precedente discordante")
+    # Con un vocabolario il commento libero non arriva a MCP, che scrive una domanda per ogni segnalazione.
+    question = (all(n["section"] != "FIELD" or n["target"] in change["question"] for n in notes)
+                if verificato(old) else change["question"] == " ".join(n["comment"] for n in feedback))
+    require(change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS" and question
+            and change["answer"] == answer, "risposta THS discordante")
+    old, new = decisioni(old), decisioni(new)
     header = a["source"]["projection"]["header"]
     fields = set(header)
     def substance(leaf):

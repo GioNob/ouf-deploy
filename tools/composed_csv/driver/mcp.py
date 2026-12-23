@@ -119,7 +119,12 @@ class Gateway:
         if "name" in params:
             headers["Mcp-Name"] = params["name"]
         self.report.exchange(params.get("name", method), "MCP", "driver", rid)
+        if getattr(self, "vocabolari", None) in ("V", "W"):
+            from .vocabolari import riservato
+            riservato(msg)
         res = self.request("POST", "/mcp", headers, wire(msg))
+        if getattr(self, "vocabolari", None) in ("V", "W"):
+            riservato(res)
         require(res["jsonrpc"] == "2.0" and res["id"] == rid and "error" not in res
                 and isinstance(res.get("result"), dict), "risposta JSON-RPC non valida")
         return res["result"]
@@ -295,4 +300,6 @@ class Gateway:
         require(card.get("termVerification", "COMPLETE") == "COMPLETE", "termini della scheda non verificati")
         body = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
         body.update({k: card[k] for k in ("comparisonFingerprint", "termReviewFingerprint") if card.get(k)})
+        if card.get("csvPractice"):
+            body["consentExpiresAt"] = None  # come la pagina quando la persona non indica una scadenza
         return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session, body)
