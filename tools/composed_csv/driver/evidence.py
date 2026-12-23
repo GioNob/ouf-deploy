@@ -489,10 +489,15 @@ def inspect_access(before, after, reply, ordinals, *, vocabolari=False):
 
 
 def same_notes(received, notes):
+    """Confronta le segnalazioni. Con i vocabolari Onboarding toglie il commento libero, che può contenere valori."""
     # La serializzazione del record Java può esplicitare il null.
     def normalize(note):
         return {k: v for k, v in note.items() if k != "comment" or v is not None}
-    return list(map(normalize, received)) == list(map(normalize, notes))
+
+    def projected(note):
+        return dict(section=note["section"], target=note["target"], reason="CHANGES_REQUESTED")
+    received = list(map(normalize, received))
+    return received in (list(map(normalize, notes)), list(map(projected, notes)))
 
 
 def compare(first, second, notes, answer, feedback):
@@ -506,7 +511,7 @@ def compare(first, second, notes, answer, feedback):
             and first["challenge_id"] != second["challenge_id"], "continuità o nuova attestazione assente")
     require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes)
             and change["previousRevision"] == a["revision"] == b["revision"] - 1
-            and change["previousBasisHash"] == first["progress"]["basisHash"]
+            and change["previousBasisHash"] == a["result"]["binding"]["basisHash"]
             and change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS"
             and change["question"] == " ".join(n["comment"] for n in feedback)
             and change["answer"] == answer, "storico o risposta THS discordante")
