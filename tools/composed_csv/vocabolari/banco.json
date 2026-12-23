@@ -8,7 +8,7 @@
       "intatto": true
     },
     "gateway": {
-      "sorgente": "../../../../wt-250",
+      "sorgente": "../../../../wt-gw-voc",
       "rif": "lavoro",
       "intatto": true
     },

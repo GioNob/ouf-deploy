@@ -33,13 +33,20 @@ def mirror(cartella):
     cartella.mkdir(parents=True, exist_ok=True)
     risorse = []
     tipo = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+    ontologia = ONTO.rstrip("/")
+    # Come nel mirror vero: senza un editore dichiarato Semantic non ammette l'adozione.
+    dichiarazione = "".join(f"<{ontologia}> <{p}> {v} .\n" for p, v in (
+        ("http://purl.org/dc/terms/publisher", "<urn:ouf:banco:editore-sintetico>"),
+        (RDFS + "label", '"Ontologia sintetica del banco"@it')))
 
     def voce(uri, kind, label, classe, *relazioni):
         pred = SKOS + "prefLabel" if kind in ("CONCEPT", "VOCABULARY") else RDFS + "label"
         triple = [(tipo, f"<{classe}>"), (pred, f'"{label}"@it'), *relazioni]
+        if kind in ("CLASS", "PROPERTY"):
+            triple.append((RDFS + "isDefinedBy", f"<{ontologia}>"))
         rdf = "".join(f"<{uri}> <{p}> {v} .\n" for p, v in triple)
-        risorse.append(dict(uri=uri, type=kind, labels={"it": [label]}, comments={}, ontology=ONTO,
-                            sourceFile="Ontologie/BancoSintetico.ttl", rdf=rdf, ontologyRdf=None))
+        risorse.append(dict(uri=uri, type=kind, labels={"it": [label]}, comments={}, ontology=ontologia,
+                            sourceFile="Ontologie/BancoSintetico.ttl", rdf=rdf, ontologyRdf=dichiarazione))
 
     voce(CLASSE, "CLASS", "Campione", OWL + "Class")
     voce(ONTO + "identificativo", "PROPERTY", "Identificativo", OWL + "DatatypeProperty",
@@ -52,7 +59,7 @@ def mirror(cartella):
     for codice, label in VOCI.items():
         voce(SCHEMA + "/" + codice, "CONCEPT", label, SKOS + "Concept",
              (SKOS + "notation", f'"{codice}"'), (SKOS + "inScheme", f"<{SCHEMA}>"))
-    raw = "".join(v["rdf"] for v in risorse).encode()
+    raw = (dichiarazione + "".join(v["rdf"] for v in risorse)).encode()
     file = cartella / risorse[0]["sourceFile"]
     file.parent.mkdir(exist_ok=True)
     file.write_bytes(raw)

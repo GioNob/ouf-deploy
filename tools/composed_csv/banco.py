@@ -124,10 +124,11 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
             _passo(banco, "/servizi/prepara.py", "permessi")
         if indice == 4 and compose(banco, "run", "--rm", "-T", "mcp-migrazione").returncode:
             raise SystemExit("migrazione di MCP fallita")
-    if banco.vocabolari and not (banco.generati / "semantic/pubblicato.json").exists():
-        catalogo(banco, "ontopia")
     if proposte:
         _passo(banco, "/servizi/prova.py", "proposte")
+    # Dopo le proposte: Onboarding legge il catalogo e Semantic lo notifica solo con quei permessi.
+    if banco.vocabolari and not (banco.generati / "semantic/pubblicato.json").exists():
+        catalogo(banco, "ontopia")
 
 
 def _riavvia(banco: Banco, modulo: str) -> None:
@@ -186,7 +187,10 @@ def catalogo(banco: Banco, stato: str) -> None:
         compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
         configura.tutto(banco)
         _riavvia(banco, "semantic")  # volume appena creato, V33 e frame ancora assenti
-    _passo(banco, "/servizi/catalogo.py", stato)
+    if banco.vocabolari:  # un indirizzo del mirror si adotta, non si propone a mano
+        _passo(banco, "/servizi/adotta.py", "vocabolari")
+    else:
+        _passo(banco, "/servizi/catalogo.py", stato)
     pubblicazione = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))
     if banco.vocabolari and (pubblicazione.get("pubblicati") != 4 or pubblicazione.get("scartati")):
         raise SystemExit("Catalogo D-158 incompleto: attesi la classe Campione e i tre campi")

@@ -2,6 +2,7 @@
 
 adotta.py <classe> <iri> <testo> [CLASS]   un termine; «-» se la classe della riga non serve
 adotta.py sito                             i sette termini pubblicati sul sito, se non ci sono già
+adotta.py vocabolari                       la classe Campione e i tre campi del mirror sintetico D-158
 Il titolare sintetico cerca, adotta, prepara la revisione e chiede l'approvazione dagli strumenti MCP. Un revisore sintetico
 diverso approva e pubblica dalle rotte THS. Le conferme provano il meccanismo, non sono decisioni umane.
 """
@@ -11,7 +12,7 @@ import time
 import uuid
 
 from catalogo import CLASSE_DEL_SITO, Responsabile
-from persona import P, Persona
+from persona import P, SESSIONI, Persona
 from prova import Mcp
 
 ONTOPIA = "https://w3id.org/italia/onto/"
@@ -20,6 +21,9 @@ SITO = [("-", CLASSE_DEL_SITO, "punto di interesse", "CLASS"), *((CLASSE_DEL_SIT
     ("CLV/fullAddress", "indirizzo completo"), ("CLV/lat", "latitudine"), ("CLV/long", "longitudine"),
     ("CLV/hasIdentifier", "ha identificativo"))),
     ("-", ONTOPIA + "POI/POIofficialName", "nome ufficiale", "PROPERTY")]  # senza dominio: cercata per la classe non si trova
+CAMPIONE = ONTOPIA + "BancoSintetico/"
+VOCABOLARI = [("-", CAMPIONE + "Campione", "campione", "CLASS"),
+              *((CAMPIONE + "Campione", CAMPIONE + t, t, "PROPERTY") for t in ("identificativo", "denominazione", "finitura"))]
 mcp = Mcp(Persona("titolare"))
 
 
@@ -93,7 +97,10 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
             raise SystemExit(f"FAIL {iri} pubblicato ma non trovato nel catalogo")
         time.sleep(10)
     print(f"PASS adottato e ritrovato in {time.monotonic() - inizio:.0f} s: {iri}", flush=True)
+    return esito["publicationSetId"]
 
 
-for voce in SITO if sys.argv[1:] == ["sito"] else [sys.argv[1:]]:
-    adotta(*voce)
+insiemi = [adotta(*voce) for voce in {"sito": SITO, "vocabolari": VOCABOLARI}.get(sys.argv[1], [sys.argv[1:]])]
+if sys.argv[1:] == ["vocabolari"]:
+    (SESSIONI / "catalogo.json").write_text(json.dumps(
+        {"pubblicati": sum(x is not None for x in insiemi), "publicationSetId": insiemi[-1]}), encoding="utf-8")
