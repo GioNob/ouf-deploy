@@ -341,9 +341,13 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
     require(source["schemaHash"] == schema, "schemaHash discordante")
     binding = dict(planHash=fingerprint(plan), profileHash=fingerprint(source),
                    basisHash=fingerprint({k: v for k, v in model.items() if k != "result"}))
-    require(all(model["result"]["binding"][k] == v for k, v in binding.items())
-            and binding["basisHash"] == progress["basisHash"]
-            == station["basisHash"] and binding["profileHash"] == progress["profileHash"], "binding discordante")
+    confronti = {"modello " + k: model["result"]["binding"][k] == v for k, v in binding.items()}
+    confronti |= {"scheda " + k: progress[k] == binding[k] for k in ("basisHash", "profileHash")}
+    # Con un vocabolario la chat riporta l'impronta della proposta inviata, la scheda quella verificata.
+    verificata = any("rule" in leaf.get("codelist", {}) for leaf in plan["leaves"])
+    confronti["chat basisHash"] = (station["basisHash"] == binding["basisHash"]) != verificata
+    discordi = [k for k, uguale in confronti.items() if not uguale]
+    require(not discordi, "binding discordante: " + ", ".join(discordi))
     rules = model["result"]["rules"]
     require(rules and all(r["status"] == "PASS" for r in rules)
             and any(r.get("owner") == "SEMANTIC" for r in rules), "verifica Semantic non positiva")

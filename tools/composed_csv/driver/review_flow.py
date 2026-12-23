@@ -269,9 +269,11 @@ class Flow:
             if self.revision == 2:
                 require(obs["basisHash"] != self.first["progress"]["basisHash"], "base R1 riutilizzata")
             offset = args.get("offset", 0)
-            if not offset:
-                self.fragments = []
-            require(offset == len(self.fragments), "pagina ROW_MODEL incompleta")
+            # ouf.wait restituisce lo stato senza pagine: restano valide quelle già lette.
+            if data.get("items"):
+                if not offset:
+                    self.fragments = []
+                require(offset == len(self.fragments), "pagina ROW_MODEL incompleta")
             self.station = obs
             self.fragments.extend(data.get("items", []))
             for item in data.get("items", []):
