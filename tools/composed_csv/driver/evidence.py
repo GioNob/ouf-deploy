@@ -312,6 +312,10 @@ def challenge_expiry(progress, card=None, previous=None):
     return min(dates, default=None)
 
 
+def verificato(plan):
+    return any("rule" in leaf.get("codelist", {}) for leaf in plan["leaves"])
+
+
 def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *,
                  compact_local=False, terms_published=False, diagnostics=None):
     data = station["data"]
@@ -342,10 +346,10 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
     binding = dict(planHash=fingerprint(plan), profileHash=fingerprint(source),
                    basisHash=fingerprint({k: v for k, v in model.items() if k != "result"}))
     confronti = {"modello " + k: model["result"]["binding"][k] == v for k, v in binding.items()}
-    confronti |= {"scheda " + k: progress[k] == binding[k] for k in ("basisHash", "profileHash")}
-    # Con un vocabolario la chat riporta l'impronta della proposta inviata, la scheda quella verificata.
-    verificata = any("rule" in leaf.get("codelist", {}) for leaf in plan["leaves"])
-    confronti["chat basisHash"] = (station["basisHash"] == binding["basisHash"]) != verificata
+    confronti["scheda profileHash"] = progress["profileHash"] == binding["profileHash"]
+    # Con un vocabolario stato e chat riportano l'impronta della proposta, il modello quella verificata.
+    confronti["scheda basisHash"] = (progress["basisHash"] == binding["basisHash"]) != verificato(plan)
+    confronti["chat basisHash"] = station["basisHash"] == progress["basisHash"]
     discordi = [k for k, uguale in confronti.items() if not uguale]
     require(not discordi, "binding discordante: " + ", ".join(discordi))
     rules = model["result"]["rules"]
@@ -476,7 +480,7 @@ def inspect_access(before, after, reply, ordinals, *, vocabolari=False):
                    basisHash=fingerprint({k: v for k, v in new.items() if k != "result"}))
     require(result["status"] == "PASS" and all(r["status"] == "PASS" for r in result["rules"])
             and all(result["binding"][k] == v for k, v in binding.items())
-            and progress["basisHash"] == binding["basisHash"]
+            and (progress["basisHash"] == binding["basisHash"]) != verificato(new["plan"])
             and progress["receiptRef"] != before["progress"]["receiptRef"], "apertura senza nuova verifica")
     require(after["challenge_id"] == reply["challengeId"] != before["challenge_id"]
             and after["status"] == "CREATED" and after["onboardingState"] == "IN_REVIEW"
