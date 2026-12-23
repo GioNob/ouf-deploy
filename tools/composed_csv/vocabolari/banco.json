@@ -3,7 +3,7 @@
   "dati": "../../../../_corsie/banco-vocabolari",
   "moduli": {
     "mcp": {
-      "sorgente": "../../../../wt-255",
+      "sorgente": "../../../../wt-mcp-voc",
       "rif": "lavoro",
       "intatto": true
     },
