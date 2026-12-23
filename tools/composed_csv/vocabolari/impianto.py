@@ -1,7 +1,7 @@
 """Configurazione esclusiva del banco CSV D-158."""
 from copy import deepcopy
 import json
-from . import PACCHETTO, rilascio
+from . import PACCHETTO
 
 
 def matrice(banco):
@@ -26,9 +26,8 @@ def configura(banco, servizio, valori):
                        "first-lot-url": url("FIRST_LOT"), "first-lot-token-file": token("FIRST_LOT"),
                        "first-lot-client": "ouf-ingestion"})
     elif servizio == "semantic":
-        pin = json.loads((banco.generati / "semantic/rilascio.json").read_bytes())
         valori["index-readers"] = "ouf-ingestion,ouf-udp"
-        valori["vocabularies"] = [rilascio(banco.parametri["ontopia"], pin["catalogHash"])]
+        # Nessun vocabolario preconfigurato: Semantic deve ricavarlo dal catalogo, come sul sito.
         valori["remote"]["pin-uri"] = url("PIN_CSV")
     elif servizio == "udp":
         valori.update({"codelist-index-directory": "/stato/indice",

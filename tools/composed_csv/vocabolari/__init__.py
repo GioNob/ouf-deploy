@@ -2,7 +2,6 @@
 from collections import Counter
 import hashlib
 import json
-import uuid
 
 BASE = "https://w3id.org/italia/onto/"
 ONTO = BASE + "BancoSintetico/"
@@ -71,18 +70,6 @@ def mirror(cartella):
         formatVersion=1, commit=sha(raw)[:40], date="2026-12-01T00:00:00Z", artifactSha256=artifact,
         files={risorse[0]["sourceFile"]: sha(raw)}, counts=dict(counts, RELATIONSHIP=0, ONTOLOGY=0),
         excludedFiles={}, topConceptLinksPreserved=True))
-
-
-def rilascio(cartella, catalog_hash):
-    # OntopiaIndex:87, OntopiaMirrorProvider:140, DiscoveryLexicalRanking.Settings.
-    manifest = (cartella / "manifest.json").read_bytes()
-    index = sha(("ontopia-index-v2\n" + json.loads(manifest)["artifactSha256"]).encode())
-    ranking = ("Settings[threshold=0.59, labelWeight=0.9, localNameWeight=0.81, commentWeight=0.04, "
-               "descriptionWeight=0.045, sampleWeight=0.05, domainWeight=0.06]")
-    generation = sha("\n".join([sha(manifest), index, ranking, CV, BASE]).encode())
-    return {"catalog-hash": catalog_hash, "generation": generation, "property-iri": PROP,
-            "range-iri": SKOS + "Concept", "scheme-iri": SCHEMA, "edition": "1.0.0",
-            "revision-id": str(uuid.uuid5(uuid.NAMESPACE_URL, SCHEMA + generation))}
 
 
 def proposta():
