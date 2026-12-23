@@ -300,4 +300,6 @@ class Gateway:
         require(card.get("termVerification", "COMPLETE") == "COMPLETE", "termini della scheda non verificati")
         body = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
         body.update({k: card[k] for k in ("comparisonFingerprint", "termReviewFingerprint") if card.get(k)})
+        if card.get("csvPractice"):
+            body["consentExpiresAt"] = None  # come la pagina quando la persona non indica una scadenza
         return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session, body)
