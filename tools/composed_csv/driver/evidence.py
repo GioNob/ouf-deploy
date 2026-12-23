@@ -1,5 +1,6 @@
 """Verifiche indipendenti sui dati visibili, senza serializzare risposte private."""
 from contextlib import contextmanager
+import copy
 import csv
 import io
 import re
@@ -316,6 +317,17 @@ def verificato(plan):
     return any("rule" in leaf.get("codelist", {}) for leaf in plan["leaves"])
 
 
+def decisioni(plan):
+    """Il piano senza ciò che ogni verifica rigenera: ricevuta, versione della regola e impronta che ne deriva."""
+    plan = copy.deepcopy(plan)
+    for leaf in plan["leaves"]:
+        if "rule" in leaf.get("codelist", {}):
+            for key in ("verification", "evidenceRef", "ruleHash"):
+                leaf["codelist"].pop(key, None)
+            leaf["codelist"]["rule"].pop("ruleVersion", None)
+    return plan
+
+
 def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *,
                  compact_local=False, terms_published=False, diagnostics=None):
     data = station["data"]
@@ -460,16 +472,16 @@ def inspect_access(before, after, reply, ordinals, *, vocabolari=False):
     opened = {header[i] for i in ordinals}
     access = ("dataAccessLabel", "accessReason")
     def rest(model):
-        plan = {k: v for k, v in model["plan"].items() if k not in ("leaves", "change")}
-        leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in model["plan"]["leaves"]]
-        if vocabolari:
-            for leaf in leaves:
-                if leaf["field"] == "finitura":
-                    c = leaf["codelist"]
-                    sha(c["verification"]["receiptHash"])
-                    uuid(c["verification"]["assessmentRef"])
-                    require(c["ruleHash"] == fingerprint(c["rule"]), "regola D-158 discordante")
-                    leaf["codelist"] = {k: v for k, v in c.items() if k not in ("verification", "evidenceRef")}
+        source = model["plan"]
+        for leaf in source["leaves"] if vocabolari else ():
+            c = leaf.get("codelist", {})
+            if "rule" in c:
+                sha(c["verification"]["receiptHash"])
+                uuid(c["verification"]["assessmentRef"])
+                require(c["ruleHash"] == fingerprint(c["rule"]), "regola D-158 discordante")
+        source = decisioni(source) if vocabolari else source
+        plan = {k: v for k, v in source.items() if k not in ("leaves", "change")}
+        leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in source["leaves"]]
         return {k: v for k, v in model.items() if k not in ("plan", "result", "revision")}, plan, leaves
     require(rest(old) == rest(new) and new["revision"] == old["revision"] + 1 == reply["revision"],
             "l'apertura cambia anche altre scelte")
@@ -509,12 +521,15 @@ def compare(first, second, notes, answer, feedback):
             and first["progress"]["receiptRef"] != second["progress"]["receiptRef"]
             and first["configuration_hash"] != second["configuration_hash"]
             and first["challenge_id"] != second["challenge_id"], "continuità o nuova attestazione assente")
-    require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes)
-            and change["previousRevision"] == a["revision"] == b["revision"] - 1
-            and change["previousBasisHash"] == a["result"]["binding"]["basisHash"]
-            and change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS"
-            and change["question"] == " ".join(n["comment"] for n in feedback)
-            and change["answer"] == answer, "storico o risposta THS discordante")
+    require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes), "storico THS discordante")
+    require(change["previousRevision"] == a["revision"] == b["revision"] - 1
+            and change["previousBasisHash"] == a["result"]["binding"]["basisHash"], "revisione precedente discordante")
+    # Con un vocabolario il commento libero non arriva a MCP, che scrive una domanda per ogni segnalazione.
+    question = (all(n["section"] != "FIELD" or n["target"] in change["question"] for n in notes)
+                if verificato(old) else change["question"] == " ".join(n["comment"] for n in feedback))
+    require(change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS" and question
+            and change["answer"] == answer, "risposta THS discordante")
+    old, new = decisioni(old), decisioni(new)
     header = a["source"]["projection"]["header"]
     fields = set(header)
     def substance(leaf):
