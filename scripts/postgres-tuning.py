@@ -56,8 +56,8 @@ EXPLAIN = {
     "POSTGRES_CONTAINER_NOT_FOUND": "nessun contenitore Docker con il nome del profilo. Questo strumento gestisce solo "
                                     "PostgreSQL in un contenitore: per un'altra installazione usare la sua procedura.",
     "POSTGRES_IN_RECOVERY": "la base dati e' una replica o sta ancora recuperando.",
-    "POSTGRES_NOT_ANSWERING": "il contenitore e' in esecuzione ma PostgreSQL non risponde. Nessun riavvio era stato "
-                              "approvato, quindi non viene fermato: rilanciare quando risponde.",
+    "POSTGRES_NOT_ANSWERING": "il contenitore e' in esecuzione ma PostgreSQL non risponde. Nessun riavvio approvato "
+                              "e' avvenuto, quindi non viene fermato: rilanciare quando risponde.",
     "POSTGRES_NOT_HEALTHY": "dopo il riavvio PostgreSQL non ha risposto nel tempo del profilo.",
     "POSTGRES_NOT_RUNNING": "il contenitore non e' in esecuzione. Se un'esecuzione e' stata interrotta, rilanciare "
                             "lo stesso comando: chiude da solo l'operazione aperta.",

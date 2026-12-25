@@ -212,7 +212,7 @@ class Tuning:
         wrong += self.drift(self.host.snapshot(), seen["snapshot"])
         require(not wrong, "REHEARSAL_DIFFERS:" + ",".join(sorted(wrong)))
 
-    def begin(self, digest, plan, before, after, done):
+    def begin(self, digest, plan, before, after, done, generation):
         journal = self.journal()
         same = journal and journal["plan"] == digest and journal["phase"] in {"applied", "restarted", "return-pending"}
         undone = "returned" if not same else journal["phase"] if journal["phase"] in REST else journal["undone"]
@@ -221,14 +221,14 @@ class Tuning:
                  for side, document in (("before", before), ("after", after))}
         self.enter("writing", plan=digest, cid=plan["container"]["cid"], directory=plan["dataDirectory"],
                    done=done, undone=undone,
-                   approved=False, waiting=[],
+                   generation=generation, approved=False, waiting=[],
                    # The rollback always aims at the settings found before the first change of this plan.
                    original=journal["original"] if same else sides["before"], **sides)
 
     def change(self, digest, plan, before, after, done, restart=False):
         """The only way from one settings file to another. Returns what really happened."""
         generation, seen = self.host.frame()["startedAt"], self.host.snapshot()
-        self.begin(digest, plan, before, after, done)
+        self.begin(digest, plan, before, after, done, generation)
         result = dict(restarted=False)
         try:
             if after["sha"] != before["sha"]:
@@ -278,13 +278,16 @@ class Tuning:
     # Return
 
     def serving(self, journal):
-        """Down means stopped, or silent after an approved restart. Anything else is left alone."""
-        if journal["approved"] or journal["phase"] == "return-failed":
-            return self.host.healthy(self.cfg["healthTimeoutSeconds"])
-        if self.host.frame()["status"] != "running":
-            return False
-        require(self.host.healthy(self.cfg["healthTimeoutSeconds"]), "POSTGRES_NOT_ANSWERING")
-        return True
+        """Down means stopped, starting over and over, or silent after a restart that was approved and
+        did happen. Any other silent database is left alone: it may be at work."""
+        first = self.host.frame()["startedAt"]
+        if self.host.healthy(self.cfg["healthTimeoutSeconds"]):
+            return True
+        frame = self.host.frame()
+        down = frame["status"] != "running" or frame["startedAt"] != first
+        restarted = journal["approved"] and frame["startedAt"] != journal["generation"]
+        require(down or restarted or journal["phase"] == "return-failed", "POSTGRES_NOT_ANSWERING")
+        return False
 
     def give_back(self, journal):
         return self.take_back(journal) if self.serving(journal) else self.recover(journal)

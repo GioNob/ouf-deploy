@@ -45,7 +45,7 @@ La caduta della sessione SSH e Ctrl-C non fermano una modifica iniziata. Se il p
 | Il file è stato cambiato da altri nel frattempo | `CONFIGURATION_CHANGED`: niente viene sovrascritto. `close`, poi un nuovo `plan` |
 | Il contenitore è stato ricreato | `OPERATION_ON_REPLACED_CONTAINER`: `close`, poi un nuovo `plan` |
 | Il contenitore è fermo | Viene avviato con il file precedente. Se il file era stato cambiato da altri, la loro versione resta nelle ricevute come `foreign-*.tar` |
-| Il contenitore è in esecuzione ma PostgreSQL non risponde, e nessun riavvio era stato approvato | `POSTGRES_NOT_ANSWERING`: non viene fermato |
+| Il contenitore è in esecuzione ma PostgreSQL non risponde, e nessun riavvio approvato è avvenuto | `POSTGRES_NOT_ANSWERING`: non viene fermato |
 
 Il riavvio è una sola richiesta a Docker, che la completa anche se lo strumento muore: non esiste un momento in cui la base dati è ferma in attesa di un secondo comando. **Resta un caso:** PostgreSQL non parte con i valori nuovi, il contenitore non ha una politica di riavvio (il piano avvisa con `NO_RESTART_POLICY`) e proprio in quei secondi il processo viene ucciso. Il contenitore resta fermo finché si rilancia lo stesso comando. Con una politica di riavvio Docker continua a riprovare e, appena il file precedente è al suo posto, riparte da solo.
 

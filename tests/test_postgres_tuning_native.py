@@ -99,7 +99,7 @@ class NativeTuning(unittest.TestCase):
         self.assertEqual(self.host.frame()["startedAt"], started)
 
         # A transaction of any client counts as work, also without a declared lot.
-        client = threading.Thread(target=docker, args=("exec", self.cfg["container"], "psql", "-U", "fixture_admin",
+        client = threading.Thread(target=docker, kwargs=dict(check=False), args=("exec", self.cfg["container"], "psql", "-U", "fixture_admin",
                                   "-d", "postgres", "-c", "SELECT pg_sleep(60)"))
         client.start()
         time.sleep(4.5)

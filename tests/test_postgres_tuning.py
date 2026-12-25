@@ -369,6 +369,16 @@ class OperationTest(unittest.TestCase):
         self.assertIn(self.go("apply", digest)["status"], ("APPLIED", "ALREADY_APPLIED"))
         self.assertEqual(self.stops(), [])
 
+    def test_slow_probe_after_an_approval_not_yet_used_never_stops_the_database(self):
+        digest = self.go("plan")["planSha256"]
+        self.host.busy, self.host.answers = [[]] * 7 + [["ingestion-runs"]], [False]
+        self.held("POSTGRES_NOT_ANSWERING", "restart", digest)
+        self.assertEqual((self.stops(), self.host.up), ([], True))
+        self.host.busy, self.host.answers = ["ingestion-runs"], [False]
+        self.held("POSTGRES_NOT_ANSWERING", "restart", digest)
+        self.held("WORK_IN_PROGRESS", "restart", digest)
+        self.assertEqual((self.stops(), self.host.file), ([], {}))
+
     # Files that differ from the running values
 
     def test_waiting_values_hold_the_plan(self):
