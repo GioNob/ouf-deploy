@@ -43,6 +43,16 @@ docker stop prova && docker start prova   # torna al cancello
 docker rm -f prova
 ```
 
+## Prima di attivare il primo modulo
+
+Installare in quest'ordine, dalla stessa revisione approvata, tutti i programmi che riconoscono il cancello. Una versione precedente rifiuta quello nuovo.
+
+1. **Esecutore dei rilasci.** Una versione precedente ignora la sezione `resilience` senza avvisare: nel plan mancano le due righe su ripartenza e memoria. In quel caso non approvare.
+2. **Riavvio governato** della piattaforma.
+3. **Rinnovo automatico dei certificati** SeaweedFS, che riavvia Onboarding e UDP. **Finché non è reinstallato è vietato attivare la sezione su questi due moduli**: il rinnovo si fermerebbe con `CLIENT_GATE_ENTRYPOINT_UNPROVEN`, anche nel ritorno, e il certificato arriverebbe a scadenza. Il book non sostituisce da solo un codice già installato: seguire la [finestra governata](../tools/cert_autorenew/README.md#consegna-al-sito), con il timer sospeso, poi verificare che il timer sia attivo.
+
+Per Semantic i cambi di interruttore della pipeline riconoscono il nuovo cancello con l'esecutore del punto 1. Il comando richiede `maxRamPercentage` uguale a 75. Se `JDK_JAVA_OPTIONS` indica un file `@opzioni`, come con il modello delle righe attivo, il rilascio rifiuta la sezione: per ora non è attivabile.
+
 ## Attivazione
 
 Aggiungere la sezione al profilo privato del modulo e seguire il [rilascio ordinario](OUF_MODULE_RELEASE.md). La sezione descrive l'intero stato voluto:
@@ -78,14 +88,13 @@ Per spegnere tutto indicare `{"restart": false, "memory": null}` in un nuovo ril
 - Il plan mostra due righe leggibili, una per la ripartenza e una per la memoria. Il ritorno ripristina il predecessore com'era.
 - Il modulo passa dal percorso con revisione completa già usato per i [delta di configurazione](OUF_MODULE_RELEASE.md#delta-di-configurazione).
 - `RestartPolicy` resta `no`.
-- Installare prima l'esecutore e il riavvio governato aggiornati, poi attivare la sezione sul primo modulo. La versione precedente del riavvio governato rifiuta il nuovo cancello.
 - Nel profilo del riavvio governato usare per quel modulo `gate` statico, con l'entrypoint nuovo e `imageId` e `command` del rilascio. L'identità da ricevuta non copre ancora i rilasci con revisione completa e dà `MODULE_CREATE_DRIFT`.
 - I [comandi di emergenza](OUF_PLATFORM_RESTART.md#comandi-equivalenti-in-emergenza) dopo il segnale valgono per il cancello precedente. Con la supervisione l'applicazione è figlia del processo 1: usare il controller.
 
 | Rifiuto del plan | Causa e rimedio |
 |---|---|
 | `INVALID_RESILIENCE` | Campo mancante, estraneo o fuori intervallo |
-| `JAVA_OPTIONS_CONFLICT` | `-Xmx`, `MaxHeapSize`, una quota diversa, un file `@opzioni` o `-XX:-ExitOnOutOfMemoryError` altrove. Togliere l'opzione o dichiarare la stessa quota |
+| `JAVA_OPTIONS_CONFLICT` | `JAVA_TOOL_OPTIONS` contiene già altre opzioni (spostarle in `JDK_JAVA_OPTIONS`), oppure ci sono `-Xmx`, `MaxHeapSize`, una quota diversa, un file `@opzioni` o `-XX:-ExitOnOutOfMemoryError` altrove. Togliere l'opzione o dichiarare la stessa quota |
 | `IMAGE_RESERVED_ENV` | L'immagine dichiara una variabile gestita da questa sezione |
 | `AMBIGUOUS_ENV` | `configDelta` modifica una variabile gestita da questa sezione |
 | `SUPERVISED_STOP_SIGNAL` | L'immagine usa un segnale di arresto diverso da `SIGTERM` |
@@ -135,7 +144,8 @@ Nulla avvia oggi questo programma. Il rinnovo installato per il token di policy 
 
 ```bash
 cd tests
-python -B -m unittest test_module_release_resilience test_issuer_public_key test_platform_restart -v
+python -B -m unittest test_module_release_resilience test_supervised_gate_semantic test_issuer_public_key test_platform_restart -v
+python -B -m unittest discover -s ../tools/cert_autorenew -v
 ```
 
 Le prove della shell richiedono un sistema POSIX, quelle della chiave il comando `openssl`.
