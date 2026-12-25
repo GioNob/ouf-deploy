@@ -71,7 +71,8 @@ EXPLAIN = {
                         "e' stato cambiato.",
     "RESTART_APPROVAL_REQUIRED": "per tornare ai valori precedenti serve un riavvio: aggiungere --restart.",
     "RETURN_FAILED": "le impostazioni precedenti sono di nuovo nel file ma PostgreSQL non risponde ancora: rilanciare "
-                     "lo stesso comando, controlla e fa un solo altro tentativo.",
+                     "lo stesso comando, controlla e fa un solo altro tentativo. Se non basta la causa e' fuori da "
+                     "queste impostazioni: guardare i log del contenitore.",
     "RETURN_NEEDS_RESTART": "PostgreSQL e' in servizio e il file e' quello precedente, ma questi valori tornano solo "
                             "con un riavvio: quando si puo', lanciare rollback di quel piano con --restart.",
     "RETURNED_TO_PREVIOUS": "la modifica non e' riuscita; le impostazioni precedenti sono di nuovo attive e verificate.",

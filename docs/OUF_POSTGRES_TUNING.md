@@ -102,6 +102,7 @@ Nessun comando fa domande. Dopo `restart`, `platform-restart.sh plan start` most
 
 ## Limiti
 
+- Lo strumento scrive solo `postgresql.auto.conf`. Se PostgreSQL non parte per un errore di altri in `postgresql.conf` o per un guasto diverso, nessun comando lo ripara: l'esito resta `RETURN_FAILED` e la causa è nei log del contenitore.
 - `pg_dumpall` non contiene queste impostazioni: su un host ricostruito si rifanno `plan` e `apply`. Profilo e ricevute vanno aggiunti ai `paths` della cattura con `capture.restart`.
 - Un valore proprio di un ruolo o di un database resta in vigore per lui; il piano lo segnala. Un valore che non si può confrontare con quello nel file, perché nascosto così o perché appartiene a un'estensione, è segnalato come `NOT_COMPARABLE`.
 - Se la rete Docker non assegna un indirizzo fisso, dopo il riavvio può cambiare: `restart` lo riferisce in `addressChanged`.
