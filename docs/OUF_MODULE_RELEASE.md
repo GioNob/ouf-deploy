@@ -122,6 +122,10 @@ Con binding `database`, dopo una ricevuta `READY` la perdita di `database.privat
 
 Il comando di migrazione rimane in `migration-plan.json`. Questo file, `baseline.private.json` e `return-frame.json` restano nella custodia di root (file 0600, directory 0700). La review della migrazione pubblica versioni, checksum e digest. Risultati e ricevute trasmessi dal dispatcher, stdout/stderr, riepilogo, notice e artefatti dei workflow sono output pubblicati.
 
+## Ripartenza automatica e memoria
+
+La sezione facoltativa `resilience` del profilo attiva la ripartenza dopo un errore e il limite di memoria. Senza la sezione il rilascio non cambia. [Campi, effetti e rifiuti](OUF_SERVICE_SELF_RECOVERY.md)
+
 ## Prima installazione (`module-install`)
 
 Il custode completa `modules.<modulo>.install` nel profilo A2 privato. La voce del modulo fornisce nome del container, gate, readiness, reti, socket, nsenter, CI, inbox e journal. Usare un UID numerico positivo, ed eventualmente un GID e gruppi supplementari numerici. Ogni dato persistente richiede un bind. Ogni destinazione dichiarata in `Config.Volumes`, compreso `/tmp`, richiede un bind o un tmpfs esplicito. [Sezione di esempio](module-install.example.json)

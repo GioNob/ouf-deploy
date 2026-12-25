@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 from .contract import ENTRY, Held, candidate_command, require, verify_labels
 from .postgres import database_snapshot
-
+from . import supervised_gate
 
 PROBE = """
 import http.client, sys
@@ -168,14 +168,14 @@ class Docker:
 
     def process(self, doc, gated):
         command = self.p["gate"]["command"]
-        if "candidate" in self.p and (self.is_candidate(doc) if "configDelta" in self.p else doc["Image"] == self.p["ci"]["imageId"]):
+        if "candidate" in self.p and (self.is_candidate(doc) if {"configDelta", "resilience"} & set(self.p) else doc["Image"] == self.p["ci"]["imageId"]):
             command = candidate_command(command, self.p["candidate"])
-        pid = doc["State"]["Pid"]
+        pid, entry = doc["State"]["Pid"], (doc.get("Config") or {}).get("Entrypoint") or ENTRY
         if not doc["State"]["Running"] or pid <= 0:
             return False
-        root = Path("/proc", str(pid))
+        root = supervised_gate.observed_process(Path("/proc", str(pid)), entry, command, gated)
         try:
-            expected_argv = ENTRY + command if gated else command
+            expected_argv = entry + command if gated else command
             if (root / "cmdline").read_bytes() != b"\0".join(arg.encode() for arg in expected_argv) + b"\0":
                 return False
             if not gated:

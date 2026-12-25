@@ -5,7 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import tempfile
 
-from . import flyway, postgres, reviewed, public_output
+from . import flyway, postgres, resilience, reviewed, public_output
 from .contract import (CI_COORDINATES, INGESTION_STARTUP_FLAGS, MCP_CI_COORDINATES, Held, SHA, diagnostic,
                        digest, jar_name, matches, package, require, validate)
 from .docker import Docker
@@ -53,7 +53,7 @@ def observe(p, rt, previous_release=None):
                 "PREDECESSOR_CHANGED")
     check_persistent_paths(p, old)
     baseline(p, old, predecessor_image=previous["imageId"] if previous else None)
-    require(old["Image"] != p["ci"]["imageId"] or "configDelta" in p, "ALREADY_INSTALLED")
+    require(old["Image"] != p["ci"]["imageId"] or "configDelta" in p or resilience.changes(p, old), "ALREADY_INSTALLED")
     require(all(rt.inspect(p[k], missing=True) is None for k in ("retainedName", "failedName")),
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")

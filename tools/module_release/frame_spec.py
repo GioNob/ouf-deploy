@@ -226,13 +226,13 @@ def create_request(spec, image_facts, plan_sha256):
           and argv(spec["gate"]["command"]), "INVALID_CREATE_IDENTITY")
     check_image_volumes(image_facts["Config"].get("Volumes"), spec)
     endpoints = validate_networks(spec["networks"], image_facts["networks"])
-    return {"Image": image_facts["imageId"], "User": section["user"], "Env": env,
+    return resilient(spec, image_facts, {"Image": image_facts["imageId"], "User": section["user"], "Env": env,
             "Entrypoint": list(ENTRY), "Cmd": list(spec["gate"]["command"]),
             "Labels": {"ouf.install.plan": plan_sha256},
             "NetworkingConfig": {"EndpointsConfig": endpoints},
             "HostConfig": {"NetworkMode": sorted(endpoints)[0], "Mounts": mounts, "Tmpfs": tmpfs,
                            "ReadonlyRootfs": section["readonlyRootfs"], "GroupAdd": section["groupAdd"],
-                           "RestartPolicy": {"Name": "no"}}}
+                           "RestartPolicy": {"Name": "no"}}})
 
 
 def create_with_custody(spec, image_facts, plan_sha256):
@@ -272,3 +272,11 @@ def bind_owners(entry, mount, info, writable_uid):
         check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
         owners.add(writable_uid)
     return owners
+
+
+def resilient(spec, image_facts, request):
+    if "resilience" not in spec:
+        return request
+    from . import resilience  # The installer checks this grammar without the release modules.
+    resilience.launch(spec, request, request["HostConfig"])
+    return resilience.check_launch(spec, request, image_facts["Config"])

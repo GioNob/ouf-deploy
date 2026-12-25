@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from .profile import HEX, Held, custody, require
+from .profile import HEX, Held, custody, require, supervised_gate
 
 # A header followed by one record per endpoint. IPAMConfig survives stop.
 INSPECT = (
@@ -48,7 +48,7 @@ def pid1_state(pid, gate):
     expected = [os.fsencode(arg) for arg in gate["command"]] + [b""]
     if argv == [os.fsencode(arg) for arg in gate["entrypoint"]] + expected:
         caught = int(status["SigCgt"], 16) & (1 << (signal.SIGUSR1 - 1))
-        return "armed" if caught else "arming"
+        return supervised_gate.pid1_state(proc, gate) if supervised_gate.is_supervised(gate["entrypoint"]) else "armed" if caught else "arming"
     if argv == expected:
         command = gate["command"][0]
         exe = (proc / "exe").readlink()

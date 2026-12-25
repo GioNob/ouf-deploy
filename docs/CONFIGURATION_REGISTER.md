@@ -169,6 +169,13 @@ Per il 58q, la voce di custodia prevista è `deploy.module-release.config-delta@
 | `deploy.module-install.journal@1` | Vista coerente cifrata di piano, intenti, CID, generazione, claim USR1 e isolamento | Ripristinare insieme allo stato per run, verificare nome e label prima della ripresa |
 | `deploy.module-install.store@1` | Prima dell’apply acquisire con il proprietario applicativo le directory RW, owner, ACL e copia consistente del DB condiviso, inclusi WAL e SHM quando presenti | Ripristinare con i writer coordinati, verificare consistenza e accessi del servizio, del collector e delle sonde |
 
+## Ripartenza automatica, memoria e chiave dell'emittente
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Sezione `resilience` · custode del profilo di rilascio | In `modules.<modulo>` ripartenza, attese, limite di memoria e quota Java. Nessun segreto. | Con il profilo privato del modulo e la ricevuta del rilascio. | Ripetere il rilascio approvato e verificare le due righe del plan. [Procedura](OUF_SERVICE_SELF_RECOVERY.md) |
+| Configurazione di `issuer_public_key.py` · custode del rinnovo dei token | Emittente, CA, percorsi del token e del PEM pubblico, gruppo e tempi. Il file del token è segreto e resta escluso. | Configurazione e CA. Il PEM si rigenera dall'emittente. | Eseguire `--once` e verificare `CURRENT`. |
+
 ## Adattatore southbound Gateway (D-115)
 
 Collegare queste voci alla distinta privata di `modules.gateway-source-api`, al profilo Onboarding e alle ricevute di installazione, quota e bundle. Proteggere i pin privati con il meccanismo HMAC del rilascio. [Procedura M5–M6](OUF_MODULE_RELEASE.md#adattatore-southbound-gateway-d-115-m5m6)
