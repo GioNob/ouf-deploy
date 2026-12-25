@@ -32,7 +32,7 @@ Se nei file c'è un valore diverso da quello attivo, il piano è `HELD` con `FIL
 ## Come si torna indietro
 
 - **`apply` non riesce.** Il file precedente torna al suo posto e viene ricaricato. Esito `RETURNED_TO_PREVIOUS` con la causa.
-- **Dopo il riavvio PostgreSQL non risponde** entro `healthTimeoutSeconds`. Lo strumento rimette il file precedente, il cui avvio è già stato provato, e riavvia una volta. Sul banco un avvio impossibile è tornato in servizio in circa 20 secondi, contando anche i controlli iniziali. Se non basta, l'esito è `RETURN_FAILED`: ogni nuovo comando controlla e fa un solo altro tentativo.
+- **Dopo il riavvio PostgreSQL non risponde** entro `healthTimeoutSeconds`. Lo strumento rimette il file precedente, il cui avvio è già stato provato, e riavvia una volta. Sul banco un avvio impossibile è tornato in servizio in circa 40 secondi, contando anche i controlli iniziali. Se non basta, l'esito è `RETURN_FAILED`: ogni nuovo comando controlla e fa un solo altro tentativo.
 - **Dopo il riavvio PostgreSQL risponde ma un valore non è quello atteso.** Il file precedente torna al suo posto e la base dati resta in servizio. L'esito `RETURN_NEEDS_RESTART` elenca i valori che tornano solo con un riavvio: quando si può, `rollback` con `--restart`.
 - **Su richiesta.** `rollback` con lo stesso piano.
 
