@@ -42,6 +42,14 @@ def observed(name, setting, unit):
     return float(setting) if kind == "real" else setting
 
 
+def limits(name, unit, low, high):
+    """Step and range accepted by the server, in canonical values. A real number has no step."""
+    if KINDS[name] == "real":
+        return [None, float(low), float(high)]
+    step = (SIZE_UNITS if KINDS[name] == "size" else TIME_UNITS)[unit]
+    return [step, int(low) * step, int(high) * step]
+
+
 def show(name, value):
     kind = KINDS[name]
     if kind in ("size", "time"):
@@ -148,6 +156,12 @@ def candidate(budget, facts, policy, pins):
 def check(values, facts, policy):
     """Hard limits, evaluated both on the proposal and again right before each change."""
     problems = []
+    for name, (step, low, high) in facts.get("limits", {}).items():
+        # PostgreSQL would round these values silently: the running ones would never match the plan.
+        if values[name] % step if step else float(show(name, values[name])) != values[name]:
+            problems.append("SETTING_NOT_REPRESENTABLE:" + name)
+        elif not low <= values[name] <= high:
+            problems.append("SETTING_OUT_OF_RANGE:" + name)
     total = memory_base(facts)
     if values["shared_buffers"] > total * 2 // 5:
         problems.append("SHARED_BUFFERS_TOO_LARGE")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run as root from a root-custodied checkout. Every value is an argument, nothing is asked.
 #   postgres-tuning.sh PYTHON PROFILE plan
-#   postgres-tuning.sh PYTHON PROFILE apply|restart|verify PLAN_SHA256
+#   postgres-tuning.sh PYTHON PROFILE apply|restart|verify|close PLAN_SHA256
 #   postgres-tuning.sh PYTHON PROFILE rollback PLAN_SHA256 [--restart]
 set -euo pipefail
 umask 077
@@ -15,7 +15,7 @@ python=$1 profile=$2 mode=$3
 shift 3
 case "$mode:$#" in
   plan:0) args=(plan);;
-  apply:1|restart:1|verify:1|rollback:1) args=("$mode" --plan-sha256 "$1");;
+  apply:1|restart:1|verify:1|rollback:1|close:1) args=("$mode" --plan-sha256 "$1");;
   rollback:2) [[ $2 == --restart ]] || held ARGUMENTS_REQUIRED; args=(rollback --plan-sha256 "$1" --restart);;
   *) held ARGUMENTS_REQUIRED;;
 esac

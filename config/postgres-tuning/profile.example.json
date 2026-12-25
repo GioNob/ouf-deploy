@@ -22,12 +22,44 @@
     {
       "name": "ingestion-runs",
       "database": "<DATABASE_INGESTION>",
-      "sql": "SELECT count(*) FROM ouf_ingestion.ing_run WHERE state IN ('PREFLIGHT','RUNNING','DRAINING')"
+      "sql": "SELECT count(*) FROM ouf_ingestion.ing_run WHERE state IN ('PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')"
+    },
+    {
+      "name": "ingestion-replays",
+      "database": "<DATABASE_INGESTION>",
+      "requires": [
+        "ouf_ingestion.replay_execution"
+      ],
+      "sql": "SELECT count(*) FROM ouf_ingestion.replay_execution WHERE claimed_by IS NOT NULL AND lease_until > now()"
+    },
+    {
+      "name": "ingestion-codelists",
+      "database": "<DATABASE_INGESTION>",
+      "requires": [
+        "ouf_ingestion.codelist_work"
+      ],
+      "sql": "SELECT count(*) FROM ouf_ingestion.codelist_work WHERE finished_at IS NULL AND lease_until > now()"
     },
     {
       "name": "udp-materialization",
       "database": "<DATABASE_UDP>",
       "sql": "SELECT count(*) FROM ouf_udp.materialization_job WHERE claimed_by IS NOT NULL AND lease_until > now()"
+    },
+    {
+      "name": "udp-lot-publication",
+      "database": "<DATABASE_UDP>",
+      "requires": [
+        "ouf_udp.lot_candidate"
+      ],
+      "sql": "SELECT count(*) FROM ouf_udp.lot_candidate WHERE state = 'READY' AND reason = 'VERIFYING' AND due > now()"
+    },
+    {
+      "name": "udp-lot-preparation",
+      "database": "<DATABASE_UDP>",
+      "requires": [
+        "ouf_udp.lot_ahead"
+      ],
+      "sql": "SELECT count(*) FROM ouf_udp.lot_ahead WHERE lease > now()"
     }
   ],
   "settings": {}
