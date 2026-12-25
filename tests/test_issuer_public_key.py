@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-import urllib.error
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import issuer_public_key as subject
@@ -52,14 +52,13 @@ class IssuerKey(unittest.TestCase):
         self.keeper = subject.Keeper(self.config, clock=lambda: self.now)
         self.sign("one")
         test = self
-        class Opener:
-            def open(self, request, timeout):
-                test.requests += 1
-                test.assertEqual(request.full_url, "https://iam.example/realms/x/protocol/openid-connect/certs")
-                if isinstance(test.reply, Exception):
-                    raise test.reply
-                return io.BytesIO(test.reply)
-        self.enterContext(patch.object(subject.urllib.request, "build_opener", lambda *_: Opener()))
+        def fetch(url, context, seconds, limit):
+            test.requests += 1
+            test.assertEqual(url, "https://iam.example/realms/x/protocol/openid-connect/certs")
+            if isinstance(test.reply, Exception):
+                raise test.reply
+            return test.reply if isinstance(test.reply, tuple) else (200, None, test.reply)
+        self.enterContext(patch.object(subject, "fetch", fetch))
 
     def jwks(self, *kids, **changes):
         return json.dumps({"keys": [{"kid": "enc", "kty": "RSA", "use": "enc"}] + [
@@ -105,11 +104,11 @@ class IssuerKey(unittest.TestCase):
     def test_outages_keep_the_old_key_wait_and_recover_alone(self):
         self.check("CURRENT")
         self.sign("two")
-        def http(code, headers=None):
-            return urllib.error.HTTPError("https://iam.example", code, "", headers or {}, None)
+        def http(code, pause=None):
+            return code, pause, b""
         for reply, reason in ((ConnectionError(), "ISSUER_UNREACHABLE"), (http(503), "ISSUER_HTTP_503"),
-                              (http(429, {"Retry-After": "120"}), "ISSUER_HTTP_429"),
-                              (http(503, {"Retry-After": "soon"}), "ISSUER_HTTP_503"), (http(404), "ISSUER_HTTP_404"),
+                              (http(429, "120"), "ISSUER_HTTP_429"),
+                              (http(503, "soon"), "ISSUER_HTTP_503"), (http(404), "ISSUER_HTTP_404"),
                               (b"<html>", "ISSUER_KEYS_UNREADABLE"), (b"[]", "ISSUER_KEYS_UNREADABLE"),
                               (self.jwks("one"), "TOKEN_KEY_NOT_PUBLISHED")):
             with self.subTest(reason=reason):
@@ -176,25 +175,34 @@ class IssuerKey(unittest.TestCase):
 @unittest.skipUnless(OPENSSL, "openssl makes the disposable keys")
 class OverTls(unittest.TestCase):
     """Real socket and certificate: only the configured CA is trusted, redirects are not followed."""
-    def test_real_https(self):
-        case = IssuerKey("setUp")
+    @classmethod
+    def setUpClass(cls):
         IssuerKey.setUpClass()
-        self.addCleanup(IssuerKey.doClassCleanups)
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cls.addClassCleanup(IssuerKey.doClassCleanups)
+        cls.tls = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         IssuerKey.openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
-                          "-addext", "subjectAltName=DNS:localhost", "-keyout", str(root / "tls.key"),
-                          "-out", str(root / "ca.pem"))
-        answers = []
+                          "-addext", "subjectAltName=DNS:localhost", "-keyout", str(cls.tls / "tls.key"),
+                          "-out", str(cls.tls / "ca.pem"))
+
+    def setUp(self):
+        self.case, self.root = IssuerKey("setUp"), Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.answers = answers = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                code, body = answers.pop(0)
+                code, body, *rest = answers.pop(0)
+                headers, pause = (*rest, *({}, 0)[len(rest):])
                 self.send_response(code)
-                if code == 302:
-                    self.send_header("Location", "/realms/x/protocol/openid-connect/certs")
+                for name, value in headers.items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    for part in ([body] if not pause else [body[i:i + 1] for i in range(len(body))]):
+                        self.wfile.write(part)
+                        time.sleep(pause)
+                except OSError:
+                    pass  # The client gave up.
 
             def log_message(self, *_):
                 pass
@@ -202,21 +210,82 @@ class OverTls(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(root / "ca.pem", root / "tls.key")
+        context.load_cert_chain(self.tls / "ca.pem", self.tls / "tls.key")
         server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.daemon_threads, server.block_on_close = True, False
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
-        case.token_file = root / "token"
-        case.sign("one")
-        config = {"issuer": f"https://localhost:{server.server_port}/realms/x", "tokenFile": str(root / "token"),
-                  "publicKeyFile": str(root / "issuer.pem"), "caFile": str(root / "ca.pem"), "timeoutSeconds": 5}
-        self.assertEqual(subject.Keeper({**config, "caFile": None}).step()["reason"], "ISSUER_UNREACHABLE")
-        answers.append((302, b""))
-        self.assertEqual(subject.Keeper(config).step()["reason"], "ISSUER_HTTP_302")
-        answers.append((200, case.jwks("one")))
-        self.assertEqual(subject.Keeper(config).step()["state"], "CURRENT")
-        self.assertEqual((root / "issuer.pem").read_bytes(), IssuerKey.pairs["one"][1])
+        self.case.token_file = self.token_file = self.root / "token"
+        self.case.sign("one")
+        self.key_file = self.root / "issuer.pem"
+        self.key_file.write_bytes(b"previous")
+        self.config = {"issuer": f"https://localhost:{server.server_port}/realms/x", "tokenFile": str(self.token_file),
+                       "publicKeyFile": str(self.key_file), "caFile": str(self.tls / "ca.pem"), "timeoutSeconds": 5}
 
+    def wait(self, reason, *, state="WAITING", **changes):
+        keeper = subject.Keeper({**self.config, **changes})
+        status = keeper.step()
+        self.assertEqual((status["state"], status["reason"]), (state, reason))
+        self.assertEqual(self.key_file.read_bytes(), b"previous")
+        self.assertLessEqual(keeper.next - time.monotonic(), 300)
+        return keeper
+
+    def test_real_https(self):
+        self.wait("ISSUER_UNREACHABLE", caFile=None)
+        self.answers.append((302, b"", {"Location": "/realms/x/protocol/openid-connect/certs"}))
+        self.wait("ISSUER_HTTP_302")
+        self.answers.append((200, self.case.jwks("one")))
+        self.assertEqual(subject.Keeper(self.config).step()["state"], "CURRENT")
+        self.assertEqual(self.key_file.read_bytes(), IssuerKey.pairs["one"][1])
+
+    def test_hostile_answers_only_wait(self):
+        nested = b"[" * 100_000 + b"]" * 100_000
+        for name, answer, reason in (
+                ("nested", (200, nested), "ISSUER_KEYS_UNREADABLE"),
+                ("nested in keys", (200, b'{"keys":' + nested + b"}"), "ISSUER_KEYS_UNREADABLE"),
+                ("long number", (200, b'{"keys":' + b"9" * 9000 + b"}"), "ISSUER_KEYS_UNREADABLE"),
+                ("not UTF-8", (200, b"\xff\xfe\xff"), "ISSUER_KEYS_UNREADABLE"),
+                ("keys of another type", (200, b'{"keys":[1,null,{"kid":"one"}]}'), "ISSUER_KEYS_UNREADABLE"),
+                ("numeric modulus", (200, self.case.jwks("one", n=7)), "ISSUER_KEYS_UNREADABLE"),
+                ("long Retry-After", (503, b"", {"Retry-After": "9" * 5000}), "ISSUER_HTTP_503"),
+                ("other digits", (503, b"", {"Retry-After": "\xb2"}), "ISSUER_HTTP_503"),
+                ("impossible date", (503, b"", {"Retry-After": "Mon, 99 Foo 99999 99:99:99 GMT"}), "ISSUER_HTTP_503"),
+                ("first year", (503, b"", {"Retry-After": "Mon, 01 Jan 0001 00:00:00 +2359"}), "ISSUER_HTTP_503")):
+            with self.subTest(name):
+                self.answers[:] = [answer]
+                self.wait(reason)
+
+    def test_costly_key_is_refused_at_once(self):
+        for change in ({"e": b64(b"\xff" * 90_000)}, {"n": b64(b"\xff" * 90_000)}, {"e": "Ag"}, {"n": "AQAB"}):
+            with self.subTest(change=next(iter(change))):
+                self.answers[:] = [(200, self.case.jwks("one", **change))]
+                started = time.monotonic()
+                self.wait("ISSUER_KEY_UNSUPPORTED", state="REFUSED")
+                self.assertLess(time.monotonic() - started, 3)
+
+    def test_slow_answer_ends_at_the_total_timeout(self):
+        self.answers.append((200, b" " * 12, {}, 1))
+        started = time.monotonic()
+        self.wait("ISSUER_UNREACHABLE", timeoutSeconds=2)
+        self.assertLess(time.monotonic() - started, 9)  # The body alone would take 12.
+
+    def test_hostile_tokens_only_wait(self):
+        head, body, signature = self.token_file.read_text().split(".")
+        nested = b64(b"[" * 100_000 + b"]" * 100_000)
+        tokens = [".".join((head, body, signature[:cut])) for cut in (0, 1, 5, 200, len(signature) - 2)]
+        tokens += [head, head + "." + body, "a.b.c.d", nested + "." + body + "." + signature, "", "\u00e0.b.c",
+                   *(b64(json.dumps(value).encode()) + "." + body + "." + signature for value in (
+                       {"alg": ["RS256"], "kid": "one"}, {"alg": "RS256", "kid": {}}, [], "x", 1, None))]
+        for number, token in enumerate(tokens):
+            with self.subTest(number=number):
+                self.answers[:] = [(200, self.case.jwks("one"))]
+                self.token_file.write_text(token, encoding="utf-8")
+                self.wait("TOKEN_UNREADABLE")
+
+    def test_an_unforeseen_failure_waits_too(self):
+        with patch.object(subject, "verifies", side_effect=RuntimeError):
+            self.answers.append((200, self.case.jwks("one")))
+            self.wait("UNEXPECTED_RuntimeError")
 
 if __name__ == "__main__":
     unittest.main()

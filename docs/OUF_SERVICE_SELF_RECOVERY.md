@@ -100,7 +100,7 @@ Per spegnere tutto indicare `{"restart": false, "memory": null}` in un nuovo ril
 
 ## Chiave pubblica di chi emette i token
 
-[issuer_public_key.py](../tools/issuer_public_key.py) tiene aggiornato il file PEM con cui i servizi verificano le firme, per esempio `ouf.onboarding.row-control.issuer-public-key`. Sceglie la chiave in base al token corrente e la scrive solo se ne verifica la firma. Se il servizio di identità non risponde conserva il file, aspetta e riprova senza fine.
+[issuer_public_key.py](../tools/issuer_public_key.py) tiene aggiornato il file PEM con cui i servizi verificano le firme, per esempio `ouf.onboarding.row-control.issuer-public-key`. Sceglie la chiave in base al token corrente e la scrive solo se ne verifica la firma. Se il servizio di identità non risponde, o risponde con dati illeggibili o enormi, conserva il file, aspetta e riprova senza fine. Nessuna risposta e nessun token possono far terminare il programma o il rinnovo che lo ospita.
 
 Il programma che rinnova i token può chiamare `Keeper(configurazione).step()` nel proprio ciclo, oppure avviare il file accanto a sé:
 
@@ -123,8 +123,8 @@ Facoltativi: `certsPath` (`/protocol/openid-connect/certs`), `fileMode` (`0440`)
 | Stato mostrato | Significato |
 |---|---|
 | `CURRENT` | Il file contiene la chiave del token corrente |
-| `WAITING` | Token, rete, servizio di identità o directory non disponibili. Il file precedente resta |
-| `REFUSED` | La chiave ricevuta non verifica il token o l'algoritmo non è ammesso (`RS256`, `RS384`, `RS512`). Il file precedente resta |
+| `WAITING` | Token, rete, servizio di identità o directory non disponibili, oppure token o risposta illeggibili. Il file precedente resta |
+| `REFUSED` | La chiave ricevuta non verifica il token o non è ammessa (RSA da 2048 a 16384 bit, algoritmi `RS256`, `RS384`, `RS512`). Il file precedente resta |
 
 Montare nel contenitore la **directory** del file, non il singolo file: la sostituzione atomica crea un file nuovo, che un mount del singolo file non vedrebbe. Il file contiene una sola chiave: durante una rotazione i token firmati con l'altra chiave sono rifiutati finché non vengono rinnovati.
 

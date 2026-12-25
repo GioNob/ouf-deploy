@@ -13,24 +13,26 @@ import argparse
 import base64
 import email.utils
 import hashlib
+import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import ssl
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 DEFAULTS = {"certsPath": "/protocol/openid-connect/certs", "caFile": None, "groupId": None, "fileMode": "0440",
             "checkSeconds": 5, "timeoutSeconds": 10, "firstDelaySeconds": 5, "maxDelaySeconds": 300,
             "maxResponseBytes": 1 << 20}
 REQUIRED = {"issuer", "tokenFile", "publicKeyFile"}
+MAX_MODULUS_BITS, MAX_EXPONENT_BITS = 16384, 64  # Larger values only cost time to whoever verifies.
 # ASN.1 DigestInfo prefixes of RFC 8017, section 9.2.
 DIGESTS = {"RS256": ("sha256", "3031300d060960864801650304020105000420"),
            "RS384": ("sha384", "3041300d060960864801650304020205000430"),
@@ -87,27 +89,54 @@ def verifies(token, algorithm, n, e):
     """RSASSA-PKCS1-v1_5, public operation: compare the whole expected block."""
     signed, _, signature = token.rpartition(".")
     signature, size = unbase64(signature), (n.bit_length() + 7) // 8
+    if len(signature) != size:
+        raise Wait("TOKEN_UNREADABLE")  # For example a file read while it was being written.
     name, prefix = DIGESTS[algorithm]
     info = bytes.fromhex(prefix) + hashlib.new(name, signed.encode("ascii")).digest()
     block = b"\0\1" + b"\xff" * (size - len(info) - 3) + b"\0" + info
-    return len(signature) == size and pow(int.from_bytes(signature, "big"), e, n).to_bytes(size, "big") == block
+    return pow(int.from_bytes(signature, "big"), e, n).to_bytes(size, "big") == block
 
 
 def retry_after(value, now):
     """Seconds asked by the server; an unreadable value only means no request from it."""
-    if not value:
-        return 0
-    if value.strip().isdecimal():
-        return int(value)
+    value = str(value or "").strip()
     try:
+        if value.isdecimal():
+            return int(value) if len(value) < 10 else math.inf  # The caller has its own maximum.
         return max(0, email.utils.parsedate_to_datetime(value).timestamp() - now)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return 0
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+def fetch(url, context, seconds, limit):
+    """One GET: status, Retry-After and at most limit + 1 bytes. No proxy, no redirect.
+
+    The time covers each address tried while connecting, then the whole exchange."""
+    parts = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=seconds, context=context)
+    connection.connect()
+    channel, expired = connection.sock, threading.Event()
+
+    def expire():
+        expired.set()
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # Already closed.
+    # A timeout on the socket restarts at every byte received: this one does not.
+    timer = threading.Timer(seconds, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        connection.request("GET", parts.path, headers={"Accept": "application/json", "Connection": "close"})
+        with connection.getresponse() as response:
+            result = response.status, response.getheader("Retry-After"), response.read(limit + 1)
+        if expired.is_set():
+            raise TimeoutError  # The body may be cut.
+        return result
+    finally:
+        timer.cancel()
+        connection.close()
 
 
 class Keeper:
@@ -124,7 +153,12 @@ class Keeper:
         if self.next is not None and now < self.next:
             return self.last
         try:
-            self.refresh()
+            try:
+                self.refresh()
+            except Wait:
+                raise
+            except Exception as error:  # No input can end the process that also renews the tokens.
+                raise Wait("UNEXPECTED_" + type(error).__name__) from None
         except Wait as wait:
             pause = min(max(self.delay, wait.delay), self.c["maxDelaySeconds"])
             self.next, self.delay = now + pause, min(self.delay * 2, self.c["maxDelaySeconds"])
@@ -145,46 +179,46 @@ class Keeper:
 
     def token(self):
         try:
-            token = Path(self.c["tokenFile"]).read_text(encoding="ascii").strip()
-            header = json.loads(unbase64(token.split(".")[0]))
+            with open(self.c["tokenFile"], "rb") as stream:
+                raw = stream.read(self.c["maxResponseBytes"] + 1)
+            token = raw.decode("ascii").strip()
+            head, _, signature = token.split(".")
+            header = json.loads(unbase64(head))
             kid, algorithm = header["kid"], header["alg"]
-            if token.count(".") != 2 or not isinstance(kid, str) or not kid:
+            if (len(raw) > self.c["maxResponseBytes"] or not unbase64(signature) or not isinstance(kid, str)
+                    or not kid or not isinstance(algorithm, str)):
                 raise ValueError
         except OSError:
             raise Wait("TOKEN_FILE_UNAVAILABLE") from None
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             raise Wait("TOKEN_UNREADABLE") from None
         if algorithm not in DIGESTS:
             raise Wait("TOKEN_ALGORITHM_UNSUPPORTED", state="REFUSED")
         return token, kid, algorithm
 
     def issuer_key(self, kid):
-        request = urllib.request.Request(self.c["issuer"] + self.c["certsPath"], headers={"Accept": "application/json"})
         try:
             context = self.context or ssl.create_default_context(cafile=self.c["caFile"])
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                                 urllib.request.HTTPSHandler(context=context), NoRedirect())
-            with opener.open(request, timeout=self.c["timeoutSeconds"]) as response:
-                raw = response.read(self.c["maxResponseBytes"] + 1)
-        except urllib.error.HTTPError as error:
-            error.close()
-            raise Wait(f"ISSUER_HTTP_{error.code}",
-                       delay=retry_after(error.headers.get("Retry-After"), time.time())) from None
+            status, pause, raw = fetch(self.c["issuer"] + self.c["certsPath"], context,
+                                       self.c["timeoutSeconds"], self.c["maxResponseBytes"])
         except Exception:  # Network, TLS and HTTP framing: the previous key stays valid meanwhile.
             raise Wait("ISSUER_UNREACHABLE") from None
+        if status != 200:
+            raise Wait(f"ISSUER_HTTP_{status}", delay=retry_after(pause, time.time()))
         try:
             if len(raw) > self.c["maxResponseBytes"]:
                 raise ValueError
             keys = [key for key in json.loads(raw)["keys"] if key.get("kid") == kid
                     and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"]
             pairs = {tuple(int.from_bytes(unbase64(key[name]), "big") for name in ("n", "e")) for key in keys}
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise Wait("ISSUER_KEYS_UNREADABLE") from None
         if len(pairs) != 1:
             raise Wait("TOKEN_KEY_NOT_PUBLISHED" if not pairs else "TOKEN_KEY_AMBIGUOUS")
         n, e = pairs.pop()
-        if n.bit_length() < 2048 or e < 3 or not n & e & 1:
-            raise Wait("ISSUER_KEY_WEAK", state="REFUSED")
+        if (not 2048 <= n.bit_length() <= MAX_MODULUS_BITS or e < 3 or e.bit_length() > MAX_EXPONENT_BITS
+                or not n & e & 1):
+            raise Wait("ISSUER_KEY_UNSUPPORTED", state="REFUSED")
         return n, e
 
     def publish(self, raw):
