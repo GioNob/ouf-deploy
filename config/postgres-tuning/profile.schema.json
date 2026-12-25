@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "ouf.postgres-tuning-profile.v1"
+    },
+    "docker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?:/[a-zA-Z0-9_.-]+)+$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "path",
+        "sha256"
+      ]
+    },
+    "dockerSocket": {
+      "type": "string",
+      "pattern": "^(?:/[a-zA-Z0-9_.-]+)+$"
+    },
+    "receipts": {
+      "type": "string",
+      "pattern": "^(?:/[a-zA-Z0-9_.-]+)+$"
+    },
+    "executorRoot": {
+      "type": "string",
+      "pattern": "^(?:/[a-zA-Z0-9_.-]+)+$"
+    },
+    "container": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
+    },
+    "user": {
+      "type": "string",
+      "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$"
+    },
+    "database": {
+      "type": "string",
+      "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$"
+    },
+    "socket": {
+      "type": "string",
+      "pattern": "^(?:/[a-zA-Z0-9_.-]+)+$"
+    },
+    "host": {
+      "type": "string",
+      "enum": [
+        "shared",
+        "dedicated"
+      ]
+    },
+    "memorySharePercent": {
+      "type": "integer",
+      "minimum": 10
+    },
+    "storage": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "ssd",
+        "hdd"
+      ]
+    },
+    "minFreeMemoryMiB": {
+      "type": "integer",
+      "minimum": 256
+    },
+    "minFreeDiskMiB": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "quietSeconds": {
+      "type": "integer",
+      "minimum": 5
+    },
+    "stopTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 30
+    },
+    "healthTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 10
+    },
+    "batchChecks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+          },
+          "database": {
+            "type": "string",
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$"
+          },
+          "sql": {
+            "type": "string",
+            "pattern": "^SELECT count\\(\\*\\) FROM [^;\\\\]+$"
+          }
+        },
+        "required": [
+          "name",
+          "database",
+          "sql"
+        ]
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shared_buffers": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "effective_cache_size": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "wal_buffers": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "max_wal_size": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "min_wal_size": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "work_mem": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "maintenance_work_mem": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,9}(?:kB|MB|GB|TB)$"
+        },
+        "checkpoint_timeout": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,5}(?:s|min|h)$"
+        },
+        "random_page_cost": {
+          "type": "string",
+          "pattern": "^[0-9]{1,6}(?:\\.[0-9]{1,6})?$"
+        },
+        "wal_compression": {
+          "type": "string",
+          "enum": [
+            "lz4",
+            "pglz",
+            "zstd",
+            "off"
+          ]
+        },
+        "jit": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off"
+          ]
+        }
+      },
+      "required": []
+    }
+  },
+  "required": [
+    "schema",
+    "docker",
+    "dockerSocket",
+    "receipts",
+    "container",
+    "user",
+    "database",
+    "socket",
+    "host",
+    "storage",
+    "minFreeMemoryMiB",
+    "minFreeDiskMiB",
+    "quietSeconds",
+    "stopTimeoutSeconds",
+    "healthTimeoutSeconds",
+    "batchChecks",
+    "settings"
+  ]
+}
