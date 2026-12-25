@@ -635,3 +635,36 @@ def mcp_retention_required(ci, base_version, items):
     crossing = [row for row in inventory if row[0] <= MCP_T2_RETENTION_MIN_SCHEMA]
     return not (ci.get("publisherFormat") == "acquisition-mcp"
                 and crossing == [row for row in MCP_D129_MIGRATIONS if row[0] > base_version])
+
+
+def is_java(command):
+    return command[0].rsplit("/", 1)[-1] == "java"
+
+
+def validate_resilience(p):
+    """Closed grammar of the opt-in restart and memory section. See resilience.py."""
+    if "resilience" not in p:
+        return
+    spec = p["resilience"]
+    seconds = ("delaySeconds", "maxDelaySeconds", "stableSeconds")
+    require(isinstance(spec, dict) and {"restart", "memory"} <= set(spec) <= {"restart", "memory", *seconds}
+            and type(spec["restart"]) is bool, "INVALID_RESILIENCE")
+    require(all(type(spec[k]) is int and 1 <= spec[k] <= 86400 for k in seconds if k in spec)
+            and spec.get("delaySeconds", 1) <= spec.get("maxDelaySeconds", 60)
+            and (spec["restart"] or not set(seconds) & set(spec)), "INVALID_RESILIENCE")
+    memory = spec["memory"]
+    if memory is None:
+        return
+    java = is_java(p["gate"]["command"])
+    require(isinstance(memory, dict) and set(memory) == {"limitBytes"} | ({"maxRamPercentage"} if java else set())
+            and type(memory["limitBytes"]) is int and 32 << 20 <= memory["limitBytes"] <= 1 << 50, "INVALID_RESILIENCE")
+    require(not java or type(memory["maxRamPercentage"]) is int and 1 <= memory["maxRamPercentage"] <= 90,
+            "INVALID_RESILIENCE")
+
+
+_validate_common = validate
+
+
+def validate(p):
+    _validate_common(p)
+    validate_resilience(p)

@@ -1,5 +1,10 @@
 # Stato corrente OUF
 
+25 dicembre 2026 · Task 491. [Ripartenza automatica e memoria dei servizi](OUF_SERVICE_SELF_RECOVERY.md)
+disponibili nel codice e spente. La politica `on-failure` di Docker è stata
+provata e scartata. Aggiunto il programma che aggiorna la chiave pubblica
+dell'emittente, non ancora avviato da nessun servizio. Nessun intervento sul sito.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

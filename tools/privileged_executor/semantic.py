@@ -15,7 +15,7 @@ from gateway_admin import connect, shared_endpoints
 from semantic_dns_policy import MAX_ENDPOINT_ALIASES, profile_binding
 from semantic_identity_v25 import semantic_configuration
 from mandate import Held, canonical, hex64, need
-from module_release.docker import Docker
+from module_release.docker import Docker, supervised_gate
 from module_release.frame import merge_image
 from semantic_t2_install_books import ROW_DRIFT, row_environment, row_profile, row_projection
 
@@ -89,7 +89,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     baseline = "true" if worker_enabled else "false"
     need(len(keys) == len(set(keys)) and WORKER+"="+baseline in env and PROVIDER+"=true" in env,
          "WORKER_BASELINE")
-    need(cfg["Entrypoint"] == ENTRY and cfg["Cmd"] == ["java", "-XX:MaxRAMPercentage=75", "-jar",
+    need(cfg["Entrypoint"] in (ENTRY, supervised_gate.ENTRY) and cfg["Cmd"] == ["java", "-XX:MaxRAMPercentage=75", "-jar",
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
@@ -329,7 +329,7 @@ class Engine:
         expected = configuration(request)
         need(row["Id"] == cid and row["Name"] == "/" + name and row["Image"] == image
              and row["State"]["Pid"] == 0 and not row["State"]["Running"] and cfg == expected
-             and row["Config"]["Entrypoint"] == ENTRY, "STOPPED_GATE_FRAME_DRIFT")
+             and row["Config"]["Entrypoint"] in (ENTRY, supervised_gate.ENTRY), "STOPPED_GATE_FRAME_DRIFT")
         host = dict(row["HostConfig"])
         # API 1.44 represents the cgroup-v2 default as false until start.
         if host.get("OomKillDisable") is False and request["HostConfig"].get("OomKillDisable") is None:
@@ -362,7 +362,7 @@ class Engine:
         status = (Path("/proc") / str(pid) / "status").read_text()
         nspid, = [s for s in status.splitlines() if s.startswith("NSpid:")]
         need(nspid.split()[-1] == "1", "NAMESPACE_PID_ONE_REQUIRED")
-        observed = GatedProcessObservation(row["Config"]).observe(pid)
+        observed = observe_process(row["Config"], pid)
         need(observed["processKind"] == kind, "PROCESS_KIND_UNPROVEN")
         return {"cid": cid, "image": row["Image"], "startedAt": row["State"]["StartedAt"],
                 **observed["generation"]}
@@ -429,3 +429,21 @@ def requested_aliases(old, alias, aliases, row_model):
         # A compatibility requirement on the retiring CID conflicts with an allocation-free delta.
         need(old["Id"][:12] not in {a.lower() for a in requested}, ROW_DRIFT)
     return requested
+
+
+def observe_process(config, pid):
+    """The kind of process, always with the generation of PID 1, the one that holds the admission."""
+    if config["Entrypoint"] != supervised_gate.ENTRY:
+        return GatedProcessObservation(config).observe(pid)
+    observer = GatedProcessObservation({**config, "Entrypoint": ENTRY})
+    observer.gate_args = [*supervised_gate.ENTRY, *config["Cmd"]]
+    shell, root = observer.observe(pid), Path("/proc") / str(pid)
+    if shell["processKind"] != "UNPROVEN" or supervised_gate.shell_state(root, supervised_gate.ENTRY, config["Cmd"]) != "admitted":
+        return shell
+    child = supervised_gate.application(root, observer.application_args)
+    if child is None:  # Between two runs of the application.
+        return shell
+    java = observer.observe(int(child.name))
+    need(java["generation"]["namespaceInode"] == shell["generation"]["namespaceInode"]
+         and observer.observe(pid) == shell, "SUPERVISED_PROCESS_DRIFT")
+    return {**java, "generation": shell["generation"]}

@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this delivery commit after review (D-001).
-C=4c7d515e03906bce5d1093374bd1bec4ca071347
+C=35934cd55fab5939dae1b7de0172c445463beb04
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   { echo 'Pin della consegna mancante' >&2; exit 2; }
 [[ ${OUF_PYTHON-} == /* && -x $OUF_PYTHON ]] ||
@@ -20,7 +20,8 @@ files=(scripts/platform-restart.py ops/vps/systemd/ouf-platform-start.service
        tools/platform_restart/docker.py tools/platform_restart/identity.py
        tools/platform_restart/install.py tools/platform_restart/profile.py
        tools/module_release/__init__.py tools/module_release/contract.py tools/module_release/frame.py
-       tools/module_release/public_output.py tools/module_release/fingerprints.py)
+       tools/module_release/public_output.py tools/module_release/fingerprints.py
+       tools/module_release/supervised_gate.py)
 for file in "${files[@]}"; do
   mkdir -p -- "$stage/$(dirname -- "$file")"
   GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 git --no-replace-objects -C "$repo" cat-file blob "$C:$file" > "$stage/$file"

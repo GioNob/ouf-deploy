@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 
 from .contract import ENTRY, SHA, candidate_command, digest, matches, require
-
+from . import supervised_gate
 
 def merge_image(cfg, image):
     """Docker daemon merge for a Linux container (API 1.44), request wins."""
@@ -70,8 +70,8 @@ def baseline(p, old, *, predecessor_image=None):
     host = old["HostConfig"]
     require(matches(SHA, old["Id"]) and old["Image"] == (predecessor_image or p["oldImage"])
             and old["Name"] == "/" + p["container"] and old["State"]["Running"], "PREDECESSOR_CHANGED")
-    require(old["Config"]["Entrypoint"] == ENTRY and old["Config"]["Cmd"] == p["gate"]["command"]
-            and [old["Path"], *old["Args"]] == ENTRY + p["gate"]["command"], "KNOWN_GATE_REQUIRED")
+    require(old["Config"]["Entrypoint"] in (ENTRY, supervised_gate.ENTRY) and old["Config"]["Cmd"] == p["gate"]["command"]
+            and [old["Path"], *old["Args"]] == old["Config"]["Entrypoint"] + p["gate"]["command"], "KNOWN_GATE_REQUIRED")
     require(not host["AutoRemove"] and host["RestartPolicy"]["Name"] == "no"
             and not host.get("VolumesFrom") and not host.get("PublishAllPorts"), "UNSUPPORTED_RETENTION_POLICY")
     # Anonymous volumes would be allocated afresh by CREATE.

@@ -256,7 +256,7 @@ class Controller:
         previous = step["observation"]["startedAt"]
         if (operation == "skip") != (since == previous):
             raise GateHeld("GENERATION_CHANGED")
-        if state == "application":
+        if state in ("application", "restarting"):
             if operation != "skip":
                 raise GateHeld("UNEXPECTED_GATE_RELEASE")
             event["gate"] = "already_open"

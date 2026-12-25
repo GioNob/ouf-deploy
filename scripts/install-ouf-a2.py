@@ -34,7 +34,7 @@ def library_sources():
     for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
         yield name, f"tools/privileged_executor/{name}"
     release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints resilience supervised_gate")
     for module in release_modules.split():
         name = f"module_release/{module}.py"
         yield name, f"tools/{name}"

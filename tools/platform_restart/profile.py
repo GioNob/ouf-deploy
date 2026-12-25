@@ -114,7 +114,7 @@ def validate_gate(gate, probe, level_timeout):
         validate_command(gate["command"])
     entry = gate["entrypoint"]
     require(isinstance(entry, list) and len(entry) == 4 and safe_path(entry[0]).name == "sh"
-            and entry[1:] == ["-c", GATE_LOOP, "ouf-gated-application"], "INVALID_GATE_ENTRYPOINT")
+            and (entry[1:] == ["-c", GATE_LOOP, "ouf-gated-application"] or supervised_gate.is_supervised(entry)), "INVALID_GATE_ENTRYPOINT")
     required = "type address port path timeoutSeconds budgetSeconds acceptStatus"
     fields(probe, required + " jsonStatus" if "jsonStatus" in probe else required)
     codes = probe["acceptStatus"]
@@ -194,3 +194,9 @@ def load_profile(raw, expected):
                 fields(probe, "type")
                 require(kind == "healthy", "INVALID_PROBE")
     return cfg
+
+
+if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
+    from module_release import supervised_gate
+else:
+    from ..module_release import supervised_gate

@@ -47,7 +47,7 @@ def reviewed(profile):
     if not isinstance(profile, Mapping):
         return False
     migration = profile.get("migration")
-    return "configDelta" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
+    return "configDelta" in profile or "resilience" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
             and migration.get("mode") == "none" and not {"database", "flyway"}.intersection(migration))
 
 

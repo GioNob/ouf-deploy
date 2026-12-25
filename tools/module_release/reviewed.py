@@ -5,7 +5,7 @@ import signal as signals
 import tempfile
 
 from . import operation as op
-from . import frame
+from . import frame, resilience
 from .docker import Docker
 from .config_delta import approval_lines, expected_after, validate_delta
 from .contract import SHA, digest, matches, require
@@ -15,7 +15,7 @@ OWNER_LABEL = "ouf.release.plan"
 
 
 def projected(p, old):
-    return expected_after(old, p["configDelta"]) if "configDelta" in p else old
+    return resilience.project(p, expected_after(old, p["configDelta"]) if "configDelta" in p else old)
 
 
 def request(p, old, defaults):
@@ -36,7 +36,7 @@ def request(p, old, defaults):
     removed = [r["name"] for r in p.get("configDelta", {}).get("env", []) if r["after"] is None]
     if removed:
         req["Env"] = [e for e in req["Env"] if e.partition("=")[0] not in removed] + removed
-    return req
+    return resilience.check_launch(p, req, defaults)
 
 
 def stamp_request(req, root):
@@ -45,11 +45,11 @@ def stamp_request(req, root):
 
 
 def review_lines(p):
-    return approval_lines(p["configDelta"], p.get("showValues", ()))
+    return approval_lines(p["configDelta"], p.get("showValues", ())) + resilience.lines(p)
 
 
 def bind_plan(p, body, old):
-    body["createPlanLabel"] = OWNER_LABEL
+    body.update(resilience.review(p), createPlanLabel=OWNER_LABEL)
     if "configDelta" in p:
         body.update(configDeltaSha256=op.public_output.binding("configDelta", p["configDelta"]),
                     approvalLines=review_lines(p))
@@ -160,7 +160,7 @@ def defaults(p, image_defaults, restoring):
 
 
 def body_args(p, old, doc, image, config_image, restoring):
-    if not restoring and "configDelta" in p:
+    if not restoring and ("configDelta" in p or resilience.enabled(p)):
         old = projected(p, old)
         removed = removals(p)
         if removed:
@@ -765,7 +765,7 @@ def recovery_review(p, root, body, proposal, old):
     for claim in root.glob("restore-after-*/*.json"):
         name = claim.relative_to(root).as_posix()
         proposal["journal"][name] = op.public_output.journal_binding(name, op.read(claim.parent, claim.name))
-    return proposal
+    return {**resilience.review(p), **proposal}
 
 
 def reconnect_and_start(p, rt, old, root, attached):
