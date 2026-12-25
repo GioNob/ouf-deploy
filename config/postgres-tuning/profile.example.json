@@ -1,0 +1,66 @@
+{
+  "schema": "ouf.postgres-tuning-profile.v1",
+  "docker": {
+    "path": "<ESEGUIBILE_DOCKER>",
+    "sha256": "<SHA256_DOCKER>"
+  },
+  "dockerSocket": "<PERCORSO_SOCKET_DOCKER>",
+  "receipts": "<DIRECTORY_PRIVATA_RICEVUTE>",
+  "executorRoot": "<RADICE_ESECUTORE_A2>",
+  "container": "<CONTENITORE_POSTGRESQL>",
+  "user": "<RUOLO_AMMINISTRATORE>",
+  "database": "postgres",
+  "socket": "/var/run/postgresql",
+  "host": "shared",
+  "storage": "auto",
+  "minFreeMemoryMiB": 1024,
+  "minFreeDiskMiB": 5120,
+  "quietSeconds": 20,
+  "stopTimeoutSeconds": 120,
+  "healthTimeoutSeconds": 180,
+  "batchChecks": [
+    {
+      "name": "ingestion-runs",
+      "database": "<DATABASE_INGESTION>",
+      "sql": "SELECT count(*) FROM ouf_ingestion.ing_run WHERE state IN ('PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')"
+    },
+    {
+      "name": "ingestion-replays",
+      "database": "<DATABASE_INGESTION>",
+      "requires": [
+        "ouf_ingestion.replay_execution"
+      ],
+      "sql": "SELECT count(*) FROM ouf_ingestion.replay_execution WHERE claimed_by IS NOT NULL AND lease_until > now()"
+    },
+    {
+      "name": "ingestion-codelists",
+      "database": "<DATABASE_INGESTION>",
+      "requires": [
+        "ouf_ingestion.codelist_work"
+      ],
+      "sql": "SELECT count(*) FROM ouf_ingestion.codelist_work WHERE finished_at IS NULL AND lease_until > now()"
+    },
+    {
+      "name": "udp-materialization",
+      "database": "<DATABASE_UDP>",
+      "sql": "SELECT count(*) FROM ouf_udp.materialization_job WHERE claimed_by IS NOT NULL AND lease_until > now()"
+    },
+    {
+      "name": "udp-lot-publication",
+      "database": "<DATABASE_UDP>",
+      "requires": [
+        "ouf_udp.lot_candidate"
+      ],
+      "sql": "SELECT count(*) FROM ouf_udp.lot_candidate WHERE state = 'READY' AND reason = 'VERIFYING' AND due > now()"
+    },
+    {
+      "name": "udp-lot-preparation",
+      "database": "<DATABASE_UDP>",
+      "requires": [
+        "ouf_udp.lot_ahead"
+      ],
+      "sql": "SELECT count(*) FROM ouf_udp.lot_ahead WHERE lease > now()"
+    }
+  ],
+  "settings": {}
+}

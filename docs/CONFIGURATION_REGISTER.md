@@ -66,6 +66,11 @@ Ogni plan verifica indipendentemente le istanze osservate sull'host.
 Il verbale del secondo host documenta la recuperabilità e l'RTO di ogni livello.
 [Cattura, verifica e ricostruzione](OUF_CAPTURE_AND_REBUILD.md)
 
+`pg_dumpall` non comprende le impostazioni scritte con `ALTER SYSTEM`. Il profilo privato
+e le ricevute dello strumento di [impostazione di PostgreSQL](OUF_POSTGRES_TUNING.md) si
+dichiarano nei `paths` della cattura con `capture.restart`. Sul nuovo host si rifanno `plan` e `apply`, perché
+i valori dipendono dalla macchina. Nessun segreto.
+
 ## Rilascio della configurazione APISIX
 
 `deploy.gateway-release@2` registra il profilo privato, la chiave Admin di APISIX, lo stato per run e il puntatore all'ultimo rilascio. Il custode configura `gateway.source` con i soli campi `repository` e `workflow`. Per aggiornare un profilo precedente, rimuovere `gateway.source.tokenFile` dal JSON prima del bootstrap. Il plan e l’apply leggono i metadati e scaricano lo ZIP del repository pubblico con il token temporaneo che il workflow passa su stdin. Il bearer viene inviato solo ad `api.github.com`. Il profilo contiene anche socket Docker, container, IP di loopback e porta nel namespace APISIX, percorso della chiave Admin e dizionario `values` per i segnaposto. Il file della chiave resta privato, di proprietà di root e con antenati in custodia root. [Profilo di esempio](privileged-executor.example.json) · [Registro host](../tools/privileged_executor/host-register.json)
