@@ -46,6 +46,7 @@ La caduta della sessione SSH e Ctrl-C non fermano una modifica iniziata. Se il p
 | PostgreSQL risponde, altri valori | Si rimette e si ricarica il file precedente. Se alcuni valori tornano solo con un riavvio: `RETURN_NEEDS_RESTART`, poi `rollback --restart` | `rollback`, con `--restart` se lo chiede |
 | Il contenitore è fermo, o riparte di continuo | Lo stesso comando rimette il file precedente e lo avvia, senza `--restart`: non c'è niente in servizio da interrompere | Lo stesso, con `rollback` |
 | PostgreSQL tace dopo un riavvio approvato e avvenuto | Si rimette il file precedente e si riavvia una volta | – |
+| Contenitore in pausa | `POSTGRES_PAUSED`: non viene toccato, le sue transazioni sono vive. Rilanciare quando chi lo ha messo in pausa lo riattiva | Lo stesso, con `rollback` |
 | PostgreSQL tace in ogni altro caso | `POSTGRES_NOT_ANSWERING`: non viene toccato, potrebbe essere al lavoro. Rilanciare quando risponde | Lo stesso, con `rollback` |
 | Il file è stato cambiato da altri | `CONFIGURATION_CHANGED`: niente viene sovrascritto. `close`, poi un nuovo `plan` | Un nuovo `plan` |
 | Il contenitore è stato ricreato | `OPERATION_ON_REPLACED_CONTAINER`: `close`, poi un nuovo `plan` | Un nuovo `plan` |

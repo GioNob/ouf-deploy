@@ -339,14 +339,16 @@ class Host(Docker):
 
     def condition(self, seconds, clock=time.monotonic, sleep=time.sleep):
         """answering: three consecutive answers from one start. down: stopped for a while, or starting over
-        and over. silent: neither, until the time is over. A single restart by others is just looked at again."""
-        limit, generation, answers, starts, stopped = clock() + seconds, None, 0, 0, None
+        and over. silent: neither, until the time is over. A single restart by others is just looked at again.
+        A paused container is refused: its transactions are alive, and whoever paused it will let it go on."""
+        limit, generation, answers, starts, stopped, paused = clock() + seconds, None, 0, 0, None, False
         while True:
             try:
                 row = self.inspect(self.cid)
                 if row["startedAt"] != generation:
                     starts, answers, generation = starts + (generation is not None), 0, row["startedAt"]
-                stopped = None if row["status"] == "running" else clock() if stopped is None else stopped
+                paused = row["status"] == "paused"
+                stopped = None if paused or row["status"] == "running" else clock() if stopped is None else stopped
                 answers = answers + 1 if not self.state(10)["recovery"] else 0
             except (Held, ValueError):  # The client may also leave without an error and without an answer.
                 answers = 0
@@ -355,5 +357,6 @@ class Host(Docker):
             if starts >= LOOPING_STARTS or stopped is not None and clock() - stopped >= STOPPED_SECONDS:
                 return "down"
             if clock() >= limit:
+                require(not paused, "POSTGRES_PAUSED")
                 return "silent" if stopped is None else "down"
             sleep(1)

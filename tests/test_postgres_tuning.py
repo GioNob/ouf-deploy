@@ -807,6 +807,11 @@ class ConditionTest(unittest.TestCase):
             with self.subTest(title):
                 self.assertEqual(self.observe(script), expected)
 
+    def test_a_paused_container_is_never_taken_for_a_stopped_one(self):
+        with self.assertRaisesRegex(Held, "POSTGRES_PAUSED"):
+            self.observe([("running", 1, True), ("paused", 1, False)])
+        self.assertEqual(self.observe([("paused", 1, False)] * 20 + [("running", 1, True)]), "answering")
+
 
 class ProfileTest(unittest.TestCase):
     def setUp(self):
