@@ -334,6 +334,24 @@ class Shell(unittest.TestCase):
         self.assertEqual(process.wait(5), 7)
         self.assertEqual(process.stdout.read(), "closed\n")
 
+    def test_stop_right_after_admission_is_never_lost(self):
+        # Between fork and exec the child still has the handlers of the shell, which swallow the signal.
+        waiting = [subprocess.Popen([*gate.ENTRY, "sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True) for _ in range(120)]
+        time.sleep(2)
+        try:
+            for number, process in enumerate(waiting):
+                process.send_signal(signal.SIGUSR1)
+                time.sleep(number % 24 * .0001)
+                process.send_signal(signal.SIGTERM)
+            time.sleep(5)
+            self.assertEqual([number % 24 for number, process in enumerate(waiting) if process.poll() is None], [])
+        finally:
+            for process in waiting:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
     def test_stop_during_a_delay(self):
         process = self.start("exit 1", delaySeconds=30)
         process.send_signal(signal.SIGUSR1)

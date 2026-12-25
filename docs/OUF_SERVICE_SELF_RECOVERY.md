@@ -13,7 +13,7 @@ La shell del cancello resta il processo 1 del contenitore. Dopo l'ammissione avv
 | In esercizio | L'applicazione è in funzione | Uscita con errore: pausa. Uscita con 0: il contenitore termina |
 | In pausa | Attesa prima di un nuovo avvio: 1, 2, 4 secondi e così via fino al massimo | Fine dell'attesa: di nuovo in esercizio, senza un numero massimo di tentativi |
 
-Una richiesta di arresto vale in ogni stato e passa all'applicazione, che può chiudersi in ordine. L'ammissione vive solo nella memoria della shell: dopo `docker restart`, un riavvio di Docker o dell'host, la nuova shell torna «in attesa» e serve di nuovo il [riavvio governato](OUF_PLATFORM_RESTART.md).
+Una richiesta di arresto vale in ogni stato e passa all'applicazione, che può chiudersi in ordine. Se arriva mentre l'applicazione sta ancora partendo, la shell la ripete dopo un secondo: in quell'istante il primo segnale può andare perso. L'ammissione vive solo nella memoria della shell: dopo `docker restart`, un riavvio di Docker o dell'host, la nuova shell torna «in attesa» e serve di nuovo il [riavvio governato](OUF_PLATFORM_RESTART.md).
 
 Codice: [cancello](../tools/module_release/supervised_gate.py), [sezione del profilo](../tools/module_release/resilience.py).
 
@@ -93,6 +93,7 @@ Per spegnere tutto indicare `{"restart": false, "memory": null}` in un nuovo ril
 ## Limiti
 
 - Un'applicazione bloccata ma ancora accesa non riparte: la supervisione vede solo le uscite.
+- Se l'applicazione muore, i programmi che aveva lanciato restano accesi e si sommano a ogni ripartenza. Spariscono all'arresto del contenitore.
 - `/tmp` non viene svuotato fra due avvii dello stesso contenitore.
 - Se il candidato si chiude durante le migrazioni all'avvio, le ritenta. Il tempo massimo della prontezza e il ritorno restano quelli del rilascio.
 - Una migrazione lanciata con `docker exec` divide lo stesso limite di memoria con il servizio.

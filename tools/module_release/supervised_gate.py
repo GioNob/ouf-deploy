@@ -19,17 +19,24 @@ import re
 SETTINGS = {"delaySeconds": ("OUF_GATE_DELAY_SECONDS", 1),
             "maxDelaySeconds": ("OUF_GATE_MAX_DELAY_SECONDS", 60),
             "stableSeconds": ("OUF_GATE_STABLE_SECONDS", 300)}
+# A child that has not replaced the shell yet may swallow TERM in the handler it inherited:
+# its command name is still the one of the shell, so the signal is sent again after a second.
 # USR1 is trapped first and released last, so the caught signals identify the state.
 GATE = r"""OUF_APPLICATION_GATE=0; OUF_GATE_STOP=; OUF_GATE_CHILD=
+ouf_gate_stop() {
+read OUF_GATE_SHELL 2>/dev/null </proc/$$/comm; read OUF_GATE_NAME 2>/dev/null </proc/$OUF_GATE_CHILD/comm
+kill -TERM "$OUF_GATE_CHILD" 2>/dev/null
+[ "$OUF_GATE_NAME" != "$OUF_GATE_SHELL" ] || { sleep 1; kill -TERM "$OUF_GATE_CHILD" 2>/dev/null; } &
+}
 trap "OUF_APPLICATION_GATE=1" USR1
-trap 'OUF_GATE_STOP=1; [ -z "$OUF_GATE_CHILD" ] || kill -TERM "$OUF_GATE_CHILD" 2>/dev/null' TERM INT
+trap 'OUF_GATE_STOP=1; [ -z "$OUF_GATE_CHILD" ] || ouf_gate_stop' TERM INT
 while [ "$OUF_APPLICATION_GATE" = 0 ]; do [ -z "$OUF_GATE_STOP" ] || exit 143; sleep 1 & wait "$!"; done
 trap - USR1
 OUF_GATE_FIRST=${OUF_GATE_DELAY_SECONDS:-1}; OUF_GATE_NEXT=$OUF_GATE_FIRST
 while :; do
 OUF_GATE_SINCE=$(date +%s)
 "$@" & OUF_GATE_CHILD=$!
-[ -z "$OUF_GATE_STOP" ] || kill -TERM "$OUF_GATE_CHILD" 2>/dev/null
+[ -z "$OUF_GATE_STOP" ] || ouf_gate_stop
 while :; do wait "$OUF_GATE_CHILD"; OUF_GATE_CODE=$?; kill -0 "$OUF_GATE_CHILD" 2>/dev/null || break; done
 OUF_GATE_CHILD=; [ -z "$OUF_GATE_STOP" ] && [ "$OUF_GATE_CODE" != 0 ] || exit "$OUF_GATE_CODE"
 [ "$(($(date +%s) - OUF_GATE_SINCE))" -lt "${OUF_GATE_STABLE_SECONDS:-300}" ] || OUF_GATE_NEXT=$OUF_GATE_FIRST
