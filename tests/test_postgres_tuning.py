@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from platform_restart.profile import Held
 from postgres_tuning import sizing
-from postgres_tuning.operation import Tuning, run
+from postgres_tuning.host import Host
+from postgres_tuning.operation import REST, Tuning, run
 from postgres_tuning.sizing import GIB, MIB
 
 spec = importlib.util.spec_from_file_location("postgres_tuning_cli", ROOT / "scripts/postgres-tuning.py")
@@ -161,7 +162,8 @@ class FakeHost:
     def __init__(self):
         self.file, self.live, self.busy = {}, {**DEFAULTS, **OTHERS}, []
         self.up, self.generation, self.refuse, self.cid = True, 0, None, "a" * 64
-        self.command_line, self.log, self.crash, self.answers, self.absent = set(), [], None, [], []
+        self.command_line, self.log, self.crash, self.service, self.absent = set(), [], None, [], []
+        self.silent, self.explicit, self.automatic = False, set(), {}
         self.unverified, self.conf = [], {}  # conf is postgresql.conf: the tool never writes it.
         self.engine_failures = 0
 
@@ -178,7 +180,7 @@ class FakeHost:
                     restartPolicy=dict(name="always", maximumRetryCount=0))
 
     def state(self, timeout=0):
-        if not self.up:
+        if not self.up or self.silent:
             raise Held("POSTGRES_QUERY_FAILED")
         rows = {k: [None, None, "postmaster" if k in RESTART_ONLY else "sighup",
                     "command line" if k in self.command_line else "default", None] for k in DEFAULTS}
@@ -193,10 +195,11 @@ class FakeHost:
 
     def differences(self, state):
         return [dict(name=k, active=str(v), file=str(self.wanted(k))) for k, v in sorted(self.live.items())
-                if v != self.wanted(k) and k not in self.command_line]
+                if k not in self.command_line
+                and (v != self.wanted(k) or k in self.automatic and k in self.explicit and k not in self.file)]
 
     def wanted(self, name, file=None):
-        return (self.file if file is None else file).get(name, self.conf.get(name, {**DEFAULTS, **OTHERS}[name]))
+        return (self.file if file is None else file).get(name, self.conf.get(name, {**DEFAULTS, **OTHERS, **self.automatic}[name]))
 
     @staticmethod
     def pack(file):
@@ -222,6 +225,7 @@ class FakeHost:
     def load_file(self, names):
         for name in names:
             self.live[name] = self.wanted(name)
+            (self.explicit.add if name in self.file else self.explicit.discard)(name)
 
     def reload(self):
         self.log.append("RELOAD")
@@ -232,12 +236,17 @@ class FakeHost:
             self.engine_failures -= 1
             raise Held("DOCKER_COMMAND_FAILED")
         self.log.append("RESTART")
+        self.begin_again()
+        if self.crash == "restart":
+            raise KeyboardInterrupt
+
+    def begin_again(self):
+        """Also called alone: the container restarted by others."""
         self.generation += 1
+        self.silent = False
         self.up = self.refuse is None or not self.refuse(self.file)
         if self.up:
             self.load_file(self.live)
-        if self.crash == "restart":
-            raise KeyboardInterrupt
 
     def rehearse(self, facts, state, archive):
         file = json.loads(archive)
@@ -256,13 +265,19 @@ class FakeHost:
 
     def activity(self):
         self.log.append("CHECK")
-        return self.busy.pop(0) if self.busy and isinstance(self.busy[0], list) else list(self.busy)
+        found = self.busy.pop(0) if self.busy and not isinstance(self.busy[0], str) else self.busy
+        if found is KeyboardInterrupt:
+            raise found
+        return list(found)
 
     def not_applicable(self):
         return list(self.absent)
 
-    def healthy(self, seconds):
-        return (self.answers.pop(0) if self.answers else True) and self.up
+    def condition(self, seconds):
+        seen = self.service.pop(0) if self.service else None
+        if callable(seen):
+            seen = seen()
+        return seen or ("silent" if self.silent else "answering" if self.up else "down")
 
 
 class OperationTest(unittest.TestCase):
@@ -361,7 +376,7 @@ class OperationTest(unittest.TestCase):
     def test_slow_probe_after_a_failed_apply_never_stops_the_database(self):
         digest = self.go("plan")["planSha256"]
         self.host.reload = unittest.mock.Mock(side_effect=Held("POSTGRES_QUERY_FAILED"))
-        self.host.answers, self.host.busy = [False], ["ingestion-runs"]
+        self.host.service, self.host.busy = ["silent"], ["ingestion-runs"]
         with self.assertRaises(Held):
             self.go("apply", digest)
         self.assertEqual((self.stops(), self.host.up), ([], True))
@@ -371,10 +386,10 @@ class OperationTest(unittest.TestCase):
 
     def test_slow_probe_after_an_approval_not_yet_used_never_stops_the_database(self):
         digest = self.go("plan")["planSha256"]
-        self.host.busy, self.host.answers = [[]] * 7 + [["ingestion-runs"]], [False]
+        self.host.busy, self.host.service = [[]] * 7 + [["ingestion-runs"]], ["silent"]
         self.held("POSTGRES_NOT_ANSWERING", "restart", digest)
         self.assertEqual((self.stops(), self.host.up), ([], True))
-        self.host.busy, self.host.answers = ["ingestion-runs"], [False]
+        self.host.busy, self.host.service = ["ingestion-runs"], ["silent"]
         self.held("POSTGRES_NOT_ANSWERING", "restart", digest)
         self.held("WORK_IN_PROGRESS", "restart", digest)
         self.assertEqual((self.stops(), self.host.file), ([], {}))
@@ -559,6 +574,173 @@ class OperationTest(unittest.TestCase):
         self.assertEqual(self.go("restart", plan["planSha256"])["status"], "RESTARTED")
         self.held("NOTHING_TO_ROLL_BACK", "rollback", digest)
 
+    # Every phase and every observation has a way out
+
+    def reach(self, phase):
+        digest = self.go("plan")["planSha256"]
+        if phase == "writing":
+            self.interrupted("write", "apply", digest)
+        elif phase == "approved":  # The process dies during the last look, before the restart.
+            self.host.busy = [[]] * 7 + [KeyboardInterrupt]
+            with self.assertRaises(KeyboardInterrupt):
+                self.go("restart", digest)
+        elif phase == "restarting":
+            self.interrupted("restart", "restart", digest)
+        elif phase == "return-pending":
+            with unittest.mock.patch.object(self.tuning, "drift", side_effect=[[], [], ["max_connections"]]):
+                self.held("RETURN_NEEDS_RESTART", "restart", digest)
+        elif phase in ("return-failed", "returned"):
+            rehearse = self.host.rehearse
+            self.unprovable(lambda file: phase == "return-failed" or "shared_buffers" in file)
+            self.held("RETURN", "restart", digest)
+            self.host.refuse, self.host.rehearse = None, rehearse
+        else:
+            self.go("apply" if phase == "applied" else "restart", digest)
+            if phase == "rolled-back":
+                self.go("rollback", digest, True)
+        self.assertEqual(self.tuning.journal()["phase"], "restarting" if phase == "approved" else phase)
+        self.host.log.clear()
+        return digest
+
+    def see(self, observed):
+        host = self.host
+        if observed.startswith("foreign"):
+            host.file["log_min_duration_statement"] = 500
+            if host.up:
+                host.reload()
+                host.log.clear()
+        if observed.endswith("stopped"):
+            host.up = False
+        elif not host.up:
+            host.begin_again()  # return-failed: started by others.
+        if observed == "others":
+            host.service = [host.begin_again]
+        elif observed == "silent":
+            host.silent = True
+        elif observed == "replaced":
+            host.cid = "d" * 64
+            host.begin_again()
+
+    def leave(self, digest):
+        """Follows what each refusal says to do. Nothing else is touched."""
+        path, args = [], ("rollback", digest)
+        for _ in range(4):
+            down = not self.host.up
+            self.host.busy = [] if args[-1] is True else ["ingestion-runs"]
+            path.append(args[0] + (" --restart" if args[-1] is True else ""))
+            restarts, mark = self.host.restarts, len(self.host.log)
+            try:
+                result = self.go(*args)
+                reason = None
+            except Held as error:
+                result, reason = {}, str(error)
+            log = self.host.log[mark:]
+            self.assertLessEqual(log.count("RESTART"), 1)
+            if "RESTART" in log and not down and not self.silent_after_restart:
+                self.assertEqual((args[-1], log[log.index("RESTART") - 1]), (True, "CHECK"), path)
+            if reason is None:
+                self.assertEqual(result.get("restarted", False), self.host.restarts > restarts, path)
+                return " > ".join(path)
+            if reason.startswith("POSTGRES_NOT_ANSWERING"):
+                path[-1], self.host.silent = "wait", False
+            elif reason.startswith(("RETURN_NEEDS_RESTART", "RESTART_APPROVAL_REQUIRED")):
+                path.pop()
+                args = ("rollback", digest, True)
+            elif reason.startswith(("CONFIGURATION_CHANGED", "OPERATION_ON_REPLACED", "POSTGRES_CONTAINER_CHANGED")):
+                path.pop()
+                args = ("plan",) if self.tuning.journal()["phase"] in REST else ("close", digest)
+            else:
+                self.fail(f"{path} {reason}")
+        self.fail(path)
+
+    WAYS = {
+        # observed      answering, others, stopped, silent, foreign, foreign-stopped, replaced
+        "writing":        ("rollback", "rollback", "rollback", "wait > rollback", "close", "rollback", "close"),
+        "approved":       ("rollback", "rollback --restart", "rollback", "wait > rollback", "close", "rollback", "close"),
+        "restarting":     ("rollback --restart", "rollback --restart", "rollback", "rollback", "close", "rollback", "close"),
+        "return-pending": ("rollback --restart", "rollback", "rollback", "wait > rollback --restart", "close", "rollback",
+                           "close"),
+        "return-failed":  ("rollback", "rollback", "rollback", "rollback", "close", "rollback", "close"),
+        "applied":        ("rollback", "rollback", "rollback", "wait > rollback", "plan", "rollback", "plan"),
+        "restarted":      ("rollback --restart", "rollback --restart", "rollback", "wait > rollback --restart", "plan",
+                           "rollback", "plan"),
+        "returned":       ("rollback", "rollback", "rollback", "wait > rollback", "rollback", "rollback", "plan"),
+        "rolled-back":    ("rollback", "rollback", "rollback", "wait > rollback", "rollback", "rollback", "plan"),
+    }
+    OBSERVED = ("answering", "others", "stopped", "silent", "foreign", "foreign-stopped", "replaced")
+
+    def test_every_phase_and_observation_has_a_way_out(self):
+        for phase, ways in self.WAYS.items():
+            for observed, way in zip(self.OBSERVED, ways, strict=True):
+                with self.subTest(phase=phase, observed=observed):
+                    self.setUp()
+                    digest = self.reach(phase)
+                    self.see(observed)
+                    # A database silent after an approved restart that did happen may be started again.
+                    self.silent_after_restart = observed == "silent" and phase in ("restarting", "return-failed")
+                    self.assertEqual(self.leave(digest), way)
+                    self.assertTrue(self.host.up)
+                    self.assertIn(self.tuning.journal()["phase"], REST)
+                    self.assertEqual(self.host.file.get("log_min_duration_statement"),
+                                     500 if observed == "foreign" else None)
+                    if way.endswith("rollback") or "--restart" in way:
+                        self.assertEqual(self.host.live["shared_buffers"], DEFAULTS["shared_buffers"])
+                    if observed != "foreign":
+                        self.assertEqual(self.host.differences(None), [])
+
+    def test_apply_restarts_only_what_is_down(self):
+        for phase in self.WAYS:
+            for observed in ("answering", "others", "silent", "foreign", "replaced"):
+                with self.subTest(phase=phase, observed=observed):
+                    self.setUp()
+                    digest = self.reach(phase)
+                    self.see(observed)
+                    self.host.busy = ["ingestion-runs"]
+                    try:
+                        self.go("apply", digest)
+                    except Held:
+                        pass
+                    if (observed, phase) not in (("silent", "restarting"), ("silent", "return-failed")):
+                        self.assertEqual(self.stops(), [])
+
+    def test_automatic_value_does_not_block_the_return(self):
+        # wal_buffers was automatic and equal to the value written by the plan.
+        self.host.automatic = {"wal_buffers": 16 * MIB}
+        self.host.live["wal_buffers"] = 16 * MIB
+        self.cfg["settings"] = {"wal_buffers": "16MB"}
+        digest = self.reach("return-pending")
+        self.held("RETURN_NEEDS_RESTART:shared_buffers", "restart", digest)
+        self.assertEqual(self.go("rollback", digest, True)["status"], "ROLLED_BACK")
+        self.assertEqual(self.host.differences(None), [])
+
+    def test_file_is_put_back_while_the_container_keeps_starting(self):
+        digest = self.go("plan")["planSha256"]
+        self.unprovable(lambda file: "shared_buffers" in file)
+        real, tries = self.host.restore_conf, []
+        def restore(*args):
+            tries.append(1)
+            self.host.generation += 1
+            if len(tries) < 4:
+                raise Held("DOCKER_COMMAND_FAILED")
+            real(*args)
+        self.host.restore_conf = restore
+        self.held("RETURNED_TO_PREVIOUS:POSTGRES_NOT_HEALTHY", "restart", digest)
+        self.assertEqual((self.host.up, self.host.file, self.host.restarts), (True, {}, 2))
+
+    def test_restart_is_told_also_by_a_refusal(self):
+        digest = self.go("plan")["planSha256"]
+        self.unprovable(lambda file: "shared_buffers" in file)
+        with self.assertRaises(Held) as caught:
+            self.go("restart", digest)
+        self.assertEqual((caught.exception.restarted, caught.exception.restartedByOthers), (True, False))
+        self.host.refuse = None
+        self.host.service = [self.host.begin_again]
+        result = self.go("rollback", digest)
+        self.assertEqual((result["restarted"], result["restartedByOthers"]), (False, True))
+        digest = self.reach("writing")
+        self.host.up = False
+        self.assertEqual(self.go("apply", digest)["restarted"], True)
+
     # Refusals
 
     def test_changed_target_is_refused(self):
@@ -584,6 +766,46 @@ class OperationTest(unittest.TestCase):
         self.host.absent = ["udp-lots", "ingestion-runs"]
         self.held("BATCH_CHECK_FAILED:ingestion-runs", "rollback", plan["planSha256"], True)
         self.assertEqual(self.host.restarts, 1)
+
+
+class ConditionTest(unittest.TestCase):
+    """The observation itself, with a scripted container: status, start generation, answer."""
+    def observe(self, script, seconds=60):
+        host, now, last = Host({}), [0.0], [None]
+        host.cid = "a" * 64
+        steps = iter(script)
+
+        def inspect(cid):
+            last[0] = next(steps, last[0])
+            return dict(status=last[0][0], startedAt=last[0][1])
+
+        def state(timeout):
+            if last[0][2] == "empty":
+                raise ValueError("no document")  # The client left without an error and without an answer.
+            if not last[0][2]:
+                raise Held("POSTGRES_QUERY_FAILED")
+            return dict(recovery=False)
+
+        def sleep(delay):
+            now[0] += delay
+        host.inspect, host.state = inspect, state
+        return host.condition(seconds, clock=lambda: now[0], sleep=sleep)
+
+    def test_conditions(self):
+        up = lambda generation: ("running", generation, True)
+        for title, script, expected in (
+                ("answers", [up(1)], "answering"),
+                ("restarted once by others", [up(1), up(1), ("exited", 1, False), up(2)], "answering"),
+                ("restarted twice by others", [up(1), up(2), up(2), up(3)], "answering"),
+                ("slow start", [("running", 1, False)] * 20 + [up(1)], "answering"),
+                ("empty answer", [("running", 1, "empty"), up(1)], "answering"),
+                ("stopped", [("exited", 1, False)], "down"),
+                ("waiting for the restart policy", [("running", 1, False), ("restarting", 1, False)], "down"),
+                ("starting over and over", [("running", n, False) for n in range(9)], "down"),
+                ("silent", [("running", 1, False)], "silent"),
+                ("silent after a restart by others", [up(1), ("running", 2, False)], "silent")):
+            with self.subTest(title):
+                self.assertEqual(self.observe(script), expected)
 
 
 class ProfileTest(unittest.TestCase):

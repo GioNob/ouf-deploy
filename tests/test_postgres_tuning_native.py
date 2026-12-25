@@ -223,6 +223,77 @@ class NativeTuning(unittest.TestCase):
         self.assertEqual(self.go("rollback", digest, True)["status"], "ROLLED_BACK")
         self.assertEqual((self.show("shared_buffers"), self.show("jit")), ("128MB", "on"))
 
+    def test_restart_by_others_while_looking_is_not_a_database_that_is_down(self):
+        self.boot()
+        digest = self.go("plan")["planSha256"]
+        real_write, real_state, seen = self.host.write_conf, self.host.state, []
+
+        def killed(*args):
+            real_write(*args)
+            raise KeyboardInterrupt
+        with unittest.mock.patch.object(self.host, "write_conf", side_effect=killed), \
+                self.assertRaises(KeyboardInterrupt):
+            self.go("apply", digest)
+        self.host.psql("UPDATE lots SET state = 'RUNNING';", write=True)
+
+        def state(*args):
+            seen.append(1)
+            result = real_state(*args)
+            if len(seen) == 2:
+                docker("restart", self.cfg["container"])  # By somebody else, between two looks.
+            return result
+        with unittest.mock.patch.object(self.host, "state", side_effect=state), \
+                unittest.mock.patch.object(self.host, "restart") as ours:
+            result = self.go("apply", digest)
+        self.assertEqual((ours.call_count, result["restarted"], result.get("restartedByOthers")), (0, False, True))
+
+    def test_command_line_value_is_never_waiting(self):
+        self.boot("postgres", "-c", "max_connections=120")
+        before = self.raw_conf()
+        digest = self.go("plan")["planSha256"]
+        self.go("apply", digest)
+        # PostgreSQL itself marks the value as pending after the reload.
+        self.assertEqual(self.host.psql("SELECT source, pending_restart FROM pg_settings WHERE name = 'max_connections'"),
+                         "command line|t")
+        self.assertEqual(self.go("plan")["problems"], [])
+        self.assertEqual(self.go("restart", digest)["status"], "RESTARTED")
+        self.assertEqual(self.go("verify", digest)["status"], "VERIFIED")
+        self.assertEqual(self.go("rollback", digest, True)["status"], "ROLLED_BACK")
+        self.assertEqual((self.raw_conf(), self.show("max_connections")), (before, "120"))
+
+    def half_way(self):
+        """wal_buffers was automatic and equal to the value of the plan; the return is left halfway."""
+        self.boot()
+        self.host.psql("ALTER SYSTEM SET shared_buffers = '512MB';", write=True)
+        docker("restart", self.cfg["container"])
+        limit = time.monotonic() + 60
+        while subprocess.run(["docker", "exec", self.cfg["container"], "pg_isready"], capture_output=True).returncode:
+            self.assertLess(time.monotonic(), limit)
+            time.sleep(0.5)
+        self.cfg["settings"] = {"shared_buffers": "256MB", "wal_buffers": "16MB"}
+        before = self.raw_conf()
+        digest = self.go("plan")["planSha256"]
+        with unittest.mock.patch.object(self.tuning, "drift", side_effect=[[], [], ["max_connections"]]):
+            self.assertIn("RETURN_NEEDS_RESTART:", self.held("restart", digest))
+        self.assertEqual((self.raw_conf(), self.show("shared_buffers"), self.show("wal_buffers")),
+                         (before, "256MB", "16MB"))
+        return digest, before
+
+    def test_automatic_value_does_not_block_the_return(self):
+        digest, before = self.half_way()
+        self.assertEqual(self.go("rollback", digest, True)["status"], "ROLLED_BACK")
+        self.assertEqual((self.raw_conf(), self.show("shared_buffers")), (before, "512MB"))
+        self.assertEqual(self.go("plan")["problems"], [])
+
+    def test_container_stopped_halfway_is_started_and_closed(self):
+        digest, _ = self.half_way()
+        docker("stop", self.cfg["container"])
+        result = self.go("rollback", digest)
+        self.assertEqual((result["restarted"], self.show("shared_buffers")), (True, "512MB"))
+        self.assertEqual(self.go("plan")["problems"], [])
+        docker("stop", self.cfg["container"])  # At rest too: the previous settings bring it back.
+        self.assertEqual(self.go("rollback", digest)["restarted"], True)
+
     def test_declared_checks_and_missing_tables(self):
         self.boot()
         example = json.loads((ROOT / "config/postgres-tuning/profile.example.json").read_text(encoding="utf-8"))

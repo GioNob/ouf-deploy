@@ -59,8 +59,8 @@ EXPLAIN = {
     "POSTGRES_NOT_ANSWERING": "il contenitore e' in esecuzione ma PostgreSQL non risponde. Nessun riavvio approvato "
                               "e' avvenuto, quindi non viene fermato: rilanciare quando risponde.",
     "POSTGRES_NOT_HEALTHY": "dopo il riavvio PostgreSQL non ha risposto nel tempo del profilo.",
-    "POSTGRES_NOT_RUNNING": "il contenitore non e' in esecuzione. Se un'esecuzione e' stata interrotta, rilanciare "
-                            "lo stesso comando: chiude da solo l'operazione aperta.",
+    "POSTGRES_NOT_RUNNING": "il contenitore non e' in esecuzione. Se era in corso o applicato un piano, rollback di quel "
+                            "piano rimette le impostazioni precedenti e lo avvia, senza --restart.",
     "POSTGRES_QUERY_FAILED": "PostgreSQL non risponde sul socket locale con utente e database del profilo.",
     "POSTGRES_SUPERUSER_REQUIRED": "il ruolo del profilo non e' amministratore.",
     "POSTGRES_VERSION_UNSUPPORTED": "serve PostgreSQL 15 o successivo.",
@@ -193,7 +193,11 @@ def main(argv=None):
         return int(result["status"] in ("HELD", "DIFFERENT"))
     except Held as error:
         print(explained(str(error)), file=sys.stderr)
-        print(json.dumps(dict(status="HELD", reason=str(error))))
+        told = {key: value for key, value in vars(error).items() if key.startswith("restarted")}
+        if any(told.values()):
+            print("Durante questo comando PostgreSQL e' stato riavviato" +
+                  (" da altri." if told["restartedByOthers"] else "."), file=sys.stderr)
+        print(json.dumps(dict(status="HELD", reason=str(error), **told)))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"profilo, percorso o risposta in un formato inatteso ({type(error).__name__})", file=sys.stderr)
         print(json.dumps(dict(status="HELD", reason="INPUT_OR_FORMAT")))

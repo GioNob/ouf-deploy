@@ -10,9 +10,20 @@ from one settings file to another, and both are written in the state document be
     return-failed   the previous file is back and the database does not answer yet
 
 A phase that is not at rest, found at the start of a command, belongs to an interrupted run. The way
-out depends only on what is observed (container, file, answers, values), never on what was intended.
+out depends only on what is observed (container, file, answers, values), never on what was intended:
+
+    observed                                    way out
+    container replaced                          close (open phase) or a new plan (at rest)
+    stopped, or starting over and over          previous file back, started; from any phase
+    silent after an approved restart            previous file back, restarted once
+    silent otherwise                            nothing is touched: the same command later
+    answers, file changed by others             close (open phase) or a new plan (at rest)
+    answers, new file and new values            the change had succeeded
+    answers, any other values                   previous file back and reloaded
+    ... some values still need a restart        rollback --restart
+
 A database that answers is stopped only by an approved restart, right after a look at the work in
-progress. The automatic return restarts only a database that is already down.
+progress. One restart made by others while this looks is not a database that is down.
 """
 from contextlib import contextmanager
 import json
@@ -33,7 +44,7 @@ REST = {"applied", "restarted", "returned", "rolled-back", "closed"}
 NEXT = {
     "writing": {*REST, "restarting", "return-pending", "return-failed"},
     "restarting": {*REST, "return-pending", "return-failed"},
-    "return-pending": {"writing", "closed"},
+    "return-pending": {*REST, "writing", "return-pending", "return-failed"},
     "return-failed": {*REST, "return-pending", "return-failed"},
 }
 ENGINE_DELAYS = (0, 5, 15)
@@ -55,6 +66,7 @@ class Tuning:
     def __init__(self, cfg, profile_hash, commit, host, *, clock=time.monotonic, sleep=time.sleep):
         self.cfg, self.profile_hash, self.commit, self.host = cfg, profile_hash, commit, host
         self.clock, self.sleep = clock, sleep
+        self.requested = 0
         self.root = Path(cfg["receipts"])
         self.policy = dict(percent=cfg.get("memorySharePercent",
                                            100 if cfg["host"] == "dedicated" else sizing.SHARED_PERCENT),
@@ -74,6 +86,8 @@ class Tuning:
         journal = self.journal() or {}
         require(phase in NEXT.get(journal.get("phase"), {"writing"}), "TRANSITION_INVALID")
         state = {**journal, **facts, "phase": phase, "at": stamp()}
+        if phase in REST:
+            state["approved"] = False  # An approval is worth one operation.
         name = f"state-{uuid.uuid4().hex}.tmp"
         persist(self.root, name, state)
         os.replace(self.root / name, self.root / "state.json")
@@ -163,8 +177,10 @@ class Tuning:
         archive, conf = self.host.read_conf(plan["dataDirectory"])
         return frame, state, facts, dict(archive=archive, sha=conf, values=state["current"])
 
-    def aligned(self, state, waiting=()):
-        found = [row["name"] for row in self.host.differences(state) if row["name"] not in waiting]
+    def aligned(self, state, halfway=False):
+        """Halfway back our own settings differ by definition: the file was already recognised."""
+        found = [row["name"] for row in self.host.differences(state)
+                 if not (halfway and row["name"] in sizing.KINDS)]
         require(not found, "FILE_DIFFERS_FROM_ACTIVE:" + ",".join(found))
 
     def confirm(self, digest, plan):
@@ -221,7 +237,7 @@ class Tuning:
                  for side, document in (("before", before), ("after", after))}
         self.enter("writing", plan=digest, cid=plan["container"]["cid"], directory=plan["dataDirectory"],
                    done=done, undone=undone,
-                   generation=generation, approved=False, waiting=[],
+                   generation=generation, approved=False,
                    # The rollback always aims at the settings found before the first change of this plan.
                    original=journal["original"] if same else sides["before"], **sides)
 
@@ -229,7 +245,7 @@ class Tuning:
         """The only way from one settings file to another. Returns what really happened."""
         generation, seen = self.host.frame()["startedAt"], self.host.snapshot()
         self.begin(digest, plan, before, after, done, generation)
-        result = dict(restarted=False)
+        result = {}
         try:
             if after["sha"] != before["sha"]:
                 self.host.write_conf(plan["dataDirectory"], after["archive"], before["sha"])
@@ -242,21 +258,21 @@ class Tuning:
             wrong = self.effective(after["values"]) or self.drift(seen, self.host.snapshot())
             require(not wrong, "NOT_EFFECTIVE:" + ",".join(wrong))
         except Exception as error:
-            self.give_back(self.journal())
+            waiting = self.give_back(self.journal())
+            require(not waiting, "RETURN_NEEDS_RESTART:" + ",".join(waiting))
             reason = str(error) if isinstance(error, Held) else type(error).__name__
             raise Held("RETURNED_TO_PREVIOUS:" + reason) from None
         self.enter(done, conf=after["sha"])
-        result["restarted"] = self.host.frame()["startedAt"] != generation
         return result
 
     def interrupt(self, generation):
         began = self.clock()
         try:
-            self.host.restart()
+            self.reboot()
         except Held:
-            if self.host.frame()["startedAt"] == generation:
+            if self.generation() == generation:
                 raise  # Refused by the Engine: the database was not touched.
-        require(self.host.healthy(self.cfg["healthTimeoutSeconds"]), "POSTGRES_NOT_HEALTHY")
+        require(self.condition() == "answering", "POSTGRES_NOT_HEALTHY")
         return round(self.clock() - began, 1)
 
     def idle(self):
@@ -275,18 +291,22 @@ class Tuning:
                 return absent
             self.sleep(1)
 
-    # Return
+    def reboot(self):
+        self.requested += 1
+        self.host.restart()
+
+    def condition(self):
+        return self.host.condition(self.cfg["healthTimeoutSeconds"])
+
+    # Return. These methods give back the names of the values that only a restart can return.
 
     def serving(self, journal):
-        """Down means stopped, starting over and over, or silent after a restart that was approved and
-        did happen. Any other silent database is left alone: it may be at work."""
-        first = self.host.frame()["startedAt"]
-        if self.host.healthy(self.cfg["healthTimeoutSeconds"]):
+        """A silent database is left alone, it may be at work: unless a restart was approved and did happen."""
+        condition = self.condition()
+        if condition == "answering":
             return True
-        frame = self.host.frame()
-        down = frame["status"] != "running" or frame["startedAt"] != first
-        restarted = journal["approved"] and frame["startedAt"] != journal["generation"]
-        require(down or restarted or journal["phase"] == "return-failed", "POSTGRES_NOT_ANSWERING")
+        restarted = journal["approved"] and self.generation() != journal["generation"]
+        require(condition == "down" or restarted or journal["phase"] == "return-failed", "POSTGRES_NOT_ANSWERING")
         return False
 
     def give_back(self, journal):
@@ -298,30 +318,53 @@ class Tuning:
         require(conf in (before["sha"], journal["after"]["sha"]), "CONFIGURATION_CHANGED")
         if conf != before["sha"]:
             self.host.write_conf(journal["directory"], (self.root / before["copy"]).read_bytes(), conf)
-        self.host.reload()
-        self.returned(journal)
+        if conf != before["sha"] or journal["phase"] != "return-pending":
+            self.host.reload()
+        return self.returned(journal)
 
     def recover(self, journal):
         """The database is already down: starting it again with the previous file interrupts nothing."""
-        before, generation = journal["before"], self.host.frame()["startedAt"]
-        for delay in ENGINE_DELAYS:  # The Engine may refuse for a moment. The database is restarted once.
-            self.sleep(delay)
-            try:
-                self.set_aside(journal)
-                self.host.restore_conf(journal["directory"], (self.root / before["copy"]).read_bytes())
-                self.host.restart()
-                break
-            except (Held, OSError):
-                if self.generation() not in (None, generation):
+        generation, limit = self.generation(), self.clock() + self.cfg["healthTimeoutSeconds"]
+        while not self.put_back(journal):  # A container that keeps starting may refuse the copy for a while.
+            if self.clock() >= limit:
+                return self.failed()
+            self.sleep(1)
+        # With the right file its restart policy may already have brought it back.
+        if self.generation() in (None, generation) or self.condition() != "answering":
+            for delay in ENGINE_DELAYS:  # The Engine may refuse for a moment. The database is restarted once.
+                self.sleep(delay)
+                last = self.generation()
+                try:
+                    self.reboot()
                     break
-        if not self.host.healthy(self.cfg["healthTimeoutSeconds"]):
-            self.enter("return-failed")
-            raise Held("RETURN_FAILED")
-        self.returned(journal)
+                except Held:
+                    if self.generation() not in (None, last):
+                        break
+            if self.condition() != "answering":
+                return self.failed()
+        return self.returned(journal)
+
+    def failed(self):
+        self.enter("return-failed")
+        raise Held("RETURN_FAILED")
+
+    def put_back(self, journal):
+        try:
+            self.set_aside(journal)
+            self.host.restore_conf(journal["directory"], (self.root / journal["before"]["copy"]).read_bytes())
+            return True
+        except Held:
+            return False
 
     def generation(self):
         try:
             return self.host.frame()["startedAt"]
+        except Held:
+            return None
+
+    def bound_generation(self):
+        try:
+            return self.host.bind()["startedAt"]
         except Held:
             return None
 
@@ -331,44 +374,55 @@ class Tuning:
             archive, conf = self.host.read_conf(journal["directory"])
         except Held:
             return  # No readable file: there is nothing to keep.
-        if conf not in (journal["before"]["sha"], journal["after"]["sha"]):
-            self.keep(f"foreign-{uuid.uuid4().hex}.tar", archive)
+        name = f"foreign-{conf}.tar"
+        if conf not in (journal["before"]["sha"], journal["after"]["sha"]) and not (self.root / name).exists():
+            self.keep(name, archive)
 
     def returned(self, journal):
-        wrong = self.effective(journal["before"]["values"])
-        if wrong:
-            if journal["phase"] != "return-pending":
-                self.enter("return-pending", approved=False, waiting=wrong)
-            raise Held("RETURN_NEEDS_RESTART:" + ",".join(wrong))
-        self.enter(journal["undone"], approved=False, conf=journal["before"]["sha"])
+        waiting = self.effective(journal["before"]["values"])
+        if waiting:
+            self.enter("return-pending", approved=False)
+        else:
+            self.enter(journal["undone"], conf=journal["before"]["sha"])
+        return waiting
 
     def settle(self):
-        """Close what an interrupted run left open."""
+        """Close what an interrupted run left open, whatever its phase."""
         journal = self.journal()
         if not journal or journal["phase"] in REST:
-            return
+            return []
         require(self.host.bind()["cid"] == journal["cid"], "OPERATION_ON_REPLACED_CONTAINER")
-        if journal["phase"] == "return-pending":
-            raise Held("RETURN_NEEDS_RESTART:" + ",".join(journal["waiting"]))
         if not self.serving(journal):
             return self.recover(journal)
         _, conf = self.host.read_conf(journal["directory"])
-        if conf == journal["after"]["sha"] and not self.effective(journal["after"]["values"], 0) \
-                and not self.host.differences(self.host.state()):
-            # Only the last receipt was missing: the change had succeeded.
-            return self.enter(journal["done"], approved=False, conf=conf)
-        self.take_back(journal)
+        if conf == journal["after"]["sha"] and not self.effective(journal["after"]["values"], 0):
+            self.enter(journal["done"], conf=conf)  # Only the last receipt was missing.
+            return []
+        return self.take_back(journal)
+
+    def settled(self):
+        waiting = self.settle()
+        require(not waiting, "RETURN_NEEDS_RESTART:" + ",".join(waiting))
+
+    def revive(self, journal):
+        """At rest, but the database is down: the settings found before this plan bring it back."""
+        side = next(side for side in (journal["after"], journal["before"]) if side["sha"] == journal["conf"])
+        self.enter("writing", before=journal["original"], after=side, done=journal["phase"], undone="rolled-back",
+                   generation=self.generation())
+        waiting = self.recover(self.journal())
+        require(not waiting, "RETURN_NEEDS_RESTART:" + ",".join(waiting))
+        return dict(status="ROLLED_BACK", checksNotApplicable=[])
 
     # Commands
 
     def apply(self, digest):
         plan = self.load(digest)
         require(not plan["problems"], "PLAN_HAS_PROBLEMS")
-        self.settle()
+        self.settled()
         _, state, facts, live, target, pending = self.confirm(digest, plan)
         restart = {row["name"] for row in plan["settings"] if row["restart"]}
         # The values that need a restart are not written here: an unplanned reboot must not use them.
-        now, result = {name: target[name] for name in pending - restart}, dict(restarted=False)
+        now, result = {name: target[name] for name in pending - restart}, {}
         if now:
             after = self.compose(live, now)
             self.prove(state, facts, after)
@@ -379,12 +433,12 @@ class Tuning:
     def restart(self, digest):
         plan = self.load(digest)
         require(not plan["problems"], "PLAN_HAS_PROBLEMS")
-        self.settle()
+        self.settled()
         frame, state, facts, live, target, pending = self.confirm(digest, plan)
         if not pending:
-            return dict(status="ALREADY_APPLIED", applied=[], restarted=False)
+            return dict(status="ALREADY_APPLIED", applied=[])
         if not any(row["restart"] and row["name"] in pending for row in plan["settings"]):
-            return dict(status="RESTART_NOT_NEEDED", applied=[], restarted=False)
+            return dict(status="RESTART_NOT_NEEDED", applied=[])
         self.idle()
         # Every value is written: wal_buffers left automatic would follow shared_buffers.
         after = self.compose(live, target)
@@ -414,18 +468,17 @@ class Tuning:
     def rollback(self, digest, allow_restart):
         plan, journal = self.load_any(digest), self.journal()
         require(journal and journal["plan"] == digest and journal["phase"] != "closed", "NOTHING_TO_ROLL_BACK")
-        try:
-            self.settle()
-        except Held:
-            if self.journal()["phase"] != "return-pending" or self.host.bind()["cid"] != journal["cid"]:
-                raise
+        if journal["phase"] in REST:
+            require(self.host.bind()["cid"] == journal["cid"], "POSTGRES_CONTAINER_CHANGED")
+            if not self.serving(journal):
+                return self.revive(journal)
+        half = bool(self.settle())
         journal = self.journal()
         if journal["phase"] in ("returned", "rolled-back"):
-            return dict(status="ALREADY_PREVIOUS", restarted=False)
+            return dict(status="ALREADY_PREVIOUS")
         _, state, facts, live = self.bound(plan)
-        half = journal["phase"] == "return-pending"
         require(live["sha"] == (journal["before"]["sha"] if half else journal["conf"]), "CONFIGURATION_CHANGED")
-        self.aligned(state, journal["waiting"])
+        self.aligned(state, half)
         original = journal["original"]
         document = dict(archive=(self.root / original["copy"]).read_bytes(), sha=original["sha"],
                         values=original["values"])
@@ -453,11 +506,12 @@ class Tuning:
         differences = []
         if not replaced:  # A database that is down is brought back by the other commands.
             _, state, _ = self.observe()
-            # While the file is still ours, the rollback is the way out: closing would leave the values halfway.
-            require(journal["phase"] != "return-pending" or self.host.read_conf(journal["directory"])[1] !=
-                    journal["before"]["sha"], "RETURN_NEEDS_RESTART:" + ",".join(journal["waiting"]))
+            if journal["phase"] == "return-pending" and \
+                    self.host.read_conf(journal["directory"])[1] == journal["before"]["sha"]:
+                self.settled()  # The file is still ours: closing would leave the values halfway.
+                raise Held("NOTHING_TO_CLOSE")
             differences = self.host.differences(state)
-        self.enter("closed", approved=False, waiting=[])
+        self.enter("closed")
         return dict(status="CLOSED", containerReplaced=replaced, differences=differences,
                     previousSettings=journal["before"]["copy"])
 
@@ -468,11 +522,22 @@ def run(tuning, mode, digest=None, allow_restart=False):
     if mode == "verify":
         return tuning.verify(digest)
     with uninterrupted():
-        if mode == "rollback":
-            return tuning.rollback(digest, allow_restart)
-        if mode == "close":
-            return tuning.close(digest)
-        return tuning.apply(digest) if mode == "apply" else tuning.restart(digest)
+        before, tuning.requested = tuning.bound_generation(), 0
+
+        def told():
+            """What happened to the container during this command, also when the command is refused."""
+            changed = tuning.bound_generation() != before
+            return dict(restarted=changed and tuning.requested > 0,
+                        restartedByOthers=changed and not tuning.requested)
+        try:
+            if mode == "rollback":
+                result = tuning.rollback(digest, allow_restart)
+            else:
+                result = dict(apply=tuning.apply, restart=tuning.restart, close=tuning.close)[mode](digest)
+        except Held as error:
+            vars(error).update(told())
+            raise
+        return {**result, **told()}
 
 
 def lock(directory):

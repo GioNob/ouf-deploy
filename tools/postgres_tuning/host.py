@@ -82,6 +82,7 @@ FILES = """
 SELECT coalesce(json_agg(json_build_array(name, sourceline, regexp_replace(sourcefile, '^.*/', ''),
                                           error IS NOT NULL)), '[]') FROM pg_file_settings
 """
+STOPPED_SECONDS, LOOPING_STARTS = 5, 3
 CONTROLLED = ("configuration file", "command line", "environment variable")
 EXTRA = ("max_connections", "hash_mem_multiplier", "max_parallel_workers_per_gather",
          "autovacuum_max_workers", "dynamic_shared_memory_type")
@@ -188,8 +189,9 @@ class Host(Docker):
         self.unverified, compared = [], []
         for name in sorted(listed):
             source, pending = (live[name][1], live[name][4]) if name in live else ("default", False)
-            if source in (*CONTROLLED[1:], "override") and not pending:
-                continue  # The files do not decide it.
+            # The files do not decide these. PostgreSQL marks the first two as pending, but no restart moves them.
+            if source in CONTROLLED[1:] or source == "override" and not pending:
+                continue
             if source not in (*CONTROLLED, "default", "override"):
                 self.unverified.append(name)  # Hidden from this session by a role or database value.
             else:
@@ -335,23 +337,23 @@ class Host(Docker):
         seconds = self.cfg["stopTimeoutSeconds"]
         self.run("restart", "--time", str(seconds), self.cid, timeout=seconds + 60)
 
-    def healthy(self, seconds, clock=time.monotonic, sleep=time.sleep):
-        """Three consecutive answers from one start generation. A container that dies ends the wait."""
-        limit = clock() + seconds
-        generation, answers, down = None, 0, 0
-        while clock() < limit:
+    def condition(self, seconds, clock=time.monotonic, sleep=time.sleep):
+        """answering: three consecutive answers from one start. down: stopped for a while, or starting over
+        and over. silent: neither, until the time is over. A single restart by others is just looked at again."""
+        limit, generation, answers, starts, stopped = clock() + seconds, None, 0, 0, None
+        while True:
             try:
                 row = self.inspect(self.cid)
-                down = 0 if row["status"] == "running" else down + 1
-                if generation is not None and row["startedAt"] != generation:
-                    return False
-                generation = row["startedAt"]
+                if row["startedAt"] != generation:
+                    starts, answers, generation = starts + (generation is not None), 0, row["startedAt"]
+                stopped = None if row["status"] == "running" else clock() if stopped is None else stopped
                 answers = answers + 1 if not self.state(10)["recovery"] else 0
-            except Held:
+            except (Held, ValueError):  # The client may also leave without an error and without an answer.
                 answers = 0
-            if down >= 2:
-                return False
             if answers >= 3:
-                return True
+                return "answering"
+            if starts >= LOOPING_STARTS or stopped is not None and clock() - stopped >= STOPPED_SECONDS:
+                return "down"
+            if clock() >= limit:
+                return "silent" if stopped is None else "down"
             sleep(1)
-        return False

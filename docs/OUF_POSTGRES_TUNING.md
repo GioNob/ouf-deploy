@@ -38,14 +38,19 @@ Se nei file c'è un valore diverso da quello attivo, il piano è `HELD` con `FIL
 
 ## Interruzioni
 
-La caduta della sessione SSH e Ctrl-C non fermano una modifica iniziata. Se il processo viene ucciso o la macchina si spegne, il comando successivo guarda contenitore, file, risposte e valori, e chiude l'operazione prima di proseguire.
+La caduta della sessione SSH e Ctrl-C non fermano una modifica iniziata. Se il processo viene ucciso o la macchina si spegne, il comando successivo guarda contenitore, file, risposte e valori, e chiude l'operazione prima di proseguire. La via d'uscita dipende da ciò che trova, non dal punto in cui si era fermato.
 
-| Situazione trovata | Che cosa succede |
-|---|---|
-| Il file è stato cambiato da altri nel frattempo | `CONFIGURATION_CHANGED`: niente viene sovrascritto. `close`, poi un nuovo `plan` |
-| Il contenitore è stato ricreato | `OPERATION_ON_REPLACED_CONTAINER`: `close`, poi un nuovo `plan` |
-| Il contenitore è fermo | Viene avviato con il file precedente. Se il file era stato cambiato da altri, la loro versione resta nelle ricevute come `foreign-*.tar` |
-| Il contenitore è in esecuzione ma PostgreSQL non risponde, e nessun riavvio approvato è avvenuto | `POSTGRES_NOT_ANSWERING`: non viene fermato |
+| Situazione trovata | Operazione aperta | Nessuna operazione aperta |
+|---|---|---|
+| PostgreSQL risponde, file nuovo e valori nuovi | La modifica era riuscita: si registra e si prosegue | – |
+| PostgreSQL risponde, altri valori | Si rimette e si ricarica il file precedente. Se alcuni valori tornano solo con un riavvio: `RETURN_NEEDS_RESTART`, poi `rollback --restart` | `rollback`, con `--restart` se lo chiede |
+| Il contenitore è fermo, o riparte di continuo | Lo stesso comando rimette il file precedente e lo avvia, senza `--restart`: non c'è niente in servizio da interrompere | Lo stesso, con `rollback` |
+| PostgreSQL tace dopo un riavvio approvato e avvenuto | Si rimette il file precedente e si riavvia una volta | – |
+| PostgreSQL tace in ogni altro caso | `POSTGRES_NOT_ANSWERING`: non viene toccato, potrebbe essere al lavoro. Rilanciare quando risponde | Lo stesso, con `rollback` |
+| Il file è stato cambiato da altri | `CONFIGURATION_CHANGED`: niente viene sovrascritto. `close`, poi un nuovo `plan` | Un nuovo `plan` |
+| Il contenitore è stato ricreato | `OPERATION_ON_REPLACED_CONTAINER`: `close`, poi un nuovo `plan` | Un nuovo `plan` |
+
+Se il contenitore è fermo e il file era stato cambiato da altri, la loro versione resta nelle ricevute come `foreign-*.tar`. Un solo riavvio fatto da altri mentre lo strumento guarda non conta come base dati ferma. Ogni esito, anche negativo, dice in `restarted` se lo strumento ha riavviato il contenitore e in `restartedByOthers` se lo ha fatto qualcun altro. Se lo strumento viene ucciso, il riavvio fatto resta visibile solo nell'ora di avvio del contenitore.
 
 Il riavvio è una sola richiesta a Docker, che la completa anche se lo strumento muore: non esiste un momento in cui la base dati è ferma in attesa di un secondo comando. **Resta un caso:** PostgreSQL non parte con i valori nuovi, il contenitore non ha una politica di riavvio (il piano avvisa con `NO_RESTART_POLICY`) e proprio in quei secondi il processo viene ucciso. Il contenitore resta fermo finché si rilancia lo stesso comando. Con una politica di riavvio Docker continua a riprovare e, appena il file precedente è al suo posto, riparte da solo.
 
