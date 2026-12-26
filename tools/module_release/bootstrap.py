@@ -1,19 +1,16 @@
-"""Approved PostgreSQL provisioning via a local administrative socket.
-
-Use under the installation lock with an administrator-owned journal. No
-credential creation or rotation. The new login uses the site's authentication.
-"""
-import argparse
+"""Create a module database only on a receipted, separate PostgreSQL instance."""
 from contextlib import contextmanager
+import hashlib
 from ipaddress import IPv4Address
 import json
 from pathlib import Path
 import subprocess
 from threading import Timer
 
+from . import instance
 from .contract import SHA, digest, matches, require
 from .operation import confirm, reason, sync_dir
-from .postgres import RESERVATION
+from .postgres import INVENTORY
 
 
 CATALOG = """
@@ -22,19 +19,12 @@ SET LOCAL search_path=pg_catalog;
 SELECT json_build_object(
  'system',(SELECT system_identifier::text FROM pg_control_system()),
  'roleOid',r.oid::text, 'databaseOid',d.oid::text, 'owner',d.datdba::text,
- 'reserved', """ + RESERVATION + """,
- 'isolated', CASE WHEN :'source'='' THEN true
-   WHEN r.oid IS NOT NULL THEN NOT has_database_privilege(r.oid, :'source', 'CONNECT')
-   ELSE (SELECT NOT EXISTS (
-     SELECT FROM aclexplode(coalesce(src.datacl,acldefault('d',src.datdba)))
-     WHERE grantee=0 AND privilege_type='CONNECT')
-     FROM pg_database src WHERE src.datname=:'source') END,
  'pristine', NOT d.datallowconn AND d.datacl IS NULL AND NOT r.rolcanlogin,
  'safe',NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
         AND NOT r.rolreplication AND NOT r.rolbypassrls
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
         AND shobj_description(r.oid,'pg_authid')=:'marker',
- 'open',CASE WHEN d.datallowconn THEN r.rolcanlogin AND NOT EXISTS (
+ 'open',CASE WHEN d.datallowconn THEN NOT EXISTS (
           SELECT FROM aclexplode(coalesce(d.datacl,acldefault('d',d.datdba)))
           WHERE privilege_type='CONNECT' AND grantee<>r.oid)
         ELSE false END,
@@ -56,20 +46,18 @@ OPEN = """
 BEGIN;
 REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
 ALTER DATABASE :"db" ALLOW_CONNECTIONS true;
-ALTER ROLE :"role" LOGIN;
 COMMIT;
 """
 
 
 @contextmanager
-def session(p, marker, injected):
+def session(p, peer, marker, injected):
     if injected is not None:
         yield injected
         return
-    args = ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", p["socket"], "-p", str(p["port"]),
-            "-U", p["admin"], "-d", p["maintenance"], "-v", "role=" + p["role"],
-            "-v", "db=" + p["database"], "-v", "marker=" + marker,
-            "-v", "source=" + (p["source"] or ""), "-v", "ip=" + p["ip"]]
+    args = instance.local(peer, peer["postgresCid"]) + [
+        "-d", "postgres", "-v", "system=" + peer["system"], "-v", "source_system=" + peer["sourceSystem"],
+        "-v", "role=" + p["role"], "-v", "db=" + p["database"], "-v", "marker=" + marker]
     # Noninteractive psql exits on connection loss. Never reconnect inside apply.
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
@@ -90,53 +78,118 @@ def session(p, marker, injected):
                 if query == CATALOG:
                     return json.loads(b"".join(rows))
                 if rows:
+                    require(rows[0].strip() != b"same", "SAME_POSTGRES_INSTANCE")
                     if rows[0].strip() == b"f":
                         raise BlockingIOError("BOOTSTRAP_BUSY")
                     require(rows[0].strip() == b"t", "BOOTSTRAP_LOCK_UNPROVEN")
             if marker:
-                execute("SELECT pg_try_advisory_lock(hashtext('module-bootstrap'), hashtext(:'db'));")
+                execute("""SELECT CASE system_identifier::text WHEN :'source_system' THEN 'same'
+                    WHEN :'system' THEN CASE WHEN pg_try_advisory_lock(hashtext('module-bootstrap'),
+                                         hashtext(:'db')) THEN 't' ELSE 'f' END
+                    ELSE 'changed' END FROM pg_control_system();""")
             yield execute
         finally:
             timer.cancel()
             proc.terminate()
 
 
-def inspect(sql):
+def check_source(peer):
+    require(instance.system_id(peer, peer["sourceCid"]) == peer["sourceSystem"], "ORIGIN_CHANGED")
+
+
+def inspect(sql, peer):
     facts = sql(CATALOG)
-    require(facts["isolated"] is True, "REMOVE_SOURCE_CONNECT_BEFORE_BOOTSTRAP")
-    require(facts["reserved"] is True, "RESERVE_POSTGRES_LOGIN_FOR_CANDIDATE")
+    require(facts["system"] != peer["sourceSystem"], "SAME_POSTGRES_INSTANCE")
+    require(facts["system"] == peer["system"], "POSTGRES_CHANGED")
     return facts
 
 
 def validate(p):
-    require(set(p) == {"admin", "maintenance", "socket", "port", "role", "database", "journal",
-                       "module", "source", "ip"}
-            and matches(r"[a-z][a-z0-9_-]*", p["module"]) and str(IPv4Address(p["ip"])) == p["ip"]
-            and (p["source"] is None or matches(r"[a-z_][a-z0-9_]{0,62}", p["source"])
-                 and p["source"] != p["database"])
-            and all(matches(r"[a-z_][a-z0-9_]{0,62}", p[k]) for k in ("admin", "maintenance", "role", "database"))
-            and p["role"] != p["admin"] and p["database"] != p["maintenance"]
-            and matches(r"/[a-zA-Z0-9_./-]+", p["socket"]) and ".." not in p["socket"].split("/")
-            and type(p["port"]) is int and 0 < p["port"] < 65536
+    ident = r"[a-z_][a-z0-9_]{0,62}"
+    require(set(p) - {"admin032"} == {"instanceSha256", "role", "database", "journal", "module", "source", "ip"}
+            and matches(SHA, p["instanceSha256"]) and matches(r"[a-z][a-z0-9_-]*", p["module"])
+            and str(IPv4Address(p["ip"])) == p["ip"] and (p["source"] is None or matches(ident, p["source"]))
+            and all(matches(ident, p[k]) and p[k] not in ("postgres", "template0", "template1", "all")
+                    for k in ("role", "database"))
             and Path(p["journal"]).is_absolute() and ".." not in Path(p["journal"]).parts,
             "INVALID_BOOTSTRAP_PROFILE")
+    peer = instance.approved(p)
+    check_source(peer)
+    return peer
 
 
-def proposal(p, facts):
-    require(matches(r"[1-9][0-9]*", facts["system"]), "DATABASE_IDENTITY_REQUIRED")
+def admin_sql(p):
+    if "admin032" in p:
+        spec = p["admin032"]
+        require(p["module"] == "mcp" and set(spec) == {"path", "sha256"}
+                and Path(spec["path"]).is_absolute(), "INVALID_ADMIN_032")
+        raw = Path(spec["path"]).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == spec["sha256"] and b"\\" not in raw,
+                "ADMIN_032_CHANGED")
+        # A reviewed transactional SQL artifact, not a psql script or a DSN.
+        return raw.decode() + """
+SELECT 1 / ((count(*)=2 AND bool_and(p.prosecdef AND NOT r.rolcanlogin
+  AND r.rolname='ouf_mcp_retention_owner') AND count(DISTINCT p.pronargs)=2)::int)
+FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_roles r ON r.oid=p.proowner
+WHERE n.nspname='ouf_mcp' AND p.proname='purge_analysis_run_history' AND p.pronargs IN (4,5);
+"""
+    return "CREATE EXTENSION postgis WITH SCHEMA public;" if p["module"] == "udp" else ""
+
+
+def proposal(p, peer):
     return {"operation": "module-database-bootstrap", "profileSha256": digest(p),
-            "system": facts["system"], "role": p["role"], "database": p["database"],
+            "system": peer["system"], "role": p["role"], "database": p["database"],
             "module": p["module"], "source": p["source"], "ip": p["ip"],
-            "stepsSha256": digest([ROLE, DATABASE, OPEN])}
+            "sourceSystem": peer["sourceSystem"], "networkId": peer["networkId"],
+            "instanceSha256": p["instanceSha256"], "postgresCid": peer["postgresCid"],
+            "admin032Sha256": p.get("admin032", {}).get("sha256"),
+            "stepsSha256": digest([ROLE, DATABASE, OPEN, PREPARE, admin_sql(p)])}
+
+
+# The maintenance session keeps its advisory lock. In the new database check
+# both identities in the same transaction as the privileged DDL and login.
+PREPARE = """
+BEGIN;
+SET LOCAL log_statement='none';
+SET LOCAL log_min_duration_statement=-1;
+SET LOCAL log_min_error_statement='panic';
+SET LOCAL search_path=pg_catalog,public;
+SELECT 1 / (EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
+ WHERE d.datname=current_database() AND d.oid=:'oid' AND r.oid=:'rid' AND r.rolname=:'role'
+ AND NOT r.rolcanlogin AND shobj_description(r.oid,'pg_authid')=:'marker'
+ AND (SELECT system_identifier::text FROM pg_control_system())=:'system'))::int;
+ADMIN_STEP
+SELECT 'inventory/' || (""" + INVENTORY + """) AS baseline \\gset
+COMMENT ON DATABASE :"db" IS :'baseline';
+ALTER ROLE :"role" LOGIN PASSWORD 'PASSWORD_VALUE';
+COMMIT;
+"""
+
+
+def prepare_database(p, peer, facts, root, stamp):
+    secret = instance.password(root)
+    if facts["login"]:
+        require((root / "admin-intent.json").exists(), "ADMIN_PREPARATION_UNPROVEN")
+        return
+    require(not (root / "receipt.json").exists(), "BOOTSTRAP_IDENTITY_CHANGED")
+    confirm(root, "admin-intent.json", {"planSha256": stamp})
+    args = instance.local(peer, peer["postgresCid"]) + ["-d", p["database"]]
+    for key, value in dict(oid=facts["databaseOid"], rid=facts["roleOid"], role=p["role"], db=p["database"],
+                           system=peer["system"], marker="module-bootstrap/" + stamp).items():
+        args.extend(["-v", key + "=" + value])
+    query = PREPARE.replace("PASSWORD_VALUE", secret).replace("ADMIN_STEP", admin_sql(p))
+    result = subprocess.run(args, input=query.encode(), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=120)
+    require(result.returncode == 0, "ADMIN_PREPARATION_UNPROVEN")
 
 
 def plan(profile, sql=None):
     try:
-        validate(profile)
-        with session(profile, "", sql) as execute:
-            facts = inspect(execute)
+        peer = validate(profile)
+        with session(profile, peer, "", sql) as execute:
+            facts = inspect(execute, peer)
         require(facts["roleOid"] is None and facts["databaseOid"] is None, "BOOTSTRAP_NAME_OCCUPIED")
-        body = proposal(profile, facts)
+        body = proposal(profile, peer)
         return {"status": "PLANNED", "planSha256": digest(body), "plan": body}
     except OSError:
         return {"status": "RETRY", "reason": "RECONCILE_BOOTSTRAP"}
@@ -146,10 +199,10 @@ def plan(profile, sql=None):
 
 def apply(profile, stamp, sql=None):
     try:
-        validate(profile)
+        peer = validate(profile)
         require(matches(SHA, stamp), "PLAN_DIGEST_REQUIRED")
-        with session(profile, "module-bootstrap/" + stamp, sql) as execute:
-            return provision(profile, stamp, execute)
+        with session(profile, peer, "module-bootstrap/" + stamp, sql) as execute:
+            return provision(profile, stamp, execute, peer)
     except BlockingIOError:
         return {"status": "RETRY", "reason": "BOOTSTRAP_BUSY"}
     except (OSError, subprocess.TimeoutExpired):
@@ -158,17 +211,19 @@ def apply(profile, stamp, sql=None):
         return {"status": "HELD", "reason": reason(exc)}
 
 
-def provision(profile, stamp, sql):
+def provision(profile, stamp, sql, peer):
     root = Path(profile["journal"]) / ("bootstrap-" + stamp)
-    facts = inspect(sql)
-    body = proposal(profile, facts)
+    facts = inspect(sql, peer)
+    body = proposal(profile, peer)
     require(digest(body) == stamp, "PLAN_CHANGED")
     if not (root / "role-intent.json").exists():
         require(facts["roleOid"] is None and facts["databaseOid"] is None, "BOOTSTRAP_NAME_OCCUPIED")
     require(not facts["databaseOid"] or (root / "database.json").exists(), "DATABASE_CREATION_UNPROVEN")
+    confirm(root.parent / ("instance-" + profile["instanceSha256"]), profile["module"] + ".bootstrap.json", stamp)
     root.mkdir(mode=0o700, exist_ok=True)
     sync_dir(root.parent)
     confirm(root, "plan.json", body)
+    instance.password(root, create=not (root / "role-intent.json").exists())
     for step, query, field in (("role", ROLE, "roleOid"), ("database", DATABASE, "databaseOid"),
                                ("open", OPEN, "open")):
         intent = step + "-intent.json"
@@ -183,33 +238,21 @@ def provision(profile, stamp, sql):
                 require(not facts["enabled"] and not facts["login"], "BOOTSTRAP_ACL_CHANGED")
             if step == "open":
                 require(facts["pristine"] is True, "BOOTSTRAP_ACL_CHANGED")
+            check_source(peer)
             sql(query)
-            facts = inspect(sql)
+            facts = inspect(sql, peer)
         require(facts["system"] == body["system"] and facts["safe"] is True and facts[field]
                 and (step == "role" or facts["owner"] == facts["roleOid"]), "BOOTSTRAP_IDENTITY_CHANGED")
         confirm(root, proof, {field: facts[field]})
         confirm(root, "role.json", {"roleOid": facts["roleOid"]})
     confirm(root, "database.json", {"databaseOid": facts["databaseOid"]})
+    check_source(peer)
+    prepare_database(profile, peer, facts, root, stamp)
     receipt = {"status": "CREATED", "planSha256": stamp, **body,
                "databaseOid": facts["databaseOid"], "roleOid": facts["roleOid"]}
     confirm(root, "receipt.json", receipt)
     return receipt
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("plan", "apply"))
-    parser.add_argument("profile", type=Path)
-    parser.add_argument("--approved")
-    args = parser.parse_args()
-    try:
-        profile = json.loads(args.profile.read_bytes())
-        result = plan(profile) if args.phase == "plan" else apply(profile, args.approved)
-    except Exception as exc:
-        result = {"status": "HELD", "reason": reason(exc)}
-    print(json.dumps(result, sort_keys=True))
-    return 75 if result["status"] == "RETRY" else int(result["status"] == "HELD")
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(instance.cli(plan, apply))

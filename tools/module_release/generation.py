@@ -1,14 +1,33 @@
-"""New database on the predecessor's PostgreSQL instance. Caller owns the installation lock."""
+"""New database on a dedicated PostgreSQL instance. Caller owns the installation lock."""
 from pathlib import Path
 import subprocess
+from urllib.parse import unquote, urlsplit
 
-from . import flyway, operation as op, postgres, public_output, reviewed
+from . import contract, instance, flyway, operation as op, postgres, public_output, reviewed
 from .contract import SHA, digest, matches, require
 from .frame import merge_image, snapshot
 
 
+def environment(p):
+    g = p["generation"]
+    env = g["environment"].copy()
+    secret = instance.password(Path(p["journal"]) / ("bootstrap-" + g["bootstrapSha256"]))
+    db = p["migration"].get("flyway") or p["migration"]["database"]
+    key = db["urlEnv"]
+    if "sslmode=verify-full" not in env[key].split("?", 1)[-1].split("&"):
+        env[key] += ("&" if "?" in env[key] else "?") + "sslmode=verify-full"
+    if "flyway" in p["migration"]:
+        env[db["passwordEnv"]] = secret
+    else:
+        url = urlsplit(env[key])
+        require(url.username == g["role"] and url.password is None and url.netloc.count("@") == 1,
+                "INVALID_GENERATION_ENV")
+        env[key] = env[key].replace("@", ":" + secret + "@", 1)
+    return env
+
+
 def project(p, old):
-    env = p["generation"]["environment"]
+    env = environment(p)
     values = old["Config"]["Env"]
     names = [e.partition("=")[0] for e in values]
     require(len(names) == len(set(names)) and env.keys() <= set(names), "INVALID_GENERATION_ENV")
@@ -65,14 +84,34 @@ def approved_target(p, source):
             and body["module"] == p["module"] and body["database"] == g["database"]
             and body["role"] == g["role"] and body["source"] == (source and source["database"])
             and body["ip"] in {net["ipv4"] for net in p["networks"].values()}, "BOOTSTRAP_RECEIPT_MISMATCH")
+    peer = instance.approved(dict(instanceSha256=body["instanceSha256"], journal=p["journal"]))
+    require(peer["dockerSocket"] == p["dockerSocket"] and peer["postgresCid"] == body["postgresCid"]
+            and all(peer[k] == body[k] for k in ("system", "sourceSystem", "networkId")), "INSTANCE_RECEIPT_MISMATCH")
+    if source:
+        require(source["system"] != peer["system"], "SAME_POSTGRES_INSTANCE")
+        require(source["postgresCid"] == peer["sourceCid"] and source["system"] == peer["sourceSystem"],
+                "ORIGIN_CHANGED")
+    if p["module"] == "mcp":
+        first = contract.MCP_D129_MIGRATIONS[0][0]
+        suffix = [item for item in p["migration"]["migrations"] if item["version"] >= first]
+        if contract.mcp_retention_required(p["ci"], first - 1, suffix):
+            require(matches(SHA, body["admin032Sha256"]), "RETENTION_PROFILE_REQUIRED")
     return receipt
 
 
-def application_config(p, config):
-    env = p["generation"]["environment"]
+def application_config(p, config, old=None):
+    env = environment(p)
     entries = [item.partition("=") for item in config["Env"]]
     values = {key: value for key, _, value in entries}
     require(len(entries) == len(values) and env.items() <= values.items(), "INVALID_GENERATION_ENV")
+    if old is not None:
+        previous = dict(item.split("=", 1) for item in old["Config"]["Env"] if "=" in item)
+        db = p["migration"].get("flyway") or p["migration"]["database"]
+        url = previous[db["urlEnv"]]
+        password = previous.get(db.get("passwordEnv")) or urlsplit(url).password or ""
+        fields = [*values.values(), *(config.get("Cmd") or []), *(config.get("Entrypoint") or [])]
+        require(not any(token and token in value for token in (url, password, unquote(password)) for value in fields),
+                "OLD_DATABASE_CREDENTIALS")
     if p["module"] == "mcp":
         selectors = ("MCP_DATABASE", "MCP_DB_", "DATABASE_URL", "PGHOST", "PGUSER", "PGDATABASE",
                      "PGSERVICE", "PGOPTIONS", "PGPORT", "PGPASSWORD", "PGPASSFILE", "MCP_CONFIG")
@@ -87,56 +126,47 @@ def application_config(p, config):
                     for k in values), "COMPETING_DATABASE_CONFIG")
 
 
+def target_binding(p, receipt):
+    m = p["migration"]
+    return dict(m.get("flyway") or m["database"], database=receipt["database"],
+                postgresCid=receipt["postgresCid"], socket="/var/run/postgresql", effectiveDatasource="profile-env",
+                generationPeer=True)
+
+
 def destination(p, rt, old, candidate, source, *, empty, probe=False):
     g = p["generation"]
-    application_config(p, candidate["Config"])
+    application_config(p, candidate["Config"], old)
     receipt = approved_target(p, source)
-    migration = p["migration"]
-    if "flyway" in migration:
-        db = migration["flyway"]
-        if old is not None:
-            before, previous_role = flyway.datasource(db, old["Config"], predecessor=True)
-        else:
-            pg = rt.inspect(db["postgresCid"])
-        binding = dict(db, database=g["database"], effectiveDatasource="profile-env")
-        after, role = flyway.datasource(binding, candidate["Config"], predecessor=False)
+    db = target_binding(p, receipt)
+    pg = rt.inspect(db["postgresCid"])
+    if "flyway" in p["migration"]:
+        after, role = flyway.datasource(db, candidate["Config"], predecessor=False)
         require("--ouf.ingestion.startup.schema-mode=VALIDATE_ONLY" not in candidate["Config"]["Cmd"],
                 "CANDIDATE_VALIDATE_ONLY")
     else:
-        db = migration["database"]
-        pg = rt.inspect(db["postgresCid"])
-        if old is not None:
-            before, previous_role, _ = postgres.database_target(db, old, pg, batch_return=True)
         after, role, name = postgres.database_target(db, candidate, pg, batch_return=True)
-        require(name == g["database"] and after.query in ("", "sslmode=verify-full"), "DATABASE_BINDING_CHANGED")
-    require(role == g["role"], "DATABASE_BINDING_CHANGED")
-    if old is None:
-        nets = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()}
-        require(pg["Id"] == db["postgresCid"] and pg["State"]["Running"] and any(
-            ep["NetworkID"] in nets and after.hostname in
-            [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or [])]
-            for ep in pg["NetworkSettings"]["Networks"].values()), "DATABASE_HOST_CHANGED")
-    else:
-        require(before.hostname == after.hostname and (before.port or 5432) == (after.port or 5432)
-                and previous_role != role, "DATABASE_BINDING_CHANGED")
-    connection = dict(g, source=receipt["source"], ip=receipt["ip"])
-    facts = database_read(p, rt, postgres.generation_facts, rt, db, connection, after.port or 5432)
-    require(facts["reserved"] is True, "RESERVE_POSTGRES_LOGIN_FOR_CANDIDATE")
-    require(facts["isolated"] is True, "NEW_ROLE_CAN_CONNECT_TO_SOURCE")
-    if source is not None:
-        require(facts["system"] == source["system"] and facts["roleOid"] != source["roleOid"],
+        require(name == g["database"] and after.query == "sslmode=verify-full", "DATABASE_BINDING_CHANGED")
+    require(role == g["role"] and (after.port or 5432) == 5432, "DATABASE_BINDING_CHANGED")
+    nets = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()}
+    require(pg["Id"] == db["postgresCid"] and pg["State"]["Running"] and any(
+        ep["NetworkID"] == receipt["networkId"] and ep["NetworkID"] in nets and after.hostname in
+        [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or [])]
+        for ep in pg["NetworkSettings"]["Networks"].values()), "DATABASE_HOST_CHANGED")
+    if old is not None:
+        previous = dict(item.split("=", 1) for item in old["Config"]["Env"] if "=" in item)
+        before = urlsplit(previous[db["urlEnv"]].removeprefix("jdbc:"))
+        require(before.hostname != after.hostname and (before.username or previous.get(db.get("userEnv"))) != role,
                 "DATABASE_BINDING_CHANGED")
-        require(facts["databaseOid"] != source["databaseOid"] and g["database"] != source["database"],
-                "SAME_DATABASE")
-    require(facts["exclusive"] is True and facts["foreignSessions"] is False
-            and (not empty or facts["idle"] is True), "DATABASE_IN_USE")
+    facts = database_read(p, rt, postgres.generation_facts, rt, db, dict(g, observer="postgres"), 5432)
+    require(facts["system"] != receipt["sourceSystem"], "SAME_POSTGRES_INSTANCE")
+    require(facts["extensions"] == (["postgis"] if p["module"] == "udp" else []), "ADMIN_PREPARATION_CHANGED")
+    require(facts["exclusive"] is True, "DATABASE_IN_USE")
     require(not empty or facts["empty"] is True, "DATABASE_NOT_EMPTY")
     keys = ("system", "databaseOid", "roleOid")
     require(all(matches(r"[1-9][0-9]*", facts[k]) for k in keys), "DATABASE_IDENTITY_REQUIRED")
     require(all(facts[k] == receipt[k] for k in keys)
             and facts["marker"] == "module-bootstrap/" + g["bootstrapSha256"], "BOOTSTRAP_RECEIPT_MISMATCH")
     if probe:
-        pg = rt.inspect(db["postgresCid"])
         networks = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()
                     if ep["IPAddress"] == receipt["ip"]}
         addresses = [ep["IPAddress"] for ep in pg["NetworkSettings"]["Networks"].values()
@@ -155,7 +185,7 @@ def plan_binding(p, rt, old, request, defaults, *, networks=None, started=False)
         shared = sorted(m.get("Source") or m["Destination"] for m in old["Mounts"] if m.get("RW") is not False)
         require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
     options = request["HostConfig"].get("LogConfig", {}).get("Config") or {}
-    private = set(p["generation"]["environment"])
+    private = set(environment(p))
     # Docker uses Go regex syntax. Do not approximate it with Python re.
     require(not options.get("env-regex") and private.isdisjoint(options.get("env", "").split(",")),
             "REMOVE_PRIVATE_LOG_EXPORT")
@@ -191,14 +221,13 @@ def review(p, rt, old, candidate, plan):
 
 
 def verify_final(p, rt, old, candidate, plan, proof):
-    verify_origin(p, rt, old, plan)
     pair = plan["generation"]
     target = destination(p, rt, old, candidate, pair["origin"], empty=False)
     require(target == pair["destination"], "DESTINATION_CHANGED")
     migration = p["migration"]
     if "flyway" in migration:
-        db = dict(migration["flyway"], database=target["database"])
-        current = flyway.observe(rt, candidate, binding=db, observer=p["generation"]["observer"])
+        db = target_binding(p, target)
+        current = flyway.observe(rt, candidate, binding=db, observer="postgres")
         rows = current["history"]
         # Flyway can record creation of the configured schema before the first SQL migration.
         if rows and rows[0]["type"] == "SCHEMA":
@@ -211,7 +240,9 @@ def verify_final(p, rt, old, candidate, plan, proof):
     else:
         rt.candidate_cid = candidate["Id"]
         baseline = {"history": [], "schema": [], "databaseOid": target["databaseOid"]}
-        postgres.verify(rt, candidate, baseline, migration, migrated=True)
+        current = postgres.observed_state(rt.database(candidate, binding=target_binding(p, target)))
+        postgres.verify_state(current, baseline, migration, migrated=True)
+    verify_origin(p, rt, old, plan)
 
 
 # Immutable journal entries are the state machine. An intent precedes each

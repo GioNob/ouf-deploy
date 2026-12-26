@@ -13,68 +13,55 @@ La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine s
 
 ## Generazione nuova
 
-Il profilo privato può aggiungere `generation` alla radice. Se manca, restano le regole ordinarie, compreso `rollbackCompatible`. Con `mode: new` il candidato usa un altro database e un altro ruolo nella stessa istanza PostgreSQL. Il ritorno usa il CID e l'immagine conservati. La compatibilità del predecessore con lo schema nuovo non è richiesta.
-
-### Creazione approvata
-
-Prima di creare il ruolo verificare che l'origine sia già isolata. Se PUBLIC può connettersi, il piano si ferma con `REMOVE_SOURCE_CONNECT_BEFORE_BOOTSTRAP`. Scegliere una collocazione già isolata. Non revocare privilegi sull'origine, cambiare ruoli esistenti o adattare i file e i container della vecchia generazione. Dopo la creazione del ruolo senza login si verifica il privilegio effettivo con `has_database_privilege`. La verifica si ripete prima della migrazione.
-
-Il profilo di bootstrap richiede anche `module`, `source` (nome esatto della base precedente, JSON `null` solo per la prima installazione) e `ip` (IPv4 riservato al candidato sulla rete PostgreSQL). Il journal privato deve essere lo stesso del rilascio.
-
-Prima del rilascio, sotto il lock esclusivo dell'installazione, usare un profilo JSON separato con `admin`, `maintenance` (database amministrativo), `socket` (directory locale PostgreSQL), `port` intera, `role`, `database` e `journal` (directory privata assoluta già esistente). L'admin deve poter leggere `pg_control_system()`, creare e amministrare ruolo e database. Usare un canale locale autenticato già configurato per psql. Non inserire password nel profilo di creazione o nella riga di comando.
-
-```sh
-python -B -m tools.module_release.bootstrap plan "$PROFILO_DB"
-python -B -m tools.module_release.bootstrap apply "$PROFILO_DB" --approved "$DIGEST_APPROVATO"
-```
-
-Il custode verifica sistema, modulo, origine, IP, nomi liberi e digest di `PLANNED`. L'apply usa un solo processo psql non interattivo e un lock consultivo di sessione sulla destinazione. Tutti i preparatori devono usare lo stesso database amministrativo. Il ruolo nasce senza login con il digest nel commento. `CREATE DATABASE` avviene fuori transazione da `template0` con connessioni disabilitate. Si verifica la proprietà, si registra l'OID e si richiedono ACL iniziali, base chiusa e ruolo ancora disabilitato. La revoca a PUBLIC sulla sola base nuova e l'apertura avvengono insieme.
-
-Un lock occupato o una disconnessione producono `RETRY` (uscita 75). Riprendere con lo stesso digest e una nuova sessione verificata. Se la base esiste ma manca la prova durevole dell'OID, `DATABASE_CREATION_UNPROVEN` impedisce di adottarla anche se il proprietario coincide. Conservare il parziale. Non usare DROP. Il vuoto iniziale si fonda sul template di sistema e sull'assenza di accessi prima dell'apertura. La verifica degli oggetti si esegue nella base aperta prima di autorizzare il migratore.
+D-213 consente la preparazione e le prove isolate. L'installazione richiede l'approvazione umana della finestra. Senza `generation` resta il percorso ordinario, compreso `rollbackCompatible`. Il percorso nuovo usa un secondo PostgreSQL 17, con la stessa immagine identificata dal digest Docker. L'origine serve per le letture di identità e storia. Non cambiare utenti, privilegi, HBA, container o volumi del vecchio PostgreSQL.
 
 ### Esclusività PostgreSQL
 
-Per questa modalità servono PostgreSQL 16 o successivo e regole HBA già caricate. Le prime regole applicabili al nuovo login devono consentire soltanto TLS sulla coppia approvata dall'IPv4 dedicato e rifiutare ogni altro accesso, compreso il socket. Schema delle regole con segnaposto per la verifica in lettura
+Usare Linux e il lock esclusivo dell'installazione per gli apply. I profili sono JSON distinti. Il custode mantiene la stessa directory assoluta `journal` privata per l'istanza e i moduli. Il revisore confronta il piano con la distinta e consegna all'operatore il relativo `planSha256`. Dati di profilo cambiati richiedono un nuovo esame.
 
-```text
-hostssl  DATABASE  LOGIN  IPV4/32  scram-sha-256
-host     all       LOGIN  all      reject
-local    all       LOGIN           reject
+1. Il sistemista prepara una rete bridge esistente con una sola sottorete IPv4 e DNS interno. Riserva nomi liberi per container e volume. Verifica spazio, memoria, UID postgres e disponibilità di `gosu`, `initdb`, `postgres`, `pg_isready` e `psql` nell'immagine locale. Predispone certificato, chiave privata leggibile da postgres con i permessi accettati dal server e trust dei client per il nome del nuovo server. Il socket SQL interno è `/var/run/postgresql` sulla porta 5432.
+2. Il DBA prepara il profilo con `journal`, `dockerSocket`, `sourceCid` completo dell'origine, `container`, `volume`, `network`, `subnet` in CIDR, `memoryMiB`, `sharedBuffersMiB`, `maxConnections`, `certFile` e `keyFile`. I due file TLS sono percorsi assoluti. Il piano osserva il CID, il digest dell'immagine, la rete e il sistema sorgente. Nessuna porta pubblicata.
+3. Il revisore approva il piano d'istanza. L'operatore esegue l'apply con il digest approvato. La nuova HBA ammette l'amministratore postgres tramite peer sul socket locale. Sulla rete ammette soltanto TLS con SCRAM dalla sottorete dichiarata, escludendo postgres. Il server parte senza gli script automatici PostGIS dell'immagine. Dopo il controllo di salute si leggono i due `system_identifier`. La coincidenza produce `SAME_POSTGRES_INSTANCE`. OID uguali su istanze diverse sono leciti.
+
+```sh
+python -B -m tools.module_release.instance plan "$PROFILO_ISTANZA"
+python -B -m tools.module_release.instance apply "$PROFILO_ISTANZA" --approved "$DIGEST_ISTANZA"
 ```
 
-È ammesso anche `cert` senza mapping. La custodia deve predisporre autenticazione e trust per candidato e verifica. Il bootstrap non genera password. Admin e osservatore devono già poter leggere `pg_hba_file_rules`, date dei file con `pg_stat_file` e identità del sistema. L'osservatore fidato legge anche la storia sulla destinazione via socket. Se manca la riserva, `RESERVE_POSTGRES_LOGIN_FOR_CANDIDATE` ferma il percorso. Nessuno script modifica HBA.
+Ripetere lo stesso apply con lo stesso digest per riconciliare il journal. La prova di proprietà comprende l'intento durevole, l'etichetta casuale della creazione, l'istante di creazione del volume e il CID appena disponibile. Se una richiesta pendente non ha esito dimostrabile, oppure il server è uscito durante initdb, conservare il parziale e fermarsi. Non ricreare, riavviare o cancellare risorse a mano per sbloccare la prova.
 
-L'esclusione degli altri client è affidata a HBA e ACL per tutta la transizione. Il lock consultivo coordina i preparatori. Il custode deve garantire rete senza NAT condiviso, uso esclusivo dell'IP e delle credenziali, assenza di processi estranei nel namespace del candidato e configurazione stabile. La vista HBA descrive file su disco. La verifica di errori e date non dimostra da sola il caricamento effettivo. Qualificare le regole attive prima della finestra. Non è possibile escludere un amministratore ostile, un superuser, un osservatore compromesso o un altro processo con la stessa identità e lo stesso accesso di rete.
+### Creazione di ciascuna banca dati
+
+Il DBA prepara `instanceSha256` dal piano con ricevuta READY, `journal`, `module`, `source` (nome esatto della base precedente oppure JSON null in prima installazione), `database`, `role` e `ip` (IPv4 del candidato sulla rete PostgreSQL). Scegliere nuovi login. Una sola coppia per modulo sulla nuova istanza. Pianificare e approvare separatamente ogni coppia.
+
+```sh
+python -B -m tools.module_release.bootstrap plan "$PROFILO_DB"
+python -B -m tools.module_release.bootstrap apply "$PROFILO_DB" --approved "$DIGEST_DB"
+```
+
+La sessione amministrativa sul CID nuovo mantiene il lock consultivo, crea il ruolo NOLOGIN e la base chiusa da template0. La revoca a PUBLIC riguarda soltanto quest'ultima. Se manca la prova durevole dell'OID dopo CREATE DATABASE, `DATABASE_CREATION_UNPROVEN` conserva la base chiusa. Il DBA riconcilia la provenienza del parziale. Un amministratore ostile o operazioni amministrative esterne al lock sono fuori dal modello. Una perdita di connessione può dare RETRY, da riprendere con lo stesso digest.
+
+Nella base nuova una transazione ricontrolla sistema, OID, proprietario e marcatore, prepara gli oggetti amministrativi, registra l'inventario iniziale e abilita il login. UDP riceve PostGIS nello schema public. Per il ramo MCP che richiede 032, includere nel bootstrap `admin032` con `path` assoluto e `sha256` dei byte SQL approvati. Il DBA deve fornire SQL transazionale per una base vuota, senza metacomandi psql, cambi di connessione, segreti o controllo di transazione. Deve predisporre schema, ruoli e ACL richiesti dal modulo. Si controllano i due overload SECURITY DEFINER di `purge_analysis_run_history` e il proprietario NOLOGIN. L'artefatto SQL di produzione va qualificato separatamente. La procedura T2 ordinaria per una base già migrata resta distinta.
+
+Le password vengono generate sul server nei file `password` con modalità 0600 sotto `instance-<digest>` e `bootstrap-<digest>`. Il custode protegge journal, file TLS, socket Docker e accesso a inspect. Il processo di bootstrap riceve il segreto via stdin. La configurazione privata del container applicativo contiene la password necessaria al driver. Piani e ricevute usano le impronte del profilo e della richiesta. Sono vietati driver di log che esportano le variabili private e `env-regex` non vuoto.
 
 ### Profilo di modulo
 
-| Campo di generation | Valore |
-|---|---|
-| `mode` | `new` |
-| `bootstrapSha256` | Digest del piano di creazione approvato. La ricevuta `bootstrap-<digest>/receipt.json` deve essere `CREATED` per lo stesso modulo, origine, IP, sistema, nomi e OID. Il piano vincola anche l'impronta della ricevuta. |
-| `database`, `role` | Nome e proprietario della destinazione appena preparata |
-| `observer` | Ruolo di osservazione via socket, distinto dal proprietario, abilitato alla lettura su entrambe le basi e a `pg_control_system()` |
-| `environment` | Mappa privata nome → valore delle sole variabili di connessione del candidato |
+Il responsabile del modulo mantiene il binding dell'origine in `migration.flyway` o `migration.database`. Aggiunge alla radice `generation` con `mode` uguale a `new`, `bootstrapSha256`, `database`, `role`, `observer` per l'identità dell'origine e `environment`. Il rilascio risale dalla ricevuta CREATED alla ricevuta READY dell'istanza. Usa il nuovo CID e il socket locale per osservare la destinazione. Configurare la chiave HMAC privata `fingerprintKeyFile`.
 
-Usare la chiave HMAC dell'installazione (`fingerprintKeyFile` per l'uso diretto). La mappa privata entra nella richiesta CREATE. Nel piano entrano le impronte del profilo, del frame iniziale e della richiesta, le due identità PostgreSQL e l'immagine verificata. Non duplicare queste variabili in `configDelta` o in `install.env`. Per un rilascio devono esistere già nel frame di origine. Riservare in esclusiva il nuovo login al candidato. Chiudere gli ingressi e drenare gli altri writer per tutta la finestra. I controlli SQL sono fotografie puntuali.
-
-- **Java**. I prefissi ammessi sono `OUF_UDP_DB_`, `OUF_ING_DB_`, `OUF_SEM_DB_` e `OUF_ONB_DB_` per UDP, Ingestion, Semantic e Onboarding rispettivamente. Usare suffissi `URL`, `USER` e, se presente, `PASSWORD`. Non ereditare override Spring o configurazione esterna concorrente. L'inventario completo proviene dal JAR al cancello. Si confrontano script, versioni, esito e checksum. È ammesso il marcatore iniziale di creazione dello schema. Una baseline SQL sostitutiva è rifiutata.
-- **MCP**. Conservare in `migration.database.version` il numero di migrazioni dell'origine. In `environment` usare il nome di `database.urlEnv` con l'URL privato nuovo. Impostare `dedicated`, il comando consentito `migrate`, `migrations` completo dalla versione 1 e `targetSchemaSha256`. Il publisher MCP non esporta l'inventario SQL nel manifest. Il custode deve ricavarlo per lo ZIP esatto e approvarlo insieme al profilo. Le linee che richiedono l'amministrazione separata della retention restano bloccate.
+- Java usa i prefissi `OUF_UDP_DB_`, `OUF_ING_DB_`, `OUF_SEM_DB_` o `OUF_ONB_DB_`. Dichiarare `urlEnv`, `userEnv` e `passwordEnv` con suffissi URL, USER, PASSWORD. In `environment` indicare solo URL JDBC e utente. È ammesso currentSchema coerente con lo schema. La storia completa attesa viene dal JAR al cancello.
+- MCP usa unicamente `MCP_DATABASE_URL` con utente e senza password. Conservare la versione dell'origine, indicare il comando dedicato migrate, l'inventario completo dalla versione 1 e `targetSchemaSha256` ricavati per lo ZIP esatto. La coppia D-129 qualificata conserva l'eccezione alla 032.
+- Il nuovo nome host deve identificare il peer sulla rete approvata. Il candidato usa `sslmode=verify-full`. Per il rilascio le chiavi sostituite devono essere presenti nel predecessore. Evitare duplicazioni in configDelta e install.env. Si rifiutano URL e password precedenti rimasti nei valori di ambiente o negli argomenti. La prova SQL dal namespace richiede nsenter, psql con libpq 16+ e trust di sistema. Verifica IP, ruolo, database, OID e marcatore. I driver degli artefatti reali vanno provati separatamente.
 
 ### Avanzamento e ritorno
 
-Il piano elenca i bind scrivibili da separare in `SEPARATE_WRITABLE_PATHS`. La preparazione dello storage è esterna. Il driver di log non può esportare le variabili private tramite `env`. Con `env-regex` non vuoto il piano si ferma per evitare di interpretare espressioni Go con un motore diverso.
+1. Il responsabile storage separa directory, giornali, indici e bucket. Il rilascio blocca i mount RW ereditati. In prima installazione, per i bind RW dichiarare in `generation.previousWritablePaths` l'inventario approvato dei percorsi assoluti precedenti. Sono bloccate coincidenze, directory padre e figlie. Il custode verifica anche che mount alternativi non puntino agli stessi dati fisici.
+2. L'operatore chiude gli ingressi, drena gli scrittori e mantiene la custodia esclusiva delle nuove credenziali. Il piano registra l'identità delle basi, lo stato dell'origine e il digest della ricevuta di creazione. L'apply conserva il vecchio CID applicativo e avvia il candidato al cancello. Approvare il digest di migrazione di GATED.
+3. Prima delle migrazioni si confrontano le identità e l'inventario della base preparata. MCP esegue migrate, Java avvia Flyway al segnale. Prima di READY si controllano la storia completa sulla destinazione, lo schema MCP ove previsto, la storia immutata dell'origine e la readiness. Le stesse prove valgono per la ripresa A2 di READY.
+4. Per la prima installazione usare module-install con nome libero, install, comando definitivo, senza oldImage o candidate. Origine applicativa null, Flyway con database nuovo e MCP da versione 0. Un CID uscito prima o dopo il segnale viene isolato dopo verifica. Una CREATE pendente senza CID resta HELD. Solo READY pubblica `.installed`.
+5. Riprendere sotto lock con gli stessi digest. Gli intenti impediscono di ripetere una migrazione o un segnale incerto. Il ritorno isola il candidato e ripristina il servizio originale, oppure l'assenza in prima installazione. La base nuova resta conservata. Verificare insieme ai responsabili di modulo il ritorno collettivo e l'assenza di doppie scritture. Le verifiche di storia non confrontano tutte le righe applicative.
 
-Per MCP è obbligatorio `MCP_DATABASE_URL` con URL senza parametri oppure con `sslmode=verify-full`. Prima di migrare, Java e MCP passano una prova SQL in sola lettura dal namespace di rete del candidato fermo al cancello. Occorrono `nsenter`, `/usr/bin/psql` con libpq 16+ e trust di sistema. Si usano credenziali del candidato, nome TLS e indirizzo PostgreSQL osservato sulla rete riservata. Si confrontano IP client, nomi, OID e marcatore. La prova verifica la connessione configurata tramite libpq. Resta da qualificare il comportamento dei driver degli artefatti reali, compresa la risoluzione DNS. Un errore temporaneo ripete solo la lettura entro i tentativi di readiness.
-
-1. Il piano controlla server, CID PostgreSQL, OID, ruoli, proprietà, ACL, sessioni, transazioni preparate e oggetti fuori dallo schema applicativo. L'apply ripete i controlli prima del fermo. Il journal avanza da `PREPARING` a `PARKING`, `CREATING`, `STARTING` e `GATED`. Prima del cancello un'interruzione si risolve tornando all'origine.
-2. Approvare il digest di migrazione di `GATED`. L'esecutore ricontrolla il vuoto e l'inventario. Dopo `APPROVED`, MCP passa per `MIGRATING` e `MIGRATED`. `SIGNALLING` apre il servizio e avvia Flyway per Java. Solo readiness, storia completa e origine invariata consentono `READY`.
-3. Ripetere la stessa chiamata con i digest originali sotto lock. Un intento incerto non autorizza un secondo comando di migrazione o segnale. Il journal consente di verificare l'esito o completare `RETURNING` → `ROLLED_BACK`. Un'identità non dimostrabile lascia `HELD`. Il ritorno esplicito usa il digest originale. Il candidato resta isolato e le nuove scritture restano nel nuovo database. La verifica dell'origine copre frame, immagine, identità PostgreSQL, storia e per MCP anche schema. Non è un confronto riga per riga dei dati applicativi.
-4. Per la **prima installazione** usare `module-install`, nome libero, sezione `install`, comando definitivo senza `candidate`, nessuna `oldImage`. Il piano registra `origin: null`. Il binding Flyway identifica la destinazione e MCP usa versione iniziale 0. L'approvazione dell'installazione comprende l'avvio da zero. Il ritorno ripristina l'assenza del servizio isolando il CID creato.
-
-La ripresa A2 di un READY interrotto verifica di nuovo origine, destinazione e storia prima di liberare il lock. Alla prima installazione, se il CID è uscito dopo il segnale, la ripresa verifica identità ed epoca prima del parcheggio. Un annullamento anche senza CID restituisce `ROLLED_BACK`. Solo `READY` pubblica il puntatore `.installed`.
-
-Restano separati la qualifica R3 e D-080 di Semantic, il dossier con entrambi i profili, i workflow di coordinamento e la separazione di storage, directory scrivibili e credenziali.
+Per la [prova Docker isolata](../tests/integration/test_postgres_generation.py) usare Linux, Docker locale, OpenSSL, privilegi per chown e immagine PostGIS 17 già presente. Impostare `POSTGIS_IMAGE` se diversa da `postgis/postgis:17-3.5` ed eseguire `python -B tests/integration/test_postgres_generation.py`. Il test usa una rete interna, un client psql e una storia sintetica. Solo il test elimina le proprie risorse usa e getta.
 
 ## Rilascio tramite esecutore
 

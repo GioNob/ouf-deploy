@@ -1817,3 +1817,12 @@ dal candidato. A2 ricontrolla la storia prima di confermare READY e conserva
 il puntatore in caso di annullamento. Provata la ripresa dopo l'uscita di
 Flyway. Nessuna prova su PostgreSQL, Docker o VPS reali. Restano le
 [qualifiche dell'ambiente isolato](OUF_MODULE_RELEASE.md#esclusività-postgresql).
+
+## 26 dicembre 2026 · Task 682 · PostgreSQL separato
+
+La [procedura corrente](OUF_MODULE_RELEASE.md#generazione-nuova) sostituisce la
+riserva HBA condivisa del task 674. Aggiunti piano e applicazione dell'istanza,
+bootstrap vincolato alla ricevuta, preparazione amministrativa e controlli
+della storia su entrambi i CID. Provate localmente la ripresa della prima
+installazione e la risposta CREATE tardiva. [Prova Docker](../tests/integration/test_postgres_generation.py)
+da eseguire su Linux. Nessun accesso al sito.

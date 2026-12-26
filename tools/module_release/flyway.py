@@ -151,7 +151,7 @@ def datasource(binding, config, *, predecessor):
             and values.get("SPRING_DATASOURCE_URL", jdbc) == jdbc
             and values.get("SPRING_DATASOURCE_USERNAME", user) == user, "FLYWAY_DATASOURCE_UNPROVEN")
     url = urlsplit(jdbc[5:])
-    require(url.query in ("", "currentSchema=" + binding["schema"]) and not url.fragment and not url.username
+    require(valid_query(binding, url.query) and not url.fragment and not url.username
             and not url.password and matches(r"/[a-z_][a-z0-9_]{0,62}", url.path)
             and binding.get("database", url.path[1:]) == url.path[1:], "FLYWAY_DATASOURCE_UNPROVEN")
     return url, user
@@ -169,7 +169,7 @@ def observe(rt, candidate, *, predecessor=False, binding=None, observer=None):
         ep["NetworkID"] in nets and url.hostname in
         [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or [])]
         for ep in pg["NetworkSettings"]["Networks"].values()), "FLYWAY_POSTGRES_CHANGED")
-    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", pg["Id"],
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", *(["-u", "postgres"] if observer == "postgres" else []), pg["Id"],
             "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
             "-v", "schema=" + binding["schema"], "-U", observer or user, "-d", url.path[1:]]
     result = subprocess.run(args, input=SQL.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
@@ -420,3 +420,10 @@ def reviewed_inventory(candidate, binding):
                     type(pin["checksum"]) is int and pin["checksum"] == row["checksum"]),
                     "FLYWAY_INVENTORY_CHANGED")
     return rows
+
+
+def valid_query(binding, query):
+    schema = "currentSchema=" + binding["schema"]
+    if binding.get("generationPeer"):
+        return query in ("sslmode=verify-full", schema + "&sslmode=verify-full")
+    return query in ("", schema)

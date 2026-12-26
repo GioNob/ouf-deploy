@@ -9,7 +9,16 @@
     "dateLocal": "2026-12-26",
     "status": "OFFLINE_ONLY",
     "document": "docs/OUF_MODULE_RELEASE.md#generazione-nuova",
+    "task682": {
+      "supersedes": "review674",
+      "testedWith": "localDoubles",
+      "requires": ["distinctPostgresSystems", "instanceReceipt", "moduleBootstrapReceipt", "separateWritablePaths", "verifiedMigrationHistory"],
+      "integration": "tests/integration/test_postgres_generation.py",
+      "dockerQualification": "PENDING",
+      "siteChanged": false
+    },
     "review674": {
+      "historical": true,
       "testedWith": "localDoubles",
       "requires": ["moduleBootstrapReceipt", "sourceConnectIsolation", "reservedPostgresLogin", "separateWritablePaths", "readOnlyConnectionProbe"],
       "siteChanged": false

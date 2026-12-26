@@ -1,0 +1,144 @@
+"""Linux, local Docker and a preloaded PostGIS 17 image. No pull, no published ports."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.module_release import bootstrap, generation, instance
+from tools.module_release.contract import Held, digest
+from tools.module_release.docker import Docker
+
+SOCKET = "/var/run/docker.sock"
+CLI = ["/usr/bin/docker", "--host", "unix://" + SOCKET]
+HISTORY = """
+CREATE TABLE public.flyway_schema_history
+(installed_rank int primary key, version varchar, script varchar, type varchar, checksum int, success boolean);
+INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',17,true);
+"""
+
+
+def docker(*args, data=None):
+    return subprocess.check_output([*CLI, *args], input=data, timeout=90).decode().strip()
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which(CLI[0]) and Path(SOCKET).is_socket(),
+                     "requires local Linux Docker")
+class SeparatePostgres(unittest.TestCase):
+    def test_round_trip(self):
+        try:
+            docker("info", "--format", "{{.ServerVersion}}")
+        except subprocess.CalledProcessError:
+            self.skipTest("local Docker unavailable")
+        image = docker("image", "inspect", "--format", "{{.Id}}",
+                       os.getenv("POSTGIS_IMAGE", "postgis/postgis:17-3.5"))
+        name = "pgtest-" + uuid.uuid4().hex[:12]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        net = docker("network", "create", "--internal", name)
+        self.addCleanup(docker, "network", "rm", net)
+        subnet = json.loads(docker("network", "inspect", net))[0]["IPAM"]["Config"][0]["Subnet"]
+        old = docker("run", "-d", "--pull=never", "--network", name, "--user", "postgres",
+                     "--name", name + "-old", "--entrypoint", "sh", image, "-ec",
+                     "initdb -D /tmp/origin --auth-local=peer --auth-host=reject; "
+                     "exec postgres -D /tmp/origin -c listen_addresses=''")
+        self.addCleanup(docker, "rm", "-fv", old)
+        for _ in range(60):
+            if subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
+                              stdout=subprocess.DEVNULL).returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            self.fail("source did not start")
+        # Seed only the disposable fixture, before taking the original snapshot.
+        docker("exec", "-i", old, "psql", "-Xwq", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+               data=HISTORY.replace("17,true", "21,true").encode())
+        target = name + "-new"
+        cert, key = root / "server.crt", root / "server.key"
+        subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
+                        "-subj", "/CN=" + target, "-addext", "subjectAltName=DNS:" + target,
+                        "-keyout", str(key), "-out", str(cert)], check=True, stderr=subprocess.DEVNULL)
+        key.chmod(0o600)
+        os.chown(key, int(docker("exec", old, "id", "-u", "postgres")), -1)
+        profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
+                       network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
+                       sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
+        proposal = instance.plan(profile)
+        self.assertEqual(proposal["status"], "PLANNED", proposal)
+        stamp = proposal["planSha256"]
+
+        def cleanup_peer():
+            # Only resources bearing this run's private creation label.
+            intent = root / ("instance-" + stamp) / "volume-intent.json"
+            if intent.is_file():
+                label = "ouf.postgres.creation=" + json.loads(intent.read_bytes())["ouf.postgres.creation"]
+                for cid in docker("ps", "-aq", "--no-trunc", "--filter", "label=" + label).split():
+                    docker("rm", "-fv", cid)
+                for volume in docker("volume", "ls", "-q", "--filter", "label=" + label).split():
+                    docker("volume", "rm", volume)
+
+        self.addCleanup(cleanup_peer)
+        peer = instance.apply(profile, stamp)
+        self.assertEqual(peer["status"], "READY", peer)
+        self.assertNotEqual(peer["system"], peer["sourceSystem"])
+        self.assertEqual(peer, instance.apply(profile, stamp))
+        client = docker("run", "-d", "--pull=never", "--network", name, "-v", str(cert) + ":/ca.crt:ro",
+                        "--entrypoint", "sleep", image, "600")
+        self.addCleanup(docker, "rm", "-fv", client)
+        rt = Docker(dict(dockerSocket=SOCKET))
+        settings = rt.inspect(client)["NetworkSettings"]
+        ip = settings["Networks"][name]["IPAddress"]
+        db = dict(journal=str(root), instanceSha256=stamp, database="fresh", role="writer",
+                  module="udp", source="postgres", ip=ip)
+        planned = bootstrap.plan(db)
+        self.assertEqual(planned["status"], "PLANNED", planned)
+        approved = planned["planSha256"]
+        result = bootstrap.apply(db, approved)
+        self.assertEqual(result["status"], "CREATED", result)
+        self.assertEqual(result, bootstrap.apply(db, approved))
+        binding = dict(postgresCid=old, database="postgres", socket="/var/run/postgresql", schema="public",
+                       urlEnv="OUF_UDP_DB_URL", userEnv="OUF_UDP_DB_USER", passwordEnv="OUF_UDP_DB_PASSWORD")
+        p = rt.p = dict(journal=str(root), dockerSocket=SOCKET, module="udp", readiness={"attempts": 2},
+                        networks={name: {"ipv4": ip}}, migration=dict(mode="spring-flyway", flyway=binding),
+                        generation=dict(mode="new", database="fresh", role="writer", observer="postgres",
+                                        bootstrapSha256=approved, environment=dict(OUF_UDP_DB_USER="writer",
+                                        OUF_UDP_DB_URL="jdbc:postgresql://" + target + "/fresh")))
+        previous = dict(NetworkSettings=settings, Mounts=[], Config=dict(Cmd=["java"], Entrypoint=[],
+            Env=["OUF_UDP_DB_URL=jdbc:postgresql://" + name + "-old/postgres", "OUF_UDP_DB_USER=postgres",
+                 "OUF_UDP_DB_PASSWORD=unused-socket"]))
+        candidate = generation.project(p, previous)
+        request = dict(candidate["Config"], HostConfig={})
+        plan = dict(generation=generation.plan_binding(p, rt, previous, request, {}))
+        proof = dict(historySha256=digest([dict(version="1", script="V1__example.sql", type="SQL",
+                                                checksum=17, success=True)]))
+        with self.assertRaises(Held):
+            generation.verify_final(p, rt, previous, candidate, plan, proof)
+        password = instance.password(root / ("bootstrap-" + approved))
+        connection = ["exec", "-i", client, "sh", "-ec",
+                      'read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=verify-full PGSSLROOTCERT=/ca.crt; '
+                      'exec psql -XwqAt -v ON_ERROR_STOP=1 -h "$1" -U writer -d fresh', "client", target]
+        docker(*connection, data=(password + "\n" + HISTORY).encode())
+        for _ in range(2):
+            generation.verify_final(p, rt, previous, candidate, plan, proof)
+            docker("stop", "-t", "1", client)
+            generation.verify_origin(p, rt, previous, plan)
+            original = docker("exec", "-i", old, "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+                              data=b"BEGIN READ ONLY; SELECT checksum FROM flyway_schema_history; ROLLBACK;")
+            self.assertEqual(original, "21")
+            docker("start", client)
+            candidate["NetworkSettings"] = rt.inspect(client)["NetworkSettings"]
+            self.assertEqual(result, bootstrap.apply(db, approved))
+            with self.assertRaisesRegex(Held, "DATABASE_NOT_EMPTY"):
+                generation.verify_empty(p, rt, previous, plan, candidate)
+            self.assertEqual(docker(*connection, data=(password + "\nSELECT count(*) FROM flyway_schema_history;").encode()), "1")
+        for path in root.rglob("*.json"):
+            self.assertNotIn(password.encode(), path.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

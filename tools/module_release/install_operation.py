@@ -288,7 +288,7 @@ def finish(p, rt, root, req, defaults, networks, cid):
     doc = checked()
     if never_started(doc):
         require(not any((root / name).exists() for name in ("generation.json", "signal.json")), "GENERATION_CHANGED")
-        confirm(root, "start-intent.json", {"cid": cid})
+        confirm_start(p, rt, root, doc, networks, cid)
         rt.start(cid)
         doc = checked()
     require(read(root, "start-intent.json") == {"cid": cid} and doc["State"]["Running"]
@@ -296,8 +296,8 @@ def finish(p, rt, root, req, defaults, networks, cid):
     proof = park_proof(doc)
     generation = proof["frameSha256"]
     signal = {"cid": cid, "generation": generation}
-    confirm(root, "generation.json", signal)
-    confirm(root, "gate-run.json", proof)
+    for name, value in gate_entries(p, signal, proof):
+        confirm(root, name, value)
 
     def live():
         current = checked()
@@ -402,9 +402,9 @@ def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
             if doc["State"]["Running"]:
                 require(doc["State"]["Pid"] > 0 and doc["RestartCount"] == 0, "GENERATION_CHANGED")
             else:
-                require(failure is None and (root / "signal.json").exists()
-                        and (root / "gate-run.json").exists(), "GENERATION_CHANGED")
-                claim = read(root, "gate-run.json")
+                require(failure is None and ("generation" in p or (root / "signal.json").exists()
+                        and (root / "gate-run.json").exists()), "GENERATION_CHANGED")
+                claim = stopped_proof(root, doc, observed)
                 require(same_stopped_run(doc, observed, claim), "GENERATION_CHANGED")
     binding = {"cid": cid, "generation": claim["frameSha256"]}
     if failure is not None:
@@ -594,7 +594,8 @@ def approved_request(p, image, defaults, networks):
 
 def install_environment(p, request):
     if "generation" in p:
-        env = p["generation"]["environment"]
+        from .generation import environment
+        env = environment(p)
         require(not any(item.partition("=")[0] in env for item in request["Env"]), "AMBIGUOUS_ENV")
         request["Env"].extend(name + "=" + env[name] for name in sorted(env))
     return request
@@ -603,6 +604,10 @@ def install_environment(p, request):
 def installation_plan(p, rt, plan, request, defaults, resume):
     if "generation" in p:
         from .generation import plan_binding
+        previous = [frame_spec.path(path) for path in p["generation"].get("previousWritablePaths", [])]
+        shared = [m["Source"] for m in request["HostConfig"]["Mounts"] if not m.get("ReadOnly")
+                  and (not previous or not frame_spec.disjoint(frame_spec.path(m["Source"]), previous))]
+        require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
         if "flyway" in p["migration"]:
             from .contract import jar_name
             from pathlib import PurePosixPath
@@ -662,7 +667,7 @@ def apply_install(p, stamp, runtime):
         if any((root / name).exists() for name in ("park-intent.json", "failure.json")):
             return _rollback(p, stamp, runtime)
         rt = runtime or engine(p)
-        if (root / "signal.json").exists() and not (root / "receipt.json").exists():
+        if (root / "start-intent.json").exists() and not (root / "receipt.json").exists():
             cid = read(root, "created.json")["cid"]
             require(matches(SHA, cid), "CREATE_UNCERTAIN")
             if rt.inspect(cid)["State"]["Status"] == "exited":
@@ -676,21 +681,32 @@ def apply_install(p, stamp, runtime):
             # Lost reply. Reconcile the durable claim once, never dispatch CREATE again.
             rt.pause()
             require(intent.is_file(), "INSTALL_INTENT_CHANGED")
-        if not (root / "created.json").exists():
-            # A missing CREATE response must not authorize a second container.
-            # With no owned CID and both reserved names free, return to absence.
-            body = read(root, "plan.json")
-            require(digest(body) == stamp and body["profileSha256"] == public_output.profile_binding(p, body),
-                    "PLAN_CHANGED")
-            if rt.inspect(p["container"], missing=True) is None:
-                require(not rt.owned_containers(LABEL, stamp)
-                        and rt.inspect(p["install"]["failedName"], missing=True) is None
-                        and not (root / "start-intent.json").exists(), "CREATE_UNCERTAIN")
-                require(not (root.parent / (p["module"] + ".lock")).exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
-                result = {"status": "ROLLED_BACK", "planSha256": stamp}
-                confirm(root, "parked.json", result)
-                return result
-            require(not (root / "parked.json").exists(), "CREATE_UNCERTAIN")
+        # Absence cannot distinguish a delayed CREATE from one never sent.
+        # Pending requests pass through ownership() and cannot dispatch again.
         return _apply(p, stamp, rt)
     except Exception as exc:
         return {"status": "HELD", "reason": reason(exc)}
+
+
+def confirm_start(p, rt, root, doc, networks, cid):
+    if "generation" in p:
+        from .generation import verify_empty
+        saved = read(root, "plan.json")
+        verify_empty(p, rt, None, saved, dict(doc, NetworkSettings={"Networks": networks}))
+    confirm(root, "start-intent.json", {"cid": cid})
+
+
+def gate_entries(p, signal, proof):
+    entries = (("generation.json", signal), ("gate-run.json", proof))
+    # Preserve the epoch first for a crash between the two journal writes.
+    return reversed(entries) if "generation" in p else entries
+
+
+def stopped_proof(root, doc, observed):
+    if (root / "gate-run.json").exists():
+        return read(root, "gate-run.json")
+    # Our attested CID exited on its first start, before any gate observation.
+    require(not (root / "generation.json").exists() and not (root / "signal.json").exists()
+            and doc["RestartCount"] == 0 and doc["State"]["StartedAt"] not in
+            ("", "0001-01-01T00:00:00Z") and doc["State"]["Status"] == "exited", "GENERATION_CHANGED")
+    return observed

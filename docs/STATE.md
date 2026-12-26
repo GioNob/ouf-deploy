@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+26 dicembre 2026 · Task 682. La [generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
+richiede un secondo PostgreSQL 17 e due approvazioni distinte per istanza e bootstrap.
+Supera la procedura di convivenza del task 674. Verifica locale con doppi.
+Prossimo passo per l'architetto, eseguire la [prova Docker](../tests/integration/test_postgres_generation.py)
+su Linux isolato, poi qualificare gli artefatti, compreso SQL MCP 032 ove richiesto.
+Nessuna installazione sul sito.
+
 26 dicembre 2026 · Task 674. Dopo la review, la [generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
 richiede isolamento preesistente, ricevuta per modulo e prova SQL prima della migrazione.
 Provate in locale con doppi le interruzioni e le riprese. Restano da qualificare su un

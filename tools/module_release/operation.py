@@ -486,7 +486,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
     record(root, "stop-intent.json", {"cid": old["Id"]})
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
-        retained(p, rt, old)
+        before_create(p, rt, old, body, req)
         record(root, "create-intent.json", {"requestSha256": public_output.binding("request", req)})
         new = rt.create(p["container"], reviewed.stamp_request(req, root) if reviewed.enabled(p) else req)
         require(matches(SHA, new) and new != old["Id"], "CREATE_ID_UNCONFIRMED")
@@ -497,7 +497,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
                 and not doc["State"]["Running"], "CREATED_IDENTITY_CHANGED")
         check_body(*reviewed.body_args(p, old, doc, image, image, False), created=True, labels=reviewed.labels(p),
                    image_defaults=reviewed.defaults(p, rt.image_defaults(image), False), candidate=p.get("candidate"))
-        reviewed.created(p, old, doc, root)
+        verify_created(p, rt, old, body, doc, root)
         start_candidate(p, rt, old, new, root)
         finish_apply(p, rt, body, old, new, root, result, defer_migration)
     except Exception as exc:
@@ -703,3 +703,17 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         require(matches(SHA, migration_sha256), "MIGRATION_DIGEST_REQUIRED")
         return run(profile, plan_sha256, runtime, approval=migration_sha256)
     return _migrate(profile, plan_sha256, migration_sha256, runtime, recover=recover)
+
+
+def before_create(p, rt, old, body, req):
+    retained(p, rt, old)
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=req))
+
+
+def verify_created(p, rt, old, body, doc, root):
+    reviewed.created(p, old, doc, root)
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=doc["Config"]))

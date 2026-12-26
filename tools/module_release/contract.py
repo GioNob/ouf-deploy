@@ -679,11 +679,15 @@ def valid_source_version(p, value):
 def validate_generation(p):
     g = p["generation"]
     m = p["migration"]
-    require(isinstance(g, dict) and set(g) == {"mode", "database", "role", "observer", "environment", "bootstrapSha256"}
+    require(isinstance(g, dict) and set(g) - {"previousWritablePaths"} == {
+                "mode", "database", "role", "observer", "environment", "bootstrapSha256"}
             and matches(SHA, g["bootstrapSha256"])
             and g["mode"] == "new" and all(matches(r"[a-z_][a-z0-9_]{0,62}", g[k])
                                            for k in ("database", "role", "observer"))
             and g["observer"] != g["role"], "INVALID_GENERATION")
+    if "previousWritablePaths" in g:
+        require("install" in p and isinstance(g["previousWritablePaths"], list)
+                and g["previousWritablePaths"], "WRITABLE_INVENTORY_REQUIRED")
     java = "flyway" in m
     require((java and m["mode"] == "spring-flyway" and "database" not in m)
             or (not java and p["module"] == "mcp" and m["mode"] == "dedicated"
@@ -692,11 +696,6 @@ def validate_generation(p):
     db = m["flyway" if java else "database"]
     if not java:
         require("retentionAdmin032" not in m, "GENERATION_ADMIN_STEP_SEPARATE")
-        # Test the protected branch crossing against its own suffix. The
-        # full bootstrap inventory also contains migrations before that fork.
-        suffix = [item for item in m["migrations"] if item["version"] >= MCP_D129_MIGRATIONS[0][0]]
-        require(not mcp_retention_required(p["ci"], MCP_D129_MIGRATIONS[0][0] - 1, suffix),
-                "RETENTION_PROFILE_REQUIRED")
     names = {db["urlEnv"]}
     if not java:
         require(db["urlEnv"] == "MCP_DATABASE_URL", "ARTIFACT_DATABASE_ENV_REQUIRED")
@@ -704,15 +703,11 @@ def validate_generation(p):
         prefix = {"udp": "OUF_UDP_DB_", "ingestion": "OUF_ING_DB_", "semantic": "OUF_SEM_DB_",
                   "onboarding": "OUF_ONB_DB_"}.get(p["module"])
         require(prefix and db["urlEnv"] == prefix + "URL" and db["userEnv"] == prefix + "USER"
-                and db.get("passwordEnv", prefix + "PASSWORD") == prefix + "PASSWORD",
+                and db.get("passwordEnv") == prefix + "PASSWORD",
                 "ARTIFACT_DATABASE_ENV_REQUIRED")
         names.add(db["userEnv"])
-        if "passwordEnv" in db:
-            require(matches(r"[A-Z_][A-Z_0-9]*", db["passwordEnv"]) and db["passwordEnv"] not in names,
-                    "INVALID_GENERATION_ENV")
-            names.add(db["passwordEnv"])
     env = g["environment"]
     require(isinstance(env, dict) and set(env) == names and all(
         isinstance(v, str) and v and "\0" not in v for v in env.values())
-        and not any(row["name"] in names for row in p.get("configDelta", {}).get("env", [])),
+        and not any(row["name"] in names | {db.get("passwordEnv")} for row in p.get("configDelta", {}).get("env", [])),
         "INVALID_GENERATION_ENV")

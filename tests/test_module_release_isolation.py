@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_module_release_generation import generations, OLD, NEW
+from test_module_release_generation import generations, OLD, NEW, instance_profile
 from tools.module_release import bootstrap as b, operation, recovery, docker
 
 
@@ -12,11 +12,13 @@ class Isolation(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.p = dict(socket="/fixture", port=5432, admin="operator", maintenance="control",
+        self.enterContext(patch.object(b, "check_source"))
+        stamp, self.peer = instance_profile(temp.name)
+        self.p = dict(instanceSha256=stamp,
                       module="udp", source="udp", ip="192.0.2.10",
                       database="fresh", role="writer", journal=temp.name)
-        self.facts = dict(system="123", roleOid=None, databaseOid=None, owner=None, safe=None,
-                          open=False, enabled=False, login=False, isolated=True, reserved=True, pristine=True)
+        self.facts = dict(system="456", roleOid=None, databaseOid=None, owner=None, safe=None,
+                          open=False, enabled=False, login=False, pristine=True)
         self.events = []
 
     def sql(self, query):
@@ -31,9 +33,9 @@ class Isolation(unittest.TestCase):
         else:
             self.facts.update(open=True)
 
-    def test_public_connect(self):
-        self.facts["isolated"] = False
-        self.assertEqual(b.plan(self.p, self.sql).get("reason"), "REMOVE_SOURCE_CONNECT_BEFORE_BOOTSTRAP")
+    def test_same_instance(self):
+        self.facts["system"] = "123"
+        self.assertEqual(b.plan(self.p, self.sql).get("reason"), "SAME_POSTGRES_INSTANCE")
 
     def test_unknown_database(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]
@@ -50,14 +52,14 @@ class Isolation(unittest.TestCase):
             proc.stdout.readline.side_effect = [b"f\n", b"END\n"]
             result = b.apply(self.p, stamp)
         self.assertEqual(result["status"], "RETRY")
-        self.assertFalse(list(Path(self.p["journal"]).iterdir()))
+        self.assertFalse(list(Path(self.p["journal"]).glob("bootstrap-*")))
 
     def test_occupied_before_journal(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]
         self.facts.update(roleOid="123")
         result = b.apply(self.p, stamp, self.sql)
         self.assertEqual(result["reason"], "BOOTSTRAP_NAME_OCCUPIED")
-        self.assertFalse(list(Path(self.p["journal"]).iterdir()))
+        self.assertFalse(list(Path(self.p["journal"]).glob("bootstrap-*")))
 
     def test_disconnect(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]
@@ -69,6 +71,7 @@ class Isolation(unittest.TestCase):
 
     def test_session(self):
         import json
+        self.enterContext(patch.object(b, "prepare_database"))
         stamp = b.plan(self.p, self.sql)["planSha256"]
         def row(**changes):
             self.facts.update(changes)
@@ -109,7 +112,8 @@ class Isolation(unittest.TestCase):
         config = dict(Cmd=["/usr/local/bin/ouf-mcp", "server"],
                       Env=[key + "=" + g["environment"][key], "PGDATABASE=old"])
         with self.assertRaisesRegex(contract.Held, "COMPETING_DATABASE_CONFIG"):
-            generation.application_config(p, config)
+            with patch.object(generation, "environment", return_value=g["environment"]):
+                generation.application_config(p, config)
 
     def test_transient_probe(self):
         from test_module_release_generation import application
@@ -133,12 +137,12 @@ class Isolation(unittest.TestCase):
             self.assertNotIn("spring-flyway", rt.events)
 
     def test_busy_before_effects(self):
-        self.facts["reserved"] = False
-        stamp = b.proposal(self.p, self.facts)
+        self.facts["system"] = "123"
+        stamp = b.proposal(self.p, self.peer)
         result = b.apply(self.p, b.digest(stamp), self.sql)
         self.assertEqual(self.events, [])
-        self.assertEqual(result["reason"], "RESERVE_POSTGRES_LOGIN_FOR_CANDIDATE")
-        self.assertFalse(list(Path(self.p["journal"]).iterdir()))
+        self.assertEqual(result["reason"], "SAME_POSTGRES_INSTANCE")
+        self.assertFalse(list(Path(self.p["journal"]).glob("bootstrap-*")))
 
     def test_receipt_for_other_module(self):
         from tools.module_release import generation
@@ -160,22 +164,17 @@ class Isolation(unittest.TestCase):
             self.assertIn("/data", reason)
             self.assertIn("/index", reason)
 
-    def test_reservation(self):
+    def test_missing_postgis(self):
         with generations() as (p, rt, facts, *_):
-            facts["reserved"] = False
-            self.assertEqual(operation.plan(p, rt).get("reason"), "RESERVE_POSTGRES_LOGIN_FOR_CANDIDATE")
+            facts["extensions"] = []
+            self.assertEqual(operation.plan(p, rt)["reason"], "ADMIN_PREPARATION_CHANGED")
 
-    def test_source_access(self):
-        with generations() as (p, rt, facts, *_):
-            facts["isolated"] = False
-            self.assertEqual(operation.plan(p, rt).get("reason"), "NEW_ROLE_CAN_CONNECT_TO_SOURCE")
-
-    def test_reservation_changed_at_gate(self):
-        for key in ("isolated", "reserved"):
+    def test_instance_changed_at_gate(self):
+        for key in ("system", "roleOid"):
             with self.subTest(key=key), generations() as (p, rt, facts, *_):
                 stamp = operation.plan(p, rt)["planSha256"]
                 stage = operation.apply(p, stamp, rt)
-                facts[key] = False
+                facts[key] = "123"
                 result = operation.migrate(p, stamp, stage["migrationSha256"], rt)
                 self.assertEqual(result["rollback"], "ROLLED_BACK", result)
                 self.assertNotIn("spring-flyway", rt.events)
@@ -185,8 +184,6 @@ class Isolation(unittest.TestCase):
             with generations() as (p, rt, *_):
                 name = "OUF_UDP_DB_PASSWORD"
                 p["migration"]["flyway"]["passwordEnv"] = name
-                p["generation"]["environment"][name] = "private-marker"
-                rt.docs[OLD]["Config"]["Env"].append(name + "=previous")
                 rt.docs[OLD]["HostConfig"]["LogConfig"] = dict(Type="json-file", Config={key: name})
                 self.assertEqual(operation.plan(p, rt).get("reason"), "REMOVE_PRIVATE_LOG_EXPORT")
 

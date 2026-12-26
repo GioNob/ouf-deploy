@@ -143,8 +143,8 @@ class Docker:
         require(image["Id"] == image_id, "LOADED_IMAGE_CHANGED")
         return image["Config"]
 
-    def database(self, old, *, batch_return=False):
-        binding = self.p["migration"]["database"]
+    def database(self, old, *, batch_return=False, binding=None):
+        binding = binding or self.p["migration"]["database"]
         return database_snapshot(self.p["dockerSocket"], binding, old, self.inspect(binding["postgresCid"]),
                                  batch_return=batch_return, observer=self.database_observer(old))
 
@@ -262,5 +262,5 @@ class Docker:
 
     def database_observer(self, doc):
         if "generation" in self.p and self.is_candidate(doc):
-            return self.p["generation"]["observer"]
+            return "postgres"
         return None
