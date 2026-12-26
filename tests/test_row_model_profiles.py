@@ -455,8 +455,14 @@ class Profiles(unittest.TestCase):
             step = mocked.start()
             self.addCleanup(mocked.stop)
         step.side_effect = ValueError("AFTER_PACKAGE")
+        with self.assertRaisesRegex(ValueError, "openData.path"):
+            check(bundle(channels), planned)
+        complete = bundle(channels)
+        complete["resources"].append(dict(kind="routes", body={
+            "name": "public-open-data", "uri": "/opendata/*", "labels": {"ouf-file-stem": "dati"},
+            "vars": [["uri", "~~", "^/opendata/(?:catalogo)"]]}))
         for package, section in [(bundle(private), ()), (bundle(private), (settings,)),
-                                 (bundle(channels), (planned,))]:
+                                 (complete, (planned,))]:
             with self.assertRaisesRegex(ValueError, "AFTER_PACKAGE"):
                 check(package, *section)
         with self.assertRaisesRegex(ValueError, "MISSING_EXCHANGE_ROUTE"):

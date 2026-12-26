@@ -17,7 +17,34 @@ dall'impronta di approvazione. Impostare `stableRowIds` a `true` solo dopo
 la verifica degli identificativi stabili delle righe CSV (514, fetta 2).
 Gli interruttori descrivono il passo previsto. Si accendono nell'ordine
 Semantic, UDP, Gateway, MCP, Onboarding. Dal passo Gateway il confronto
-del bundle verifica i due POST privati open data e la lettura delle famiglie.
+del bundle verifica i due POST privati open data, la lettura delle famiglie
+e una sola rotta pubblica con URI, filtro del prefisso e nome file coerenti.
+
+### Compilazione di openData
+
+| Campo | A che cosa serve | Chi lo decide |
+|---|---|---|
+| publicOrigin, path | Origine HTTPS e percorso del catalogo | Gestore del sito |
+| tenant, publisher, ipaCode | Identificativo già in tenants, denominazione e codice IPA | Ente |
+| offices, catalog | Nomi e caselle funzionali, titolo e descrizione anche su più righe | Ente |
+| language, license | Lingua UE e licenza completa di URI, nome, tipo italiano ed etichetta | Ente, partendo dai valori italiani |
+| themes, frequencies, hvdCategories | Associare codici ufficiali a nomi leggibili | Responsabile catalogo |
+| national, roots | Riconoscere possibili dati personali e relative classi | Responsabile dati |
+| fileStem | Nome dei file senza estensione, condiviso con Gateway | Gestore |
+| limits.editionIntervalSeconds, draftHours, maxWorkers | Cadenza, scadenza bozze e capacità di calcolo | Gestore UDP |
+| limits.maxHeldPercent, concurrentDownloads | Soglia percentuale e download per replica | Ente e gestore UDP |
+| limits.requestsPerMinute, downloadsPerAddress, downloadsTotal, maxDurationSeconds | Frequenza, simultaneità per indirizzo e totale, durata in secondi | Gestore Gateway |
+| udpPublicBaseUrl, mcpPublicBaseUrl | Verificare eventuali URL già previsti contro publicOrigin + path | Gestore, facoltativi |
+| includeTerritorial, stableRowIds, switches | Politica territoriale, dichiarazione sulle righe e passi previsti | Ente e responsabile installazione |
+
+I [valori italiani](../profiles/row-model/open-data-defaults.json) si applicano
+alle proprietà omesse. Per sostituire una mappa, una licenza o il gruppo
+national fornire l’intero gruppo. Nei profili precedenti sostituire la stringa
+license con l’oggetto completo o ometterla se vale la licenza di serie.
+Compilare tenant e i tre nuovi limiti Gateway. Il [riepilogo dei parametri](OUF_OPEN_DATA_PARAMETERS.md)
+elenca formati e limiti. In ogni proiezione interessata openData.bindings
+mostra i parametri pianificati. Escludere bindings dalla sezione di ingresso
+e dal fascicolo. La generazione preliminare non attiva servizi.
 Prima di quel passo, o senza la sezione, un bundle che apre gli open data è rifiutato.
 Spegnendo Onboarding si fermano le nuove regole. Spegnendo UDP o Gateway
 si sospendono gli scarichi. Alla ripresa verificare le approvazioni in vigore.

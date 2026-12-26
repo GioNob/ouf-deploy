@@ -143,7 +143,7 @@ def open_data(installation):
     try:
         return {"openData": open_data_settings(installation["openData"])}
     except Invalid as exc:
-        raise Refused(f"{exc.code}: {exc.field}") from None
+        raise Refused(str(exc)) from None
 
 
 def visibility(effective, values):
@@ -260,15 +260,17 @@ def csv_before_page(rows, replicas, version, start_key):
         require(row["version"] == version and all(row[k] is True for k in row if k != "version"), "CSV_KEY")
 
 
-def packaged(bundle, channels, *, open_data_gateway=False):
+def packaged(bundle, channels, *, open_data=None):
     routes = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"]
     require(len(channels) >= 16, "CHANNELS")
     for row in channels[:16]:
         exposed(routes, row)
-    if not open_data_gateway:
+    public = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"
+              and (r.get("id") == "public-open-data" or r["body"].get("name") == "public-open-data")]
+    if not open_data or not open_data["switches"]["gateway"]:
         opened = [r for r in routes if r.get("name") == "public-open-data"
                   or "open-data" in r.get("uri", "").split("/")]
-        if opened:
+        if public or opened:
             raise Refused("GATEWAY_BUNDLE_WITH_OPEN_DATA: openData.switches.gateway")
     else:
         extra = [row for row in channels
@@ -276,3 +278,12 @@ def packaged(bundle, channels, *, open_data_gateway=False):
         require(len(extra) == 3, "OPEN_DATA_CHANNELS")
         for row in extra:
             exposed(routes, row)
+        require(len(public) == 1 and public[0].get("uri") == open_data["path"] + "/*",
+                "openData.path — usare una sola rotta public-open-data con path seguito da /*")
+        route = public[0]
+        require(route.get("labels", {}).get("ouf-file-stem") == open_data["fileStem"],
+                "openData.fileStem — allineare ouf-file-stem nel bundle")
+        require(any(isinstance(v, list) and len(v) == 3 and v[:2] == ["uri", "~~"]
+                    and isinstance(v[2], str) and v[2].startswith("^" + open_data["path"] + "/")
+                    for v in route.get("vars", [])),
+                "openData.path — allineare il prefisso del filtro URI nel bundle")

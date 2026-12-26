@@ -84,6 +84,14 @@ class GenerationTests(unittest.TestCase):
                 self.assertEqual(c4_bytes(actual), c4_bytes(original))
         self.assertEqual(second["hosts"]["core"]["openData"]["ipaCode"], "test_b")
         self.assertEqual(len(first["hosts"]["core"]["openData"]["roots"]["address"]), 2)
+        bindings = first["hosts"]["core"]["openData"]["bindings"]
+        udp = bindings["ouf.udp.open-data"]
+        self.assertFalse(udp["enabled"])
+        self.assertEqual(udp["description"], "Dati sintetici\nCittà di fantasia")
+        self.assertEqual(udp["public-base-url"], bindings["MCP_OPEN_DATA_PUBLIC_BASE_URL"])
+        settings["mcpPublicBaseUrl"] = "https://other.invalid/opendata"
+        self.reject("BASE_MISMATCH", field="$.openData.mcpPublicBaseUrl")
+        del settings["mcpPublicBaseUrl"]
         del settings["offices"]["data"]["email"]
         self.reject("MISSING_FIELD", field="$.openData.offices.*.email")
 

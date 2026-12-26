@@ -97,7 +97,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     package = read("exchange-bundle")
     require(H(package) == evidence["packageHash"], "PACKAGING")
     packaged(package, load(vectors / "row-model-exchange.json")["channels"],
-             open_data_gateway=bool(planned_open_data) and planned_open_data["openData"]["switches"]["gateway"])
+             open_data=planned_open_data.get("openData"))
     receipts = read("receipts")
     installation(frozen, receipts, approved["ownerPins"], approved["observedAt"])
     for reader, module in (("UDP", "udp"), ("INGESTION_RUNTIME", "ingestion")):

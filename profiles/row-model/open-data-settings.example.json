@@ -2,19 +2,22 @@
   "openData": {
     "publicOrigin": "https://catalog.invalid",
     "path": "/opendata",
+    "tenant": "tenant-1",
     "publisher": "Editore di prova",
     "ipaCode": "test_a",
     "offices": {
       "data": {"name": "Ufficio dati", "email": "dati@example.invalid"}
     },
-    "catalog": {"title": "Catalogo di prova", "description": "Dati sintetici"},
-    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "catalog": {"title": "Catalogo di prova", "description": "Dati sintetici\nCittà di fantasia"},
     "roots": {},
     "limits": {
       "editionIntervalSeconds": 3600,
       "concurrentDownloads": 16,
       "maxHeldPercent": 20,
-      "requestsPerMinute": 60
+      "requestsPerMinute": 60,
+      "downloadsPerAddress": 2,
+      "downloadsTotal": 8,
+      "maxDurationSeconds": 300
     },
     "includeTerritorial": false,
     "stableRowIds": false,

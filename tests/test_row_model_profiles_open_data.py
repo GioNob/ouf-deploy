@@ -58,11 +58,24 @@ class Installation(unittest.TestCase):
     def test_private_routes_when_gateway_is_planned(self):
         rows = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]
         profile.packaged(bundle(rows[:16]), rows)
-        profile.packaged(bundle(rows), rows, open_data_gateway=True)
+        data = profile.open_data({"openData": dict(self.example(), stableRowIds=True,
+                                 switches=dict.fromkeys(self.example()["switches"], True))})["openData"]
+        package = bundle(rows)
+        route = {"name": "public-open-data", "uri": "/opendata/*",
+                 "labels": {"ouf-file-stem": "dati"}, "vars": [["uri", "~~", "^/opendata/(?:x)"]]}
+        with self.assertRaisesRegex(ValueError, "openData.path"):
+            profile.packaged(package, rows, open_data=data)
+        package["resources"].append({"kind": "routes", "body": route})
+        profile.packaged(package, rows, open_data=data)
+        for key, bad in (("uri", "/other/*"), ("vars", [["uri", "~~", "^/other/"]])):
+            original, route[key] = route[key], bad
+            with self.assertRaisesRegex(ValueError, "openData.path"):
+                profile.packaged(package, rows, open_data=data)
+            route[key] = original
         for missing in rows[-3:]:
             incomplete = bundle([r for r in rows if r != missing])
             with self.assertRaisesRegex(ValueError, "MISSING_EXCHANGE_ROUTE"):
-                profile.packaged(incomplete, rows, open_data_gateway=True)
+                profile.packaged(incomplete, rows, open_data=data)
 
     def test_order_and_stable_rows(self):
         a = dict(self.example(), stableRowIds=True)

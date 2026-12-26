@@ -467,23 +467,24 @@
     "open-data": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["publicOrigin", "path", "publisher", "ipaCode", "offices", "catalog", "license",
+      "required": ["publicOrigin", "path", "tenant", "publisher", "ipaCode", "offices", "catalog",
                    "limits", "includeTerritorial", "stableRowIds", "switches"],
       "properties": {
         "publicOrigin": {"$ref": "#/$defs/openDataOrigin"},
         "path": {"type": "string", "pattern": "^(?!/(?:api|internal|trusted-human|mcp|oauth2|login)(?:/|(?![\\s\\S])))(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+(?![\\s\\S])"},
-        "publisher": {"$ref": "#/$defs/text"},
+        "tenant": {"$ref": "#/$defs/openDataText"},
+        "publisher": {"$ref": "#/$defs/openDataText"},
         "ipaCode": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
         "offices": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?![\\s\\S])"},
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
             "required": ["name", "email"],
             "properties": {
-              "name": {"$ref": "#/$defs/text"},
+              "name": {"$ref": "#/$defs/openDataText"},
               "email": {"type": "string", "pattern": "^[A-Za-z0-9_+-]+(?:\\.[A-Za-z0-9_+-]+)*@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+(?![\\s\\S])"}
             }
           }
@@ -492,9 +493,39 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["title", "description"],
-          "properties": {"title": {"$ref": "#/$defs/text"}, "description": {"$ref": "#/$defs/text"}}
+          "properties": {"title": {"$ref": "#/$defs/openDataText"}, "description": {"$ref": "#/$defs/openDataText"}}
         },
-        "license": {"$ref": "#/$defs/https"},
+        "language": {"type": "string", "pattern": "^http://publications\\.europa\\.eu/resource/authority/language/[A-Z]{3}(?![\\s\\S])"},
+        "fileStem": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*(?![\\s\\S])"},
+        "license": {
+          "type": "object", "additionalProperties": false,
+          "required": ["uri", "name", "type", "typeLabel"],
+          "properties": {
+            "uri": {"$ref": "#/$defs/https"},
+            "name": {"$ref": "#/$defs/openDataText"},
+            "type": {"allOf": [{"$ref": "#/$defs/https"}, {"pattern": "^https://w3id\\.org/italia/controlled-vocabulary/licences/[A-Za-z0-9_-]+(?![\\s\\S])"}]},
+            "typeLabel": {"$ref": "#/$defs/openDataText"}
+          }
+        },
+        "themes": {"$ref": "#/$defs/openDataLabels"},
+        "frequencies": {"$ref": "#/$defs/openDataLabels"},
+        "hvdCategories": {"$ref": "#/$defs/openDataLabels"},
+        "national": {
+          "type": "object", "additionalProperties": false,
+          "required": ["taxCode", "plate", "phone", "ibanLengths"],
+          "properties": {
+            "taxCode": {"$ref": "#/$defs/text"},
+            "plate": {"$ref": "#/$defs/text"},
+            "phone": {"$ref": "#/$defs/text"},
+            "ibanLengths": {
+              "type": "object", "minProperties": 1,
+              "propertyNames": {"type": "string", "pattern": "^[A-Z]{2}(?![\\s\\S])"},
+              "additionalProperties": {"type": "integer", "minimum": 15, "maximum": 34}
+            }
+          }
+        },
+        "udpPublicBaseUrl": {"$ref": "#/$defs/https"},
+        "mcpPublicBaseUrl": {"$ref": "#/$defs/https"},
         "roots": {
           "type": "object",
           "additionalProperties": false,
@@ -507,12 +538,18 @@
         "limits": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["editionIntervalSeconds", "concurrentDownloads", "maxHeldPercent", "requestsPerMinute"],
+          "required": ["editionIntervalSeconds", "concurrentDownloads", "maxHeldPercent", "requestsPerMinute",
+                       "downloadsPerAddress", "downloadsTotal", "maxDurationSeconds"],
           "properties": {
-            "editionIntervalSeconds": {"type": "integer", "minimum": 1},
-            "concurrentDownloads": {"type": "integer", "minimum": 1},
+            "editionIntervalSeconds": {"type": "integer", "minimum": 0, "maximum": 9223372036854775},
+            "draftHours": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "maxWorkers": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "downloadsPerAddress": {"type": "integer", "minimum": 1, "maximum": 4096},
+            "downloadsTotal": {"type": "integer", "minimum": 1, "maximum": 4096},
+            "maxDurationSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "concurrentDownloads": {"type": "integer", "minimum": 1, "maximum": 2147483647},
             "maxHeldPercent": {"type": "integer", "minimum": 0, "maximum": 100},
-            "requestsPerMinute": {"type": "integer", "minimum": 1}
+            "requestsPerMinute": {"type": "integer", "minimum": 1, "maximum": 2147483647}
           }
         },
         "includeTerritorial": {"type": "boolean"},
@@ -530,6 +567,14 @@
           }
         }
       }
+    },
+    "openDataText": {
+      "type": "string", "pattern": "^(?!ref:)(?=[\\s\\S]*\\S)[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f\\ufffe\\uffff]+(?![\\s\\S])"
+    },
+    "openDataLabels": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
+      "additionalProperties": {"$ref": "#/$defs/openDataText"}
     },
     "openDataOrigin": {"allOf": [{"$ref": "#/$defs/https"}, {"$ref": "#/$defs/origin"}]},
     "openDataRoots": {

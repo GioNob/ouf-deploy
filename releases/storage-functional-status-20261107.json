@@ -10,7 +10,7 @@
     "status": "OFFLINE_ONLY",
     "document": "docs/OUF_ROW_MODEL_PROFILES.md#open-data",
     "enabledByDefault": false,
-    "checks": ["contractPins", "siteProjection", "stableRowIds", "activationOrder", "anonymousLocalFixture"]
+    "checks": ["contractPins", "startupParameters", "gatewayPublicPrefix", "sharedPublicBase", "siteProjection", "stableRowIds", "activationOrder", "anonymousLocalFixture"]
   },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",

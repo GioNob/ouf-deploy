@@ -277,6 +277,42 @@ def _pending(mod, status):
     return sorted(pending)
 
 
+def _open_data_projection(data):
+    """Planned bindings only. Keep these out of the installation environment."""
+    limits = data["limits"]
+    base = data["publicOrigin"] + data["path"]
+    license_info = data["license"]
+    national = data["national"]
+    udp = {
+        "enabled": data["switches"]["udp"], "tenant": data["tenant"],
+        "public-base-url": base, "organization": data["publisher"], "ipa": data["ipaCode"],
+        "offices": {"[" + k + "]": v for k, v in data["offices"].items()},
+        **data["catalog"], "language": data["language"], "file-stem": data["fileStem"],
+        "license": {"uri": license_info["uri"], "name": license_info["name"],
+                    "type": license_info["type"], "type-label": license_info["typeLabel"]},
+        "national": {"tax-code": national["taxCode"], "phone": national["phone"],
+                     "plate": national["plate"], "iban-lengths": national["ibanLengths"]},
+        "catalog-territorial": data["includeTerritorial"],
+        "hold-share": "%d.%02d" % divmod(limits["maxHeldPercent"], 100),
+        "min-interval": str(limits["editionIntervalSeconds"]) + "s",
+        "draft-hours": limits["draftHours"], "max-workers": limits["maxWorkers"],
+        "max-downloads": limits["concurrentDownloads"],
+    }
+    for key, name in (("themes", "themes"), ("frequencies", "frequencies"),
+                      ("hvdCategories", "hvd-categories")):
+        udp[name] = {"[" + k + "]": v for k, v in data.get(key, {}).items()}
+    gateway = {"count": limits["requestsPerMinute"], "timeWindowSeconds": 60}
+    for key in ("downloadsPerAddress", "downloadsTotal", "maxDurationSeconds"):
+        gateway[key] = str(limits[key])
+    return dict(data, bindings={
+        "ouf.udp.open-data": udp, "MCP_OPEN_DATA_PUBLIC_BASE_URL": base,
+        "gateway.rateLimits.openData": gateway,
+        "OUF_GATEWAY_INCLUDE_OPEN_DATA": str(data["switches"]["gateway"]).lower(),
+        "OUF_GATEWAY_OPEN_DATA_PREFIX": data["path"],
+        "OUF_GATEWAY_OPEN_DATA_FILE_STEM": data["fileStem"],
+    })
+
+
 def project(profile, active, manifest, observed):
     if active.keys() != observed.keys():
         raise Invalid("UNRESOLVED_REFERENCE", "$.modules.*.hostId")
@@ -304,7 +340,7 @@ def project(profile, active, manifest, observed):
             "pending": pending,
         }
         if open_data and any(m["module"] in OPEN_DATA_ORDER for m in local.values()):
-            result["openData"] = open_data
+            result["openData"] = _open_data_projection(open_data)
         for key, mod in local.items():
             obs = observed[key]
             package = manifest["packages"].get(key)
