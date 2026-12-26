@@ -74,6 +74,11 @@ Ogni chiave sotto `bindings.<modulo>` è la proprietà consumata o l'opzione di 
 | Catalogo e unità | OUF_ANALYSIS_TABLE_CATALOG_HASH, OUF_ANALYSIS_ROW_MODEL_V2_UNITS e suffisso _HASH | 33 | assenti | H catalogo di 31, H selezione di 32 | mantenere terna e pratica già fissate |
 | ouf.ingestion.mapping-bundle.enabled e ouf.ingestion.vertical.enabled | proprietà diretta e OUF_ING_VERTICAL_ENABLED | 34 | false o V storica | riserva prima della rilevabilità, poi attivazione separata | drenare con lock, trattenere riserva |
 | directory, publication-checksums, max-partition-bytes, poll-ms | ouf.ingestion.mapping-bundle.* | 34 | richiesti per la prova | volume privato assoluto, lock esclusivo, fsync e sostituzione atomica, token e certificato client | riagganciare journal e checkpoint senza doppio writer |
+| ouf.udp.visibility.enabled | OUF_UDP_VISIBILITY_ENABLED | UDP | false | [controllo delle combinazioni](#visibilità-dopo-la-pubblicazione), permesso di servizio e rotte Gateway | spegnere non riapre nulla, lo stato salvato resta |
+| ouf.udp.permits-not-before, ouf.onboarding.row-model.permits-not-before | OUF_UDP_PERMITS_NOT_BEFORE, OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE | UDP, Onboarding | assenti (nessun limite) | solo dopo il ripristino di un database, stesso istante nei due moduli e su tutte le repliche | mantenerli finché esistono permessi più vecchi |
+| ouf.onboarding.row-model.visibility-enabled | OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED | Onboarding | false | ultimo ad accendersi | primo a spegnersi, mantenendo la rotta per le consegne già salvate |
+| --publishedData | OUF_GATEWAY_INCLUDE_PUBLISHED_DATA | Gateway | assente | solo true letterale nella variabile di CI, poi pubblicare il bundle. Con --include-row-model-exchange aggiunge le due rotte private della visibilità | bundle precedente dopo i moduli |
+| OUF_DISPLAY_TIME_ZONE | OUF_DISPLAY_TIME_ZONE | MCP | assente (decide il modulo) | nome IANA, uguale su tutte le repliche | togliere la variabile |
 | ouf.udp.deferred-visibility.enabled, ouf.udp.materialization-recovery.enabled | OUF_UDP_DEFERRED_VISIBILITY_ENABLED, OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED | 35 | false o recovery storica | policy, storico OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH, profili e worker | isolare candidate e conservare ACK |
 | ouf.onboarding.row-model.units-hash e row-control.enabled, routes-file, poll-ms | OUF_ONB_ROW_MODEL_V2_UNITS_HASH e OUF_ONB_ROW_CONTROL_* | 32 | controllo spento | sei route O/Authorization, due destinatari e URL lookup con medesimo scope | preservare outbox e audit |
 | authority-directory, token-directory, withdrawal-client, pin SHA-256 client e Gateway, decision-path | ouf.ingestion.mapping-bundle.* e activation.tenant-id | 34 | percorsi espliciti | IAM, due GET e H del grant integrale | riconciliare autorità e journal |
@@ -87,6 +92,36 @@ Ogni chiave sotto `bindings.<modulo>` è la proprietà consumata o l'opzione di 
 | verticalMock, projection e sourceQuota | riferimenti vertical | 39 | spento | D-119/126, D-117 | isolare il mock e preservare cursore |
 
 Gli slot `installationRefs` sono riferimenti logici `ref:…` della preparazione privata. Ripetere perHost per ogni modulo, Authorization, verticale e IAM esterno. Host, domini, IP, CIDR, rete, porta, container, identità, trust, registri, release e quote possono differire. Il piano non risolve segreti. Fornire al processo solo il suo mount o percorso e il relativo client. Riutilizzare i [binding D-104](OUF_D104_MANDATE_INSTALLATION.md) per issuer, listener e le due identità. Nessuna eredità di grant fra fonti.
+
+### Visibilità dopo la pubblicazione
+
+Una persona può chiudere o aprire una colonna di un file già pubblicato solo se quattro moduli sono d'accordo. Il controllo confronta i valori insieme, prima di toccare un modulo. Non accende nulla e non legge l'installazione.
+
+1. Copiare i [valori di serie](../profiles/row-model/visibility-settings.json) in un file privato e scrivere i valori che i moduli avranno **dopo** la modifica. Tutti i nomi devono esserci.
+2. Con la visibilità accesa in UDP aggiungere il `bundle.json` del Gateway installato. Le variabili dicono che cosa si è chiesto, il bundle dice quali rotte esistono davvero.
+3. Ripetere prima di ogni passo di accensione o di spegnimento. Proseguire solo con `SETTINGS OK / NO APPLY`.
+
+```powershell
+python -B -m tools.row_model_profiles visibility "$ValoriPrivati" --bundle "$BundleGateway"
+```
+
+Ordine di accensione: righe CSV in Onboarding e lotti in UDP, lettura dei dati pubblicati in UDP, rotte Gateway, visibilità in UDP, pagina in Onboarding, visibilità in Onboarding. Per spegnere, l'ordine inverso. L'uscita riporta il motivo e i nomi da correggere, mai i valori.
+
+| Motivo | Combinazione rifiutata | Che cosa succederebbe |
+|---|---|---|
+| `EXCHANGE_REQUIRES_V2` | Scambio privato senza v2 | Il Gateway non genera il bundle |
+| `UDP_LOTS_OFF` | Visibilità o lettura dei dati pubblicati in UDP senza lotti | UDP non registra le rotte |
+| `UDP_PUBLISHED_DATA_OFF`, `GATEWAY_PUBLISHED_DATA_OFF` | Pagina o rotte dei dati pubblicati senza chi risponde | La pagina si apre e non mostra i dati |
+| `GATEWAY_VISIBILITY_ROUTES_OFF`, `GATEWAY_BUNDLE_WITHOUT_VISIBILITY` | Visibilità in uso senza le due rotte del Gateway | Le decisioni non arrivano. In UDP una colonna pubblica nuova nasce chiusa e nessuno può aprirla |
+| `GATEWAY_BUNDLE_REQUIRED` | Visibilità accesa in UDP senza il bundle da controllare | Le rotte non sono verificate |
+| `UDP_VISIBILITY_OFF` | Visibilità accesa, o data del ripristino, in Onboarding con UDP spento | UDP risponde 503 e Onboarding ripete senza fine |
+| `ONBOARDING_CONTROL_OFF`, `ONBOARDING_PAGE_OFF`, `ONBOARDING_VISIBILITY_INCOMPLETE` | Visibilità o pagina in Onboarding senza consegna, righe CSV, sessione THS o scelta delle colonne | Mancano la pagina o l'invio delle decisioni |
+| `PERMITS_NOT_BEFORE_DIFFERENT` | Date del ripristino diverse fra UDP e Onboarding | Un modulo considera validi permessi che l'altro rifiuta |
+| `PERMITS_NOT_BEFORE_FORMAT` | Data senza secondi o senza fuso | Il modulo non si avvia |
+| `TIME_ZONE_UNKNOWN`, `TIME_ZONE_DATABASE_REQUIRED` | Fuso sconosciuto, oppure postazione senza l'elenco dei fusi | MCP non si avvia. Nel secondo caso ripetere il controllo su Linux o con il pacchetto `tzdata` |
+| `SETTINGS_NAMES`, `SETTINGS_LITERAL` | Nome mancante o sconosciuto, interruttore diverso da `true` e `false` | Il confronto non sarebbe completo |
+
+Restano da verificare a parte, perché stanno in file privati o in un altro servizio: la voce `VISIBILITY` nel file delle rotte di Onboarding, il permesso `ouf.udp.onboarding.visibility.write` del suo servizio e lo [scope `profile` della sessione THS](PROCEDURE_RILASCIO.md#3-dichiarare-una-capability-nuova).
 
 ### Flyway per il candidato UDP
 

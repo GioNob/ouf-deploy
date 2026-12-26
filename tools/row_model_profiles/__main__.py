@@ -10,9 +10,10 @@ from .exchange import candidate, installation
 from .measurements import report
 from .vectors import DIRECTORY, PINS, verify
 from .profile import (PROFILE, control, csv_before_page, flyway, gateway, packaged,
-                      parameters, recovery, render)
+                      parameters, recovery, render, visibility)
 from .release import jump, plan, protected, rotation
 from .selection import catalog, project
+from .visibility import problems
 
 
 def reference(folder):
@@ -53,6 +54,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     units = project(folder / "profiles.json", read("sources"), approval32, read("pairs"),
                     view, approved["created"], {tuple(k) for k in approved["bound"]})
     parameters(actual["parameters"], pin, units, approved["checksums"])
+    visibility(effective, actual["parameters"])
     frozen = read("candidate")
     require(frozen["evidence"]["manifest"] == read("manifest")
             and frozen["evidence"]["generation"] == view["generation"]
@@ -102,15 +104,21 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors"])
+    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors", "visibility"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--approval-hash")
+    parser.add_argument("--bundle", type=Path, help="Gateway bundle.json, with visibility on in UDP")
     parser.add_argument("--vectors", type=Path, default=DIRECTORY)
     args = parser.parse_args()
     try:
         if args.mode == "vectors":
             verify(args.path)
             print(f"{len(PINS)} H OK / SHAPE ONLY")
+        elif args.mode == "visibility":
+            found = problems(load(args.path), load(args.bundle) if args.bundle else None)
+            if found:
+                raise SystemExit("\n".join(f"HELD / {reason}: {', '.join(names)}" for reason, names in found))
+            print("SETTINGS OK / NO APPLY")
         elif args.mode == "load":
             print(json.dumps(report(load(args.path))))
         elif args.mode == "reference":

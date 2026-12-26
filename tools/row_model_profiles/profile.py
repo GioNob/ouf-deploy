@@ -9,6 +9,7 @@ from pathlib import Path
 from tools.analysis_mandate_deploy import profile as mandate
 from . import H, ROOT, digest, fields, identifier, load, require
 from .selection import UNITS
+from .visibility import OPTIONAL, SETTINGS, combination, exposed
 
 PROFILE = ROOT / "profiles/row-model/profile.json"
 LEGACY = {
@@ -64,7 +65,7 @@ def gateway(settings, batch, bundle, manifest_pin):
 
 def render(profile, candidates, refs, existing, supplied):
     """candidates holds the independently extracted property -> binding matrix."""
-    require(H(profile) == "sha256:98c709314c24b4ea8dd1abb0f4ad910d0fbb26c21d7916ed9a860b79a0ec6e9c",
+    require(H(profile) == "sha256:1c6ebc365e86cd0ce83be4efda0d6fd2a860ae79872f79ba483f53f9fecbabb0",
             "OFF_PROFILE")
     matrix = profile["bindings"]
     require(candidates == matrix, "CANDIDATE_BINDINGS")
@@ -93,8 +94,10 @@ def parameters(values, catalog_pin, selection, checksums):
     """Compare supplied private parameters with the pins of their respective owners."""
     matrix = load(PROFILE)["bindings"]
     required = {v for row in matrix.values() for v in row.values()} - switches(matrix)
-    require(values.keys() == required, "PARAMETERS")
+    require(required - set(OPTIONAL) <= values.keys() <= required, "PARAMETERS")
     for name, value in values.items():
+        if name in OPTIONAL:
+            continue
         identifier(value)
         if name.endswith(("_URL", "_URI", "_ENDPOINT")):
             mandate.origin(value, name, "")
@@ -130,6 +133,13 @@ def parameters(values, catalog_pin, selection, checksums):
             and all(digest(s) for s in checksums)
             and values["ouf.ingestion.mapping-bundle.publication-checksums"].split(",") == checksums,
             "PUBLICATION_CHECKSUM")
+
+
+def visibility(effective, values):
+    """The prepared settings as the modules would receive them. Switches outside the matrix stay off."""
+    known = effective | values
+    require(not combination({name: known.get(name, default) for name, default in load(SETTINGS).items()}),
+            "VISIBILITY_SETTINGS")
 
 
 def csv_mounts(mounts, replicas, version, start_key, start_path):
@@ -230,9 +240,4 @@ def packaged(bundle, channels):
     routes = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"]
     require(len(channels) >= 16, "CHANNELS")
     for row in channels[:16]:
-        matched = [r for r in routes if r.get("uri") == row["uri"]]
-        require(len(matched) == 1, "MISSING_EXCHANGE_ROUTE")
-        route = matched[0]
-        require(route["methods"] == ["POST"] and route["labels"]["ouf-exposure"] == "internal"
-                and route["upstream"]["scheme"] == "https" and route["upstream"]["retries"] == 0
-                and route["plugins"]["openid-connect"]["required_scopes"] == [row["scope"]], "EXCHANGE_ROUTE")
+        exposed(routes, row)

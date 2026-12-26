@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tools.analysis_mandate_deploy import authority_absence as absence, profile as d104
 from tools.row_model_profiles import H, ROOT, load
-from tools.row_model_profiles import profile, release, selection, exchange
+from tools.row_model_profiles import profile, release, selection, exchange, visibility
 from tools.row_model_profiles.__main__ import integrated
 
 NOW = "2026-01-02T00:00:00Z"
@@ -347,7 +347,7 @@ class Profiles(unittest.TestCase):
         params = {}
         for owner, bindings in self.matrix.items():
             for name in bindings.values():
-                if name in profile.switches(self.matrix):
+                if name in profile.switches(self.matrix) or name in visibility.OPTIONAL:
                     continue
                 value = name
                 if name.endswith(("_FILE", "_PATH", ".directory", "-directory")):
