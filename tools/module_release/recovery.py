@@ -172,8 +172,15 @@ def resume(p, rt, approved):
     if not op.reviewed.enabled(p):
         return _resume(p, rt, approved)
     require(proposal(p, rt) == approved, "RECOVERY_PLAN_CHANGED")
-    return op.reviewed.resume(p, rt, approved["sourcePlan"])
+    return (generation_resume if "generation" in p else op.reviewed.resume)(p, rt, approved["sourcePlan"])
 
 
 proposal = op.public_output.release_output(proposal)
 resume = op.public_output.release_output(resume)
+
+
+def generation_resume(p, rt, stamp):
+    if (Path(p["journal"]) / stamp / "receipt.json").is_file():
+        from .generation import run
+        return run(p, stamp, rt)
+    return op.reviewed.resume(p, rt, stamp)

@@ -9,6 +9,11 @@
     "dateLocal": "2026-12-26",
     "status": "OFFLINE_ONLY",
     "document": "docs/OUF_MODULE_RELEASE.md#generazione-nuova",
+    "review674": {
+      "testedWith": "localDoubles",
+      "requires": ["moduleBootstrapReceipt", "sourceConnectIsolation", "reservedPostgresLogin", "separateWritablePaths", "readOnlyConnectionProbe"],
+      "siteChanged": false
+    },
     "pending": ["postgresqlQualification", "isolatedContainerQualification", "siteQualification"]
   },
   "moduleReleaseDossier": {

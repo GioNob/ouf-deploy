@@ -146,7 +146,7 @@ class Docker:
     def database(self, old, *, batch_return=False):
         binding = self.p["migration"]["database"]
         return database_snapshot(self.p["dockerSocket"], binding, old, self.inspect(binding["postgresCid"]),
-                                 batch_return=batch_return)
+                                 batch_return=batch_return, observer=self.database_observer(old))
 
     def stop(self, cid):
         self.api("POST", "/containers/" + cid + "/stop?t=20")
@@ -168,7 +168,7 @@ class Docker:
 
     def process(self, doc, gated):
         command = self.p["gate"]["command"]
-        if "candidate" in self.p and (self.is_candidate(doc) if {"configDelta", "resilience"} & set(self.p) else doc["Image"] == self.p["ci"]["imageId"]):
+        if "candidate" in self.p and (self.is_candidate(doc) if {"configDelta", "resilience", "generation"} & set(self.p) else doc["Image"] == self.p["ci"]["imageId"]):
             command = candidate_command(command, self.p["candidate"])
         pid, entry = doc["State"]["Pid"], (doc.get("Config") or {}).get("Entrypoint") or ENTRY
         if not doc["State"]["Running"] or pid <= 0:
@@ -259,3 +259,8 @@ class Docker:
     def owned_containers(self, label, value):
         filters = quote(json.dumps({"label": [label + "=" + value]}), safe="")
         return {item["Id"] for item in self.api("GET", "/containers/json?all=1&filters=" + filters)}
+
+    def database_observer(self, doc):
+        if "generation" in self.p and self.is_candidate(doc):
+            return self.p["generation"]["observer"]
+        return None

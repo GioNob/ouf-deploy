@@ -39,7 +39,7 @@ class ModuleInstall:
             save(path / (phase + ".held"), result, replace=True)
             raise Held(result["reason"])
         operation.confirm(path, phase + ".result", result)
-        if phase == "apply":
+        if phase == "apply" and result["status"] == "READY":
             tip = path.parent / ("module-" + req["module"] + ".installed")
             pointer = {"run": req["run"], "phase": phase, "planSha256": stamp}
             if not tip.exists() or read(tip) != pointer:

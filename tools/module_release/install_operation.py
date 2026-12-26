@@ -662,7 +662,21 @@ def apply_install(p, stamp, runtime):
         if any((root / name).exists() for name in ("park-intent.json", "failure.json")):
             return _rollback(p, stamp, runtime)
         rt = runtime or engine(p)
-        if (root / "install-intent.json").exists() and not (root / "created.json").exists():
+        if (root / "signal.json").exists() and not (root / "receipt.json").exists():
+            cid = read(root, "created.json")["cid"]
+            require(matches(SHA, cid), "CREATE_UNCERTAIN")
+            if rt.inspect(cid)["State"]["Status"] == "exited":
+                # isolate() verifies the CID, started epoch, frame and signal before parking.
+                return _rollback(p, stamp, rt)
+        intent = root / "install-intent.json"
+        if not intent.exists():
+            result = _apply(p, stamp, rt)
+            if result.get("reason") != "CREATE_UNCERTAIN" or not intent.is_file():
+                return result
+            # Lost reply. Reconcile the durable claim once, never dispatch CREATE again.
+            rt.pause()
+            require(intent.is_file(), "INSTALL_INTENT_CHANGED")
+        if not (root / "created.json").exists():
             # A missing CREATE response must not authorize a second container.
             # With no owned CID and both reserved names free, return to absence.
             body = read(root, "plan.json")

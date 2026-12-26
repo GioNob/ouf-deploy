@@ -12,6 +12,42 @@ from test_module_release_java import fixture
 from tools.module_release import operation, return_operation, flyway
 
 
+def provision(p, facts, rt=None):
+    from tools.module_release import bootstrap
+    from tools.module_release.contract import digest
+    source = None if "install" in p else ("old" if p["module"] == "mcp" else p["module"])
+    profile = dict(module=p["module"], source=source, role="writer", database="fresh",
+                   ip=next(iter(p["networks"].values()))["ipv4"])
+    body = bootstrap.proposal(profile, facts)
+    stamp = digest(body)
+    p["generation"]["bootstrapSha256"] = stamp
+    root = Path(p["journal"]) / ("bootstrap-" + stamp)
+    root.mkdir()
+    receipt = dict(body, status="CREATED", planSha256=stamp, roleOid="71", databaseOid="43")
+    (root / "plan.json").write_text(json.dumps(body))
+    (root / "receipt.json").write_text(json.dumps(receipt))
+    facts.update(reserved=True, isolated=True, marker="module-bootstrap/" + stamp)
+    if rt and "flyway" in p["migration"]:
+        prefix = "OUF_UDP_DB_" if p["module"] == "udp" else "OUF_ING_DB_"
+        db = p["migration"]["flyway"]
+        db.update(urlEnv=prefix + "URL", userEnv=prefix + "USER")
+        config = rt.docs[OLD]["Config"]
+        config["Env"] = [s.replace("APP_", prefix) for s in config["Env"]
+                         if not s.startswith("SPRING_CONFIG_")]
+        env = p["generation"]["environment"]
+        p["generation"]["environment"] = {k.replace("APP_", prefix): v for k, v in env.items()}
+
+
+def readonly_frame(rt):
+    rt.docs[OLD]["Mounts"][0]["RW"] = False
+
+
+def application(p, doc, url, address):
+    return dict(database="fresh", role="writer", databaseOid="43", roleOid="71",
+                marker="module-bootstrap/" + p["generation"]["bootstrapSha256"],
+                ip=next(iter(p["networks"].values()))["ipv4"])
+
+
 def database_reader(target):
     def read(rt, db, connection, port, *, source=False):
         if source:
@@ -23,6 +59,7 @@ def database_reader(target):
 @contextmanager
 def generations():
     with fixture("udp") as (p, rt, rows, history):
+        readonly_frame(rt)
         key = Path(p["journal"]) / "key"
         key.touch(mode=0o600)
         key.write_bytes(os.urandom(32))
@@ -31,6 +68,7 @@ def generations():
         p["generation"] = dict(mode="new", database="fresh", role="writer", observer="observer",
                                environment={"APP_URL": "jdbc:postgresql://pg/fresh", "APP_USER": "writer"})
         facts = dict(system="123", databaseOid="43", roleOid="71", empty=True, exclusive=True, idle=True, foreignSessions=False)
+        provision(p, facts, rt)
         target = []
         # Docker assigns a new StartedAt on every start, including recovery of
         # an interrupted restore signal. The base Engine uses a fixed string.
@@ -49,12 +87,13 @@ def generations():
                 target.extend(rows)
                 facts["empty"] = False
 
-        def observe(engine, doc, *, predecessor=False, binding=None):
+        def observe(engine, doc, *, predecessor=False, binding=None, observer=None):
             return dict(peer="3"*64, db="42" if predecessor else "43", history=history if predecessor else target)
 
         rt.signal = deliver
         with patch.object(flyway, "observe", side_effect=observe), patch(
-                "tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)):
+                "tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)), patch(
+                "tools.module_release.postgres.application_identity", side_effect=application):
             yield p, rt, facts, target, history
 
 
@@ -79,8 +118,8 @@ class Generation(unittest.TestCase):
             stage = operation.apply(p, stamp, rt)
             self.assertEqual(stage["status"], "GATED", stage)
             self.assertEqual(operation.apply(p, stamp, rt), stage)
-            self.assertIn("APP_USER=writer", rt.docs[NEW]["Config"]["Env"])
-            self.assertIn("APP_USER=fixture", rt.docs[OLD]["Config"]["Env"])
+            self.assertIn("OUF_UDP_DB_USER=writer", rt.docs[NEW]["Config"]["Env"])
+            self.assertIn("OUF_UDP_DB_USER=fixture", rt.docs[OLD]["Config"]["Env"])
             migrate = lambda: operation.migrate(p, stamp, stage["migrationSha256"], rt)
             ready = migrate()
             self.assertEqual(ready["status"], "READY", ready)
@@ -164,6 +203,7 @@ class Generation(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         p, rt = case.p, case.rt
+        readonly_frame(rt)
         key = p["migration"]["database"]["urlEnv"]
         rt.docs[OLD]["Config"]["Env"].append(key + "=postgresql://old@pg/old")
         rt.docs["3"*64] = dict(Id="3"*64, Name="/pg", State={"Running": True},
@@ -177,6 +217,8 @@ class Generation(unittest.TestCase):
                               command=["/usr/local/bin/ouf-mcp", "migrate"],
                               targetSchemaSha256=digest([digest("new table")]))
         facts = dict(system="123", databaseOid="43", roleOid="71", empty=True, exclusive=True, idle=True, foreignSessions=False)
+
+        provision(p, facts)
 
         def migrate(cid, command):
             self.assertEqual(cid, NEW)
@@ -199,7 +241,8 @@ class Generation(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rt.migrate = migrate
-        with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)):
+        with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)), patch(
+                "tools.module_release.postgres.application_identity", side_effect=application):
             stamp = self.plan(p, rt)
             stage = operation.apply(p, stamp, rt)
             self.assertEqual(stage["status"], "GATED", stage)
@@ -257,10 +300,13 @@ class Generation(unittest.TestCase):
             stamp = self.plan(p, rt)
             stage = operation.apply(p, stamp, rt)
             self.assertEqual(operation.migrate(p, stamp, "0"*64, rt)["status"], "HELD")
-            p["generation"]["environment"]["APP_USER"] = "other"
+            p["generation"]["environment"]["OUF_UDP_DB_USER"] = "other"
             self.assertEqual(operation.migrate(p, stamp, stage["migrationSha256"], rt)["status"], "HELD")
             self.assertEqual(return_operation.run(p, stamp, rt)["status"], "HELD")
             self.assertIn(NEW, rt.gates)
+
+    def test_exited_after_signal(self):
+        self.first_install("exited")
 
     def test_first_install_from_absence(self):
         self.first_install("after-signal")
@@ -287,6 +333,7 @@ class Generation(unittest.TestCase):
             p["networks"] = {"example-net": {"ipv4": "192.0.2.2", "aliases": ["example-service"]}}
             del p["oldImage"]
             p["migration"]["flyway"]["database"] = "fresh"
+            provision(p, facts)
             rt = first.Engine(p, previous.blob)
             pg = "3"*64
             rt.docs[pg] = dict(Id=pg, State={"Running": True}, Name="/pg", NetworkSettings={"Networks": {
@@ -327,17 +374,24 @@ class Generation(unittest.TestCase):
                     self.assertEqual(final["status"], "READY", final)
                 self.assertLessEqual(rt.events.count("create"), 1)
                 return
-            if cut != "after-signal":
-                self.assertEqual(install.apply(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
-                rt.cut = None
-                if cut == "uncertain":
-                    absent = install.apply(p, stamp, rt)
-                    self.assertEqual(absent["status"], "ROLLED_BACK", absent)
-                    self.assertEqual(absent, install.apply(p, stamp, rt))
-                    self.assertEqual(rt.events.count("create"), 1)
-                    return
+            if cut == "uncertain":
+                absent = install.apply(p, stamp, rt)
+                self.assertEqual(absent["status"], "ROLLED_BACK", absent)
+                self.assertEqual(absent, install.apply(p, stamp, rt))
+                self.assertEqual(rt.events.count("create"), 1)
+                return
             with self.assertRaises(KeyboardInterrupt):
                 self.fail(install.apply(p, stamp, rt))
+            self.assertEqual(rt.events.count("create"), 1)
+            if cut == "exited":
+                target.pop()
+                rt.docs[OLD]["State"].update(Status="exited", Running=False, Pid=0)
+                rt.docs[OLD]["NetworkSettings"]["Networks"]["example-net"].update(
+                    IPAddress="", EndpointID="", NetworkID="")
+                final = install.apply(p, stamp, rt)
+                self.assertEqual(final["status"], "ROLLED_BACK", final)
+                self.assertEqual(len(target), 1)
+                return
             ready = install.apply(p, stamp, rt)
             self.assertEqual(ready["status"], "READY", ready)
             self.assertEqual(install.apply(p, stamp, rt), ready)
@@ -379,6 +433,8 @@ class Generation(unittest.TestCase):
         facts = dict(system="123", databaseOid="43", roleOid="71", empty=True,
                      exclusive=True, idle=True, foreignSessions=False)
 
+        provision(p, facts)
+
         def migrate(cid, command):
             rt.events.append("migrate")
             facts["empty"] = False
@@ -386,7 +442,8 @@ class Generation(unittest.TestCase):
             raise KeyboardInterrupt
 
         rt.migrate = migrate
-        with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)):
+        with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)), patch(
+                "tools.module_release.postgres.application_identity", side_effect=application):
             planned = install.plan(p, rt)
             self.assertEqual(planned["status"], "PLANNED", planned)
             stamp = planned["planSha256"]
@@ -402,6 +459,7 @@ class Generation(unittest.TestCase):
     def test_sql_routes_history_to_the_selected_database(self):
         from tools.module_release import postgres
         with fixture("ingestion") as (p, rt, rows, history):
+            readonly_frame(rt)
             key = Path(p["journal"]) / "key"
             key.touch(mode=0o600)
             key.write_bytes(os.urandom(32))
@@ -409,19 +467,25 @@ class Generation(unittest.TestCase):
             p["migration"]["rollbackCompatible"] = False
             p["generation"] = dict(mode="new", database="fresh", role="writer", observer="observer",
                                    environment={"APP_URL": "jdbc:postgresql://pg/fresh", "APP_USER": "writer"})
+            facts = dict(system="123")
+            provision(p, facts, rt)
             reads = []
             def sql(command, *, input, **kwargs):
                 user, name = command[-3], command[-1]
                 reads.append((user, name))
                 self.assertIn(b"READ ONLY", input)
                 self.assertEqual(command[-4::2], ["-U", "-d"])
-                if input == postgres.ORIGIN_SQL.encode():
+                if input == postgres.APPLICATION_SQL.encode():
+                    self.assertEqual((user, name), ("writer", "fresh"))
+                    self.assertEqual(kwargs["env"]["PGSSLMODE"], "verify-full")
+                    result = application(p, None, None, None)
+                elif input == postgres.ORIGIN_SQL.encode():
                     self.assertEqual((user, name), ("observer", "ingestion"))
                     result = dict(system="123", databaseOid="42", roleOid="70")
                 elif input == postgres.GENERATION_SQL.encode():
                     self.assertEqual((user, name), ("observer", "fresh"))
                     self.assertIn("role=writer", command)
-                    result = dict(system="123", databaseOid="43", roleOid="71", idle=True,
+                    result = dict(system="123", databaseOid="43", roleOid="71", idle=True, reserved=True, isolated=True, marker=facts["marker"],
                                   empty="spring-flyway" not in rt.events, exclusive=True, foreignSessions=False)
                 else:
                     self.assertEqual(input, flyway.SQL.encode())
@@ -429,7 +493,7 @@ class Generation(unittest.TestCase):
                         self.assertEqual(user, "fixture")
                         result = dict(databaseOid="42", history=history)
                     else:
-                        self.assertEqual((user, name), ("writer", "fresh"))
+                        self.assertEqual((user, name), ("observer", "fresh"))
                         self.assertIn("spring-flyway", rt.events)
                         marker = dict(type="SCHEMA", script='"schema_ingestion"', checksum=None,
                                       version=None, success=True)
@@ -442,7 +506,7 @@ class Generation(unittest.TestCase):
                 self.assertEqual(stage["status"], "GATED", stage)
                 ready = operation.migrate(p, stamp, stage["migrationSha256"], rt)
                 self.assertEqual(ready["status"], "READY", ready)
-                self.assertIn(("writer", "fresh"), reads)
+                self.assertIn(("observer", "fresh"), reads)
                 reads.clear()
                 self.assertEqual(return_operation.run(p, stamp, rt)["status"], "ROLLED_BACK")
                 self.assertTrue(reads and all(name == "ingestion" for _, name in reads))
@@ -452,8 +516,9 @@ class Generation(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as root:
             profile = dict(socket="/fixture", port=5432, admin="operator", maintenance="control",
+                           module="udp", source="udp", ip="192.0.2.10",
                            database="fresh", role="writer", journal=root)
-            facts = dict(system="123", roleOid=None, databaseOid=None, owner=None, safe=None, open=None, enabled=False, login=False)
+            facts = dict(system="123", roleOid=None, databaseOid=None, owner=None, safe=None, isolated=True, reserved=True, pristine=True, open=None, enabled=False, login=False)
             events = []
 
             def sql(query):
@@ -464,6 +529,7 @@ class Generation(unittest.TestCase):
                     facts.update(roleOid="71", safe=True)
                 elif "CREATE DATABASE" in query:
                     facts.update(databaseOid="43", owner="71", open=False)
+                    return
                 else:
                     facts.update(open=True)
                 raise KeyboardInterrupt
@@ -471,7 +537,7 @@ class Generation(unittest.TestCase):
             stamp = bootstrap.plan(profile, sql)["planSha256"]
             self.assertEqual(bootstrap.apply(profile, "0"*64, sql)["status"], "HELD")
             self.assertEqual(events, [])
-            for _ in range(3):
+            for _ in range(2):
                 with self.assertRaises(KeyboardInterrupt):
                     bootstrap.apply(profile, stamp, sql)
             ready = bootstrap.apply(profile, stamp, sql)

@@ -1807,3 +1807,13 @@ Nessuna operazione sul sito.
 Aggiunte la preparazione separata di ruolo e database e la verifica delle
 due identità al rilascio. Provati con doppi locali avvio da zero, interruzione
 e ritorno per Java e MCP. Nessuna creazione reale o modifica sul sito.
+
+## 26 dicembre 2026 · Task 674 · Review indipendente
+
+Riprodotti i dodici difetti con prove locali prima delle correzioni.
+Il bootstrap vincola la creazione alla sessione e al modulo. Il rilascio
+verifica la ricevuta, l'isolamento PostgreSQL, i bind, i log e la connessione
+dal candidato. A2 ricontrolla la storia prima di confermare READY e conserva
+il puntatore in caso di annullamento. Provata la ripresa dopo l'uscita di
+Flyway. Nessuna prova su PostgreSQL, Docker o VPS reali. Restano le
+[qualifiche dell'ambiente isolato](OUF_MODULE_RELEASE.md#esclusività-postgresql).

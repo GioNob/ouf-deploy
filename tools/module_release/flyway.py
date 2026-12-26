@@ -157,7 +157,7 @@ def datasource(binding, config, *, predecessor):
     return url, user
 
 
-def observe(rt, candidate, *, predecessor=False, binding=None):
+def observe(rt, candidate, *, predecessor=False, binding=None, observer=None):
     binding = binding or rt.p["migration"].get("flyway")
     if binding is None:
         require(rt.p["module"] == "onboarding" and rt.flyway_peer, "FLYWAY_BINDING_UNPROVEN")
@@ -171,7 +171,7 @@ def observe(rt, candidate, *, predecessor=False, binding=None):
         for ep in pg["NetworkSettings"]["Networks"].values()), "FLYWAY_POSTGRES_CHANGED")
     args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", pg["Id"],
             "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
-            "-v", "schema=" + binding["schema"], "-U", user, "-d", url.path[1:]]
+            "-v", "schema=" + binding["schema"], "-U", observer or user, "-d", url.path[1:]]
     result = subprocess.run(args, input=SQL.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and 0 < len(result.stdout) <= 1 << 20, "FLYWAY_READ_FAILED")
     facts = json.loads(result.stdout)

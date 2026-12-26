@@ -110,11 +110,11 @@ def database_target(binding, old, pg, *, batch_return=False):
     return url, role, name
 
 
-def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None):
+def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None, observer=None):
     url, role, name = database_target(binding, old, pg, batch_return=batch_return)
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
-            "-U", role, "-d", name]
+            "-U", observer or role, "-d", name]
     if sql is None:
         sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
         if batch_return:
@@ -163,6 +163,29 @@ def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
             and digest(now["schema"]) == migration["targetSchemaSha256"], "DATABASE_CHANGED")
 
 
+# PostgreSQL 16+, first match wins. Only skip rules for other literal
+# login names. Groups, regexes and broad selectors cannot precede this block.
+RESERVATION = """
+ (WITH rules AS (
+    SELECT row_number() OVER (ORDER BY rule_number) AS pos, *
+    FROM pg_hba_file_rules
+    WHERE error IS NOT NULL OR user_name IS NULL OR :'role'=ANY(user_name)
+       OR EXISTS (SELECT FROM unnest(user_name) u WHERE u='all' OR u !~ '^[a-z_][a-z0-9_]*$')
+  )
+  SELECT count(*) = 3 AND bool_and((error IS NULL AND options IS NULL
+    AND user_name = ARRAY[:'role']::text[] AND
+    CASE pos
+      WHEN 1 THEN type='hostssl' AND database=ARRAY[:'db']::text[]
+                  AND address=:'ip' AND netmask='255.255.255.255'
+                  AND auth_method IN ('cert','scram-sha-256')
+      WHEN 2 THEN type='host' AND database=ARRAY['all'] AND address='all' AND auth_method='reject'
+      WHEN 3 THEN type='local' AND database=ARRAY['all'] AND auth_method='reject'
+    END) IS TRUE)
+  FROM rules WHERE pos<=3)
+ AND NOT EXISTS (SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL
+                 OR (pg_stat_file(file_name)).modification >= pg_conf_load_time())
+"""
+
 # Inspect the whole database, including objects outside the application schema.
 # PostgreSQL reserves OIDs below FirstNormalObjectId for system objects.
 GENERATION_SQL = """
@@ -172,6 +195,9 @@ SET LOCAL search_path=pg_catalog;
 SELECT json_build_object(
  'system',(SELECT system_identifier::text FROM pg_control_system()),
  'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+ 'reserved', """ + RESERVATION + """,
+ 'marker',shobj_description(r.oid,'pg_authid'),
+ 'isolated', CASE WHEN :'source'='' THEN true ELSE NOT has_database_privilege(r.oid, :'source', 'CONNECT') END,
  'foreignSessions', EXISTS (SELECT FROM pg_stat_activity WHERE datid=d.oid
                             AND pid<>pg_backend_pid() AND usesysid IS DISTINCT FROM r.oid),
  'idle', NOT EXISTS (SELECT FROM pg_stat_activity WHERE (datid=d.oid OR usesysid=r.oid)
@@ -217,7 +243,45 @@ def generation_facts(rt, binding, target, port, *, source=False):
             binding["postgresCid"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
             "-h", binding["socket"], "-p", str(port), "-v", "role=" + target["role"],
             "-U", target["observer"], "-d", target["database"]]
+    if not source:
+        args[-4:-4] = ["-v", "source=" + (target["source"] or ""), "-v", "db=" + target["database"],
+                       "-v", "ip=" + target["ip"]]
     result = subprocess.run(args, input=(ORIGIN_SQL if source else GENERATION_SQL).encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
     require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "DATABASE_READ_FAILED")
+    return json.loads(result.stdout)
+
+
+APPLICATION_SQL = """
+BEGIN READ ONLY;
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('database',current_database(), 'role',current_user,
+       'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+       'marker',shobj_description(r.oid,'pg_authid'), 'ip',host(inet_client_addr()))
+FROM pg_database d JOIN pg_roles r ON r.rolname=current_user
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def application_identity(p, candidate, url, address):
+    """Use the gated netns, the approved peer IP and the application's credentials."""
+    g = p["generation"]
+    db = p["migration"].get("flyway")
+    password = (g["environment"].get(db.get("passwordEnv")) if db
+                else unquote(url.password or ""))
+    env = {"PGHOSTADDR": address, "PGSSLMODE": "verify-full", "PGSSLROOTCERT": "system",
+           "PGCONNECT_TIMEOUT": "5", "PGPASSFILE": "/dev/null"}
+    if password:
+        env["PGPASSWORD"] = password
+    args = [p["nsenter"], "--target", str(candidate["State"]["Pid"]), "--net", "/usr/bin/psql",
+            "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", url.hostname, "-p", str(url.port or 5432),
+            "-U", g["role"], "-d", g["database"]]
+    result = subprocess.run(args, input=APPLICATION_SQL.encode(), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "APPLICATION_CONNECTION_UNPROVEN")
     return json.loads(result.stdout)

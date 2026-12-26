@@ -679,7 +679,8 @@ def valid_source_version(p, value):
 def validate_generation(p):
     g = p["generation"]
     m = p["migration"]
-    require(isinstance(g, dict) and set(g) == {"mode", "database", "role", "observer", "environment"}
+    require(isinstance(g, dict) and set(g) == {"mode", "database", "role", "observer", "environment", "bootstrapSha256"}
+            and matches(SHA, g["bootstrapSha256"])
             and g["mode"] == "new" and all(matches(r"[a-z_][a-z0-9_]{0,62}", g[k])
                                            for k in ("database", "role", "observer"))
             and g["observer"] != g["role"], "INVALID_GENERATION")
@@ -697,7 +698,14 @@ def validate_generation(p):
         require(not mcp_retention_required(p["ci"], MCP_D129_MIGRATIONS[0][0] - 1, suffix),
                 "RETENTION_PROFILE_REQUIRED")
     names = {db["urlEnv"]}
+    if not java:
+        require(db["urlEnv"] == "MCP_DATABASE_URL", "ARTIFACT_DATABASE_ENV_REQUIRED")
     if java:
+        prefix = {"udp": "OUF_UDP_DB_", "ingestion": "OUF_ING_DB_", "semantic": "OUF_SEM_DB_",
+                  "onboarding": "OUF_ONB_DB_"}.get(p["module"])
+        require(prefix and db["urlEnv"] == prefix + "URL" and db["userEnv"] == prefix + "USER"
+                and db.get("passwordEnv", prefix + "PASSWORD") == prefix + "PASSWORD",
+                "ARTIFACT_DATABASE_ENV_REQUIRED")
         names.add(db["userEnv"])
         if "passwordEnv" in db:
             require(matches(r"[A-Z_][A-Z_0-9]*", db["passwordEnv"]) and db["passwordEnv"] not in names,
