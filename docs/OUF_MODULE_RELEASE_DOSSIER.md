@@ -35,7 +35,9 @@ Il controllo sta in un punto solo, la composizione del piano, che `plan` e
 visibilità, i client e i parametri open data. Le cerca nelle variabili, con
 le grafie equivalenti di Spring, dentro il valore di altre variabili
 (`SPRING_APPLICATION_JSON`, opzioni `-D`) e nei file aggiunti in sola lettura:
-proprietà Java, YAML, JSON, file di opzioni e nomi di un `configtree`.
+proprietà Java, YAML (anche mappe compatte), JSON, file di opzioni e nomi
+di un `configtree`. JSON e YAML usano UTF-8. Per YAML si usa il lettore
+PyYAML già previsto da [A2](OUF_APISIX_RUNTIME_KEY.md).
 
 | Esito | Significato |
 |---|---|
@@ -43,16 +45,20 @@ proprietà Java, YAML, JSON, file di opzioni e nomi di un `configtree`.
 | `DOSSIER_RECEIPT` | Ricevuta assente, alterata, non custodita o illeggibile |
 | `DOSSIER_MODULE`, `DOSSIER_EXPIRED` | Ricevuta di un altro modulo o scaduta |
 | `DOSSIER_VALUE` | Valore diverso da quello approvato, oppure rimozione di una voce sensibile |
+| `DOSSIER_INVALID_UTF8` | File di configurazione con codifica UTF-8 non valida |
+| `DOSSIER_YAML_INVALID` | Documento YAML illeggibile o lettore non disponibile |
 
-L'approvazione mostra la riga `Fascicolo sha256:… passo N`. Piano e ricevute
-conservano `dossierApprovalHash` e `dossierStep`. Se la ricevuta o il suo
+L'approvazione mostra la riga `Fascicolo sha256:… passo N`. Il piano e la ricevuta
+di rilascio conservano `dossierApprovalHash` e `dossierStep`. La ricevuta di
+ritorno mantiene il formato precedente. Per risalire al fascicolo si legge
+il piano indicato da `planSha256`. Se la ricevuta del fascicolo o il suo
 riferimento cambiano fra revisione ed esecuzione, `apply` si ferma. Dopo
 l'avvio di `apply` la ricevuta non serve più: una scadenza a metà non lascia
 il servizio fermo al cancello.
 
 **Limiti.** Il controllo riguarda le voci presenti nel delta. Lo stato degli
 altri moduli richiede le osservazioni previste dal piano. Non segue i file già
-montati prima del delta, né una mappa YAML compatta `{…}`, che viene rifiutata.
+montati prima del delta.
 `module-install` crea un contenitore nuovo e non passa da qui.
 
 **Emergenza.** Impostare esplicitamente a `false` gli interruttori da spegnere,

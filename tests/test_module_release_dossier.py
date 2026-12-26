@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import test_module_release as fixture
 import test_row_model_profiles_complete as complete
-from tools.module_release import config_delta, dossier, operation, return_operation
+from tools.module_release import config_delta, dossier, operation, return_operation, reviewed
 from tools.module_release.contract import Held, digest
 from tools.row_model_profiles import H, load
 
@@ -32,7 +32,7 @@ class Release(unittest.TestCase):
 
     def mount(self, text, target="/app/application.properties"):
         source = self.root / "mounted"
-        source.write_bytes(text.encode())
+        source.write_bytes(text if isinstance(text, bytes) else text.encode())
         self.p["configDelta"] = {"binds": [dict(source=str(source), target=target, mode="ro",
                                                 sha256=fixture.sha(source.read_bytes()))]}
 
@@ -103,6 +103,8 @@ class Release(unittest.TestCase):
                      PAGE+"=%s", "# note\n "+PAGE+" : %s", PAGE+" %s", r"ouf\u002eonboarding.published-data.enabled=%s",
                      "ouf.onboarding.published-\\\n   data.enabled=%s", "ouf.onboarding.publishedData.enabled=%s")]
         files += [("/app/config/application.yml", yaml), ("/app/application.yaml", f"---\n{PAGE}: '%s'"),
+                  ("/app/application.yml", "ouf: {onboarding: {published-data: {enabled: %s}}}"),
+                  ("/etc/any", "{ouf: {onboarding: {published-data: {enabled: %s}}}}"),
                   ("/etc/any", '{"ouf": {"onboarding": {"published-data": {"enabled": %s}}}}'),
                   ("/etc/java.args", f"-Xss1m\n-D{PAGE}=%s"), (f"/etc/tree/{PAGE}", "%s\n"),
                   ("/etc/tree/ouf/onboarding/published-data/enabled", "%s")]
@@ -113,8 +115,6 @@ class Release(unittest.TestCase):
                 self.held("DOSSIER_REQUIRED")
                 self.mount(text % "false", target)
                 self.assertEqual(dossier.review(self.p), {})
-        self.mount("ouf: {onboarding: {published-data: {enabled: false}}}", "/app/application.yml")
-        self.held("DOSSIER_REQUIRED")
         self.approve()
         for target, text in files:
             with self.subTest(target=target, text=text, approved=True):
@@ -124,6 +124,41 @@ class Release(unittest.TestCase):
         self.held("DOSSIER_VALUE")
         (self.root / "mounted").write_text("changed")
         self.held("BIND_DIGEST_CHANGED")
+
+    def test_yaml_switch_off(self):
+        for text in ("ouf: {onboarding: {published-data: {enabled: false}}}",
+                     "{ouf: {onboarding: {published-data: {enabled: 'false'}}}}",
+                     "ouf:\n  onboarding: {published-data: {enabled: false}} # note",
+                     "defaults: &off {enabled: false}\nouf.onboarding.published-data: *off"):
+            with self.subTest(text=text):
+                self.mount(text, "/app/application.yml")
+                self.assertEqual(dossier.review(self.p), {})
+        for text in (f"{{{PAGE}: false, {CLIENT}: other}}", f"{{{PAGE}: off}}", f"{{{PAGE}: FALSE}}",
+                     "ouf: {onboarding: {published-data: {enabled: false}, row-model: {udp-client: other}}}",
+                     PAGE+": false\n---\n"+CLIENT+": other"):
+            with self.subTest(text=text):
+                self.mount(text, "/app/application.yaml")
+                self.held("DOSSIER_REQUIRED")
+
+    def test_mounted_encoding(self):
+        name = "ouf.udp.open-data.description"
+        value = "Città di Trieste, mobilità e qualità dell’aria"
+        receipt = self.approve()
+        content = json.loads(receipt.read_bytes())
+        content.update(module="udp", expected={name: value})
+        receipt.write_bytes(json.dumps(content).encode())
+        self.p["module"] = "udp"
+        self.p["dossier"]["sha256"] = fixture.sha(receipt.read_bytes())
+        for suffix, text in (("json", json.dumps({name: value}, ensure_ascii=False)),
+                             ("yml", name + ": " + value), ("yaml", name + ": " + value)):
+            with self.subTest(suffix=suffix):
+                self.mount(text, "/app/application." + suffix)
+                self.assertEqual(dossier.review(self.p)["dossierStep"], 4)
+            with self.subTest(invalid=suffix):
+                self.mount(text.encode().replace(b"Trieste", b"private\xff"), "/app/application." + suffix)
+                self.held("DOSSIER_INVALID_UTF8")
+        self.mount((name + "=" + value.replace("’", r"\u2019")).encode("latin1"))
+        self.assertEqual(dossier.review(self.p)["dossierStep"], 4)
 
     def test_ordinary_files_are_ignored(self):
         for text in ('{"scope": "ouf.udp.open-data.read", "routes": ["ouf.onboarding.published-data.enabled"]}',
@@ -201,7 +236,40 @@ class Release(unittest.TestCase):
         self.assertEqual((result["status"], result["dossierApprovalHash"]), ("READY", self.approval), result)
         receipt.unlink()
         returned = return_operation.run(self.p, plan["planSha256"], self.rt)
-        self.assertEqual((returned["status"], returned["dossierApprovalHash"]), ("ROLLED_BACK", self.approval), returned)
+        self.assertEqual(returned["status"], "ROLLED_BACK", returned)
+        self.assertEqual(plan["plan"]["dossierApprovalHash"], self.approval)
+
+    def test_interrupted_return_new_to_old(self):
+        self.interrupted_return(True)
+
+    def test_interrupted_return_old_to_new(self):
+        self.interrupted_return(False)
+
+    def interrupted_return(self, new_writer):
+        approval = self.approve()
+        current = reviewed.restored
+
+        def previous(p, rt, old, cid, root, plan):
+            # Same readiness checks, exact receipt schema from cc6fbd10.
+            result = current(p, rt, old, cid, root, plan)
+            return {k: result[k] for k in ("status", "planSha256", "restoredCid", "predecessorReadiness",
+                                            "predecessorReadyHttp", "configDeltaSha256")}
+
+        writer, reader = (current, previous) if new_writer else (previous, current)
+        stamp = self.case.planned()
+        self.assertEqual(operation.apply(self.p, stamp, self.rt)["status"], "READY")
+        approval.unlink()
+        lock = self.root / (self.p["module"] + ".lock")
+        receipt = Path(self.p["journal"]) / stamp / "return-receipt.json"
+        with patch.object(reviewed, "restored", writer), patch.object(reviewed, "unlock", side_effect=OSError):
+            self.assertEqual(return_operation.run(self.p, stamp, self.rt)["status"], "HELD")
+        self.assertTrue(lock.exists())
+        saved = receipt.read_bytes()
+        with patch.object(reviewed, "restored", reader):
+            result = return_operation.run(self.p, stamp, self.rt)
+        self.assertEqual(result["status"], "ROLLED_BACK", result)
+        self.assertFalse(lock.exists())
+        self.assertEqual(receipt.read_bytes(), saved)
 
     def test_governed_release_and_return_without_the_receipt(self):
         """A started release can finish or return: the decision was taken with the plan."""

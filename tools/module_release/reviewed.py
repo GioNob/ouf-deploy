@@ -504,7 +504,7 @@ def restored(p, rt, old, cid, root, plan):
     require(status, "PREDECESSOR_READINESS_NOT_UP")
     return {"status": "ROLLED_BACK", "planSha256": root.name, "restoredCid": old["Id"],
             "predecessorReadiness": "UP", "predecessorReadyHttp": status,
-            **(dossier.receipt(plan) if "configDelta" in p else {})}
+            **({"configDeltaSha256": plan["configDeltaSha256"]} if "configDelta" in p else {})}
 
 
 def confirm_return(root, cid, stamp):

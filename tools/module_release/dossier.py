@@ -5,7 +5,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
-from .contract import require
+from .contract import Held, require
 
 
 SCHEMA = "ouf.row-model.release-step.v1"
@@ -29,6 +29,7 @@ NAMES = {
     "mcp": ("OUF_DISPLAY_TIME_ZONE", "MCP_OPEN_DATA_PUBLIC_BASE_URL"),
 }
 OPEN_DATA = "oufudpopendata"  # Every setting under ouf.udp.open-data.
+YAML_SUFFIXES = (".yaml", ".yml")
 
 
 def spellings(name):
@@ -56,18 +57,49 @@ def switch(name):
 def flatten(value, prefix=""):
     if isinstance(value, dict):
         for name, item in value.items():
-            yield from flatten(item, prefix + name + ".")
+            yield from flatten(item, prefix + str(name) + ".")
     else:
         yield prefix[:-1], str(value).lower() if type(value) is bool else str(value)
 
 
-def assignments(text):
+def yaml_assignments(text):
+    # A2 already uses PyYAML. Keep scalar spelling (in particular, "off" and
+    # "False" must not become an explicit "false") and visit every document.
+    try:
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            pass
+
+        for kind in ("bool", "int", "float", "timestamp", "null"):
+            Loader.add_constructor("tag:yaml.org,2002:" + kind, Loader.construct_scalar)
+        for document in yaml.load_all(text, Loader=Loader):
+            yield from flatten(document)
+    except Exception:
+        raise Held("DOSSIER_YAML_INVALID") from None
+
+
+def assignments(text, suffix=""):
     """Names and values in JSON, YAML, Java properties and -D options, whatever the file is called."""
+    if suffix in YAML_SUFFIXES:
+        yield from yaml_assignments(text)
+        return
     try:
         yield from flatten(json.loads(text))
         return
     except (ValueError, RecursionError):
         pass
+    # A mount can have an arbitrary name. A flow mapping is also possible
+    # there, but braces in Java properties and options need not be YAML.
+    if re.search(r"(?m)^\s*\{|:\s*[\{&*]", text):
+        try:
+            rows = list(yaml_assignments(text))
+        except Held:
+            pass
+        else:
+            if any(name for name, _ in rows):
+                yield from rows
+                return
     text = re.sub(r"\\\r?\n[ \t\f]*", "", text)
     text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
     yield from re.findall(r"-D([^\s=\"']{1,200})=([^\s\"']*)", text)
@@ -80,7 +112,6 @@ def assignments(text):
         parents = [p for p in parents if p[0] < indent]
         path = ".".join([p[1] for p in parents] + [name])
         parents.append((indent, name))
-        # A compact YAML mapping, an anchor or a reference is not followed: it never matches.
         if value[:1] in ("{", "&", "*") and key(path)[:3] == "ouf" and any(
                 n.startswith(key(path)) for n in (*OWNERS, OPEN_DATA)):
             yield OPEN_DATA, None
@@ -107,11 +138,22 @@ def changes(delta):
                 if owner(name) and before.get(name) != after.get(name):
                     yield name, after.get(name)
     for bind in delta.get("binds", []):
-        text = mounted(bind).decode("latin1")
-        parts = PurePosixPath(bind["target"]).parts
+        raw = mounted(bind)
+        target = PurePosixPath(bind["target"])
+        suffix = target.suffix.lower()
+        parts = target.parts
+        names = [name for i in range(1, len(parts)) if owner(name := ".".join(parts[i:]))]
+        structured = suffix in (".json", *YAML_SUFFIXES) or raw.lstrip().startswith((b"{", b"["))
+        if suffix not in (".properties", ".args") and re.search(rb"(?m)^\s*[\w.-]+:(?:\s|$)", raw):
+            structured = True
+        try:
+            text = raw.decode("utf-8-sig" if structured or names else "latin1")
+        except UnicodeDecodeError:
+            raise Held("DOSSIER_INVALID_UTF8") from None
         # In a Spring configtree the path of the file is the name.
-        named = [(".".join(parts[i:]), text.rstrip("\r\n")) for i in range(1, len(parts))]
-        yield from (row for row in (*named, *assignments(text)) if owner(row[0]))
+        for name in names:
+            yield name, text.rstrip("\r\n")
+        yield from (row for row in assignments(text, suffix) if owner(row[0]))
 
 
 def review(profile):
