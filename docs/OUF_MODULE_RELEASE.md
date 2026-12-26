@@ -11,6 +11,44 @@ La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine s
 4. Completare `oldImage`, nome di servizio, nomi liberi per predecessore e candidato ritirato, tutte le reti, IPv4, alias funzionali, comando applicativo completo con gli argomenti nell'ordine effettivo e contratto HTTP. Le destinazioni di bind e le opzioni provengono dall'inspect del predecessore, vincolato al plan. I percorsi assoluti di inbox, journal, socket Docker ed eseguibile nsenter appartengono al profilo dell'ente. Usare una directory di journal privata del custode, separata dall'inbox scrivibile dal trasporto.
 5. Qualificare la compatibilità del predecessore con lo schema e gli effetti di avvio del candidato esatto. Solo dopo questa verifica il custode può impostare `migration.rollbackCompatible` a `true`. Con `false`, plan e apply restituiscono `HELD / MIGRATION_ROLLBACK_BLOCKED` prima del caricamento o del fermo. Nel profilo pubblico i pin di esercizio e la compatibilità restano da compilare.
 
+## Generazione nuova
+
+Il profilo privato può aggiungere `generation` alla radice. Se manca, restano le regole ordinarie, compreso `rollbackCompatible`. Con `mode: new` il candidato usa un altro database e un altro ruolo nella stessa istanza PostgreSQL. Il ritorno usa il CID e l'immagine conservati. La compatibilità del predecessore con lo schema nuovo non è richiesta.
+
+### Creazione approvata
+
+Prima del rilascio, sotto il lock esclusivo dell'installazione, usare un profilo JSON separato con `admin`, `maintenance` (database amministrativo), `socket` (directory locale PostgreSQL), `port` intera, `role`, `database` e `journal` (directory privata assoluta già esistente). L'admin deve poter leggere `pg_control_system()`, creare e amministrare ruolo e database. Usare un canale locale autenticato già configurato per psql. Non inserire password nel profilo di creazione o nella riga di comando.
+
+```sh
+python -B -m tools.module_release.bootstrap plan "$PROFILO_DB"
+python -B -m tools.module_release.bootstrap apply "$PROFILO_DB" --approved "$DIGEST_APPROVATO"
+```
+
+Il custode verifica sistema, nomi liberi e digest di `PLANNED` prima di autorizzare il secondo comando. L'autorizzazione umana e il lock spettano al chiamante. Il programma crea il ruolo senza login, marcato con il digest, e il database da `template0` con connessioni disabilitate. Revoca i diritti di PUBLIC e abilita connessioni e login nella stessa transazione. Una ripetizione verifica catalogo e OID prima di completare il passo mancante o restituire `CREATED`. Nessun DROP. L'autenticazione del nuovo login, per esempio tramite certificato, è a carico della custodia locale.
+
+### Profilo di modulo
+
+| Campo di generation | Valore |
+|---|---|
+| `mode` | `new` |
+| `database`, `role` | Nome e proprietario della destinazione appena preparata |
+| `observer` | Ruolo di osservazione via socket, distinto dal proprietario, abilitato alla lettura su entrambe le basi e a `pg_control_system()` |
+| `environment` | Mappa privata nome → valore delle sole variabili di connessione del candidato |
+
+Usare la chiave HMAC dell'installazione (`fingerprintKeyFile` per l'uso diretto). La mappa privata entra nella richiesta CREATE. Nel piano entrano le impronte del profilo, del frame iniziale e della richiesta, le due identità PostgreSQL e l'immagine verificata. Non duplicare queste variabili in `configDelta` o in `install.env`. Per un rilascio devono esistere già nel frame di origine. Riservare in esclusiva il nuovo login al candidato. Chiudere gli ingressi e drenare gli altri writer per tutta la finestra. I controlli SQL sono fotografie puntuali.
+
+- **Java**. Conservare il binding `migration.flyway` dell'origine. In `environment` usare i nomi indicati da `urlEnv`, `userEnv` e, se serve, `passwordEnv`. L'URL JDBC punta al nuovo database. L'inventario completo proviene dal JAR al cancello, comprese le location configurate. Si confrontano tutte le righe SQL in ordine, con script, versione, esito e checksum. È ammesso il marcatore iniziale di creazione dello schema configurato. Una baseline SQL sostitutiva è rifiutata.
+- **MCP**. Conservare in `migration.database.version` il numero di migrazioni dell'origine. In `environment` usare il nome di `database.urlEnv` con l'URL privato nuovo. Impostare `dedicated`, il comando consentito `migrate`, `migrations` completo dalla versione 1 e `targetSchemaSha256`. Il publisher MCP non esporta l'inventario SQL nel manifest. Il custode deve ricavarlo per lo ZIP esatto e approvarlo insieme al profilo. Le linee che richiedono l'amministrazione separata della retention restano bloccate.
+
+### Avanzamento e ritorno
+
+1. Il piano controlla server, CID PostgreSQL, OID, ruoli, proprietà, ACL, sessioni, transazioni preparate e oggetti fuori dallo schema applicativo. L'apply ripete i controlli prima del fermo. Il journal avanza da `PREPARING` a `PARKING`, `CREATING`, `STARTING` e `GATED`. Prima del cancello un'interruzione si risolve tornando all'origine.
+2. Approvare il digest di migrazione di `GATED`. L'esecutore ricontrolla il vuoto e l'inventario. Dopo `APPROVED`, MCP passa per `MIGRATING` e `MIGRATED`. `SIGNALLING` apre il servizio e avvia Flyway per Java. Solo readiness, storia completa e origine invariata consentono `READY`.
+3. Ripetere la stessa chiamata con i digest originali sotto lock. Un intento incerto non autorizza un secondo comando di migrazione o segnale. Il journal consente di verificare l'esito o completare `RETURNING` → `ROLLED_BACK`. Un'identità non dimostrabile lascia `HELD`. Il ritorno esplicito usa il digest originale. Il candidato resta isolato e le nuove scritture restano nel nuovo database. La verifica dell'origine copre frame, immagine, identità PostgreSQL, storia e per MCP anche schema. Non è un confronto riga per riga dei dati applicativi.
+4. Per la **prima installazione** usare `module-install`, nome libero, sezione `install`, comando definitivo senza `candidate`, nessuna `oldImage`. Il piano registra `origin: null`. Il binding Flyway identifica la destinazione e MCP usa versione iniziale 0. L'approvazione dell'installazione comprende l'avvio da zero. Il ritorno ripristina l'assenza del servizio isolando il CID creato.
+
+Restano separati la qualifica R3 e D-080 di Semantic, il dossier con entrambi i profili, i workflow di coordinamento e la separazione di storage, directory scrivibili e credenziali.
+
 ## Rilascio tramite esecutore
 
 Il bootstrap A2 installa anche `module-release` dai blob dello stesso commit. Compilare `modules.onboarding` nel profilo privato. L’esecutore risolve ogni modulo dalla mappa installata e verifica il workflow dedicato `.github/workflows/<modulo>-module-release.yml`. Predisporre una directory padre di root per il journal, l’inbox del trasporto e l’eseguibile nsenter in custodia root. L’artefatto ZIP viene verificato al plan e di nuovo all’apply. [Profilo completo](privileged-executor.example.json) · [Bootstrap comune](OUF_PRIVILEGED_PIPELINE.md)

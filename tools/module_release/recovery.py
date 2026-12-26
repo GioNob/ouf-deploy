@@ -31,7 +31,7 @@ def proposal(p, rt):
     require(digest(body) == stamp and body["profileSha256"] == op.public_output.profile_binding(p, body), "RECOVERY_PROFILE_CHANGED")
     require(not (root / "return-intent.json").exists(), "REVIEWED_RETURN_REQUIRED")
     require((root / "baseline.private.json").is_file(), "RECOVERY_BASELINE_UNPUBLISHED")
-    if "database" in p["migration"]:
+    if "database" in p["migration"] and "generation" not in p:
         require((root / "database.private.json").is_file(), "DATABASE_BASELINE_UNPUBLISHED")
     old = op.load_predecessor(p, rt, root)
     require(old["Id"] == body["oldCid"] and snapshot(old) == body["oldFrameSha256"], "RECOVERY_BASELINE_CHANGED")

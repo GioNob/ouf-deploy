@@ -1801,3 +1801,9 @@ Verificate le due impronte del contratto. Preparato il profilo spento.
 Confrontati i sei file della generazione sintetica senza sezione con la
 base 80952587. Provati il fascicolo e le letture anonime su server locale.
 Nessuna operazione sul sito.
+
+## 26 dicembre 2026 · Task 674 · Generazione nuova
+
+Aggiunte la preparazione separata di ruolo e database e la verifica delle
+due identità al rilascio. Provati con doppi locali avvio da zero, interruzione
+e ritorno per Java e MCP. Nessuna creazione reale o modifica sul sito.

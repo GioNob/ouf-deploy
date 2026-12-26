@@ -161,3 +161,63 @@ def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
     require(now["databaseOid"] == baseline["databaseOid"] and now["history"][:len(before)] == before
             and added == items and set(baseline["schema"]) <= set(now["schema"])
             and digest(now["schema"]) == migration["targetSchemaSha256"], "DATABASE_CHANGED")
+
+
+# Inspect the whole database, including objects outside the application schema.
+# PostgreSQL reserves OIDs below FirstNormalObjectId for system objects.
+GENERATION_SQL = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object(
+ 'system',(SELECT system_identifier::text FROM pg_control_system()),
+ 'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+ 'foreignSessions', EXISTS (SELECT FROM pg_stat_activity WHERE datid=d.oid
+                            AND pid<>pg_backend_pid() AND usesysid IS DISTINCT FROM r.oid),
+ 'idle', NOT EXISTS (SELECT FROM pg_stat_activity WHERE (datid=d.oid OR usesysid=r.oid)
+                     AND pid<>pg_backend_pid())
+     AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database=d.datname),
+ 'exclusive', d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreatedb
+     AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+     AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+     AND NOT EXISTS (SELECT FROM aclexplode(coalesce(d.datacl,acldefault('d',d.datdba)))
+                     WHERE privilege_type='CONNECT' AND grantee NOT IN (r.oid,current_user::regrole::oid)),
+ 'empty', NOT EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN
+                     ('public','information_schema','pg_catalog','pg_toast') AND nspname !~ '^pg_(toast_)?temp_[0-9]+$')
+     AND NOT EXISTS (SELECT FROM pg_class WHERE oid>=16384)
+     AND NOT EXISTS (SELECT FROM pg_proc WHERE oid>=16384)
+     AND NOT EXISTS (SELECT FROM pg_type WHERE oid>=16384)
+     AND NOT EXISTS (SELECT FROM pg_extension WHERE extname<>'plpgsql')
+     AND NOT EXISTS (SELECT FROM pg_depend WHERE objid>=16384)
+     AND NOT EXISTS (SELECT FROM pg_largeobject_metadata)
+     AND NOT EXISTS (SELECT FROM pg_default_acl)
+     AND NOT EXISTS (SELECT FROM pg_publication)
+     AND NOT EXISTS (SELECT FROM pg_foreign_server)
+     AND NOT EXISTS (SELECT FROM pg_event_trigger))
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+ORIGIN_SQL = """
+BEGIN READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('system',(SELECT system_identifier::text FROM pg_control_system()),
+                         'databaseOid',d.oid::text, 'roleOid',r.oid::text)
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def generation_facts(rt, binding, target, port, *, source=False):
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i",
+            binding["postgresCid"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
+            "-h", binding["socket"], "-p", str(port), "-v", "role=" + target["role"],
+            "-U", target["observer"], "-d", target["database"]]
+    result = subprocess.run(args, input=(ORIGIN_SQL if source else GENERATION_SQL).encode(), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "DATABASE_READ_FAILED")
+    return json.loads(result.stdout)

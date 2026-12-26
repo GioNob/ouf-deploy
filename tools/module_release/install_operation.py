@@ -123,7 +123,7 @@ def observe(p, rt, *, resume=None, archive=None, verified_package=None):
                               "previousIsolations": history,
                               "networks": {n: {"NetworkID": ep["NetworkID"]} for n, ep in live.items()}},
             "requestSha256": public_output.binding("install.request", body)}
-    return plan, body, defaults
+    return installation_plan(p, rt, plan, body, defaults, resume)
 
 
 def plan(p, runtime=None, *, resume=None):
@@ -313,7 +313,7 @@ def finish(p, rt, root, req, defaults, networks, cid):
             rt.pause()
         else:
             raise GateFailure("GATE_NOT_PROVEN", generation)
-        record(root, "signal.json", signal)
+        prepare_signal(p, rt, root, live, signal)
         require(rt.process(live(), gated=True), "GATE_CHANGED")
         try:
             rt.signal(cid)
@@ -323,7 +323,7 @@ def finish(p, rt, root, req, defaults, networks, cid):
         status = ready_status(rt, live(), p["readiness"])
         if status:
             doc = live()
-            baseline(p, doc, predecessor_image=req["Image"])
+            installed_baseline(p, rt, root, doc, req, generation)
             return {"operation": "module-install", "status": "READY", "cid": cid, "imageId": req["Image"],
                     "frameSha256": generation, "planSha256": root.name, "readyHttp": status}
         rt.pause()
@@ -354,7 +354,7 @@ def approved_create(p, root, body, defaults):
     """Reconstruct from the approved plan without requiring free names or reopening a writable bind."""
     image = p["ci"]["imageId"]
     nets = {name: {**net, "aliases": [], "ips": []} for name, net in body["preconditions"]["networks"].items()}
-    req = frame_spec.create_request(p, {"imageId": image, "Config": defaults, "networks": nets}, EMPTY_LABEL)
+    req = approved_request(p, image, defaults, nets)
     require(public_output.binding("install.request", req) == body["requestSha256"], "INSTALL_REQUEST_CHANGED")
     req["Labels"][LABEL] = root.name
     require(read(root, "install-intent.json") == install_claim(p, req, root.name), "INSTALL_INTENT_CHANGED")
@@ -456,7 +456,7 @@ def apply(p, stamp, runtime=None):
                         and receipt["imageId"] == p["ci"]["imageId"] and receipt["status"] == "READY",
                         "INSTALL_RECEIPT_DRIFT")
                 if not (root / "park-intent.json").exists():
-                    verify_creation(p, rt, root, saved, req, defaults, receipt["cid"])
+                    verify_installed(p, rt, root, saved, req, defaults, receipt["cid"])
                 return receipt
             if (root / "park-intent.json").exists() or (root / "failure.json").exists():
                 raise Held("INSTALL_PARKED_OR_RETURNING")
@@ -547,7 +547,7 @@ def apply(p, stamp, runtime=None):
     except Held as exc:
         return {"status": "HELD", "reason": reason(exc)}
     with public_output.scope(p):
-        return _apply(p, stamp, runtime)
+        return apply_install(p, stamp, runtime)
 
 
 def rollback(p, stamp, runtime=None):
@@ -572,7 +572,7 @@ def approved_custody(profile, facts, defaults):
     body, custody = frame_spec.create_with_custody(profile, facts, EMPTY_LABEL)
     public_output.begin(profile, {}, defaults)
     binds = profile["install"].get("binds", [])
-    return body, [public_pin(row, observed) for row, observed in zip(binds, custody, strict=True)]
+    return install_environment(profile, body), [public_pin(row, observed) for row, observed in zip(binds, custody, strict=True)]
 
 
 def public_ci(ci):
@@ -585,3 +585,98 @@ def public_ci(ci):
 def public_review(plan):
     # Keep the journaled plan intact for digest verification and resume.
     return {key: value for key, value in plan["review"].items() if key != "networks"}
+
+
+def approved_request(p, image, defaults, networks):
+    facts = {"imageId": image, "Config": defaults, "networks": networks}
+    return install_environment(p, frame_spec.create_request(p, facts, EMPTY_LABEL))
+
+
+def install_environment(p, request):
+    if "generation" in p:
+        env = p["generation"]["environment"]
+        require(not any(item.partition("=")[0] in env for item in request["Env"]), "AMBIGUOUS_ENV")
+        request["Env"].extend(name + "=" + env[name] for name in sorted(env))
+    return request
+
+
+def installation_plan(p, rt, plan, request, defaults, resume):
+    if "generation" in p:
+        from .generation import plan_binding
+        if "flyway" in p["migration"]:
+            from .contract import jar_name
+            from pathlib import PurePosixPath
+            jar = PurePosixPath("/app", jar_name(request["Cmd"]))
+            require(not any(jar.is_relative_to(m["Target"]) for m in request["HostConfig"]["Mounts"]),
+                    "FLYWAY_JAR_SHADOWED")
+        started = resume and (Path(p["journal"]) / resume / "install-migration.json").is_file()
+        plan["generation"] = plan_binding(p, rt, None, request, defaults,
+                                          networks=plan["preconditions"]["networks"], started=started)
+    return plan, request, defaults
+
+
+def prepare_signal(p, rt, root, live, signal):
+    if "generation" in p:
+        from .generation import review, verify_final
+        plan = read(root, "plan.json")
+        try:
+            if not (root / "install-migration.json").exists():
+                proof = review(p, rt, None, live(), plan)
+                record(root, "install-migration.json", proof)
+                if proof["mode"] == "dedicated":
+                    require(rt.process(live(), gated=True), "GATE_CHANGED")
+                    rt.migrate(signal["cid"], p["migration"]["command"])
+            proof = read(root, "install-migration.json")
+            if p["migration"]["mode"] == "dedicated":
+                verify_final(p, rt, None, live(), plan, proof)
+            else:
+                require(review(p, rt, None, live(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
+        except Exception as exc:
+            raise GateFailure(reason(exc), signal["generation"]) from None
+    record(root, "signal.json", signal)
+
+
+def installed_baseline(p, rt, root, doc, req, generation):
+    baseline(p, doc, predecessor_image=req["Image"])
+    if "generation" in p:
+        from .generation import verify_final
+        try:
+            verify_final(p, rt, None, doc, read(root, "plan.json"), read(root, "install-migration.json"))
+        except Exception as exc:
+            raise GateFailure(reason(exc), generation) from None
+
+
+def verify_installed(p, rt, root, saved, req, defaults, cid):
+    doc = verify_creation(p, rt, root, saved, req, defaults, cid)
+    if "generation" in p:
+        installed_baseline(p, rt, root, doc, req, snapshot(doc))
+        require(ready_status(rt, doc, p["readiness"]), "TERMINAL_READINESS_CHANGED")
+
+
+def apply_install(p, stamp, runtime):
+    if "generation" not in p or not matches(SHA, stamp):
+        return _apply(p, stamp, runtime)
+    try:
+        validate(p)
+        root = Path(p["journal"]) / stamp
+        if any((root / name).exists() for name in ("park-intent.json", "failure.json")):
+            return _rollback(p, stamp, runtime)
+        rt = runtime or engine(p)
+        if (root / "install-intent.json").exists() and not (root / "created.json").exists():
+            # A missing CREATE response must not authorize a second container.
+            # With no owned CID and both reserved names free, return to absence.
+            body = read(root, "plan.json")
+            require(digest(body) == stamp and body["profileSha256"] == public_output.profile_binding(p, body),
+                    "PLAN_CHANGED")
+            if rt.inspect(p["container"], missing=True) is None:
+                require(not rt.owned_containers(LABEL, stamp)
+                        and rt.inspect(p["install"]["failedName"], missing=True) is None
+                        and not (root / "start-intent.json").exists(), "CREATE_UNCERTAIN")
+                require(not (root.parent / (p["module"] + ".lock")).exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
+                result = {"status": "ROLLED_BACK", "planSha256": stamp}
+                confirm(root, "parked.json", result)
+                return result
+            require(not (root / "parked.json").exists(), "CREATE_UNCERTAIN")
+        return _apply(p, stamp, rt)
+    except Exception as exc:
+        return {"status": "HELD", "reason": reason(exc)}

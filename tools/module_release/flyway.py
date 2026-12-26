@@ -157,8 +157,8 @@ def datasource(binding, config, *, predecessor):
     return url, user
 
 
-def observe(rt, candidate, *, predecessor=False):
-    binding = rt.p["migration"].get("flyway")
+def observe(rt, candidate, *, predecessor=False, binding=None):
+    binding = binding or rt.p["migration"].get("flyway")
     if binding is None:
         require(rt.p["module"] == "onboarding" and rt.flyway_peer, "FLYWAY_BINDING_UNPROVEN")
         binding = dict(rt.flyway_peer, urlEnv="OUF_ONB_DB_URL", userEnv="OUF_ONB_DB_USER", schema="ouf_onboarding")

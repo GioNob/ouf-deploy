@@ -14,7 +14,7 @@ from .profile_options import reviewed as enabled
 OWNER_LABEL = "ouf.release.plan"
 
 
-def projected(p, old):
+def configured(p, old):
     return resilience.project(p, expected_after(old, p["configDelta"]) if "configDelta" in p else old)
 
 
@@ -160,7 +160,7 @@ def defaults(p, image_defaults, restoring):
 
 
 def body_args(p, old, doc, image, config_image, restoring):
-    if not restoring and ("configDelta" in p or resilience.enabled(p)):
+    if not restoring and ("generation" in p or "configDelta" in p or resilience.enabled(p)):
         old = projected(p, old)
         removed = removals(p)
         if removed:
@@ -500,7 +500,7 @@ def restored(p, rt, old, cid, root, plan):
         parked = park_guard(p, rt, old, root, cid)(rt.inspect(cid))
         require(parked["Name"] == "/" + p["failedName"] and not parked["State"]["Running"]
                 and not parked["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
-    status = op.ready_status(rt, checked(), p["readiness"])
+    status = restored_status(p, rt, old, root, checked)
     require(status, "PREDECESSOR_READINESS_NOT_UP")
     return {"status": "ROLLED_BACK", "planSha256": root.name, "restoredCid": old["Id"],
             "predecessorReadiness": "UP", "predecessorReadyHttp": status,
@@ -522,7 +522,7 @@ def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, publi
     root = lock.parent / stamp
     result = {"planSha256": stamp, "status": "HELD"}
     try:
-        op.validate_profile_options(p)
+        op.validate(p) if "generation" in p else op.validate_profile_options(p)
         if lock.exists():
             owner(lock, stamp)
         if (root / "plan.json").exists():
@@ -618,7 +618,7 @@ def rollback(p, rt, old, root, result, exc):
         result["rollbackReason"] = op.reason(failure)
 
 
-def verify_restore_schema(p, rt, old, root):
+def verify_shared_schema(p, rt, old, root):
     if enabled(p) and "database" in p["migration"]:
         receipt = optional(root, "receipt.json") or {}
         if receipt.get("status") == "READY":
@@ -633,7 +633,7 @@ def verify_restore_schema(p, rt, old, root):
 
 def return_compatible(p, root, candidate=None, rt=None):
     migration = p["migration"]
-    if migration["rollbackCompatible"] is True:
+    if "generation" in p or migration["rollbackCompatible"] is True:
         return
     if migration["mode"] == "none":
         raise op.Held("MIGRATION_ROLLBACK_BLOCKED")
@@ -786,3 +786,25 @@ def publish_result(rt, root, result):
 
 from .public_output import release_output
 return_run = release_output(return_run)
+
+
+def projected(p, old):
+    after = configured(p, old)
+    if "generation" in p:
+        from .generation import project
+        return project(p, after)
+    return after
+
+
+def verify_restore_schema(p, rt, old, root):
+    if "generation" in p:
+        from .generation import verify_origin
+        return verify_origin(p, rt, old, op.read(root, "plan.json"))
+    return verify_shared_schema(p, rt, old, root)
+
+
+def restored_status(p, rt, old, root, checked):
+    status = op.ready_status(rt, checked(), p["readiness"])
+    if "generation" in p:
+        verify_restore_schema(p, rt, old, root)
+    return status

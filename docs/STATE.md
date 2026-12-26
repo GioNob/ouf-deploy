@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+26 dicembre 2026 · Task 674. [Generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
+per rilascio e prima installazione. Prove locali con doppi. Da qualificare
+su PostgreSQL e container isolati, senza effetti sul sito.
+
 26 dicembre 2026 · Task 565. [Open data](OUF_ROW_MODEL_PROFILES.md#open-data) preparati e spenti.
 Prove locali con dati sintetici. Nessuna modifica al sito.
 

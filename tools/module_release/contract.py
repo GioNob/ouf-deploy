@@ -180,14 +180,14 @@ def validate(p):
         db = migration["database"]
         require(matches(SHA, db["postgresCid"]) and matches(r"/[a-zA-Z0-9_./-]+", db["socket"])
                 and ".." not in db["socket"].split("/") and matches(r"[A-Z_][A-Z_0-9]*", db["urlEnv"])
-                and type(db["version"]) is int and db["version"] > 0, "INVALID_DATABASE_PROFILE")
+                and valid_source_version(p, db["version"]), "INVALID_DATABASE_PROFILE")
         items = migration["migrations"]
         require(isinstance(items, list) and all(set(item) == {"version", "checksum"}
                 and type(item["version"]) is int and item["version"] == i and matches(SHA, item["checksum"])
-                for i, item in enumerate(items, db["version"] + 1)), "INVALID_MIGRATION_LIST")
+                for i, item in enumerate(items, 1 if "generation" in p else db["version"] + 1)), "INVALID_MIGRATION_LIST")
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
-        if p["module"] == "mcp" and mcp_retention_required(ci, db["version"], items):
+        if "generation" not in p and p["module"] == "mcp" and mcp_retention_required(ci, db["version"], items):
             require("retentionAdmin032" in migration, "RETENTION_PROFILE_REQUIRED")
     if "retentionAdmin032" in migration:
         spec = migration["retentionAdmin032"]
@@ -668,3 +668,43 @@ _validate_common = validate
 def validate(p):
     _validate_common(p)
     validate_resilience(p)
+    if "generation" in p:
+        validate_generation(p)
+
+
+def valid_source_version(p, value):
+    return type(value) is int and (value > 0 or value == 0 and "generation" in p and "install" in p)
+
+
+def validate_generation(p):
+    g = p["generation"]
+    m = p["migration"]
+    require(isinstance(g, dict) and set(g) == {"mode", "database", "role", "observer", "environment"}
+            and g["mode"] == "new" and all(matches(r"[a-z_][a-z0-9_]{0,62}", g[k])
+                                           for k in ("database", "role", "observer"))
+            and g["observer"] != g["role"], "INVALID_GENERATION")
+    java = "flyway" in m
+    require((java and m["mode"] == "spring-flyway" and "database" not in m)
+            or (not java and p["module"] == "mcp" and m["mode"] == "dedicated"
+                and p["ci"].get("publisherFormat") == "acquisition-mcp" and "database" in m),
+            "INVALID_GENERATION_MIGRATION")
+    db = m["flyway" if java else "database"]
+    if not java:
+        require("retentionAdmin032" not in m, "GENERATION_ADMIN_STEP_SEPARATE")
+        # Test the protected branch crossing against its own suffix. The
+        # full bootstrap inventory also contains migrations before that fork.
+        suffix = [item for item in m["migrations"] if item["version"] >= MCP_D129_MIGRATIONS[0][0]]
+        require(not mcp_retention_required(p["ci"], MCP_D129_MIGRATIONS[0][0] - 1, suffix),
+                "RETENTION_PROFILE_REQUIRED")
+    names = {db["urlEnv"]}
+    if java:
+        names.add(db["userEnv"])
+        if "passwordEnv" in db:
+            require(matches(r"[A-Z_][A-Z_0-9]*", db["passwordEnv"]) and db["passwordEnv"] not in names,
+                    "INVALID_GENERATION_ENV")
+            names.add(db["passwordEnv"])
+    env = g["environment"]
+    require(isinstance(env, dict) and set(env) == names and all(
+        isinstance(v, str) and v and "\0" not in v for v in env.values())
+        and not any(row["name"] in names for row in p.get("configDelta", {}).get("env", [])),
+        "INVALID_GENERATION_ENV")

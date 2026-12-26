@@ -41,7 +41,7 @@ def ready(rt, doc, contract):
 
 def observe(p, rt, previous_release=None):
     validate(p)
-    require(p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
+    require("generation" in p or p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
     binding = p["migration"].get("flyway", {})
     defaults = {}
     artifact = package(p, image_defaults=defaults)
@@ -53,14 +53,14 @@ def observe(p, rt, previous_release=None):
                 "PREDECESSOR_CHANGED")
     check_persistent_paths(p, old)
     baseline(p, old, predecessor_image=previous["imageId"] if previous else None)
-    require(old["Image"] != p["ci"]["imageId"] or "configDelta" in p or resilience.changes(p, old), "ALREADY_INSTALLED")
+    require(old["Image"] != p["ci"]["imageId"] or "generation" in p or "configDelta" in p or resilience.changes(p, old), "ALREADY_INSTALLED")
     require(all(rt.inspect(p[k], missing=True) is None for k in ("retainedName", "failedName")),
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")
     coordinates = MCP_CI_COORDINATES if p["ci"].get("publisherFormat") == "acquisition-mcp" else CI_COORDINATES
     create_request = reviewed.request(p, old, defaults) if reviewed.enabled(p) else request(
         old, p["ci"]["imageId"], provenance_labels(p), candidate=p.get("candidate"), image_defaults=defaults)
-    if "effectiveDatasource" in binding:
+    if "effectiveDatasource" in binding and "generation" not in p:
         prospective = {key: create_request.get(key) for key in ("Entrypoint", "Cmd", "Env")}
         merge_image(prospective, defaults)
         flyway.datasource(binding, prospective, predecessor=False)
@@ -83,7 +83,7 @@ def observe(p, rt, previous_release=None):
                             for arg in old["Config"]["Cmd"] if arg in removed],
             "envOperations": {"SPRING_FLYWAY_ENABLED": "enable"} if p["candidate"].get("enableFlyway") else {},
         }
-    if "database" in p["migration"]:
+    if "database" in p["migration"] and "generation" not in p:
         migration = p["migration"]
         state = postgres.observe(rt, old)
         require(len(state["history"]) == migration["database"]["version"], "DATABASE_CHANGED")
@@ -97,11 +97,11 @@ def observe(p, rt, previous_release=None):
             body[retention.ADMIN] = retention.binding(p, reference)
     if "artifactPrefix" in p["ci"]:
         body["ci"]["artifactPrefix"] = p["ci"]["artifactPrefix"]
-    if "flyway" in p["migration"]:
+    if "flyway" in p["migration"] and "generation" not in p:
         jar = PurePosixPath("/app", jar_name(p["gate"]["command"]))
         require(not any(jar.is_relative_to(m["Destination"]) for m in old["Mounts"]), "FLYWAY_JAR_SHADOWED")
         body["flywayBaseline"] = flyway.baseline(flyway.observe(rt, old, predecessor=True))
-    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+    return bind_plan(p, body, old, rt, create_request, defaults)
 
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
@@ -446,12 +446,12 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
         retained(p, rt, old)
         stage = {"planSha256": digest(body), "profileSha256": public_output.binding("profile", p), **public_output.run_fields(), "cid": new,
                  "generation": generation, "predecessorFrame": body["oldFrameSha256"], "migration": p["migration"]}
-        if "flyway" in p["migration"]:
+        if "flyway" in p["migration"] and "generation" not in p:
             proof = flyway.checkpoint(rt, checked())
             require(all(proof[k] == v for k, v in body["flywayBaseline"].items()), "FLYWAY_BASELINE_CHANGED")
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
             stage["flywayReview"] = proof
-        confirm(root, "migration-plan.json", stage)
+        stage = save_stage(p, rt, old, checked, body, root, stage)
         result.update(status="GATED", migrationSha256=public_output.migration_binding(stage))
         return
     proof = release(p, rt, old, new, root, expected_generation=start["generation"])
@@ -478,11 +478,11 @@ def execute(p, rt, body, old, root, result, defer_migration):
                   image_defaults=rt.image_defaults(image) if "candidate" in p else None)
     require(public_output.binding("request", req) == body["requestSha256"], "CREATE_REQUEST_CHANGED")
     networks = old["NetworkSettings"]["Networks"]
-    if "database" in p["migration"]:
+    if "database" in p["migration"] and "generation" not in p:
         state = postgres.observe(rt, old)
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
         record(root, "database.private.json", state)
-    verify_flyway_return(p, rt, old, root)
+    verify_before_stop(p, rt, old, body, req, root)
     record(root, "stop-intent.json", {"cid": old["Id"]})
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
@@ -634,7 +634,7 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
     except Held as exc:
         return {"operation": "module-release", "status": "HELD", "reason": reason(exc)}
     if reviewed.enabled(profile):
-        return reviewed.apply(profile, plan_sha256, runtime, previous_release, defer_migration)
+        return apply_reviewed(profile, plan_sha256, runtime, previous_release, defer_migration)
     return _apply(profile, plan_sha256, runtime, defer_migration=defer_migration, previous_release=previous_release)
 
 
@@ -654,7 +654,7 @@ def database_baseline(read_snapshot):
 
 plan = public_output.release_output(plan)
 apply = public_output.release_output(apply)
-migrate = public_output.release_output(migrate)
+_migrate = migrate
 observe = public_output.release_output(observe)
 
 
@@ -663,3 +663,43 @@ def prior_snapshot(profile, doc, previous):
     with public_output.scope(dict(profile)):
         public_output.use_plan(previous)
         return snapshot(doc, recorded=True)
+
+
+def bind_plan(p, body, old, rt, request, defaults):
+    if "generation" in p:
+        from .generation import plan_binding
+        body["generation"] = plan_binding(p, rt, old, request, defaults)
+    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+
+
+def verify_before_stop(p, rt, old, body, req, root):
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=req))
+    else:
+        verify_flyway_return(p, rt, old, root)
+
+
+def save_stage(p, rt, old, checked, body, root, stage):
+    if "generation" in p:
+        from .generation import review
+        stage["migration"] = review(p, rt, old, checked(), body)
+        require(rt.process(checked(), gated=True), "GATE_CHANGED")
+    confirm(root, "migration-plan.json", stage)
+    return stage
+
+
+def apply_reviewed(profile, stamp, runtime, previous, defer):
+    if "generation" in profile:
+        from .generation import run
+        return run(profile, stamp, runtime, previous=previous)
+    return reviewed.apply(profile, stamp, runtime, previous, defer)
+
+
+@public_output.release_output
+def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=False):
+    if "generation" in profile:
+        from .generation import run
+        require(matches(SHA, migration_sha256), "MIGRATION_DIGEST_REQUIRED")
+        return run(profile, plan_sha256, runtime, approval=migration_sha256)
+    return _migrate(profile, plan_sha256, migration_sha256, runtime, recover=recover)
