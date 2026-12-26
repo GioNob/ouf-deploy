@@ -23,7 +23,8 @@ ZONE = "OUF_DISPLAY_TIME_ZONE"
 # Parameters that a module replaces with its own default when they are absent.
 OPTIONAL = (UDP_DATE, ONBOARDING_DATE, ZONE)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-DATE = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"
+# UDP also gives the text to PostgreSQL, which refuses the offsets from 16 hours that Java accepts.
+DATE = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-](0[0-9]|1[0-4]):[0-9]{2})"
 SCOPE = "ouf.udp.onboarding.visibility.write"
 
 # reason, any of these is in use, all of these must be on

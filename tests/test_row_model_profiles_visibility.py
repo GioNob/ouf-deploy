@@ -77,7 +77,7 @@ class Visibility(unittest.TestCase):
 
     def test_formats(self):
         for bad in ("2026-01-02", "2026-01-02T00:00:00", "2026-13-02T00:00:00Z", " " + RESTORED, "yesterday",
-                    RESTORED + "'; select 1", "2026-01-02T00:00:00+99:00"):
+                    RESTORED + "'; select 1", "2026-01-02T00:00:00+16:00", "2026-01-02T00:00:00+99:00"):
             for name in (UDP_DATE, ONB_DATE):
                 self.assertIn(("PERMITS_NOT_BEFORE_FORMAT", [name]), visibility.problems(self.off | {name: bad}))
         self.assertIn(("PERMITS_NOT_BEFORE_FORMAT", [ONB_DATE]), visibility.problems(self.off | {ONB_DATE: ""}))

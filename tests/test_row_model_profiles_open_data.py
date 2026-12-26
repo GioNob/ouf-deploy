@@ -7,7 +7,7 @@ from tools.row_model_profiles import H, load, profile, vectors, visibility
 class Installation(unittest.TestCase):
     def test_pins(self):
         self.assertEqual(vectors.PINS["row-model-exchange"],
-                         "sha256:53704edf5e6cbcfb128292c97d190319b1eadd2c8e6f1235bc69a3bc7f0eb44a")
+                         "sha256:48460bbf05efaa2f89b14a0f5e748b798601f51b0a5288d2c09c9e5dc99ffc65")
         self.assertEqual(vectors.PINS["open-data"],
                          "sha256:45869aeb15c8f0a10316111693a0c29bc137b66d836653664f00ef9f2c9ecde3")
         vectors.verify()
@@ -33,7 +33,7 @@ class Installation(unittest.TestCase):
             self.assertEqual(second["roots"][name], first["roots"][name])
             self.assertEqual(len(first["roots"][name]), 2)
         self.assertEqual(H(load(profile.PROFILE)),
-                         "sha256:1c6ebc365e86cd0ce83be4efda0d6fd2a860ae79872f79ba483f53f9fecbabb0")
+                         "sha256:7d0d6ab537adea72f5b70dd4af41127a38c090e49ae18f8fa05c2a2d5fed34c8")
 
     def test_diagnostics(self):
         a = self.example()

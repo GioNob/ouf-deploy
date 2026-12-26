@@ -354,7 +354,7 @@ class Profiles(unittest.TestCase):
         params = {}
         for owner, bindings in self.matrix.items():
             for name in bindings.values():
-                if name in profile.switches(self.matrix) or name in visibility.OPTIONAL:
+                if name in profile.switches(self.matrix) or name in (*visibility.OPTIONAL, *profile.NEXT.values()):
                     continue
                 value = name
                 if name.endswith(("_FILE", "_PATH", ".directory", "-directory")):
@@ -375,7 +375,9 @@ class Profiles(unittest.TestCase):
         params["OUF_ONB_ROW_MODEL_V2_UNITS_HASH"] = UNITS_PIN
         params["OUF_UDP_TENANT_ID"] = params["ouf.ingestion.activation.tenant-id"] = "synthetic"
         params["OUF_UDP_ONBOARDING_WORKLOAD"] = params["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"]
+        params["OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT"] = params["OUF_UDP_ONBOARDING_WORKLOAD"]
         params["OUF_UDP_INGESTION_WORKLOAD"] = params["OUF_ONB_ROW_MODEL_INGESTION_CLIENT"]
+        params["ouf.udp.mapping-reader"] = params["OUF_ONB_ROW_MODEL_UDP_CLIENT"]
         prefix = "ouf.ingestion.mapping-bundle."
         params[prefix+"withdrawal-client"] = params["OUF_UDP_ONBOARDING_WORKLOAD"]
         for name in ("client", "gateway"):
@@ -455,12 +457,17 @@ class Profiles(unittest.TestCase):
             step = mocked.start()
             self.addCleanup(mocked.stop)
         step.side_effect = ValueError("AFTER_PACKAGE")
-        with self.assertRaisesRegex(ValueError, "openData.path"):
+        with self.assertRaisesRegex(visibility.Refused, "openData.path"):
             check(bundle(channels), planned)
         complete = bundle(channels)
         complete["resources"].append(dict(kind="routes", body={
             "name": "public-open-data", "uri": "/opendata/*", "labels": {"ouf-file-stem": "dati"},
             "vars": [["uri", "~~", "^/opendata/(?:catalogo)"]]}))
+        for name, value in (("path", "/altro"), ("fileStem", "altro")):
+            # The command prints the reason only for Refused.
+            with self.assertRaisesRegex(visibility.Refused, "openData." + name):
+                profile.packaged(complete, channels, open_data=dict(
+                    planned, **{"path": "/opendata", "fileStem": "dati", name: value}))
         for package, section in [(bundle(private), ()), (bundle(private), (settings,)),
                                  (complete, (planned,))]:
             with self.assertRaisesRegex(ValueError, "AFTER_PACKAGE"):

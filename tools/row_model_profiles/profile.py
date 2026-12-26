@@ -24,6 +24,10 @@ LEGACY = {
 }
 
 
+# The second client of a role, only while its credentials change.
+NEXT = {role: f"OUF_ONB_ROW_MODEL_{role}_NEXT_CLIENT" for role in ("INGESTION", "UDP")}
+
+
 def switches(matrix):
     return {name for owners in matrix.values() for name in owners.values()
             if name.endswith(("_ENABLED", ".enabled")) or name.startswith("OUF_GATEWAY_INCLUDE_")}
@@ -65,7 +69,7 @@ def gateway(settings, batch, bundle, manifest_pin):
 
 def render(profile, candidates, refs, existing, supplied):
     """candidates holds the independently extracted property -> binding matrix."""
-    require(H(profile) == "sha256:1c6ebc365e86cd0ce83be4efda0d6fd2a860ae79872f79ba483f53f9fecbabb0",
+    require(H(profile) == "sha256:7d0d6ab537adea72f5b70dd4af41127a38c090e49ae18f8fa05c2a2d5fed34c8",
             "OFF_PROFILE")
     matrix = profile["bindings"]
     require(candidates == matrix, "CANDIDATE_BINDINGS")
@@ -94,9 +98,9 @@ def parameters(values, catalog_pin, selection, checksums):
     """Compare supplied private parameters with the pins of their respective owners."""
     matrix = load(PROFILE)["bindings"]
     required = {v for row in matrix.values() for v in row.values()} - switches(matrix)
-    require(required - set(OPTIONAL) <= values.keys() <= required, "PARAMETERS")
+    require(required - {*OPTIONAL, *NEXT.values()} <= values.keys() <= required, "PARAMETERS")
     for name, value in values.items():
-        if name in OPTIONAL:
+        if name in OPTIONAL or name in NEXT.values() and value == "":
             continue
         identifier(value)
         if name.endswith(("_URL", "_URI", "_ENDPOINT")):
@@ -118,14 +122,17 @@ def parameters(values, catalog_pin, selection, checksums):
             and values["OUF_ONB_ROW_MODEL_V2_UNITS_HASH"] == selection[UNITS + "_HASH"], "BINDING_PIN")
     require(values["OUF_UDP_ONBOARDING_WORKLOAD"] == values[ing + "withdrawal-client"]
             == values["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"]
-            and values["OUF_UDP_INGESTION_WORKLOAD"] == values["OUF_ONB_ROW_MODEL_INGESTION_CLIENT"]
-            and len({values["OUF_UDP_" + k + "_WORKLOAD"] for k in
-                     ("ONBOARDING", "AUTHORIZATION", "INGESTION")}) == 3, "WORKLOAD")
+            == values["OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT"], "WORKLOAD")
+    readers = {role: [values[f"OUF_ONB_ROW_MODEL_{role}_CLIENT"], *filter(None, [values.get(second)])]
+               for role, second in NEXT.items()}
+    clients = [values[f"OUF_UDP_{k}_WORKLOAD"] for k in ("ONBOARDING", "AUTHORIZATION")]
+    clients += [values["OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT"], *readers["INGESTION"], *readers["UDP"]]
+    # UDP and Onboarding refuse the same client in two roles.
+    require(len(set(clients)) == len(clients) and values["OUF_UDP_INGESTION_WORKLOAD"] in readers["INGESTION"]
+            and values["ouf.udp.mapping-reader"] in readers["UDP"], "WORKLOAD")
     require(values["OUF_SEM_ROW_MODEL_TENANT"] == values["ouf.ingestion.activation.tenant-id"]
             == values["OUF_UDP_TENANT_ID"] == values["OUF_ONB_ROW_MODEL_WORKLOAD_TENANT"]
-            and values["OUF_SEM_ROW_MODEL_CLIENT_ID"] == values["OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT"]
-            and len({values[f"OUF_ONB_ROW_MODEL_{owner}_CLIENT"]
-                     for owner in ("SEMANTIC", "INGESTION", "UDP")}) == 3, "IAM_BINDING")
+            and values["OUF_SEM_ROW_MODEL_CLIENT_ID"] == values["OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT"], "IAM_BINDING")
     require(values["OUF_SEM_ROW_MODEL_CATALOG_HASH"] ==
             values["OUF_ANALYSIS_TABLE_CATALOG_HASH"] == digest(catalog_pin)
             and all(values[k] == selection[k] for k in (UNITS, UNITS + "_HASH")), "PIN")
@@ -278,12 +285,12 @@ def packaged(bundle, channels, *, open_data=None):
         require(len(extra) == 3, "OPEN_DATA_CHANNELS")
         for row in extra:
             exposed(routes, row)
-        require(len(public) == 1 and public[0].get("uri") == open_data["path"] + "/*",
-                "openData.path — usare una sola rotta public-open-data con path seguito da /*")
+        if len(public) != 1 or public[0].get("uri") != open_data["path"] + "/*":
+            raise Refused("openData.path — usare una sola rotta public-open-data con path seguito da /*")
         route = public[0]
-        require(route.get("labels", {}).get("ouf-file-stem") == open_data["fileStem"],
-                "openData.fileStem — allineare ouf-file-stem nel bundle")
-        require(any(isinstance(v, list) and len(v) == 3 and v[:2] == ["uri", "~~"]
-                    and isinstance(v[2], str) and v[2].startswith("^" + open_data["path"] + "/")
-                    for v in route.get("vars", [])),
-                "openData.path — allineare il prefisso del filtro URI nel bundle")
+        if route.get("labels", {}).get("ouf-file-stem") != open_data["fileStem"]:
+            raise Refused("openData.fileStem — allineare ouf-file-stem nel bundle")
+        if not any(isinstance(v, list) and len(v) == 3 and v[:2] == ["uri", "~~"]
+                   and isinstance(v[2], str) and v[2].startswith("^" + open_data["path"] + "/")
+                   for v in route.get("vars", [])):
+            raise Refused("openData.path — allineare il prefisso del filtro URI nel bundle")

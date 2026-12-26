@@ -38,6 +38,9 @@
       "ouf.onboarding.row-model.semantic-client": "OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT",
       "ouf.onboarding.row-model.ingestion-client": "OUF_ONB_ROW_MODEL_INGESTION_CLIENT",
       "ouf.onboarding.row-model.udp-client": "OUF_ONB_ROW_MODEL_UDP_CLIENT",
+      "ouf.onboarding.row-model.ingestion-next-client": "OUF_ONB_ROW_MODEL_INGESTION_NEXT_CLIENT",
+      "ouf.onboarding.row-model.udp-next-client": "OUF_ONB_ROW_MODEL_UDP_NEXT_CLIENT",
+      "ouf.onboarding.row-model.workload-client": "OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT",
       "ouf.onboarding.row-model.catalog-url": "OUF_ONB_ROW_MODEL_CATALOG_URL",
       "ouf.onboarding.row-model.assess-url": "OUF_ONB_ROW_MODEL_ASSESS_URL",
       "ouf.onboarding.row-model.codelist-url": "OUF_ONB_ROW_MODEL_CODELIST_URL",
@@ -92,6 +95,7 @@
       "ouf.udp.onboarding-workload": "OUF_UDP_ONBOARDING_WORKLOAD",
       "ouf.udp.authorization-workload": "OUF_UDP_AUTHORIZATION_WORKLOAD",
       "ouf.udp.ingestion-workload": "OUF_UDP_INGESTION_WORKLOAD",
+      "ouf.udp.mapping-reader": "ouf.udp.mapping-reader",
       "ouf.udp.lake.tenant-id": "OUF_UDP_TENANT_ID",
       "spring.flyway.locations": "SPRING_FLYWAY_LOCATIONS"
     },

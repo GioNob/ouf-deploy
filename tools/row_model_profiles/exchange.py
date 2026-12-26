@@ -120,7 +120,6 @@ class Withdrawals:
 
     def __init__(self, readers):
         require(readers.keys() == READERS and len(set(readers.values())) == 2, "READERS")
-        self.readers = readers.copy()
         self.head, self.prefix, self.streams, self.scope_names = {}, {}, {}, {}
         self.events, self.commits, self.gaps = {}, {}, {}
         self.denied, self.blocked, self.acks = set(), set(), set()
@@ -149,7 +148,7 @@ class Withdrawals:
             return "*"
         op, ref, reader = json.loads(body["scope"])
         require(body["producer"] == "AUTHORIZATION" and op == body["operation"] == "MAPPING_READ"
-                and ref == bundle and reader in self.readers.values(), "READ_SCOPE")
+                and ref == bundle and reader in READERS, "READ_SCOPE")
         return reader
 
     def deliver(self, body, recipient, channel, now, crash=False):
@@ -222,7 +221,7 @@ class Withdrawals:
     def allowed(self, body, recipient, now):
         scope = (recipient, body["tenant"], body["sourceId"])
         bundle = (*scope, body["bundleRef"])
-        reader = self.readers[recipient]
+        reader = recipient
         if (scope in self.blocked or any(s[:3] == scope for s in self.gaps)
                 or scope[1:] not in self.head or self.prefix.get(scope, 0) < self.head[scope[1:]]
                 or any((*bundle, k) in self.denied for k in ("*", reader))):

@@ -9,9 +9,9 @@ from .selection import CONTRACTS, units_env
 
 DIRECTORY = ROOT / "profiles/row-model"
 PINS = {
-    "withdrawals": "sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+    "withdrawals": "sha256:2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b",
     "lot-control": "sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "sha256:53704edf5e6cbcfb128292c97d190319b1eadd2c8e6f1235bc69a3bc7f0eb44a",
+    "row-model-exchange": "sha256:48460bbf05efaa2f89b14a0f5e748b798601f51b0a5288d2c09c9e5dc99ffc65",
     "open-data": "sha256:45869aeb15c8f0a10316111693a0c29bc137b66d836653664f00ef9f2c9ecde3",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
     "visibility": "sha256:8dab22411314e924ef3422b085ee0c389a59b624fcb8c688e6c6c087d240325a",

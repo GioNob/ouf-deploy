@@ -264,6 +264,13 @@ class Streams(unittest.TestCase):
         self.assertFalse(self.store.allowed(publish, "UDP", self.clock))
         self.assertRaises(ValueError, self.head, 0)
 
+    def test_decisions_belong_to_the_role(self):
+        self.head(0)
+        self.assertEqual([exchange.json.loads(row["scope"])[2] for row in self.d if row["operation"] == "MAPPING_READ"],
+                         ["INGESTION_RUNTIME", "UDP", "INGESTION_RUNTIME"])
+        old = dict(self.d[2], scope=self.d[2]["scope"].replace('"UDP"', '"synthetic-u"'))
+        self.assertRaisesRegex(ValueError, "READ_SCOPE", self.send, old)
+
     def test_head_and_stream(self):
         self.head(0)
         self.clock = self.d[4]["effectiveAt"]
