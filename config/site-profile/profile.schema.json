@@ -471,7 +471,7 @@
                    "limits", "includeTerritorial", "stableRowIds", "switches"],
       "properties": {
         "publicOrigin": {"$ref": "#/$defs/openDataOrigin"},
-        "path": {"type": "string", "pattern": "^(/[A-Za-z0-9_-]+)+(?![\\s\\S])"},
+        "path": {"type": "string", "pattern": "^(?!/(?:api|internal|trusted-human|mcp|oauth2|login)(?:/|(?![\\s\\S])))(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+(?![\\s\\S])"},
         "publisher": {"$ref": "#/$defs/text"},
         "ipaCode": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
         "offices": {

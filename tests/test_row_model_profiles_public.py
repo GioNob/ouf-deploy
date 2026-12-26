@@ -2,6 +2,7 @@
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
+import time
 from contextlib import redirect_stdout
 from io import StringIO
 import unittest
@@ -67,6 +68,13 @@ class MockPublic(BaseHTTPRequestHandler):
                 data = b"<html>"
             if fault == "ipa":
                 data = data.replace(b"test_a", b"")
+            if fault == "entity":
+                data = b'<!DOCTYPE x [<!ENTITY a "Test">]>' + data.replace(b"<dct:title>Test", b"<dct:title>&a;")
+            if fault == "deep":
+                data = data.replace(b"</rdf:RDF>", b"<rdf:Description><dct:relation>" * 3000
+                                    + b"</dct:relation></rdf:Description>" * 3000 + b"</rdf:RDF>")
+            if fault == "encoding":
+                data = b'<?xml version="1.0" encoding="none"?>' + data
             if fault == "link":
                 data = data.replace(b"two/dati.csv", b"bad/dati.csv")
         elif self.path == "/public/draft/dati.csv":
@@ -86,6 +94,16 @@ class MockPublic(BaseHTTPRequestHandler):
                 data += b"x"
         else:
             status = 400
+        if name == "one" and fault == "slow":
+            # Never silent for long, never finished.
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nETag: " + headers["ETag"].encode() + b"\r\n\r\n")
+            try:
+                for _ in range(200):
+                    self.wfile.write(b"x")
+                    time.sleep(.05)
+            except OSError:
+                pass
+            return
         self.send_response(status)
         for key, value in headers.items():
             self.send_header(key, value)
@@ -122,10 +140,18 @@ class Public(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         run({"one": PINS["one"]})
                     for fault in ("hash", "etag", "range", "size", "byte", "draft", "gone",
-                                  "syntax", "ipa", "link"):
+                                  "syntax", "ipa", "link", "entity", "deep", "encoding"):
                         with self.subTest(fault=fault), self.assertRaises(ValueError):
                             server.fault = fault
                             run()
+                    server.fault = None
+                    with self.assertRaisesRegex(ValueError, "CATALOG_SIZE"):
+                        public.check(BASE, PINS, "draft", "gone", catalog_bytes=1000)
+                    server.fault = "slow"
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(ValueError, "TIME_LIMIT"):
+                        public.check(BASE, PINS, "draft", "gone", seconds=1)
+                    self.assertLess(time.monotonic() - start, 8)
             finally:
                 server.shutdown()
                 thread.join()

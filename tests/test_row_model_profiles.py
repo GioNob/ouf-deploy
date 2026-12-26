@@ -426,6 +426,47 @@ class Profiles(unittest.TestCase):
         with self.assertRaisesRegex(visibility.Refused, "ipaCode"):
             check(ipaCode="")
 
+    def test_integrated_open_data_reaches_the_gateway_bundle(self):
+        """A complete qualification, with the earlier receipts taken as good."""
+        self.export()
+        settings = load(vectors.DIRECTORY / "open-data-settings.example.json")["openData"]
+        planned = dict(settings, stableRowIds=True,
+                       switches=dict(settings["switches"], semantic=True, udp=True, gateway=True))
+        channels = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]
+        private = [row for row in channels if "open-data" not in row["uri"].split("/")]
+        public = bundle(private)
+        public["resources"].append(dict(kind="routes", body=dict(name="public-open-data", uri="/opendata/*")))
+        evidence = {name: {} for name in (
+            "routes identities origin recovery trustedOrigin udpReplicas flyway semanticReplicas csv").split()}
+        evidence["rotation"] = dict(previous=None, steps=None)
+
+        def check(package, *section):
+            quality = dict(evidence, packageHash=H(package))
+            approved = dict(self.data["approved"], qualificationHash=H(quality))
+            if section:
+                approved["openData"], = section
+            for name, value in {"approved": approved, "qualification": quality, "exchange-bundle": package,
+                                "receipts": {}}.items():
+                save(self.root / (name + ".json"), value)
+            integrated(self.root, H(approved))
+
+        for name in ("control", "recovery", "flyway", "csv_before_page", "rotation", "installation"):
+            mocked = patch.object(command, name)
+            step = mocked.start()
+            self.addCleanup(mocked.stop)
+        step.side_effect = ValueError("AFTER_PACKAGE")
+        for package, section in [(bundle(private), ()), (bundle(private), (settings,)),
+                                 (bundle(channels), (planned,))]:
+            with self.assertRaisesRegex(ValueError, "AFTER_PACKAGE"):
+                check(package, *section)
+        with self.assertRaisesRegex(ValueError, "MISSING_EXCHANGE_ROUTE"):
+            check(bundle(private), planned)
+        early = dict(planned, switches=dict(planned["switches"], gateway=False))
+        for package in (bundle(channels), public):
+            for section in ((), (settings,), (early,)):
+                with self.assertRaisesRegex(visibility.Refused, "openData.switches.gateway"):
+                    check(package, *section)
+
     def test_integrated_refuses_a_wrong_visibility_combination(self):
         """The dossier stops before the approval, without anybody running another command."""
         self.export()

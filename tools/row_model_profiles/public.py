@@ -5,6 +5,8 @@ import hashlib
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 import re
+from socket import SHUT_RDWR
+from threading import Event, Timer
 from xml.etree import ElementTree as ET
 
 from tools.analysis_mandate_deploy.profile import origin
@@ -16,11 +18,17 @@ DCT = "{http://purl.org/dc/terms/}"
 FOAF = "{http://xmlns.com/foaf/0.1/}"
 
 
-def catalogue(data, base, names, draft, removed, outside):
+class Tree(ET.TreeBuilder):
+    """The catalogue has no DTD. Entities stop here, before their declaration."""
+    def doctype(self, name, pubid, system):
+        raise ValueError("CATALOG_DOCTYPE")
+
+
+def catalogue(data, base, names, draft, removed, outside, stem="dati"):
     """Read typed nodes and rdf:Description, including nested distributions."""
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
+        root = ET.fromstring(data, ET.XMLParser(target=Tree()))
+    except (ET.ParseError, LookupError):
         raise ValueError("CATALOG_XML") from None
     require(root.tag == RDF + "RDF", "CATALOG_RDF")
     graph = {}
@@ -38,8 +46,11 @@ def catalogue(data, base, names, draft, removed, outside):
                 props.setdefault(prop.tag, set()).add(target)
         return subject
 
-    for element in root:
-        node(element)
+    try:
+        for element in root:
+            node(element)
+    except RecursionError:
+        raise ValueError("CATALOG_DEPTH") from None
 
     def one(subject, prop):
         values = graph.get(subject, {}).get(prop, set())
@@ -83,7 +94,7 @@ def catalogue(data, base, names, draft, removed, outside):
         for dist in distributions:
             required(dist, DCAT + "accessURL", DCT + "format")
             one(dist, DCT + "license")
-        require(one(page + "#csv", DCAT + "downloadURL") == page + "/dati.csv", "CATALOG_LINK")
+        require(one(page + "#csv", DCAT + "downloadURL") == f"{page}/{stem}.csv", "CATALOG_LINK")
     require(active == {base + "/" + name for name in names}, "CATALOG_COVERAGE")
 
 
@@ -101,12 +112,14 @@ def shacl(data, path):
     require(conforms, "SHACL_FAILED")
 
 
-def check(base, pins, draft, removed, shapes=None, timeout=15, *, outside=None):
+def check(base, pins, draft, removed, shapes=None, timeout=15, *, outside=None, seconds=900,
+          catalog_bytes=64 * 2**20, stem="dati"):
     outside = outside or {}
     require(pins.keys().isdisjoint(outside), "TABLES")
     files = pins | outside
     url = origin(base, "base", "")
-    require(re.fullmatch(r"(/[A-Za-z0-9_-]+)+", url.path), "BASE_PATH")
+    require(re.fullmatch("(/[a-z0-9]+(-[a-z0-9]+)*)+", url.path), "BASE_PATH")
+    require(re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", stem), "FILE_STEM")
     require(files and len({*files, draft, removed}) == len(files) + 2, "TABLES")
     for name in (*files, draft, removed):
         require(len(name) <= 80 and re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", name)
@@ -117,21 +130,42 @@ def check(base, pins, draft, removed, shapes=None, timeout=15, *, outside=None):
     @contextmanager
     def get(path, status, headers=None):
         connection = HTTPSConnection(url.netloc, timeout=timeout)
+        expired = Event()
+
+        def stop():
+            expired.set()
+            try:
+                stream.shutdown(SHUT_RDWR)
+            except OSError:
+                pass
+
+        # The socket timeout starts again at every byte received. This one covers the whole answer.
+        timer = Timer(seconds, stop)
+        timer.daemon = True
         try:
+            connection.connect()
+            stream = connection.sock
+            timer.start()
             connection.request("GET", url.path + "/" + path, headers=headers or {})
             with connection.getresponse() as response:
                 require(response.status == status, "EXPECTED_HTTP_" + str(status))
                 yield response
+        except (OSError, ValueError, HTTPException):
+            require(not expired.is_set(), "TIME_LIMIT")
+            raise
         finally:
+            timer.cancel()
             connection.close()
+        require(not expired.is_set(), "TIME_LIMIT")
 
     with get("catalogo.rdf", 200) as response:
-        data = response.read()
-    catalogue(data, base, pins, draft, removed, outside)
+        data = response.read(catalog_bytes + 1)
+        require(len(data) <= catalog_bytes, "CATALOG_SIZE")
+    catalogue(data, base, pins, draft, removed, outside, stem)
     if shapes is not None:
         shacl(data, shapes)
     for name, pin in files.items():
-        path = name + "/dati.csv"
+        path = f"{name}/{stem}.csv"
         with get(path, 200) as response:
             tag = response.getheader("ETag")
             require(tag in (f'"{pin}"', f'"{pin[7:]}"'), "ETAG")
@@ -148,7 +182,7 @@ def check(base, pins, draft, removed, shapes=None, timeout=15, *, outside=None):
                     and response.getheader("Content-Range") == f"bytes 0-0/{size}"
                     and response.read(2) == first, "FILE_RANGE")
     for name, status in ((draft, 404), (removed, 410)):
-        with get(name + "/dati.csv", status):
+        with get(f"{name}/{stem}.csv", status):
             pass
 
 
@@ -160,14 +194,18 @@ def main():
     parser.add_argument("--draft", required=True)
     parser.add_argument("--removed", required=True)
     parser.add_argument("--shacl", type=Path, help="Local DCAT-AP Turtle shapes")
-    parser.add_argument("--timeout", type=int, default=15)
+    parser.add_argument("--file-stem", default="dati", help="File name without extension")
+    parser.add_argument("--timeout", type=int, default=15, help="Seconds of silence")
+    parser.add_argument("--max-seconds", type=int, default=900, help="Longest single answer")
+    parser.add_argument("--max-catalog-bytes", type=int, default=64 * 2**20)
     args = parser.parse_args()
     try:
         pins = dict(pair.split("=", 1) for pair in args.file)
         outside = dict(pair.split("=", 1) for pair in args.outside_catalog)
         require(len(pins) == len(args.file) and len(outside) == len(args.outside_catalog)
-                and args.timeout > 0, "ARGUMENTS")
-        check(args.base, pins, args.draft, args.removed, args.shacl, args.timeout, outside=outside)
+                and min(args.timeout, args.max_seconds, args.max_catalog_bytes) > 0, "ARGUMENTS")
+        check(args.base, pins, args.draft, args.removed, args.shacl, args.timeout, outside=outside,
+              seconds=args.max_seconds, catalog_bytes=args.max_catalog_bytes, stem=args.file_stem)
     except (OSError, ValueError, HTTPException, OverflowError) as exc:
         reason = str(exc)
         raise SystemExit("HELD / " + (reason if re.fullmatch("[A-Za-z_0-9]+", reason)

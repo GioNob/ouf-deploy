@@ -6,6 +6,8 @@ on:
       - 'tools/row_model_profiles/**'
       - 'tools/analysis_mandate_deploy/**'
       - 'profiles/row-model/**'
+      - 'tools/site_profile/**'
+      - 'config/site-profile/**'
       - 'releases/row-model-plan.json'
       - 'contracts/row-model-register.json'
       - 'contracts/configuration-register-v1.schema.json'

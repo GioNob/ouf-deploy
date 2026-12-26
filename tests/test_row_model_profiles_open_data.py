@@ -42,13 +42,18 @@ class Installation(unittest.TestCase):
                 profile.open_data(dict(openData={k: v for k, v in a.items() if k != key}))
         for key, value, reason in [
                 ("publicOrigin", "http://a.invalid", "publicOrigin"),
-                ("path", "/../x", "path"), ("offices", {"unit": {"name": "Unit"}}, "email"),
+                ("path", "/../x", "path"), ("path", "/Dati", "path"), ("path", "/dati_aperti", "path"),
+                ("path", "/api/dati", "path"), ("path", "/mcp", "path"), ("offices", {"unit": {"name": "Unit"}}, "email"),
                 ("offices", {"unit": {"name": "Unit", "email": "wrong"}}, "email"),
                 ("roots", {"address": []}, "address"), ("limits", {}, "limits"),
                 ("roots", {"person": [f"https://a.invalid/{i}" for i in range(32)]}, "roots"),
                 ("includeTerritorial", "false", "includeTerritorial")]:
             with self.subTest(key=key), self.assertRaisesRegex(visibility.Refused, reason):
                 profile.open_data(dict(openData=a | {key: value}))
+
+    def test_path_as_the_gateway_accepts_it(self):
+        for path in ("/opendata", "/dati-aperti/v1", "/apis", "/dati/api"):
+            profile.open_data(dict(openData=dict(self.example(), path=path)))
 
     def test_private_routes_when_gateway_is_planned(self):
         rows = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]

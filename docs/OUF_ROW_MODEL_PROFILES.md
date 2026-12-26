@@ -5,8 +5,8 @@
 La sezione facoltativa `openData` di `ouf.site-profile.v1` segue lo
 [schema](../config/site-profile/profile.schema.json). Copiare la sezione
 dell'[esempio sintetico](../profiles/row-model/open-data-settings.example.json)
-nel profilo privato. Usare l'origine HTTPS senza percorso, un prefisso senza
-barra finale e solo caselle funzionali degli uffici. Ogni elenco in `roots`
+nel profilo privato. Usare l'origine HTTPS senza percorso, un prefisso in
+minuscolo senza barra finale, come lo accetta il Gateway, e solo caselle funzionali degli uffici. Ogni elenco in `roots`
 sostituisce la corrispondente [famiglia di serie](../profiles/row-model/open-data-roots.json).
 La generazione preliminare include la sezione risolta nelle proiezioni degli
 host interessati. Immagini e pacchetti di trasporto restano identici.
@@ -18,6 +18,7 @@ la verifica degli identificativi stabili delle righe CSV (514, fetta 2).
 Gli interruttori descrivono il passo previsto. Si accendono nell'ordine
 Semantic, UDP, Gateway, MCP, Onboarding. Dal passo Gateway il confronto
 del bundle verifica i due POST privati open data e la lettura delle famiglie.
+Prima di quel passo, o senza la sezione, un bundle che apre gli open data è rifiutato.
 Spegnendo Onboarding si fermano le nuove regole. Spegnendo UDP o Gateway
 si sospendono gli scarichi. Alla ripresa verificare le approvazioni in vigore.
 
@@ -35,7 +36,10 @@ esclusa. Il controllo confronta i dataset e le distribuzioni del catalogo
 RDF/XML, i dati dell'editore, l'identificativo IPA, il collegamento al CSV,
 l'impronta dei byte, ETag e la risposta parziale al primo byte. Per la bozza
 richiede 404 e per il file tolto 410 con scheda mantenuta.
-`--timeout` è espresso in secondi. Per DCAT-AP 3.0.1 usare
+`--timeout` sono i secondi di silenzio ammessi, `--max-seconds` la durata
+massima di ogni risposta, `--max-catalog-bytes` la dimensione massima del
+catalogo. Un catalogo con DTD è rifiutato. `--file-stem` indica il nome dei
+file, se diverso da `dati`. Per DCAT-AP 3.0.1 usare
 `--shacl "$FormeLocali"` con le forme Turtle e le librerie locali
 `rdflib` e `pyshacl`. L'esito distingue il controllo SHACL richiesto.
 

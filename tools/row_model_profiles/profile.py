@@ -265,7 +265,12 @@ def packaged(bundle, channels, *, open_data_gateway=False):
     require(len(channels) >= 16, "CHANNELS")
     for row in channels[:16]:
         exposed(routes, row)
-    if open_data_gateway:
+    if not open_data_gateway:
+        opened = [r for r in routes if r.get("name") == "public-open-data"
+                  or "open-data" in r.get("uri", "").split("/")]
+        if opened:
+            raise Refused("GATEWAY_BUNDLE_WITH_OPEN_DATA: openData.switches.gateway")
+    else:
         extra = [row for row in channels
                  if "open-data" in row["uri"].split("/") or row["uri"].endswith("/families")]
         require(len(extra) == 3, "OPEN_DATA_CHANNELS")

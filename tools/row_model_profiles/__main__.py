@@ -32,10 +32,10 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
 
     approved = read("approved")
     require(H(approved) == approval_hash, "APPROVAL_DRIFT")
-    settings = open_data(approved)
+    planned_open_data = open_data(approved)
     fields(approved, "planHash profileHash a2 refs existing publicManifestHash edges created bound "
            "catalog candidateHash checksums observedAt selectionHash parametersHash visibilityHash "
-           "qualificationHash ownerPins" + (" openData" if settings else ""))
+           "qualificationHash ownerPins" + (" openData" if planned_open_data else ""))
     actual = read("observed")
     fields(actual, "events order bindings switches gateway delta bundle parameters")
     require(approved["planHash"] == H(plan()) and approved["profileHash"] == H(load(PROFILE)),
@@ -97,7 +97,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     package = read("exchange-bundle")
     require(H(package) == evidence["packageHash"], "PACKAGING")
     packaged(package, load(vectors / "row-model-exchange.json")["channels"],
-             open_data_gateway=bool(settings) and settings["openData"]["switches"]["gateway"])
+             open_data_gateway=bool(planned_open_data) and planned_open_data["openData"]["switches"]["gateway"])
     receipts = read("receipts")
     installation(frozen, receipts, approved["ownerPins"], approved["observedAt"])
     for reader, module in (("UDP", "udp"), ("INGESTION_RUNTIME", "ingestion")):
