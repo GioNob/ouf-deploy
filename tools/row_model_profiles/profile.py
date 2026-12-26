@@ -7,8 +7,8 @@ import stat
 from pathlib import Path
 
 from tools.analysis_mandate_deploy import profile as mandate
-from . import H, ROOT, digest, fields, identifier, load, require
-from .selection import UNITS
+from . import H, ROOT, channels, digest, fields, identifier, load, require
+from .selection import UNITS, instant
 from .visibility import OPTIONAL, SETTINGS, combination, exposed
 
 PROFILE = ROOT / "profiles/row-model/profile.json"
@@ -180,34 +180,44 @@ def flyway(captures, replicas):
                     and capture["view"] == "ouf_udp.lot_control_ready", "FLYWAY_V49")
 
 
-def control(routes, identities, values, tenant, source, origin):
-    """RowControlGateway route file plus independently pinned IAM/TLS observations."""
+def control(routes, identities, values, tenant, source, origin, visibility=False):
+    """RowControlGateway route file plus independently pinned IAM/TLS observations.
+
+    The file holds the channels of one API source, or the template that every approved CSV uses.
+    """
     fields(routes, "routes")
     mandate.origin(origin, "privateGateway")
-    owners = {"WITHDRAW": "ONBOARDING", "PUBLISH": "ONBOARDING", "MAPPING_READ": "AUTHORIZATION"}
-    targets = {"INGESTION_RUNTIME": "ingestion", "UDP": "udp"}
-    expected = {(recipient, op) for recipient in targets for op in owners}
-    require(len(routes["routes"]) == len(expected) == len(identities), "CONTROL_COVERAGE")
-    unique = {}
-    for route in routes["routes"]:
-        fields(route, "tenant sourceId producer recipient operation url lookupUrl sslBundle tokenFile scope")
-        recipient, op = route["recipient"], route["operation"]
-        require((recipient, op) in expected, "CONTROL_ROUTE")
-        expected.remove((recipient, op))
-        producer = owners[op]
-        target = targets[recipient]
-        kind = "withdrawals" if op == "WITHDRAW" else "decisions"
-        url = f"{origin}/api/internal/v1/{target}/row-model/{producer.lower()}/{kind}"
-        scope = f"ouf.{target}.{producer.lower()}.{kind}.write"
+    rows = routes["routes"]
+    require(type(rows) is list and rows, "CONTROL_COVERAGE")
+    scope = rows[0].get("sourceId")
+    require(scope in (source, channels.TEMPLATE), "CONTROL_BINDING")
+    template = scope == channels.TEMPLATE
+    known = channels.catalogue(scope)
+    present, unique = {}, {}
+    for route in rows:
+        path = route["url"].removeprefix(origin)
+        require(path in known and path not in present and route["url"] == origin + path, "CONTROL_ROUTE")
+        channel = present[path] = known[path]
+        negotiated = {"exchangeUrl"} & route.keys() if channel["operation"] in ("CHECK", "PREFLIGHT") else set()
+        require(route.keys() == channel["fields"] | negotiated, "JSON_FIELDS")
+        for name in negotiated:
+            require(route[name].endswith(path), "CONTROL_BINDING")
+            mandate.origin(route[name].removesuffix(path), name)
         token = route["tokenFile"]
-        require(route["producer"] == producer and route["tenant"] == tenant and route["sourceId"] == source
-                and route["url"] == url and route["lookupUrl"] == url + "/lookup" and route["scope"] == scope
+        require(all(route[k] == channel[k] for k in ("operation", "producer", "recipient", "scope"))
+                and route["tenant"] == tenant and route["sourceId"] == scope
+                and route.get("lookupUrl", route["url"] + "/lookup") == route["url"] + "/lookup"
                 and re.fullmatch(mandate.FILE_BINDING, token) and all(x not in ("", ".", "..")
                     for x in token[1:].split("/")), "CONTROL_BINDING")
-        identity = identities[scope]
+        if channel["operation"] == "PREFLIGHT":
+            digest(route["gatewayCertificateSha256"])
+            identifier(route["fetchScope"])
+            instant(route["policyUntil"])
+        identity = identities[route["scope"]]
         fields(identity, "client certificate boundCertificate sslBundle tokenFile issuer audience tenant sourceId scope")
-        prefix = "OUF_UDP_" if target == "udp" else "OUF_ING_"
-        require(identity["client"] == values["OUF_UDP_" + producer + "_WORKLOAD"]
+        producer, recipient = route["producer"], route["recipient"]
+        prefix = "OUF_UDP_" if recipient == "UDP" else "OUF_ING_"
+        require(identity["client"] == route["clientId"] == values["OUF_UDP_" + producer + "_WORKLOAD"]
                 and digest(identity["certificate"]) == identity["boundCertificate"]
                 and identity["issuer"] == values[prefix + "IAM_ISSUER"]
                 and identity["audience"] == values[prefix + "IAM_AUDIENCE"]
@@ -215,8 +225,11 @@ def control(routes, identities, values, tenant, source, origin):
                 "CERTIFICATE_CLIENT")
         for k in ("sslBundle", "certificate", "tokenFile"):
             key = (k, identifier(identity[k]))
-            owner = scope if k == "tokenFile" else (producer, recipient)
+            # The template has one TLS identity for each producer, an API source also one for each recipient.
+            owner = route["scope"] if k == "tokenFile" else producer if template else (producer, recipient)
             require(unique.setdefault(key, owner) == owner, "CONTROL_REUSE")
+    require(channels.required(known, scope, present, visibility) <= present.keys()
+            and identities.keys() == {row["scope"] for row in present.values()}, "CONTROL_COVERAGE")
 
 
 def recovery(session, origin):

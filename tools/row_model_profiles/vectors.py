@@ -1,8 +1,9 @@
-"""Decision 40. Only the five independently pinned public examples."""
+"""Decision 40. Only the independently pinned public examples and routes schema."""
 import base64
 import hashlib
 
 from . import H, ROOT, load, require
+from .channels import TEMPLATE, catalogue
 from .exchange import candidate, preflight
 from .selection import CONTRACTS, units_env
 
@@ -13,6 +14,7 @@ PINS = {
     "row-model-exchange": "sha256:a6cb7c40fe1d77c56193b28c24d512b48303195e94cc7ddd6135a226d8efa678",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
     "visibility": "sha256:8dab22411314e924ef3422b085ee0c389a59b624fcb8c688e6c6c087d240325a",
+    "row-control-routes.schema": "sha256:f1eb51ba6b8306b56e92780b6274a848b050bd2e7090a57fd827950b6fd9a2b8",
 }
 # Independent pins from 32, contracts/row-qualification/pins.json
 UNITS_HASH = "sha256:72582ed8c8e44c943dfe689e9de75963e08672b21061c1e9df1e673226139a89"
@@ -30,6 +32,8 @@ def verify(folder=DIRECTORY):
     g, archive = data["row-model-exchange"], data["ths-api"]
     require(g["crossChecks"] == dict(withdrawals=PINS["withdrawals"], lotControl=PINS["lot-control"],
                                      thsApi=PINS["ths-api"], visibility=PINS["visibility"]), "CROSS_CHECKS")
+    for source in (TEMPLATE, "source"):
+        catalogue(source, folder)
     pins = g["preflight"]
     check = preflight(archive)
     model = check["evidence"]["model"]
