@@ -406,6 +406,26 @@ class Profiles(unittest.TestCase):
         save(self.root / "qualification.json", {})
         return H(d["approved"])
 
+    def test_integrated_open_data(self):
+        self.export()
+        approved = self.data["approved"]
+        example = load(vectors.DIRECTORY / "open-data-settings.example.json")
+        settings = example["openData"]
+
+        def check(**changes):
+            proposal = dict(approved, openData=settings | changes)
+            save(self.root / "approved.json", proposal)
+            integrated(self.root, H(proposal))
+
+        with self.assertRaisesRegex(ValueError, "QUALIFICATION_REQUIRED"):
+            check()
+        with self.assertRaisesRegex(visibility.Refused, "stableRowIds"):
+            check(switches=dict(settings["switches"], semantic=True))
+        with self.assertRaisesRegex(visibility.Refused, "udp"):
+            check(stableRowIds=True, switches=dict(settings["switches"], semantic=True, gateway=True))
+        with self.assertRaisesRegex(visibility.Refused, "ipaCode"):
+            check(ipaCode="")
+
     def test_integrated_refuses_a_wrong_visibility_combination(self):
         """The dossier stops before the approval, without anybody running another command."""
         self.export()

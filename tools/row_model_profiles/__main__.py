@@ -10,7 +10,7 @@ from .exchange import candidate, installation
 from .measurements import report
 from .vectors import DIRECTORY, PINS, verify
 from .profile import (PROFILE, control, csv_before_page, flyway, gateway, packaged,
-                      parameters, recovery, render, visibility)
+                      open_data, parameters, recovery, render, visibility)
 from .release import jump, plan, protected, rotation
 from .selection import catalog, project
 from .visibility import UDP, Refused, problems, refuse, sends
@@ -32,9 +32,10 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
 
     approved = read("approved")
     require(H(approved) == approval_hash, "APPROVAL_DRIFT")
+    settings = open_data(approved)
     fields(approved, "planHash profileHash a2 refs existing publicManifestHash edges created bound "
            "catalog candidateHash checksums observedAt selectionHash parametersHash visibilityHash "
-           "qualificationHash ownerPins")
+           "qualificationHash ownerPins" + (" openData" if settings else ""))
     actual = read("observed")
     fields(actual, "events order bindings switches gateway delta bundle parameters")
     require(approved["planHash"] == H(plan()) and approved["profileHash"] == H(load(PROFILE)),
@@ -95,7 +96,8 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     rotation(evidence["rotation"]["previous"], version, evidence["rotation"]["steps"])
     package = read("exchange-bundle")
     require(H(package) == evidence["packageHash"], "PACKAGING")
-    packaged(package, load(vectors / "row-model-exchange.json")["channels"])
+    packaged(package, load(vectors / "row-model-exchange.json")["channels"],
+             open_data_gateway=bool(settings) and settings["openData"]["switches"]["gateway"])
     receipts = read("receipts")
     installation(frozen, receipts, approved["ownerPins"], approved["observedAt"])
     for reader, module in (("UDP", "udp"), ("INGESTION_RUNTIME", "ingestion")):
@@ -109,7 +111,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors", "visibility"])
+    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors", "visibility", "open-data"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--approval-hash")
     parser.add_argument("--bundle", type=Path, help="Gateway bundle.json, with visibility on in UDP")
@@ -119,6 +121,11 @@ def main():
         if args.mode == "vectors":
             verify(args.path)
             print(f"{len(PINS)} H OK / SHAPE ONLY")
+        elif args.mode == "open-data":
+            installation = load(args.path)
+            fields(installation, "openData")
+            open_data(installation)
+            print("SETTINGS OK / NO APPLY")
         elif args.mode == "visibility":
             refuse(problems(load(args.path), load(args.bundle) if args.bundle else None))
             print("SETTINGS OK / NO APPLY")

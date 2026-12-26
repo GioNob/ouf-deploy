@@ -4,6 +4,7 @@ from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from . import Invalid
+from .schema import OPEN_DATA_ORDER, open_data_settings
 
 
 SPRING = {"udp": "OUF_UDP", "semantic": "OUF_SEM",
@@ -281,6 +282,7 @@ def project(profile, active, manifest, observed):
         raise Invalid("UNRESOLVED_REFERENCE", "$.modules.*.hostId")
     pki = _pki_by_host(profile)
     hosts = {}
+    open_data = open_data_settings(profile["openData"]) if "openData" in profile else None
     for host in profile["hosts"]:
         local = {k: m for k, m in active.items() if m["hostId"] == host}
         clients = {m["clientId"]: _client(profile, m) for m in local.values() if "clientId" in m}
@@ -301,6 +303,8 @@ def project(profile, active, manifest, observed):
             "modules": {}, "gateway": {}, "transport": {}, "release": {}, "restart": {},
             "pending": pending,
         }
+        if open_data and any(m["module"] in OPEN_DATA_ORDER for m in local.values()):
+            result["openData"] = open_data
         for key, mod in local.items():
             obs = observed[key]
             package = manifest["packages"].get(key)

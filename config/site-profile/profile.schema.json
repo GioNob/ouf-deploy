@@ -53,6 +53,7 @@
       "propertyNames": {"$ref": "#/$defs/mapKey"},
       "additionalProperties": {"$ref": "#/$defs/module"}
     },
+    "openData": {"$ref": "#/$defs/open-data"},
     "features": {"$ref": "#/$defs/features"},
     "release": {"$ref": "#/$defs/release"}
   },
@@ -462,6 +463,78 @@
       "if": {"required": ["secretRef"]},
       "then": {"properties": {"volumeId": false,"mode": {"const": "ro"}}},
       "else": {"required": ["volumeId"]}
+    },
+    "open-data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["publicOrigin", "path", "publisher", "ipaCode", "offices", "catalog", "license",
+                   "limits", "includeTerritorial", "stableRowIds", "switches"],
+      "properties": {
+        "publicOrigin": {"$ref": "#/$defs/openDataOrigin"},
+        "path": {"type": "string", "pattern": "^(/[A-Za-z0-9_-]+)+(?![\\s\\S])"},
+        "publisher": {"$ref": "#/$defs/text"},
+        "ipaCode": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
+        "offices": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "email"],
+            "properties": {
+              "name": {"$ref": "#/$defs/text"},
+              "email": {"type": "string", "pattern": "^[A-Za-z0-9_+-]+(?:\\.[A-Za-z0-9_+-]+)*@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+(?![\\s\\S])"}
+            }
+          }
+        },
+        "catalog": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["title", "description"],
+          "properties": {"title": {"$ref": "#/$defs/text"}, "description": {"$ref": "#/$defs/text"}}
+        },
+        "license": {"$ref": "#/$defs/https"},
+        "roots": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "person": {"$ref": "#/$defs/openDataRoots"},
+            "organization": {"$ref": "#/$defs/openDataRoots"},
+            "address": {"$ref": "#/$defs/openDataRoots"}
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["editionIntervalSeconds", "concurrentDownloads", "maxHeldPercent", "requestsPerMinute"],
+          "properties": {
+            "editionIntervalSeconds": {"type": "integer", "minimum": 1},
+            "concurrentDownloads": {"type": "integer", "minimum": 1},
+            "maxHeldPercent": {"type": "integer", "minimum": 0, "maximum": 100},
+            "requestsPerMinute": {"type": "integer", "minimum": 1}
+          }
+        },
+        "includeTerritorial": {"type": "boolean"},
+        "stableRowIds": {"type": "boolean"},
+        "switches": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["semantic", "udp", "gateway", "mcp", "onboarding"],
+          "properties": {
+            "semantic": {"type": "boolean"},
+            "udp": {"type": "boolean"},
+            "gateway": {"type": "boolean"},
+            "mcp": {"type": "boolean"},
+            "onboarding": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "openDataOrigin": {"allOf": [{"$ref": "#/$defs/https"}, {"$ref": "#/$defs/origin"}]},
+    "openDataRoots": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^https?://[^/\\s@?#]+/[^\\s]+(?![\\s\\S])"}
     },
     "features": {
       "type": "object",

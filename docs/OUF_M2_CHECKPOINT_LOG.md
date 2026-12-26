@@ -1794,3 +1794,10 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 26 dicembre 2026 · Task 565 · Open data
+
+Verificate le due impronte del contratto. Preparato il profilo spento.
+Confrontati i sei file della generazione sintetica senza sezione con la
+base 80952587. Provati il fascicolo e le letture anonime su server locale.
+Nessuna operazione sul sito.

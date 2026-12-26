@@ -9,7 +9,7 @@ from pathlib import Path
 from tools.analysis_mandate_deploy import profile as mandate
 from . import H, ROOT, channels, digest, fields, identifier, load, require
 from .selection import UNITS, instant
-from .visibility import OPTIONAL, SETTINGS, combination, exposed
+from .visibility import OPTIONAL, SETTINGS, Refused, combination, exposed
 
 PROFILE = ROOT / "profiles/row-model/profile.json"
 LEGACY = {
@@ -135,6 +135,17 @@ def parameters(values, catalog_pin, selection, checksums):
             "PUBLICATION_CHECKSUM")
 
 
+def open_data(installation):
+    """Optional open-data section shared with the private site profile."""
+    if "openData" not in installation:
+        return {}
+    from tools.site_profile.schema import Invalid, open_data_settings
+    try:
+        return {"openData": open_data_settings(installation["openData"])}
+    except Invalid as exc:
+        raise Refused(f"{exc.code}: {exc.field}") from None
+
+
 def visibility(effective, values):
     """The prepared settings as the modules would receive them. Switches outside the matrix stay off."""
     known = effective | values
@@ -249,8 +260,14 @@ def csv_before_page(rows, replicas, version, start_key):
         require(row["version"] == version and all(row[k] is True for k in row if k != "version"), "CSV_KEY")
 
 
-def packaged(bundle, channels):
+def packaged(bundle, channels, *, open_data_gateway=False):
     routes = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"]
     require(len(channels) >= 16, "CHANNELS")
     for row in channels[:16]:
         exposed(routes, row)
+    if open_data_gateway:
+        extra = [row for row in channels
+                 if "open-data" in row["uri"].split("/") or row["uri"].endswith("/families")]
+        require(len(extra) == 3, "OPEN_DATA_CHANNELS")
+        for row in extra:
+            exposed(routes, row)

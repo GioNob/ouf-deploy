@@ -1,0 +1,29 @@
+{
+  "openData": {
+    "publicOrigin": "https://catalog.invalid",
+    "path": "/opendata",
+    "publisher": "Editore di prova",
+    "ipaCode": "test_a",
+    "offices": {
+      "data": {"name": "Ufficio dati", "email": "dati@example.invalid"}
+    },
+    "catalog": {"title": "Catalogo di prova", "description": "Dati sintetici"},
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "roots": {},
+    "limits": {
+      "editionIntervalSeconds": 3600,
+      "concurrentDownloads": 16,
+      "maxHeldPercent": 20,
+      "requestsPerMinute": 60
+    },
+    "includeTerritorial": false,
+    "stableRowIds": false,
+    "switches": {
+      "semantic": false,
+      "udp": false,
+      "gateway": false,
+      "mcp": false,
+      "onboarding": false
+    }
+  }
+}

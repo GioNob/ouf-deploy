@@ -1,5 +1,8 @@
 # Stato corrente OUF
 
+26 dicembre 2026 · Task 565. [Open data](OUF_ROW_MODEL_PROFILES.md#open-data) preparati e spenti.
+Prove locali con dati sintetici. Nessuna modifica al sito.
+
 25 dicembre 2026 · Task 491. [Ripartenza automatica e memoria dei servizi](OUF_SERVICE_SELF_RECOVERY.md)
 disponibili nel codice e spente. La politica `on-failure` di Docker è stata
 provata e scartata. Aggiunto il programma che aggiorna la chiave pubblica

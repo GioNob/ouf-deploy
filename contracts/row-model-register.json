@@ -3,14 +3,14 @@
   "entries": [
     {
       "id": "deploy.row-model.profile",
-      "version": 3,
+      "version": 4,
       "owner": "ouf-deploy",
       "class": "configurazione",
-      "archive": "profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, impostazioni della visibilità dopo la pubblicazione con data minima dei permessi e fuso delle date in chat, matrice RowDraft e row-control, routes-file con i canali dello schema condiviso, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS.",
+      "archive": "Sezione privata openData del profilo di installazione, origine e percorso, editore e IPA, uffici, catalogo, licenza, radici risolte, parametri, scelta territoriale, identificativi stabili e interruttori. profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, impostazioni della visibilità dopo la pubblicazione con data minima dei permessi e fuso delle date in chat, matrice RowDraft e row-control, routes-file con i canali dello schema condiviso, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS.",
       "secrets": false,
       "capture": "Custode A2. Acquisire H di profilo, matrice estratta, riferimenti client e TLS separati O/Authorization per destinatario e tokenFile per scope. Nessun materiale risolto.",
       "restore": "Ripristinare per nodo il delta spento e i percorsi approvati. Dopo il ripristino di un database impostare la stessa data minima dei permessi in UDP e Onboarding prima dell'avvio. Confrontare prima di ogni avvio le due location UDP, le rotte e i legami IAM. Nessun grant implicito.",
-      "test": "Controllare la combinazione delle impostazioni di visibilità. Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
+      "test": "Controllare ordine open data, identificativi stabili e combinazione delle impostazioni di visibilità. Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
     },
     {
       "id": "deploy.row-model.selection",
@@ -47,14 +47,14 @@
     },
     {
       "id": "deploy.row-model.qualification",
-      "version": 2,
+      "version": 3,
       "owner": "ouf-deploy",
       "class": "piano e ricevute",
-      "archive": "Piano spento e riferimento Lab, sei vettori pubblici e pin, compreso lo schema delle rotte, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
+      "archive": "Piano spento e riferimento Lab, sette vettori pubblici e pin, compreso lo schema delle rotte, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
       "secrets": false,
       "capture": "Custode CI. Acquisire per revisione e digest con origine separata per ricevute I/U, immagini, prove di ritorno e misure. Escludere file privati dei driver, token e valori delle sessioni.",
       "restore": "Ricaricare per pin, verificare gli artefatti originali, invalidare prove temporali e riqualificare su banco isolato. Nessuna autorizzazione ereditata.",
-      "test": "Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
+      "test": "Verificare il catalogo e gli scarichi anonimi con tools.row_model_profiles.public. Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
     }
   ]
 }

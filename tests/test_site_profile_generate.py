@@ -68,6 +68,25 @@ class GenerationTests(unittest.TestCase):
         self.assertNotIn(MARKER, str(caught.exception))
         self.assertFalse(self.out.exists())
 
+    def test_open_data_private_configuration_only(self):
+        off = self.build()
+        example = Path(__file__).resolve().parents[1] / "profiles/row-model/open-data-settings.example.json"
+        settings = json.loads(example.read_bytes())["openData"]
+        self.profile["openData"] = settings
+        first = self.build()
+        settings.update(publicOrigin="https://second.invalid", ipaCode="test_b", publisher="Editore B")
+        second = self.build()
+        self.assertNotEqual(first["plan"]["configSha256"], second["plan"]["configSha256"])
+        for host, original in off["hosts"].items():
+            for batch in (first, second):
+                actual = dict(batch["hosts"][host])
+                actual.pop("openData", None)
+                self.assertEqual(c4_bytes(actual), c4_bytes(original))
+        self.assertEqual(second["hosts"]["core"]["openData"]["ipaCode"], "test_b")
+        self.assertEqual(len(first["hosts"]["core"]["openData"]["roots"]["address"]), 2)
+        del settings["offices"]["data"]["email"]
+        self.reject("MISSING_FIELD", field="$.openData.offices.*.email")
+
     def test_v1_preliminary_and_explicit_unknown(self):
         self.profile["modules"]["unused"] = {"module": "udp", "enabled": False}
         batch = self.build()

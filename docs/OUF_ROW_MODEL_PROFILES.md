@@ -1,5 +1,44 @@
 # Sprint 05 · 45 · Profili spenti e prova composta
 
+## Open data
+
+La sezione facoltativa `openData` di `ouf.site-profile.v1` segue lo
+[schema](../config/site-profile/profile.schema.json). Copiare la sezione
+dell'[esempio sintetico](../profiles/row-model/open-data-settings.example.json)
+nel profilo privato. Usare l'origine HTTPS senza percorso, un prefisso senza
+barra finale e solo caselle funzionali degli uffici. Ogni elenco in `roots`
+sostituisce la corrispondente [famiglia di serie](../profiles/row-model/open-data-roots.json).
+La generazione preliminare include la sezione risolta nelle proiezioni degli
+host interessati. Immagini e pacchetti di trasporto restano identici.
+Senza sezione la generazione conserva anche i byte del piano precedente.
+
+Nel fascicolo riportare la sezione risolta in `approved.openData`, coperta
+dall'impronta di approvazione. Impostare `stableRowIds` a `true` solo dopo
+la verifica degli identificativi stabili delle righe CSV (514, fetta 2).
+Gli interruttori descrivono il passo previsto. Si accendono nell'ordine
+Semantic, UDP, Gateway, MCP, Onboarding. Dal passo Gateway il confronto
+del bundle verifica i due POST privati open data e la lettura delle famiglie.
+Spegnendo Onboarding si fermano le nuove regole. Spegnendo UDP o Gateway
+si sospendono gli scarichi. Alla ripresa verificare le approvazioni in vigore.
+
+### Strumenti di controllo
+
+| Comando | Uso |
+|---|---|
+| `& $python -B -m tools.row_model_profiles open-data profiles/row-model/open-data-settings.example.json` | Controlla il frammento di configurazione. Il rifiuto indica il campo interessato. |
+| `& $python -B -m tools.row_model_profiles.public --base "$Base" --file "$Tabella=$Impronta" --draft "$Bozza" --removed "$Tolta"` | Lettura HTTPS anonima dopo l'accensione. Usare come base l'origine e il prefisso. |
+
+Ripetere `--file` per ogni tabella attiva a catalogo, con il nome pubblico
+e lo SHA-256 approvato del CSV in formato `sha256:…`. Usare
+`--outside-catalog` con lo stesso formato per una tabella territoriale
+esclusa. Il controllo confronta i dataset e le distribuzioni del catalogo
+RDF/XML, i dati dell'editore, l'identificativo IPA, il collegamento al CSV,
+l'impronta dei byte, ETag e la risposta parziale al primo byte. Per la bozza
+richiede 404 e per il file tolto 410 con scheda mantenuta.
+`--timeout` è espresso in secondi. Per DCAT-AP 3.0.1 usare
+`--shacl "$FormeLocali"` con le forme Turtle e le librerie locali
+`rdflib` e `pyshacl`. L'esito distingue il controllo SHACL richiesto.
+
 ## Perimetro e riproduzione
 
 Preparazione offline per sei moduli e V. Nessun ingresso nell'esecutore, nessun invio al sito. Il [profilo](../profiles/row-model/profile.json) elenca proprietà esatte, sorgenti e riferimenti per installazione. Il [piano](../releases/row-model-plan.json) è chiuso con `apply=false` e `rollbackCompatible=false`. Il [registro D-065](../contracts/row-model-register.json) usa il formato del registro di configurazione. Il profilo host operativo rimane invariato.

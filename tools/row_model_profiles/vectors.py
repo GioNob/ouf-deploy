@@ -11,7 +11,8 @@ DIRECTORY = ROOT / "profiles/row-model"
 PINS = {
     "withdrawals": "sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
     "lot-control": "sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "sha256:a6cb7c40fe1d77c56193b28c24d512b48303195e94cc7ddd6135a226d8efa678",
+    "row-model-exchange": "sha256:53704edf5e6cbcfb128292c97d190319b1eadd2c8e6f1235bc69a3bc7f0eb44a",
+    "open-data": "sha256:45869aeb15c8f0a10316111693a0c29bc137b66d836653664f00ef9f2c9ecde3",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
     "visibility": "sha256:8dab22411314e924ef3422b085ee0c389a59b624fcb8c688e6c6c087d240325a",
     "row-control-routes.schema": "sha256:f1eb51ba6b8306b56e92780b6274a848b050bd2e7090a57fd827950b6fd9a2b8",
@@ -31,7 +32,8 @@ def verify(folder=DIRECTORY):
     require({k: H(v) for k, v in data.items()} == PINS, "VECTOR_DRIFT")
     g, archive = data["row-model-exchange"], data["ths-api"]
     require(g["crossChecks"] == dict(withdrawals=PINS["withdrawals"], lotControl=PINS["lot-control"],
-                                     thsApi=PINS["ths-api"], visibility=PINS["visibility"]), "CROSS_CHECKS")
+                                     thsApi=PINS["ths-api"], visibility=PINS["visibility"],
+                                     openData=PINS["open-data"]), "CROSS_CHECKS")
     for source in (TEMPLATE, "source"):
         catalogue(source, folder)
     pins = g["preflight"]

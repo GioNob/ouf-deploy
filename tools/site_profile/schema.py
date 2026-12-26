@@ -223,9 +223,32 @@ def _check(value, rule, field):
         _check(value, child, field)
 
 
+OPEN_DATA_ORDER = ("semantic", "udp", "gateway", "mcp", "onboarding")
+
+
+def open_data_settings(value):
+    """Resolve the installation defaults and check a planned prefix of the activation."""
+    _check(value, SCHEMA["properties"]["openData"], "$.openData")
+    switches = value["switches"]
+    if any(switches.values()) and not value["stableRowIds"]:
+        raise Invalid("STABLE_ROW_IDS_REQUIRED", "$.openData.stableRowIds")
+    for previous, current in zip(OPEN_DATA_ORDER, OPEN_DATA_ORDER[1:]):
+        if switches[current] and not switches[previous]:
+            raise Invalid("OPEN_DATA_ORDER", "$.openData.switches." + previous)
+    path = _SCHEMA_FILE.parents[2] / "profiles/row-model/open-data-roots.json"
+    roots = json.loads(path.read_bytes()) | value.get("roots", {})
+    for name in ("person", "organization", "address"):
+        _check(roots.get(name), SCHEMA["$defs"]["openDataRoots"], "$.openData.roots." + name)
+    if len(set().union(*roots.values())) > 32:
+        raise Invalid("TOO_MANY_ROOTS", "$.openData.roots")
+    return dict(value, roots=roots)
+
+
 def validate(profile):
     """Validate an in-memory object. Use loads/read_profile at the JSON boundary."""
     _check(profile, SCHEMA, "$")
+    if "openData" in profile:
+        open_data_settings(profile["openData"])
     seen = set()
     for key in ("installerKeyRef", "attestorKeyRef", "installerPublicKeyRef", "attestorPublicKeyRef"):
         reference = profile["pki"][key]
