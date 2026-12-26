@@ -1237,10 +1237,13 @@ class ConfigDeltaTest(unittest.TestCase):
         self.rt.mounted = {(fixture.NEW, self.bind["target"]): self.source_bytes}
         # The Engine and host are synthetic. Exercise the common path/policy grammar
         # and content pin while substituting the POSIX root-owned file reader.
-        def fixture_file(entry, roots, *, profile):
+        def fixture_file(entry, roots, *, profile, settings=None):
             mount = frame_spec.bind_shape(entry, roots, profile)
             if entry["sha256"] != hashlib.sha256(self.source_bytes).hexdigest():
                 raise frame_spec.SpecHeld("BIND_DIGEST_CHANGED")
+            if settings is not None:
+                from tools.module_release.dossier import properties
+                settings.extend(properties(self.source_bytes.decode("latin1").splitlines()))
             return mount, {}
         self.enterContext(patch.object(frame_spec, "bind_facts", side_effect=fixture_file))
 

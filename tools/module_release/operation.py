@@ -40,7 +40,10 @@ def ready(rt, doc, contract):
 
 
 def observe(p, rt, previous_release=None):
-    validate(p)
+    spec = validate(p)
+    if spec:
+        from . import dossier
+        dossier.verify(spec, require)
     require(p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
     binding = p["migration"].get("flyway", {})
     defaults = {}
@@ -58,7 +61,8 @@ def observe(p, rt, previous_release=None):
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")
     coordinates = MCP_CI_COORDINATES if p["ci"].get("publisherFormat") == "acquisition-mcp" else CI_COORDINATES
-    create_request = reviewed.request(p, old, defaults) if reviewed.enabled(p) else request(
+    review = {}
+    create_request = reviewed.request(p, old, defaults, review=review) if reviewed.enabled(p) else request(
         old, p["ci"]["imageId"], provenance_labels(p), candidate=p.get("candidate"), image_defaults=defaults)
     if "effectiveDatasource" in binding:
         prospective = {key: create_request.get(key) for key in ("Entrypoint", "Cmd", "Env")}
@@ -101,7 +105,7 @@ def observe(p, rt, previous_release=None):
         jar = PurePosixPath("/app", jar_name(p["gate"]["command"]))
         require(not any(jar.is_relative_to(m["Destination"]) for m in old["Mounts"]), "FLYWAY_JAR_SHADOWED")
         body["flywayBaseline"] = flyway.baseline(flyway.observe(rt, old, predecessor=True))
-    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+    return reviewed.bind_plan(p, body, old, review) if reviewed.enabled(p) else (body, old)
 
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
@@ -639,7 +643,7 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
 
 
 def rollback(p, rt, old, root, result, exc):
-    validate_profile_options(p)
+    validate_profile_options(p, forward=False)
     if reviewed.enabled(p):
         return reviewed.rollback(p, rt, old, root, result, exc)
     return _rollback(p, rt, old, root, result, exc)

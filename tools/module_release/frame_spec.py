@@ -81,7 +81,7 @@ def bind_shape(entry, roots, profile):
     return bind_mount(entry, source, target)
 
 
-def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
+def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=(), settings=None):
     mount = bind_shape(entry, roots, profile)
     check(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"), "BIND_CUSTODY_UNPROVEN")
     parts = path(entry["source"]).parts[1:]
@@ -112,12 +112,19 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
             while chunk := os.read(fd, 1 << 20):
                 value.update(chunk)
             facts["sha256"] = value.hexdigest()
-            check(facts["sha256"] == entry["sha256"] and info.st_ctime_ns == os.fstat(fd).st_ctime_ns,
-                  "BIND_DIGEST_CHANGED")
+            check(facts["sha256"] == entry["sha256"], "BIND_DIGEST_CHANGED")
+            if settings is not None:
+                # Read properties on the descriptor already in custody. The filename
+                # need not have an extension. Never put these values in install facts.
+                from .dossier import properties
+                os.lseek(fd, 0, os.SEEK_SET)
+                with os.fdopen(fd, "r", encoding="latin1", closefd=False) as stream:
+                    settings.extend(properties(stream))
+            check(info.st_ctime_ns == os.fstat(fd).st_ctime_ns, "BIND_DIGEST_CHANGED")
     return mount, facts
 
 
-def validate_bind(entry, roots, *, profile=None) -> dict:
+def validate_bind(entry, roots, *, profile=None, settings=None) -> dict:
     """Pass policy bindRoots and profile= with journal, inbox and dockerSocket.
 
     The two-argument form also accepts a policy dict containing those paths
@@ -127,7 +134,9 @@ def validate_bind(entry, roots, *, profile=None) -> dict:
     if profile is None and isinstance(roots, dict):
         profile, roots = roots, roots.get("bindRoots")
     try:
-        return bind_facts(entry, roots, profile=profile)[0]
+        if settings is None:
+            return bind_facts(entry, roots, profile=profile)[0]
+        return bind_facts(entry, roots, profile=profile, settings=settings)[0]
     except OSError:
         raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
 

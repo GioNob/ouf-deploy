@@ -18,12 +18,12 @@ def projected(p, old):
     return resilience.project(p, expected_after(old, p["configDelta"]) if "configDelta" in p else old)
 
 
-def request(p, old, defaults):
+def request(p, old, defaults, *, review=None):
     labels = frame.provenance_labels(p)
     require(OWNER_LABEL not in labels, "INVALID_PROVENANCE_LABELS")
     labels[OWNER_LABEL] = "0" * 64
     if "configDelta" in p:
-        delta = validate_delta(p["configDelta"], p, p["module"], predecessor_mounts=old["Mounts"])
+        delta = validate_delta(p["configDelta"], p, p["module"], predecessor_mounts=old["Mounts"], review=review)
         require(not (p.get("candidate", {}).get("enableFlyway") and
                      any(row["name"] == "SPRING_FLYWAY_ENABLED" for row in delta.get("env", []))), "AMBIGUOUS_ENV")
     after = projected(p, old)
@@ -44,20 +44,46 @@ def stamp_request(req, root):
     return req
 
 
-def review_lines(p):
-    return approval_lines(p["configDelta"], p.get("showValues", ())) + resilience.lines(p)
+def review_lines(p, plan):
+    lines = approval_lines(p["configDelta"], p.get("showValues", ())) + resilience.lines(p)
+    if "dossierApprovalHash" in plan:
+        lines.insert(0, f"Fascicolo {plan['dossierApprovalHash']} passo {plan['dossierStep']}")
+    return lines
 
 
-def bind_plan(p, body, old):
+def bind_plan(p, body, old, review):
     body.update(resilience.review(p), createPlanLabel=OWNER_LABEL)
     if "configDelta" in p:
+        body.update(review)
+        if review:
+            body["dossierSha256"] = op.public_output.binding("dossier", p["dossier"])
         body.update(configDeltaSha256=op.public_output.binding("configDelta", p["configDelta"]),
-                    approvalLines=review_lines(p))
+                    approvalLines=review_lines(p, body))
     # Re-planning after an interruption before stop may observe exactly the same generation.
     directory = Path(p["journal"])
     while (directory / digest(body) / "return-receipt.json").is_file():
         body["previousReturn"] = digest(body)
     return body, old
+
+
+def delta_receipt(plan):
+    return {k: plan[k] for k in ("configDeltaSha256", "dossierApprovalHash", "dossierStep") if k in plan}
+
+
+def verify_forward(p, root):
+    """Recheck the approval at a later forward edge, including a resumed one."""
+    if "configDelta" not in p:
+        return
+    from . import dossier
+    settings = list(dossier.environment(p["configDelta"]))
+    check_binds(p, settings=settings)
+    spec = dossier.admit(p, settings, require)
+    if spec:
+        plan = op.read(root, "plan.json")
+        require(digest(plan) == root.name, "PLAN_CHANGED")
+        op.public_output.use_plan(plan)
+        require(plan.get("dossierSha256") == op.public_output.binding("dossier", spec), "DOSSIER_MISMATCH")
+        dossier.verify(spec, require)
 
 
 def lock_path(p):
@@ -121,8 +147,7 @@ def apply(p, stamp, runtime, previous, defer):
         acquire(lock, stamp, body)
         root.mkdir(mode=0o700)
         op.sync_dir(root.parent)
-        if "configDeltaSha256" in body:
-            result["configDeltaSha256"] = body["configDeltaSha256"]
+        result.update(delta_receipt(body))
         try:
             op.execute(p, rt, body, old, root, result, defer)
         except Exception as exc:
@@ -343,10 +368,10 @@ def return_state(p, rt, old, root, plan, receipt=None):
     return successor
 
 
-def check_binds(p, rt=None, doc=None):
+def check_binds(p, rt=None, doc=None, *, settings=None):
     from .frame_spec import validate_bind
     for bind in p.get("configDelta", {}).get("binds", ()):
-        validate_bind(bind, p)
+        validate_bind(bind, p, settings=settings)
         if doc is not None:
             rt.verify_mounted_bind(doc, bind)
 
@@ -359,6 +384,7 @@ def release_gate(check, p, rt, old, cid, restoring):
 
 
 def claim_signal(p, rt, checked, root, name, claim):
+    verify_forward(p, root)
     op.record(root, name, claim)
     if p["configDelta"].get("binds"):
         check_binds(p, rt, checked())
@@ -504,7 +530,7 @@ def restored(p, rt, old, cid, root, plan):
     require(status, "PREDECESSOR_READINESS_NOT_UP")
     return {"status": "ROLLED_BACK", "planSha256": root.name, "restoredCid": old["Id"],
             "predecessorReadiness": "UP", "predecessorReadyHttp": status,
-            **({"configDeltaSha256": plan["configDeltaSha256"]} if "configDelta" in p else {})}
+            **delta_receipt(plan)}
 
 
 def confirm_return(root, cid, stamp):
@@ -522,7 +548,7 @@ def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, publi
     root = lock.parent / stamp
     result = {"planSha256": stamp, "status": "HELD"}
     try:
-        op.validate_profile_options(p)
+        op.validate_profile_options(p, forward=False)
         if lock.exists():
             owner(lock, stamp)
         if (root / "plan.json").exists():
@@ -660,6 +686,7 @@ def forward_stage(p, root, stamp):
     if enabled(p):
         forward_open(root)
         owner(lock_path(p), stamp)
+        verify_forward(p, root)
     return op.read(root, "migration-plan.json")
 
 
@@ -709,8 +736,7 @@ def resume(p, rt, stamp):
         unlock(lock_path(p), stamp)
         return receipt
     result = {"operation": "module-release", "planSha256": stamp, "status": "HELD", "predecessorCid": old["Id"]}
-    if "configDelta" in p:
-        result["configDeltaSha256"] = plan["configDeltaSha256"]
+    result.update(delta_receipt(plan))
     if cid:
         result["successorCid"] = cid
     if (not receipt and cid and (root / "migration-plan.json").is_file() and rt.inspect(cid)["State"]["Running"]
@@ -725,6 +751,7 @@ def resume(p, rt, stamp):
             and not (root / "rollback-intent.json").exists()):
         op.retained(p, rt, old)
         try:
+            verify_forward(p, root)
             op.finish_apply(p, rt, plan, old, cid, root, result, True)
         except Exception as exc:
             rollback(p, rt, old, root, result, exc)
@@ -761,7 +788,8 @@ def recovery_review(p, root, body, proposal, old):
     if "configDelta" in p:
         delta = p["configDelta"]
         require(op.public_output.binding("configDelta", delta) == body["configDeltaSha256"], "RECOVERY_PROFILE_CHANGED")
-        proposal["approvalLines"] = review_lines(p)
+        proposal.update({k: body[k] for k in ("dossierApprovalHash", "dossierStep") if k in body})
+        proposal["approvalLines"] = review_lines(p, body)
     for claim in root.glob("restore-after-*/*.json"):
         name = claim.relative_to(root).as_posix()
         proposal["journal"][name] = op.public_output.journal_binding(name, op.read(claim.parent, claim.name))

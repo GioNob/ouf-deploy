@@ -308,7 +308,8 @@ class ModuleInstall(_ModuleInstall):
 class ModuleRelease(_ModuleRelease):
     def __init__(self, cfg, root, req):
         if isinstance(req, dict):
-            validate_module_profiles(req.get("module"), cfg, release=True, check=need)
+            validate_module_profiles(req.get("module"), cfg, release=True, check=need,
+                                     forward=req.get("phase") in ("plan", "apply", "migrate"))
         super().__init__(cfg, root, req)
         self.key_path = cfg.get("fingerprintKeyFile")
         if operation.reviewed.enabled(self.profile):

@@ -34,7 +34,7 @@ def library_sources():
     for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
         yield name, f"tools/privileged_executor/{name}"
     release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints resilience supervised_gate")
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta dossier reviewed public_output fingerprints resilience supervised_gate")
     for module in release_modules.split():
         name = f"module_release/{module}.py"
         yield name, f"tools/{name}"
@@ -291,13 +291,16 @@ def inspect(profile, *, initial=False):
         with tempfile.TemporaryDirectory() as tmp:
             grammar = Path(tmp) / "a2_install_validation"
             grammar.mkdir()
-            for unit in ("__init__", "contract", "frame_spec", "install_contract", "profile_options"):
+            for unit in ("__init__", "contract", "frame_spec", "install_contract", "profile_options", "dossier"):
                 (grammar / (unit + ".py")).write_bytes(files[package / (unit + ".py")][0])
             sys.path.insert(0, tmp)
             try:
                 from a2_install_validation import install_contract, profile_options
                 for module_profile in cfg["modules"].values():
-                    if "configDelta" in module_profile: profile_options.validate_profile_options(module_profile, check=check)
+                    if "configDelta" in module_profile:
+                        spec = profile_options.validate_profile_options(module_profile, check=check, installed=True)
+                        if spec:
+                            book_file(spec["receipt"], "DOSSIER_RECEIPT")
                     if "install" in module_profile: install_contract.validate(module_profile)
             finally:
                 sys.path.remove(tmp)

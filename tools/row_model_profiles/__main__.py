@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import zipfile
 
-from . import H, fields, load, require
+from . import H, canonical, fields, load, require
 from .exchange import candidate, installation
 from .measurements import report
 from .vectors import DIRECTORY, PINS, verify
@@ -35,7 +35,8 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     planned_open_data = open_data(approved)
     fields(approved, "planHash profileHash a2 refs existing publicManifestHash edges created bound "
            "catalog candidateHash checksums observedAt selectionHash parametersHash visibilityHash "
-           "qualificationHash ownerPins" + (" openData" if planned_open_data else ""))
+           "qualificationHash ownerPins" + (" openData" if planned_open_data else "")
+           + (" releaseStep" if "releaseStep" in approved else ""))
     actual = read("observed")
     fields(actual, "events order bindings switches gateway delta bundle parameters")
     require(approved["planHash"] == H(plan()) and approved["profileHash"] == H(load(PROFILE)),
@@ -107,6 +108,37 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     require(actual["order"] == order and set(order) == approved["edges"].keys(), "ORDER")
     for module in order:
         jump(module, approved["edges"][module], read(module + "-ci"))
+    if "releaseStep" in approved:
+        return release_receipt(approved["releaseStep"], order, approval_hash, actual["parameters"] | planned,
+                               planned_open_data.get("openData"))
+
+
+def release_receipt(step, order, approval, settings, open_data):
+    """Project only values covered by the completed checks, without reopening input files."""
+    from tools.module_release import dossier
+    from .selection import instant
+
+    fields(step, "module step expiresAt")
+    module = step["module"]
+    edge = "onboarding-authorization" if module == "onboarding" else module
+    require(type(step["step"]) is int and edge in order and step["step"] == order.index(edge) + 1,
+            "RELEASE_STEP")
+    instant(step["expiresAt"])
+    expected = {k: v for k, v in settings.items() if dossier.owner(k) == module}
+    if open_data:
+        from tools.site_profile.projections import _open_data_projection
+
+        def project(name, value):
+            if isinstance(value, dict):
+                for child, item in value.items():
+                    project(name + "." + child, item)
+            elif dossier.owner(name) == module:
+                expected[name] = str(value).lower() if type(value) is bool else str(value)
+
+        for name, value in _open_data_projection(open_data)["bindings"].items():
+            project(name, value)
+    require(module in dossier.PARAMETERS and expected, "RELEASE_MODULE")
+    return dict(step, schema=dossier.SCHEMA, approvalHash=approval, expected=expected)
 
 
 def main():
@@ -114,9 +146,12 @@ def main():
     parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors", "visibility", "open-data"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--approval-hash")
+    parser.add_argument("--receipt", type=Path, help="New private file for the approved release step")
     parser.add_argument("--bundle", type=Path, help="Gateway bundle.json, with visibility on in UDP")
     parser.add_argument("--vectors", type=Path, default=DIRECTORY)
     args = parser.parse_args()
+    if args.receipt and args.mode != "integrated":
+        parser.error("--receipt requires integrated")
     try:
         if args.mode == "vectors":
             verify(args.path)
@@ -135,7 +170,12 @@ def main():
             reference(args.path)
             print("51 H OK")
         else:
-            integrated(args.path, args.approval_hash, args.vectors)
+            receipt = integrated(args.path, args.approval_hash, args.vectors)
+            if args.receipt:
+                import os
+                require(receipt, "RELEASE_STEP")
+                with open(args.receipt, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+                    stream.write(canonical(receipt))
             print("OFFLINE MATCH / NO APPLY")
     except Refused as exc:
         raise SystemExit("\n".join("HELD / " + line for line in exc.args)) from None

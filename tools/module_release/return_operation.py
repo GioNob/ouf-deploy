@@ -180,7 +180,7 @@ _run = run
 
 
 def run(profile, stamp, runtime=None, *, recover=False):
-    validate_profile_options(profile)
+    validate_profile_options(profile, forward=False)
     from . import reviewed
     if reviewed.enabled(profile):
         return reviewed.return_run(profile, stamp, runtime)
