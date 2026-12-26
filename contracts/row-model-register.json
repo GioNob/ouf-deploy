@@ -50,7 +50,7 @@
       "version": 2,
       "owner": "ouf-deploy",
       "class": "piano e ricevute",
-      "archive": "Piano spento e riferimento Lab, quattro vettori pubblici e pin, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
+      "archive": "Piano spento e riferimento Lab, cinque vettori pubblici e pin, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
       "secrets": false,
       "capture": "Custode CI. Acquisire per revisione e digest con origine separata per ricevute I/U, immagini, prove di ritorno e misure. Escludere file privati dei driver, token e valori delle sessioni.",
       "restore": "Ricaricare per pin, verificare gli artefatti originali, invalidare prove temporali e riqualificare su banco isolato. Nessuna autorizzazione ereditata.",

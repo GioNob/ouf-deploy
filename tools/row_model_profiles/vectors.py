@@ -1,4 +1,4 @@
-"""Decision 40. Only the four independently pinned public examples."""
+"""Decision 40. Only the five independently pinned public examples."""
 import base64
 import hashlib
 
@@ -10,8 +10,9 @@ DIRECTORY = ROOT / "profiles/row-model"
 PINS = {
     "withdrawals": "sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
     "lot-control": "sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "sha256:f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+    "row-model-exchange": "sha256:a6cb7c40fe1d77c56193b28c24d512b48303195e94cc7ddd6135a226d8efa678",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
+    "visibility": "sha256:8dab22411314e924ef3422b085ee0c389a59b624fcb8c688e6c6c087d240325a",
 }
 # Independent pins from 32, contracts/row-qualification/pins.json
 UNITS_HASH = "sha256:72582ed8c8e44c943dfe689e9de75963e08672b21061c1e9df1e673226139a89"
@@ -28,7 +29,7 @@ def verify(folder=DIRECTORY):
     require({k: H(v) for k, v in data.items()} == PINS, "VECTOR_DRIFT")
     g, archive = data["row-model-exchange"], data["ths-api"]
     require(g["crossChecks"] == dict(withdrawals=PINS["withdrawals"], lotControl=PINS["lot-control"],
-                                     thsApi=PINS["ths-api"]), "CROSS_CHECKS")
+                                     thsApi=PINS["ths-api"], visibility=PINS["visibility"]), "CROSS_CHECKS")
     pins = g["preflight"]
     check = preflight(archive)
     model = check["evidence"]["model"]

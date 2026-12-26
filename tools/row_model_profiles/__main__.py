@@ -8,7 +8,7 @@ import zipfile
 from . import H, fields, load, require
 from .exchange import candidate, installation
 from .measurements import report
-from .vectors import DIRECTORY, verify
+from .vectors import DIRECTORY, PINS, verify
 from .profile import (PROFILE, control, csv_before_page, flyway, gateway, packaged,
                       parameters, recovery, render)
 from .release import jump, plan, protected, rotation
@@ -110,7 +110,7 @@ def main():
     try:
         if args.mode == "vectors":
             verify(args.path)
-            print("4 H OK / SHAPE ONLY")
+            print(f"{len(PINS)} H OK / SHAPE ONLY")
         elif args.mode == "load":
             print(json.dumps(report(load(args.path))))
         elif args.mode == "reference":
