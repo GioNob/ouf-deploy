@@ -5,6 +5,7 @@ on:
     paths:
       - 'tools/row_model_profiles/**'
       - 'tools/analysis_mandate_deploy/**'
+      - 'tools/module_release/dossier.py'
       - 'profiles/row-model/**'
       - 'tools/site_profile/**'
       - 'config/site-profile/**'

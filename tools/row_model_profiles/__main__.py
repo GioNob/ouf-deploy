@@ -137,7 +137,7 @@ def release_receipt(step, order, approval, settings, open_data):
 
         for name, value in _open_data_projection(open_data)["bindings"].items():
             project(name, value)
-    require(module in dossier.PARAMETERS and expected, "RELEASE_MODULE")
+    require(module in dossier.NAMES and expected, "RELEASE_MODULE")
     return dict(step, schema=dossier.SCHEMA, approvalHash=approval, expected=expected)
 
 

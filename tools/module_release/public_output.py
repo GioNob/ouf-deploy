@@ -47,8 +47,6 @@ def private_frame(doc):
 
 
 def begin(profile, old, defaults):
-    if "dossier" in profile:
-        profile = {k: v for k, v in profile.items() if k != "dossier"}
     _context.get()["private"] = private_profile(profile) or private_frame(old) or private_config(defaults)
 
 
@@ -84,10 +82,8 @@ def fingerprint(name, value):
 
 
 def binding(name, value):
-    if name == "profile" and ("fingerprintKeyFile" in value or "dossier" in value):
-        # Forward authority is bound separately in the plan. Recovery of the
-        # predecessor must still authenticate the entire operational profile.
-        value = {k: v for k, v in value.items() if k not in ("fingerprintKeyFile", "dossier")}
+    if name == "profile" and "fingerprintKeyFile" in value:
+        value = {k: v for k, v in value.items() if k != "fingerprintKeyFile"}
     return fingerprint(name, value) if run_fields() else digest(value)
 
 

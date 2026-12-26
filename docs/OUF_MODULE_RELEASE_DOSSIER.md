@@ -21,38 +21,48 @@ Scheda di rilascio separata, da completare prima dell'accensione. Stato del
    fascicoli privi di `releaseStep`.
 3. Consegnare il file nella stessa custodia degli altri file approvati
    di A2, con proprietario root, permessi 0600 e antenati protetti.
-   Nel profilo privato del modulo copiare dalla ricevuta `approvalHash`,
-   `module`, `step` e l'intero oggetto `expected` sotto `dossier`. Aggiungere
-   `dossier.receipt` con `path` assoluto e `sha256` dei byte del file
-   (64 cifre esadecimali minuscole). Conservare il file fuori dai bind,
-   dall'inbox e dai journal. La fiducia nella provenienza dipende dalla
-   consegna controllata e dal profilo installato. Nessuna nuova chiave,
-   firma o approvazione per le verifiche di sola lettura.
+   Nel profilo privato del modulo aggiungere soltanto
+   `"dossier": {"path": "<percorso assoluto>", "sha256": "<impronta dei byte>"}`.
+   Modulo, passo, scadenza e valori si leggono dalla ricevuta. La ricevuta
+   non è firmata: la fiducia dipende da chi consegna il file come root e
+   dal profilo installato. Nessuna nuova chiave o approvazione.
 
 ## Controlli ed esiti
 
-Il [catalogo comune](../tools/module_release/dossier.py) riconosce le 16 voci
-di visibilità, i client e i parametri open data delle proiezioni. Confronta
-le grafie equivalenti nelle variabili, nelle proprietà Java dei nuovi bind
-in sola lettura e in `SPRING_APPLICATION_JSON`. Il lettore dei bind usa lo
-stesso descrittore del controllo di custodia e impronta, anche senza estensione.
-Ogni valore sensibile modificato deve coincidere con il valore previsto.
-Il controllo riguarda il delta e le prove approvate. Lo stato corrente delle
-altre repliche richiede le osservazioni operative previste dal piano.
+Il controllo sta in un punto solo, la composizione del piano, che `plan` e
+`apply` eseguono in sola lettura prima di toccare un contenitore. Il
+[catalogo comune](../tools/module_release/dossier.py) riconosce le voci di
+visibilità, i client e i parametri open data. Le cerca nelle variabili, con
+le grafie equivalenti di Spring, dentro il valore di altre variabili
+(`SPRING_APPLICATION_JSON`, opzioni `-D`) e nei file aggiunti in sola lettura:
+proprietà Java, YAML, JSON, file di opzioni e nomi di un `configtree`.
 
-In avanzamento A2 confronta la ricevuta privata con il profilo e verifica la
-scadenza, anche per ripresa e migrazione. L'approvazione del piano mostra
-`dossierApprovalHash` e `dossierStep`. Le ricevute del rilascio li conservano.
-I valori e i percorsi restano privati. Un esito `DOSSIER_*` richiede di
-riconciliare passo, profilo e file prima di avanzare.
+| Esito | Significato |
+|---|---|
+| `DOSSIER_REQUIRED` | Il delta tocca una voce sensibile e il profilo non indica la ricevuta |
+| `DOSSIER_RECEIPT` | Ricevuta assente, alterata, non custodita o illeggibile |
+| `DOSSIER_MODULE`, `DOSSIER_EXPIRED` | Ricevuta di un altro modulo o scaduta |
+| `DOSSIER_VALUE` | Valore diverso da quello approvato, oppure rimozione di una voce sensibile |
 
-**Emergenza.** Impostare esplicitamente a `false` gli interruttori da spegnere.
+L'approvazione mostra la riga `Fascicolo sha256:… passo N`. Piano e ricevute
+conservano `dossierApprovalHash` e `dossierStep`. Se la ricevuta o il suo
+riferimento cambiano fra revisione ed esecuzione, `apply` si ferma. Dopo
+l'avvio di `apply` la ricevuta non serve più: una scadenza a metà non lascia
+il servizio fermo al cancello.
+
+**Limiti.** Il controllo riguarda le voci presenti nel delta. Lo stato degli
+altri moduli richiede le osservazioni previste dal piano. Non segue i file già
+montati prima del delta, né una mappa YAML compatta `{…}`, che viene rifiutata.
+`module-install` crea un contenitore nuovo e non passa da qui.
+
+**Emergenza.** Impostare esplicitamente a `false` gli interruttori da spegnere,
+nello stesso posto in cui sono accesi. Il valore è `false` minuscolo, senza spazi.
 Tutte le modifiche sensibili del delta devono essere spegnimenti. Rimozioni,
 date e client richiedono il fascicolo. Restano le verifiche ordinarie,
-compreso il confronto col valore precedente. Per il ritorno usare il piano
-originale e la procedura di rollback A2. Anche senza file o con `dossier`
-illeggibile, restano vincolati profilo operativo, delta, identità, journal,
-compatibilità della migrazione e readiness del predecessore.
+compreso il confronto col valore precedente. Il ritorno al predecessore usa il
+piano originale e non legge mai la ricevuta. **Non modificare il profilo prima
+del ritorno**, nemmeno la voce `dossier`: la sua impronta deve coincidere con
+quella del piano, come per ogni altro rilascio.
 
 ## Reinstallazione e rientro
 
@@ -63,7 +73,8 @@ compatibilità della migrazione e readiness del predecessore.
    Preparare i file dei passi richiesti e il profilo privato. Verificare
    il piano di installazione con `scripts/install-ouf-a2.py`.
 3. Reinstallare l'intera consegna A2 con la procedura di promozione esistente,
-   incluse le librerie `module_release`, `module_operation` e `store`.
+   inclusa la libreria `module_release`. Cambiano solo `dossier.py`, nuovo,
+   e `reviewed.py`.
    Verificare inventario, import isolato e piano ordinario prima dei passi
    sensibili. Nessuna accensione è inclusa nella reinstallazione.
 4. In caso di difetto sospendere gli avanzamenti. Un errore del controllo
@@ -73,3 +84,5 @@ compatibilità della migrazione e readiness del predecessore.
    Per ripristinare A2 ripromuovere insieme revisione e profilo precedenti
    con un nuovo piano, preservando lo stato privato. Verificare il piano
    ordinario e mantenere sospesi i cambi sensibili fino alla correzione.
+   L'esecutore precedente può far rientrare un rilascio avviato da quello nuovo,
+   e viceversa, se il profilo del modulo resta identico, voce `dossier` compresa.

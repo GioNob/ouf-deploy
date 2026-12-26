@@ -161,7 +161,7 @@ _residual = residual
 
 
 def residual(p, rt):
-    validate_profile_options(p, forward=False)
+    validate_profile_options(p)
     return _residual(p, rt)
 
 

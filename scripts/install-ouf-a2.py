@@ -291,16 +291,13 @@ def inspect(profile, *, initial=False):
         with tempfile.TemporaryDirectory() as tmp:
             grammar = Path(tmp) / "a2_install_validation"
             grammar.mkdir()
-            for unit in ("__init__", "contract", "frame_spec", "install_contract", "profile_options", "dossier"):
+            for unit in ("__init__", "contract", "frame_spec", "install_contract", "profile_options"):
                 (grammar / (unit + ".py")).write_bytes(files[package / (unit + ".py")][0])
             sys.path.insert(0, tmp)
             try:
                 from a2_install_validation import install_contract, profile_options
                 for module_profile in cfg["modules"].values():
-                    if "configDelta" in module_profile:
-                        spec = profile_options.validate_profile_options(module_profile, check=check, installed=True)
-                        if spec:
-                            book_file(spec["receipt"], "DOSSIER_RECEIPT")
+                    if "configDelta" in module_profile: profile_options.validate_profile_options(module_profile, check=check)
                     if "install" in module_profile: install_contract.validate(module_profile)
             finally:
                 sys.path.remove(tmp)

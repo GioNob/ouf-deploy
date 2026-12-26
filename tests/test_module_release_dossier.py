@@ -1,254 +1,253 @@
 """Synthetic approval, private receipt and Engine double. No deployment."""
-import io
 from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import runpy
-import stat
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import test_module_release as fixture
 import test_row_model_profiles_complete as complete
-from tools.module_release import config_delta, contract, frame_spec, operation, profile_options, return_operation
+from tools.module_release import config_delta, dossier, operation, return_operation
+from tools.module_release.contract import Held, digest
 from tools.row_model_profiles import H, load
 
 
 FLAG = "OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED"
 PAGE = "ouf.onboarding.published-data.enabled"
+CLIENT = "OUF_ONB_ROW_MODEL_UDP_CLIENT"
 
 
 class Release(unittest.TestCase):
     def setUp(self):
-        case = fixture.ReleaseTest()
-        case.setUp()
-        self.addCleanup(case.doCleanups)
-        self.p, self.rt, self.root = case.p, case.rt, case.root
-        self.case = case
+        self.case = fixture.ReleaseTest()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.p, self.rt, self.root = self.case.p, self.case.rt, self.case.root
         self.change(FLAG)
 
     def change(self, name, after="true", before=None):
         self.p.update(envAllowlist=[name], configDelta={"env": [dict(name=name, before=before, after=after)]})
 
-    def validate(self):
-        return config_delta.validate_delta(self.p["configDelta"], self.p, self.p["module"])
+    def mount(self, text, target="/app/application.properties"):
+        source = self.root / "mounted"
+        source.write_bytes(text.encode())
+        self.p["configDelta"] = {"binds": [dict(source=str(source), target=target, mode="ro",
+                                                sha256=fixture.sha(source.read_bytes()))]}
 
-    def test_required_before_engine_or_journal(self):
-        before = list(self.root.iterdir())
-        with self.assertRaisesRegex(contract.Held, "DOSSIER_REQUIRED"):
-            contract.validate(self.p)
-        with self.assertRaisesRegex(ValueError, "DOSSIER_REQUIRED"):
-            profile_options.validate_profile_options(self.p)
-        with patch.object(self.rt, "inspect", side_effect=AssertionError):
-            self.assertEqual(operation.plan(self.p, self.rt)["reason"], "DOSSIER_REQUIRED")
-            self.assertEqual(operation.apply(self.p, "a"*64, self.rt)["reason"], "DOSSIER_REQUIRED")
-        self.assertEqual(list(self.root.iterdir()), before)
-
-    def test_aliases_clients_and_open_data(self):
-        for name in ("OUF_ONBOARDING_PUBLISHEDDATA_ENABLED", "OUF_ONBOARDING_PUBLISHED_DATA_ENABLED",
-                     "OUF_UDP_PUBLISHEDDATA_ENABLED", "OUF_AUTHORIZATION_THS_ENABLED",
-                     "OUF_ONB_ROW_MODEL_UDP_NEXT_CLIENT", "OUF_UDP_MAPPING_READER",
-                     "OUF_GATEWAY_INCLUDE_OPEN_DATA", "MCP_OPEN_DATA_PUBLIC_BASE_URL",
-                     "OUF_UDP_OPENDATA_ENABLED", "OUF_UDP_OPEN_DATA_LICENSE_TYPE_LABEL"):
-            with self.subTest(name=name), self.assertRaisesRegex(contract.Held, "DOSSIER_REQUIRED"):
-                self.change(name)
-                self.validate()
+    def held(self, reason):
+        with self.assertRaisesRegex(Held, f"^{reason}$"):
+            dossier.review(self.p)
 
     def approve(self, **changes):
+        """The producer writes the receipt from a complete dossier with everything on."""
         case = complete.Complete()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        case.approved["releaseStep"] = dict(module="onboarding", step=4, expiresAt="2099-01-01T00:00:00Z")
-        case.approved["releaseStep"].update(changes)
+        case.approved["releaseStep"] = dict(module="onboarding", step=4, expiresAt="2099-01-01T00:00:00Z") | changes
         self.assertEqual(case.run_dossier(case.on), "OFFLINE MATCH / NO APPLY")
-        receipt = self.root / "receipt"
-        approval = H(load(case.root / "approved.json"))
-        with redirect_stdout(io.StringIO()), patch("sys.argv", ["x", "integrated", str(case.root), "--approval-hash", approval,
-                               "--receipt", str(receipt)]):
+        receipt = self.root / "dossier-receipt.json"
+        self.approval = H(load(case.root / "approved.json"))
+        with redirect_stdout(io.StringIO()), patch("sys.argv", [
+                "x", "integrated", str(case.root), "--approval-hash", self.approval, "--receipt", str(receipt)]):
             complete.command.main()
-        result = load(receipt)
-        self.assertEqual(result["approvalHash"], approval)
-        self.assertEqual(result["expected"][FLAG], "true")
-        self.assertNotIn("OUF_UDP_VISIBILITY_ENABLED", result["expected"])
-        self.p["dossier"] = {k: result[k] for k in ("module", "step", "approvalHash", "expected")}
-        self.p["dossier"]["receipt"] = dict(path=str(receipt), sha256=fixture.sha(receipt.read_bytes()))
-        # Windows has no root-owned ancestors. Keep the actual file and digest check.
+        self.p["dossier"] = dict(path=str(receipt), sha256=fixture.sha(receipt.read_bytes()))
+        # The test user is not root. Keep the actual file and digest check.
         self.enterContext(patch("store.trusted", side_effect=lambda path, **kw: Path(path)))
         return receipt
 
-    def test_wrong_module_step_values_or_pin(self):
+    def test_required_before_the_engine_or_the_journal_change(self):
+        before = sorted(self.root.rglob("*"))
+        for result in (operation.plan(self.p, self.rt), operation.apply(self.p, "a"*64, self.rt)):
+            self.assertEqual((result["status"], result["reason"]), ("HELD", "DOSSIER_REQUIRED"))
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+        self.assertEqual(set(self.rt.events), {"probe:1"})
+
+    def test_equivalent_names(self):
+        for name in (FLAG, CLIENT, "OUF_ONBOARDING_ROWMODEL_VISIBILITYENABLED", "OUF_ONBOARDING_PUBLISHEDDATA_ENABLED",
+                     "OUF_ONBOARDING_PUBLISHED_DATA_ENABLED", "OUF_UDP_PUBLISHEDDATA_ENABLED",
+                     "OUF_AUTHORIZATION_THS_ENABLED", "OUF_UDP_MAPPING_READER", "OUF_GATEWAY_INCLUDE_OPEN_DATA",
+                     "MCP_OPEN_DATA_PUBLIC_BASE_URL", "OUF_UDP_OPENDATA_ENABLED",
+                     "OUF_UDP_OPEN_DATA_LICENSE_TYPE_LABEL"):
+            with self.subTest(name=name):
+                self.change(name)
+                self.held("DOSSIER_REQUIRED")
+
+    def test_every_setting_of_the_dossier_is_known(self):
+        from tools.row_model_profiles import profile, visibility
+        for name in load(visibility.SETTINGS):
+            self.assertTrue(dossier.owner(name), name)
+        for module, bindings in load(profile.PROFILE)["bindings"].items():
+            for prop, name in bindings.items():
+                if name.endswith(("_CLIENT", "_CLIENT_ID", "_WORKLOAD", "-reader", "-client")):
+                    self.assertEqual((dossier.owner(name), dossier.owner(prop)), (module, module), name)
+
+    def test_setting_inside_another_variable(self):
+        nested = json.dumps({"ouf": {"onboarding.published-data": {"enabled": True}}})
+        for name, value in (("SPRING_APPLICATION_JSON", nested), ("JAVA_TOOL_OPTIONS", f"-Xss1m -D{PAGE}=true")):
+            with self.subTest(name=name):
+                self.change(name, value)
+                self.held("DOSSIER_REQUIRED")
+                self.change(name, value.replace("true", "false"), value)
+                self.assertEqual(dossier.review(self.p), {})
+                self.change(name, None, value)
+                self.held("DOSSIER_REQUIRED")
+                # The same value on the two sides changes nothing sensitive.
+                self.change(name, value.replace("Xss1m", "Xss2m").replace("}}}", '}},"x":1}'), value)
+                self.assertEqual(dossier.review(self.p), {})
+
+    def test_setting_inside_a_mounted_file(self):
+        yaml = "ouf:\n  other:\n    enabled: true\n  onboarding: # note\n    published-data:\n      enabled: %s\n"
+        files = [("/app/application.properties", t) for t in (
+                     PAGE+"=%s", "# note\n "+PAGE+" : %s", PAGE+" %s", r"ouf\u002eonboarding.published-data.enabled=%s",
+                     "ouf.onboarding.published-\\\n   data.enabled=%s", "ouf.onboarding.publishedData.enabled=%s")]
+        files += [("/app/config/application.yml", yaml), ("/app/application.yaml", f"---\n{PAGE}: '%s'"),
+                  ("/etc/any", '{"ouf": {"onboarding": {"published-data": {"enabled": %s}}}}'),
+                  ("/etc/java.args", f"-Xss1m\n-D{PAGE}=%s"), (f"/etc/tree/{PAGE}", "%s\n"),
+                  ("/etc/tree/ouf/onboarding/published-data/enabled", "%s")]
+        self.p["dossier"] = {}
+        for target, text in files:
+            with self.subTest(target=target, text=text):
+                self.mount(text % "true", target)
+                self.held("DOSSIER_REQUIRED")
+                self.mount(text % "false", target)
+                self.assertEqual(dossier.review(self.p), {})
+        self.mount("ouf: {onboarding: {published-data: {enabled: false}}}", "/app/application.yml")
+        self.held("DOSSIER_REQUIRED")
+        self.approve()
+        for target, text in files:
+            with self.subTest(target=target, text=text, approved=True):
+                self.mount(text % "true", target)
+                self.assertEqual(dossier.review(self.p)["dossierApprovalHash"], self.approval)
+        self.mount(PAGE + "=true\n" + PAGE + "=other")
+        self.held("DOSSIER_VALUE")
+        (self.root / "mounted").write_text("changed")
+        self.held("BIND_DIGEST_CHANGED")
+
+    def test_ordinary_files_are_ignored(self):
+        for text in ('{"scope": "ouf.udp.open-data.read", "routes": ["ouf.onboarding.published-data.enabled"]}',
+                     "a: {b: 1}\nouf.other=${X}\n# " + PAGE + "=true\n! " + PAGE + "=true", "\x00\xff binary"):
+            with self.subTest(text=text):
+                self.mount(text)
+                self.assertEqual(dossier.review(self.p), {})
+
+    def test_values_must_be_the_approved_ones(self):
+        self.approve()
+        for after in ("TRUE", " true", "true ", "yes", "${OTHER}", "false ", "FALSE", None):
+            with self.subTest(after=after):
+                self.change(FLAG, after, "x")
+                self.held("DOSSIER_VALUE")
+
+    def test_wrong_broken_or_expired_receipt(self):
         receipt = self.approve()
-        d = self.p["dossier"]
-        for drift in (dict(module="udp"), dict(step=3), dict(approvalHash="sha256:" + "0"*64),
-                      dict(expected=d["expected"] | {FLAG: "false"}), dict(receipt={})):
-            with self.subTest(drift=list(drift)), patch.dict(d, drift), self.assertRaisesRegex(contract.Held, "DOSSIER"):
-                self.validate()
-        for after in ("false ", None):
-            self.change(FLAG, after, "true")
-            with self.assertRaisesRegex(contract.Held, "DOSSIER"):
-                self.validate()
-        self.change(FLAG)
-        plan = operation.plan(self.p, self.rt)
-        events = list(self.rt.events)
+        good, pin = receipt.read_bytes(), self.p["dossier"]
+        content = json.loads(good)
+        cases = [("DOSSIER_REQUIRED", None), ("DOSSIER_REQUIRED", "{"), ("DOSSIER_REQUIRED", pin | {"step": 4}),
+                 ("DOSSIER_RECEIPT", pin | {"sha256": "0"*64}), ("DOSSIER_RECEIPT", pin | {"path": str(self.root / "no")})]
+        for reason, value in cases:
+            with self.subTest(value=value), patch.dict(self.p, dossier=value):
+                self.held(reason)
+        for reason, raw in (("DOSSIER_RECEIPT", b"{"), ("DOSSIER_RECEIPT", b"[]"),
+                            ("DOSSIER_RECEIPT", json.dumps(content | {"schema": "other"}).encode()),
+                            ("DOSSIER_RECEIPT", json.dumps(content | {"expiresAt": "2099-01-01T00:00:00"}).encode()),
+                            ("DOSSIER_EXPIRED", json.dumps(content | {"expiresAt": "2001-01-01T00:00:00Z"}).encode()),
+                            ("DOSSIER_MODULE", json.dumps(content | {"module": "udp"}).encode()),
+                            ("DOSSIER_VALUE", json.dumps(content | {"expected": {}}).encode())):
+            with self.subTest(reason=reason, raw=raw):
+                receipt.write_bytes(raw)
+                pin["sha256"] = fixture.sha(raw)
+                self.held(reason)
+
+    def test_custody_is_the_one_of_the_other_approved_files(self):
+        receipt = self.root / "receipt"
         receipt.write_bytes(b"{}")
-        self.assertIn("DOSSIER", operation.apply(self.p, plan["planSha256"], self.rt)["reason"])
-        self.assertEqual(self.rt.events, events)
+        self.p["dossier"] = dict(path=str(receipt), sha256=fixture.sha(b"{}"))
+        with patch("store.trusted", side_effect=RuntimeError) as trusted:
+            self.held("DOSSIER_RECEIPT")
+        trusted.assert_called_once_with(str(receipt), private=True)
 
-    def test_expired(self):
-        self.approve(expiresAt="2001-01-01T00:00:00Z")
-        with self.assertRaisesRegex(contract.Held, "DOSSIER_EXPIRED"):
-            self.validate()
+    def test_change_between_review_and_execution(self):
+        receipt = self.approve()
+        stamp = self.case.planned()
+        raw = json.dumps(json.loads(receipt.read_bytes()) | {"approvalHash": "sha256:" + "0"*64}).encode()
+        receipt.write_bytes(raw)
+        self.assertEqual(operation.apply(self.p, stamp, self.rt)["reason"], "DOSSIER_RECEIPT")
+        self.p["dossier"]["sha256"] = fixture.sha(raw)
+        self.assertEqual(operation.apply(self.p, stamp, self.rt)["reason"], "PLAN_CHANGED")
+        self.assertEqual(set(self.rt.events), {"probe:1"})
 
-    def test_pipeline_binds_the_release_order_and_open_data(self):
+    def test_producer_binds_the_release_order_and_open_data(self):
         case = complete.Complete()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        step = dict(module="udp", step=4, expiresAt="2099-01-01T00:00:00Z")
-        case.approved["releaseStep"] = step
+        step = case.approved["releaseStep"] = dict(module="udp", step=4, expiresAt="2099-01-01T00:00:00Z")
         example = load(complete.vectors.DIRECTORY / "open-data-settings.example.json")["openData"]
         self.assertIn("HELD", case.run_dossier(open_data=example))
         step["step"] = 1
         self.assertEqual(case.run_dossier(open_data=example), "OFFLINE MATCH / NO APPLY")
-        approval = H(load(case.root / "approved.json"))
-        projected = complete.command.integrated(case.root, approval)["expected"]
-        self.assertEqual(projected["ouf.udp.open-data.enabled"], "false")
-        self.assertEqual(projected["ouf.udp.open-data.public-base-url"], example["publicOrigin"] + example["path"])
-        self.assertNotIn(FLAG, projected)
+        expected = complete.command.integrated(case.root, H(load(case.root / "approved.json")))["expected"]
+        self.assertEqual(expected["ouf.udp.open-data.enabled"], "false")
+        self.assertEqual(expected["ouf.udp.open-data.public-base-url"], example["publicOrigin"] + example["path"])
+        self.assertEqual({dossier.owner(name) for name in expected}, {"udp"})
 
-    def test_all_current_names_and_spring_json(self):
-        from tools.module_release import dossier
-        from tools.row_model_profiles import profile, visibility
-        for name in load(visibility.SETTINGS):
-            self.assertIsNotNone(dossier.owner(name), name)
-        for module, bindings in load(profile.PROFILE)["bindings"].items():
-            for prop, name in bindings.items():
-                if name.endswith(("_CLIENT", "_CLIENT_ID", "_WORKLOAD", "-reader", "-client")):
-                    self.assertEqual(dossier.owner(name), module, name)
-                    self.assertEqual(dossier.owner(prop), module, prop)
-        self.change("SPRING_APPLICATION_JSON", json.dumps({"ouf": {"onboarding.published-data": {"enabled": True}}}))
-        with self.assertRaisesRegex(contract.Held, "DOSSIER_REQUIRED"):
-            self.validate()
+    def test_approval_shows_the_dossier_and_the_receipts_keep_it(self):
+        receipt = self.approve()
+        plan = operation.plan(self.p, self.rt)
+        self.assertEqual(plan["status"], "PLANNED", plan)
+        render = runpy.run_path(str(fixture.ROOT / ".github/scripts/release_review.py"))
+        self.assertEqual(render["delta_lines"](plan["plan"])[0], f"Fascicolo {self.approval} passo 4")
+        result = operation.apply(self.p, plan["planSha256"], self.rt)
+        self.assertEqual((result["status"], result["dossierApprovalHash"]), ("READY", self.approval), result)
+        receipt.unlink()
+        returned = return_operation.run(self.p, plan["planSha256"], self.rt)
+        self.assertEqual((returned["status"], returned["dossierApprovalHash"]), ("ROLLED_BACK", self.approval), returned)
 
-    def test_governed_return_without_dossier(self):
+    def test_governed_release_and_return_without_the_receipt(self):
+        """A started release can finish or return: the decision was taken with the plan."""
         receipt = self.approve()
         call, req = self.case.governed_dispatch()
         proposal = call(0)
-        self.assertIn(self.p["dossier"]["approvalHash"], proposal["approvalLines"][0])
+        self.assertIn(self.approval, proposal["approvalLines"][0])
         req.update(phase="apply", digest=proposal["digest"])
         stage = call(1)
         self.assertEqual(stage["status"], "GATED")
+        receipt.unlink()
         req.update(phase="migrate", digest=stage["digest"])
         self.assertEqual(call(2)["status"], "READY")
-        del self.p["dossier"]
-        receipt.unlink()
         req.update(run="2", phase="rollback", digest=proposal["digest"])
         self.assertEqual(call(1)["status"], "ROLLED_BACK")
 
-    def test_isolated_installer_uses_the_file_pin(self):
-        import test_privileged_executor_install as installer
-        receipt = self.approve()
-        case = installer.Bootstrap()
-        case.setUp()
-        self.addCleanup(case.doCleanups)
-        case.private_paths.add(receipt)
-        policy = json.loads(case.path.read_bytes())
-        profile = policy["modules"]["onboarding"]
-        profile.update({k: self.p[k] for k in ("configDelta", "envAllowlist", "dossier")})
-        case.path.write_text(json.dumps(policy))
-        files = case.inst.inspect(case.path)
-        self.assertIn(case.inst.ROOT / "lib/module_release/dossier.py", files)
-        receipt.write_bytes(b"{}")
-        with self.assertRaisesRegex(ValueError, "DOSSIER_RECEIPT_DRIFT"):
-            case.inst.inspect(case.path)
-        profile["configDelta"]["env"][0].update(before="true", after="false")
-        case.path.write_text(json.dumps(policy))
-        case.inst.inspect(case.path)
-
-    def test_receipt_lost_while_gated(self):
+    def test_return_from_the_gate_without_the_receipt(self):
         receipt = self.approve()
         stamp = self.case.planned()
-        stage = operation.apply(self.p, stamp, self.rt, defer_migration=True)
-        self.assertEqual(stage["status"], "GATED")
-        receipt.unlink()
-        with self.assertRaisesRegex(contract.Held, "DOSSIER_RECEIPT"):
-            operation.migrate(self.p, stamp, stage["migrationSha256"], self.rt)
-        self.assertNotIn("signal:2", self.rt.events)
+        self.assertEqual(operation.apply(self.p, stamp, self.rt, defer_migration=True)["status"], "GATED")
+        receipt.write_bytes(b"{")
         self.assertEqual(return_operation.run(self.p, stamp, self.rt)["status"], "ROLLED_BACK")
 
-    def test_properties(self):
-        for key in (PAGE, "ouf.authorization.ths.enabled", "ouf.udp.published-data.enabled",
-                    r"ouf\u002eonboarding.published-data.enabled", "ouf.onboarding.published-\\\n data.enabled"):
-            with self.subTest(key=key), self.assertRaisesRegex(contract.Held, "DOSSIER_REQUIRED"):
-                self.properties(key + " : true")
-        self.approve()
-        self.properties("# ignored\n" + PAGE + "=true")
-        with self.assertRaisesRegex(contract.Held, "DOSSIER"):
-            self.properties(PAGE + "=other")
-
-    def test_properties_profile_and_shutdown(self):
-        with self.assertRaisesRegex(contract.Held, "DOSSIER_REQUIRED"):
-            self.properties(PAGE + "=true", validator=contract.validate)
-        with self.assertRaisesRegex(ValueError, "DOSSIER_REQUIRED"):
-            self.properties(PAGE + "=true", validator=profile_options.validate_profile_options)
-        self.properties("unrelated=example")
-        self.properties(PAGE + "=false")
-        self.p["dossier"] = {}
-        self.properties(PAGE + "=false")
-        with self.assertRaisesRegex(contract.Held, "DOSSIER"):
-            self.properties(PAGE + "=true\n" + PAGE + "=false")
-
-    def properties(self, text, validator=None):
-        raw = text.encode()
-        row = dict(source="/fixture/source", target="/app/application.properties", mode="ro", sha256=fixture.sha(raw))
-        self.p.update(bindRoots=["/fixture"], configDelta={"binds": [row]})
-        kernel = Mock(O_DIRECTORY=1, O_RDONLY=2, O_NONBLOCK=4, O_NOFOLLOW=8, SEEK_SET=0)
-        kernel.open.side_effect = [1, 2, 3]
-        kernel.fstat.return_value = SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o600,
-                                                   st_ctime_ns=1, st_dev=1, st_ino=3)
-        kernel.read.side_effect = [raw, b""]
-        kernel.fdopen.return_value = io.StringIO(text)
-        with patch.object(frame_spec, "os", kernel):
-            validator(self.p) if validator else self.validate()
-        kernel.fdopen.assert_called_once_with(3, "r", encoding="latin1", closefd=False)
-
-    def test_approval_and_return_after_loss(self):
-        receipt = self.approve()
-        report = operation.plan(self.p, self.rt)
-        self.assertEqual(report["status"], "PLANNED", report)
-        stamp, plan = report["planSha256"], report["plan"]
-        approval = self.p["dossier"]["approvalHash"]
-        self.assertEqual(plan["dossierApprovalHash"], approval)
-        render = runpy.run_path(str(fixture.ROOT / ".github/scripts/release_review.py"))
-        self.assertIn(approval, "\n".join(render["delta_lines"](plan)))
-        result = operation.apply(self.p, stamp, self.rt)
-        self.assertEqual(result["status"], "READY", result)
-        self.assertEqual(result["dossierApprovalHash"], approval)
-        receipt.write_bytes(b"{")
-        self.p["dossier"] = {"broken": True}
-        returned = return_operation.run(self.p, stamp, self.rt)
-        self.assertEqual(returned["status"], "ROLLED_BACK", returned)
-        del self.p["dossier"]
-        receipt.unlink()
-        self.assertEqual(return_operation.run(self.p, stamp, self.rt), returned)
-
-    def test_switch_off_and_mixed_delta(self):
-        self.change(FLAG, "false", "true")
+    def test_switch_off_without_dossier(self):
         self.rt.docs[fixture.OLD]["Config"]["Env"].append(FLAG + "=true")
-        plan = operation.plan(self.p, self.rt)
+        self.change(FLAG, "false", "true")
         self.p["dossier"] = "{"
-        result = operation.apply(self.p, plan["planSha256"], self.rt)
+        result = operation.apply(self.p, self.case.planned(), self.rt)
         self.assertEqual(result["status"], "READY", result)
         self.assertNotIn("dossierApprovalHash", result)
-        self.p["envAllowlist"].append("OUF_ONB_ROW_MODEL_UDP_CLIENT")
-        self.p["configDelta"]["env"].append(dict(name=self.p["envAllowlist"][-1], before=None, after="false"))
-        with self.assertRaisesRegex(contract.Held, "DOSSIER"):
-            self.validate()
+
+    def test_switch_off_carries_nothing_else_sensitive(self):
+        self.change(FLAG, "false", "true")
+        for name, after in ((CLIENT, "false"), (CLIENT, "other"), ("OUF_ONB_ROW_MODEL_ENABLED", "true"),
+                            ("OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE", None)):
+            with self.subTest(name=name):
+                self.p["configDelta"]["env"][1:] = [dict(name=name, before="x", after=after)]
+                self.held("DOSSIER_REQUIRED")
 
     def test_ordinary_delta(self):
         self.change("FEATURE")
         body = operation.plan(self.p, self.rt)["plan"]
         self.assertEqual(body["approvalLines"], config_delta.approval_lines(self.p["configDelta"]))
         self.assertFalse(any("dossier" in name.lower() for name in body))
-        self.assertEqual(body["profileSha256"], contract.digest({k: v for k, v in self.p.items()
-                                                               if k != "fingerprintKeyFile"}))
+        self.assertEqual(body["profileSha256"], digest({k: v for k, v in self.p.items() if k != "fingerprintKeyFile"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

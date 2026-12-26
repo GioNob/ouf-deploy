@@ -42,10 +42,8 @@ def validate_value(name, value, allowlist=None):
                 raise SpecHeld("INVALID_ENV") from None
 
 
-def validate_delta(delta, policy, module, *, predecessor_mounts=(), review=None):
+def validate_delta(delta, policy, module, *, predecessor_mounts=()):
     """policy is the installed profile for this module, outside configDelta."""
-    from . import dossier
-
     check(policy.get("module") == module, "DELTA_POLICY_MODULE")
     check(not delta_has_inline_secret(dict(policy, configDelta=delta)), INLINE_SECRET)
     check(isinstance(delta, dict) and set(delta) <= {"env", "binds", "aliases"}, "INVALID_DELTA")
@@ -65,20 +63,14 @@ def validate_delta(delta, policy, module, *, predecessor_mounts=(), review=None)
             validate_value(name, value, allowed)
         check(row["before"] != row["after"], "EMPTY_DELTA")
     mounts = inspect_binds(predecessor_mounts)
-    settings = list(dossier.environment(delta))
     targets = [PurePosixPath(m["Target"]) for m in mounts]
     for bind in binds:
         check(isinstance(bind, dict) and bind.get("mode") == "ro" and "sha256" in bind, "DELTA_RO_BIND_REQUIRED")
-        mount = validate_bind(bind, policy, settings=settings)
+        mount = validate_bind(bind, policy)
         target = PurePosixPath(mount["Target"])
         check(disjoint(target, targets), "MOUNT_TARGET_OVERLAP")
         targets.append(target)
         mounts.append(mount)
-    spec = dossier.admit(policy, settings, check)
-    if spec:
-        dossier.verify(spec, check)
-        if review is not None:
-            review.update(dossierApprovalHash=spec["approvalHash"], dossierStep=spec["step"])
     file_references(env, mounts)
     for network, additions in aliases.items():
         check(network in policy["networks"] and isinstance(additions, list) and additions

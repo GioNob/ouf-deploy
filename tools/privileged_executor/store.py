@@ -18,15 +18,10 @@ def trusted(path, *, private=False):
     return p
 
 
-def bound_bytes(binding, *, private=False):
-    raw = trusted(binding["path"], private=private).read_bytes()
-    need(hashlib.sha256(raw).hexdigest() == binding["sha256"], "BOUND_FILE_DRIFT")
-    return raw
-
-
 def bound(binding):
-    bound_bytes(binding)
-    return Path(binding["path"])
+    path = trusted(binding["path"])
+    need(hashlib.sha256(path.read_bytes()).hexdigest() == binding["sha256"], "BOUND_FILE_DRIFT")
+    return path
 
 
 def sync_dir(path):

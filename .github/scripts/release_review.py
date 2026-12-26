@@ -39,8 +39,7 @@ def delta_lines(result):
     import re
     sha = r"(?:hmac-)?sha256 [0-9a-f]{64}"
     flag = r'(?:assente|"(?:true|false|enabled|disabled)")'
-    patterns = (r"Fascicolo sha256:[0-9a-f]{64} passo [1-9][0-9]*",
-                rf"ENV [A-Z_][A-Z0-9_]* da {sha} a {sha}",
+    patterns = (r"Fascicolo sha256:[0-9a-f]{64} passo [1-9][0-9]*", rf"ENV [A-Z_][A-Z0-9_]* da {sha} a {sha}",
                 rf"ENV SPRING_FLYWAY_ENABLED da {sha} a {flag}",
                 r"Bind destinazione hmac-sha256 [0-9a-f]{64} · contenuto hmac-sha256 [0-9a-f]{64}", rf"Alias {sha} · rete {sha}", *RESILIENCE_LINES)
     lines = result.get("approvalLines", [])

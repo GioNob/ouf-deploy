@@ -516,14 +516,14 @@ def validate_migration_command(profile, *, check=require):
               "MIGRATION_COMMAND_NOT_ALLOWED")
 
 
-def validate_profile_options(profile, *, check=require, forward=True):
+def validate_profile_options(profile, *, check=require):
     if __package__:
         try:
             from .profile_options import validate_profile_options as admit
         except ImportError:
             pass
         else:
-            return admit(profile, check=check, forward=forward)
+            return admit(profile, check=check)
     # The installer also executes this module directly from its verified Git blob.
     if isinstance(profile, dict):
         check("configDelta" not in profile or isinstance(profile["configDelta"], dict) and profile["configDelta"], "INVALID_DELTA")
@@ -531,9 +531,8 @@ def validate_profile_options(profile, *, check=require, forward=True):
 
 
 def validate(p):
-    spec = validate_profile_options(p)
-    _validate(p)
-    return spec
+    validate_profile_options(p)
+    return _validate(p)
 
 
 def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None):
@@ -667,6 +666,5 @@ _validate_common = validate
 
 
 def validate(p):
-    spec = _validate_common(p)
+    _validate_common(p)
     validate_resilience(p)
-    return spec
