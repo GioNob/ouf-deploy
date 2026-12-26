@@ -22,7 +22,7 @@ python -B -m tools.row_model_profiles load "$CampioniSintetici"
 
 ### Formato di scambio proposto per la qualifica
 
-* `approved.json` viene dal coordinatore. Passare H del file JSON canonico dal canale di approvazione indipendente. Contiene pin di piano, profilo, A2, manifest pubblico, parametri, selezione, catalogo, checksum nativi, candidato, istanti, ambiti già legati e archi D-080. Ogni arco indica previous, candidate, previousConfig, candidateConfig, database, sql, migrations, states e ciHash della prova del modulo. Ogni `<modulo>-ci.json` riporta gli stessi dati, immagine, configurazione e database al riavvio, dipendenze conservate, controlli superati, fault e v1. Vedere [confronto per salto](../tools/row_model_profiles/release.py).
+* `approved.json` viene dal coordinatore. Passare H del file JSON canonico dal canale di approvazione indipendente. Contiene pin di piano, profilo, A2, manifest pubblico, parametri, valori previsti della visibilità, selezione, catalogo, checksum nativi, candidato, istanti, ambiti già legati e archi D-080. Ogni arco indica previous, candidate, previousConfig, candidateConfig, database, sql, migrations, states e ciHash della prova del modulo. Ogni `<modulo>-ci.json` riporta gli stessi dati, immagine, configurazione e database al riavvio, dipendenze conservate, controlli superati, fault e v1. Vedere [confronto per salto](../tools/row_model_profiles/release.py).
 * `observed.json` contiene sequenza, eventi A2, bindings estratti dagli artefatti candidati per le sole proprietà in matrice, switches osservati, delta, parametri, opzioni Gateway e osservazioni del bundle. Gli export devono essere indipendenti dal profilo atteso. Includere `a2.zip` originale, `gateway-qualification.json` con le quattro generazioni off, dual, signed ed exchange e `gateway-routes.json` con i gruppi routes, gateway.rowModel.catalogMethod, catalogBodyBytes e limits osservati. L'autenticità del canale CI e delle ricevute è a carico della pipeline esistente. Una simulazione con i due lati prodotti dalla stessa fixture prova il confronto soltanto.
 * `manifest.json`, `release.json`, `semantic-view.json` di 31, `profiles.json` dai byte del file O, `sources.json`, `pairs.json` e `approval32.json` di 32. Le ultime tre liste (per l'approvazione il membro selection) seguono l'ordine delle sole regole v2. Le impronte delle singole PAIR sono parte dell'approvazione. I campi di prova locali non si aggiungono al comando firmato.
 * `candidate.json` è la busta pubblicata da 32. `runtime.json` è la risposta runtime con il documento nativo in bundle. Confrontare anche le ricevute originali dei consumatori fuori da questa sintesi. La qualifica incrociata sulle revisioni finali 31–36 è pendente.
@@ -97,6 +97,8 @@ Gli slot `installationRefs` sono riferimenti logici `ref:…` della preparazione
 
 Una persona può chiudere o aprire una colonna di un file già pubblicato solo se quattro moduli sono d'accordo. Il controllo confronta i valori insieme, prima di toccare un modulo. Non accende nulla e non legge l'installazione.
 
+Il controllo fa parte della verifica del fascicolo: `integrated` richiede `visibility.json`, con i valori previsti **dopo** l'accensione, vincolato da `approved.visibilityHash`. Una combinazione sbagliata ferma il fascicolo con il motivo, prima dell'approvazione. Con la visibilità accesa in UDP legge le rotte da `exchange-bundle.json`. Per provare i valori da soli, o ripetere il controllo a ogni passo dell'accensione:
+
 1. Copiare i [valori di serie](../profiles/row-model/visibility-settings.json) in un file privato e scrivere i valori che i moduli avranno **dopo** la modifica. Tutti i nomi devono esserci.
 2. Con la visibilità accesa in UDP aggiungere il `bundle.json` del Gateway installato. Le variabili dicono che cosa si è chiesto, il bundle dice quali rotte esistono davvero.
 3. Ripetere prima di ogni passo di accensione o di spegnimento. Proseguire solo con `SETTINGS OK / NO APPLY`.
@@ -122,6 +124,8 @@ Ordine di accensione: righe CSV in Onboarding e lotti in UDP, lettura dei dati p
 | `SETTINGS_NAMES`, `SETTINGS_LITERAL` | Nome mancante o sconosciuto, interruttore diverso da `true` e `false` | Il confronto non sarebbe completo |
 
 Il file delle rotte di Onboarding si controlla con lo schema copiato dal modulo e con il vettore degli scambi: nessun elenco di canali è scritto nel codice. Il file può contenere il modello `$CSV` oppure i canali di una sola fonte API. Con la visibilità in uso la voce `VISIBILITY` del modello è obbligatoria, altrimenti è ammessa e può mancare.
+
+L'esecutore dei rilasci vede un modulo alla volta e non legge il fascicolo: un `configDelta` preparato senza fascicolo non passa da questo controllo.
 
 Restano da verificare a parte, perché stanno in un altro servizio: il permesso `ouf.udp.onboarding.visibility.write` del suo servizio e lo [scope `profile` della sessione THS](PROCEDURE_RILASCIO.md#3-dichiarare-una-capability-nuova).
 

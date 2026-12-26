@@ -13,7 +13,7 @@ from .profile import (PROFILE, control, csv_before_page, flyway, gateway, packag
                       parameters, recovery, render, visibility)
 from .release import jump, plan, protected, rotation
 from .selection import catalog, project
-from .visibility import problems
+from .visibility import UDP, Refused, problems, refuse, sends
 
 
 def reference(folder):
@@ -33,7 +33,8 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
     approved = read("approved")
     require(H(approved) == approval_hash, "APPROVAL_DRIFT")
     fields(approved, "planHash profileHash a2 refs existing publicManifestHash edges created bound "
-           "catalog candidateHash checksums observedAt selectionHash parametersHash qualificationHash ownerPins")
+           "catalog candidateHash checksums observedAt selectionHash parametersHash visibilityHash "
+           "qualificationHash ownerPins")
     actual = read("observed")
     fields(actual, "events order bindings switches gateway delta bundle parameters")
     require(approved["planHash"] == H(plan()) and approved["profileHash"] == H(load(PROFILE)),
@@ -55,6 +56,10 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
                     view, approved["created"], {tuple(k) for k in approved["bound"]})
     parameters(actual["parameters"], pin, units, approved["checksums"])
     visibility(effective, actual["parameters"])
+    # The dossier installs everything off. These are the settings planned after the activation.
+    planned = read("visibility")
+    require(H(planned) == approved["visibilityHash"], "PARAMETER_DRIFT")
+    refuse(problems(planned, read("exchange-bundle") if planned.get(UDP) == "true" else None))
     frozen = read("candidate")
     require(frozen["evidence"]["manifest"] == read("manifest")
             and frozen["evidence"]["generation"] == view["generation"]
@@ -81,7 +86,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
            "rotation packageHash")
     scope = frozen["mapping"]["scope"]
     control(evidence["routes"], evidence["identities"], actual["parameters"], scope["tenant"],
-            scope["sourceId"], evidence["origin"])
+            scope["sourceId"], evidence["origin"], visibility=sends(planned))
     recovery(evidence["recovery"], evidence["trustedOrigin"])
     flyway(evidence["flyway"], evidence["udpReplicas"])
     refs = approved["refs"]
@@ -115,9 +120,7 @@ def main():
             verify(args.path)
             print(f"{len(PINS)} H OK / SHAPE ONLY")
         elif args.mode == "visibility":
-            found = problems(load(args.path), load(args.bundle) if args.bundle else None)
-            if found:
-                raise SystemExit("\n".join(f"HELD / {reason}: {', '.join(names)}" for reason, names in found))
+            refuse(problems(load(args.path), load(args.bundle) if args.bundle else None))
             print("SETTINGS OK / NO APPLY")
         elif args.mode == "load":
             print(json.dumps(report(load(args.path))))
@@ -127,6 +130,8 @@ def main():
         else:
             integrated(args.path, args.approval_hash, args.vectors)
             print("OFFLINE MATCH / NO APPLY")
+    except Refused as exc:
+        raise SystemExit("\n".join("HELD / " + line for line in exc.args)) from None
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
             RuntimeError, zipfile.BadZipFile) as exc:
         if str(exc) == "QUALIFICATION_REQUIRED":

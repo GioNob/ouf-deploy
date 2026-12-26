@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tools.analysis_mandate_deploy import authority_absence as absence, profile as d104
 from tools.row_model_profiles import H, ROOT, load
-from tools.row_model_profiles import profile, release, selection, exchange, visibility
+from tools.row_model_profiles import __main__ as command, profile, release, selection, exchange, vectors, visibility
 from tools.row_model_profiles.__main__ import integrated
 
 NOW = "2026-01-02T00:00:00Z"
@@ -21,6 +21,13 @@ UNITS_PIN = "sha256:8215edef7b1b9b935974089db657dca9c8f9117bd98ac3c7a715ddad5d45
 
 def save(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def bundle(rows):
+    return dict(resources=[dict(kind="routes", body=dict(
+        uri=row["uri"], methods=["POST"], labels={"ouf-exposure": "internal"},
+        upstream=dict(scheme="https", retries=0),
+        plugins={"openid-connect": dict(required_scopes=[row["scope"]])})) for row in rows])
 
 
 def references(config):
@@ -379,7 +386,9 @@ class Profiles(unittest.TestCase):
                              existing={}, publicManifestHash=H("public"), edges=edges, created=NOW, bound=[],
                              catalog=dict(d["semantic-view"], releaseHash=H(d["release"])), candidateHash=pin,
                              checksums=[H("checksum")], observedAt=NOW,
-                             selectionHash=H(d["approval32"]), parametersHash=H(params))
+                             selectionHash=H(d["approval32"]), parametersHash=H(params),
+                             visibilityHash=H(load(visibility.SETTINGS)))
+        d["visibility"] = load(visibility.SETTINGS)
         d["observed"] = dict(events=events, order=order, bindings=self.matrix, switches={}, gateway={},
                              delta=profile.render(self.config, self.matrix, self.refs, {}, {}), parameters=params,
                              bundle=dict(options=[], publicManifestHash=H("public"), grant=False, privateOnly=True))
@@ -396,6 +405,44 @@ class Profiles(unittest.TestCase):
         d["qualification"] = {}
         save(self.root / "qualification.json", {})
         return H(d["approved"])
+
+    def test_integrated_refuses_a_wrong_visibility_combination(self):
+        """The dossier stops before the approval, without anybody running another command."""
+        self.export()
+        d = self.data
+        on = {name: "true" for name, value in d["visibility"].items() if value == "false"}
+        channels = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]
+        udp = "OUF_UDP_VISIBILITY_ENABLED"
+
+        def held(changes, rows=None):
+            """Same dossier with other planned settings, consistently pinned."""
+            values = d["visibility"] | changes
+            approved = dict(d["approved"], visibilityHash=H(values))
+            save(self.root / "visibility.json", values)
+            save(self.root / "approved.json", approved)
+            served = self.root / "exchange-bundle.json"
+            served.unlink(missing_ok=True)
+            if rows is not None:
+                save(served, bundle(rows))
+            with self.assertRaises(SystemExit) as stop, patch(
+                    "sys.argv", ["x", "integrated", str(self.root), "--approval-hash", H(approved)]):
+                command.main()
+            return str(stop.exception)
+
+        passed = "HELD / QUALIFICATION_REQUIRED"
+        self.assertEqual(held({}), passed)
+        self.assertEqual(held(on, channels), passed)
+        self.assertIn("UDP_VISIBILITY_OFF: "+udp, held(on | {udp: "false"}, channels))
+        self.assertIn("ONBOARDING_PAGE_OFF: ouf.authorization.ths.enabled",
+                      held(on | {"ouf.authorization.ths.enabled": "false"}, channels))
+        self.assertIn("PERMITS_NOT_BEFORE_DIFFERENT", held(on | {"OUF_UDP_PERMITS_NOT_BEFORE": NOW}, channels))
+        self.assertIn("GATEWAY_BUNDLE_WITHOUT_VISIBILITY: "+udp, held(on, channels[:43]))
+        self.assertEqual(held(on), "HELD / INVALID OR INCOMPLETE INPUT")
+        # The planned settings are the approved ones.
+        held({})
+        save(self.root / "visibility.json", d["visibility"] | on)
+        self.assertRaisesRegex(ValueError, "PARAMETER_DRIFT", integrated, self.root,
+                               H(load(self.root / "approved.json")))
 
     def test_integrated_export_doubles(self):
         pin = self.export()

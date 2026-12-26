@@ -114,6 +114,11 @@ def combination(values):
     return found
 
 
+def sends(values):
+    """Onboarding sends decisions, or asks for the state in force, with these accepted settings."""
+    return values[ONBOARDING] == "true" or moment(values[ONBOARDING_DATE]) != EPOCH
+
+
 def problems(values, bundle=None):
     """The same, plus the routes in the Gateway bundle once UDP accepts decisions."""
     found = combination(values)
@@ -123,3 +128,12 @@ def problems(values, bundle=None):
         elif not served(bundle):
             found.append(("GATEWAY_BUNDLE_WITHOUT_VISIBILITY", [UDP]))
     return found
+
+
+class Refused(ValueError):
+    """One line for each reason: codes and setting names only, safe to print."""
+
+
+def refuse(found):
+    if found:
+        raise Refused(*(f"{reason}: {', '.join(names)}" for reason, names in found))

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tools.row_model_profiles import load
 from tools.row_model_profiles import __main__ as command, profile, vectors, visibility
-from test_row_model_profiles import save
+from test_row_model_profiles import bundle, save
 
 GATEWAY = "OUF_GATEWAY_INCLUDE_"
 UDP, ONB = "OUF_UDP_", "OUF_ONB_ROW_MODEL_"
@@ -22,13 +22,6 @@ ACTIVATION = [
     "ouf.authorization.ths.enabled", UDP + "DEFERRED_VISIBILITY_ENABLED", "ouf.udp.published-data.enabled",
     GATEWAY + "ROW_MODEL_V2", GATEWAY + "ROW_MODEL_EXCHANGE", GATEWAY + "PUBLISHED_DATA",
     UDP_ON, "ouf.onboarding.published-data.enabled", ONB_ON]
-
-
-def bundle(rows):
-    return dict(resources=[dict(kind="routes", body=dict(
-        uri=row["uri"], methods=["POST"], labels={"ouf-exposure": "internal"},
-        upstream=dict(scheme="https", retries=0),
-        plugins={"openid-connect": dict(required_scopes=[row["scope"]])})) for row in rows])
 
 
 class Visibility(unittest.TestCase):
@@ -123,6 +116,12 @@ class Visibility(unittest.TestCase):
             with self.assertRaises(SystemExit) as held:
                 run(self.on | {UDP_DATE: "private-value"}, "--bundle", str(routes))
             self.assertEqual(str(held.exception), "HELD / PERMITS_NOT_BEFORE_FORMAT: " + UDP_DATE)
+
+    def test_who_sends_decisions(self):
+        self.assertFalse(visibility.sends(self.off))
+        self.assertFalse(visibility.sends(self.on | {ONB_ON: "false"}))
+        self.assertTrue(visibility.sends(self.on))
+        self.assertTrue(visibility.sends(self.off | {ONB_DATE: RESTORED}))
 
     def test_matrix_carries_the_settings(self):
         matrix = load(profile.PROFILE)["bindings"]
