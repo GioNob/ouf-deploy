@@ -687,7 +687,7 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
          else error("client approvati duplicati") end'
      }
      leggi_scope() {
-       kc get client-scopes --fields id,name,protocol,attributes | jq -er --arg scope "$scope" '
+       kc get client-scopes --fields 'id,name,protocol,attributes(*)' | jq -er --arg scope "$scope" '
          map(select(.name == $scope)) |
          if length == 0 then ""
          elif length != 1 then error("scope ambiguo")
@@ -708,6 +708,11 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
      scope_id=$(leggi_scope)
      case "$azione" in
        apply)
+         # Gli scope standard portano i dati con i loro mapper: crearne uno vuoto non li darebbe.
+         if [[ -z "$scope_id" && "$scope" =~ ^(profile|email|address|phone)$ ]]; then
+           printf 'Scope standard assente nel realm: ripristinarlo con i suoi mapper.\n' >&2
+           exit 1
+         fi
          cattura=$(mktemp -- "$custodia/scope-defaults.XXXXXXXX")
          jq -c '. + {scopeId:null,aggiunti:[]}' <<< "$corrente" > "$cattura"
          printf 'Cattura IAM: %s\n' "$cattura"
@@ -769,6 +774,14 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
    Per ripristinare, rieseguire lo stesso blocco con `azione=restore` e `cattura='<percorso-stampato-dal-blocco-apply>'`, mantenendo realm, scope e lista approvata. Il ramo `restore` verifica le identità e rimuove solo le assegnazioni ancora presenti che `apply` ha registrato in `aggiunti`. La definizione dello scope nel realm resta disponibile. Il confronto finale parte dagli scope predefiniti riletti prima del ripristino e verifica il solo delta registrato. Keycloak identifica un’assegnazione con la coppia client/scope. Se una coppia registrata è stata rimossa e riassegnata, o se una scrittura ha avuto esito incerto, riconciliare l’evento nel registro IAM prima di usare `restore`.
 
    Dopo l’assegnazione, riemettere i token via riautenticazione dei chatbot o nuovo login THS, secondo i client coinvolti. Per un diniego seguire la diagnosi in **Errori noti e cosa fare**. [Lettura e assegnazione degli scope](../tools/chatbot_file_cohort/authorization.py)
+
+   **Scope `profile` per la sessione THS.** Serve quando si accende la visibilità dopo la pubblicazione: la THS salva il nome di chi chiude o approva accanto al suo identificativo. È uno scope standard, non un permesso di ouf, quindi non ha una capability. Vale per il Keycloak installato con ouf e per uno preesistente.
+
+   1. Eseguire il blocco con `scope='profile'` e il solo client della sessione THS in `client_approvati`. Se lo scope è già predefinito il blocco non cambia nulla. Se è opzionale il blocco si ferma: basta il punto 2, senza promuoverlo. Se manca dal realm il blocco si ferma prima di scrivere: ripristinare la definizione standard con i suoi mapper insieme a chi gestisce l’IAM.
+   2. Dopo l’IAM, aggiungere `profile` all’elenco esistente in `spring.security.oauth2.client.registration.ouf-ths.scope`, nella configurazione privata di Onboarding, senza togliere gli altri. Con l’ordine inverso Keycloak può rifiutare l’accesso alla THS con `invalid_scope`.
+   3. Accedere di nuovo alla THS e verificare che la scheda mostri il nome. Onboarding legge gli attributi della sessione elencati in `OUF_ONB_ROW_MODEL_VISIBILITY_NAME_CLAIMS`, di serie `name,preferred_username`. Se l’IAM usa altri nomi, cambiare questo parametro. Se il nome manca, la pagina mostra solo l’identificativo e tutto il resto funziona.
+
+   Per tornare indietro, togliere prima `profile` dalla richiesta di Onboarding, poi usare `restore`. I nomi già salvati restano nella storia delle decisioni.
 5. **Proporre i permessi via MCP.** Nell’ordine, leggere `ROLES` e `CAPABILITIES`.
 
    ```jsonl
