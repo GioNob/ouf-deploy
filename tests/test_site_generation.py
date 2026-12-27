@@ -279,7 +279,7 @@ def script(i):
     return f"select {i};".encode()
 
 
-def example(root, directories=None):
+def example(root, directories=None, *, certificates=False):
     import tarfile
     site = dict(domain="api.city.example", tenant="city", iamHost="iam.city.example", realm="city", iamPort=443,
                 audience="services", client="robot", gatewayPort=443, observer="observer", attempts=30,
@@ -305,6 +305,8 @@ def example(root, directories=None):
             body, layer = io.BytesIO(), io.BytesIO()
             with zipfile.ZipFile(body, "w") as archive:
                 files = {"migration/V1__init.sql": script(i)}
+                if certificates and name == "onboarding":
+                    files["migration/V122__certificate_settings.sql"] = script(122)
                 if name == "udp":
                     files["lot/V3_1__lot.sql"] = script(7)
                 if directories:

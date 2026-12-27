@@ -184,7 +184,7 @@ def coverage(rows, site, profiles):
 
 def generate(site, ctx, inv, staging, profiles, plan):
     from tools.site_profile.d213 import _write
-    rows = compile_rows(site, ctx, inv, plan)
+    rows = ctx.get("tlsRows") or compile_rows(site, ctx, inv, plan)
     a = site["access"]
     gen = inv["generation"]
     ports = dict(m8=a["m8Port"], gateway=a["privatePort"], public=site["gatewayPort"],
@@ -233,10 +233,18 @@ def generate(site, ctx, inv, staging, profiles, plan):
     cmd = "/usr/bin/python3 -I -B "
     writable = sorted({str(PurePosixPath(r["certificate"]).parent) for r in rows.values()
                        if r["adapter"] == "internal"})
+    if "certificateSettings" in inv:
+        report = inv["certificateSettings"]["report"]
+        for directory in (report, root+"/certificate-tokens"):
+            require(frame_spec.disjoint(PurePosixPath(directory),
+                    [PurePosixPath(f["path"]) for r in rows.values() for f in r["files"]]),
+                    "Certificate directory must be dedicated")
+        writable.append(report)
+
     units = {
         "ouf-certificati.timer": "[Timer]\nOnBootSec=1min\nOnCalendar=*:0/15\nPersistent=yes\n"
                                   "AccuracySec=10s\n[Install]\nWantedBy=timers.target\n",
-        "ouf-certificati.service": base + f"StateDirectory={state}\nStateDirectoryMode=0700\n"
+        "ouf-certificati.service": base + f"StateDirectory={state}\nStateDirectoryMode=0700\nSuccessExitStatus=75\n"
             f"ProtectSystem=strict\nReadWritePaths={' '.join('-'+p for p in writable)}\n"
             f"InaccessiblePaths=-{issuer} -{store}/issuer -/etc/ouf/r3-cert-renewal/issuer.key -/run/docker.sock\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/manager.py {root}/tls.json {digest} controlla\n",

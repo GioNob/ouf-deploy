@@ -40,8 +40,8 @@ def package(folder, routes, revision, pins=()):
     return dict(ci=ci, values={})
 
 
-def synthetic(folder, matrix=None, directories=None):
-    site = example(folder, directories)
+def synthetic(folder, matrix=None, directories=None, *, certificates=False):
+    site = example(folder, directories, certificates=certificates)
     site["secrets"] = list(d213.ACCESS_SECRETS)
     del site["files"]["postgres.crt"]
     base = PurePosixPath(site["root"])
@@ -88,6 +88,9 @@ def synthetic(folder, matrix=None, directories=None):
     route(site["domain"], "/mcp")
     rows[0]["body"]["plugins"]["serverless-post-function"] = {"functions": ["ouf-analysis-batch-start-v2. tableMandate"]}
     route(site["domain"], "/trusted-human/managed-files/")
+    if certificates:
+        route(site["domain"], "/trusted-human/onboarding/*")
+        rows[-1]["body"].update(methods=["GET", "POST"], plugins={"serverless-pre-function": {"functions": ["ths"]}})
     route(site["domain"], data["path"]+"/*", {"ouf-file-stem": access.open_data_settings(data)["fileStem"]})
     for entry in access.controls(site, urls)["routes"]:
         for key in ("url", "lookupUrl"):
@@ -122,6 +125,133 @@ class Access(unittest.TestCase):
 
     def build(self):
         return d213.build(self.site, self.root, self.stage)
+
+    def test_certificate_install(self):
+        from tools.site_profile import authorization
+        folder = self.root/"v122"
+        folder.mkdir()
+        site = synthetic(folder, certificates=True)
+        a = site["access"]
+        a["certificateSettings"] = dict(enabled=True, client="app-cert", gid=19001)
+        a["certificates"]["altro"] = dict(certificate=site["root"]+"/altro/altro.pem",
+            chain=site["root"]+"/ca.pem", names=["altro.example"], uid=2304)
+        site["authorization"] = dict(roles={"amministratore": "custode"})
+        site["secrets"].append("client-certificates")
+        def prepare(current, *args):
+            return current, dict(bootstrap={}, target=None)
+        with patch.object(authorization, "prepare", prepare), patch.object(authorization, "finish"):
+            batch = d213.build(site, folder, self.stage, (None, None, None))
+        table = load(self.stage/"tls.json")
+        props = dict(line.split("=", 1) for line in (self.stage/"onboarding.properties").read_text().splitlines())
+        prefix = "ouf.onboarding.certificate-settings."
+        rows = json.loads(props[prefix+"rows"])
+        self.assertEqual(rows.keys(), table["rows"].keys())
+        self.assertEqual(rows["altro"], "managed")
+        self.assertEqual(rows["ca"], "watch")
+        self.assertEqual(rows["storage"], dict(days=30, advance=10))
+        self.assertEqual(rows["storage-ca"]["advance"], a["storage"]["renewal"]["caThresholdDays"])
+        self.assertEqual([rows["r3-provider"], rows["r3-southbound"]], ["managed"]*2)
+        self.assertEqual(props[prefix+"enabled"], "true")
+        inv = table["inventory"]["certificateSettings"]
+        binds = batch["modules"]["onboarding"]["install"]["binds"]
+        self.assertIn(dict(mode="dirRo", source=inv["report"],
+                           target=str(PurePosixPath(props[prefix+"report"]).parent)), binds)
+        token = load(self.stage/"tokens-certificates.json")
+        self.assertEqual(token["files"], {"settings": access.READ})
+        self.assertEqual(token["directory"]+"/settings", inv["token"])
+        self.assertTrue(list(self.stage.glob("*-tokens-certificates.timer")))
+        conf, = self.stage.glob("*-certificates.conf")
+        self.assertEqual(conf.read_text().splitlines(), [
+            f"d {inv['report']} 0750 root 10003 -",
+            f"d {PurePosixPath(token['directory']).parent} 0750 root 19001 -"])
+        paths = {r["path"] for r in load(self.stage/"iam-additions.json")["additions"]}
+        self.assertEqual({p for p in paths if p.startswith("client/") and "certificate-settings" in p},
+                         {"client/app-cert/optional/"+access.READ, "client/app-ths/optional/"+access.MANAGE})
+
+    def test_certificate_switch_off(self):
+        folder = self.root/"off"
+        folder.mkdir()
+        site = synthetic(folder, certificates=True)
+        site["access"]["certificateSettings"] = dict(enabled=False, client="app-cert", gid=19001)
+        site["secrets"].append("client-certificates")
+        d213.build(site, folder, self.stage)
+        self.assertNotIn("certificateSettings", load(self.stage/"tls.json")["inventory"])
+        self.assertNotIn("certificate-settings", (self.stage/"onboarding.properties").read_text())
+        self.assertNotIn("app-cert", (self.stage/"iam-additions.json").read_text())
+
+    def test_certificate_settings_legacy(self):
+        self.a["certificateSettings"] = dict(enabled=True, client="app-cert", gid=19001)
+        self.build()
+        self.assertNotIn("certificate-settings", (self.stage/"onboarding.properties").read_text())
+        self.assertFalse((self.stage/"tokens-certificates.json").exists())
+
+    def test_certificate_http_wait_during_renewal(self):
+        from tools.cert_autorenew import manager, settings
+        source = dict(host="onboarding:8443", address="192.0.2.1", token="unused", report=str(self.root))
+        table = dict(inventory=dict(root=str(self.root), certificateSettings=source),
+                     rows={"onboarding": dict(adapter="internal", files=[])})
+        adapter = self.enterContext(patch.dict(manager.ADAPTERS, internal=unittest.mock.Mock()))["internal"]
+        self.enterContext(patch.object(manager.expiry, "monitor", return_value=0))
+        self.enterContext(patch.object(settings.ssl, "create_default_context"))
+        conn = self.enterContext(patch.object(settings.http.client, "HTTPSConnection")).return_value
+        response = conn.getresponse.return_value
+        response.read.return_value = b"{}"
+        read = manager.expiry.read
+        def synthetic(path):
+            return b"fixture" if str(path) == "unused" else read(path)
+        with patch.object(manager.expiry, "read", synthetic):
+            for i, status in enumerate((503, 401, 403)):
+                response.status = status
+                manager.cycle(table, self.stage, "onboarding", initial=i == 0, now=1000+i)
+                self.assertEqual(load(self.stage/"giornale.json")["download"], "in attesa")
+        self.assertEqual(conn.request.call_count, 3)
+        self.assertTrue(adapter.return_value.issue.called)
+        self.assertTrue(adapter.return_value.verify.called)
+
+    def test_certificate_download(self):
+        from tools.cert_autorenew import manager, settings
+        if os.name == "posix" and os.geteuid():
+            self.enterContext(patch.object(os, "fchown"))
+        public = self.root/"public"
+        public.mkdir()
+        inv = dict(root=str(self.root), certificateSettings=dict(host="example", address="192.0.2.1", token="unused",
+                   report=str(public), gid=os.getgid() if hasattr(os, "getgid") else 1))
+        table = dict(inventory=inv, rows={"ca": dict(adapter="watch", days=None, advance=None)})
+        obj = dict(schema="ouf.certificate-settings.v1", author="OUF", date="2026-01-01T00:00:00Z",
+                   defaults={}, rows={})
+        report = public/"scadenze.json"
+        with patch.object(manager.expiry, "observe", return_value={}), patch.object(
+                settings, "download", side_effect=[obj, TimeoutError(), dict(obj, defaults={"hourUTC":25}),
+                                                    PermissionError(), OSError(), obj]) as fetch:
+            for i in range(6):
+                result = manager.cycle(table, self.stage, now=1000+i)
+                self.assertEqual(result, 0 if i in (0,5) else 75)
+                self.assertEqual(fetch.call_count, i+1)
+                self.assertEqual(load(self.stage/"certificate-settings.json"), obj)
+                self.assertEqual(load(report)["settings"], "ok" if i in (0,5) else "in attesa")
+                self.assertEqual(list(public.iterdir()), [report])
+                if i == 0:
+                    first = report.stat()
+                if i == 1:
+                    self.assertFalse(os.path.samestat(first, report.stat()))
+                if os.name == "posix":
+                    self.assertEqual(report.stat().st_mode & 0o777, 0o440)
+
+        newer = dict(obj, date="2026-02-01T00:00:00Z", defaults={"hourUTC": 1})
+        with patch.object(manager.expiry, "observe", return_value={}), patch.object(
+                settings, "download", return_value=newer):
+            with patch.object(manager, "save") as save:
+                # Fail only the cache replacement. The journal must remain writable.
+                from tools.cert_autorenew import adapters
+                def write(path, value):
+                    if path.name == "certificate-settings.json":
+                        raise OSError("disk")
+                    adapters.save(path, value)
+                save.side_effect = write
+                self.assertEqual(manager.cycle(table, self.stage, now=1010), 75)
+                self.assertEqual(load(self.stage/"certificate-settings.json"), obj)
+            self.assertEqual(manager.cycle(table, self.stage, now=1011), 0)
+            self.assertEqual(load(self.stage/"certificate-settings.json"), newer)
 
     def test_gateway_local_metadata_and_unavailable_adapter(self):
         self.site["domain"] = "api.lab.test"

@@ -97,7 +97,27 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         print("Orologio arretrato, in attesa", flush=True)
         return 75
     rows, inv = table["rows"], table["inventory"]
-    config, raw = settings.read(rows, Path(inv["root"])/"certificate-settings.json", log.get("settings"))
+    source = inv.get("certificateSettings")
+    status = None
+    local = Path(inv["root"])/"certificate-settings.json"
+    if source:
+        cache = directory/local.name
+        config, raw = settings.read(rows, cache, log.get("settings"))
+        status = WAIT
+
+        def fetch():
+            return settings.download(source["host"], Path(inv["root"])/"ca.pem",
+                                     lambda: expiry.read(Path(source["token"])).decode("ascii").strip(),
+                                     source["address"])
+
+        def publish(obj):
+            nonlocal status
+            save(cache, obj)
+            status = "ok"
+
+        config, raw = settings.read(rows, cache, raw, fetch, publish)
+    else:
+        config, raw = settings.read(rows, local, log.get("settings"))
     changed = log.get("settings") != raw
     log.update(settings=raw, last=now)
     items = log["items"]
@@ -107,6 +127,14 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         del items[removed]
     outcomes = {}
     dirty = changed or not (directory/"scadenze.json").exists()
+    if source:
+        try:
+            dirty |= (log.get("download") != status or
+                      (Path(source["report"])/"scadenze.json").stat().st_mtime_ns <
+                      (directory/"scadenze.json").stat().st_mtime_ns)
+        except OSError:
+            dirty = True
+        log["download"] = status
     def checkpoint():
         save(path, log)
     # Resume interrupted publication before starting another operation.
@@ -201,7 +229,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                 state.pop("failures", None)
             if state["result"] != "OK":
                 outcomes[role] = state["result"]
-    pending = any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values())
+    pending = status == WAIT or any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values())
     if not dirty:
         return 75 if pending else 0
     checkpoint()
@@ -211,6 +239,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound")):
         if group in items:
             profile["phases"][member] = items[group]["phase"]
+    if source:
+        profile["settings"] = status
     result = expiry.monitor(profile, directory, outcomes)
     return 75 if result or pending or (request and items[request].get("due")) else 0
 

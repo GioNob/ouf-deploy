@@ -21,7 +21,7 @@ def sync(directory):
             os.close(fd)
 
 
-def atomic(path, data, uid=None):
+def atomic(path, data, uid=None, *, gid=None):
     if path.parent.resolve() != path.parent or path.is_symlink():
         raise ValueError("Percorso non canonico")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -29,6 +29,9 @@ def atomic(path, data, uid=None):
         try:
             out.write(data)
             out.flush()
+            if gid is not None and os.name == "posix":
+                os.fchown(out.fileno(), 0, gid)
+                os.fchmod(out.fileno(), 0o440)
             if uid is not None:
                 os.fchown(out.fileno(), uid, uid)
             os.fsync(out.fileno())

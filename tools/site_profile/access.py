@@ -26,6 +26,8 @@ CSV = ("onboarding", "authorization", "ingestion", "udp")
 CALLERS = dict(M="mcp", S="semantic", O="onboarding", I="ingestion", U="udp")
 BASE = "ouf.onboarding.configuration.read ouf.semantic.read"
 POLICY = "authorization.bundle.read"
+MANAGE = "ouf.certificate-settings.manage"
+READ = "ouf.certificate-settings.read"
 
 
 def origins(site):
@@ -148,6 +150,13 @@ def transport(site, bundle):
         if owner in ("onboarding", "udp", "ingestion", "semantic"):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
+    if "certificateSettings" in site["access"]:
+        require(any(r["kind"] == "routes" and body.get("uri") == "/trusted-human/onboarding/*"
+                    and body.get("host", site["domain"]) == site["domain"] and body.get("status", 1) == 1
+                    and set(body.get("methods", [])) == {"GET", "POST"}
+                    and body["upstream"]["nodes"][0]["host"] == site["modules"]["onboarding"]["container"]
+                    and body["plugins"].get("serverless-pre-function") and "openid-connect" not in body["plugins"]
+                    for r in projected["resources"] for body in [r["body"]]), "THS Onboarding GET/POST")
     return projected
 
 
@@ -265,6 +274,11 @@ def tokens(site, index, routes, exchange):
     scopes["ths"].update(set(a["humanScopes"]) - {"mcp.connect", "authorization.bootstrap"})
     scopes["ths"].update(("profile", "ouf.analysis.mandate.revoke", "codelist.doubt.read", "codelist.doubt.decide"))
     require(not scopes["human"] & {"codelist.doubt.read", "codelist.doubt.decide"}, "THS only")
+    require(not any({READ, MANAGE} & values for values in scopes.values()), "Reserved certificate scopes")
+    if "certificateSettings" in a:
+        scopes["ths"].add(MANAGE)
+        files["certificates"] = {"settings": READ}
+        scopes["certificates"].add(READ)
     return files, scopes
 
 
@@ -339,10 +353,11 @@ def spaces(site, uids):
 
 def prepare(site, folder, staging, uids):
     a = site["access"]
+    cert = a.get("certificateSettings")
     fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
            "statePort installationId timeoutSeconds catalogHash openData control gateway previousGateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
-           "operatorRole owner renewSeconds certificates codeRoot")
+           "operatorRole owner renewSeconds certificates codeRoot" + (" certificateSettings" if cert else ""))
     urls = origins(site)
     for name in ("private", "exchange", "m8"):
         mandate.origin(urls[name], name)
@@ -354,7 +369,7 @@ def prepare(site, folder, staging, uids):
     require(a["statePort"] != site["modules"]["mcp"]["port"] and
             all(0 < m["port"] <= 65535 for m in site["modules"].values()), "Listener port")
     clients, pins = a["clients"], a["pins"]
-    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human")
+    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + (" certificates" if cert else ""))
     fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8")
     fields(a["control"], "container port")
     require(type(a["control"]["port"]) is int and 0 < a["control"]["port"] <= 65535, "Control port")
@@ -373,6 +388,16 @@ def prepare(site, folder, staging, uids):
     require(data["publicOrigin"] == urls["public"] and data["tenant"] == site["tenant"]
             and all(data["switches"].values()) and a["reviewOffice"] in data["offices"], "Open data binding")
     mounts, env = spaces(site, uids)
+    if cert:
+        require(type(cert["gid"]) is int and 0 < cert["gid"] < 2**31
+                and cert["gid"] not in (*uids.values(), a["m8Uid"]), "Dedicated certificate group")
+        report = site["root"]+"/certificate-report"
+        tokens_root = site["root"]+"/certificate-tokens"
+        for path in (report, tokens_root):
+            require(frame_spec.disjoint(frame_spec.path(path), [frame_spec.path(a["storage"]["root"])]),
+                    "Certificate directory overlaps storage")
+        mounts["onboarding"].append(dict(source=report,
+                                         target="/certificate-report", mode="dirRo"))
     exchange_path = folder / (a["exchangeSha256"] + ".json")
     require(not exchange_path.is_symlink(), "Exchange path")
     matrix = load(exchange_path)
@@ -390,9 +415,13 @@ def prepare(site, folder, staging, uids):
     producers = {}
     for role in sorted(files):
         owner = "onboarding" if role == "authorization" else role
-        directory = next(b["source"] for b in mounts[owner] if b["target"] == "/tokens")
+        if role == "certificates":
+            directory, gid = tokens_root, cert["gid"]
+        else:
+            directory = next(b["source"] for b in mounts[owner] if b["target"] == "/tokens")
+            gid = uids[owner]
         producers[role] = dict(tenant=site["tenant"], audience=site["audience"], issuer=urls["issuer"],
-                               client=clients[role], gid=uids[owner], directory=directory + "/" + role,
+                               client=clients[role], gid=gid, directory=directory + "/" + role,
                                files=files[role], interval=a["renewSeconds"], generation=cfg["generation"],
                                endpoint=urls["issuer"] + "/protocol/openid-connect/token",
                                ca=site["root"] + "/ca.pem", credential=site["root"] + "/clients/" + role)
@@ -479,6 +508,14 @@ def check(site, ctx, profiles, staging):
         require(expected.items() <= env.items(), "CSV env drift")
 
 
+def inventory(site):
+    a = site["access"]
+    storage = a["storage"]
+    return dict(root=site["root"], storageRoot=storage["root"],
+                storageTls=storage["configDir"]+"/"+storage["renewal"]["server"]["tlsDir"],
+                policyUntil=a["policyUntil"], generation=storage["generation"], caSha256=site["files"]["ca.pem"])
+
+
 def jobs(site, staging, ctx, permissions, profiles, plan):
     from .renew import units
     from tools.cert_autorenew.table import generate
@@ -494,11 +531,18 @@ def jobs(site, staging, ctx, permissions, profiles, plan):
         policy = dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"],
                       version=len(steps)+1, assignments=len(steps[0]["arguments"]["roleCatalogue"]["assignments"]),
                       grants=len(permissions["bundle"]["grants"])+sum(len(s["members"]) for s in steps))
-    inventory = dict(root=site["root"], storageRoot=storage["root"],
-                     storageTls=storage["configDir"]+"/"+storage["renewal"]["server"]["tlsDir"],
-                     policyUntil=a["policyUntil"], policy=policy, generation=generation,
-                     caSha256=site["files"]["ca.pem"])
-    generate(site, ctx, inventory, staging, profiles, plan)
+    inv = dict(inventory(site), policy=policy)
+    if "certificateSettings" in a:
+        onb = site["modules"]["onboarding"]
+        inv["certificateSettings"] = dict(host=f"{onb['container']}:{onb['port']}", address=onb["ip"],
+            token=producers["certificates"]["directory"]+"/settings",
+            report=site["root"]+"/certificate-report", gid=storage["modules"]["onboarding"])
+        cert = inv["certificateSettings"]
+        parent = frame_spec.path(producers["certificates"]["directory"]).parent
+        (staging / f"ouf-{generation}-certificates.conf").write_bytes(
+            (f"d {cert['report']} 0750 root {cert['gid']} -\n"
+             f"d {parent} 0750 root {producers['certificates']['gid']} -\n").encode("ascii"))
+    generate(site, ctx, inv, staging, profiles, plan)
     for role, row in producers.items():
         label = "tokens-"+role
         interval = row["interval"]

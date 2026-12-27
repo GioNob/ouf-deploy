@@ -1,6 +1,9 @@
 """CSV properties. Only references to separately provisioned credentials."""
 
 
+import json
+
+
 def flatten(values, prefix=""):
     result = {}
     for key, value in values.items():
@@ -119,6 +122,11 @@ def properties(site, ctx, role):
             row_control=dict(enabled=True, periodic_enabled=False, issuer=issuer, audience=aud,
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
                              csv_gateway_cert_sha256=pins["gateway"]))
+        if "tlsRows" in ctx:
+            rows = {k: dict(days=v["days"], advance=v["advance"]) if v["adapter"] == "storage"
+                    else "watch" if v["adapter"] == "watch" else "managed" for k, v in ctx["tlsRows"].items()}
+            root["ouf.onboarding"]["certificate_settings"] = dict(enabled=True, rows=json.dumps(rows, sort_keys=True),
+                                                                 report="/certificate-report/scadenze.json")
     elif role == "udp":
         root["ouf.udp"] = dict(**model, mapping_reader=c["udp"], onboarding_workload=c["onboarding"],
             authorization_workload=c["authorization"], ingestion_workload=c["ingestion"],

@@ -41,6 +41,18 @@ class Authorization(unittest.TestCase):
         for step in self.plan["proposals"][:count]:
             self.db["active"]["grants"].extend(copy.deepcopy(step["members"]))
 
+    def test_certificate_roles(self):
+        self.a["certificateSettings"] = dict(enabled=True)
+        self.a["clients"]["certificates"] = "app-cert"
+        auth.compile_policy(self.site, self.plan)
+        self.published(11)
+        grants = self.db["active"]["grants"]
+        self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == auth.access.READ],
+                         ["app-cert"])
+        self.assertEqual([g["constraints"]["externalRoleRef"] for g in grants
+                          if g["capabilityId"] == auth.access.MANAGE],
+                         [ROLES["amministratore"]])
+
     def test_draft_recovery_and_latch(self):
         self.assertEqual(self.advance()["action"], "CREATE_DRAFT")
         self.db["drafts"] = [dict(tenant=self.plan["tenant"], base="NONE", policy=self.plan["bundle"],

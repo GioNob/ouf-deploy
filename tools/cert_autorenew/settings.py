@@ -9,14 +9,19 @@ FIELDS = json.loads(Path(__file__).with_suffix(".schema.json").read_bytes())["$d
 DEFAULTS = {k: v["default"] for k, v in FIELDS.items()}
 
 
-def download(host, ca, token):
-    # No redirect, proxy, cookies or token in argv. Disabled until Onboarding supplies the endpoint.
+def download(host, ca, token, address=None):
+    # Connect to the generation IP from the host, retaining the DNS name for SNI and verification.
     conn = http.client.HTTPSConnection(host, context=ssl.create_default_context(cafile=ca), timeout=5)
+    if address:
+        connect = conn._create_connection
+        conn._create_connection = lambda dest, *args: connect((address, dest[1]), *args)
     try:
         conn.request("GET", "/internal/certificate-settings/v1", headers={"Authorization": "Bearer " + token()})
         response = conn.getresponse()
+        if response.status != 200:
+            raise OSError("Impostazioni indisponibili")
         data = response.read(65537)
-        if response.status != 200 or len(data) > 65536:
+        if len(data) > 65536:
             raise OSError("Impostazioni indisponibili")
         return json.loads(data)
     finally:
@@ -75,7 +80,7 @@ def resolve(rows, obj):
     return result
 
 
-def read(rows, path, previous, fetch=None):
+def read(rows, path, previous, fetch=None, publish=None):
     if previous is not None:
         # A retired role no longer participates in validation or scheduling.
         previous = previous | {"rows": {k: v for k, v in previous["rows"].items() if k in rows}}
@@ -92,11 +97,13 @@ def read(rows, path, previous, fetch=None):
         if previous is not None and previous != obj:
             check(datetime.fromisoformat(obj["date"].replace("Z", "+00:00")) >
                   datetime.fromisoformat(previous["date"].replace("Z", "+00:00")), "data non successiva")
+        if publish:
+            publish(obj)
         return current, obj
     except FileNotFoundError:
         pass
-    except (ValueError, TypeError, OSError, http.client.HTTPException) as exc:
-        print(str(exc) if type(exc) is ValueError else "Impostazioni indisponibili o non valide", flush=True)
+    except (ValueError, TypeError, OSError, http.client.HTTPException, RecursionError, OverflowError) as exc:
+        print(str(exc) if not fetch and type(exc) is ValueError else "Impostazioni indisponibili o non valide", flush=True)
     return fallback, previous
 
 
