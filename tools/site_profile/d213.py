@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import sys
 import tarfile
 import tempfile
+import traceback
 import zipfile
 
 from tools.module_release import bootstrap, contract, flyway, frame, frame_spec, generation, instance, install_contract
@@ -767,8 +768,11 @@ def main(argv=None, *, baseline_frame=None):
         message = f"Contratto di installazione rifiutato — gestore ({exc})"
     except ValueError as exc:
         message = str(exc) if type(exc) is ValueError else "Formato non valido — gestore"
-    except (KeyError, TypeError, AttributeError, IndexError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, EOFError):
-        message = "Distinta, ricevute o archivi non validi — gestore e CI"
+    except (KeyError, TypeError, AttributeError, IndexError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, EOFError) as exc:
+        # Only the code position: the exception text may carry private values.
+        at = traceback.extract_tb(exc.__traceback__)[-1]
+        message = ("Distinta, ricevute o archivi non validi — gestore e CI"
+                   f" ({type(exc).__name__}, {Path(at.filename).name}:{at.lineno})")
     print(message, file=sys.stderr)
     return 2
 
