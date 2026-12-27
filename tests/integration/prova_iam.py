@@ -159,7 +159,7 @@ class Lab:
         user, = self.admin("users?exact=true&username=amministratore").json()
         self.admin("users/"+user["id"]+"/logout", "POST")
 
-    def login(self, url, callback):
+    def login(self, url, callback, user="amministratore"):
         self.http.cookies.clear()
         data = None
         for _ in range(14):
@@ -174,10 +174,10 @@ class Lab:
             require(form and "password" in response.text, "Login laboratorio")
             url = html.unescape(form[1])
             require(url.startswith(self.issuer+"/"), "Form esterno")
-            data = dict(username="amministratore", password=self.read("user-amministratore"))
+            data = dict(username=user, password=self.read("user-"+user))
         raise TimeoutError
 
-    def bearer(self, scopes):
+    def bearer(self, scopes, user="amministratore"):
         state = secrets.token_hex(16)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -185,7 +185,7 @@ class Lab:
         client = self.clients["human"]
         args = dict(client_id=client, response_type="code", redirect_uri=RETURN, state=state,
                     scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
-        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), RETURN)).query)
+        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), RETURN, user)).query)
         require(reply.get("state") == [state] and "code" in reply, "OAuth")
         token = self.send(base+"token", "POST", data=dict(grant_type="authorization_code", client_id=client,
                           code=reply["code"][0], client_secret=self.read("human"), redirect_uri=RETURN,

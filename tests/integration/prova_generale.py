@@ -30,7 +30,7 @@ import site_access
 SOCKET = "/var/run/docker.sock"
 WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
 MODULES = d213.MODULES
-STEPS = "raccogli prepara distinta accendi permessi rinnova controlla spegni".split()
+STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso spegni".split()
 
 def gateway_defaults(names):
     refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
@@ -847,11 +847,14 @@ def install(root, out, name):
 
 
 def revoke(out, role):
+    user = "read_"+role
+    if role == "csv":
+        role = "onboarding"
     peer = load(out/"d213.json")["instanceReceipt"]
-    require(role in ("semantic", "onboarding") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
+    require(role in ("semantic", "onboarding", "udp", "ingestion") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
             "Destinazione lettore")
-    sql = f"""SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM read_{role}'
-        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='read_{role}') \\gexec
+    sql = f"""SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM {user}'
+        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') \\gexec
     """
     run(*instance.local(peer,peer["postgresCid"]), "-d","postgres",data=sql.encode())
 
@@ -865,9 +868,17 @@ def reader(root, out, role):
             "PG receipt")
     cid = peer["postgresCid"]
     require(instance.system_id(peer, cid) == peer["system"], "PG identity")
-    receipt = batch["receipts"][role]
+    target = "onboarding" if role == "csv" else role
+    receipt = batch["receipts"][target]
     db = receipt["database"]
-    if role == "semantic":
+    if role in ("udp", "ingestion", "csv"):
+        import prova_percorso as pilot
+        schema = "ouf_"+target
+        query = dict(udp=ontopia_check.UDP+pilot.GENERATION, ingestion=ontopia_check.INGESTION,
+                     csv=pilot.EXECUTION)[role]
+        tables = sorted(set(re.findall(schema+r"\.([a-z0-9_]+)", query)))
+        require(tables, "Tabelle osservatore")
+    elif role == "semantic":
         schema = "ouf_sem"
         tables = sorted(set(re.findall(r"ouf_sem\.([a-z0-9_]+)", ontopia_check.HEAD)))
     else:
@@ -875,7 +886,7 @@ def reader(root, out, role):
         tables = "bootstrap_latch superadmin_binding capability_descriptor_registry policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal".split()
     user = "read_"+role
     password = key(root/user).decode()
-    require(db == "new_"+role and role in ("semantic","onboarding"), "Banca osservatore")
+    require(db == "new_"+target and target in ("semantic","onboarding","udp","ingestion"), "Banca osservatore")
     sql = rf"""BEGIN;
     SELECT 'CREATE ROLE {user} LOGIN PASSWORD ''{password}''' WHERE NOT EXISTS
       (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
@@ -1060,8 +1071,9 @@ def main():
             return
         hostnames(root,site)
         if (root/"created").is_dir():
-            for role in ("onboarding","semantic"):
-                revoke(root/"created",role)
+            for role in ("onboarding","semantic","udp","ingestion","csv"):
+                if role in ("onboarding","semantic") or (root/("read_"+role)).exists():
+                    revoke(root/"created",role)
         if args.step == "accendi":
             out = databases(root,cfg)
             start_iam(root,site,cfg,out,label)
@@ -1083,6 +1095,9 @@ def main():
             rotate(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
+        elif args.step == "percorso":
+            import prova_percorso
+            prova_percorso.run(root, site, reader, refresh)
 
 
 def reason(text):
@@ -1093,10 +1108,16 @@ def reason(text):
 def position(exc):
     """Where it stopped: our own frames and a reason without values."""
     import traceback
+    stage = "avvio"
     for frame in traceback.extract_tb(exc.__traceback__):
         path = Path(frame.filename)
         if path.is_relative_to(Path(__file__).resolve().parents[2]):
+            if path.name == "prova_percorso.py" and frame.name.isidentifier():
+                stage = frame.name
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    if sys.argv[1:2] == ["percorso"]:
+        reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
+        return
     reason("" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
 
 

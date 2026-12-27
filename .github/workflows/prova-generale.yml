@@ -5,7 +5,7 @@ on:
     paths:
       - .github/workflows/prova-generale.yml
       - tests/integration/prova*
-      - tests/integration/test_prova_generale.py
+      - tests/integration/test_prova*.py
       - tests/integration/test_postgres_generation.py
       - tests/integration/seaweed_generation.py
       - tests/integration/site_*
@@ -29,7 +29,7 @@ permissions:
 jobs:
   laboratorio:
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 150
     env:
       STEP: tests/integration/prova_step.sh
     steps:
@@ -92,6 +92,9 @@ jobs:
       - name: controlla
         timeout-minutes: 10
         run: bash "$STEP" controlla
+      - name: percorso
+        timeout-minutes: 33
+        run: bash "$STEP" percorso
       - name: Diagnostica prima dello spegnimento
         if: failure()
         run: sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs

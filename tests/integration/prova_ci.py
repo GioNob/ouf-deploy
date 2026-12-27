@@ -223,8 +223,9 @@ def snapshot(cfg):
     pin("snapshot", policy["manifestSha256"], LOCK["sha256"]["snapshot"])
     namespace = lab.ontopia.ONTO+"CLV/"
     term = namespace+"Address"
-    policy.update(decisionRef="lab/D-180", namespaces=[namespace, lab.ontopia.CITIES],
-                  schemes=[lab.ontopia.CITIES], terms=[term], search=dict(kind="CLASS", intent="Address", iri=term))
+    policy.update(decisionRef="lab/D-180", namespaces=[namespace, lab.ontopia.ONTO+"TI/", lab.ontopia.CITIES],
+                  schemes=[lab.ontopia.CITIES], terms=[term, namespace+"fullAddress", namespace+"hasCity", namespace+"postCode"],
+                  search=dict(kind="CLASS", intent="Address", iri=term))
     lab.save(CI/"policy.json", policy)
 
 

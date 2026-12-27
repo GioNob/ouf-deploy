@@ -14,6 +14,7 @@ class Rehearsal(unittest.TestCase):
         self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
+        self.assertEqual(lab.STEPS[-4:], ["rinnova", "controlla", "percorso", "spegni"])
 
     def test_download_and_public_logs(self):
         import prova_ci as ci
