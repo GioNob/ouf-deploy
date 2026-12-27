@@ -72,6 +72,14 @@ def module_workflow(module):
 
 def validate(req, policy):
     common = {"commit", "run", "attempt", "phase", "digest"}
+    if "generation" in policy.get("modules", {}).get("semantic", {}):
+        # The profile supplies DB bindings only. A generic module approval
+        # must never bypass the R3 pair or migrate the retained database.
+        need(req.get("operation") != "semantic-database-migration"
+             and not (req.get("operation") in ("module-release", "module-install")
+                      and req.get("module") == "semantic"), "SEMANTIC_R3_REQUIRED")
+        if "direction" in req:
+            need(req.get("release") == "next" and req.get("queue") == "empty", "SEMANTIC_R3_REQUIRED")
     if req.get("operation") == "module-release":
         need(set(req) == common | {"operation", "module"} and isinstance(req["module"], str)
              and req["module"] in policy["modules"] and (req["phase"] in ("plan", "apply", "migrate")

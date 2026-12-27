@@ -544,6 +544,36 @@ class AnyOrigin(unittest.TestCase):
         with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
             T2.check_profile(original, dict(original, configurationSha256=model['targetSha256']), returning=False, model=model)
 
+    def test_generation_pair_after_reserved_head(self):
+        base, retained = list(self.publications())[-1]
+        origin = self.issue(self.selected(base, retained), base)
+        C = self.C
+        pins = dict(profileSha256="3"*64, receiptSha256="4"*64, targetSha256="5"*64)
+
+        def select(forward=None):
+            inputs = self.selected(origin, retained, forward)
+            files = inputs["files"]
+            choice = C.document(files[T2.INPUT])
+            target = dict(choice["originalProfile"], image="sha256:"+"7"*64, configurationSha256="5"*64)
+            choice.update(schema=T2.GENERATION_RELEASE, generation=pins, siteSha256="8"*64,
+                          forwardProfile=target if forward else None)
+            files[T2.INPUT] = C.canonical(choice)
+            files["semanticProfile"] = C.canonical(choice["originalProfile"] if forward else target)
+            return inputs
+
+        inputs = select()
+        selected = T2.selection(inputs["files"][T2.INPUT], C.document)
+        site = dict(schema=self.book["GENERATION_SITE"], generation=pins, originalCid=selected["originalCid"])
+        self.book["check_selection"](site, "8"*64, selected)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.book["check_selection"](dict(site, generation=dict(pins, receiptSha256="6"*64)), "8"*64, selected)
+        with self.assertRaises(T2.A.OperationDenied):
+            T2.selection(self.selected(origin, retained)["files"][T2.INPUT], C.document)
+        forward = self.issue(inputs, origin)
+        back = self.issue(select(forward), forward)
+        self.assertEqual(self.fixture.head(back)["authorization"]["supersedes"], C.sha(forward["authorization"]))
+        T2.retained_authorization(selected["base"], self.fixture.head(back)["authorization"])
+
     def test_row_model_signed_pair(self):
         base, retained = list(self.publications())[-1]
         origin = self.issue(self.selected(base, retained), base)

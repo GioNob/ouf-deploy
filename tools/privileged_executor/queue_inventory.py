@@ -1,5 +1,6 @@
 """PostgreSQL readback. The private subject directory maps every pending row to its tenant."""
 import json
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -33,15 +34,23 @@ def permit(rows, policy, approved):
 
 
 class Queue:
-    def __init__(self, profile, docker_socket):
+    def __init__(self, profile, docker_socket, *, peer=False):
         self.cfg = profile
         self.socket = docker_socket
+        self.peer = peer
 
     def query(self, statement, *, deadline=None):
         c = self.cfg
         args = ["/usr/bin/docker", "exec", "-i", "-e", "PGOPTIONS=-cdefault_transaction_read_only=on",
                 c["container"], "psql", "-X", "-w", "-q", "-P", "pager=off", "-v", "ON_ERROR_STOP=1",
                 "-h", c["socket"], "-U", c["role"], "-d", c["database"], "-A", "-t"]
+        if self.peer:
+            # The separate cluster accepts only local postgres peer. Drop
+            # privileges before reading any application tables.
+            need(re.fullmatch("[a-z_][a-z0-9_]{0,62}", c["role"]), "QUEUE_PROFILE")
+            args[3:3] = ["-u", "postgres"]
+            args[args.index("-U") + 1] = "postgres"
+            statement = 'SET LOCAL ROLE "' + c["role"] + '";\n' + statement
         timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
         need(timeout > 0, "INGRESS_WINDOW_EXPIRED")
         sql = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL row_security=off;\n"

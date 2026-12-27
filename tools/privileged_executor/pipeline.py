@@ -7,6 +7,8 @@ from pathlib import Path
 import time
 from urllib.parse import quote
 
+import subprocess
+from module_release import generation as db_generation
 from ingress import verified
 from mandate import PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
@@ -14,7 +16,7 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, V33, predecessor_migrations, row_candidate, row_environment, row_origin
+from semantic_t2_install_books import GENERATION_SITE, ROW_SITE, generation_site, ROW_DRIFT, V33, predecessor_migrations, row_candidate, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -385,7 +387,7 @@ class Cutover:
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
-        extra = ("rowModel", "rowDatabase", "rowSiteSha256", "discoveryCalculations") + (("successorImage", "predecessorImage") if self.forward else ())
+        extra = ("semanticGeneration", "rowModel", "rowDatabase", "rowSiteSha256", "discoveryCalculations") + (("successorImage", "predecessorImage") if self.forward else ())
         frame.update({key: first[key] for key in extra if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
@@ -765,6 +767,8 @@ class Cutover:
             self.bind_return(source_head + 2)
         if (self.root / "forward").exists() and not (self.forward and inactive_forward(self)):
             need(self.original()["head"] == source_head, "ACTIVE_RELEASE_MISMATCH")
+        if "generation" in self.cfg.get("modules", {}).get("semantic", {}):
+            reconcile_generation_gate(self, version)
         prior = None
         if (self.root / direction).exists():
             prior = self.owner(direction)
@@ -791,6 +795,11 @@ class Cutover:
             old = self.engine.inspect(self.name)
             spec, baseline, adopted = self.cfg.get("successorImage"), {}, None
             model = row_model(self.cfg)
+            separate = database.generation_profile(self.cfg)
+            if separate:
+                need(self.next_release and version > 40 and self.req["queue"] == "empty"
+                     and version == max(map(int, self.cfg["semanticT2Base"]["releases"])),
+                     "SEMANTIC_GENERATION_PROFILE")
             if model is not None:
                 need(self.next_release and version == max(map(int, self.cfg["semanticT2Base"]["releases"])), ROW_DRIFT)
             if self.next_release and version == 40 and "semanticT2Base" in self.cfg:
@@ -834,13 +843,18 @@ class Cutover:
                 names = [self.name, *(endpoint.get("Aliases") or []), *(endpoint.get("DNSNames") or [])]
                 stable = binding[0].lower() in {name.lower() for name in names}
                 proof = self.dns_before_stop(old, profile, stable=stable)
-                frame.update(originalNetworkingConfig=original_networking(row_projection(old) if model else old),
+                frame.update(originalNetworkingConfig=original_networking(row_projection(old) if model or separate else old),
                              semanticDns={**proof, "originalStable": stable})
             if self.next_release:
                 frame["retainedName"] = self.retained_name
             need(self.engine.inspect(self.retained_name, True) is None, "RETAINED_NAME_IN_USE")
             frame["archivedFailure"] = self.archived_failure()
             if spec is not None:
+                if separate:
+                    release = self.cfg["semanticT2Base"]["releases"][str(version)]
+                    site = read(store.bound(release["site"]))
+                    generation_site(site, separate, need)
+                    database.generation_receipt(separate, site, old)
                 admission = {"row_archive": baseline["rowModel"]["archiveSha256"]} if model is not None else {}
                 image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get, **admission)
                 if model is not None:
@@ -851,6 +865,13 @@ class Cutover:
                 if model is not None:
                     need(frame["request"] == request and frame["target"] == target, ROW_DRIFT)
                     frame["discoveryCalculations"] = discovery.reviewed_calculations(self.cfg, frame)
+                if separate:
+                    need(frame["target"]["configurationSha256"] == site["generation"]["targetSha256"],
+                         "SEMANTIC_GENERATION_PROFILE")
+                    pair = database.generation_plan(self.cfg, self.queue, old, frame)
+                    need(site["originalCid"] == old["Id"] and pair["destination"]["bootstrapReceiptSha256"]
+                         == site["generation"]["receiptSha256"], "SEMANTIC_GENERATION_PROFILE")
+                    frame["semanticGeneration"] = dict(pair, site=site["generation"])
         else:
             need((self.root / "forward").is_file() or (self.root / "completed-forward").is_file(), "ACTIVE_FORWARD_REQUIRED")
             first = self.original()
@@ -866,6 +887,9 @@ class Cutover:
             self.retained(first)
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
+            if "semanticGeneration" in first:
+                frame.update(semanticGeneration=first["semanticGeneration"], template=first["template"])
+                verify_row_database(self, frame)
             if "rowModel" in first:
                 check_row_transition(self, first["rowModel"], first["old"], version)
                 frame.update({k: first[k] for k in ("rowModel", "rowDatabase", "rowSiteSha256", "discoveryCalculations")})
@@ -1140,8 +1164,7 @@ class Cutover:
                  "SEMANTIC_DNS_CENSUS_DRIFT")
         self.closed(self.supervisor(version))
         if stage["issue"]:
-            if "rowDatabase" in plan:
-                database.verify(database.Database(self.cfg), plan["rowDatabase"])
+            verify_row_database(self, plan)
             if self.next_release and self.forward:
                 self.bind_return(version + 2)
             # The existing issuer revalidates its frozen input bundle, mandate and head under lock.
@@ -1225,6 +1248,13 @@ class Cutover:
                 time_floor = time.time_ns() // 1000
                 if self.next_release or netns.dispatch_lock_options():
                     save(log.path / "proof-since", time_floor, replace=True)
+                # JAR hashing and the TLS probe can outlast the kernel tick.
+                # Run them immediately before taking the ingress lock.
+                if "semanticGeneration" in plan:
+                    proof = gated_drain_proof(self, plan, cid)
+                    if self.forward:
+                        need(proof["generationReview"] == stage["generationReview"],
+                             "SEMANTIC_MIGRATION_INVENTORY_DRIFT")
                 with ExitStack() as ingress:
                     deadline = until(lambda: ingress.enter_context(verified(sup, profile, cid, seq)),
                                      60, "GATE_RELEASE_HELD", pause=INGRESS_PAUSE)
@@ -1232,6 +1262,7 @@ class Cutover:
                     verify_gate_release(self, plan, deadline, stage)
                     signal_once(self.engine, log, cid, profile, generation, deadline, before_send=recheck_dns)
             until(lambda: self.ready(cid, profile, generation), 120, "READINESS_HELD")
+            verify_started_generation(self, plan, stage)
             if self.next_release and not self.forward and needs_source_probe(plan, stage):
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
@@ -1402,7 +1433,22 @@ class Cutover:
     def execute(self, review):
         try:
             return self.execute_phase(review)
+        except (db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
+            if "generation" in self.cfg.get("modules", {}).get("semantic", {}) and (
+                    isinstance(error, (ConnectionError, TimeoutError, subprocess.TimeoutExpired))
+                    or isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
+                    or isinstance(error, db_generation.op.Held) and db_generation.transient(error)):
+                return {"status": "RETRY", "reason": "SEMANTIC_GENERATION_UNAVAILABLE",
+                        "digest": self.req.get("digest")}
+            if isinstance(error, db_generation.op.Held):
+                raise Held(str(error)) from None
+            raise
         except Held as error:
+            if ("generation" in self.cfg.get("modules", {}).get("semantic", {}) and
+                    (str(error).split("/")[0] in {"READINESS_HELD", "GATE_RELEASE_HELD", "INGRESS_WINDOW_EXPIRED",
+                                                   "FINAL_READBACK_HELD", "GATE_HELD", "LEASE_EXPIRED"})):
+                return {"status": "RETRY", "reason": "SEMANTIC_GENERATION_UNAVAILABLE",
+                        "digest": self.req.get("digest")}
             if not any((self.root / key).is_file() for key in ("forward", "return", "completed-forward", "last-closed")):
                 raise
             prior = getattr(error, "public_context", None)
@@ -1455,7 +1501,10 @@ class Cutover:
                  "WORKER_PROOF_SCOPE")
             need("proof" in self.cfg["queue"], "WORKER_PROOF_PROFILE_REQUIRED")
             accept()
-            proof = self.queue.worker(result["proofSince"])
+            queue = self.queue
+            if "semanticGeneration" in plan:
+                queue = database.generation_queue(self.cfg, plan["semanticGeneration"])
+            proof = queue.worker(result["proofSince"])
             save(self.path / "worker-proof", proof)
             return {"digest": digest(proof), "proof": proof["state"]}
         if phase == "apply":
@@ -1479,7 +1528,10 @@ class Cutover:
             migration = migration_review(plan, stage)
             if migration:
                 proof = stage.get("databaseMigration")
-                new = proof["rows"][proof["applied"]:] if proof else plan["successorImage"]["newMigrations"]
+                if "generationReview" in stage:
+                    new = plan["successorImage"]["migrations"]
+                else:
+                    new = proof["rows"][proof["applied"]:] if proof else plan["successorImage"]["newMigrations"]
                 return {"digest": migration, "migrationCount": len(new), "migrationsSha256": digest(new),
                         **({"pending": new} if proof else {}),
                         "imageId": stage["profile"]["image"]}
@@ -3073,7 +3125,9 @@ def next_release_fields(cfg, version, spec, predecessor, adopted):
     release = cfg.get("semanticT2Base", {}).get("releases", {}).get(str(version))
     if release:
         site = read(store.bound(release["site"]))
-        need(site["image"] == spec["ci"]["imageId"], "SEMANTIC_T2_RELEASE_SITE_DRIFT")
+        need(site["image"] == spec["ci"]["imageId"] and
+             (site.get("schema") == GENERATION_SITE) == ("generation" in cfg.get("modules", {}).get("semantic", {})),
+             "SEMANTIC_T2_RELEASE_SITE_DRIFT")
         fields["predecessorImage"] = {"ci": {"imageId": predecessor["ci"]["imageId"]},
                                       "migrations": predecessor["migrations"]}
     return fields
@@ -3229,7 +3283,7 @@ def inactive_forward(self):
 
 
 def semantic_create_options(self, dns):
-    return {"worker_enabled": self.next_release, "dns": dns, "mirror": self.cfg.get("semantic", {}).get("ontopia"),
+    return {"worker_enabled": self.next_release, "dns": dns, "generation_profile": database.generation_profile(self.cfg), "mirror": self.cfg.get("semantic", {}).get("ontopia"),
             "review_batch": review_batch_enabled(self.cfg), "row_model": row_model(self.cfg)}
 
 
@@ -3309,7 +3363,67 @@ def checked_queue_direction(self):
     return self.req["direction"]
 
 
+def reconcile_generation_gate(self, version):
+    """Repair only a lost receipt for an observed, owned effect. Never dispatch here."""
+    direction = "return" if (self.root / "return").exists() else "forward"
+    if not (self.root / direction).exists():
+        return
+    pointer = self.pointer(direction)
+    directory = self.root / pointer["run"]
+    plan = read(directory / "plan")
+    if "semanticGeneration" not in plan or (directory / "start-gate.receipt").exists():
+        return
+    need(pointer["plan"] == digest(plan) and plan["head"] == version
+         and plan["profileSha256"] == digest(self.cfg) and self.authority() == plan["authority"],
+         "GATED_RESUME_UNPROVEN")
+    if direction == "forward":
+        origin = self.forward_creation()
+        if not (origin / "create.receipt").exists() and (origin / "create.claim").exists():
+            first = read(origin / "plan")
+            claim = read(origin / "create.claim")
+            request = first["request"]
+            need(claim == {"request": digest(request), "parent": digest(first)}
+                 and request == plan["request"] and first["semanticGeneration"] == plan["semanticGeneration"],
+                 "CREATE_CLAIM_DRIFT")
+            self.closed(self.supervisor(version))
+            self.retained(first)
+            doc = self.engine.inspect(self.name)
+            cid = doc["Id"]
+            need(hex64(cid) and cid != first["old"] and never_started(doc["State"])
+                 and doc["Config"]["Labels"]["ouf.semantic.bootstrap"]
+                 == self.cfg["modules"]["semantic"]["generation"]["bootstrapSha256"], "CREATE_CID_REQUIRED")
+            self.engine.stopped_gate(cid, self.name, request, first["target"]["image"])
+            save(origin / "create.receipt", {"planSha256": digest(claim), "result": cid,
+                                              "observedBy": self.req["run"]})
+    if not (directory / "start-gate.claim").exists():
+        return
+    claim = read(directory / "start-gate.claim")
+    cid = (read(self.forward_creation() / "create.receipt") if direction == "forward"
+           else read(directory / "reconnect.receipt"))["result"]
+    need(claim == {"cid": cid, "parent": digest(plan)}, "START_GATE_CLAIM_DRIFT")
+    if not self.engine.inspect(cid)["State"]["Running"]:
+        return
+    self.closed(self.supervisor(version))
+    target = allocated_profile(plan, cid) if direction == "forward" else plan["original"]
+    self.engine.process(cid, target, "GATE_WAITING")
+    save(directory / "start-gate.receipt", {"planSha256": digest(claim), "result": None,
+                                             "observedBy": self.req["run"]})
+
+
+def verify_started_generation(self, plan, stage):
+    if "semanticGeneration" not in plan:
+        return
+    if self.forward:
+        candidate = self.engine.inspect(stage["cid"])
+        database.verify_generation(self.cfg, self.queue, plan, candidate=candidate, proof=stage["generationReview"])
+    else:
+        verify_row_database(self, plan)
+
+
 def verify_row_database(self, plan, *, deadline=None):
+    if "semanticGeneration" in plan:
+        need(self.req["queue"] == "empty" and "rowModel" not in plan, "SEMANTIC_GENERATION_PROFILE")
+        database.verify_generation(self.cfg, self.queue, plan, deadline=deadline)
     if "rowModel" in plan:
         need(self.req["queue"] == "empty" and "rowDatabase" in plan, ROW_DRIFT)
         database.verify(database.Database(self.cfg), plan["rowDatabase"], deadline=deadline)
@@ -3338,7 +3452,12 @@ def verify_row_request(self, plan):
 
 def verify_gate_release(self, plan, deadline, stage):
     # Fail before consuming the one-shot signal claim. Both reads share the ingress deadline.
-    verify_row_database(self, plan, deadline=deadline)
+    if "semanticGeneration" in plan:
+        pair = plan["semanticGeneration"]
+        need(database.active_frame(self.queue, pair["origin"]["databaseOid"], deadline=deadline)
+             == pair["sourceFrame"], "ORIGIN_CHANGED")
+    else:
+        verify_row_database(self, plan, deadline=deadline)
     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], required_queue(plan))
     if "rowModel" in plan:
         verify_row_request(self, plan)
@@ -3417,6 +3536,20 @@ def drain_before_stop(self, plan, version, sup):
 
 
 def gated_drain_proof(self, plan, cid):
+    if "semanticGeneration" in plan:
+        if not self.forward:
+            need(cid == plan["old"] and plan["request"] == self.return_request(self.original()),
+                 "RETURN_BASELINE_CHANGED")
+            verify_row_database(self, plan)
+            return {}
+        candidate = self.engine.inspect(cid)
+        rows, _ = database.reviewed(candidate, plan["successorImage"]["migrations"])
+        proof = database.full_inventory(rows)
+        need(semantic_configuration(row_projection(candidate)) == plan["semanticGeneration"]["site"]["targetSha256"]
+             and candidate["Image"] == plan["successorImage"]["ci"]["imageId"]
+             and database.route(candidate["Config"]) == "spring-flyway", "SEMANTIC_GENERATION_PROFILE")
+        database.verify_generation(self.cfg, self.queue, plan, candidate=candidate)
+        return {"generationReview": proof}
     if "rowModel" not in plan:
         return {}
     check_row_transition(self, plan["rowModel"], plan["old"], plan["head"], plan["sequence"], drained=True)

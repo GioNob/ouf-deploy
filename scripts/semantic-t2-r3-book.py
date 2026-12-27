@@ -13,7 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
-    LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_row_transition)
+    GENERATION_SITE, generation_commitment, row_projection, LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -296,7 +296,10 @@ def adoption(args, site, reader, index, base, settings):
 
 
 def check_selection(site, site_digest, selected):
-    if site.get('schema') == ROW_SITE:
+    if site.get('schema') == GENERATION_SITE:
+        C.require(selected['schema'] == T2.GENERATION_RELEASE and selected['siteSha256'] == site_digest
+                  and selected['generation'] == site['generation'] and selected['originalCid'] == site['originalCid'], SITE_DRIFT)
+    elif site.get('schema') == ROW_SITE:
         C.require(selected['schema'] == T2.ROW_RELEASE and selected['siteSha256'] == site_digest
                   and selected['rowModel'] == site['rowModel'] and selected['originalCid'] == site['originalCid']
                   and selected['originalProfile']['image'] == site['rowModel']['sourceImage']
@@ -401,6 +404,10 @@ def freeze_release(args, site, custody, reader, index, base, settings):
                  'originalProfile': original, 'originalCid': site['originalCid'],
                  'selectedCid': current['Id'], 'forwardProfile': forward_profile,
                  'forwardAuthorization': previous if is_return else None}
+    if site['schema'] == GENERATION_SITE:
+        if not is_return:
+            C.require(S.semantic_configuration(row_projection(current)) == site['generation']['targetSha256'], SITE_DRIFT)
+        selection.update(schema=T2.GENERATION_RELEASE, generation=site['generation'], siteSha256=args.site_sha256)
     if model is not None:
         direction = 'return' if is_return else 'forward'
         selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256=args.site_sha256,
@@ -432,13 +439,17 @@ def command(args):
     native = I.native_switch()
     reader = I.Reader()
     site = C.document(reader.read(args.site, args.site_sha256))
-    release = site['schema'] in (SITE, ROW_SITE)
+    separate = site['schema'] == GENERATION_SITE
+    release = site['schema'] in (SITE, ROW_SITE, GENERATION_SITE)
+    if separate:
+        C.require(args.mode != 'adopt-plan', SITE_DRIFT)
+        generation_commitment(site.get('generation'), C.require)
     extra = {'rowModel'} if site['schema'] == ROW_SITE else set()
     if extra:
         C.require(args.mode != 'adopt-plan', SITE_DRIFT)
         if site['rowModel']['roles'] == STEP_B:
             extra.add('closedA')
-    C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} | extra if release else SITE_KEYS)
+    C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} | extra | ({'generation'} if separate else set()) if release else SITE_KEYS)
               and (release or site['schema'] == 'ouf.semantic-provider-r3-t2-book-site.v1'),
               SITE_DRIFT)
     if extra:
@@ -465,7 +476,7 @@ def command(args):
                                          C.sha(raw_base)), T2.DRIFT)
     if release:
         pair = T2.origin_pair(base)
-        C.require(extra or origin not in LEGACY_EXCLUDED, SITE_DRIFT)
+        C.require(extra or separate or origin not in LEGACY_EXCLUDED, SITE_DRIFT)
         C.require(T2.D115.hashed(site['originalCid']) and type(site['image']) is str
                   and T2.D115.IMAGE.fullmatch(site['image']), SITE_DRIFT)
         C.require(args.sequence in ((origin,) if args.operation == 'prepare' else pair), T2.DRIFT)

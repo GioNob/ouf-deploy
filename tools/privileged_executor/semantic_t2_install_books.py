@@ -13,6 +13,21 @@ OCCUPIED = "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"
 HISTORY = "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT"
 
 
+GENERATION_SITE = "ouf.semantic-provider-r3-t2-book-site.v6"
+
+
+def generation_commitment(value, check):
+    check(type(value) is dict and value.keys() == {"profileSha256", "receiptSha256", "targetSha256"}
+          and all(evidence_digest(pin) for pin in value.values()), "SEMANTIC_GENERATION_PROFILE")
+
+
+def generation_site(site, profile, check):
+    check(site["schema"] == GENERATION_SITE and "generation" in profile
+          and site["image"] == profile["ci"]["imageId"], "SEMANTIC_GENERATION_PROFILE")
+    generation_commitment(site.get("generation"), check)
+    check(site["generation"]["profileSha256"] == digest(profile), "SEMANTIC_GENERATION_PROFILE")
+
+
 ROW_SITE = "ouf.semantic-provider-r3-t2-book-site.v5"
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
@@ -443,8 +458,8 @@ def check_activation(first, site, evidence, spec, state, check, safe):
     row_origin(model, plan["successorImage"], spec, check)
 
 
-def check_signed_origin(site, evidence, chain, check, safe, *, previous=None):
-    n = site["rowModel"]["origin"]
+def check_signed_origin(site, evidence, chain, check, safe, *, previous=None, origin=None):
+    n = site["rowModel"]["origin"] if origin is None else origin
     path = chain / f"{n}.json"
     raw = private_file(path, check, safe)
     head = json.loads(raw, object_pairs_hook=unique)
@@ -484,7 +499,17 @@ def validate_retirement(cfg, previous, state, check, safe, book_file):
         n, = added
         check(releases.keys() - old_releases.keys() == {str(n)} and max(map(int, releases)) == n, HISTORY)
     for n, evidence in current.items():
-        validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence, n in added)
+        active, installed = cfg, previous
+        if "generation" in cfg.get("modules", {}).get("semantic", {}) and n < max(current):
+            # Replay prior qualifications against their displaced wrapper pins.
+            displaced = releases[str(max(current))]["generationReplacement"]["before"]
+            active = dict(cfg, runbooks={**cfg["runbooks"], **displaced})
+            installed = dict(previous, runbooks={**previous["runbooks"], **displaced})
+            if "rowRoles" in releases.get(str(n), {}):
+                prior = cfg["modules"]["semantic"]["previousRowImage"]
+                active = dict(active, nextSuccessorImage=prior)
+                installed = dict(installed, nextSuccessorImage=prior)
+        validate_issuance(active, installed, state, check, safe, book_file, n, evidence, n in added)
 
 
 def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence, fresh):
@@ -505,7 +530,11 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     replacement = releases[retained].get("rowModelReplacement")
     roles = releases[retained].get("rowRoles")
     activation = roles == STEP_B
-    check((roles == STEP_A) == (replacement is not None), ROW_DRIFT)
+    separate = "generationReplacement" in releases[retained]
+    if separate:
+        check(roles is None and replacement is None, HISTORY)
+        replacement = releases[retained]["generationReplacement"]
+    check((roles == STEP_A or separate) == (replacement is not None), ROW_DRIFT)
     for op in ("issue", "upgrade"):
         role = f"{op}-{n + 1}"
         if replacement is not None:
@@ -551,6 +580,12 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
                       manifest=manifest)
         if fresh:
             check(not any(os.path.lexists(custody / f"semantic-t2-{v}") for v in (n + 1, n + 2)), OCCUPIED)
+    if separate:
+        generation_site(new_site, cfg["modules"]["semantic"], check)
+        check(new_site["custody"] != old_site["custody"], HISTORY)
+        if fresh:
+            check(not any(os.path.lexists(Path(new_site["custody"]) / f"semantic-t2-{v}")
+                          for v in (n + 1, n + 2)), OCCUPIED)
     if activation:
         book_file(new_site["closedA"], HISTORY)
         check(new_site["closedA"]["sha256"] == evidence["completedForwardSha256"]
@@ -579,7 +614,10 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     if activation:
         return
     plan, stage = validate_completed_forward(state, evidence, check, safe, n)
-    if replacement is not None:
+    if separate:
+        check(stage["cid"] == new_site["originalCid"] and stage["profile"]["image"]
+              == cfg["modules"]["semantic"]["oldImage"], HISTORY)
+    elif replacement is not None:
         image = plan["successorImage"]
         spec = cfg["nextSuccessorImage"]
         model = new_site["rowModel"]
@@ -956,7 +994,21 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     check(isinstance(releases, dict), "SEMANTIC_T2_RELEASE_PROFILE")
     retired = retirements(base)
     row_steps = {int(k): b["rowRoles"] for k, b in releases.items() if isinstance(b, dict) and "rowRoles" in b}
-    check(bool(row_steps) == ("rowModel" in semantic), ROW_DRIFT)
+    module = cfg.get("modules", {}).get("semantic", {})
+    separate = "generation" in module
+    latest = max(map(int, releases), default=0)
+    installed = root / "profile.json"
+    previous = json.loads(installed.read_bytes(), object_pairs_hook=unique) if existing(installed) else {}
+    historical = cfg
+    if separate:
+        check("rowModel" not in semantic and latest in retired and latest > max(row_steps, default=0)
+              and "generationReplacement" in releases[str(latest)], HISTORY)
+        if row_steps:
+            prior = previous.get("modules", {}).get("semantic", {}).get("previousRowImage", previous["nextSuccessorImage"])
+            check(module["previousRowImage"] == prior, HISTORY)
+            historical = dict(cfg, nextSuccessorImage=prior)
+    else:
+        check(bool(row_steps) == ("rowModel" in semantic), ROW_DRIFT)
     if row_steps:
         db = cfg.get("semanticDatabase")
         # The site reads the queue with the same role that owns ouf_sem: the drain
@@ -964,7 +1016,7 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
         check(isinstance(db, dict) and db.get("schema") == "ouf_sem", "SEMANTIC_DATABASE_PROFILE_REQUIRED")
         first = min(row_steps)
         check(row_steps in ({first: STEP_A}, {first: STEP_A, first + 1: STEP_B})
-              and row_steps.keys() <= retired.keys() and max(row_steps) == max(map(int, releases)), ROW_DRIFT)
+              and row_steps.keys() <= retired.keys() and (separate or max(row_steps) == latest), ROW_DRIFT)
         proof = releases[str(first)].get("rowModelReplacement")
         pins = {f"{op}-{first + 1}" for op in ("issue", "upgrade")}
         check(isinstance(proof, dict) and proof.keys() == {"before", "after", "oldManifest", "newManifest", "family"}
@@ -985,21 +1037,25 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     for origin, books in releases.items():
         check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
               and isinstance(books, dict)
-              and set(books) - {"rowModelReplacement", "rowRoles"} == {"site", "python", "delivery", "d042", "volatileSource"},
+              and set(books) - {"rowModelReplacement", "rowRoles", "generationReplacement"} == {"site", "python", "delivery", "d042", "volatileSource"},
               "SEMANTIC_T2_RELEASE_PROFILE")
         for name in ("site", "python", "d042"):
             book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
         site = json.loads(Path(books["site"]["path"]).read_bytes(), object_pairs_hook=unique)
         row_site = int(origin) in row_steps
+        new_site = separate and int(origin) == latest
+        check(("generationReplacement" in books) == new_site, HISTORY)
+        if new_site:
+            generation_site(site, module, check)
         check(("rowModelReplacement" in books) == (books.get("rowRoles") == STEP_A)
-              and (row_site or int(origin) not in LEGACY_EXCLUDED), ROW_DRIFT)
+              and (row_site or new_site or int(origin) not in LEGACY_EXCLUDED), ROW_DRIFT)
         if row_site:
-            check_row_site(site, cfg, check, active=int(origin) == max(row_steps))
+            check_row_site(site, historical, check, active=not separate and int(origin) == max(row_steps))
             check(site["rowModel"]["origin"] == int(origin) and site["rowModel"]["roles"] == books["rowRoles"],
                   ROW_DRIFT)
             if books["rowRoles"] == STEP_A:
                 source_image = site["rowModel"]["sourceImage"]
-        check(site["schema"] == (ROW_SITE if row_site else "ouf.semantic-provider-r3-t2-book-site.v2")
+        check(site["schema"] == (ROW_SITE if row_site else GENERATION_SITE if new_site else "ouf.semantic-provider-r3-t2-book-site.v2")
               and re.fullmatch(r"sha256:[0-9a-f]{64}", site["image"]),
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")
         release_images[int(origin)] = site["image"]
@@ -1023,8 +1079,6 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     if release_images:
         check(release_images[max(release_images)] == cfg["nextSuccessorImage"]["ci"]["imageId"],
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")
-    installed = root / "profile.json"
-    previous = json.loads(installed.read_bytes(), object_pairs_hook=unique) if existing(installed) else {}
     validate_retirement(cfg, previous, root / "state", check, safe, book_file)
     return legacy_last, release_versions
 
@@ -1059,6 +1113,8 @@ def review_profile_transition(spec, profile, previous, current, installation_loc
     replacement = books.get("rowModelReplacement")
     if replacement:
         spec[str(profile)]["semanticT2Retirement"]["rowModelReplacement"] = replacement
+    if "generationReplacement" in books:
+        spec[str(profile)]["semanticT2Retirement"]["generationReplacement"] = books["generationReplacement"]
     if qualify is not None:
         try:
             with installation_lock(nonblocking=True):
@@ -1071,6 +1127,17 @@ def review_profile_transition(spec, profile, previous, current, installation_loc
 
 def verify_row_books(previous, cfg, blob, render, check):
     releases = cfg["semanticT2Base"]["releases"]
+    latest = max(map(int, releases))
+    current = releases[str(latest)]
+    if "generationReplacement" in current:
+        proof = current["generationReplacement"]
+        fresh = str(latest) not in previous["semanticT2Base"]["releases"]
+        before = previous["runbooks"] if fresh else proof["before"]
+        check(row_replacement(latest, before, cfg["runbooks"], current, releases[str(latest - 1)], blob,
+                              lambda source: render(source, latest), check) == proof, HISTORY)
+        if not any("rowRoles" in b for b in releases.values()):
+            return
+        cfg = dict(cfg, runbooks={**cfg["runbooks"], **proof["before"]})
     origin, = (int(k) for k, b in releases.items() if b.get("rowRoles") == STEP_A)
     books = releases[str(origin)]
     proof = books["rowModelReplacement"]
@@ -1078,6 +1145,6 @@ def verify_row_books(previous, cfg, blob, render, check):
     before = previous["runbooks"] if fresh else proof["before"]
     check(row_replacement(origin, before, cfg["runbooks"], books, releases[str(origin - 1)], blob,
                           lambda source: render(source, origin), check) == proof, HISTORY)
-    if str(origin + 1) in releases:
+    if releases.get(str(origin + 1), {}).get("rowRoles") == STEP_B:
         activation_pins(origin + 1, books, releases[str(origin + 1)], cfg["runbooks"], blob,
                         lambda source: render(source, origin + 1), check)

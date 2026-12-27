@@ -195,7 +195,7 @@ def inspect(profile, *, initial=False):
               and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
-        if "rowModel" in cfg.get("semantic", {}):
+        if "rowModel" in cfg.get("semantic", {}) or "generation" in cfg["modules"].get("semantic", {}):
             # The shared wrapper keeps its bytes. The new site changes its role.
             # Reproduce the displaced pins from the installation or archived proof.
             old = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
