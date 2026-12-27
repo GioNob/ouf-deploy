@@ -1,7 +1,8 @@
+import hashlib
 import re
 
 from certs import fingerprint
-from common import docker, need, sha
+from common import docker, file, need, sha
 from java_tls import image_file, java_process
 from site_profile import inspect
 
@@ -50,8 +51,19 @@ def assemble(window, row, old_ca=None):
     anchors = {"stage-new": window / "ca.pem"}
     if old_ca is not None:
         anchors = {"stage-old": old_ca, **anchors}
+    if "siteCa" in row:
+        raw = file(row["siteCa"]).read_bytes()
+        need(hashlib.sha256(raw).hexdigest() == row["siteCaSha256"], "SITE_CA_DRIFT")
+        pattern = rb"-----BEGIN CERTIFICATE-----[a-zA-Z0-9+/=\s]+-----END CERTIFICATE-----"
+        certs = re.findall(pattern, raw)
+        need(certs and not re.sub(pattern, b"", raw).strip(), "SITE_CA_FORMAT")
+        for index, pem in enumerate(certs):
+            anchor = work / ("site-" + str(index) + ".pem")
+            anchor.write_bytes(pem + b"\n")
+            anchors[anchor.stem] = anchor
     for name, path in anchors.items():
-        (work / f"{name}.pem").write_bytes(path.read_bytes())
+        if path.parent != work:
+            (work / f"{name}.pem").write_bytes(path.read_bytes())
     original = listed(keytool(row, work, "-list", "-rfc", "-keystore", cacerts,
                               "-storetype", "PKCS12", "-storepass", PASSWORD))
     need(len(original) == row["trustedEntries"], "JDK_ANCHOR_COUNT")

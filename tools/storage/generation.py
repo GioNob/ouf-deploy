@@ -132,17 +132,18 @@ def layout(cfg):
     return leaves
 
 
-def bindings(cfg, root):
+def bindings(cfg, root, path=None):
+    path = path or site.path
     result = {module: [] for module in cfg["modules"]}
     for key, (name, _, _, _) in layout(cfg).items():
         module = STATE.get(key, key.split(".")[0])
-        target = site.path(cfg["spaces"][key]["target"])
+        target = path(cfg["spaces"][key]["target"])
         result[module].append(dict(source=str(root / name), target=str(target),
                                    mode="rw" if key in STATE else "dirRo"))
     for label, row in renewal(cfg, root)["clients"].items():
         result[label].append(dict(source=row["source"], target=row["destination"], mode="dirRo"))
     for rows in result.values():
-        targets = [site.path(row["target"]) for row in rows]
+        targets = [path(row["target"]) for row in rows]
         for i, t in enumerate(targets):
             check(all(not (t.is_relative_to(u) or u.is_relative_to(t)) for u in targets[:i]),
                   "MOUNT_TARGET_OVERLAP")
@@ -163,8 +164,9 @@ def renewal(cfg, root):
     return data
 
 
-def validate(cfg):
-    root = site.path(cfg["root"])
+def validate(cfg, path=None):
+    path = path or site.path
+    root = path(cfg["root"])
     check(re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root)) and not str(root).startswith("//"), "UNSAFE_ROOT")
     component(cfg["generation"])
     ids = {component(cfg["identities"][r]) for r in (*ROLES, "bootstrap")}
@@ -172,7 +174,7 @@ def validate(cfg):
           and ids.isdisjoint(cfg["previous"]["identities"]), "SHARED_IDENTITY")
     check(component(cfg["writeProbe"]) != component(cfg["deniedProbe"]), "PROBE_COLLISION")
     data = renewal(cfg, root)
-    bindings(cfg, root)
+    bindings(cfg, root, path)
     old = cfg["previous"]
     names = [data["server"]["name"], *(data["clients"][r]["name"] for r in ROLES)]
     buckets = [data["clients"][r]["bucket"] for r in ROLES]
@@ -191,7 +193,7 @@ def validate(cfg):
         site.integer(cfg[key], 1, 2**63 - 1)
     ports = [site.integer(p, 1, 65535) for p in (cfg["master"], cfg["volume"], cfg["filer"], data["port"])]
     check(len(set(ports)) == 4, "PORT_COLLISION")
-    targets = [site.path(p) for p in (cfg["dataTarget"], cfg["tmpTarget"], data["server"]["destination"])]
+    targets = [path(p) for p in (cfg["dataTarget"], cfg["tmpTarget"], data["server"]["destination"])]
     for i, t in enumerate(targets):
         check(all(not (t.is_relative_to(u) or u.is_relative_to(t)) for u in targets[:i]),
               "MOUNT_TARGET_OVERLAP")

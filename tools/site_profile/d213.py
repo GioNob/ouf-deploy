@@ -25,6 +25,10 @@ MODULES = {
 }
 STATE = {"udp": ["indice"], "ingestion": ["giornale", "autorita"]}
 SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy", "udp-policy", "ingestion-policy")
+ACCESS_SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy",
+                  "onboarding-private-value", "udp-private-value", "identity", "cursors", "gateway-oidc",
+                  "onboarding-owner", "udp-owner", "ingestion-owner", "semantic-proposal",
+                  "client-onboarding", "client-authorization", "client-ingestion", "client-udp", "client-semantic")
 PUBLIC = ("ca.pem", "postgres.crt", "truststore")
 SPRING = "/app/config/application.properties"
 
@@ -48,7 +52,7 @@ def inputs(site, folder):
          "postgres.", "DBA")
     need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
-                                              "approved", "returnProof"}, "Campi della distinta non ammessi")
+                                              "approved", "returnProof", "access"}, "Campi della distinta non ammessi")
     for module in MODULES:
         row = site.get("modules", {}).get(module, {})
         common = "container ip port database role memoryMiB tmpMiB".split()
@@ -75,7 +79,8 @@ def inputs(site, folder):
         if not (folder / name).is_file():
             errors.append(f"file {name} — PKI")
         need(site.get("files"), [name], "files.", "PKI")
-    for name in SECRETS:
+    secrets = ACCESS_SECRETS if "access" in site else SECRETS
+    for name in secrets:
         if name not in site.get("secrets", []):
             errors.append(f"segreto {name} — custode")
     if errors:
@@ -87,7 +92,7 @@ def inputs(site, folder):
             and all(set(m) == {"database", "imageId", "historySha256", "configSha256", "container", "ip"}
                     for m in site["origin"]["modules"].values()), "Campi origine non ammessi")
     require(set(site["modules"]) == set(MODULES) == set(site["origin"]["modules"]), "Moduli discordanti")
-    require(isinstance(site["secrets"], list) and sorted(site["secrets"]) == sorted(SECRETS),
+    require(isinstance(site["secrets"], list) and sorted(site["secrets"]) == sorted(secrets),
             "Attesi solo nomi dei segreti del custode")
     for item in site["origin"]["modules"].values():
         require(matches(contract.NAME, item["container"]) and matches(r"[a-z_][a-z0-9_]{0,62}", item["database"])
@@ -169,11 +174,14 @@ def evidence_sql(row, facts, folder, staging):
     bootstrap.mcp_scripts(dict(sqlDirectory=str(sql.resolve()), migrations=rows))
     return rows
 
-def application(site, module, row, staging, binds):
+def application(site, module, row, staging, binds, ctx=None):
+    from . import csv_config
     root = site["root"]
     port = "" if site["iamPort"] == 443 else ":" + str(site["iamPort"])
     issuer = f"https://{site['iamHost']}{port}/realms/{site['realm']}"
     base = f"https://{site['domain']}:{site['gatewayPort']}/internal/capabilities/v1/"
+    if ctx:
+        base = ctx["urls"]["public"] + "/internal/capabilities/v1/"
     policy = base + "authorization/policy-bundle/active"
 
     def mount(name, target, pin=None):
@@ -186,18 +194,23 @@ def application(site, module, row, staging, binds):
     ca = site["files"]["ca.pem"]
     if module == "mcp":
         require(row["port"] == 8080, "MCP server richiede porta 8080")
-        return dict(SSL_CERT_FILE=mount("ca.pem", "/trust/ca.pem", ca),
+        env = dict(SSL_CERT_FILE=mount("ca.pem", "/trust/ca.pem", ca),
                     MCP_GATEWAY_ENDPOINT=base + "execute", MCP_GATEWAY_RECOVERY_ENDPOINT=base + "recovery",
                     MCP_AUTHORIZATION_BUNDLE_ENDPOINT=policy, MCP_OIDC_CLIENT_ID=site["client"],
                     MCP_OIDC_TOKEN_ENDPOINT=issuer + "/protocol/openid-connect/token",
                     MCP_OIDC_CLIENT_SECRET_FILE=mount("mcp-client", "/private/client"),
                     MCP_FINGERPRINT_KEY_FILE=mount("mcp-fingerprint", "/private/fingerprint"),
                     OUF_ANALYSIS_RUN_ENABLED="false")
+        if ctx:
+            env.update(csv_config.mcp(site, ctx))
+            env.update(ctx["env"][module])
+        return env
 
     # PgJDBC verify-full uses user.home/.postgresql/root.crt. No DB setting in the file.
     home = "onboarding" if module == "onboarding" else "ouf"
     mount("ca.pem", f"/home/{home}/.postgresql/root.crt", ca)
-    mount("truststore", "/trust/cacerts", site["files"]["truststore"])
+    if not ctx or module == "ingestion":
+        mount("truststore", "/trust/cacerts", site["files"]["truststore"])
     iam = "ouf.iam" if module in ("semantic", "onboarding") else f"ouf.{module}.iam"
     props = {"server.port": row["port"], iam + ".enabled": "true", iam + ".issuer": issuer,
              iam + ".audience": site["audience"]}
@@ -205,7 +218,8 @@ def application(site, module, row, staging, binds):
         props["ouf.runtime-publications.tenant-id"] = site["tenant"]
     else:
         props["ouf.authorization.registry-url"] = policy
-        props["ouf.authorization.registry-token-file"] = mount(module + "-policy", "/private/policy")
+        if not ctx:
+            props["ouf.authorization.registry-token-file"] = mount(module + "-policy", "/private/policy")
     env = {}
     if module == "udp":
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
@@ -214,14 +228,31 @@ def application(site, module, row, staging, binds):
         props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
         props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
         props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"
-    raw = "".join(f"{key}={value}\n" for key, value in sorted(props.items())).encode("ascii")
+    if ctx:
+        props.update(csv_config.properties(site, ctx, module))
+        env.update(ctx["env"][module])
+        if module == "onboarding":
+            mount("rotte.json", "/csv/rotte.json", sha((staging / "rotte.json").read_bytes()))
+        if module in ("onboarding", "udp"):
+            key = ("spring.security.oauth2.client.registration.ouf-ths.client-secret" if module == "onboarding"
+                   else "ouf.udp.codelist-identity-key")
+            mount(module + "-private-value", "/private-values/" + key)
+    raw = properties_bytes(props)
     name = module + ".properties"
     (staging / name).write_bytes(raw)
     mount(name, SPRING, sha(raw))
     return env
 
 
-def module_profile(site, module, plan, db, folder, staging):
+def properties_bytes(props):
+    def escape(value):
+        value = str(value)
+        require("${" not in value, "Spring placeholder not permitted")
+        return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii", "backslashreplace")
+
+
+def module_profile(site, module, plan, db, folder, staging, ctx=None):
     row, root = site["modules"][module], site["root"]
     peer = site.get("instanceReceipt")
     ci = row["ci"]
@@ -235,7 +266,9 @@ def module_profile(site, module, plan, db, folder, staging):
     _package(dict(module=module, ci=ci), module)
     binds = [dict(source=f"{root}/stato/{path}", target="/stato/" + path, mode="rw")
              for path in STATE.get(module, [])]
-    env = application(site, module, row, staging, binds)
+    if ctx:
+        binds = list(ctx["mounts"][module])
+    env = application(site, module, row, staging, binds, ctx=ctx)
     ready = dict(port=row["port"], attempts=site["attempts"], functionsPath=None,
                  path="/health/ready", acceptStatus=[204])
     memory = dict(limitBytes=row["memoryMiB"] << 20)
@@ -250,10 +283,14 @@ def module_profile(site, module, plan, db, folder, staging):
                 "UID:GID o WORKDIR discordante")
         if java:
             ready.update(path="/actuator/health/readiness", acceptStatus=[200], jsonStatus="UP")
+            if ctx:
+                ready["tls"] = dict(address=row["ip"], serverName=row["container"], caFile=root+"/ca.pem")
             if module == "onboarding":
                 ready["functionsPath"] = "/actuator/health/functions"
             memory["maxRamPercentage"] = row["maxRamPercentage"]
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
+            if "JDK_JAVA_OPTIONS" in env:
+                command = ["java", "-jar", "/app/" + jar]
             key = "OUF_" + prefix + "_DB_"
             binding.update(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
                            effectiveDatasource="profile-env")
@@ -277,6 +314,8 @@ def module_profile(site, module, plan, db, folder, staging):
     install = dict(user=user, failedName=row["container"] + "-failed", readonlyRootfs=True,
                    bindRoots=[root], binds=binds, env=[dict(name=k, value=v) for k, v in env.items()],
                    tmpfs=[dict(target="/tmp", options=f"rw,nosuid,nodev,noexec,size={row['tmpMiB']}m,mode=1777")])
+    if ctx and module == "udp":
+        install["tmpfs"] = []
     p = dict(schema=install_contract.SCHEMA, module=module, container=row["container"], ci=ci, install=install,
              journal=db["journal"], inbox=root + "/inbox", dockerSocket=plan["dockerSocket"], nsenter=site["nsenter"],
              fingerprintKeyFile=root + "/fingerprint", gate=dict(command=command), generation=gen,
@@ -329,6 +368,10 @@ def build(site, folder, staging):
     if any(v.get("status") == "RETRY" for v in [observed or {}, *receipts.values()]):
         raise TimeoutError
     require(observed is None or {"postgresCid", "system"} <= observed.keys(), "Ricevuta istanza incompleta — DBA")
+    ctx = None
+    if "access" in site:
+        from . import access
+        ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()})
     profiles, databases, inventories = {}, {}, {}
     for module in MODULES:
         row = site["modules"][module]
@@ -344,7 +387,8 @@ def build(site, folder, staging):
         bootstrap.validate_profile(db, PurePosixPath)
         databases[module] = db
         try:
-            p, rows, facts = module_profile(site, module, plan, db, folder, staging)
+            p, rows, facts = module_profile(site, module, plan, db, folder, staging,
+                                               ctx if module != "semantic" else None)
         except Invalid as exc:
             raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
         except contract.Held as exc:
@@ -354,7 +398,12 @@ def build(site, folder, staging):
         inventories[module] = dict(initial=initial, final=final, history=rows, artifact=facts, profileSha256=digest(p))
     release.separate(site, plan, observed, databases, profiles, inventories, receipts)
     status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
-    return dict(strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
+    extra = {}
+    if ctx:
+        access.check(site, ctx, profiles, staging)
+        extra["access"] = dict(inputSha256=digest(site["access"]),
+                               files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
+    return dict(**extra, strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
                 instanceReceipt=observed, receipts=receipts, databases=databases, modules=profiles,
                 inventories=inventories)
 
@@ -363,9 +412,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--require-access", action="store_true")
     args = parser.parse_args(argv)
     try:
         site = load(args.distinta)
+        require(not args.require_access or "access" in site, "Manca access per CSV")
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
             batch = build(site, args.distinta.parent, staging)
@@ -384,7 +435,7 @@ def main(argv=None):
         pending = sorted(batch["modules"].keys() - batch["receipts"].keys())
         if pending:
             print("Attesa ricevute bootstrap dal DBA per", ", ".join(pending))
-        print("Il custode ha dichiarato i nomi dei segreti", ", ".join(SECRETS))
+        print("Il custode ha dichiarato i nomi dei segreti", ", ".join(sorted(site["secrets"])))
         if "returnProof" in site:
             print("Confronto delle ricevute e del ritorno superato.")
         return 0

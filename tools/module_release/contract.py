@@ -125,7 +125,8 @@ def validate(p):
         require(isinstance(tls["address"], str)
                 and any(tls["address"] == net["ipv4"] for net in p["networks"].values())
                 and matches(rf"{label}(?:\.{label})*", tls["serverName"]) and len(tls["serverName"]) <= 253
-                and all(isinstance(tls[k], str) and "\0" not in tls[k] and Path(tls[k]).is_absolute()
+                and all(isinstance(tls[k], str) and "\0" not in tls[k]
+                        and (Path(tls[k]).is_absolute() or PurePosixPath(tls[k]).is_absolute())
                         and ".." not in Path(tls[k]).parts for k in tls.keys() & ({"caFile"} | client)),
                 "INVALID_READINESS_TLS")
     migration = p["migration"]

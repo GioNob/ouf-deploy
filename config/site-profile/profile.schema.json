@@ -458,7 +458,7 @@
         "volumeId": {"$ref": "#/$defs/id"},
         "secretRef": {"$ref": "#/$defs/reference"},
         "target": {"$ref": "#/$defs/path"},
-        "mode": {"enum": ["ro", "rw"]}
+        "mode": {"enum": ["ro", "rw", "dirRo"]}
       },
       "if": {"required": ["secretRef"]},
       "then": {"properties": {"volumeId": false,"mode": {"const": "ro"}}},
