@@ -123,6 +123,7 @@ class Queue:
           WHERE created_by_subject='ouf-discovery-selfcheck'
             AND provider_policy->>'frameDigest'=p#>>'{{frame,digest}}'
             AND provider_policy->'frameGeneration'=p#>'{{frame,generation}}'
+            AND provider_policy->'selfcheck'->>'digest'=p->>'identity'
           ORDER BY (provider_policy->'selfcheck'->>'attempt')::bigint DESC LIMIT 1)
         SELECT json_build_array(state, request_id, worker_generation, check_info->'attempt',
           requested_artifact_type=p->>'kind' AND intent=p->>'intent' AND preferred_languages=ARRAY['it','en']
