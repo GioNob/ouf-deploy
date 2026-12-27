@@ -196,7 +196,10 @@ class Pilot:
             raise TimeoutError("Tempo percorso esaurito")
         if delay:
             print("Attesa", str(int(delay))+"s", flush=True)
+            started = time.monotonic_ns()
             time.sleep(delay)
+            if getattr(self, "waits", None) is not None:
+                self.waits[0] += time.monotonic_ns() - started
 
     def retry(self, operation):
         delay = 2
@@ -642,16 +645,21 @@ def receipts(root, reader, pilot):
             reconcile(receipt, execution, generations)
 
 
-def run(root, site, reader, refresh):
+def run(root, site, reader, refresh, phase):
     pilot = Pilot(root, site, refresh)
-    pilot.discover()
-    pilot.follow()
-    pilot.retry(lambda: receipts(root,reader,pilot))
-    pilot.mark("vocabolari")
-    pilot.protected()
-    pilot.publish()
-    pilot.public()
-    pilot.follow(reopen=True)
+    with phase(18) as pilot.waits:
+        pilot.discover()
+        pilot.follow()
+    with phase(17) as pilot.waits:
+        pilot.retry(lambda: receipts(root,reader,pilot))
+        pilot.mark("vocabolari")
+    with phase(18) as pilot.waits:
+        pilot.protected()
+    with phase(19) as pilot.waits:
+        pilot.publish()
+        pilot.public()
+        pilot.follow(reopen=True)
+    return pilot.receipt
 
 
 # Return only aggregates and hashes. The execution cannot reach CHECK without

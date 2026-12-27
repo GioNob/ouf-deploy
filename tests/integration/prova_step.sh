@@ -36,4 +36,8 @@ retry sudo unshare --mount --propagation private bash -ec '
   exec /usr/bin/python3 -B -u "$@"
 ' lab \
   tests/integration/prova_generale.py "$step" --name csv732 "${args[@]}" 2>&1 |
+  awk -v output="$RUNNER_TEMP/prova.log" '
+    /^Misura [0-9]+ [0-9]+ [0-9]+$/ {print >> output; next}
+    /^Fine [0-9a-f]+ [0-9a-f]+$/ && length($2)==64 && length($3)==64 {print >> output; next}
+    {print; fflush()}' |
   grep --line-buffered -E '^(TLS (iniziali verificati|ritorno verificato|(avvio|verificato) (authorization|gateway|iam|ingestion|m8|mcp|onboarding|postgres|public|semantic|udp|ritorno))|Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Percorso [a-z]+ [0-9.]+ s|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'

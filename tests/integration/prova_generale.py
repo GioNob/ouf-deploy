@@ -32,6 +32,18 @@ WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
 MODULES = d213.MODULES
 STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso spegni".split()
 
+
+@contextmanager
+def phase(number):
+    """Tempo trascorso escluso il backoff esplicito, anche sui tentativi interrotti."""
+    started = time.monotonic_ns()
+    waits = [0]
+    try:
+        yield waits
+    finally:
+        elapsed = time.monotonic_ns() - started
+        print("Misura", number, (elapsed-waits[0])//1_000_000, waits[0]//1_000_000, flush=True)
+
 def gateway_defaults(names):
     refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
                 semanticProposalOwnerKeyEnv="PROPOSAL_OWNER_KEY", semanticDiscoveryOwnerKeyEnv="DISCOVERY_OWNER_KEY",
@@ -628,11 +640,13 @@ def databases(root, cfg):
     os.chown(directory, 0, uid)
     directory.chmod(0o750)
     initial(root, "postgres", directory)
-    peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
-    planned = generate(root, cfg, "planned", instanceReceipt=peer)
-    receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
-                for name in MODULES}
-    return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
+    with phase(6):
+        peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
+    with phase(7):
+        planned = generate(root, cfg, "planned", instanceReceipt=peer)
+        receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
+                    for name in MODULES}
+        return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
 
 
 def mount(path, target):
@@ -1051,7 +1065,8 @@ def main():
     with (root/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.step == "raccogli":
-            collect(root,args.input,load(args.input/"ci.json"))
+            with phase(3):
+                collect(root,args.input,load(args.input/"ci.json"))
             return
         cfg = load(root/"lock.json")
         require("ouf.rehearsal="+args.name in (json.loads(docker("info","-f","{{json .Labels}}")) or []),
@@ -1067,7 +1082,8 @@ def main():
             return
         site = load(root/"new/inbox/sito.json")
         if args.step == "distinta":
-            generate(root,cfg,"draft")
+            with phase(1):
+                generate(root,cfg,"draft")
             return
         hostnames(root,site)
         if (root/"created").is_dir():
@@ -1076,28 +1092,40 @@ def main():
                     revoke(root/"created",role)
         if args.step == "accendi":
             out = databases(root,cfg)
-            start_iam(root,site,cfg,out,label)
-            provision(root,site,cfg,out)
-            gateway(root,site,cfg,out,label)
-            install(root,out,"onboarding")
-            permissions(root,site,out,initial=True)
-            semantic(root,site,out,label)
-            for name in ("udp","ingestion"):
-                install(root,out,name)
-            start_m8(root,site,cfg,out,label)
-            final = live(root,cfg,out)
-            refresh(final)
-            install(root,final,"mcp")
+            with phase(4):
+                start_iam(root,site,cfg,out,label)
+            with phase(5):
+                provision(root,site,cfg,out)
+            with phase(11):
+                gateway(root,site,cfg,out,label)
+            with phase(10):
+                install(root,out,"onboarding")
+            with phase(12):
+                permissions(root,site,out,initial=True)
+            with phase(13):
+                semantic(root,site,out,label)
+            with phase(14):
+                for name in ("udp","ingestion"):
+                    install(root,out,name)
+            with phase(15):
+                start_m8(root,site,cfg,out,label)
+            with phase(17):
+                final = live(root,cfg,out)
+            with phase(15):
+                refresh(final)
+                install(root,final,"mcp")
         elif args.step == "permessi":
             refresh(root/"live")
-            permissions(root,site,root/"live")
+            with phase(16):
+                permissions(root,site,root/"live")
         elif args.step == "rinnova":
             rotate(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
         elif args.step == "percorso":
             import prova_percorso
-            prova_percorso.run(root, site, reader, refresh)
+            lot = prova_percorso.run(root, site, reader, refresh, phase)
+            print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
 
 
 def reason(text):

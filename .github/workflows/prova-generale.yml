@@ -95,6 +95,11 @@ jobs:
       - name: percorso
         timeout-minutes: 33
         run: bash "$STEP" percorso
+      - name: Simulazione della finestra
+        timeout-minutes: 2
+        run: |
+          sudo /usr/bin/python3 -B -m tools.site_profile.operations simulate /var/lib/ouf-lab-csv732/live \
+            < "$RUNNER_TEMP/prova.log"
       - name: Diagnostica prima dello spegnimento
         if: failure()
         run: sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs
