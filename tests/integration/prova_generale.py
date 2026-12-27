@@ -489,7 +489,7 @@ def install_tls(root, draft):
 
 def transaction(root, role):
     path = Path("/var/lib")/("ouf-"+root.name+"-tls")/"giornale.json"
-    return load(path)["items"].get(role, {}) if path.exists() else {}
+    return json.loads(path.read_bytes())["items"].get(role, {}) if path.exists() else {}
 
 
 def certificate_command(root, role, *options):
@@ -519,7 +519,7 @@ def rotate(root):
     table = load(root/"new/tls.json")
     rows = {k:v for k,v in table["rows"].items() if v["adapter"] == "internal"}
     progress = root/"rinnova.json"
-    log = load(progress) if progress.exists() else {}
+    log = json.loads(progress.read_bytes()) if progress.exists() else {}
     for role, row in rows.items():
         tx = transaction(root, role)
         if tx.get("initial") and tx["phase"] != manager.DONE:
