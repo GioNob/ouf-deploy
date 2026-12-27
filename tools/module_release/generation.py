@@ -156,6 +156,15 @@ def target_binding(p, receipt):
                 generationPeer=True)
 
 
+def check_extensions(module, actual, *, empty, final):
+    initial = {"postgis": "public"} if module == "udp" else {}
+    expected = {"udp": {**initial, "pgcrypto": "ouf_udp"},
+                "semantic": {"pg_trgm": "public", "pgcrypto": "public"}}.get(module, initial)
+    require(isinstance(actual, dict) and initial.items() <= actual.items() <= expected.items()
+            and (not empty or actual == initial), "ADMIN_PREPARATION_CHANGED")
+    require(not final or actual == expected, "ADMIN_PREPARATION_CHANGED")
+
+
 def destination(p, rt, old, candidate, source, *, empty, probe=False, final=False):
     g = p["generation"]
     application_config(p, candidate["Config"], old)
@@ -182,17 +191,19 @@ def destination(p, rt, old, candidate, source, *, empty, probe=False, final=Fals
                 "DATABASE_BINDING_CHANGED")
     facts = database_read(p, rt, postgres.generation_facts, rt, db, dict(g, observer="postgres"), 5432)
     require(facts["system"] != receipt["sourceSystem"], "SAME_POSTGRES_INSTANCE")
-    require(facts["extensions"] == (["postgis"] if p["module"] == "udp" else []), "ADMIN_PREPARATION_CHANGED")
     require(facts["exclusive"] is True, "DATABASE_IN_USE")
     require(not empty or facts["empty"] is True, "DATABASE_NOT_EMPTY")
     keys = ("system", "databaseOid", "roleOid")
     require(all(matches(r"[1-9][0-9]*", facts[k]) for k in keys), "DATABASE_IDENTITY_REQUIRED")
     require(all(facts[k] == receipt[k] for k in keys)
             and facts["marker"] == "module-bootstrap/" + g["bootstrapSha256"], "BOOTSTRAP_RECEIPT_MISMATCH")
+    check_extensions(p["module"], facts["extensions"], empty=empty, final=False)
     if final:
         # The authenticated bootstrap inventory is readable even when the
         # migration history relation has not been created. Poll this evidence
         # before querying a missing relation as if the connection had failed.
+        if facts["empty"] and "flyway" in p["migration"]:
+            raise Retry("MIGRATION_NOT_STARTED")
         require(facts["empty"] is False, "DATABASE_CHANGED")
     if probe:
         networks = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()
@@ -205,6 +216,7 @@ def destination(p, rt, old, candidate, source, *, empty, probe=False, final=Fals
                 | {"marker": facts["marker"]}, "APPLICATION_CONNECTION_UNPROVEN")
     return {"postgresCid": db["postgresCid"], "database": g["database"], "role": role,
             "bootstrapReceiptSha256": digest(receipt),
+            **({"extensions": facts["extensions"]} if final else {}),
             **{k: facts[k] for k in keys}}
 
 
@@ -258,6 +270,7 @@ def review(p, rt, old, candidate, plan):
 def verify_final(p, rt, old, candidate, plan, proof):
     pair = plan["generation"]
     target = destination(p, rt, old, candidate, pair["origin"], empty=False, final=True)
+    extensions = target.pop("extensions")
     require(target == pair["destination"], "DESTINATION_CHANGED")
     migration = p["migration"]
     if "flyway" in migration:
@@ -270,8 +283,17 @@ def verify_final(p, rt, old, candidate, plan, proof):
             require(marker["checksum"] is None and marker["version"] in (None, "0")
                     and marker["script"] in (db["schema"], '"' + db["schema"] + '"'), "FLYWAY_HISTORY_UNPROVEN")
             rows = rows[1:]
-        require(current["db"] == target["databaseOid"] and current["peer"] == target["postgresCid"]
-                and digest(rows) == proof["historySha256"], "FLYWAY_HISTORY_UNPROVEN")
+        require(current["db"] == target["databaseOid"] and current["peer"] == target["postgresCid"],
+                "FLYWAY_HISTORY_UNPROVEN")
+        # A committed prefix may precede the extension DDL. Only the complete
+        # reviewed history can authorize serving, including after a retry.
+        if len(rows) < proof.get("count", 0):
+            expected = flyway.reviewed_inventory(candidate, db)
+            require(digest(expected) == proof["historySha256"] and rows == expected[:len(rows)],
+                    "FLYWAY_HISTORY_UNPROVEN")
+            raise Retry("MIGRATION_HISTORY_PENDING")
+        require(digest(rows) == proof["historySha256"], "FLYWAY_HISTORY_UNPROVEN")
+        check_extensions(p["module"], extensions, empty=False, final=True)
     else:
         rt.candidate_cid = candidate["Id"]
         baseline = {"history": [], "schema": [], "databaseOid": target["databaseOid"]}
@@ -347,7 +369,7 @@ def migration_outcome(p, rt, old, checked, plan, proof):
         except op.Held as exc:
             # An exec may still be committing. A stable mismatch at the
             # deadline permits isolation, never replay or serving.
-            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN")
+            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN", "MIGRATION_HISTORY_PENDING")
                     or attempt + 1 == p["readiness"]["attempts"]):
                 raise
             rt.pause()

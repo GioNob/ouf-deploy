@@ -181,7 +181,9 @@ SELECT json_build_object(
  'system',(SELECT system_identifier::text FROM pg_control_system()),
  'databaseOid',d.oid::text, 'roleOid',r.oid::text,
  'marker',shobj_description(r.oid,'pg_authid'),
- 'extensions',ARRAY(SELECT extname FROM pg_extension WHERE extname<>'plpgsql' ORDER BY extname),
+ 'extensions',(SELECT coalesce(json_object_agg(e.extname,n.nspname),'{}'::json)
+                FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                WHERE e.extname<>'plpgsql' OR n.nspname<>'pg_catalog'),
  'exclusive', d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreatedb
      AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
      AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)

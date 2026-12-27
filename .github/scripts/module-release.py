@@ -3,11 +3,10 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_review import approval, delta_lines
+from release_review import approval, module_call, delta_lines
 
 
 MIGRATION_FIELDS = ("version", "script", "type", "checksum", "success")
@@ -120,12 +119,7 @@ def main():
     e = os.environ
     req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                operation="module-release", module=e["MODULE"], phase=e["PHASE"], digest=e["DIGEST"])
-    wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
-    out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                         input=wire, stdout=subprocess.PIPE)
-    if out.returncode:
-        raise SystemExit(out.returncode)
-    result = json.loads(out.stdout)
+    result = module_call(req)
     stamp = result["digest"]
     if not re.fullmatch("[0-9a-f]{64}", stamp):
         raise SystemExit("Risposta esecutore non valida")

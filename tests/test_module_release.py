@@ -267,6 +267,56 @@ def dedicated_profile(profile):
     profile["migration"].update(mode="dedicated", command=["/usr/local/bin/ouf-mcp", "migrate"])
 
 
+class RetryClient(unittest.TestCase):
+    def test_retry_changed_digest_stops(self):
+        module_call = runpy.run_path(str(ROOT / ".github/scripts/release_review.py"))["module_call"]
+        result = dict(status="RETRY", digest="b"*64, reason="READINESS_NOT_UP")
+        response = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
+        with patch.dict(os.environ, REVIEW_TOKEN="fixture"), patch("subprocess.run", return_value=response) as call:
+            with self.assertRaisesRegex(SystemExit, "INVALID_EXECUTOR_RESPONSE"):
+                module_call(dict(phase="migrate", digest="a"*64))
+            call.assert_called_once()
+
+    def test_retry_clients(self):
+        import textwrap
+        for operation in ("module-release", "module-install"):
+            for terminal in (True, False):
+                with self.subTest(operation=operation, terminal=terminal), tempfile.TemporaryDirectory() as tmp:
+                    summary, output = Path(tmp, "summary"), Path(tmp, "out")
+                    env = dict(GITHUB_RUN_ID="11", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="b"*40,
+                               DIGEST="a"*64, MODULE="udp", PHASE="apply", REVIEW_TOKEN="fixture",
+                               RESUME_PLAN="", GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+                    def reply(*args, **kwargs):
+                        status = "READY" if terminal and call.call_count == 2 else "RETRY"
+                        body = dict(status=status, digest="a"*64, reason="READINESS_NOT_UP", receipt={})
+                        return subprocess.CompletedProcess([], 0, json.dumps(body).encode())
+                    with patch.dict(os.environ, env, clear=True), patch("time.sleep") as sleep, \
+                            patch("subprocess.run", side_effect=reply) as call:
+                        def invoke():
+                            if operation == "module-release":
+                                runpy.run_path(str(ROOT / ".github/scripts/module-release.py"), run_name="__main__")
+                            else:
+                                workflow = (ROOT / ".github/workflows/module-install.yml").read_text(encoding="utf-8")
+                                code = workflow.split("&invoke", 1)[1].split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+                                exec(textwrap.dedent(code), {})
+                        if terminal:
+                            invoke()
+                            self.assertEqual(call.call_count, 2)
+                            sleep.assert_called_once_with(5)
+                        else:
+                            with self.assertRaises(SystemExit) as exc:
+                                invoke()
+                            self.assertEqual(exc.exception.code, 75)
+                            self.assertEqual(call.call_count, 3)
+                            self.assertEqual([c.args for c in sleep.call_args_list], [(5,), (10,)])
+                            report = summary.read_text(encoding="utf-8")
+                            self.assertIn("da riprendere", report)
+                            self.assertIn("resume_plan=" if operation == "module-install" else "piano in corso", report)
+                            self.assertIn("status=RETRY", output.read_text())
+                        self.assertEqual(len({c.kwargs["input"] for c in call.call_args_list}), 1)
+                        self.assertIn("READINESS_NOT_UP", summary.read_text(encoding="utf-8"))
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

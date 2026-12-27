@@ -135,19 +135,16 @@ jobs:
           REVIEW_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/python3 -I -B - <<'PY'
-          import json, os, re, subprocess, sys
+          import json, os, re, sys
           sys.path.insert(0, ".github/scripts")
-          from release_review import approval
+          from release_review import approval, module_call
           e = os.environ
           req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                      operation="module-install", schema="ouf.module-install.v1", module=e["MODULE"],
                      phase=e["PHASE"], digest=e["DIGEST"])
           if e["RESUME_PLAN"]:
               req["resumePlan"] = e["RESUME_PLAN"]
-          wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
-          out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                               input=wire, stdout=subprocess.PIPE, check=True)
-          result = json.loads(out.stdout)
+          result = module_call(req)
           stamp = result["digest"]
           expected = {"plan": "PLANNED", "apply": "READY", "rollback": "ROLLED_BACK"}
           if not re.fullmatch("[0-9a-f]{64}", stamp) or expected[req["phase"]] != result["status"]:

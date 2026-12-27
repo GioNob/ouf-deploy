@@ -201,11 +201,12 @@ class ModuleRelease:
             save(path / (phase + ".result"), response)
             return response
         if phase == "rollback":
-            save(path / "rollback.review", {"request": req, "review": review})
+            operation.confirm(path, "rollback.review", {"request": req, "review": review})
             result = self.reviewed_return() if operation.reviewed.enabled(self.profile) else return_operation.run(self.profile, req["digest"], self.runtime, recover=True)
-            save(path / "rollback.result", result)
             if result["status"] == "RETRY":
+                save(path / "rollback.retry", result, replace=True)
                 return {"status": "RETRY", "digest": req["digest"], "reason": result["reason"]}
+            save(path / "rollback.result", result)
             need(result["status"] == "ROLLED_BACK", result.get("reason", "MODULE_RETURN_HELD"))
             response = {"digest": req["digest"], "status": result["status"]}
             if req["module"] == "mcp" and result.get("batchWriterFenced") is True:
@@ -246,10 +247,16 @@ class ModuleRelease:
         if phase == "apply":
             need(req["digest"] == stamp, "APPROVED_PLAN_DRIFT")
             image_ids = self.image_ids(proposal["plan"])
-            save(path / "apply.review", {"request": req, "review": review})
+            operation.confirm(path, "apply.review", {"request": req, "review": review})
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
-            if "sourcePlan" in proposal["plan"]:
+            if ((path / "apply.retry").is_file() and operation.reviewed.enabled(self.profile)
+                    and ("sourcePlan" in proposal["plan"] or "generation" not in self.profile)):
+                source = proposal["plan"].get("sourcePlan", stamp)
+                need(read(path / "apply.retry")["planSha256"] == source, "MODULE_RETRY_DRIFT")
+                resume = recovery.generation_resume if "generation" in self.profile else operation.reviewed.resume
+                result = resume(self.profile, self.runtime, source)
+            elif "sourcePlan" in proposal["plan"]:
                 result = recovery.resume(self.profile, self.runtime, proposal["plan"])
             else:
                 result = operation.apply(self.profile, stamp, self.runtime, defer_migration=True,
@@ -260,17 +267,17 @@ class ModuleRelease:
             need(read(path / "apply.review")["request"]["digest"] == stamp and stage["status"] == "GATED"
                  and stage["planSha256"] == source and req["digest"] == stage["migrationSha256"],
                  "APPROVED_MIGRATION_DRIFT")
-            save(path / "migrate.review", {"request": req, "review": review})
+            operation.confirm(path, "migrate.review", {"request": req, "review": review})
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
             try:
                 result = operation.migrate(self.profile, source, req["digest"], self.runtime,
-                                           recover="sourcePlan" in proposal["plan"])
+                                           recover="sourcePlan" in proposal["plan"] or (path / "migrate.retry").is_file())
             except ReleaseHeld as error:
                 result = {"status": "HELD", "reason": str(error)}
         if result["status"] == "RETRY":
-            save(path / (phase + ".retry"), result)
-            return {"status": "RETRY", "digest": result["planSha256"], "reason": result["reason"]}
+            save(path / (phase + ".retry"), result, replace=True)
+            return {"status": "RETRY", "digest": req["digest"], "reason": result["reason"]}
         save(path / (phase + ".result"), result)
         if "generation" in self.profile and result["status"] == "ROLLED_BACK":
             return {"status": "ROLLED_BACK", "digest": result["planSha256"]}

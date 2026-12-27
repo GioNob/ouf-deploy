@@ -81,6 +81,7 @@ class FirstInstall(unittest.TestCase):
                 signal(cid)
                 target.extend(flyway.reviewed_inventory(rt.inspect(cid), p["migration"]["flyway"]))
                 facts["empty"] = False
+                facts["extensions"]["pgcrypto"] = "ouf_udp"
                 if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow", "functions"):
                     raise KeyboardInterrupt
 

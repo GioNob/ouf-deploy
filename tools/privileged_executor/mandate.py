@@ -271,6 +271,21 @@ def authorize(req, policy, get, state):
             need(phases == [req["phase"]] and index == 1
                  and read(previous) == {"request": req, "review": review}, "MODULE_INSTALL_REVIEW_DRIFT")
             return review
+    if req.get("operation") == "module-release" and req["phase"] in ("apply", "migrate", "rollback"):
+        from store import read
+        directory = state / req["run"]
+        phase = req["phase"]
+        pending = directory / (phase + ".retry")
+        if pending.is_file():
+            phases = ["apply", "migrate"] if phase == "migrate" else [phase]
+            claim = {"request": req, "review": review}
+            need(read(pending)["status"] == "RETRY" and not (directory / (phase + ".result")).exists()
+                 and not (directory / (phase + ".held")).exists()
+                 and read(directory / "approvals") == phases and index == len(phases)
+                 and read(directory / (phase + ".review")) == claim, "MODULE_RETRY_DRIFT")
+            if phase != "rollback" and reviewed(policy["modules"][req["module"]]):
+                need(read(state / ("module-" + phase + "-" + req["digest"])) == claim, "MODULE_RETRY_DRIFT")
+            return review
     consume_module_approval(req, policy, state, index, review, consume_approval)
     if installing:
         save(receipt, execution)
