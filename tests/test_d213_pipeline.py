@@ -132,12 +132,21 @@ class Pipeline(unittest.TestCase):
                     available.add(module)
             elif number == 11:
                 self.assertIn("apply", advance("gateway-release.yml", action="release"))
-                private = dict(projectionSha256="a"*64)
+                save(state/"gateway-head", dict(status="PENDING", phase="apply", run="80"))
+                pending = operations.plan(batch, state)["nextA2"]
+                self.assertEqual(pending["run"], "80")
+                self.assertIsNone(pending["inputs"])
+                private = dict(stage="AVVIO", projectionSha256="a"*64)
                 head = dict(status="APPLIED", run="80", digest=contract.digest(dict(
                     phase="return", snapshot=contract.digest(private))))
                 save(state/"gateway-head", head)
                 save(state/"80"/"gateway.plan", private)
+                save(state/"80"/"gateway.snapshot", private)
                 save(state/"80"/"gateway.apply.result", head)
+                save(state/"80"/"gateway.snapshot", dict(private, stage="APERTO"))
+                with self.assertRaises((ValueError, contract.Held)):
+                    window.window(batch, state)
+                save(state/"80"/"gateway.snapshot", private)
                 available.add("private")
             elif number == 12:
                 self.assertIn("private", available)
@@ -182,11 +191,12 @@ class Pipeline(unittest.TestCase):
                 row = operations.plan(batch, state)["steps"][17]
                 self.assertIn("apply", advance("gateway-release.yml", action="open-chatbot"))
                 self.assertIn("ontopia_check", row["commands"][-1])
-                opened = dict(private, parent=head, opening=dict(discoverySha256=contract.digest(proof)))
+                opened = dict(private, stage="APERTO", parent=head, opening=dict(discoverySha256=contract.digest(proof)))
                 successor = dict(status="APPLIED", run="91", digest=contract.digest(dict(
                     phase="return", snapshot=contract.digest(opened))))
                 save(state/"gateway-head", successor)
                 save(state/"91"/"gateway.plan", opened)
+                save(state/"91"/"gateway.snapshot", opened)
                 save(state/"91"/"gateway.apply.result", successor)
                 self.assertIsNone(window.window(batch, state)["next"]["workflow"])
             elif number == 19:
@@ -319,6 +329,27 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(report["steps"][6]["machineMs"], 2000)
         self.assertEqual(report["steps"][6]["waitMs"], 5000)
 
+    def test_code_root_permissions(self):
+        from tools.site_profile import operations
+        from types import SimpleNamespace
+        import stat
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            folder = root / "tools"
+            folder.mkdir()
+            source = folder / "module.py"
+            source.touch()
+            modes = {folder: stat.S_IFDIR | 0o755, source: stat.S_IFREG | 0o644}
+            # Simulate Unix permission bits also on Windows and under a private test home.
+            with patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o755)), \
+                    patch.object(Path, "lstat", lambda p: SimpleNamespace(st_mode=modes.get(p, stat.S_IFDIR | 0o755))):
+                operations.check_code_root(str(root))
+                for path, mask in ((folder, 0o004), (folder, 0o001), (source, 0o004), (source, 0o040)):
+                    modes[path] ^= mask
+                    with self.assertRaisesRegex(ValueError, "access.codeRoot"):
+                        operations.check_code_root(str(root))
+                    modes[path] ^= mask
+
     def test_preflight_materials(self):
         from types import SimpleNamespace
         import test_site_access
@@ -361,13 +392,17 @@ class Pipeline(unittest.TestCase):
         self.enterContext(patch.object(operations.ontopia, "snapshot"))
         self.enterContext(patch.object(operations.time, "time", return_value=expiry.instant(report["checkedAt"])))
         before = set(root.rglob("*"))
-        self.assertEqual(operations.preflight(args, batch)["status"], "VERIFIED")
+        with self.assertRaisesRegex(ValueError, "access.codeRoot"):
+            operations.preflight(args, batch)
+        with patch.object(operations, "check_code_root") as check:
+            self.assertEqual(operations.preflight(args, batch)["status"], "VERIFIED")
+            check.assert_called_once_with(site["access"]["codeRoot"])
         self.assertEqual(operations.plan(batch, root, folder=folder)["thsPermissions"], 11)
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
         self.assertEqual(before, set(root.rglob("*")))
         next((folder/"sql").glob("*.sql")).write_bytes(b"changed")
-        with self.assertRaises(contract.Held):
+        with patch.object(operations, "check_code_root"), self.assertRaises(contract.Held):
             operations.preflight(args, batch)
 
     def test_receipts(self):
@@ -400,7 +435,7 @@ class Pipeline(unittest.TestCase):
         (app / "approvals").write_text('["apply"]')
         (app / "apply.result").write_text(json.dumps(dict(planSha256=stamp, cid="1"*64, status="READY",
                 imageId=final["modules"]["onboarding"]["ci"]["imageId"])))
-        self.assertEqual(window.window(final, state)["next"]["step"], "Gateway privato")
+        self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
         self.assertFalse(window.window(final, state)["steps"][5]["inputs"]["worker_proof"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
         self.assertEqual(window.window(draft, state)["githubApprovals"], 13)

@@ -6,7 +6,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import MAX_CHANGE_PATHS
+from gateway_policy import MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -123,31 +123,72 @@ def check_retirement(entry, before, desired, governed):
     raise error
 
 
-def chatbot_routes(projection, values, opening):
-    private = {values["gateway.sourceApi.internalHost"], values["gateway.rowModel.exchangeHost"]}
-    public = values["gateway.publicApiHost"]
-    need(public not in private and len(private) == 2, "GATEWAY_DOMAIN_COLLISION")
+def chatbot_routes(projection, values, state, uninstalled=()):
+    need(state in Stage.__members__, "GATEWAY_STAGE")
+    stage = Stage[state]
+    domains = [values[key].lower() for key in (PUBLIC, INTERNAL, EXCHANGE)]
+    need(len(set(domains)) == 3, "GATEWAY_DOMAIN_COLLISION")
+    active = set()
     for item in projection["resources"]:
         if item["kind"] != "routes":
             continue
         body = item["body"]
-        if body.get("host") in private and "hosts" not in body:
-            continue
-        uri = body.get("uri", "")
-        if (opening and body.get("host") == public and "hosts" not in body and "uris" not in body
-                and (uri == "/mcp" or uri.startswith(("/trusted-human/", "/.well-known/")))):
-            continue
-        body["status"] = 0
+        route = ROUTES.get(item["id"])
+        code = "GATEWAY_UNKNOWN_ROUTE"
+        need(route and not {"service_id", "upstream_id"}.intersection(body)
+             and "hosts" not in body and ("host" in body) == bool(route.host)
+             and body.get("host") == values.get(route.host)
+             and body.get("methods") == route.methods.split()
+             and ("uri" in body) != ("uris" in body)
+             and body.get("uris", [body.get("uri")]) == list(route.paths)
+             and type(body.get("status", 1)) is int and body.get("status", 1) in (0, 1), code)
+        if route.service:
+            upstream = body.get("upstream")
+            need(isinstance(upstream, dict), code)
+            nodes = upstream.get("nodes")
+            need(isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], dict)
+                 and nodes[0].get("host") == values["services.bindings." + route.service]
+                 and nodes[0].get("port") == values["services.ports." + route.service], "GATEWAY_UPSTREAM_MISMATCH")
+        else:
+            need("upstream" not in body, code)
+        # Explicit status also makes read-back catch a disabled APISIX default.
+        enabled = route.minimum is not None and stage >= route.minimum
+        if stage == AVVIO and route.service in uninstalled:
+            enabled = False
+        body["status"] = int(enabled and body.get("status", 1))
+        if body["status"]:
+            active.add(item["id"])
+    need({"authorization-ths-login", "authorization-ths-page", "authorization-ths-api",
+          "trusted-human-authorization-get", "trusted-human-authorization-post",
+          "trusted-human-authorization-put", "trusted-human-authorization-delete",
+          "mcp-authorization-policy-bundle-read"} <= active, "GATEWAY_BOOTSTRAP_INCOMPLETE")
+    if stage != AVVIO:
+        need({"public-mcp-endpoint", "public-mcp-oauth-protected-resource", "mcp-permissions-propose",
+              "mcp-semantic-discovery-request", "trusted-human-onboarding-review"} <= active,
+             "GATEWAY_OPENING_INCOMPLETE")
+
+
+def uninstalled_services(root):
+    # Only the initial generation may lack these peers. Never infer installation
+    # from DNS failure or downgrade an active route during an outage.
+    missing = set()
+    if not (root / "completed-forward").is_file():
+        missing.add("ouf-semantic-registry")
+    if not (root / "module-udp.installed").is_file():
+        missing.update(("ouf-udp-object-resolution", "udp-acquisition-reader"))
+    if not (root / "module-ingestion.installed").is_file():
+        missing.update(("ouf-ingestion-runtime", "ingestion-acquisition-reader"))
+    return missing
 
 
 def worker_scope(root, cfg, head):
     from module_operation import installed_worker
     from semantic_database import generation_queue
-    need(head and head["status"] == "APPLIED", "GATEWAY_CLOSED_STAGE_REQUIRED")
+    need(head and head["status"] == "APPLIED", "GATEWAY_AVVIO_REQUIRED")
     parent = read(root / head["run"] / "gateway.snapshot")
-    need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and not parent.get("opening")
+    need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and parent.get("stage") == "AVVIO" and "opening" not in parent
          and GatewayRelease.return_stamp(parent) == head["digest"]
-         and read(root / head["run"] / "gateway.apply.result") == head, "GATEWAY_CLOSED_STAGE_REQUIRED")
+         and read(root / head["run"] / "gateway.apply.result") == head, "GATEWAY_AVVIO_REQUIRED")
     tip = read(root / "completed-forward")
     need(not tip.get("restored") and not any((root / k).exists() for k in
          ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_NOT_ACTIVE")
@@ -197,6 +238,12 @@ def opening_proof(root, cfg, head):
          "WORKER_PROOF_DRIFT")
     queue.worker(armed["since"], expected=proof["requestId"])
     return dict(semantic=scope["semantic"], discoverySha256=digest(proof), maintenance=scope["maintenance"])
+
+
+def unavailable(exc):
+    return (isinstance(exc, (TimeoutError, ConnectionError))
+            or isinstance(exc, AdminRequestError) and exc.status in (408, 429, 500, 502, 503, 504)
+            or isinstance(exc, Held) and str(exc) in ("MCP_WORKER_PROOF_PENDING", "GATEWAY_UPSTREAM_UNRESOLVED"))
 
 
 class GatewayRelease:
@@ -377,11 +424,7 @@ class GatewayRelease:
         except Exception as exc:
             phase = self.req["phase"]
             prefix = "gateway." + phase
-            if (self.projection and not (self.path / (prefix + ".review")).exists()
-                    and not (self.path / "gateway.snapshot").exists()
-                    and (isinstance(exc, (TimeoutError, ConnectionError))
-                         or isinstance(exc, AdminRequestError) and exc.status in (408, 429, 502, 503, 504)
-                         or isinstance(exc, Held) and str(exc) in ("MCP_WORKER_PROOF_PENDING", "GATEWAY_UPSTREAM_UNRESOLVED"))):
+            if self.projection and unavailable(exc):
                 pending = self.path / (prefix + ".retry")
                 claim = dict(status="RETRY", request=self.req, review=review)
                 if pending.exists():
@@ -421,10 +464,47 @@ class GatewayRelease:
                 state += f"/{row['kind']}/{row['id']}={effect}"
         return state
 
+    def proof(self, parent):
+        try:
+            return opening_proof(self.root, self.cfg, parent)
+        except Exception as error:
+            from pipeline import transient_generation
+            if transient_generation(error):
+                raise Held("MCP_WORKER_PROOF_PENDING") from None
+            raise
+
+    def resume_transition(self, review, current):
+        req = self.req
+        phase = req["phase"]
+        prefix = "gateway." + phase
+        need(read(self.path / (prefix + ".review")) == dict(request=req, review=review)
+             and current == dict(status="PENDING", phase=phase, run=req["run"]), "GATEWAY_RETRY_DRIFT")
+        with connect(self.profile) as (admin, identity):
+            plan = self.interrupted_snapshot(current, identity)
+            need(plan.get("projectionSha256") == self.projection["sha256"], "GATEWAY_RETRY_DRIFT")
+            forward = phase == "apply"
+            applied = dict(status="APPLIED", digest=self.return_stamp(plan),
+                           run=req["run"] if forward else req["releaseRun"])
+            if forward:
+                parent, successor = plan["parent"], applied
+                if "opening" in req:
+                    need(plan["opening"] == self.proof(parent), "WORKER_PROOF_DRIFT")
+                self.check_route_conflicts(admin, plan["rows"])
+            else:
+                plan = self.original_snapshot(plan, identity)
+                parent, successor = applied, plan["parent"]
+            self.check_destinations(plan, identity, "after" if forward else "before")
+            self.transition(admin, plan, review, parent, successor, resuming=True)
+            return dict(status="APPLIED" if forward else "RETURNED", digest=applied["digest"])
+
     def execute_phase(self, review, token):
         req, phase = self.req, self.req["phase"]
         current = self.current()
         need("opening" not in req or self.projection, "D213_GATEWAY_REQUIRED")
+        if self.projection:
+            if phase != "plan" and (self.path / f"gateway.{phase}.review").is_file():
+                return self.resume_transition(review, current)
+            need(not current or current["status"] == "APPLIED", "GATEWAY_RESUME_PENDING_RUN")
         if phase == "return":
             parent = self.root / req["releaseRun"]
             need(current == {"status": "APPLIED", "run": req["releaseRun"], "digest": req["digest"]},
@@ -438,6 +518,8 @@ class GatewayRelease:
                 original = self.original_snapshot(plan, identity)
                 if "returnBaseline" in plan:
                     need(digest(original) == plan["returnBaseline"], "GATEWAY_RETURN_DRIFT")
+                if self.projection:
+                    self.check_destinations(original, identity, "before")
                 self.check_state(admin, original["rows"], "after", original.get("obsolete", ()))
                 self.transition(admin, original, review, current, original["parent"])
             return {"status": "RETURNED", "digest": req["digest"]}
@@ -460,7 +542,8 @@ class GatewayRelease:
             need(projected.get("retired") == verified.get("retired")
                  and [(r["kind"], r["id"]) for r in projected["resources"]] ==
                      [(r["kind"], r["id"]) for r in verified["resources"]], "GATEWAY_D213_SCOPE")
-            chatbot_routes(projected, self.profile["values"], "opening" in req)
+            stage = "APERTO" if "opening" in req else "AVVIO"
+            chatbot_routes(projected, self.profile["values"], stage, uninstalled_services(self.root))
             verified = projected
         with connect(self.profile) as (admin, identity):
             pending = current is not None and current["status"] == "PENDING"
@@ -468,22 +551,29 @@ class GatewayRelease:
             if pending:
                 need(original["ci"] == ci, "GATEWAY_PENDING_PACKAGE_DRIFT")
             changes = [] if phase == "plan" else None
-            external = check_upstreams(self.profile, self.semantic_profile, identity, verified["resources"])
+            deferred = [] if self.projection else None
+            external = check_upstreams(self.profile, self.semantic_profile, identity, verified["resources"],
+                                       deferred=deferred)
             rows = self.plan_rows(admin, verified["resources"], verified.get("retired", []),
                                   original["rows"] if pending else None, changes)
             self.check_route_conflicts(admin, rows)
             plan = dict(scope=intent(req), profile=digest(self.profile), generation=identity, ci=ci,
                         rows=rows, parent=current, nonce=nonce)
             if self.projection:
-                plan["projectionSha256"] = self.projection["sha256"]
+                prior = current
+                if prior:
+                    previous = read(self.root / prior["run"] / "gateway.snapshot")
+                    need(prior["digest"] == self.return_stamp(previous)
+                         and previous.get("stage") == "AVVIO" and "opening" not in previous
+                         and previous["generation"] == identity
+                         and previous.get("projectionSha256") == self.projection["sha256"], "GATEWAY_AVVIO_REQUIRED")
+                    self.check_state(admin, previous["rows"], "after")
+                elif stage != "AVVIO":
+                    raise Held("GATEWAY_AVVIO_REQUIRED")
+                plan.update(projectionSha256=self.projection["sha256"], stage=stage,
+                            deferredUpstreams=sorted(deferred) if phase == "plan" else prepared["deferredUpstreams"])
                 if "opening" in req:
-                    from pipeline import transient_generation
-                    try:
-                        plan["opening"] = opening_proof(self.root, self.cfg, current)
-                    except Exception as error:
-                        if transient_generation(error):
-                            raise Held("MCP_WORKER_PROOF_PENDING") from None
-                        raise
+                    plan["opening"] = self.proof(prior)
             obsolete = [entry["id"] for entry in verified.get("retired", []) if entry["supersededBy"] is None]
             if obsolete:
                 plan["obsolete"] = obsolete
@@ -500,6 +590,10 @@ class GatewayRelease:
                     if (change["kind"], change["id"]) in external:
                         change["externalResolution"] = True
                 result = {"status": "PLANNED", "digest": stamp, "counts": counts, "changes": changes}
+                if self.projection:
+                    result.update(stage=stage, deferredCount=len(deferred),
+                                  logout=any(r["id"] == "authorization-ths-logout" and r["after"]
+                                             and r["after"]["status"] == 1 for r in rows))
                 if pending:
                     result["recoveringRun"] = current["run"]
                 return result
@@ -520,13 +614,17 @@ class GatewayRelease:
     def return_stamp(plan):
         return digest({"phase": "return", "snapshot": digest(plan)})
 
-    def transition(self, admin, plan, review, parent, successor):
+    def check_destinations(self, plan, identity, side):
+        resources = [dict(kind=r["kind"], id=r["id"], body=r[side]) for r in plan["rows"] if r[side] is not None]
+        check_upstreams(self.profile, self.semantic_profile, identity, resources, deferred=[])
+
+    def transition(self, admin, plan, review, parent, successor, *, resuming=False):
         req, rows = self.req, plan["rows"]
         phase = req["phase"]
         prefix = "gateway." + phase
-        save(self.path / (prefix + ".review"), {"request": req, "review": review})
-        # Keep the interrupted run discoverable until the entire transition is verified.
-        save(self.head, {"status": "PENDING", "run": req["run"], "phase": phase}, replace=True)
+        if not resuming:
+            save(self.path / (prefix + ".review"), {"request": req, "review": review})
+            save(self.head, {"status": "PENDING", "run": req["run"], "phase": phase}, replace=True)
         forward = phase == "apply"
         old, new = ("before", "after") if forward else ("after", "before")
         attempted = []
@@ -536,18 +634,34 @@ class GatewayRelease:
                     continue
                 exact = row["action"] == "delete"
                 live = self.observe("pre-write-get", row, admin.get)
-                self.verify("pre-write-get", row, live, row[old], "GATEWAY_LIVE_DRIFT", exact=exact)
                 claim = self.path / f"{prefix}.{index}.intent"
-                save(claim, {"kind": row["kind"], "id": row["id"]})
+                receipt = claim.with_suffix(".receipt")
+                entry = {"kind": row["kind"], "id": row["id"]}
+                if resuming and claim.exists():
+                    need(read(claim) == entry, "GATEWAY_RETRY_DRIFT")
+                    if conforms(live, row[new], exact=exact or not forward):
+                        if receipt.exists():
+                            need(read(receipt) == entry, "GATEWAY_RETRY_DRIFT")
+                        else:
+                            save(receipt, entry)
+                        attempted.append((row, live))
+                        continue
+                    need(not receipt.exists(), "GATEWAY_RETRY_DRIFT")
+                else:
+                    save(claim, entry)
+                self.verify("pre-write-get", row, live, row[old], "GATEWAY_LIVE_DRIFT",
+                            exact=exact or forward and bool(self.projection))
                 attempted.append((row, row[new]))
                 ack = self.observe("write", row, admin.write, row[new])
                 attempted[-1] = (row, ack)
                 self.verify("write-ack", row, ack, row[new], "GATEWAY_WRITE_READBACK")
                 live = self.observe("write-get", row, admin.get)
                 self.verify("write-get", row, live, row[new], "GATEWAY_WRITE_READBACK", exact=exact)
-                save(self.path / f"{prefix}.{index}.receipt", {"kind": row["kind"], "id": row["id"]})
+                save(receipt, entry)
             self.check_state(admin, rows, new)
         except Exception as exc:
+            if self.projection and unavailable(exc):
+                raise
             if not isinstance(exc, Held):
                 self.error_location = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
             try:
@@ -573,7 +687,12 @@ class GatewayRelease:
                     self.error_location = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
                 raise Held("GATEWAY_RECONCILIATION_REQUIRED") from None
             raise Held("GATEWAY_WRITE_FAILED_RESTORED") from None
-        save(self.path / (prefix + ".result"), successor if forward else {"status": "RETURNED"})
+        result = self.path / (prefix + ".result")
+        outcome = successor if forward else {"status": "RETURNED"}
+        if resuming and result.exists():
+            need(read(result) == outcome, "GATEWAY_RETRY_DRIFT")
+        else:
+            save(result, outcome)
         save(self.head, successor, replace=True)
 
 

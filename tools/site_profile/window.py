@@ -123,28 +123,36 @@ def window(batch, state, *, returning=False, routes=None):
                      dict(module=logical, return_plan=row["planSha256"]))
     head = state / "gateway-head"
     applied = opened = False
+    gateway_pending = None
     if ready and head.is_file() and "gateway.json" in batch.get("access", {}).get("files", {}):
         gateway = load(head)
-        if gateway and gateway["status"] == "APPLIED":
+        if gateway and gateway["status"] == "PENDING":
+            gateway_pending = run_path(state, gateway["run"]).name
+        elif gateway and gateway["status"] == "APPLIED":
             run = run_path(state, gateway["run"])
             plan = load(run / "gateway.plan")
             applied = (load(run / "gateway.apply.result") == gateway and
                        gateway["digest"] == digest(dict(phase="return", snapshot=digest(plan))) and
                        plan.get("projectionSha256") == batch["access"]["files"]["gateway.json"])
-            opened = applied and bool(plan.get("opening"))
+            require(applied and plan.get("stage") in ("AVVIO", "APERTO")
+                    and (plan["stage"] == "APERTO") == bool(plan.get("opening"))
+                    and load(run / "gateway.snapshot") == plan, "Stato Gateway D-213 discordante")
+            opened = plan["stage"] == "APERTO"
     ci = batch.get("access", {}).get("gatewayCI")
     release = dict(sourceRun=str(ci["runId"]), sourcePr=str(ci["pullRequest"]),
                    sourceCommit=ci["sourceCommit"], artifact=str(ci["artifactId"])) if ci else None
     if applied:
-        back("Chiudere chatbot e THS" if opened else "Ripristinare Gateway", "gestore Gateway",
+        back("Tornare ad AVVIO con THS permessi" if opened else "Ripristinare Gateway", "gestore Gateway",
              "gateway-release.yml", dict(action="return", releaseRun=gateway["run"], receipt=gateway["digest"]))
     if returning:
         require(not any((state / k).exists() for k in ("return", "return-stage", "forward", "forward-stage"))
                 and (not head.exists() or (load(head) or {}).get("status") != "PENDING"), "Transazione aperta")
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
-    add("Gateway privato", "gestore Gateway", "gateway-release.yml", 1, applied,
-        dict(release, action="release") if release else None)
+    add("Gateway AVVIO", "gestore Gateway", "gateway-release.yml", 1, applied,
+        dict(release, action="release") if release and not gateway_pending else None)
+    if gateway_pending:
+        steps[-1]["run"] = gateway_pending
     steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
     probe = pending = None
     proof_done = False
@@ -180,6 +188,8 @@ def window(batch, state, *, returning=False, routes=None):
         "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release and proof_done else None)
     add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
     upcoming = next(row for row in steps if not row["done"])
+    if gateway_pending:
+        upcoming = dict(steps[4], step="Riprendere transazione Gateway", phase=gateway["phase"])
     if upcoming["workflow"] == db and resume:
         upcoming["run"] = resume
     if "run" in upcoming:

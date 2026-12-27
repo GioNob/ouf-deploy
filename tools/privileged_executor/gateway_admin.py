@@ -119,14 +119,39 @@ def node_hosts(resource):
         raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
-def check_upstreams(profile, semantic_profile, identity, resources):
-    local, external = {}, set()
+def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=None):
+    local, external, required = {}, set(), set()
+    # Resolve shared services/upstreams from every live route. Orphans remain
+    # mandatory. A disabled reference cannot override an enabled reference.
+    referenced = set()
+    index = {(r["kind"], r["id"]): r for r in resources}
+    for route in resources:
+        if route["kind"] != "routes":
+            continue
+        active = route["body"].get("status", 1) != 0
+        sources = [route]
+        for kind, field in (("services", "service_id"), ("upstreams", "upstream_id")):
+            for source in list(sources):
+                if field in source["body"]:
+                    key = (kind, str(source["body"][field]))
+                    referenced.add(key)
+                    if active:
+                        required.add(key)
+                    if key in index:
+                        sources.append(index[key])
+        if active:
+            required.add(("routes", route["id"]))
+    mandatory = set()
     for resource in resources:
+        key = resource["kind"], resource["id"]
         for host in node_hosts(resource):
             if "." in host:
-                external.add((resource["kind"], resource["id"]))
+                external.add(key)
             else:
                 local.setdefault(host, resource)
+                if key in required or (key[0] != "routes" and key not in referenced):
+                    mandatory.add(host)
+                    local[host] = resource
     if not local:
         return external
 
@@ -136,11 +161,24 @@ def check_upstreams(profile, semantic_profile, identity, resources):
     for host, resource in local.items():
         candidates = owners.get(host, {})
         if not candidates:
-            raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            if deferred is None:
+                raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            # A present container on the wrong network is not an absent peer.
+            peer = engine.inspect(host, missing=True)
+            if peer and peer["State"]["Running"]:
+                raise upstream_error("GATEWAY_UPSTREAM_MISMATCH", resource)
+            if host in mandatory or peer:
+                raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            deferred.append(host)
+            continue
         if len(candidates) != 1:
             raise upstream_error("GATEWAY_UPSTREAM_AMBIGUOUS", resource)
         if isinstance(semantic, str) and host == semantic.removesuffix(".").lower():
             check_semantic_owner(engine, semantic_profile.get("containerName"), candidates, resource)
+        elif deferred is not None:
+            peer = engine.inspect(host, missing=True)
+            if not peer or peer["Name"] != "/" + host or peer["Id"] not in candidates:
+                raise upstream_error("GATEWAY_UPSTREAM_MISMATCH", resource)
     return external
 
 

@@ -202,6 +202,15 @@ def gateway_retry(directory, req, review, index):
     phase = req["phase"]
     prefix = "gateway." + phase
     pending = directory / (prefix + ".retry")
+    record = directory / (prefix + ".review")
+    if phase in ("apply", "return") and record.is_file():
+        head = directory.parent / "gateway-head"
+        need(read(record) == dict(request=req, review=review)
+             and read(directory / "approvals") == [phase] and index == 1
+             and head.is_file() and read(head) == dict(status="PENDING", run=req["run"], phase=phase)
+             and not any((directory / (prefix + suffix)).exists() for suffix in (".held", ".failure")),
+             "GATEWAY_RETRY_DRIFT")
+        return True
     if not pending.is_file():
         return False
     phases = [] if phase == "plan" else [phase]
@@ -240,7 +249,8 @@ def authorize(req, policy, get, state):
         head = read(state / "gateway-head")
         if head:
             need(head["status"] == "APPLIED" and re.fullmatch("[1-9][0-9]{0,19}", head["run"])
-                 and not read(state / head["run"] / "gateway.snapshot").get("opening"),
+                 and (snapshot := read(state / head["run"] / "gateway.snapshot")).get("stage") == "AVVIO"
+                 and "opening" not in snapshot,
                  "CLOSE_CHATBOT_BEFORE_RETURN")
     path = "/actions/runs/" + req["run"]
     run = get(path)
@@ -267,7 +277,8 @@ def authorize(req, policy, get, state):
     # The read-only proof can also lose its response after publication.
     # Its exact review and single-entry ledger are checked below.
     if attempt != 1:
-        need(type(attempt) is int and attempt > 1 and separate and (worker or any(directory.glob("*.retry"))),
+        need(type(attempt) is int and attempt > 1 and separate and (worker or any(directory.glob("*.retry"))
+             or gateway and (directory / f"gateway.{phase}.review").is_file()),
              "RUN_NOT_AUTHORIZED")
     need(str(run["id"]) == req["run"]
          and run["event"] == "workflow_dispatch" and run["status"] in ("in_progress", "queued")

@@ -159,8 +159,27 @@ def main():
         phase = ""
         if status == "PLANNED":
             facts.append("Gateway · stato PLANNED")
-            if "opening" in req:
-                facts.append("Apertura chatbot e THS. Confermare M8, policy, catalogo, isolamento e ritorno. Open data chiuso.")
+            if "stage" in result:
+                stage = result["stage"]
+                if (stage != ("APERTO" if "opening" in req else "AVVIO")
+                        or type(result["deferredCount"]) is not int or result["deferredCount"] < 0
+                        or type(result["logout"]) is not bool):
+                    raise ValueError
+                facts.extend([
+                    f"{stage} · Solo ambiente privato, con accesso personale per gli operatori autorizzati.",
+                    "Amministratore HUMAN con token personale per pubblicare la politica. "
+                    "Login, callback e pagina THS dei permessi con sessione personale.",
+                    "Logout THS disponibile." if result["logout"] else "Logout THS assente nel bundle.",
+                    "Servizi autorizzati con identità propria per politica attiva e scambi tra moduli installati.",
+                    f"Destinazioni da verificare prima di attivare le relative rotte spente: {result['deferredCount']}.",
+                    "Le pagine pubbliche dei dati e Internet restano chiusi."])
+                if stage == "AVVIO":
+                    facts.append("Restano chiusi chatbot MCP, metadati OAuth, altre pagine THS, proposte MCP e discovery.")
+                else:
+                    facts.append("Gli operatori abilitati accedono anche a chatbot MCP, metadati OAuth, tutta la THS, "
+                                 "proposte, discovery e pratica CSV. Confermare M8, policy, catalogo, isolamento e ritorno.")
+            elif "opening" in req:
+                raise ValueError
             if "recoveringRun" in result:
                 facts.append(f"Le risorse corrispondono allo stato precedente o successivo del run sospeso {result['recoveringRun']}.")
                 summary.append(f"Live resources match the before or after state of pending run {result['recoveringRun']}.")

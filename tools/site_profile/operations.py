@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import sys
 import time
 
@@ -49,7 +50,7 @@ def plan(batch, state, routes=None, folder=None):
     flow = window.window(batch, state, routes=routes)
     steps = flow["steps"]
     modules = {s["step"]: s for s in steps}
-    gateway = modules["Gateway privato"]
+    gateway = modules["Gateway AVVIO"]
     worker, opening = steps[-3:-1]
     sem, = [s for s in steps if s["step"].startswith("Semantic R3")]
     rows = []
@@ -112,8 +113,8 @@ def plan(batch, state, routes=None, folder=None):
     add("gestore moduli", "Installare Onboarding chiuso, differire gli altri a 13–15",
         [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry,
         "GitHub apply, planSha256 Onboarding")
-    add("gestore Gateway", "Abilitare Gateway privato e percorso amministrativo",
-        [dispatch(gateway)] if gateway["inputs"] else [status], "Accessi ordinari chiusi, percorso riservato THS e bootstrap provato",
+    add("gestore Gateway", "Abilitare Gateway AVVIO e percorso amministrativo",
+        [dispatch(gateway)] if gateway["inputs"] else [status], "API HUMAN, login e permessi THS, politica attiva e scambi interni verificati. MCP e dati pubblici chiusi",
         "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan")
     add("amministratore", "Registrare capacità e pubblicare il bundle iniziale",
         [AUTH, AUTH+' --active "$ACTIVE"'], "ACTIVE verificata e scope temporaneo rimosso",
@@ -162,7 +163,7 @@ def plan(batch, state, routes=None, folder=None):
     known = count + auth["confirmations"] + 3 + len(iam_pins) if auth and iam else None
     blockers = []
     if "access" in batch:
-        blockers.append("Verificare accesso riservato per policy, THS, MCP e discovery prima di chiudere le rotte pubbliche")
+        blockers.append("Verificare accesso riservato in AVVIO, logout THS e collaudo di MCP e discovery prima della prova worker")
         if auth and "ontopia" in batch and (reason := catalogue_blocker(auth)):
             blockers.append(reason)
     upcoming = flow["next"]
@@ -219,11 +220,38 @@ def capacity(spaces):
         require(shutil.disk_usage(destination).free >= required[dev], "Spazio insufficiente")
 
 
+class CodeRootError(ValueError):
+    pass
+
+
+def check_code_root(value):
+    root = Path(value)
+    message = ("access.codeRoot deve essere leggibile da tutti. Verificare la lettura dei file "
+               "e i permessi di lettura e attraversamento delle cartelle. Verificare anche il percorso superiore.")
+    try:
+        if not root.is_absolute() or not root.is_dir():
+            raise CodeRootError(message)
+        for parent in root.parents:
+            if parent.is_symlink() or parent.stat().st_mode & 0o111 != 0o111:
+                raise CodeRootError(message)
+        pending = [root]
+        while pending:
+            path = pending.pop()
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode) and mode & 0o555 == 0o555:
+                pending.extend(path.iterdir())
+            elif not stat.S_ISREG(mode) or mode & 0o444 != 0o444:
+                raise CodeRootError(message)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        raise CodeRootError(message) from None
+
+
 def preflight(args, batch):
     require(digest(batch) == args.approved, "Distinta diversa dalla revisione")
     check_file(args.site, args.site_sha)
     check_file(args.batch/"a2.json", args.a2_sha)
     site = load(args.site)
+    check_code_root(site["access"]["codeRoot"])
     root = args.site.parent
     d213.inputs(site, root, args.inbox, calculate_frame=True)
     require(load(args.origin) == batch["origin"] == site["origin"] and digest(site["access"]) == batch["access"]["inputSha256"]
@@ -375,7 +403,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                     job_times(rows, jobs, gateway["run"], 18)
                     mark(18, "OPEN", gateway)
                     gateway = load(state/gateway["run"]/"gateway.plan")["parent"]
-                mark(11, "PRIVATE", gateway)
+                mark(11, "AVVIO", gateway)
                 job_times(rows, jobs, gateway["run"], 11)
         for k, n in (("onboarding",10), ("udp",14), ("ingestion",14), ("mcp",15)):
             if lab:
@@ -480,6 +508,9 @@ def main(argv=None):
                              permissions=[args.batch/"authorization.json", *args.permissions] if args.permissions else None,
                              proof=load(args.proof) if args.proof else None,
                              review=load(args.review) if args.review else None)
+    except CodeRootError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except FileNotFoundError:
         print("Materiale mancante", file=sys.stderr)
         return 2
