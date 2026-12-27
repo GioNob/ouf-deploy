@@ -100,13 +100,14 @@ class GateProcessTest(unittest.TestCase):
         self.assertFalse(rt.process(doc, gated=True))
 
 
-def artifact(p, root, *, image_env=None, revision_label=TESTED, **manifest_changes):
+def artifact(p, root, *, image_env=None, revision_label=TESTED, image_config=None, layer=None, **manifest_changes):
     ci = p["ci"]
     tag = ci["imageName"] + ":" + TESTED
     defaults = {"Labels": {"org.opencontainers.image.revision": revision_label,
                            "org.opencontainers.image.source": "https://github.com/" + ci["repository"]}}
     if image_env is not None:
         defaults["Env"] = image_env
+    defaults.update(image_config or {})
     raw = json.dumps({"config": defaults}).encode()
     config = sha(raw)
     publisher = json.dumps({"config": {"digest": "sha256:" + config}}).encode()
@@ -114,6 +115,10 @@ def artifact(p, root, *, image_env=None, revision_label=TESTED, **manifest_chang
     members = {"blobs/sha256/" + config: raw, "blobs/sha256/" + sha(publisher): publisher,
                "index.json": json.dumps({"manifests": [{"digest": manifest_id, "size": len(publisher)}]}).encode(),
                "manifest.json": json.dumps([{"Config": "blobs/sha256/" + config, "RepoTags": [tag]}]).encode()}
+    if layer is not None:
+        name = "blobs/sha256/" + sha(layer)
+        members[name] = layer
+        members["manifest.json"] = json.dumps([dict(json.loads(members["manifest.json"])[0], Layers=[name])]).encode()
     image = io.BytesIO()
     with tarfile.open(fileobj=image, mode="w:gz") as tar:
         for name, data in members.items():

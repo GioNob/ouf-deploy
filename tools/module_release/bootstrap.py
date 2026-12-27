@@ -113,15 +113,19 @@ def inspect(sql, peer):
     return facts
 
 
-def validate(p):
+def validate_profile(p, path=Path):
     ident = r"[a-z_][a-z0-9_]{0,62}"
     require(set(p) == {"instanceSha256", "role", "database", "journal", "module", "source", "ip"}
             and matches(SHA, p["instanceSha256"]) and matches(r"[a-z][a-z0-9_-]*", p["module"])
             and str(IPv4Address(p["ip"])) == p["ip"] and (p["source"] is None or matches(ident, p["source"]))
             and all(matches(ident, p[k]) and p[k] not in ("postgres", "template0", "template1", "all")
                     for k in ("role", "database"))
-            and Path(p["journal"]).is_absolute() and ".." not in Path(p["journal"]).parts,
+            and path(p["journal"]).is_absolute() and ".." not in path(p["journal"]).parts,
             "INVALID_BOOTSTRAP_PROFILE")
+
+
+def validate(p):
+    validate_profile(p)
     peer = instance.approved(p)
     check_source(peer)
     return peer

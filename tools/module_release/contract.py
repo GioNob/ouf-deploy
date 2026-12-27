@@ -8,7 +8,7 @@ import re
 import stat
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 class Held(Exception):
@@ -99,7 +99,10 @@ def validate(p):
                 and all(isinstance(path, str) and Path(path).is_absolute() and ".." not in Path(path).parts
                         for path in (signer["publicKey"]["path"], signer["privateKey"])), "MODULE_RECEIPT_SIGNER_PROFILE")
     for key in ("inbox", "journal", "dockerSocket", "nsenter"):
-        require(Path(p[key]).is_absolute() and ".." not in Path(p[key]).parts, "ABSOLUTE_PATH_REQUIRED")
+        # Offline admission on Windows must also understand the Linux target.
+        path = Path(p[key])
+        require((path.is_absolute() or PurePosixPath(p[key]).is_absolute())
+                and ".." not in path.parts, "ABSOLUTE_PATH_REQUIRED")
     require(p["networks"] and all(matches(NAME, n) for n in p["networks"]), "NETWORKS_REQUIRED")
     for binding in p["networks"].values():
         ipaddress.IPv4Address(binding["ipv4"])

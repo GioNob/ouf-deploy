@@ -313,6 +313,7 @@ class SeparatePostgres(unittest.TestCase):
         self.assertFalse(bootstrap.migrate_empty(p, target))
         self.assertEqual(query("SELECT marker FROM public.saved"), "712")
         self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), "38")
+        return rows, migration["targetSchemaSha256"]
 
     def test_round_trip(self):
         self.round_trip()
@@ -417,9 +418,26 @@ class SeparatePostgres(unittest.TestCase):
             for module in JAVA:
                 with self.subTest(module=module):
                     self.java_round_trip(db, module, directories[module], client, target)
-            self.mcp_round_trip(db, cid, directories["mcp"], client, target)
+            rows, schema = self.mcp_round_trip(db, cid, directories["mcp"], client, target)
             self.assertEqual(docker("exec", old, "psql", "-XwqAt", "-d", "postgres", "-c",
                                     "SELECT checksum FROM flyway_schema_history"), "21")
+            if source := os.getenv("OUF_D213_SITE"):
+                # Emit only after migration, ACL and preserved-origin checks. No journal or secrets.
+                from tools.site_profile import d213
+                path = Path(source).resolve()
+                site = d213.load(path)
+                row = site["modules"]["mcp"]
+                d213._package(dict(module="mcp", ci=row["ci"]), "mcp")
+                facts = d213.contract.package(dict(ci=row["ci"], inbox=str(path.parent)))
+                self.assertEqual(rows, d213.evidence_sql(row, facts, path.parent, root))
+                proof = d213.schema_proof(row, rows, schema)
+                pin = digest(proof)
+                output = path.parent / (pin + ".json")
+                if output.exists():
+                    self.assertEqual(d213.load(output), proof)
+                else:
+                    d213._write(output, proof)
+                print("MCP schemaProofSha256", pin)
             return
         if directory := os.getenv("MCP_SQL_DIRECTORY"):
             self.mcp_round_trip(db, cid, directory, client, target)

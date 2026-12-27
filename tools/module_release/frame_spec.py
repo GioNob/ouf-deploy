@@ -34,7 +34,7 @@ def path(value):
     return PurePosixPath(value)
 
 
-def validate_env(entries, allowlist=None) -> list[str]:
+def validate_env(entries, allowlist=None, *, mcp_install=False) -> list[str]:
     check(isinstance(entries, list), "INVALID_ENV")
     check(allowlist is None or isinstance(allowlist, Collection) and not isinstance(allowlist, (str, bytes)),
           "INVALID_ENV_ALLOWLIST")
@@ -48,7 +48,9 @@ def validate_env(entries, allowlist=None) -> list[str]:
         if name.endswith("_FILE"):
             path(value)
         else:
-            check(not credential_name(name)
+            oidc = mcp_install and name == "MCP_OIDC_TOKEN_ENDPOINT" and matches(
+                r"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?/realms/[A-Za-z0-9_-]+/protocol/openid-connect/token", value)
+            check((oidc or not credential_name(name))
                   and not re.search(r"(?i)://[^/\s]*@|-----BEGIN .*PRIVATE KEY|\bbearer\s+", value),
                   "SECRET_ENV_DENIED")
         result[name] = value
@@ -193,7 +195,7 @@ def install_shape(spec):
     tmp = [validate_tmpfs(row) for row in section["tmpfs"]]
     targets = [path(m["Target"]) for m in mounts] + [path(target) for target, _ in tmp]
     check(all(disjoint(target, targets[:i]) for i, target in enumerate(targets)), "MOUNT_TARGET_OVERLAP")
-    env = validate_env(section["env"])
+    env = validate_env(section["env"], mcp_install=spec.get("module") == "mcp" and "generation" in spec)
     check_file_env(env, mounts)
     return mounts, dict(tmp), env
 

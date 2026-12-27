@@ -11,8 +11,13 @@ from .frame import merge_image, snapshot
 
 def environment(p, inherited=()):
     g = p["generation"]
-    env = g["environment"].copy()
     secret = instance.password(Path(p["journal"]) / ("bootstrap-" + g["bootstrapSha256"]))
+    return project_environment(p, secret, inherited)
+
+
+def project_environment(p, secret, inherited=()):
+    g = p["generation"]
+    env = g["environment"].copy()
     db = p["migration"].get("flyway") or p["migration"]["database"]
     key = db["urlEnv"]
     if "sslmode=verify-full" not in env[key].split("?", 1)[-1].split("&"):
@@ -123,6 +128,10 @@ def approved_target(p, source):
 
 def application_config(p, config, old=None):
     env = environment(p, old["Config"]["Env"] if old else ())
+    check_application_config(p, config, env, old)
+
+
+def check_application_config(p, config, env, old=None):
     entries = [item.partition("=") for item in config["Env"]]
     values = {key: value for key, _, value in entries}
     require(len(entries) == len(values) and env.items() <= values.items(), "INVALID_GENERATION_ENV")
@@ -156,10 +165,15 @@ def target_binding(p, receipt):
                 generationPeer=True)
 
 
-def check_extensions(module, actual, *, empty, final):
+def extension_inventory(module):
     initial = {"postgis": "public"} if module == "udp" else {}
     expected = {"udp": {**initial, "pgcrypto": "ouf_udp"},
                 "semantic": {"pg_trgm": "public", "pgcrypto": "public"}}.get(module, initial)
+    return initial, expected
+
+
+def check_extensions(module, actual, *, empty, final):
+    initial, expected = extension_inventory(module)
     require(isinstance(actual, dict) and initial.items() <= actual.items() <= expected.items()
             and (not empty or actual == initial), "ADMIN_PREPARATION_CHANGED")
     require(not final or actual == expected, "ADMIN_PREPARATION_CHANGED")
