@@ -39,6 +39,8 @@ def gateway_defaults(names):
                 ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
     values = {"gateway."+name:value for name,value in refs.items()}
     values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
+                   "services.bindings.ouf-source-api-adapter":"non-configurato.invalid",
+                   "services.ports.ouf-source-api-adapter":8443,
                    "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
                    "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
     for name in names:
@@ -119,10 +121,10 @@ def copy_pin(source, dest, pin):
         target.rename(dest)
 
 
-def run(*args, data=None, timeout=180, env=None):
-    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env)
+def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
     if result.returncode:
-        if Path(args[0]).name in ("git","openssl","keytool","mount"):
+        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
             raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
         if len(args)>2 and args[2] == HERE/"test_postgres_generation.py" and b"AssertionError" in result.stderr:
             raise ValueError("Prova PostgreSQL, asserzione fallita")
@@ -133,6 +135,16 @@ def run(*args, data=None, timeout=180, env=None):
 
 def docker(*args, **kw):
     return run("/usr/bin/docker", "--host", "unix://" + SOCKET, *args, **kw)
+
+
+def weed_image():
+    lock = load(REPO/"releases/seaweedfs-452-generation33-candidate-lock-20261104.json")
+    # Docker classic, OCI and the historical daemon can show different IDs for this archive.
+    images = set(docker("image", "ls", "-aq", "--no-trunc").splitlines())
+    for ident in (WEED, lock["image"]["configDigest"], lock["image"]["manifestDigest"]):
+        if ident in images:
+            return ident
+    raise ValueError("SeaweedFS ID")
 
 
 def expect(result, status):
@@ -317,7 +329,10 @@ def prepare(root, cfg, label):
     require(subnet.is_private and subnet.prefixlen == 24, "Rete privata /24")
     ip = lambda i: str(subnet[i])
     pg = cfg["postgres"]
-    for image in (pg, WEED, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
+    weed = cfg.get("weed", WEED)
+    if "weed" in cfg:
+        require(weed == weed_image(), "SeaweedFS")
+    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
         require(contract.matches(contract.IMAGE, image) and
                 docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
     proof = schema_proof(root, cfg)
@@ -351,8 +366,8 @@ def prepare(root, cfg, label):
                 iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=prefix, subnet=str(subnet), volume=prefix+"-data",
                               memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
-    before = sea.fixture(old, "previous", ip(60), WEED, {}, {})
-    storage = sea.fixture(base, prefix, ip(61), WEED, {}, sea.inventory(before))
+    before = sea.fixture(old, "previous", ip(60), weed, {}, {})
+    storage = sea.fixture(base, prefix, ip(61), weed, {}, sea.inventory(before))
     storage["previous"]["paths"] = [str(old)]
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
     renewal = storage["renewal"]
@@ -440,14 +455,15 @@ def generate(root, cfg, phase, **extra):
         path = inbox/("sito-"+phase+".json")
         save(path, site)
     out = root/phase
-    cmd = [sys.executable, "-B", "-m", "tools.site_profile.d213", "--require-access", "--ontopia", root/"policy.json",
+    cmd = ["--require-access", "--ontopia", root/"policy.json",
            "--authorization-sources", *(cfg["sources"][k] for k in ("onboarding", "mcp", "gateway"))]
     if phase == "live":
         cmd.extend(["--semantic-service", "lab_semantic"])
-    result = subprocess.run([*cmd, path, out], cwd=REPO, stdout=subprocess.DEVNULL)
-    if result.returncode == 75:
+    baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
+    result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
+    if result == 75:
         raise TimeoutError
-    require(result.returncode == 0, "Generazione "+phase)
+    require(result == 0, "Generazione "+phase)
     return out
 
 
@@ -500,7 +516,7 @@ def start_iam(root, site, cfg, out, label):
     put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
     hostname = site["iamHost"]
     container(label, root.name+"-iam", ["--memory","1536m","--network",root.name,"--ip",addresses(site)[hostname],
-        "--network-alias",hostname,"--env-file",str(env),*mount(folder,"/lab"),
+        "--network-alias",hostname,"--group-add","1000","--env-file",str(env),*mount(folder,"/lab"),
         *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
         cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
         "--https-certificate-file=/lab/iam.pem","--https-certificate-key-file=/lab/iam.key","--http-enabled=false"])
@@ -583,7 +599,10 @@ def gateway(root, site, cfg, out, label):
         require(rows, "Rotte "+role)
         folder = root/role
         folder.mkdir(exist_ok=True)
-        tls(root, folder, 0, "gateway")
+        # APISIX runs unprivileged. Give just this container access to its own files.
+        os.chown(folder, 0, 636)
+        folder.chmod(0o750)
+        tls(root, folder, 636, "gateway")
         cert = dict(id=role, snis=names, cert=(root/"pki"/(role+".pem")).read_text(),
                     key=(root/"pki"/(role+".key")).read_text())
         if private:
@@ -591,7 +610,7 @@ def gateway(root, site, cfg, out, label):
         snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
                    "proxy_ssl_name $upstream_host;\nproxy_ssl_server_name on;\n"
                    "proxy_ssl_certificate /lab/gateway.pem;\nproxy_ssl_certificate_key /lab/gateway.key;\n"
-                   "lua_check_client_abort on;")
+                   "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
         config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
             ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                      listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
@@ -600,11 +619,11 @@ def gateway(root, site, cfg, out, label):
             nginx_config=dict(worker_processes=1, envs=list(keys),
                 http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
                 http_server_location_configuration_snippet=snippet))
-        put(folder/"config.yaml", yaml.safe_dump(config).encode())
-        put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode())
+        put(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
+        put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
         container(label, root.name+"-"+role, ["--network",root.name,"--memory","384m","--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
-            "--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
+            "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec","cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"])
 
 
@@ -733,7 +752,7 @@ def permissions(root, site, out, initial=False, check=False):
                               headers=lab.bearer(["authorization.policy.admin"])).json()
         action = step.next_action(plan, db, iam, active)
         op = action["action"]
-        print("Authorization", op, action.get("policyRef",""), flush=True)
+        print("Authorization", op, flush=True)
         if op == "ALIGNED" or initial and op in ("PROPOSE","HUMAN_THS"):
             return
         if check:
@@ -911,14 +930,18 @@ if __name__ == "__main__":
     started = time.monotonic()
     try:
         main()
-    except (OSError,subprocess.TimeoutExpired,generation.Retry) as exc:
+    except (OSError,subprocess.TimeoutExpired,generation.Retry,contract.Held) as exc:
+        import traceback
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__)
+        if isinstance(exc,contract.Held) and not generation.transient(exc):
+            sys.exit(2)
         print("Attesa, ripetere lo stesso passo",type(exc).__name__,getattr(exc,"filename",None))
         sys.exit(75)
     except Exception as exc:
         import traceback
         frame = traceback.extract_tb(exc.__traceback__)[-1]
-        print("Verificare",Path(frame.filename).name,frame.lineno,type(exc).__name__,
-              str(exc) if type(exc) in (ValueError,contract.Held) else "")
+        print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__)
         sys.exit(2)
     finally:
         if sys.argv[1:2] and sys.argv[1] in STEPS:

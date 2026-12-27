@@ -117,8 +117,26 @@ def transport(site, bundle):
         if r["kind"] != "routes":
             continue
         body = r["body"]
+        if "upstream" not in body:
+            urls = origins(site)
+            require(r["id"] == "public-mcp-oauth-protected-resource"
+                    and body.get("uri") == "/.well-known/oauth-protected-resource"
+                    and body.get("host", site["domain"]) == site["domain"]
+                    and body.get("plugins", {}).get("mocking", {}).get("response_example")
+                    == oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"],
+                    "Gateway local response")
+            continue
         upstream = body["upstream"]
         node, = upstream["nodes"]
+        if (node["host"], node["port"]) == ("non-configurato.invalid", 8443):
+            # The CSV lab has no Source API. Keep these two explicit reservations disabled.
+            paths = {"codelist-probe-snapshot": "probe", "codelist-snapshot": "snapshot"}
+            require(site["domain"].endswith(".test") and r["id"] in paths
+                    and body.get("host") == site["access"]["exchangeHost"]
+                    and body.get("uri") == "/api/internal/v1/sources/codelist/" + paths[r["id"]],
+                    "Gateway disabled adapter")
+            body["status"] = 0
+            continue
         owner = destinations.get((node["host"], node["port"]))
         require(owner and upstream.get("scheme", "http") in ("http", "https"), "Gateway destination")
         path = body.get("uri", "")

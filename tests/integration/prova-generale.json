@@ -1,0 +1,26 @@
+{
+  "runs": {
+    "gateway": ["ouf-api-gateway", "2e45567d711116e9e7ed1cd87961fae09b43319e", 52098341454, "gateway-authority-image"],
+    "udp": ["ouf-udp-object-resolution", "2470ea43f54ac296f3bc19e45c6ed74924b50255", 52070069746, "udp-governed-image"],
+    "ingestion": ["ouf-ingestion-runtime", "82e300063c33b83ca70f9e7cd55ea47e52b55117", 52055559290, "ingestion-governed-image"],
+    "mcp": ["ouf-mcp-server", "78713715f8956a71fc74824bf113f8760a7b0a2a", 52073148274, "acquisition-mcp-image", "mcp-release-evidence"],
+    "onboarding": ["ouf-source-onboarding", "63bc1cec47e3494c99240d80d005cbbd8af4832b", 52071885428, "source-onboarding-governed-image"],
+    "semantic": ["ouf-semantic-registry", "5d16113302b9e26d999a6fccf1edc32d7ab690f2", 52087133920, "semantic-registry-governed-image"]
+  },
+  "sha256": {
+    "gateway": null, "m8": null, "udp": null, "ingestion": null, "mcp": null,
+    "evidence": null, "onboarding": null, "semantic": null, "snapshot": null, "postgres": null
+  },
+  "images": {
+    "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
+    "keycloak": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c"
+  },
+  "seaweed": "releases/seaweedfs-452-generation33-candidate-lock-20261104.json",
+  "ontopia": ["italia/daf-ontologie-vocabolari-controllati", "696a5b505bb03ae7518e5586350ba0f5713359a8"],
+  "gatewayOptions": [
+    "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+    "--include-row-model", "--include-row-model-v2", "--open-data", "--publishedData",
+    "--codelist-doubts", "--csv-local-key", "--include-row-model-exchange", "--lot-bulk",
+    "--codelist-v2", "--column-meaning", "--csv-meaning-review", "--csv-reader-proofs", "--codelist-v3"
+  ]
+}

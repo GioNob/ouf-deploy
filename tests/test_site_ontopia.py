@@ -82,7 +82,7 @@ class Delivery(unittest.TestCase):
             ontopia.initial(site, self.policy)
         del site["access"]["catalogHash"], site["semanticR3"]["semanticFrameSha256"]
         self.enterContext(patch.object(ontopia, "snapshot", return_value=self.mirror))
-        self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
+        calculate = self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
         original = d213.application
 
         def application(site, module, row, staging, binds, ctx=None):
@@ -99,7 +99,8 @@ class Delivery(unittest.TestCase):
         for i, service in enumerate((None, "pg", "pg")):
             out = self.root / str(i)
             out.mkdir()
-            batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service)
+            batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service,
+                               baseline=batches[0]["ontopia"] if i else None)
             properties = (out / "semantic.properties").read_text()
             self.assertIn("server.ssl.bundle=ingresso\n", properties)
             self.assertIn("ouf.authorization.registry-token-file=/tokens/semantic/policy\n", properties)
@@ -111,6 +112,11 @@ class Delivery(unittest.TestCase):
                          "ontopia-publication.policy-ref=D-180", "codelist-v3-enabled=true"):
                 self.assertIn(item, raw)
             batches.append(batch)
+        calculate.assert_called_once()
+        changed = dict(batches[0]["ontopia"], jarSha256="0"*64)
+        (self.root/"changed").mkdir()
+        with self.assertRaisesRegex(ValueError, "D-144"):
+            d213.build(site, self.root, self.root/"changed", sources, ontopia_policy=self.policy, baseline=changed)
         self.assertEqual(batches[1], batches[2])
         self.assertEqual(batches[0]["modules"]["semantic"], batches[1]["modules"]["semantic"])
         env = {e["name"]: e["value"] for e in batches[1]["modules"]["mcp"]["install"]["env"]}

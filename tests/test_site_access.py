@@ -118,6 +118,21 @@ class Access(unittest.TestCase):
     def build(self):
         return d213.build(self.site, self.root, self.stage)
 
+    def test_gateway_local_metadata_and_unavailable_adapter(self):
+        self.site["domain"] = "api.lab.test"
+        urls = access.origins(self.site)
+        body = dict(uri="/.well-known/oauth-protected-resource", plugins={"mocking": {
+            "response_example": access.oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"]}})
+        metadata = dict(kind="routes", id="public-mcp-oauth-protected-resource", body=body)
+        adapter = dict(kind="routes", id="codelist-snapshot", body=dict(
+            uri="/api/internal/v1/sources/codelist/snapshot", host=self.a["exchangeHost"],
+            upstream=dict(nodes=[dict(host="non-configurato.invalid", port=8443)])))
+        bundle = dict(resources=[metadata, adapter])
+        self.assertEqual(access.transport(self.site, bundle)["resources"][1]["body"]["status"], 0)
+        metadata["id"] = "elsewhere"
+        with self.assertRaises(ValueError):
+            access.transport(self.site, bundle)
+
     def test_batch(self):
         batch = self.build()
         self.assertEqual(len(load(self.stage/"rotte.json")["routes"]), 16)

@@ -179,7 +179,7 @@ def calculate(content, raw, probe):
         return matches[0].decode()
 
 
-def prepare(site, policy, ctx, staging, content, service):
+def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
     directory = snapshot(site["root"], policy)
     catalog, release = base(site["tenant"], directory.name)
     _write(staging / "catalogo.json", catalog)
@@ -189,10 +189,17 @@ def prepare(site, policy, ctx, staging, content, service):
     settings = properties(site, ctx, directory, policy)
     raw = basic + d213.properties_bytes(settings)
     path.write_bytes(raw)
-    frame = calculate(content, raw, policy["search"])
+    inputs = dict(tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content),
+                  propertiesSha256=d213.sha(raw), snapshot=str(directory))
+    if baseline is None:
+        frame = calculate(content, raw, policy["search"])
+    else:
+        # Only the in-process rehearsal supplies its own earlier D-144 result.
+        require(all(baseline[k] == v for k, v in inputs.items()) and baseline["phase"] == "BASE"
+                and contract.matches(contract.SHA, baseline["frame"]), "Input D-144 cambiati")
+        frame = baseline["frame"]
     require(snapshot(site["root"], policy) == directory, "Mirror cambiato")
-    result = dict(frame=frame, tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content), propertiesSha256=d213.sha(raw),
-                  snapshot=str(directory), catalogHash=release["catalogHash"], phase="BASE")
+    result = dict(inputs, frame=frame, catalogHash=release["catalogHash"], phase="BASE")
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}
     # RowModelRemoteConfiguration.rowModelOutbox binds the ACK to this destination.

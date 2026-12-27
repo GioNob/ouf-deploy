@@ -455,7 +455,7 @@ def admit(p, defaults, network_id):
 
 
 def build(site, folder, staging, authorization_sources=None, ontopia_policy=None, semantic_service=None, *,
-          previous=None, inbox=None):
+          previous=None, inbox=None, baseline=None):
     original_access = site.get("access")
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
@@ -500,7 +500,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     delivery = {}
 
     def inspect_semantic(content):
-        delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service))
+        delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service, baseline=baseline))
         site["semanticR3"]["semanticFrameSha256"] = delivery["frame"]
         site["access"]["catalogHash"] = delivery["catalogHash"]
 
@@ -612,7 +612,7 @@ def with_receipts(site, draft, records):
     return dict(site, instanceReceipt=records["instanceReceipt"], bootstrapReceipts=records["bootstrapReceipts"])
 
 
-def main(argv=None):
+def main(argv=None, *, baseline_frame=None):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
@@ -647,7 +647,8 @@ def main(argv=None):
                     build(site, args.distinta.parent, Path(baseline), *sources, inbox=args.artifact_inbox)
                     previous = dict(pins=site["access"]["pins"], gateway=load(Path(baseline) / "gateway.json"))
                 site = next_tls(site, args.distinta.parent, args.next_tls)
-            batch = build(site, args.distinta.parent, staging, *sources, previous=previous, inbox=args.artifact_inbox)
+            batch = build(site, args.distinta.parent, staging, *sources, previous=previous, inbox=args.artifact_inbox,
+                          baseline=baseline_frame)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)

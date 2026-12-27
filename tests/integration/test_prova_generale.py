@@ -8,6 +8,57 @@ import prova_generale as lab
 
 
 class Rehearsal(unittest.TestCase):
+    def test_hosted(self):
+        source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
+        self.assertIn("runs-on: ubuntu-24.04", source)
+        self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
+        steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
+        self.assertEqual(steps, sorted(steps))
+
+    def test_download_and_public_logs(self):
+        import prova_ci as ci
+        self.assertEqual(ci.http_exit(429), 75)
+        self.assertEqual(ci.http_exit(502), 75)
+        self.assertEqual(ci.http_exit(410), 2)
+        logs = ci.safe_logs("ERROR Bearer synthetic\npassword=synthetic\n")
+        self.assertEqual(logs["counts"], {"ERROR": 1})
+        self.assertNotIn("synthetic", str(logs))
+        with self.assertRaises(ValueError):
+            ci.pin("udp", "a"*64, "b"*64)
+
+    def test_download_resume(self):
+        import prova_ci as ci
+        self.enterContext(patch.object(ci, "CI", self.root))
+        sha = lab.d213.sha(b"qualified")
+        artifact = dict(name="image-1", id=2, expires_at="2027-01-01T00:00:00Z",
+                        expired=False, digest="sha256:"+sha)
+        request = self.enterContext(patch.object(ci, "request"))
+        request.side_effect = lambda url, path: path.write_bytes(b"partial")
+        with self.assertRaises(ValueError):
+            ci.download("owner/repo", 1, artifact, "udp", None)
+        self.assertFalse((self.root/"udp.zip").exists())
+        request.side_effect = lambda url, path: path.write_bytes(b"qualified")
+        for _ in range(2):
+            ci.download("owner/repo", 1, artifact, "udp", sha)
+        self.assertEqual(request.call_count, 2)
+        with self.assertRaises(SystemExit) as caught:
+            ci.download("owner/repo", 1, dict(artifact, expired=True), "udp", sha)
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_iam_can_read_group_mount(self):
+        import prova_iam
+        site = dict(iamHost="iam.lab.test", iamPort=8443)
+        (self.root/"new/clients").mkdir(parents=True)
+        self.enterContext(patch.object(prova_iam, "realm", return_value={}))
+        self.enterContext(patch.object(lab, "addresses", return_value={site["iamHost"]:"192.0.2.1"}))
+        self.enterContext(patch.object(lab.os, "chown", create=True))
+        self.enterContext(patch.object(lab, "tls"))
+        start = self.enterContext(patch.object(lab, "container", side_effect=TimeoutError))
+        with self.assertRaises(TimeoutError):
+            lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
+        args = start.call_args.args[2]
+        self.assertEqual(args[args.index("--group-add")+1], "1000")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

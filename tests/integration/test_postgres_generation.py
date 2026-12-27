@@ -481,6 +481,8 @@ public class Start {
         subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
                         "-subj", "/CN=" + target, "-addext", "subjectAltName=DNS:" + target,
                         "-keyout", str(key), "-out", str(cert)], check=True, stderr=subprocess.DEVNULL, timeout=15)
+        # The rehearsal inherits umask 077. postgres must read the public bind as its own UID.
+        cert.chmod(0o444)
         key.chmod(0o600)
         os.chown(key, int(docker("exec", old, "id", "-u", "postgres")), -1)
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
