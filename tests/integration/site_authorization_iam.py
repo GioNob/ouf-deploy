@@ -19,11 +19,14 @@ def project(plan, get):
     temporary = False
     managed = {s for scopes in plan["scopes"].values() for s in scopes if s != "profile"} | {BOOT}
     for role, name in plan["clients"].items():
-        clients = get("clients", "id,clientId,enabled", "clientId="+name)
+        clients = get("clients", "id,clientId,enabled,attributes", "clientId="+name)
         if not clients:
             raise TimeoutError
         client, = clients
         require(client["clientId"] == name, "Client diverso")
+        attrs = client.get("attributes") or {}
+        require(attrs.get("tls.client.certificate.bound.access.tokens", "false") == "false",
+                "Token vincolato non previsto dalla distinta")
         if not client["enabled"]:
             raise TimeoutError
         prefix = "clients/" + str(UUID(client["id"])) + "/"

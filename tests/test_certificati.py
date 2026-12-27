@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from tools.cert_autorenew import adapters, identity, manager, settings
+from tools.cert_autorenew import adapters, identity, manager, runtime, settings
 
 VECTORS = Path(__file__).parent/"tls-identity"
 
@@ -16,6 +16,108 @@ VECTORS = Path(__file__).parent/"tls-identity"
 class Certificates(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_postgres_sslrequest(self):
+        ctx = MagicMock()
+        tls = ctx.wrap_socket.return_value.__enter__.return_value
+        tls.getpeercert.return_value = b"served"
+        with patch.object(runtime.socket, "create_connection") as create:
+            raw = create.return_value.__enter__.return_value
+            raw.recv.return_value = b"N"
+            with self.assertRaises(ValueError):
+                runtime.exchange(ctx, ("192.0.2.1", 5432), "db", "postgres", "")
+            ctx.wrap_socket.assert_not_called()
+            raw.sendall.assert_called_once_with(bytes.fromhex("0000000804d2162f"))
+            raw.recv.return_value = b"S"
+            leaf = runtime.exchange(ctx, ("192.0.2.1", 5432), "db", "postgres", "")
+            self.assertEqual(leaf, hashlib.sha256(b"served").hexdigest())
+            self.assertEqual(create.call_count, 2)
+            ctx.wrap_socket.assert_called_once_with(raw, server_hostname="db")
+
+    def test_authorization_receiver(self):
+        ctx = MagicMock()
+        channel = ctx.wrap_socket.return_value.__enter__.return_value
+        channel.getpeercert.return_value = b"m8"
+        with patch.object(runtime.socket, "create_connection"), patch.object(runtime.http.client, "HTTPResponse") as http:
+            response = http.return_value.__enter__.return_value
+            response.status = 404
+            def connect():
+                return runtime.exchange(ctx, ("192.0.2.1", 9443), "batch", "authorization", "/internal/analysis-batch/v1/revoke")
+            with self.assertRaises(ValueError):
+                connect()
+            response.status = 400
+            response.read.return_value = b'{"code":"ANALYSIS_REQUEST_ENVELOPE_INVALID"}'
+            self.assertEqual(connect(), hashlib.sha256(b"m8").hexdigest())
+            self.assertIn(b"Content-Length: 0", channel.sendall.call_args.args[0])
+            response.read.return_value = b'{"code":"OTHER"}'
+            with self.assertRaises(ValueError):
+                connect()
+
+    def test_first_boot(self):
+        rows = {r:dict(adapter="internal", files=[]) for r in ("postgres", "mcp")}
+        table = dict(inventory=dict(root=str(self.root)), rows=rows)
+        adapter = Mock()
+        with patch.dict(manager.ADAPTERS, internal=adapter), patch.object(manager.expiry, "monitor", return_value=0):
+            for role in rows:
+                self.assertEqual(manager.cycle(table, self.root, role, initial=True), 75)
+            adapter.return_value.verify.assert_not_called()
+            for role in rows:
+                manager.cycle(table, self.root, role)
+            self.assertEqual(adapter.return_value.issue.call_count, 2)
+            self.assertEqual(adapter.return_value.verify.call_count, 2)
+
+    def test_reload_and_wait(self):
+        inv = dict(docker={"onboarding": dict(command=["java"])})
+        table = dict(inventory=inv)
+        with patch.object(runtime, "inspect", return_value=("cid", 1, None, {})), \
+                patch.object(runtime, "docker") as docker, patch.object(runtime, "ready") as ready, \
+                patch.object(runtime, "restart_module") as restart:
+            runtime.reload_service(table, "postgres")
+            docker.assert_called_once_with(inv, "kill", "--signal=HUP", "cid")
+            docker.reset_mock()
+            runtime.reload_service(table, "onboarding")
+            restart.assert_not_called()
+            ready.side_effect = TimeoutError
+            runtime.reload_service(table, "onboarding")
+            restart.assert_called_once_with(inv, inv["docker"]["onboarding"], "cid")
+
+    def test_supervisor_admits_only_new_armed_epoch(self):
+        from tools.module_release import supervised_gate
+        from tools.platform_restart import docker
+        app = dict(name="new-udp", imageId="image", command=["java", "-jar", "app.jar"])
+        spec = dict(command=app["command"], entrypoint=supervised_gate.ENTRY)
+        def epoch(when):
+            return json.dumps(["cid", "/new-udp", "running", when, 73, "image", spec["entrypoint"], app["command"]])
+        for before, after, accepted in (("old", "new", True), ("old", "old", False)):
+            with patch.object(runtime, "docker", side_effect=[epoch(before), b"", epoch(after), b""]) as call, \
+                    patch.object(docker, "pid1_state", side_effect=["application", "armed"]):
+                if accepted:
+                    runtime.restart_module({}, app, "cid")
+                    call.assert_called_with({}, "kill", "--signal=USR1", "cid")
+                else:
+                    with self.assertRaises(ValueError):
+                        runtime.restart_module({}, app, "cid")
+                    self.assertFalse(any("--signal=USR1" in c.args for c in call.call_args_list))
+
+    def test_only_new_network_and_directory(self):
+        inv = dict(network="new", networkId="b"*64, docker=dict(postgres=dict(name="pg", mount="/run/postgres-tls")))
+        table = dict(inventory=inv, rows=dict(postgres=dict(certificate="/new/tls/server.crt")))
+        net = dict(NetworkID="b"*64, IPAddress="192.0.2.3")
+        bind = dict(Type="bind", Destination="/run/postgres-tls", Source="/new/tls", RW=False)
+        def inspect():
+            raw = json.dumps(["a"*64, "/pg", 5, {"new":net}, [bind]])
+            with patch.object(runtime, "docker", return_value=raw):
+                return runtime.inspect(table, "postgres")
+        self.assertEqual(inspect()[0], "a"*64)
+        for changes in (dict(RW=True), dict(Source="/old/tls"), dict(Source="/new/tls/server.crt")):
+            with patch.dict(bind, changes), self.assertRaises(ValueError):
+                inspect()
+        with patch.object(runtime, "docker", return_value=json.dumps(["a"*64, "/pg", 5, {"new":net},
+                [bind, dict(bind, Destination="/run/postgres-tls/server.key", Source="/old/server.key")]])):
+            with self.assertRaises(ValueError):
+                runtime.inspect(table, "postgres")
+        with patch.dict(net, NetworkID="e"*64), self.assertRaises(ValueError):
+            inspect()
 
     def test_vectors(self):
         data = json.loads((VECTORS/"vettori.json").read_bytes())

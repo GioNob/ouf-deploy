@@ -174,12 +174,13 @@ class Authorization(unittest.TestCase):
         clients = {c: str(uuid4()) for c in self.plan["clients"].values()}
         optional = {clients[c]: list(self.plan["scopes"].get(k, [])) for k, c in self.plan["clients"].items()}
 
+        attributes = {}
         def get(path, fields, query=None):
             if path == "roles":
                 return [{"name": query.split("=")[1]}]
             if path == "clients":
                 name = query.split("=")[1]
-                return [dict(clientId=name, id=clients[name], enabled=True)]
+                return [dict(clientId=name, id=clients[name], enabled=True, attributes=attributes)]
             if path.endswith("default-client-scopes"):
                 return []
             return [dict(name=v) for v in optional[path.split("/")[1]]]
@@ -189,6 +190,10 @@ class Authorization(unittest.TestCase):
         self.assertTrue(project(self.plan, get)["bootstrap"])
         chat.remove(auth.BOOT)
         self.assertFalse(project(self.plan, get)["bootstrap"])
+        attributes["tls.client.certificate.bound.access.tokens"] = "true"
+        with self.assertRaises(ValueError):
+            project(self.plan, get)
+        attributes.clear()
         chat.append("codelist.doubt.read")
         with self.assertRaises(ValueError):
             project(self.plan, get)

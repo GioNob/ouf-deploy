@@ -39,7 +39,11 @@ ouf-certificati ritorna --riga archivio
 
 `controlla` può rinnovare. `--prova` mostra il piano senza toccare file, servizi o giornale. `ritorna` ripristina una coppia interna ancora valida. I custodi R3 e deposito gestiscono direttamente il ritorno durante il cambio. Lo stato pubblico è `scadenze.json` nella directory di stato. Il codice 75 chiede di riprovare. Gli avvisi vanno nel journal al cambio di soglia o all'ingresso in attesa.
 
-Per le foglie interne la ricarica usa `systemctl reload-or-restart` sull'unità dichiarata. Collegarla all'avvio ordinato del servizio. Il programma di sito `/usr/libexec/ouf/prova-tls-<client>` riceve ruolo e sfida. Deve aprire una connessione nuova dal client reale, verificare catena, nome e operazione applicativa e scrivere un oggetto JSON con `client`, `role`, `challenge`, `ok` vero e `leafSha256` DER osservato sul collegamento. Per le identità client serve il riscontro del peer. Una lettura dal disco non vale come prova. Questi collegamenti di sito sono necessari prima dell'esercizio. Il token legato alla foglia va riottenuto.
+Per la generazione Docker installare anche le unità generate `ouf-tls@.service` e `ouf-prova-tls@.service`. Installare i file generati `prova-tls-*` in `/usr/libexec/ouf/` come eseguibili root, senza collegamenti simbolici. Usare il codice della stessa distinta, compresi `tools/platform_restart`, Python 3, PyYAML e nsenter. I due servizi accedono a Docker. Il coordinatore e l’emittente restano separati. Il profilo presuppone i nomi e le directory di `tls.json`, con APISIX in modalità YAML e montaggio della cartella del Gateway privato anche in `/upstream` sul pubblico.
+
+La prima emissione con `--iniziale` si ferma a «pubblicato» con codice 75. Preparare così tutte le coppie prima della verifica. Dopo l’avvio dei client, `systemctl enable --now ouf-certificati.timer` e `ouf-certificati controlla` avviano i controlli periodici e la verifica immediata. Non ripetere `--iniziale` per completare la verifica.
+
+La sonda apre una nuova connessione nello spazio di rete del client e restituisce `client`, `role`, `challenge`, `ok` e `leafSha256`. PostgreSQL riceve SIGHUP e SSLRequest. Onboarding ha dieci secondi per presentare la nuova foglia prima del riavvio. Per Authorization si riavvia Onboarding e si verifica il riconoscimento del client su M8 con una richiesta priva di corpo e mandato. I token prodotti dai profili D-213 usano credenziali client senza vincolo alla foglia. La presenza di `cnf` impedisce la pubblicazione.
 
 ## Tempi
 

@@ -53,8 +53,8 @@ if __name__ == "__main__":
         credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
         job = json.loads((credentials / "job.json").read_bytes())
         need(job["role"] == sys.argv[1], "ISSUANCE_SCOPE")
-        print(stage(Path(os.environ["STATE_DIRECTORY"]), credentials, job["ca"], job["attempt"],
-                    job["role"], *job["names"], uri=job["uri"], days=job["days"], usage=job["usage"]))
+        stage(Path(os.environ["STATE_DIRECTORY"]), credentials, job["ca"], job["attempt"],
+              job["role"], *job["names"], uri=job["uri"], days=job["days"], usage=job["usage"])
     except Held as error:
         print(str(error), file=sys.stderr)
         sys.exit(75 if str(error).endswith("_TIMEOUT") else 2)

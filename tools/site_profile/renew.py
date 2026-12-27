@@ -64,7 +64,7 @@ def check_claims(token, profile, scope, now):
     audience = claims["aud"]
     if isinstance(audience, str):
         audience = [audience]
-    if (not header or not signature or not isinstance(audience, list) or profile["audience"] not in audience
+    if ("cnf" in claims or not header or not signature or not isinstance(audience, list) or profile["audience"] not in audience
             or claims["iss"] != profile["issuer"] or claims["tenant_id"] != profile["tenant"]
             or claims["ouf_actor_type"] != "SERVICE" or "source_id" in claims or not claims["sub"]
             or claims.get("azp", claims.get("client_id")) != profile["client"]

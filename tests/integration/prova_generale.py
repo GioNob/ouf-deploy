@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -31,7 +30,7 @@ import site_access
 SOCKET = "/var/run/docker.sock"
 WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
 MODULES = d213.MODULES
-STEPS = "raccogli prepara distinta accendi permessi controlla spegni".split()
+STEPS = "raccogli prepara distinta accendi permessi rinnova controlla spegni".split()
 
 def gateway_defaults(names):
     refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
@@ -234,10 +233,22 @@ def key(path, gid=0, binary=False):
     return path.read_bytes()
 
 
+def certificate_inputs(site, pg_uid):
+    from tools.cert_autorenew.identity import pin
+    a = site["access"]
+    roles = (*MODULES, "authorization", "gateway", "m8")
+    a["pins"] = {role: pin(f"spiffe://{a['installationId']}/ouf/{role}") for role in roles}
+    specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
+                                 for role in (*roles, "iam", "public", "postgres")}
+    specs["postgres"]["uid"] = pg_uid
+    for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):
+        specs[role].update(uid=uid, certificate=f"{site['root']}/{role}/{role}.pem")
+
+
 def certificates(root, site, pg_uid):
     base = root/"new"
     pki = root/"pki"
-    roles = (*access.CSV, "semantic", "gateway", "m8", "mcp", "postgres")
+    certificate_inputs(site, pg_uid)
     if not pki.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/"pki"
@@ -246,35 +257,14 @@ def certificates(root, site, pg_uid):
             run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
                 "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
                 "-keyout", work/"ca.key", "-out", ca)
-            names = {role: renew.names(site, role) for role in roles}
-            names.update(iam=[site["iamHost"]], public=[site["domain"]])
-            for role, hosts in names.items():
-                priv = work/(role+".key")
-                run("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048", "-keyout", priv,
-                    "-subj", "/CN="+hosts[0], "-out", work/"req")
-                (work/"ext").write_text("basicConstraints=critical,CA:FALSE\nsubjectAltName="+
-                                        ",".join("DNS:"+h for h in hosts)+"\n")
-                run("openssl", "x509", "-req", "-in", work/"req", "-CA", ca, "-CAkey", work/"ca.key",
-                    "-CAcreateserial", "-days", str(renew.initial_days(site["access"])), "-extfile", work/"ext",
-                    "-out", work/(role+".pem"))
             run("keytool", "-importcert", "-noprompt", "-alias", "lab", "-file", ca, "-storepass", "changeit",
                 "-storetype", "PKCS12", "-keystore", work/"truststore")
             work.rename(pki)
-    certs = {}
-    for role in (*roles, "iam", "public"):
-        path = pki/(role+".pem")
-        pin = d213.sha(ssl.PEM_cert_to_DER_cert(path.read_text()))
-        certs[role] = dict(certificate=str(path), chain=str(pki/"ca.pem"), sha256=pin,
-                           renewalUnit=root.name+"-"+role+".service")
-    site["access"].update(certificates=certs, pins={k: certs[k]["sha256"] for k in roles[:-1]})
-    for name in d213.PUBLIC:
-        data = (pki/("postgres.pem" if name == "postgres.crt" else name)).read_bytes()
+    for name in ("ca.pem", "truststore"):
+        data = (pki/name).read_bytes()
         put(base/name, data, mode=0o444)
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
-    put(base/"postgres.key", (pki/"postgres.key").read_bytes(), pg_uid)
-    os.chown(base/"postgres.key", pg_uid, pg_uid)
-    (base/"postgres.key").chmod(0o600)
     key(base/"fingerprint", binary=True)
     (base/"clients").mkdir(exist_ok=True)
     for role in site["access"]["clients"]:
@@ -420,7 +410,7 @@ def prepare(root, cfg, label):
         m8Host="batch."+prefix+".test", statePort=8444, timeoutSeconds=3, installationId=prefix,
         eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice="data",
-        operatorRole="operator", owner="office", renewSeconds=45, warningDays=30, iamKind="keycloak-ouf",
+        operatorRole="operator", owner="office", renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=str(REPO), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
     site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
@@ -473,8 +463,171 @@ def generate(root, cfg, phase, **extra):
     return out
 
 
+def install_tls(root, draft):
+    """Only for the disposable runner. Leave any unrelated installation untouched."""
+    files = load(draft/"d213.json")["access"]["files"]
+    def approved(name):
+        data = (draft/name).read_bytes()
+        require(d213.sha(data) == files[name], "File TLS diverso dalla distinta")
+        return data
+
+    put(root/"new/tls.json", approved("tls.json"))
+    put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
+    lib = Path("/usr/libexec/ouf")
+    lib.mkdir(exist_ok=True)
+    require(lib.resolve() == lib and not lib.stat().st_uid and not lib.stat().st_mode & 0o022, "Directory sonde")
+    for name in files:
+        if re.fullmatch("prova-tls-[a-z0-9-]+", name):
+            put(lib/name, approved(name), mode=0o700)
+    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service"):
+        require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
+                "Unità già installata")
+        data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
+        put(Path("/run/systemd/system")/name, data, mode=0o644)
+    run("systemctl", "daemon-reload")
+
+
+def transaction(root, role):
+    path = Path("/var/lib")/("ouf-"+root.name+"-tls")/"giornale.json"
+    return load(path)["items"].get(role, {}) if path.exists() else {}
+
+
+def certificate_command(root, role, *options):
+    result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
+                            timeout=600, capture_output=True)
+    # The global expiry view includes R3 and policy observations absent from this lab.
+    # Only the named transaction and its freshly verified DER can attest success.
+    require(result.returncode in (0, 75), "Comando certificati")
+    return transaction(root, role)
+
+
+def initial(root, role, directory):
+    from tools.cert_autorenew import identity, manager
+    row = load(root/"new/tls.json")["rows"][role]
+    leaf, keyfile = (Path(f["path"]) for f in row["files"])
+    require(leaf.parent == directory, "Destinazione TLS")
+    tx = transaction(root, role)
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        tx = certificate_command(root, role, "--iniziale")
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        raise TimeoutError
+    require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
+
+
+def rotate(root):
+    from tools.cert_autorenew import adapters, identity, manager, runtime
+    table = load(root/"new/tls.json")
+    rows = {k:v for k,v in table["rows"].items() if v["adapter"] == "internal"}
+    progress = root/"rinnova.json"
+    log = load(progress) if progress.exists() else {}
+    for role, row in rows.items():
+        tx = transaction(root, role)
+        if tx.get("initial") and tx["phase"] != manager.DONE:
+            tx = certificate_command(root, role)
+        if tx.get("phase") != manager.DONE and role not in log:
+            raise TimeoutError
+        if role not in log:
+            require(tx["initial"] and tx["result"] == "RINNOVATO", "Verifica iniziale")
+    print("TLS iniziali verificati", flush=True)
+
+    def change(role, rollback=False):
+        name = "ritorno" if rollback else role
+        row = rows[role]
+        leaf = Path(row["certificate"])
+        if name not in log:
+            log[name] = dict(before=identity.fingerprint(leaf), done=False, seconds=0)
+            adapters.save(progress, log)
+        entry = log[name]
+        if entry["done"]:
+            return
+        tx = transaction(root, role)
+        def completed():
+            return (tx.get("phase") == manager.DONE and tx.get("old") == entry["before"]
+                    and tx["result"] == ("RITORNO" if rollback else "RINNOVATO"))
+        if not completed():
+            print("TLS avvio", name, flush=True)
+            with measure(table, role, entry):
+                tx = certificate_command(root, role)
+            adapters.save(progress, log)
+        if not completed():
+            raise TimeoutError
+        expected = tx["old" if rollback else "new"]
+        require(tx["new"] != tx["old"] and identity.fingerprint(leaf) == expected
+                and runtime.ready(table, role, 10) == expected, "Foglia TLS inattesa")
+        entry["done"] = True
+        adapters.save(progress, log)
+        print("TLS verificato", name, flush=True)
+
+    for role in rows:
+        change(role)
+    # Fail one actual invocation, only in this command's private mount namespace.
+    if not log.get("ritorno", {}).get("done"):
+        fail_once(root)
+        change("postgres", True)
+    require((root/"injected").is_dir(), "Guasto non esercitato")
+    print("TLS ritorno verificato", flush=True)
+
+
+def fail_once(root):
+    target = Path("/usr/libexec/ouf/prova-tls-onboarding")
+    wrapper, original = root/"fail-once", root/"real"/target.name
+    original.parent.mkdir(exist_ok=True)
+    put(original, target.read_bytes(), mode=0o700)
+    # First prove the successor was actually served. Suppress only that reply.
+    put(wrapper, f"""#!/bin/sh
+set -eu
+if [ "$1" = postgres ] && [ ! -d {root}/injected ]; then
+    {original} "$@" >/dev/null
+    mkdir {root}/injected
+    exit 75
+fi
+exec {original} "$@"
+""".encode(), mode=0o700)
+    run("mount", "--bind", wrapper, target)
+
+
+@contextmanager
+def measure(table, role, entry):
+    """Sample availability independently of the expected new fingerprint."""
+    from threading import Event, Thread
+    from tools.cert_autorenew.runtime import probe
+    service = "onboarding" if role == "authorization" else role
+    stop = Event()
+    def sample():
+        down = None
+        while not stop.is_set():
+            start = time.monotonic()
+            try:
+                probe(table, service)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                if down is None:
+                    down = start
+            else:
+                if down is not None:
+                    entry["seconds"] += start-down
+                    down = None
+            stop.wait(0.25)
+        if down is not None:
+            entry["seconds"] += time.monotonic()-down
+    watcher = Thread(target=sample)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join()
+        entry["seconds"] = round(entry["seconds"], 3)
+
+
 def databases(root, cfg):
     draft = root/"draft"
+    install_tls(root, draft)
+    directory = root/"new/postgres-tls"
+    directory.mkdir(exist_ok=True)
+    uid = load(root/"new/tls.json")["rows"]["postgres"]["files"][0]["uid"]
+    os.chown(directory, 0, uid)
+    directory.chmod(0o750)
+    initial(root, "postgres", directory)
     peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
     planned = generate(root, cfg, "planned", instanceReceipt=peer)
     receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
@@ -504,13 +657,14 @@ def hostnames(root, site):
 
 
 def tls(root, directory, gid, *roles):
-    for name in ["ca.pem", *(role+ext for role in roles for ext in (".key",".pem"))]:
-        put(directory/name, (root/"pki"/name).read_bytes(), gid)
+    put(directory/"ca.pem", (root/"new/ca.pem").read_bytes(), gid)
+    for role in roles:
+        initial(root, role, directory)
 
 
 def start_iam(root, site, cfg, out, label):
     from prova_iam import realm, Lab
-    folder = root/"iam"
+    folder = root/"new/iam"
     folder.mkdir(exist_ok=True)
     base = root/"new/clients"
     doc = realm(site, out, lambda role:key(base/role).decode())
@@ -598,24 +752,25 @@ def gateway(root, site, cfg, out, label):
     env = root/"gateway.env"
     put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
     routes = load(out/"gateway.json")["resources"]
-    for role, names in (("public",[site["domain"]]), ("gateway",[a["privateHost"],a["exchangeHost"]])):
+    for role, names in (("gateway",[a["privateHost"],a["exchangeHost"]]), ("public",[site["domain"]])):
         private = role == "gateway"
         rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"
                 and r["body"].get("host",site["domain"]) in names]
         require(rows, "Rotte "+role)
-        folder = root/role
+        folder = base/role
         folder.mkdir(exist_ok=True)
         # APISIX runs unprivileged. Give just this container access to its own files.
         os.chown(folder, 0, 636)
         folder.chmod(0o750)
-        tls(root, folder, 636, "gateway")
-        cert = dict(id=role, snis=names, cert=(root/"pki"/(role+".pem")).read_text(),
-                    key=(root/"pki"/(role+".key")).read_text())
+        tls(root, folder, 636, role)
+        cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
+                    key=(folder/(role+".key")).read_text())
         if private:
             cert["client"] = dict(ca=(folder/"ca.pem").read_text(), depth=2)
+        upstream = "/lab" if private else "/upstream"
         snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
                    "proxy_ssl_name $upstream_host;\nproxy_ssl_server_name on;\n"
-                   "proxy_ssl_certificate /lab/gateway.pem;\nproxy_ssl_certificate_key /lab/gateway.key;\n"
+                   f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
                    "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
         config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
             ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
@@ -629,6 +784,7 @@ def gateway(root, site, cfg, out, label):
         put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
         container(label, root.name+"-"+role, ["--network",root.name,"--memory","384m","--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
+            *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec","cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"])
 
@@ -807,16 +963,11 @@ def separation(root, site, label):
 
 
 def check(root, site, cfg, label):
-    import socket
     from tools.site_profile import ontopia_check
     out = root/"live"
     def m8():
-        a = site["access"]
-        ctx = ssl.create_default_context(cafile=str(root/"new/ca.pem"))
-        ctx.load_cert_chain(root/"pki/mcp.pem", root/"pki/mcp.key")
-        with socket.create_connection((a["m8Host"],a["m8Port"]),timeout=6) as sock:
-            with ctx.wrap_socket(sock,server_hostname=a["m8Host"]) as tls_socket:
-                require(d213.sha(tls_socket.getpeercert(binary_form=True)) == a["pins"]["m8"], "M8 pin")
+        from tools.cert_autorenew.runtime import ready
+        ready(load(root/"new/tls.json"), "m8", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -928,6 +1079,8 @@ def main():
         elif args.step == "permessi":
             refresh(root/"live")
             permissions(root,site,root/"live")
+        elif args.step == "rinnova":
+            rotate(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
 

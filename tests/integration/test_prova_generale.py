@@ -160,10 +160,10 @@ class Rehearsal(unittest.TestCase):
         proof = mcp["schemaProofSha256"]+".json"
         shutil.copyfile(source/proof,inbox/proof)
         def certs(root, generated, uid):
-            for name in lab.d213.PUBLIC:
+            for name in site["files"]:
                 shutil.copyfile(source/name,inbox/name)
             generated.update(files=site["files"])
-            generated["access"].update(pins=data["pins"],certificates=data["certificates"])
+            lab.certificate_inputs(generated, uid)
         def engine(*args):
             if args[0]=="image":
                 return args[-1]
@@ -210,9 +210,48 @@ class Rehearsal(unittest.TestCase):
                 json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
         batch=lab.d213.build(generated,inbox,out)
         self.assertEqual("DRAFT",batch["status"])
+        rows = lab.load(out/"tls.json")["rows"]
+        self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
+        for role, value in a["pins"].items():
+            self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
         self.assertEqual(5,len(batch["modules"]))
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
+
+    def test_rotate_resume(self):
+        from contextlib import nullcontext
+        from tools.cert_autorenew import identity, manager, runtime
+        (self.root/"new").mkdir()
+        rows = {r:dict(adapter="internal", certificate=r) for r in ("mcp", "postgres")}
+        lab.save(self.root/"new/tls.json", dict(rows=rows))
+        leaves = dict.fromkeys(rows, "first")
+        states = {r:dict(phase=manager.DONE, initial=True, result="RINNOVATO") for r in rows}
+        calls = []
+        def change(root, role):
+            calls.append(role)
+            previous = leaves[role]
+            returning = previous == "next"
+            if role == "postgres" and len(calls) == 2:
+                raise TimeoutError
+            if not returning:
+                leaves[role] = "next"
+            else:
+                (root/"injected").mkdir()
+            states[role] = dict(phase=manager.DONE, old=previous, new="candidate" if returning else "next",
+                                result="RITORNO" if returning else "RINNOVATO")
+            return states[role]
+        self.enterContext(patch.object(lab, "transaction", side_effect=lambda root, role:states[role]))
+        self.enterContext(patch.object(lab, "certificate_command", side_effect=change))
+        self.enterContext(patch.object(lab, "measure", side_effect=lambda *args:nullcontext()))
+        self.enterContext(patch.object(lab, "fail_once"))
+        self.enterContext(patch.object(identity, "fingerprint", side_effect=lambda path:leaves[path.name]))
+        self.enterContext(patch.object(runtime, "ready", side_effect=lambda table, role, seconds:leaves[role]))
+        with self.assertRaises(TimeoutError):
+            lab.rotate(self.root)
+        lab.rotate(self.root)
+        lab.rotate(self.root)
+        self.assertEqual(calls, ["mcp", "postgres", "postgres", "postgres"])
+        self.assertTrue(all(entry["done"] for entry in lab.load(self.root/"rinnova.json").values()))
 
     def test_gateway_values_are_derived(self):
         params = lab.gateway_defaults({"gateway.rateLimits.api.count","gateway.rateLimits.api.key",

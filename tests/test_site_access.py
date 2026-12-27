@@ -141,6 +141,19 @@ class Access(unittest.TestCase):
     def test_certificati(self):
         batch = self.build()
         table = load(self.stage/"tls.json")
+        self.assertEqual(table["rows"]["mcp"]["verify"], "m8")
+        self.assertEqual(table["inventory"]["docker"]["mcp"]["port"], self.a["statePort"])
+        for module in ("onboarding", "udp", "ingestion", "mcp"):
+            service = table["inventory"]["docker"][module]
+            self.assertEqual(service["journal"], batch["modules"][module]["journal"])
+            self.assertEqual(service["command"], batch["modules"][module]["gate"]["command"])
+        for role in ("onboarding", "gateway", "m8", "postgres"):
+            self.assertEqual(table["rows"][role]["reload"], f"ouf-tls@{role}.service")
+        for client in ("mcp", "m8", "onboarding", "gateway"):
+            self.assertTrue((self.stage/("prova-tls-"+client)).is_file())
+        props = (self.stage/"onboarding.properties").read_text()
+        for bundle in ("ingresso", "authorization"):
+            self.assertIn(f"spring.ssl.bundle.pem.{bundle}.reload-on-update=true", props)
         self.assertEqual(table["schema"], "ouf.certificates.v1")
         self.assertIn("ouf-certificati.timer", batch["access"]["files"])
         self.assertEqual(table["rows"]["mcp"]["uri"], "spiffe://site-next/ouf/mcp")
@@ -319,7 +332,7 @@ class Access(unittest.TestCase):
             data = base64.urlsafe_b64encode(json.dumps(claims | changes).encode()).decode()
             renew.check_claims("test."+data+".synthetic", profile, "read", 100)
         verify()
-        for bad in (dict(azp="other"), dict(scope="read write"), dict(tenant_id="other"), dict(source_id="source"),
+        for bad in (dict(cnf={"x5t#S256": "bound"}), dict(azp="other"), dict(scope="read write"), dict(tenant_id="other"), dict(source_id="source"),
                     dict(exp=101), dict(aud="other"), dict(iss="http://issuer.example")):
             with self.assertRaises(ValueError):
                 verify(**bad)

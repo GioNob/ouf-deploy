@@ -50,6 +50,7 @@ def realm(site, out, read):
                 maps.append(audience(claim))
             if field != "claim":
                 continue
+            require(claim.split(".")[0] != "cnf", "Mapper token vincolato")
             attrs = {"claim.name":claim, "jsonType.label":"String"}
             if v.startswith("constant:"):
                 kind = "hardcoded-claim"

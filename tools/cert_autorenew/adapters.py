@@ -138,7 +138,8 @@ class Internal:
         if self.check(self.live) != expected:
             raise ValueError("Certificato inatteso")
         if not self.tx.get("initial"):
-            run("systemctl", "reload-or-restart", self.row["reload"])
+            unit = self.row["reload"]
+            run("systemctl", "start" if unit.startswith("ouf-tls@") else "reload-or-restart", unit)
         # Fresh challenge. The installed client must use its own trust and a new connection.
         challenge = os.urandom(16).hex()
         client = self.row["verify"]

@@ -25,7 +25,7 @@ def wait(tx, now, delays):
               retry=now+60*delays[min(failures, len(delays)-1)])
 
 
-def transition(tx, adapter, checkpoint, now, delays):
+def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
     """Continue through durable boundaries. A failed write must never advance the journal."""
     if tx["phase"] == WAIT:
         if now < tx["retry"]:
@@ -42,6 +42,8 @@ def transition(tx, adapter, checkpoint, now, delays):
                 adapter.publish()
                 tx["phase"] = LIVE
             elif phase == LIVE:
+                if publish_only:
+                    return  # Bootstrap: clients can start only after all pairs are mounted.
                 adapter.verify()
                 tx["phase"] = VERIFIED
             elif phase == RETURN:
@@ -119,12 +121,14 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         if role in ("r3-southbound", "storage-ca"):
             continue
         if request and request != role:
-            if interrupted(role):
+            if interrupted(role) and not (state.get("initial") and state["phase"] == LIVE):
                 return 75
             continue
         active = state["phase"] not in (DONE, OK)
         if active and state["binding"] != hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest():
             raise ValueError("Riga cambiata durante un rinnovo")
+        if initial and active and not state["initial"]:
+            raise ValueError("Rinnovo ordinario in corso")
         if initial and not active and state["phase"] == DONE:
             raise ValueError("Prima emissione gia completata")
         if request and active and returning:
@@ -181,7 +185,9 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         dirty = True
         checkpoint()
         adapter = ADAPTERS[row["adapter"]]
-        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"])
+        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"], publish_only=initial)
+        if initial and state["phase"] == LIVE:
+            return 75
         if state["phase"] == WAIT:
             outcomes[role] = WAIT
         else:

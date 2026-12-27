@@ -522,6 +522,8 @@
           "ouf-certificati.service",
           "ouf-certificati.timer",
           "ouf-certificati@.service",
+          "ouf-tls@.service",
+          "ouf-prova-tls@.service",
           "ouf-certificati-storage.service",
           "ouf-r3-cert-renewal.service",
           "ouf-r3-cert-renewal.timer",

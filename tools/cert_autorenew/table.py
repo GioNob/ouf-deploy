@@ -89,10 +89,13 @@ def compile_rows(site, ctx, inv, plan):
                 f"{role} richiede destinazione nella generazione")
         purposes = ["client"] if role == "authorization" else ["server"] if role in (*host, "postgres") else [
             "server", "client"]
-        client = spec.get("client", {"postgres": "onboarding", "gateway": "mcp", "m8": "mcp",
+        client = spec.get("client", {"postgres": "onboarding", "gateway": "mcp", "m8": "mcp", "mcp": "m8",
                                      "authorization": "onboarding", "iam": "mcp", "public": "mcp"}.get(role, "gateway"))
-        unit = spec.get("unit", "ouf-" + inv["generation"] + "-" + service + ".service")
-        require(re.fullmatch(r"ouf-[a-z0-9-]+\.service", unit) and re.fullmatch("[a-z][a-z0-9-]*", client),
+        unit = ("ouf-tls@" + role + ".service" if role in required
+                else spec.get("unit", "ouf-" + inv["generation"] + "-" + service + ".service"))
+        if role in required:
+            require(spec.get("unit", unit) == unit, "Ricarica Docker discordante")
+        require(re.fullmatch(r"ouf-(?:tls@)?[a-z0-9-]+\.service", unit) and re.fullmatch("[a-z][a-z0-9-]*", client),
                 "Unità o client non valido")
         usage = purposes if role in required else spec.get("usage", purposes)
         require(usage in (["server"], ["client"], ["server", "client"]), "Uso TLS non valido")
@@ -182,6 +185,29 @@ def coverage(rows, site, profiles):
 def generate(site, ctx, inv, staging, profiles, plan):
     from tools.site_profile.d213 import _write
     rows = compile_rows(site, ctx, inv, plan)
+    a = site["access"]
+    gen = inv["generation"]
+    ports = dict(m8=a["m8Port"], gateway=a["privatePort"], public=site["gatewayPort"],
+                 iam=site["iamPort"], postgres=5432, mcp=a["statePort"])
+    docker = {}
+    for role in (*site["modules"], "m8", "postgres", "gateway", "public", "iam"):
+        if rows[role]["adapter"] != "internal":
+            continue
+        service = site["modules"].get(role, {})
+        name = service.get("container", gen+"-"+role)
+        if role == "postgres":
+            name = site["postgres"]["container"]
+        mount = {"postgres": "/run/postgres-tls", "gateway": "/lab", "public": "/lab", "iam": "/lab"}
+        docker[role] = dict(name=name, port=ports.get(role, service.get("port")),
+                            mount=mount.get(role, "/config"))
+        if role in site["modules"]:
+            profile = profiles[role]
+            docker[role].update(command=profile["gate"]["command"], imageId=profile["ci"]["imageId"],
+                                readiness=profile["readiness"])
+            if "install" in profile:
+                docker[role]["journal"] = profile["journal"]
+    inv.update(docker=docker, network=site["postgres"]["network"], networkId=site["origin"]["networkId"],
+               socket=site["dockerSocket"], realm=site["realm"])
     from .settings import resolve
     resolve(rows, None)
     generated = dict(profiles, postgres=plan)
@@ -215,7 +241,7 @@ def generate(site, ctx, inv, staging, profiles, plan):
             f"InaccessiblePaths=-{issuer} -{store}/issuer -/etc/ouf/r3-cert-renewal/issuer.key -/run/docker.sock\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/manager.py {root}/tls.json {digest} controlla\n",
         "ouf-certificati@.service": base + "DynamicUser=yes\nPrivateNetwork=yes\nPrivateDevices=yes\n"
-            "CapabilityBoundingSet=\nProtectProc=invisible\nStateDirectory=%N\nStateDirectoryMode=0700\n"
+            "CapabilityBoundingSet=\nProtectProc=invisible\nStateDirectory=ouf-certificati@%i\nStateDirectoryMode=0700\n"
             f"InaccessiblePaths=-{store}/issuer -/etc/ouf/r3-cert-renewal -/run/docker.sock\n"
             f"LoadCredential=ca.pem:{root}/ca.pem\nLoadCredential=issuer.key:{issuer}\n"
             f"LoadCredential=job.json:/var/lib/{state}/%i.job\n"
@@ -227,6 +253,18 @@ def generate(site, ctx, inv, staging, profiles, plan):
             f"LoadCredential=timing:/var/lib/{state}/ouf-r3-cert-renewal.job\n"
             f"ExecStart={cmd}/opt/ouf-a2/lib/r3_cert/r3.py\n",
     }
+    program = f"{cmd}{code}/tools/cert_autorenew/runtime.py {root}/tls.json {digest}"
+    worker = (base + "ProtectSystem=strict\nPrivateDevices=yes\n"
+              "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN\n"
+              f"InaccessiblePaths=-{issuer} -{store}/issuer -/etc/ouf/r3-cert-renewal\n")
+    yaml_dirs = sorted({str(PurePosixPath(rows[k]["certificate"]).parent)
+                        for k in ("gateway", "public") if k in docker})
+    units["ouf-tls@.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in yaml_dirs) +
+                                  f"\nExecStart={program} reload %i\n")
+    units["ouf-prova-tls@.service"] = (worker + f"ReadWritePaths=/var/lib/{state}\n"
+                                       f"ExecStart={program} verify %i\n")
+    for client in {r["verify"] for r in rows.values() if r["adapter"] == "internal"}:
+        units["prova-tls-"+client] = f'#!/bin/sh\nexec {program} request "${{0##*/}}" "$@"\n'
     units["ouf-certificati"] = (f"#!/bin/sh\nexec {cmd}{code}/tools/cert_autorenew/manager.py "
                                 f'{root}/tls.json {digest} "$@"\n')
     for name, content in units.items():
