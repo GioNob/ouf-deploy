@@ -305,7 +305,16 @@ def finish(p, rt, root, req, defaults, networks, cid):
         return current
 
     from .generation import signal_state, transient
-    if signal_state(root, "signal", signal) == "UNSENT":
+    # Ordinary installs use signal.json as their only dispatch witness. Still
+    # validate extended witnesses if resuming a journal that already has them.
+    extended = "generation" in p or (root / "signal-prepared.json").exists() or (root / "signal-sent.json").exists()
+    if extended:
+        unsent = signal_state(root, "signal", signal) == "UNSENT"
+    else:
+        unsent = not (root / "signal.json").exists()
+        if not unsent:
+            require(read(root, "signal.json") == signal, "SIGNAL_GENERATION_CHANGED")
+    if unsent:
         try:
             for _ in range(p["readiness"]["attempts"]):
                 if rt.process(live(), gated=True):
@@ -324,12 +333,14 @@ def finish(p, rt, root, req, defaults, networks, cid):
         except Exception as exc:
             record(root, "signal-failure.json", {"reason": reason(exc)})
         else:
-            record(root, "signal-sent.json", signal)
+            if extended:
+                record(root, "signal-sent.json", signal)
     for _ in range(p["readiness"]["attempts"]):
         status = ready_status(rt, live(), p["readiness"])
         if status:
             doc = live()
-            confirm(root, "signal-sent.json", signal)
+            if extended:
+                confirm(root, "signal-sent.json", signal)
             installed_baseline(p, rt, root, doc, req, generation)
             return {"operation": "module-install", "status": "READY", "cid": cid, "imageId": req["Image"],
                     "frameSha256": generation, "planSha256": root.name, "readyHttp": status}
