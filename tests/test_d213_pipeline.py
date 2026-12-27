@@ -14,6 +14,169 @@ from tools.platform_restart import profile
 
 
 class Pipeline(unittest.TestCase):
+    def test_operational(self):
+        from tools.site_profile import operations
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        batch = f.build()
+        state = f.root / "state"
+        state.mkdir()
+        plan = operations.plan(batch, state)
+        self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
+        self.assertEqual(plan["github"], dict(before=17, after=13))
+        for row in plan["steps"]:
+            for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
+                self.assertTrue(row[key])
+        report = operations.receipt(batch, state)
+        self.assertNotIn(f.site["domain"], json.dumps(report))
+        self.assertFalse(report["returnAvailable"])
+        self.assertEqual(report["steps"][12]["status"], "PLAN")
+
+    def test_rehearsal(self):
+        from tools.site_profile import operations
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        batch = f.complete()
+        batch["ontopia"] = dict(phase="ACKED", policy={})
+        for k, profile in batch["modules"].items():
+            if k == "semantic":
+                continue
+            stamp = contract.digest(k)
+            approval = dict(stamp=stamp, profile=contract.digest(profile))
+            result = dict(status="READY", planSha256=stamp, imageId=profile["ci"]["imageId"],
+                          operation="module-install", frameSha256=stamp, cid=stamp,
+                          readyHttp=profile["readiness"]["acceptStatus"][0], private="https://192.0.2.1")
+            (f.root/(k+".approval")).write_text(json.dumps(approval))
+            (f.root/(k+".receipt")).write_text(json.dumps(result))
+        close = "Fine "+contract.digest(batch)+" "+contract.digest("lot")
+        lines = ["Misura %d 40 3" % i for i in range(1,20)] + ["Misura 18 2 6", close]
+        def replay():
+            return operations.receipt(batch, f.root, lab=f.root, timings=lines)
+        result = replay()
+        self.assertEqual(result, replay())
+        self.assertNotIn("192.0.2", json.dumps(result))
+        self.assertEqual(result["steps"][12]["status"], "LAB_ONLY")
+        self.assertEqual(result["steps"][17]["machineMs"], 42)
+        self.assertEqual(result["steps"][17]["waitMs"], 9)
+        self.assertIsNone(result["steps"][19]["machineMs"])
+        lines[-1] = "Fine "+"0"*64+" "+contract.digest("lot")
+        with self.assertRaises(ValueError):
+            replay()
+        lines[-1] = close
+        (f.root/"udp.receipt").write_text(json.dumps(result))
+        with self.assertRaises((ValueError, KeyError)):
+            replay()
+
+    def test_limits(self):
+        from tools.site_profile import operations, expiry
+        end = "1970-01-01T00:02:00Z"
+        report = dict(checkedAt="1970-01-01T00:00:00Z",
+                      items=dict.fromkeys(expiry.IMPACT, dict(level=7, until=end)))
+        artifact = dict(expired=False, expires_at=end)
+        def check(margin):
+            operations.deadlines(report, {"sha256:x":artifact}, ["x"], 1, 100, margin)
+        check(19)
+        with self.assertRaises(ValueError):
+            check(20)
+        artifact["expired"] = True
+        with self.assertRaises(ValueError):
+            check(1)
+        artifact["expired"] = False
+        report["items"]["policy"] = dict(level=expiry.UNKNOWN)
+        with self.assertRaises(TimeoutError):
+            check(1)
+        del report["items"]["policy"]
+        with self.assertRaises(ValueError):
+            check(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"zip"
+            path.write_bytes(b"test")
+            operations.check_file(path, d213.sha(b"test"))
+            with self.assertRaises(ValueError):
+                operations.check_file(path, "0"*64)
+            with self.assertRaises(ValueError):
+                operations.check_file(path.parent/"missing", "0"*64)
+            with patch.object(operations.shutil, "disk_usage") as disk:
+                disk.return_value.free = 20
+                with self.assertRaises(ValueError):
+                    operations.capacity([(tmp, 11), (tmp, 10)])
+
+    def test_return_and_times(self):
+        from tools.site_profile import operations
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        batch = f.complete()
+        proof = fixtures.return_proof(batch, f.root)
+        review = dict(batchSha256=contract.digest(batch),
+                      observations={k:contract.digest(v) for k,v in proof.items()})
+        report = operations.receipt(batch, f.root, proof=proof, review=review)
+        self.assertTrue(report["returnAvailable"])
+        review["batchSha256"] = "0"*64
+        with self.assertRaises(ValueError):
+            operations.receipt(batch, f.root, proof=proof, review=review)
+        def job(name, start, end):
+            return dict(name=name, conclusion="success", startedAt=f"2026-12-27T00:00:0{start}Z",
+                        completedAt=f"2026-12-27T00:00:0{end}Z")
+        jobs = [job("apply",1,2), job("review bootstrap",5,6), job("bootstrap",7,9)]
+        (f.root/"17.json").write_text(json.dumps(dict(databaseId=17, jobs=jobs)))
+        operations.job_times(report["steps"], f.root, "17", 6, {"bootstrap":7})
+        self.assertEqual(report["steps"][6]["machineMs"], 2000)
+        self.assertEqual(report["steps"][6]["waitMs"], 5000)
+
+    def test_preflight_materials(self):
+        from types import SimpleNamespace
+        import test_site_access
+        import test_site_authorization
+        from tools.site_profile import operations, expiry
+        f = test_site_authorization.Authorization()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        site, root, folder = f.site, f.root, f.stage
+        roles = site.pop("authorization")
+        batch = test_site_access.Access.build(f)
+        site["authorization"] = roles
+        batch["authorizationSha256"] = contract.digest(roles)
+        batch["ontopia"] = dict(phase="BASE", policy={})
+        def save(path, data):
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return path
+        a2 = save(folder/"a2.json", {})
+        site["semanticR3"]["book"] = dict.fromkeys(
+            ("baseInputs", "baseAuthorization", "authorityProfile", "docker", "systemctl"),
+            dict(path=str(a2), sha256=operations.ontopia.file_hash(a2)))
+        auth = dict(f.plan, iamAfterAccess=dict(additions=[]))
+        path = save(folder/"authorization.json", auth)
+        batch["access"]["files"][path.name] = operations.ontopia.file_hash(path)
+        save(folder/"instance.json", batch["instance"])
+        save(folder/"semantic-r3.json", batch["inventories"]["semantic"]["artifact"]["r3"])
+        for k in d213.MODULES:
+            save(folder/("bootstrap-"+k+".json"), batch["databases"][k])
+            if k != "mcp":
+                save(folder/(k+".json"), batch["modules"][k])
+        until = "2099-01-01T00:00:00Z"
+        report = dict(checkedAt="2026-12-27T00:00:00Z",
+                      items=dict.fromkeys(expiry.IMPACT, dict(level=None, until=until)))
+        artifacts = {"sha256:"+p.stem:dict(expired=False, expires_at=until) for p in root.glob("*.zip")}
+        args = SimpleNamespace(batch=folder, site=save(root/"site.json", site), inbox=root,
+            origin=save(root/"origin.json", site["origin"]), approved=contract.digest(batch),
+            deadlines=save(root/"dates.json", report), expires=save(root/"expires.json", artifacts),
+            until="2026-12-28T00:00:00Z", margin=3600, space=[(root,1)], a2_sha=operations.ontopia.file_hash(a2))
+        args.site_sha = operations.ontopia.file_hash(args.site)
+        self.enterContext(patch.object(operations.ontopia, "snapshot"))
+        self.enterContext(patch.object(operations.time, "time", return_value=expiry.instant(report["checkedAt"])))
+        before = set(root.rglob("*"))
+        self.assertEqual(operations.preflight(args, batch)["status"], "VERIFIED")
+        self.assertEqual(operations.plan(batch, root, folder=folder)["thsPermissions"], 11)
+        with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
+            self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
+        self.assertEqual(before, set(root.rglob("*")))
+        next((folder/"sql").glob("*.sql")).write_bytes(b"changed")
+        with self.assertRaises(contract.Held):
+            operations.preflight(args, batch)
+
     def test_receipts(self):
         f = fixtures.Generation()
         self.addCleanup(f.doCleanups)

@@ -15,6 +15,15 @@ class Rehearsal(unittest.TestCase):
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
         self.assertEqual(lab.STEPS[-4:], ["rinnova", "controlla", "percorso", "spegni"])
+        simulation = source.index("operations simulate")
+        self.assertLess(steps[-2], simulation)
+        self.assertLess(simulation, steps[-1])
+
+    def test_measurement_excludes_wait(self):
+        with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:
+            with lab.phase(18) as waits:
+                waits[0] = 3000000
+        out.assert_called_once_with("Misura", 18, 6, 3, flush=True)
 
     def test_download_and_public_logs(self):
         import prova_ci as ci
