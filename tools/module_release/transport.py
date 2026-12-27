@@ -198,7 +198,7 @@ def _site_transport(site, inbox):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--site-only", action="store_true")
+    parser.add_argument("--site-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--profile-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--module", choices=PINNED_MODULES, metavar=LEGACY_MODULE_METAVAR)
     parser.add_argument("profile", type=Path)
@@ -207,9 +207,9 @@ def main(argv=None):
     parser.add_argument("inbox", type=Path)
     args = parser.parse_args(argv)
     try:
-        raw = args.profile.read_bytes()
+        raw = args.profile.read_text(encoding="utf-8")
         if args.profile_sha256 is not None:
-            require(hashlib.sha256(raw).hexdigest() == args.profile_sha256, "TRANSPORT_PROFILE_CHANGED")
+            require(hashlib.sha256(raw.encode()).hexdigest() == args.profile_sha256, "TRANSPORT_PROFILE_CHANGED")
         profile = json.loads(raw)
         batch = "modules" in profile and "mcp" in profile["modules"]
         require(not args.site_only or batch, "TRANSPORT_SITE_INPUTS")

@@ -153,8 +153,8 @@ jobs:
     needs: [plan, review_apply]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
-      ((inputs.window_run != '' && needs.review_apply.result == 'skipped') ||
-       (inputs.window_run == '' && needs.review_apply.result == 'success')) }}
+      ((needs.review_apply.result == 'success' && inputs.window_run == '') ||
+       (inputs.window_run != '' && needs.review_apply.result == 'skipped')) }}
     runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 40
@@ -185,9 +185,9 @@ jobs:
     needs: [apply, review_migrate]
     if: >-
       ${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.migration == 'true' &&
-      (inputs.direction == 'forward' || inputs.direction == 'return') &&
-      ((inputs.window_run != '' && needs.review_migrate.result == 'skipped') ||
-       (inputs.window_run == '' && needs.review_migrate.result == 'success')) }}
+      ((needs.review_migrate.result == 'success' && inputs.window_run == '') ||
+       (inputs.window_run != '' && needs.review_migrate.result == 'skipped')) &&
+      (inputs.direction == 'forward' || inputs.direction == 'return') }}
     runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 10
