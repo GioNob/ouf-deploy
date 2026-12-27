@@ -41,6 +41,18 @@ V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
 
 class SeparateSemantic(unittest.TestCase):
+    def test_tls_exit(self):
+        for action in ("stage", "activate", "verify", "carry"):
+            for code in (0, 75, -9, 2, 1):
+                with self.subTest(action=action, code=code), patch.object(pipeline, "trusted"), patch.object(
+                        pipeline.subprocess, "run", return_value=SimpleNamespace(returncode=code)):
+                    if not code:
+                        pipeline.generation_tls(action, 7)
+                        continue
+                    with self.assertRaises(mandate.Held) as caught:
+                        pipeline.generation_tls(action, 7)
+                    self.assertEqual(pipeline.transient_generation(caught.exception), code in (75, -9))
+
     def test_wait_causes(self):
         for reason in ("READINESS_HELD/READINESS_HELD", "GATE_HELD/PROCESS_KIND_UNPROVEN",
                        "FINAL_READBACK_HELD/LEASE_EXPIRED", "MCP_WORKER_PROOF_PENDING"):
@@ -3141,7 +3153,8 @@ class RoundTrip(unittest.TestCase):
 
     def test_same_journal(self):
         for mode in ("wait-gate", "wait-signal", "lost-signal", "lost-start", "lost-create",
-                     "wait-create", "wait-return-gate", "lost-probe"):
+                     "wait-create", "wait-return-gate", "lost-probe", "tls-stage", "tls-activate", "tls-verify",
+                     "wait-stage", "wait-activate", "wait-verify", "wait-carry", "tls-return-wait"):
             with self.subTest(mode=mode):
                 self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
                                 separate=True, next_mode=mode)
@@ -3408,6 +3421,8 @@ class RoundTrip(unittest.TestCase):
             def signal_gate(engine, log, cid, profile, generation, deadline, *, before_send):
                 self.assertFalse(head.waiting)
                 before_send()
+                if separate and next_mode in ("wait-verify", "tls-verify"):
+                    store.save(log.path / "signal.claim", generation)
                 process_kinds[cid] = "APPLICATION_RUNNING"
                 counts.append(("signal",cid))
             patches.enter_context(patch.object(pipeline, "signal_once", side_effect=signal_gate))
@@ -3699,6 +3714,33 @@ class RoundTrip(unittest.TestCase):
                         with patch.object(pipeline, "Cutover", return_value=returned):
                             self.assertEqual(c.execute("review-apply")["status"], "RETURNED")
                         return
+                def tls_step(phase, action):
+                    if separate and next_mode == "tls-return-wait" and action == "activate":
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned), patch.object(
+                                pipeline, "generation_tls", side_effect=[mandate.Held("R3_RENEWAL_REFUSED"),
+                                mandate.Held("R3_RENEWAL_RETRY"), None, None]) as steps:
+                            self.assertEqual(c.execute(phase)["status"], "RETRY")
+                            self.assertEqual(c.execute(phase)["status"], "RETURNED")
+                            self.assertEqual([x.args[0] for x in steps.call_args_list],
+                                             ["activate", "carry", "carry", "verify"])
+                        return True
+                    if not separate or next_mode not in ("tls-" + action, "wait-" + action):
+                        return False
+                    def interrupt(step, version):
+                        if step == action and version == seq:
+                            raise mandate.Held("R3_RENEWAL_RETRY" if next_mode.startswith("wait-")
+                                               else "R3_RENEWAL_REFUSED")
+                    with patch.object(pipeline, "generation_tls", side_effect=interrupt):
+                        if next_mode.startswith("wait-"):
+                            self.assertEqual(c.execute(phase)["status"], "RETRY")
+                            return False
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned):
+                            self.assertEqual(c.execute(phase)["status"], "RETURNED")
+                        return True
+                if run == "105" and tls_step("review-apply", "stage"):
+                    return
                 second = c.execute("review-apply")
                 if backend_dns and run == "101":
                     proof = c.record("semantic-dns-before-create")
@@ -3781,6 +3823,10 @@ class RoundTrip(unittest.TestCase):
                     return
                 if run == "103" and next_mode == "legacy":
                     c.close_forward = Mock()  # installed 17u left these pointers live
+                if run == "105" and any(tls_step("review-sign", step) for step in ("activate", "verify")):
+                    return
+                if run == "106":
+                    tls_step("review-sign", "carry")
                 if separate and run == "105" and next_mode == "lost-probe":
                     def missing_probe(op, version, approved=None):
                         if op == "probe":
@@ -4036,13 +4082,15 @@ class RoundTrip(unittest.TestCase):
                 if separate and next_mode in ("created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal"):
                     scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=next_mode == "gated")
                 scenario("105", "forward", forward, new_id, release_next=True)
-                if separate and next_mode in ("lost-start", "lost-signal", "lost-create", "lost-probe"):
+                if separate and next_mode in ("lost-start", "lost-signal", "lost-create", "lost-probe",
+                                              "tls-stage", "tls-activate", "tls-verify", "tls-return-wait"):
                     self.assertEqual(store.read(root / "last-closed")["run"], "105-return")
                     self.assertEqual(containers[old_id]["Config"], old["Config"])
                     self.assertTrue(containers[old_id]["State"]["Running"])
-                    signals = [("signal", new_id)] if next_mode == "lost-probe" else []
+                    signals = [("signal", new_id)] if next_mode in ("lost-probe", "tls-verify") else []
                     self.assertEqual([x for x in counts if x[0] == "signal"], signals + [("signal", old_id)])
-                    self.assertEqual(counts[-1], ("probe", back if next_mode in ("lost-signal", "lost-probe") else source_sequence))
+                    upgraded = next_mode in ("lost-signal", "lost-probe", "tls-activate", "tls-verify", "tls-return-wait")
+                    self.assertEqual(counts[-1], ("probe", back if upgraded else source_sequence))
                     return
                 if source_sequence in (45, 46):
                     self.assertEqual(old["Image"] == new_image, source_sequence == 46)
@@ -4076,9 +4124,10 @@ class RoundTrip(unittest.TestCase):
                 self.assertTrue(containers[old_id]["State"]["Running"])
                 self.assertEqual(containers[new_id]["State"]["Status"], "exited")
                 restart = [("stop", forward), ("start", forward)] * 2 if next_mode == "wait-signal" else []
+                after_probe = [("stop", forward), ("start", forward)] if next_mode == "wait-verify" else []
                 self.assertEqual(counts, [("stop", source_sequence), ("issue", forward), ("upgrade", forward),
                                           ("start", forward), ("signal", new_id), *restart, ("probe", forward),
-                                          ("stop", forward), ("issue", back), ("upgrade", back),
+                                          *after_probe, ("stop", forward), ("issue", back), ("upgrade", back),
                                           ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
                 if source_sequence in (45, 46):

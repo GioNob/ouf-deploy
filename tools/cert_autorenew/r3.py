@@ -1,9 +1,12 @@
 """R3 leaf renewal. Only the installed A2 books can change R3 lifecycle."""
+import errno
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -11,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path("/opt/ouf-a2")
 sys.path[:0] = [str(HERE), str(ROOT / "lib")]
 import certs
-from common import docker, need, private_dir, run, sync_dir
+from common import Held, docker, need, private_dir, run, sync_dir
 from main import atomic_json, journal, locked, read_json, utc_now
 import main as renewal
 import renewable_tls as tls
@@ -150,10 +153,11 @@ def resume(tx, owner, now):
             owner.start()
             owner.verify(tx["new"])
             checkpoint(tx, "renewed")
-        except Exception:
+        except Exception as error:
             if tx.get("forwardOnly") or expiry(snapshot(tx, "old")) <= now:
                 checkpoint(tx, "switch")
                 raise
+            tx["failure"] = failure_kind(error)
             checkpoint(tx, "return")
     if tx["phase"] == "return":
         owner.close()
@@ -203,9 +207,20 @@ class Owner:
 
     def idle(self):
         book = self.book()
-        plan = book.call("start", self.version)
+        plan = self.proposal(book, "start")
         self.check(plan["observation"])
         return book, plan
+
+    def proposal(self, book, operation):
+        # A bounded observation preserves the book's refusal code. An apply
+        # keeps its original one-shot semantics and never receives this deadline.
+        deadline = time.monotonic() + self.books.observation_seconds(self.cfg)
+        try:
+            return book.call(operation, self.version, deadline=deadline)
+        except self.books.Held as error:
+            if str(error) == "C_R3_G3_PUBLICATION_CHANGED":
+                raise BlockingIOError() from None
+            raise
 
     def close(self):
         try:
@@ -242,7 +257,7 @@ class Owner:
         import java_tls
         import site_profile as site
         book = self.book()
-        proposal = book.call("probe", self.version)
+        proposal = self.proposal(book, "probe")
         obs = proposal["observation"]
         self.check(obs["r3"])
         raw = live(tls.select(self.policies))
@@ -285,8 +300,12 @@ def cutover(cfg, action, version, now):
     run("TIMER_REQUIRED", "/usr/bin/systemctl", "is-active", "--quiet", TIMER)
     if PENDING.exists():
         pending = read_json(PENDING)
-        need(action == "attach" and pending["scope"]["version"] == version
-             and (WORK / f"bridge-{version}.json").exists(), "R3_RENEWAL_PENDING")
+        expected = version - 1 if action == "stage" else version
+        need(pending["scope"]["version"] == expected, "R3_PENDING_SCOPE")
+        if action != "attach":
+            need(read_json(MANAGED) == pending["scope"], "R3_PENDING_SCOPE")
+            raise Held("R3_RENEWAL_PENDING")
+        need((WORK / f"bridge-{version}.json").exists(), "R3_ORIGIN_DRIFT")
         atomic_json(MANAGED, pending["scope"], 0o600)
         return
     owner = Owner(cfg, version - 1 if action == "stage" else version)
@@ -298,7 +317,10 @@ def cutover(cfg, action, version, now):
              and all(Path(name).is_absolute() and ".." not in Path(name).parts for name in client.values()),
              "R3_CLIENT_PROFILE")
         scope = scope_for(owner, tls.origin(owner.policies, tls.read_file(owner.base / observer)))
-        if not staged.exists() or expiry(snapshot(read_json(staged), "new")) <= now:
+        tx = read_json(staged)
+        if tx is not None:
+            need(tx["scope"] == scope, "R3_STAGING_DRIFT")
+        if tx is None or expiry(snapshot(tx, "new")) <= now:
             tx = prepare(scope, live(scope["files"]), now)
             atomic_json(staged, tx, 0o600)
         need(read_json(staged)["scope"] == scope, "R3_STAGING_DRIFT")
@@ -388,10 +410,40 @@ def tick(cfg, now):
     status = resume(tx, owner, now)
     raw = live(scope["files"])
     notify(status, sequence=owner.version, runId=tx["runId"], leafNotAfter=expiry(raw).isoformat(),
+           **({"failure": tx["failure"]} if status == "RITORNO" and "failure" in tx else {}),
            fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)])
     if status != "RETRY":
         PENDING.unlink()
         sync_dir(WORK)
+
+
+def failure_kind(error):
+    reason = renewal.reason(error)
+    retry = (isinstance(error, (ConnectionError, TimeoutError, BlockingIOError, InterruptedError,
+                                subprocess.TimeoutExpired))
+             or isinstance(error, OSError) and error.errno in {
+                 errno.EBUSY, errno.EIO, errno.ENOSPC, errno.ENOMEM, errno.EMFILE, errno.ENFILE,
+                 errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ESTALE}
+             or isinstance(error, Held) and (
+                 reason.endswith("_TIMEOUT") or reason.startswith(("JVM_CONFIG_EXIT_", "JAVA_PROCESS_EXIT_"))
+                 or reason in {"RENEWAL_BUSY", "R3_RENEWAL_PENDING", "R3_CLOCK_REGRESSED",
+                               "R3_PROVIDER_ABSENT", "R3_START_INCOMPLETE", "TLS_CONNECTION_REFUSED",
+                               "JAVA_PROCESS_NOT_STARTED", "TIMER_REQUIRED_EXIT_3"}))
+    return "RETRY" if retry else "REFUSED"
+
+
+def failure(error, *, locked_state=True):
+    status = failure_kind(error)
+    reason = renewal.reason(error)
+    code = 75 if status == "RETRY" else 2
+    if locked_state:
+        try:
+            notify(status, reason=reason)
+            return code
+        except OSError:
+            pass  # Reporting must not change the cutover decision.
+    journal("result", status=status, reason=reason)
+    return code
 
 
 def main():
@@ -416,15 +468,17 @@ def main():
                     _, action, number = sys.argv
                     need(action in ("stage", "activate", "carry", "verify", "prepare", "attach"), "R3_TLS_ACTION")
                     cutover(cfg, "stage" if action == "prepare" else action, int(number), utc_now())
-                return 75 if len(sys.argv) == 1 and read_json(STATUS)["status"] in ("RITORNO", "RETRY") else 0
+                if len(sys.argv) == 1:
+                    result = read_json(STATUS)
+                    if result["status"] in ("RITORNO", "RETRY"):
+                        return 2 if result.get("failure") == "REFUSED" else 75
+                return 0
             except Exception as exc:
-                notify("RETRY", reason=renewal.reason(exc))
-                return 75
+                return failure(exc)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:
-        journal("result", status="RETRY", reason=type(error).__name__)
-        sys.exit(75)
+        sys.exit(failure(error, locked_state=False))

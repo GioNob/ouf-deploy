@@ -106,28 +106,101 @@ def refresh(profile):
     return 75 if pending else 0
 
 
+def names(site, role):
+    a = site["access"]
+    if role == "gateway":
+        return (a["privateHost"], a["exchangeHost"])
+    if role == "m8":
+        return (a["m8Host"],)
+    if role == "postgres":
+        return (site["postgres"]["container"],)
+    if role == "authorization":
+        return ("authorization",)
+    return (site["modules"][role]["container"],)
+
+
+def issuer_unit(site, role):
+    a = site["access"]
+    hosts = names(site, role)
+    if not all(re.fullmatch("[a-zA-Z0-9.-]+", h) for h in hosts) or a["warningDays"] >= 90:
+        raise ValueError("TLS issuer profile")
+    return ("[Service]\nType=oneshot\nDynamicUser=yes\nStateDirectory=%N\nStateDirectoryMode=0700\n"
+            "UMask=0077\nPrivateNetwork=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nCapabilityBoundingSet=\n"
+            f"LoadCredential=ca.pem:{site['root']}/ca.pem\n"
+            f"LoadCredential=issuer.key:/etc/ouf/{a['storage']['generation']}/issuer.key\n"
+            f"ExecStart=/usr/bin/python3 -I -B {a['codeRoot']}/tools/cert_autorenew/issue.py "
+            f"{site['files']['ca.pem']} {a['certificates'][role]['sha256']} {role} {' '.join(hosts)}\n")
+
+
+def candidate_pin(site, folder, role, path):
+    """Public input only. The caller also checks the independent issuer digest."""
+    access = site["access"]
+    ca = folder / "ca.pem"
+    if ca.is_symlink() or hashlib.sha256(ca.read_bytes()).hexdigest() != site["files"]["ca.pem"]:
+        raise ValueError("TLS CA drift")
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("TLS candidate path")
+    pem = path.read_bytes()
+    if not re.fullmatch(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*", pem):
+        raise ValueError("TLS candidate PEM")
+    def check(*args):
+        if subprocess.run(["openssl", *args], input=pem, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=10).returncode:
+            raise ValueError("TLS candidate rejected")
+    check("x509", "-noout", "-checkend", str(access["warningDays"] * 86400))
+    verify = ("verify", "-no-CApath", "-no-CAstore", "-CAfile", str(ca))
+    check(*verify, "-purpose", "sslclient")
+    if role != "authorization":
+        for host in names(site, role):
+            check(*verify, "-purpose", "sslserver", "-verify_hostname", host)
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
+
+
 def certificates(profile):
-    pending = False
+    pending = refused = False
     for name, row in profile["certificates"].items():
         path = row["certificate"]
         try:
-            der = ssl.PEM_cert_to_DER_cert(Path(path).read_text(encoding="ascii"))
-            if hashlib.sha256(der).hexdigest() != row["sha256"]:
-                print("TLS pin reconciliation required", name, file=sys.stderr)
-                pending = True
             def run(*cmd):
                 return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       timeout=120, check=False).returncode
-            due = run("openssl", "x509", "-in", path, "-noout", "-checkend", str(profile["warningDays"]*86400))
-            if due:
+            for attempt in range(2):
+                der = ssl.PEM_cert_to_DER_cert(Path(path).read_text(encoding="ascii"))
+                if hashlib.sha256(der).hexdigest() != row["sha256"]:
+                    print("TLS pin refused", name, file=sys.stderr)
+                    refused = True
+                    break
+                if not run("openssl", "x509", "-in", path, "-noout", "-checkend", str(profile["warningDays"]*86400)):
+                    if run("openssl", "verify", "-no-CApath", "-no-CAstore", "-CAfile", row["chain"],
+                           "-untrusted", row["chain"], path):
+                        refused = True
+                    break
                 print("TLS renewal due", name, file=sys.stderr)
-                if run("systemctl", "start", row["renewalUnit"]):
+                if attempt:
                     pending = True
-            if run("openssl", "verify", "-CAfile", row["chain"], "-untrusted", row["chain"], path):
-                pending = True
+                    break
+                unit = row["renewalUnit"]
+                failed = run("systemctl", "start", unit)
+                if name in profile.get("issuers", ()):
+                    if failed:
+                        result = subprocess.run(("systemctl", "show", "-p", "ExecMainStatus", "--value", unit),
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+                        if result.returncode or result.stdout.strip() != b"2":
+                            pending = True
+                            break
+                        print("TLS issuance refused", name, file=sys.stderr)
+                    else:
+                        print("TLS staged, coordinated switch missing", name, file=sys.stderr)
+                    refused = True
+                    break
+                if failed:
+                    pending = True
+                    break
+        except ValueError:
+            refused = True
         except (OSError, subprocess.TimeoutExpired):
             pending = True
-    return 75 if pending else 0
+    return 2 if refused else 75 if pending else 0
 
 
 def main(path, expected):
