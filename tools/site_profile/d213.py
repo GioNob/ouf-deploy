@@ -53,7 +53,7 @@ def inputs(site, folder):
          "postgres.", "DBA")
     need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
-                                              "approved", "returnProof", "semanticR3", "access"}, "Campi della distinta non ammessi")
+                                              "approved", "returnProof", "semanticR3", "access", "authorization"}, "Campi della distinta non ammessi")
     need(site.get("semanticR3"), "originalCid networks queueRole semanticFrameSha256 targetSha256 predecessorMigrations rowRoles".split(),
          "semanticR3.", "gestore R3 e DBA")
     if site.get("semanticR3", {}).get("rowRoles"):
@@ -447,8 +447,15 @@ def admit(p, defaults, network_id):
         flyway.datasource(dict(p["migration"]["flyway"], generationPeer=True), request, predecessor=False)
 
 
-def build(site, folder, staging):
+def build(site, folder, staging, authorization_sources=None):
     inputs(site, folder)
+    original_access = site.get("access")
+    permissions = None
+    if "authorization" in site or authorization_sources is not None:
+        from . import authorization
+        require("access" in site and "authorization" in site and authorization_sources,
+                "Richiesti access, authorization e --authorization-sources")
+        site, permissions = authorization.prepare(site, *authorization_sources)
     root, old = site["root"], site["origin"]
     for path in (root, site["dockerSocket"], site["nsenter"]):
         frame_spec.path(path)
@@ -473,6 +480,9 @@ def build(site, folder, staging):
     if "access" in site:
         from . import access
         ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()})
+        if permissions:
+            ctx["bootstrap"] = permissions["bootstrap"]
+            authorization.finish(site, ctx, staging, permissions)
     profiles, databases, inventories = {}, {}, {}
     for module in MODULES:
         row = site["modules"][module]
@@ -503,8 +513,10 @@ def build(site, folder, staging):
     extra = {}
     if ctx:
         access.check(site, ctx, profiles, staging)
-        extra["access"] = dict(inputSha256=digest(site["access"]),
+        extra["access"] = dict(inputSha256=digest(original_access),
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
+        if permissions:
+            extra["authorizationSha256"] = digest(site["authorization"])
     return dict(**extra, strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
                 instanceReceipt=observed, receipts=receipts, databases=databases, modules=profiles,
                 inventories=inventories)
@@ -515,13 +527,14 @@ def main(argv=None):
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--require-access", action="store_true")
+    parser.add_argument("--authorization-sources", nargs=3, type=Path, metavar=("ONBOARDING", "MCP", "GATEWAY"))
     args = parser.parse_args(argv)
     try:
         site = load(args.distinta)
         require(not args.require_access or "access" in site, "Manca access per CSV")
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
-            batch = build(site, args.distinta.parent, staging)
+            batch = build(site, args.distinta.parent, staging, args.authorization_sources)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
