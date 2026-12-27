@@ -18,6 +18,11 @@ def installed_worker(root, cfg):
     p = cfg["modules"]["mcp"]
     stamp = tip["planSha256"]
     need(hex64(stamp) and tip["phase"] == "apply" and "generation" in p, "WORKER_SCOPE")
+    plan = read(path / "plan")["plan"]
+    with operation.public_output.scope(p, key_path=cfg.get("fingerprintKeyFile")):
+        operation.public_output.use_plan(plan)
+        need(digest(plan) == stamp and plan["profileSha256"] == operation.public_output.binding("profile", p),
+             "MCP_PROFILE_DRIFT")
     journal = Path(p["journal"]) / stamp
     need(not any((journal / name).exists() for name in ("park-intent.json", "parked.json", "install-return.json")),
          "WORKER_RETURNING")

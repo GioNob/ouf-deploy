@@ -35,11 +35,22 @@ def dispatch(row):
         for k, v in args.items())
 
 
+def catalogue_blocker(auth):
+    """The first invalidation reads the live catalogue even on an empty database."""
+    from .authorization import ROW
+    if not any(g["capabilityId"] == ROW and g.get("servicePrincipalId") == auth["clients"]["onboarding"]
+               and g.get("constraints") == dict(effect="ALLOW", resourceType="semantic.row-model",
+                                                resourceAttributes=dict(module="SEMANTIC"))
+               for g in auth["bundle"]["grants"]):
+        return "ACK OntoPiA al passo 15 richiede la lettura Onboarding prevista solo al 16 tramite MCP"
+
+
 def plan(batch, state, routes=None, folder=None):
     flow = window.window(batch, state, routes=routes)
     steps = flow["steps"]
     modules = {s["step"]: s for s in steps}
-    gateway, _, opening = steps[-4:-1]
+    gateway = modules["Gateway privato"]
+    worker, opening = steps[-3:-1]
     sem, = [s for s in steps if s["step"].startswith("Semantic R3")]
     rows = []
     def add(owner, change, commands, gate, receipt, back, resume, approval=None):
@@ -78,7 +89,7 @@ def plan(batch, state, routes=None, folder=None):
     add("amministratore IAM", "Applicare le sole aggiunte mancanti e verificare il rinnovo",
         ['cat "$BATCH/iam-additions.json"', 'jq .iamAfterAccess "$BATCH/authorization.json"',
          *["systemctl is-active "+t for t in timers]],
-        "Delta riconciliato, scope e token verificati", "approvalSha256 e prova produttori",
+        "Rileggere IAM dopo il primo delta, verificare la base del secondo, gli scope e i token", "approvalSha256 e prova produttori",
         "Ritirare solo le aggiunte nuove inutilizzate", "Ricalcolare il delta sullo stato corrente.",
         dict(where="IAM, nell'ordine indicato", approvalSha256=iam_pins) if iam_pins else None)
     add("gestore archivio", "Preparare SeaweedFS separato e TLS",
@@ -102,7 +113,7 @@ def plan(batch, state, routes=None, folder=None):
         [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry,
         "GitHub apply, planSha256 Onboarding")
     add("gestore Gateway", "Abilitare Gateway privato e percorso amministrativo",
-        [dispatch(gateway)] if gateway["inputs"] else [status], "THS e bootstrap disponibili",
+        [dispatch(gateway)] if gateway["inputs"] else [status], "Accessi ordinari chiusi, percorso riservato THS e bootstrap provato",
         "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan")
     add("amministratore", "Registrare capacità e pubblicare il bundle iniziale",
         [AUTH, AUTH+' --active "$ACTIVE"'], "ACTIVE verificata e scope temporaneo rimosso",
@@ -119,24 +130,25 @@ def plan(batch, state, routes=None, folder=None):
         "Due apply.result", isolate, retry, "GitHub apply, un planSha256 per modulo")
     add("gestore moduli", "Preparare M8, rileggere il catalogo, reinstallare A2 e avviare MCP",
         ['python3 -B -m tools.analysis_mandate_deploy.fresh "$BATCH/m8-init.json" "$GATEWAY"',
-         BUILD+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
+         BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
         "M8 pronto, CSV recintato, MCP 204 e maintenance riuscita", "apply.result e maintenance.proof",
         isolate, retry, "GitHub apply, planSha256 MCP")
     add("responsabile THS", "Confermare ruoli e regole CSV", [AUTH+' --active "$ACTIVE"'],
         "ALIGNED e grant effettivi", "policyRef, revision, proposedHash", "Chiudere le pratiche nuove",
         "Rileggere la proposta corrente, stessa commandKey finché valida.",
         dict(where="THS, proposedHash e revisione di ogni proposta", changes=[s["sha256"] for s in auth["proposals"]] if auth else None))
-    add("gestore catalogo", "Verificare OntoPiA e indici, completare ACK durante il passo 18",
-        ['python3 -B -m tools.site_profile.ontopia_check "$BATCH/d213.json" --semantic "$SEMANTIC_SERVICE" '
-         '--udp "$UDP_SERVICE" --ingestion "$INGESTION_SERVICE" --source "$SOURCE" --bundle "$BUNDLE" --wait 60'],
-        "Catalogo corrente, poi ACK concordi prima di Internet", "Esito ontopia_check",
+    add("gestore catalogo", "Verificare pubblicazione OntoPiA e indici del passo 15",
+        [status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
     add("responsabile CSV", "Verificare worker, poi aprire chatbot e THS e provare la pratica privata fino a UDP",
-        [status, *([dispatch(opening)] if opening["inputs"] else [])],
+        [status, *([dispatch(worker)] if worker["inputs"] and "run" not in worker else []),
+         *([dispatch(opening)] if opening["inputs"] else []),
+         'python3 -B -m tools.site_profile.ontopia_check "$BATCH/d213.json" --semantic "$SEMANTIC_SERVICE" '
+         '--udp "$UDP_SERVICE" --ingestion "$INGESTION_SERVICE" --source "$SOURCE" --bundle "$BUNDLE" --wait 60'],
         "Worker SUCCEEDED, ACK e lotto visibile", "worker-proof e outcomeHash",
         "Chiudere chatbot, conservare nuove scritture non visibili sul vecchio sistema",
         "Riaprire la stessa pratica. Difetto del banco se percorso interrotto richiede nuovo avvio.",
-        "GitHub review_proof sul digest di sign del run R3, poi apertura Gateway e THS /trusted-human/onboarding/ su configurationHash e lockVersion")
+        "GitHub review_proof separata sul digest closed-forward. Dopo proof-since, nuova richiesta chatbot riservata. Dopo SUCCEEDED, apertura Gateway e pratica THS /trusted-human/onboarding/ su configurationHash e lockVersion")
     add("responsabile pubblicazione", "Controllare anteprima e decidere Internet",
         [status], "Pagina e formati pubblici senza campi esclusi", "commandId e stato ACTIVE",
         "Chiudere Internet, copie già scaricate non revocabili", "Rileggere stato e commandId prima di decidere.",
@@ -148,6 +160,11 @@ def plan(batch, state, routes=None, folder=None):
     count = flow["githubApprovals"]
     # One initial publication, one CSV confirmation and one Internet decision.
     known = count + auth["confirmations"] + 3 + len(iam_pins) if auth and iam else None
+    blockers = []
+    if "access" in batch:
+        blockers.append("Verificare accesso riservato per policy, THS, MCP e discovery prima di chiudere le rotte pubbliche")
+        if auth and "ontopia" in batch and (reason := catalogue_blocker(auth)):
+            blockers.append(reason)
     upcoming = flow["next"]
     if "run" in upcoming:
         run = window.run_path(state, upcoming["run"])
@@ -163,7 +180,7 @@ def plan(batch, state, routes=None, folder=None):
         if row["number"] in (2,4,8,9,12,16,18,19,20):
             row["interactive"] = True
     return dict(batchSha256=digest(batch), github=dict(before=count+len(MODULES)-1, after=count),
-                thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
+                blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
                 iamApprovals=len(iam_pins) if iam and auth else None,
                 technicalMinimum=known,
                 semanticDecision=digest(batch["ontopia"]["policy"]) if "ontopia" in batch else None,
@@ -345,15 +362,21 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                 job_times(rows, jobs, runs[0], 6, {"bootstrap":7})
             sem = window.semantic_receipt(batch, state)
             if sem:
-                job_times(rows, jobs, sem.name, 13, {"proof":18})
+                job_times(rows, jobs, sem.name, 13)
                 mark(13, "C_PROBE_PASSED", load(sem/"result"))
                 if flow["steps"][-3]["done"]:
-                    mark(18, "WORKER_ONLY", load(sem/"worker-proof"))
-            if flow["steps"][-4]["done"]:
+                    worker = load(sem/"worker-proof")
+                    job_times(rows, jobs, worker["run"], 18)
+                    mark(18, "WORKER_ONLY", worker)
+            if flow["steps"][4]["done"]:
                 gateway = load(state/"gateway-head")
                 opened = flow["steps"][-2]["done"]
-                mark(11, "OPEN" if opened else "PRIVATE", gateway)
-                job_times(rows, jobs, gateway["run"], 18 if opened else 11)
+                if opened:
+                    job_times(rows, jobs, gateway["run"], 18)
+                    mark(18, "OPEN", gateway)
+                    gateway = load(state/gateway["run"]/"gateway.plan")["parent"]
+                mark(11, "PRIVATE", gateway)
+                job_times(rows, jobs, gateway["run"], 11)
         for k, n in (("onboarding",10), ("udp",14), ("ingestion",14), ("mcp",15)):
             if lab:
                 result = load(lab/(k+".receipt"))

@@ -278,9 +278,15 @@ def inspect(profile, *, initial=False):
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
     if "d213Gateway" in cfg:
         projection = cfg["d213Gateway"]
-        check("gateway" in cfg and set(projection) == {"sourceSha256", "zipSha256", "path", "sha256"}
+        check("gateway" in cfg and set(projection) - {"catalogue"} == {"sourceSha256", "zipSha256", "path", "sha256"}
               and all(re.fullmatch("[0-9a-f]{64}", projection[k]) for k in ("sourceSha256", "zipSha256", "sha256")),
               "D213_GATEWAY_BINDING")
+        if "catalogue" in projection:
+            pin = projection["catalogue"]
+            check(set(pin) == {"template", "tenant", "mirror", "commit", "base", "destination", "policy"}
+                  and all(re.fullmatch("[0-9a-f]{64}", pin[k]) for k in ("template", "mirror", "destination", "policy"))
+                  and re.fullmatch("sha256:[0-9a-f]{64}", pin["base"]) and re.fullmatch("[0-9a-f]{40}", pin["commit"])
+                  and isinstance(pin["tenant"], str) and pin["tenant"], "D213_CATALOGUE_BINDING")
         book_file({k: projection[k] for k in ("path", "sha256")}, "D213_GATEWAY")
     if "d213" in cfg:
         book_file(cfg["d213"], "D213_BINDING")

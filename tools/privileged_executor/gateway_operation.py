@@ -1,4 +1,5 @@
 """Reviewed release and return. The shared entrypoint holds the host lock throughout."""
+import copy
 import json
 import re
 import secrets
@@ -139,27 +140,63 @@ def chatbot_routes(projection, values, opening):
         body["status"] = 0
 
 
-def opening_proof(root, cfg, head):
+def worker_scope(root, cfg, head):
     from module_operation import installed_worker
+    from semantic_database import generation_queue
     need(head and head["status"] == "APPLIED", "GATEWAY_CLOSED_STAGE_REQUIRED")
     parent = read(root / head["run"] / "gateway.snapshot")
     need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and not parent.get("opening")
-         and GatewayRelease.return_stamp(parent) == head["digest"], "GATEWAY_CLOSED_STAGE_REQUIRED")
+         and GatewayRelease.return_stamp(parent) == head["digest"]
+         and read(root / head["run"] / "gateway.apply.result") == head, "GATEWAY_CLOSED_STAGE_REQUIRED")
     tip = read(root / "completed-forward")
     need(not tip.get("restored") and not any((root / k).exists() for k in
          ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_NOT_ACTIVE")
     stage = root / tip["run"]
     archive = read(stage / "closed-forward")
     result = read(stage / "result")
-    plan = read(stage / "plan")
+    need(archive["result"] == digest(result) and digest(archive) == tip["archive"]
+         and result["worker"] == "on" and result["readiness"] == "UP" and result["probe"] == "C_PROBE_PASSED"
+         and result["ingress"] == "VERIFIED", "WORKER_PROOF_DRIFT")
+    origin = archive["pointers"]["forward"]
+    plan = read(root / origin["run"] / "plan")
+    need(digest(plan) == origin["plan"] and "semanticGeneration" in plan
+         and plan["sequence"] == archive["head"], "WORKER_PROOF_DRIFT")
+    need("mcp" in cfg["modules"], "MCP_WORKER_PROOF_PENDING")
+    queue = generation_queue(cfg, plan["semanticGeneration"])
+    if "catalogue" in cfg["d213Gateway"] or plan["profileSha256"] != digest(cfg):
+        base = copy.deepcopy(cfg)
+        mcp = base["modules"].pop("mcp")
+        pin = cfg["d213Gateway"].get("catalogue")
+        need(pin and plan["profileSha256"] == digest(base), "PARENT_MANDATE_DRIFT")
+        entries = [e for e in mcp["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
+        need(len(entries) == 1, "MCP_CATALOGUE_DRIFT")
+        live = entries[0]["value"]
+        entries[0]["value"] = pin["base"]
+        need(digest(mcp) == pin["template"], "MCP_PROFILE_DRIFT")
+        queue.catalogue(pin, live, plan["semanticGeneration"]["destination"]["databaseOid"])
+    scope = dict(semantic=tip, maintenance=installed_worker(root, cfg), gateway=head,
+                 profileSha256=digest(cfg), proofSince=result["proofSince"])
+    return stage, queue, scope
+
+
+def opening_proof(root, cfg, head):
+    stage, queue, scope = worker_scope(root, cfg, head)
     need((stage / "worker-proof").is_file(), "MCP_WORKER_PROOF_PENDING")
     proof = read(stage / "worker-proof")
-    need(archive["result"] == digest(result) and digest(archive) == tip["archive"]
-         and plan["profileSha256"] == digest(cfg) and "semanticGeneration" in plan
-         and result["worker"] == "on" and result["readiness"] == "UP" and result["probe"] == "C_PROBE_PASSED"
-         and proof["state"] == "SUCCEEDED" and "proof" in read(stage / "approvals")
-         and read(stage / "proof.review")["request"]["digest"] == digest(result), "WORKER_PROOF_DRIFT")
-    return dict(semantic=tip, discoverySha256=digest(proof), maintenance=installed_worker(root, cfg))
+    need(isinstance(proof.get("run"), str) and re.fullmatch("[1-9][0-9]{0,19}", proof["run"])
+         and proof["run"] != stage.name, "WORKER_PROOF_DRIFT")
+    run = root / proof["run"]
+    approval = read(run / "proof.review")
+    req = approval["request"]
+    armed = read(run / "proof-since")
+    need(armed["scope"] == scope and armed["since"] >= scope["proofSince"]
+         and proof == dict(armed, run=run.name, requestId=proof["requestId"], state="SUCCEEDED")
+         and proof["requestId"] and read(run / "approvals") == ["proof"]
+         and req == dict(phase="proof", direction="forward", queue="empty", release="next", run=run.name,
+                         attempt="1", commit=cfg["commit"], digest=scope["semantic"]["archive"]),
+         "WORKER_PROOF_DRIFT")
+    queue.worker(armed["since"], expected=proof["requestId"])
+    return dict(semantic=scope["semantic"], discoverySha256=digest(proof), maintenance=scope["maintenance"])
 
 
 class GatewayRelease:
@@ -440,7 +477,13 @@ class GatewayRelease:
             if self.projection:
                 plan["projectionSha256"] = self.projection["sha256"]
                 if "opening" in req:
-                    plan["opening"] = opening_proof(self.root, self.cfg, current)
+                    from pipeline import transient_generation
+                    try:
+                        plan["opening"] = opening_proof(self.root, self.cfg, current)
+                    except Exception as error:
+                        if transient_generation(error):
+                            raise Held("MCP_WORKER_PROOF_PENDING") from None
+                        raise
             obsolete = [entry["id"] for entry in verified.get("retired", []) if entry["supersededBy"] is None]
             if obsolete:
                 plan["obsolete"] = obsolete

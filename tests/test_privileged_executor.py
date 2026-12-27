@@ -1613,6 +1613,14 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(mandate.Held, "PROJECTION"):
                 reader.snapshot()
 
+    def test_worker_query_timeout_is_retryable(self):
+        reader = queue.Queue(dict(container="pg", socket="/pg", role="reader", database="semantic"), "", peer=True)
+        for code, expected in ((b"57014", TimeoutError), (b"42501", subprocess.CalledProcessError)):
+            failure = subprocess.CalledProcessError(3, ["psql"], stderr=b"ERROR: "+code+b": fixture")
+            with patch.object(queue.subprocess, "run", side_effect=failure), self.assertRaises(expected):
+                reader.query("SELECT 1")
+            self.assertIsNone(failure.stderr)
+
     def test_worker_proof_is_private_and_only_reads(self):
         cfg = dict(container="pg", socket="/pg", role="reader", database="semantic",
                    proof=dict(subject="private-'subject", provider="provider", uri="private-uri",
@@ -1748,9 +1756,8 @@ class Protocol(unittest.TestCase):
         wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text(encoding="utf-8"))
         jobs = wf["jobs"]
         self.assertIs(wf[True]["workflow_dispatch"]["inputs"]["worker_proof"]["default"], False)
-        self.assertEqual(jobs["proof"]["needs"], ["sign", "review_proof"])
-        self.assertEqual(jobs["review_proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
-                         "inputs.worker_proof && inputs.direction == 'forward' }}")
+        self.assertEqual(jobs["proof"]["needs"], ["intent", "review_proof"])
+        self.assertEqual(jobs["review_proof"]["if"], "inputs.worker_proof && inputs.direction == 'forward'")
         self.assertEqual(jobs["migrate"]["needs"], ["apply", "review_migrate"])
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
         self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
@@ -1784,6 +1791,13 @@ class Protocol(unittest.TestCase):
                 exec(compile(code, "intent", "exec"), {})
             req["release"] = "next"
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
+            probe = dict(env, RELEASE="next", WORKER_PROOF="true", ARCHIVE="b"*64)
+            with patch.dict(os.environ, probe):
+                exec(compile(code, "intent", "exec"), {})
+            self.assertIn("proof " + probe["ARCHIVE"], Path(d, "summary").read_text())
+            for wrong in (dict(ARCHIVE=""), dict(DIRECTION="return"), dict(QUEUE="inventory")):
+                with patch.dict(os.environ, {**probe, **wrong}), self.assertRaises(SystemExit):
+                    exec(compile(code, "intent", "exec"), {})
             self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
             comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
                     "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}

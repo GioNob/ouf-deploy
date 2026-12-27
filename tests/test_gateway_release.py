@@ -570,25 +570,91 @@ class Phases(unittest.TestCase):
         head = dict(status="APPLIED", run="80", digest=operation.GatewayRelease.return_stamp(parent))
         (self.root / "80").mkdir()
         store.save(self.root / "80" / "gateway.snapshot", parent)
+        store.save(self.root / "80" / "gateway.apply.result", head)
+        store.save(self.root / "gateway-head", head)
         stage = self.root / "81"
         stage.mkdir()
-        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED")
-        archive = dict(result=digest(result))
+        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED", proofSince=100)
+        self.cfg.update(modules={"semantic": {"generation": {}}}, queue={"proof": {}}, socket="fixture")
+        mcp = dict(install=dict(env=[dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value="base")]))
+        self.cfg["d213Gateway"]["catalogue"] = dict(template=digest(mcp), base="base")
+        plan = dict(profileSha256=digest(self.cfg), sequence=5, semanticGeneration=dict(destination=dict(databaseOid="42")))
+        archive = dict(result=digest(result), head=5, pointers=dict(forward=dict(run="81", plan=digest(plan))))
         store.save(self.root / "completed-forward", dict(run="81", archive=digest(archive)))
         store.save(stage / "closed-forward", archive)
         store.save(stage / "result", result)
-        store.save(stage / "plan", dict(profileSha256=digest(self.cfg), semanticGeneration={}))
-        store.save(stage / "approvals", ["apply", "migrate", "sign", "proof"])
-        store.save(stage / "proof.review", dict(request=dict(digest=digest(result))))
+        store.save(stage / "plan", plan)
         with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
             operation.opening_proof(self.root, self.cfg, head)
-        store.save(stage / "worker-proof", dict(state="SUCCEEDED"))
-        with patch("module_operation.installed_worker", return_value="b" * 64) as worker:
-            self.assertEqual(operation.opening_proof(self.root, self.cfg, head)["maintenance"], "b" * 64)
-            store.save(stage / "result", dict(result, worker="off"), replace=True)
+        from test_privileged_executor import pipeline, queue, Review
+        mcp["install"]["env"][0]["value"] = "sha256:" + digest(dict(publicationSetId="new", version="1", turtle="", valueMaps=[]))
+        self.cfg["modules"]["mcp"] = mcp
+        self.enterContext(patch("module_operation.installed_worker", return_value="b"*64))
+        reader = queue.Queue(dict(proof={}, proofWaitSeconds=1), "fixture")
+        self.enterContext(patch("semantic_database.generation_queue", return_value=reader))
+        live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED"]
+        def query(sql):
+            if "clock_timestamp" in sql:
+                return [200]
+            if "discovery_request" in sql:
+                self.assertIn("1000000 > (proof->>'since')", sql)
+                return ["new-request"]
+            return [live]
+        reader.query = Mock(side_effect=query)
+        with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+            operation.opening_proof(self.root, self.cfg, head)
+        case = Review()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.state = self.root
+        case.cfg.update(self.cfg)
+        req = dict(case.req, phase="proof", release="next", commit=self.cfg["commit"], digest=digest(archive))
+        case.req = req
+        case.run["head_sha"] = req["commit"]
+        op = object.__new__(pipeline.Cutover)
+        op.cfg, op.req, op.root, op.path, op.forward = self.cfg, req, self.root, self.root/"123", True
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_SCOPE"):
+            case.invoke(dict(req, digest=digest(result)))
+        with patch.object(store, "consume_approval", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            case.invoke(req)
+        self.assertEqual(store.read(op.path/"approvals"), [])
+        case.run["run_attempt"] = 2
+        review = case.invoke(req)
+        with patch.dict(case.run, id=124), self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_SCOPE"):
+            case.invoke(dict(req, run="124"))
+        with patch.object(reader, "worker", side_effect=mandate.Held("MCP_WORKER_PROOF_PENDING")):
+            self.assertEqual(op.execute(review)["status"], "RETRY")
+        self.assertFalse((stage/"worker-proof").exists())
+        case.run["run_attempt"] = 3
+        self.assertEqual(case.invoke(req), review)
+        def lost_reply(path, value, **kw):
+            store.save(path, value, **kw)
+            if path.name == "worker-proof":
+                raise InterruptedError
+        with patch.object(pipeline, "save", lost_reply):
+            self.assertEqual(op.execute(review)["status"], "RETRY")
+        case.run["run_attempt"] = 4
+        self.assertEqual(case.invoke(req), review)
+        self.assertEqual(op.execute(review)["proof"], "SUCCEEDED")
+        self.assertEqual(op.execute(review)["proof"], "SUCCEEDED")
+        self.assertEqual(sum("clock_timestamp" in c.args[0] for c in reader.query.call_args_list), 1)
+        self.assertEqual(sum("discovery_request" in c.args[0] for c in reader.query.call_args_list), 1)
+        self.assertEqual(store.read(op.path/"approvals"), ["proof"])
+        self.assertEqual(operation.opening_proof(self.root, self.cfg, head)["maintenance"], "b"*64)
+        with patch.object(reader, "query", side_effect=lambda sql: ["old"] if "discovery_request" in sql else query(sql)):
             with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
                 operation.opening_proof(self.root, self.cfg, head)
-            worker.assert_called_once_with(self.root, self.cfg)
+        for obj, key, value, reason in ((self.cfg, "socket", "changed", "PARENT_MANDATE_DRIFT"),
+                                        (mcp, "image", "changed", "MCP_PROFILE_DRIFT"),
+                                        (mcp["install"]["env"][0], "value", "wrong", "MCP_CATALOGUE_DRIFT")):
+            with patch.dict(obj, {key: value}), self.assertRaisesRegex(mandate.Held, reason):
+                operation.opening_proof(self.root, self.cfg, head)
+        live[2] = "previous"
+        with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+            operation.opening_proof(self.root, self.cfg, head)
+        store.save(stage / "result", dict(result, worker="off"), replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            operation.opening_proof(self.root, self.cfg, head)
         self.assertFalse(self.admin.writes)
 
     def test_d213_projection_bound_before_write(self):

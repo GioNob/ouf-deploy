@@ -103,11 +103,11 @@ def window(batch, state, *, returning=False, routes=None):
     for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
         if module == "mcp" and "ontopia" in batch:
             add("Leggere il catalogo vivo, rigenerare e reinstallare A2", "gestore",
-                "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] != "BASE")
+                "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] == "ACKED")
         if module == "semantic":
             semantic = "semantic-a2-cutover.yml"
             add("Semantic R3, migrazione e firma", "custode R3", semantic, 3, sem is not None,
-                dict(release="next", direction="forward", queue="empty", worker_proof=True))
+                dict(release="next", direction="forward", queue="empty", worker_proof=False))
             if sem:
                 back("Ritorno Semantic R3", "custode R3", semantic, dict(release="next", direction="return", queue="empty"))
         else:
@@ -138,25 +138,52 @@ def window(batch, state, *, returning=False, routes=None):
     if applied:
         back("Chiudere chatbot e THS" if opened else "Ripristinare Gateway", "gestore Gateway",
              "gateway-release.yml", dict(action="return", releaseRun=gateway["run"], receipt=gateway["digest"]))
-    add("Gateway privato", "gestore Gateway", "gateway-release.yml", 1, applied,
-        dict(release, action="release") if release else None)
-    proof = sem and (sem / "worker-proof").is_file() and load(sem / "worker-proof")["state"] == "SUCCEEDED"
-    add("Sonda discovery via chatbot", "gestore R3", "semantic-a2-cutover.yml", 1, bool(proof))
-    add("Verificare M8, policy, catalogo e ritorno. Aprire chatbot e THS", "responsabile HUMAN",
-        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release else None)
-    add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
-    upcoming = next(row for row in steps if not row["done"])
-    if upcoming["workflow"] == db and resume:
-        upcoming["run"] = resume
-    if upcoming["step"].startswith("Sonda") and sem:
-        upcoming["run"] = sem.name
-    if "run" in upcoming:
-        upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
     if returning:
         require(not any((state / k).exists() for k in ("return", "return-stage", "forward", "forward-stage"))
                 and (not head.exists() or (load(head) or {}).get("status") != "PENDING"), "Transazione aperta")
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
+    add("Gateway privato", "gestore Gateway", "gateway-release.yml", 1, applied,
+        dict(release, action="release") if release else None)
+    steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
+    probe = pending = None
+    proof_done = False
+    if sem and all(row["done"] for row in steps):
+        tip = load(state / "completed-forward")
+        probe = dict(release="next", direction="forward", queue="empty", worker_proof=True, archive=tip["archive"])
+        if (sem / "worker-proof").is_file():
+            proof = load(sem / "worker-proof")
+            run = run_path(state, proof["run"])
+            armed = load(run / "proof-since")
+            maintenance = run_path(state, load(state / "module-mcp.installed")["run"])
+            req = load(run / "proof.review")["request"]
+            require(proof == dict(armed, run=run.name, state="SUCCEEDED", requestId=proof["requestId"])
+                    and proof["requestId"] and armed["scope"]["semantic"] == tip
+                    and armed["scope"]["maintenance"] == digest(load(maintenance / "maintenance.proof"))
+                    and armed["since"] >= load(sem / "result")["proofSince"]
+                    and load(run / "approvals") == ["proof"]
+                    and req["run"] == run.name and req["phase"] == "proof" and req["digest"] == tip["archive"]
+                    and armed["scope"]["gateway"] == (plan["parent"] if opened else gateway)
+                    and (not opened or plan["opening"]["discoverySha256"] == digest(proof)), "Sonda R3 discordante")
+            proof_done = True
+        else:
+            for path in state.glob("*/proof.review"):
+                if path.parent.name.isdigit() and load(path)["request"]["digest"] == tip["archive"]:
+                    require(pending is None, "Sonde R3 ambigue")
+                    pending = path.parent.name
+    add("Sonda discovery via chatbot", "gestore R3", "semantic-a2-cutover.yml", 1,
+        proof_done, probe)
+    if pending:
+        steps[-1]["run"] = pending
+        steps[-1]["requestReady"] = (state / pending / "proof-since").is_file()
+    add("Verificare M8, policy, catalogo e ritorno. Aprire chatbot e THS", "responsabile HUMAN",
+        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release and proof_done else None)
+    add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
+    upcoming = next(row for row in steps if not row["done"])
+    if upcoming["workflow"] == db and resume:
+        upcoming["run"] = resume
+    if "run" in upcoming:
+        upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
     return dict(steps=steps, next=upcoming, a2Approvals=sum(row["approvals"] for row in steps),
                 transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=1, githubApprovals=1 + sum(row["approvals"] for row in steps),
                 openingAuthorized=False)
@@ -181,7 +208,7 @@ def boot_profile(batch, state, template):
         identity = dict(executorRoot=str(state.parent))
         if module == "semantic":
             run = semantic_receipt(batch, state)
-            require(run and load(run / "worker-proof")["state"] == "SUCCEEDED", "Sonda R3 mancante")
+            require(run and window(batch, state)["steps"][-3]["done"], "Sonda R3 mancante")
             active[name] = load(run / "stage")["cid"]
             old = p["retainedName"]
             identity.update(source="semantic-a2")
