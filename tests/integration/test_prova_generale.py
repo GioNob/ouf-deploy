@@ -228,6 +228,14 @@ class Rehearsal(unittest.TestCase):
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
 
+    def test_journal_times(self):
+        journal = self.root/"giornale.json"
+        journal.write_text('{"last":1.5,"items":{"mcp":{"phase":"LIVE","started":1.25}}}')
+        with patch.object(lab, "Path") as path:
+            path.return_value.__truediv__.return_value.__truediv__.return_value = journal
+            self.assertEqual("LIVE", lab.transaction(self.root, "mcp")["phase"])
+            self.assertEqual({}, lab.transaction(self.root, "udp"))
+
     def test_rotate_resume(self):
         from contextlib import nullcontext
         from tools.cert_autorenew import identity, manager, runtime
@@ -252,7 +260,7 @@ class Rehearsal(unittest.TestCase):
             return states[role]
         self.enterContext(patch.object(lab, "transaction", side_effect=lambda root, role:states[role]))
         self.enterContext(patch.object(lab, "certificate_command", side_effect=change))
-        self.enterContext(patch.object(lab, "measure", side_effect=lambda *args:nullcontext()))
+        self.enterContext(patch.object(lab, "measure", side_effect=lambda table, role, entry:nullcontext(entry.update(seconds=0.25))))
         self.enterContext(patch.object(lab, "fail_once"))
         self.enterContext(patch.object(identity, "fingerprint", side_effect=lambda path:leaves[path.name]))
         self.enterContext(patch.object(runtime, "ready", side_effect=lambda table, role, seconds:leaves[role]))
@@ -261,7 +269,7 @@ class Rehearsal(unittest.TestCase):
         lab.rotate(self.root)
         lab.rotate(self.root)
         self.assertEqual(calls, ["mcp", "postgres", "postgres", "postgres"])
-        self.assertTrue(all(entry["done"] for entry in lab.load(self.root/"rinnova.json").values()))
+        self.assertTrue(all(entry["done"] for entry in json.loads((self.root/"rinnova.json").read_bytes()).values()))
 
     def test_gateway_values_are_derived(self):
         params = lab.gateway_defaults({"gateway.rateLimits.api.count","gateway.rateLimits.api.key",
