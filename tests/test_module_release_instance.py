@@ -80,6 +80,15 @@ class Instance(unittest.TestCase):
         self.assertEqual(result["plan"]["image"], self.rt.image)
         return result["planSha256"]
 
+    def test_repeated_abandonment_stops_before_creation(self):
+        stamp = self.plan()
+        root = Path(self.p["journal"]) / ("instance-" + stamp)
+        root.mkdir()
+        (root / "abandoned.json").write_bytes(b"{}")
+        with patch.object(instance, "digest", side_effect=[stamp] * 5):
+            self.assertEqual(instance.plan(self.p, self.rt).get("reason"), "JOURNAL_HISTORY_CHANGED")
+        self.assertFalse(self.rt.events)
+
     def test_dns(self):
         stamp = self.plan()
         for key in ("Aliases", "DNSNames"):

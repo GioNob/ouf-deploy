@@ -55,8 +55,8 @@ def bind_plan(p, body, old):
                     approvalLines=review_lines(p, body))
     # Re-planning after an interruption before stop may observe exactly the same generation.
     directory = Path(p["journal"])
-    while (directory / digest(body) / "return-receipt.json").is_file():
-        body["previousReturn"] = digest(body)
+    for previous in op.journal_history(directory, "", "return-receipt.json", lambda: digest(body)):
+        body["previousReturn"] = previous
     return body, old
 
 

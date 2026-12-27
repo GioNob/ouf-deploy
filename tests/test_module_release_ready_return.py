@@ -1,5 +1,5 @@
 """DEP-58Q interruption matrix. Engine state crosses process boundaries separately from the journal."""
-from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import Pool
 from contextlib import ExitStack
 import copy
 import hashlib
@@ -14,6 +14,11 @@ from unittest.mock import patch
 
 import test_module_release as fixture
 from tools.module_release import dossier, frame, frame_spec, operation as op, recovery, return_operation, reviewed
+
+
+def run_child(pool, function, *args, **kwargs):
+    # Pool.__exit__ terminates a stuck worker even when get times out.
+    return pool.apply_async(function, args, kwargs).get(timeout=60)
 
 
 class Crash(BaseException):
@@ -217,17 +222,32 @@ class ReadyReturn(unittest.TestCase):
                 files.extend(relative for relative in spring_files if relative not in files)
         ready = json.loads(snapshot.get(root.relative_to(parent) / "receipt.json", b"{}")).get("status") == "READY"
 
+        # Journal publications are immutable. Keep identical files in place
+        # across cells, but restore deleted/changed files and discard additions.
+        directories = set(dirs)
+
+        def discard_extra(path):
+            rel = path.relative_to(parent)
+            if path.is_dir():
+                if rel not in directories:
+                    shutil.rmtree(path)
+                else:
+                    for child in path.iterdir():
+                        discard_extra(child)
+            elif rel not in snapshot:
+                path.unlink()
+
         def reset():
             entries = [p for p in parent.iterdir() if relevant(p.relative_to(parent))] if retry else journal_entries()
             for path in entries:
-                if path.is_dir():
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
-            for rel in sorted(dirs, key=lambda d: len(d.parts)):
-                (parent / rel).mkdir()
+                discard_extra(path)
+            for rel in dirs:
+                if not (parent / rel).is_dir():
+                    (parent / rel).mkdir(parents=True, exist_ok=True)
             for rel, data in snapshot.items():
-                (parent / rel).write_bytes(data)
+                target = parent / rel
+                if not target.is_file() or target.read_bytes() != data:
+                    target.write_bytes(data)
 
         row = []
         try:
@@ -450,7 +470,7 @@ class ReadyReturn(unittest.TestCase):
 
     def matrix(self, points, applying):
         # New OS processes for both retries. No module globals, open FDs or executor stack survive.
-        with ProcessPoolExecutor(1) as retry, ProcessPoolExecutor(1) as finish:
+        with Pool(1) as retry, Pool(1) as finish:
             for point in points:
                 for after in (False, True):
                     with self.subTest(point=point, after=after):
@@ -461,9 +481,9 @@ class ReadyReturn(unittest.TestCase):
                         phase = "apply" if applying else "return"
                         result, rt = interrupted(rt, plan, phase, point, after)
                         self.assertEqual(result, "crash", result)
-                        result, rt = retry.submit(interrupted, rt, plan, "return", "return-receipt.json", False).result()
+                        result, rt = run_child(retry, interrupted, rt, plan, "return", "return-receipt.json", False)
                         self.assertTrue(result == "crash" or result["status"] == "ROLLED_BACK", result)
-                        result, rt = finish.submit(interrupted, rt, plan, "return", None, False).result()
+                        result, rt = run_child(finish, interrupted, rt, plan, "return", None, False)
                         self.oracle(rt, plan, result)
 
     def test_DEP_58Q_04_same_image_and_simple_opt_in(self):
@@ -941,24 +961,24 @@ class ReadyReturn(unittest.TestCase):
         self.oracle(case.rt, op.read(directory, "plan.json"), op.read(directory, "return-receipt.json"))
 
     def test_DEP_58Q_05_stopped_candidate_and_lost_restore_start(self):
-        with ProcessPoolExecutor(1) as retry, ProcessPoolExecutor(1) as finish:
+        with Pool(1) as retry, Pool(1) as finish:
             for point in ("new-start", "start-generation.json"):
                 for started in (False, True):
                     rt, plan = self.case()
                     _, rt = interrupted(rt, plan, "apply", point, True)
                     rt.stop(fixture.NEW)
-                    result, rt = retry.submit(interrupted, rt, plan, "return", "old-start", started).result()
+                    result, rt = run_child(retry, interrupted, rt, plan, "return", "old-start", started)
                     if point == "new-start":
                         # An exit before any epoch was observed is indistinguishable from a foreign stop/start/exit.
                         self.assertEqual((result["status"], result["reason"]), ("HELD", "START_GENERATION_UNCONFIRMED"))
                         continue
                     self.assertEqual(result, "crash", result)
-                    result, rt = finish.submit(interrupted, rt, plan, "return", None, False).result()
+                    result, rt = run_child(finish, interrupted, rt, plan, "return", None, False)
                     self.oracle(rt, plan, result)
                     self.assertEqual(rt.events.count("gate:" + fixture.OLD[0]), 1)
 
     def test_DEP_58Q_06_recycle_cut(self):
-        with ProcessPoolExecutor(1) as retry, ProcessPoolExecutor(1) as finish:
+        with Pool(1) as retry, Pool(1) as finish:
             for point in ("restore-recycle.json", "old-stop", "recycled-restore-start.json",
                           "recycled-restore-generation.json", "recycled-restore-signal.json", "old-signal"):
                 for side in (False, True):
@@ -967,9 +987,9 @@ class ReadyReturn(unittest.TestCase):
                         self.assertEqual(op.apply(rt.p, op.digest(plan), rt)["status"], "READY")
                         result, rt = interrupted(rt, plan, "return", "restore-signal.json", True)
                         self.assertEqual(result, "crash", result)
-                        result, rt = retry.submit(interrupted, rt, plan, "return", point, side).result()
+                        result, rt = run_child(retry, interrupted, rt, plan, "return", point, side)
                         self.assertEqual(result, "crash", result)
-                        result, rt = finish.submit(interrupted, rt, plan, "return", None, False).result()
+                        result, rt = run_child(finish, interrupted, rt, plan, "return", None, False)
                         self.oracle(rt, plan, result)
                         self.assertEqual(rt.events.count("signal:" + fixture.OLD[0]), 1)
 
@@ -1032,6 +1052,16 @@ class ReadyReturn(unittest.TestCase):
                 self.assertEqual(result["status"], "HELD", result)
                 self.assertEqual(json.dumps(rt.docs), before)
                 self.assertEqual(rt.events, events)
+
+    def test_repeated_return_receipt_stops_replan(self):
+        rt, plan = self.case()
+        stamp = op.digest(plan)
+        root = Path(rt.p["journal"]) / stamp
+        root.mkdir()
+        (root / "return-receipt.json").write_bytes(b"{}")
+        with patch.object(reviewed, "digest", side_effect=[stamp, stamp]):
+            with self.assertRaisesRegex(op.Held, "JOURNAL_HISTORY_CHANGED"):
+                reviewed.bind_plan(rt.p, plan, None)
 
     def test_DEP_58Q_18_pre_stop_replan_and_late_retry(self):
         rt, plan = self.case()
@@ -1104,8 +1134,8 @@ class ReadyReturn(unittest.TestCase):
     def ready_publication(self, profile):
         import mandate
         import module_operation
-        retry = self.enterContext(ProcessPoolExecutor(1))
-        finish = self.enterContext(ProcessPoolExecutor(1))
+        retry = self.enterContext(Pool(1))
+        finish = self.enterContext(Pool(1))
         cells = 0
         result_file = "apply.result" if profile == "none" else "migrate.result"
         for cut in ("apply.review", result_file, "pointer", "signature"):
@@ -1157,9 +1187,9 @@ class ReadyReturn(unittest.TestCase):
                         self.assertEqual(response["status"], "ROLLED_BACK", response)
                         return op.read(case.root / stamp, "return-receipt.json")
                     cells += self.loss_row(case.rt, plan, ("publication", profile, cut, after), governed)
-                    result, rt = retry.submit(approved_retry, case.rt, stamp, "2", interrupt=True).result()
+                    result, rt = run_child(retry, approved_retry, case.rt, stamp, "2", interrupt=True)
                     self.assertEqual(result, "crash")
-                    result, rt = finish.submit(approved_retry, rt, stamp, "3", interrupt=False).result()
+                    result, rt = run_child(finish, approved_retry, rt, stamp, "3", interrupt=False)
                     self.assertEqual(result["status"], "ROLLED_BACK", result)
                     self.oracle(rt, plan, op.read(case.root / stamp, "return-receipt.json"))
 

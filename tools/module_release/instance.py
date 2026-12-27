@@ -10,7 +10,7 @@ import tempfile
 
 from .contract import SHA, digest, matches, require
 from .docker import Docker
-from .operation import confirm, named_effect, park, read, reason, reconcile, sync_dir
+from .operation import confirm, journal_history, named_effect, park, read, reason, reconcile, sync_dir
 from .install_operation import check_aliases
 
 DATA = "/var/lib/postgresql/data"
@@ -106,11 +106,11 @@ def proposal(p, rt):
                           "-c", f"shared_buffers={p['sharedBuffersMiB']}MB", "-c", f"max_connections={p['maxConnections']}"])
     # Docker volumes cannot be renamed. Keep the abandoned physical volume
     # and derive the next physical name from the committed abandonment.
-    while True:
+    def next_stamp():
         body["requestSha256"] = digest(request(body, Path("/journal"), {}))
-        previous = digest(body)
-        if not (Path(p["journal"]) / ("instance-" + previous) / "abandoned.json").exists():
-            break
+        return digest(body)
+
+    for previous in journal_history(Path(p["journal"]), "instance-", "abandoned.json", next_stamp):
         body.update(volume=p["volume"] + "-" + previous, previousInstance=previous)
     return body
 

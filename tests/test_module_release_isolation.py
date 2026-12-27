@@ -90,11 +90,21 @@ class Isolation(unittest.TestCase):
     def test_lock_contention(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]
         with patch.object(b.subprocess, "Popen") as start:
-            proc = start.return_value.__enter__.return_value
+            proc = start.return_value
             proc.stdout.readline.side_effect = [b"f\n", b"END\n"]
             result = b.apply(self.p, stamp)
         self.assertEqual(result["status"], "RETRY")
         self.assertFalse(list(Path(self.p["journal"]).glob("bootstrap-*")))
+
+    def test_unresponsive_session_is_killed_after_bounded_wait(self):
+        stamp = b.plan(self.p, self.sql)["planSha256"]
+        with patch.object(b.subprocess, "Popen") as start:
+            proc = start.return_value
+            proc.stdout.readline.return_value = b""
+            proc.wait.side_effect = [b.subprocess.TimeoutExpired("psql", 5), 0]
+            self.assertEqual(b.apply(self.p, stamp)["status"], "RETRY")
+            proc.kill.assert_called_once_with()
+            self.assertEqual([call.kwargs for call in proc.wait.call_args_list], [{"timeout": 5}] * 2)
 
     def test_occupied_before_journal(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]
@@ -121,7 +131,7 @@ class Isolation(unittest.TestCase):
 
         end = b"END\n"
         with patch.object(b.subprocess, "Popen") as start:
-            proc = start.return_value.__enter__.return_value
+            proc = start.return_value
             proc.stdout.readline.side_effect = [
                 b"t\n", end, row(), end, end, row(roleOid="71", safe=True), end,
                 end, row(databaseOid="43", owner="71"), end, end, row(open=True, enabled=True), end, row(login=True), end]

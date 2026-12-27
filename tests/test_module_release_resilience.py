@@ -350,7 +350,7 @@ class Shell(unittest.TestCase):
             for process in waiting:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                process.wait(timeout=5)
 
     def test_stop_during_a_delay(self):
         process = self.start("exit 1", delaySeconds=30)

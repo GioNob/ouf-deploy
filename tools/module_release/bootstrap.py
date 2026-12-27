@@ -60,11 +60,12 @@ def session(p, peer, marker, injected):
         "-d", "postgres", "-v", "system=" + peer["system"], "-v", "source_system=" + peer["sourceSystem"],
         "-v", "role=" + p["role"], "-v", "db=" + p["database"], "-v", "marker=" + marker]
     # Noninteractive psql exits on connection loss. Never reconnect inside apply.
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as proc:
-        timer = Timer(120, proc.kill)
-        timer.start()
-        try:
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    timer = Timer(120, proc.kill)
+    timer.start()
+    try:
+        with proc.stdin, proc.stdout:
             def execute(query):
                 proc.stdin.write((query + "\n\\echo END\n").encode())
                 proc.stdin.flush()
@@ -89,9 +90,16 @@ def session(p, peer, marker, injected):
                                          hashtext(:'db')) THEN 't' ELSE 'f' END
                     ELSE 'changed' END FROM pg_control_system();""")
             yield execute
+    finally:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
         finally:
             timer.cancel()
-            proc.terminate()
 
 
 def check_source(peer):

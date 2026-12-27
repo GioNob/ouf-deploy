@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 from urllib.parse import urlsplit
-
+import time
 from .contract import SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, package, require, valid_repository, validate_ci
 from .provenance import (LEGACY_MODULES, PINNED_MODULES, PUBLISHER_RECEIPT_MODULES, select_artifact,
                          validate_transport_publisher, verify_tested_tree)
@@ -62,10 +62,10 @@ def github(path, output=None):
                      headers={"User-Agent": "ouf-module-release-transport"})
         response = conn.getresponse()
         require(response.status == 200, "TRANSPORT_DOWNLOAD")
-        while True:
-            chunk = response.read(CHUNK)
-            if not chunk:
-                break
+        deadline = time.monotonic() + 360
+        while chunk := response.read1(CHUNK):
+            # A continuous trickle can keep the socket timeout from firing.
+            require(time.monotonic() < deadline, "TRANSPORT_DOWNLOAD")
             output.write(chunk)
     finally:
         conn.close()

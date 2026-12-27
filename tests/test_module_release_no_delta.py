@@ -306,13 +306,13 @@ class NoDeltaParity(unittest.TestCase):
                                                "tools/privileged_executor/mandate.py", "tools/privileged_executor/store.py",
                                                "tools/privileged_executor/module_operation.py",
                                                "tools/privileged_executor/module_receipt.py"],
-                                              cwd=fixture.ROOT, stderr=subprocess.PIPE)
+                                              cwd=fixture.ROOT, timeout=60, stderr=subprocess.PIPE)
         except subprocess.CalledProcessError:
             if revision != REFERENCE or "CI" in os.environ:
                 raise
-            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=fixture.ROOT)
+            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=fixture.ROOT, timeout=60)
             if shallow.strip() == b"true" and subprocess.run(
-                    ["git", "cat-file", "-e", revision], cwd=fixture.ROOT, stderr=subprocess.DEVNULL).returncode:
+                    ["git", "cat-file", "-e", revision], cwd=fixture.ROOT, timeout=60, stderr=subprocess.DEVNULL).returncode:
                 raise unittest.SkipTest(f"Shallow checkout lacks reference release {revision}") from None
             raise
         root = Path(tmp) / namespace
@@ -544,7 +544,7 @@ class NoDeltaParity(unittest.TestCase):
             source = Path(directory) / "dep58q_design"
             archive = subprocess.check_output(["git", "archive", "--format=zip", "c8851aba", "tools/module_release",
                                                ".github/scripts/module-release.py", ".github/scripts/release_review.py"],
-                                              cwd=fixture.ROOT)
+                                              cwd=fixture.ROOT, timeout=60)
             with zipfile.ZipFile(io.BytesIO(archive)) as files:
                 files.extractall(source)
             with patch.object(sys, "path", [directory, *sys.path]):
@@ -658,9 +658,9 @@ class NoDeltaParity(unittest.TestCase):
                     self.assertEqual(cli.wait(timeout=10), 0)
                 except subprocess.TimeoutExpired:
                     cli.kill()
-                    cli.communicate()
+                    cli.communicate(timeout=10)
                     self.fail("transport --help waited for EOF")
-                outputs.append(cli.communicate())
+                outputs.append(cli.communicate(timeout=10))
         self.assertIn(b"--module", outputs[0][0])
         self.assertEqual(outputs[0][1], b"")
         self.assertEqual(outputs[1], outputs[0])
@@ -741,7 +741,7 @@ class NoDeltaParity(unittest.TestCase):
 
     def test_DEP_58LO_03_changed_hunks_preserve_release_lines(self):
         def git(*args):
-            return subprocess.check_output(["git", *args], cwd=fixture.ROOT)
+            return subprocess.check_output(["git", *args], cwd=fixture.ROOT, timeout=180)
 
         def library_module(source):
             return not any(isinstance(node, ast.If) and
@@ -837,7 +837,7 @@ class NoDeltaParity(unittest.TestCase):
                 child.join(10)
                 if child.is_alive():
                     child.kill()
-                    child.join()
+                    child.join(10)
                 self.assertEqual(child.exitcode, 0)
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(probe, fcntl.LOCK_UN)
@@ -1139,6 +1139,7 @@ class NoDeltaParity(unittest.TestCase):
                                 for phase in (signing, "verify"):
                                     self.assertIn((phase, "read_bytes", public.name), trace)
                             expected_trace = trace
+                            print("I/O reference", mode, "resume" if interrupted else "apply", len(trace), flush=True)
                             expected = [replay(i)[1] for i in range(1, len(trace) + 1)]
                         else:
                             self.assertEqual(trace, expected_trace)

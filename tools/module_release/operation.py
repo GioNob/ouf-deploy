@@ -770,3 +770,21 @@ def named_effect(rt, name, label, value, reason):
         doc = rt.inspect(name, missing=True)  # CREATE may have just completed
     require(not owned if doc is None else owned == {doc["Id"]}, reason)
     return doc
+
+
+def journal_history(directory, prefix, marker, next_stamp):
+    """Follow at most the distinct journal entries present at the first hit."""
+    stamp = next_stamp()
+    entry = directory / (prefix + stamp)
+    if not (entry / marker).exists():
+        return
+    remaining = set(directory.iterdir())
+    for _ in range(len(remaining)):
+        require(entry in remaining and (entry / marker).is_file(), "JOURNAL_HISTORY_CHANGED")
+        remaining.remove(entry)
+        yield stamp
+        stamp = next_stamp()
+        entry = directory / (prefix + stamp)
+        if not (entry / marker).exists():
+            return
+    raise Held("JOURNAL_HISTORY_CHANGED")

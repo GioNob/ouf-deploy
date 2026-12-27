@@ -66,6 +66,10 @@ def request_for(kind, module, phase="plan"):
 def executor_with_busy_lock(root, policy_module, profile, *, operation_name="module-release", phase="plan",
                             raw_request=None, installation_fd=None):
     """Run the CLI and capture its public output with the operation lock occupied."""
+    # Resolve current dispatch dependencies before substituting the historical
+    # mandate. Neither dispatch runs in these pre-dispatch failure cases.
+    import pipeline
+    import gateway_operation
     script = str(root / "scripts/ouf-a2-executor")
     name = profile.get("module", "mcp")
     req = request_for(operation_name, name, phase)
@@ -90,7 +94,8 @@ def executor_with_busy_lock(root, policy_module, profile, *, operation_name="mod
 
     with ExitStack() as stack:
         enter = stack.enter_context
-        enter(patch.dict(sys.modules, {"fcntl": locks, "mandate": policy_module}))
+        enter(patch.dict(sys.modules, {"fcntl": locks, "mandate": policy_module,
+                                       "pipeline": pipeline, "gateway_operation": gateway_operation}))
         enter(patch.object(sys, "argv", [script]))
         enter(patch.object(sys, "flags", flags))
         enter(patch.object(sys, "path", list(sys.path)))
