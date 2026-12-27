@@ -1666,6 +1666,9 @@ class Cutover:
             queue = self.queue
             if "semanticGeneration" in plan:
                 queue = database.generation_queue(self.cfg, plan["semanticGeneration"])
+            if "semanticGeneration" in plan and "d213Gateway" in self.cfg:
+                from module_operation import installed_worker
+                installed_worker(self.root, self.cfg)
             proof = queue.worker(result["proofSince"])
             save(self.path / "worker-proof", proof)
             return {"digest": digest(proof), "proof": proof["state"]}

@@ -324,6 +324,9 @@ def install_gate(identity, state, profile, name, live, docker, context):
             and read(root / "generation.json") == read(root / "signal.json")
             == {"cid": cid, "generation": receipt["frameSha256"]},
             "INSTALL_RECEIPT_DRIFT")
+    if module == "mcp" and "generation" in docker.cfg:
+        require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
+                frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
     # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
     found, label, mounts, networks = docker.install_frame(cid)
     require(found == cid and label == stamp, "INSTALL_OWNER_CHANGED")
@@ -422,6 +425,11 @@ def resolve(gate, name, row, docker, context):
             require(profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
             if installing:
                 entry, cmd = install_gate(identity, state, profile, name, live, docker, context)
+                if "generation" in docker.cfg:
+                    probe = next(m["readiness"] for level in docker.cfg["levels"] for m in level["containers"]
+                                 if m["containerName"] == name)
+                    require("generation" in profile and all(probe.get(key) == profile["readiness"].get(key)
+                            for key in ("tls", "port", "path", "acceptStatus", "jsonStatus")), "GENERATION_PROBE_DRIFT")
             else:
                 entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
         else:

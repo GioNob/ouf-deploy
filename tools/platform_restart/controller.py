@@ -7,6 +7,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import socket
+import ssl
 import stat
 import sys
 import time
@@ -70,7 +71,7 @@ def started_proofs(directory, wanted):
             report = json.loads(raw, object_pairs_hook=unique)
             if (report["schema"] != "ouf.platform-restart-receipt.v1"
                     or report["action"] != "start" or report["mode"] not in ("apply", "boot")
-                    or report["status"] not in ("HELD", "SUCCEEDED")):
+                    or report["status"] not in ("HELD", "RETRY", "SUCCEEDED")):
                 continue
             cids = {step["containerName"]: step["observation"]["cid"]
                     for step in report["plan"]["steps"]}
@@ -103,8 +104,19 @@ def tcp_ready(address, port, timeout):
 
 
 def http_ready(probe):
-    conn = http.client.HTTPConnection(probe["address"], probe["port"], timeout=probe["timeoutSeconds"])
+    conn = None
     try:
+        if "tls" in probe:
+            tls = probe["tls"]
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context.load_verify_locations(cafile=tls["caFile"])
+            conn = http.client.HTTPSConnection(tls["serverName"], probe["port"],
+                                               timeout=probe["timeoutSeconds"], context=context)
+            with socket.create_connection((tls["address"], probe["port"]), timeout=probe["timeoutSeconds"]) as raw:
+                conn.sock = context.wrap_socket(raw, server_hostname=tls["serverName"])
+        else:
+            conn = http.client.HTTPConnection(probe["address"], probe["port"], timeout=probe["timeoutSeconds"])
         conn.request("GET", probe["path"])
         response = conn.getresponse()
         if response.status not in probe["acceptStatus"]:
@@ -119,7 +131,8 @@ def http_ready(probe):
     except (OSError, http.client.HTTPException, ValueError, RecursionError, Held):
         return False
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def probe_in_namespace(pid, probe):
@@ -185,6 +198,15 @@ class Controller:
                         for ip in ips.values():
                             if ip:
                                 addresses.setdefault((net, ip), set()).add(name)
+        if "generation" in self.cfg:
+            g = self.cfg["generation"]
+            for name, cid in {**g["active"], **g["retained"]}.items():
+                row = selected.get(name)
+                if row and row["cid"] != cid:
+                    reasons.append(["GENERATION_CID_DRIFT", name])
+                if row and name in g["retained"] and (row["running"] or row["restarting"]
+                                                       or row["restartPolicy"]["name"] != "no"):
+                    reasons.append(["RETAINED_WRITER_ENABLED", name])
         for name in names - selected.keys():
             reasons.append(["MISSING_CONTAINER", name])
         for row in rows:
@@ -351,8 +373,10 @@ class Controller:
                     gate_deadlines.setdefault(name, min(deadline, self.clock() + member["readiness"]["budgetSeconds"]))
             if operation != "skip":
                 try:
-                    if action == "stop":
+                    if action == "stop" or "generation" in self.cfg:
                         for excluded in report["plan"]["governedElsewhere"].values():
+                            if action == "start" and excluded["name"] not in self.cfg["generation"]["retained"]:
+                                continue
                             peer = self.docker.inspect(excluded["cid"], deadline)
                             require(peer["name"] == excluded["name"], "GOVERNED_CONTAINER_CHANGED")
                             require(not peer["running"], "GOVERNED_CONTAINER_RUNNING")
@@ -452,6 +476,17 @@ class Controller:
                     break
 
     def run(self, mode, action, requested=None, boot_id=None):
+        retry = False
+        while True:
+            result = self._attempt(mode, action, requested, boot_id, retry)
+            if result["status"] != "RETRY":
+                return result
+            # Reacquire the release locks and revalidate every CID on wake.
+            # Running applications are only observed, never signalled again.
+            retry = True
+            self.sleep(self.cfg["bootRetryDelaysSeconds"][-1])
+
+    def _attempt(self, mode, action, requested, boot_id, retry):
         require(mode in ("boot", "plan", "apply"), "MODE_INVALID")
         is_boot = mode == "boot"
         require(not is_boot or action == "start", "BOOT_START_ONLY")
@@ -462,7 +497,8 @@ class Controller:
         try:
             if is_boot:
                 report["bootId"] = boot_id
-                claim_boot(self.cfg["receipts"], boot_id)
+                if not retry:
+                    claim_boot(self.cfg["receipts"], boot_id)
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
             try:
                 locks.enter_context(identity.release_locks(sources))
@@ -497,7 +533,11 @@ class Controller:
             report["reason"] = "OBSERVATION_OR_IO_FAILED"
         finally:
             locks.close()
-        if is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED"):
+        if is_boot and "generation" in self.cfg and (report.get("reason") in {
+            "READINESS_NOT_UP", "READINESS_TIMEOUT", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT", "DOCKER_COMMAND_FAILED"
+        } or report.get("residual") == "executor-lock"):
+            report["status"] = "RETRY"
+        elif is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED"):
             incident(self.cfg["incidents"], report)
         filename = receipt(self.cfg["receipts"], report)
         return {**report, "receipt": filename}

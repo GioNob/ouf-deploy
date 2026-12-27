@@ -258,6 +258,8 @@ def prepare_database(p, peer, facts, root, stamp):
     query = PREPARE.replace("PASSWORD_VALUE", secret).replace("ADMIN_STEP", admin_sql(p))
     result = subprocess.run(args, input=query.encode(), stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=120)
+    if result.returncode == 2:
+        raise ConnectionError
     require(result.returncode == 0, "ADMIN_PREPARATION_UNPROVEN")
 
 
@@ -269,7 +271,7 @@ def plan(profile, sql=None):
         require(facts["roleOid"] is None and facts["databaseOid"] is None, "BOOTSTRAP_NAME_OCCUPIED")
         body = proposal(profile, peer)
         return {"status": "PLANNED", "planSha256": digest(body), "plan": body}
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return {"status": "RETRY", "reason": "RECONCILE_BOOTSTRAP"}
     except Exception as exc:
         return {"status": "HELD", "reason": reason(exc)}

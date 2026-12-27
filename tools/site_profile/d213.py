@@ -40,7 +40,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inputs(site, folder, *, calculate_frame=False):
+def inputs(site, folder, inbox=None, *, calculate_frame=False):
     errors = []
 
     def need(obj, names, prefix="", owner="gestore del sito"):
@@ -80,8 +80,9 @@ def inputs(site, folder, *, calculate_frame=False):
         for key, pin, suffix in (("immagine", ci.get("zipSha256"), ".zip"),
                                  ("SQL", row.get("evidenceSha256"), ".zip"),
                                  ("schema", row.get("schemaProofSha256"), ".json")):
-            if pin and (not matches(SHA, pin) or (folder / (pin + suffix)).is_symlink()
-                        or not (folder / (pin + suffix)).is_file()):
+            source = inbox if inbox and suffix == ".zip" else folder
+            if pin and (not matches(SHA, pin) or (source / (pin + suffix)).is_symlink()
+                        or not (source / (pin + suffix)).is_file()):
                 errors.append(f"file {module} {key} o impronta errata — CI / architetto")
     for name in PUBLIC:
         if not (folder / name).is_file():
@@ -145,10 +146,10 @@ def java_rows(archive, jar, locations, manifest, inspect_jar=None):
     raise ValueError("JAR assente nell'immagine")
 
 
-def chatbot(row, facts, folder, staging):
+def chatbot(row, facts, folder, staging, inbox=None):
     ci = row["ci"]
     require(ci["sourceBranch"] != contract.MCP_T2_SOURCE_BRANCH, "Serie MCP precedente")
-    rows = evidence_sql(row, facts, folder, staging)
+    rows = evidence_sql(row, facts, inbox or folder, staging)
     proof = load(folder / (row["schemaProofSha256"] + ".json"))
     require(digest(proof) == row["schemaProofSha256"] and matches(SHA, proof["targetSchemaSha256"]),
             "Impronta prova schema MCP — architetto")
@@ -267,7 +268,7 @@ def properties_bytes(props):
     return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii", "backslashreplace")
 
 
-def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None):
+def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None, inbox=None):
     row, root = site["modules"][module], site["root"]
     peer = site.get("instanceReceipt")
     ci = row["ci"]
@@ -292,7 +293,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
     host = site["postgres"]["container"]
     defaults = {}
     with tempfile.TemporaryFile() as archive:
-        facts = contract.package(dict(ci=ci, inbox=str(folder)), archive, image_defaults=defaults,
+        facts = contract.package(dict(ci=ci, inbox=str(inbox or folder)), archive, image_defaults=defaults,
                                  migrations_field="flywayMigrations" if module == "semantic" else None)
         require(defaults.get("User") == user and defaults.get("WorkingDir") == "/app",
                 "UID:GID o WORKDIR discordante")
@@ -322,7 +323,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
                       key+"USER": db["role"]}
         else:
-            rows, target = chatbot(row, facts, folder, staging)
+            rows, target = chatbot(row, facts, folder, staging, inbox)
             binding.update(urlEnv="MCP_DATABASE_URL", version=0)
             migration = dict(mode="dedicated", rollbackCompatible=False, database=binding,
                              command=[command[0], "migrate"], migrations=rows,
@@ -454,13 +455,13 @@ def admit(p, defaults, network_id):
 
 
 def build(site, folder, staging, authorization_sources=None, ontopia_policy=None, semantic_service=None, *,
-          previous=None):
+          previous=None, inbox=None):
     original_access = site.get("access")
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
         from . import ontopia
         site = ontopia.initial(site, ontopia_policy)
-    inputs(site, folder, calculate_frame=bool(ontopia_policy))
+    inputs(site, folder, inbox, calculate_frame=bool(ontopia_policy))
     permissions = None
     if "authorization" in site or authorization_sources is not None:
         from . import authorization
@@ -520,7 +521,8 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         try:
             p, rows, facts = module_profile(site, module, plan, db, folder, staging,
                                                ctx if module != "semantic" else None,
-                                               inspect_semantic if module == "semantic" and ontopia_policy else None)
+                                               inspect_semantic if module == "semantic" and ontopia_policy else None,
+                                               inbox)
         except Invalid as exc:
             raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
         except contract.Held as exc:
@@ -533,7 +535,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     extra = {"ontopia": delivery} if delivery else {}
     if ctx:
         access.check(site, ctx, profiles, staging)
-        extra["access"] = dict(inputSha256=digest(original_access),
+        extra["access"] = dict(inputSha256=digest(original_access), gatewayCI=original_access["gateway"]["ci"],
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
         if permissions:
             extra["authorizationSha256"] = digest(site["authorization"])
@@ -557,10 +559,68 @@ def next_tls(site, folder, candidates):
     return result
 
 
+def database_result(state, draft):
+    # Only read the aggregate for this exact batch. Never inspect password files.
+    pin = digest(draft)
+    found = []
+    for path in state.glob("*/bootstrap.result"):
+        if path.parent.name.isascii() and path.parent.name.isdigit():
+            value = load(path)
+            if value["batchSha256"] == pin:
+                require(load(path.parent / "approvals") == ["apply", "bootstrap"], "Approvazioni A2 discordanti")
+                found.append(value)
+    require(len(found) <= 1, "Ricevute A2 ambigue")
+    if not found:
+        raise TimeoutError
+    return found[0]
+
+
+def executor_profile(base, batch, staging, destination):
+    cfg = copy.deepcopy(base)
+    require(cfg["socket"] == batch["instance"]["dockerSocket"], "Socket A2 discordante")
+    if batch["status"] == "DRAFT":
+        cfg["d213"] = dict(path=str(destination / "d213.json"), sha256=sha((staging / "d213.json").read_bytes()))
+    else:
+        require(batch["status"] == "CREATED" and (staging / "semantic-site-v6.json").is_file(),
+                "Servono cinque ricevute e il book R3")
+        cfg.pop("d213", None)
+        cfg["modules"].update(batch["modules"])
+        if batch.get("ontopia", {}).get("phase") == "BASE":
+            # The chatbot pins the live catalogue, unknown until Semantic publishes it.
+            cfg["modules"].pop("mcp")
+        if "access" in batch:
+            cfg["d213Gateway"] = dict(sourceSha256=digest(load(staging / "gateway-materialized.json")),
+                                      path=str(destination / "gateway.json"),
+                                      sha256=batch["access"]["files"]["gateway.json"])
+        r3 = batch["inventories"]["semantic"]["artifact"]["r3"]
+        for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
+            cfg[key] = r3[key]
+        require(cfg["queue"]["subjectTenants"] and "proof" in cfg["queue"], "Manca la prova worker R3")
+        cfg["queue"].update({k: v for k, v in r3["queue"].items() if k != "subjectTenants"})
+        releases = cfg["semanticT2Base"]["releases"]
+        latest = releases[max(releases, key=int)]
+        require("generationReplacement" in latest, "Coppia R3 non preparata")
+        latest["site"] = dict(path=str(destination / "semantic-site-v6.json"),
+                              sha256=sha((staging / "semantic-site-v6.json").read_bytes()))
+    return cfg
+
+
+def with_receipts(site, draft, records):
+    require(draft["status"] == "DRAFT" and records.keys() == {"batchSha256", "instanceReceipt", "bootstrapReceipts"}
+            and records["batchSha256"] == digest(draft) and set(records["bootstrapReceipts"]) == set(MODULES),
+            "Ricevute A2 discordanti")
+    return dict(site, instanceReceipt=records["instanceReceipt"], bootstrapReceipts=records["bootstrapReceipts"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--artifact-inbox", type=Path)
+    parser.add_argument("--a2-base", type=Path, help="Profilo A2 con binding del gestore")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--database-receipts", type=Path, help="A2 state/<run>/bootstrap.result")
+    source.add_argument("--database-state", type=Path, help="Directory state privata di A2")
     parser.add_argument("--require-access", action="store_true")
     parser.add_argument("--ontopia", type=Path, help="Perimetro D-180 approvato, JDK 21 e mirror locale")
     parser.add_argument("--semantic-service", help="Servizio libpq di sola lettura per acquisire il catalogo vivo")
@@ -570,16 +630,24 @@ def main(argv=None):
     try:
         site = load(args.distinta)
         require(not args.require_access or "access" in site, "Manca access per CSV")
+        if args.database_receipts or args.database_state:
+            require(not args.next_tls, "Rotazione TLS separata dal bootstrap")
+            with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+                draft = build(site, args.distinta.parent, Path(tmp), args.authorization_sources,
+                              load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox)
+                records = (database_result(args.database_state, draft) if args.database_state
+                           else load(args.database_receipts))
+                site = with_receipts(site, draft, records)
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
             previous = None
             sources = (args.authorization_sources, load(args.ontopia) if args.ontopia else None, args.semantic_service)
             if args.next_tls:
                 with tempfile.TemporaryDirectory(dir=args.output.parent) as baseline:
-                    build(site, args.distinta.parent, Path(baseline), *sources)
+                    build(site, args.distinta.parent, Path(baseline), *sources, inbox=args.artifact_inbox)
                     previous = dict(pins=site["access"]["pins"], gateway=load(Path(baseline) / "gateway.json"))
                 site = next_tls(site, args.distinta.parent, args.next_tls)
-            batch = build(site, args.distinta.parent, staging, *sources, previous=previous)
+            batch = build(site, args.distinta.parent, staging, *sources, previous=previous, inbox=args.artifact_inbox)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
@@ -592,6 +660,15 @@ def main(argv=None):
                 if module != "mcp" or not args.ontopia or args.semantic_service:
                     _write(staging / (module + ".json"), batch["modules"][module])
                 _write(staging / ("bootstrap-" + module + ".json"), batch["databases"][module])
+            if args.a2_base:
+                cfg = executor_profile(load(args.a2_base), batch, staging, args.output.resolve())
+                if "d213Gateway" in cfg and batch["status"] == "CREATED":
+                    from . import access
+                    a = site["access"]
+                    data = access._open_data_projection(access.open_data_settings(a["openData"]))
+                    cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
+                    cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
+                _write(staging / "a2.json", cfg)
             if args.ontopia and args.output.exists():
                 from .ontopia import same_output
                 same_output(staging, args.output)
@@ -602,10 +679,10 @@ def main(argv=None):
         if args.ontopia and not args.semantic_service:
             print("Base D-180. MCP sospeso fino alla lettura con --semantic-service.")
         if batch["status"] == "DRAFT":
-            print("Bozze non installabili. Attesa ricevuta istanza dal DBA.")
+            print("Bozze non installabili. Attesa istanza da d213-databases.yml.")
         pending = sorted(batch["modules"].keys() - batch["receipts"].keys())
         if pending:
-            print("Attesa ricevute bootstrap dal DBA per", ", ".join(pending))
+            print("Attesa ricevute A2 per", ", ".join(pending))
         if "book" not in site["semanticR3"]:
             print("Manca semanticR3.book — gestore R3 (baseInputs, baseAuthorization, authorityProfile,"
                   " wrapper, custody, docker, systemctl). Sito v6 parziale.")

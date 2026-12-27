@@ -122,9 +122,51 @@ def check_retirement(entry, before, desired, governed):
     raise error
 
 
+def chatbot_routes(projection, values, opening):
+    private = {values["gateway.sourceApi.internalHost"], values["gateway.rowModel.exchangeHost"]}
+    public = values["gateway.publicApiHost"]
+    need(public not in private and len(private) == 2, "GATEWAY_DOMAIN_COLLISION")
+    for item in projection["resources"]:
+        if item["kind"] != "routes":
+            continue
+        body = item["body"]
+        if body.get("host") in private and "hosts" not in body:
+            continue
+        uri = body.get("uri", "")
+        if (opening and body.get("host") == public and "hosts" not in body and "uris" not in body
+                and (uri == "/mcp" or uri.startswith(("/trusted-human/", "/.well-known/")))):
+            continue
+        body["status"] = 0
+
+
+def opening_proof(root, cfg, head):
+    from module_operation import installed_worker
+    need(head and head["status"] == "APPLIED", "GATEWAY_CLOSED_STAGE_REQUIRED")
+    parent = read(root / head["run"] / "gateway.snapshot")
+    need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and not parent.get("opening")
+         and GatewayRelease.return_stamp(parent) == head["digest"], "GATEWAY_CLOSED_STAGE_REQUIRED")
+    tip = read(root / "completed-forward")
+    need(not tip.get("restored") and not any((root / k).exists() for k in
+         ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_NOT_ACTIVE")
+    stage = root / tip["run"]
+    archive = read(stage / "closed-forward")
+    result = read(stage / "result")
+    plan = read(stage / "plan")
+    need((stage / "worker-proof").is_file(), "MCP_WORKER_PROOF_PENDING")
+    proof = read(stage / "worker-proof")
+    need(archive["result"] == digest(result) and digest(archive) == tip["archive"]
+         and plan["profileSha256"] == digest(cfg) and "semanticGeneration" in plan
+         and result["worker"] == "on" and result["readiness"] == "UP" and result["probe"] == "C_PROBE_PASSED"
+         and proof["state"] == "SUCCEEDED" and "proof" in read(stage / "approvals")
+         and read(stage / "proof.review")["request"]["digest"] == digest(result), "WORKER_PROOF_DRIFT")
+    return dict(semantic=tip, discoverySha256=digest(proof), maintenance=installed_worker(root, cfg))
+
+
 class GatewayRelease:
     def __init__(self, cfg, root, req):
         self.profile = cfg["gateway"]
+        self.projection = cfg.get("d213Gateway")
+        self.cfg = cfg
         self.semantic_profile = cfg.get("originalProfile", {})
         self.req = req
         self.root = root
@@ -145,6 +187,8 @@ class GatewayRelease:
             metadata = {"httpStatus": error.status} if isinstance(error, AdminRequestError) else {}
             self.diagnose(stage, row, ["$: unavailable"], **metadata)
             if isinstance(error, Held):
+                raise
+            if self.projection and isinstance(error, (TimeoutError, ConnectionError)):
                 raise
             self.error_location = diagnostic("GATEWAY_ADMIN_REQUEST", error)
             raise Held("GATEWAY_ADMIN_REQUEST") from None
@@ -294,6 +338,20 @@ class GatewayRelease:
         try:
             return self.execute_phase(review, token)
         except Exception as exc:
+            phase = self.req["phase"]
+            prefix = "gateway." + phase
+            if (self.projection and not (self.path / (prefix + ".review")).exists()
+                    and not (self.path / "gateway.snapshot").exists()
+                    and (isinstance(exc, (TimeoutError, ConnectionError))
+                         or isinstance(exc, AdminRequestError) and exc.status in (408, 429, 502, 503, 504)
+                         or isinstance(exc, Held) and str(exc) in ("MCP_WORKER_PROOF_PENDING", "GATEWAY_UPSTREAM_UNRESOLVED"))):
+                pending = self.path / (prefix + ".retry")
+                claim = dict(status="RETRY", request=self.req, review=review)
+                if pending.exists():
+                    need(read(pending) == claim, "GATEWAY_RETRY_DRIFT")
+                else:
+                    save(pending, claim)
+                return dict(status="RETRY", digest=self.req["digest"], reason="GATEWAY_UNAVAILABLE")
             reason = str(exc) if isinstance(exc, Held) else diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
             try:
                 residual = self.residual()
@@ -329,6 +387,7 @@ class GatewayRelease:
     def execute_phase(self, review, token):
         req, phase = self.req, self.req["phase"]
         current = self.current()
+        need("opening" not in req or self.projection, "D213_GATEWAY_REQUIRED")
         if phase == "return":
             parent = self.root / req["releaseRun"]
             need(current == {"status": "APPLIED", "run": req["releaseRun"], "digest": req["digest"]},
@@ -355,6 +414,17 @@ class GatewayRelease:
                  and digest(prepared) == req["digest"], "GATEWAY_PLAN_DRIFT")
             nonce = prepared["nonce"]
         ci, verified = package(self.profile, req, token)
+        if self.projection:
+            from store import bound
+            pin = self.projection
+            need(ci["zipSha256"] == pin["zipSha256"] and digest(verified) == pin["sourceSha256"],
+                 "GATEWAY_D213_ARTIFACT_DRIFT")
+            projected = json.loads(bound(pin).read_bytes())
+            need(projected.get("retired") == verified.get("retired")
+                 and [(r["kind"], r["id"]) for r in projected["resources"]] ==
+                     [(r["kind"], r["id"]) for r in verified["resources"]], "GATEWAY_D213_SCOPE")
+            chatbot_routes(projected, self.profile["values"], "opening" in req)
+            verified = projected
         with connect(self.profile) as (admin, identity):
             pending = current is not None and current["status"] == "PENDING"
             original = self.original_snapshot(self.interrupted_snapshot(current, identity), identity) if pending else None
@@ -367,6 +437,10 @@ class GatewayRelease:
             self.check_route_conflicts(admin, rows)
             plan = dict(scope=intent(req), profile=digest(self.profile), generation=identity, ci=ci,
                         rows=rows, parent=current, nonce=nonce)
+            if self.projection:
+                plan["projectionSha256"] = self.projection["sha256"]
+                if "opening" in req:
+                    plan["opening"] = opening_proof(self.root, self.cfg, current)
             obsolete = [entry["id"] for entry in verified.get("retired", []) if entry["supersededBy"] is None]
             if obsolete:
                 plan["obsolete"] = obsolete

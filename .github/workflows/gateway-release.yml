@@ -4,7 +4,7 @@ on:
     inputs:
       action:
         type: choice
-        options: [release, return]
+        options: [release, open-chatbot, return]
         default: release
         description: Release a CI bundle or restore an applied snapshot
       sourceRun:
@@ -79,12 +79,21 @@ jobs:
           REVIEW_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -I -B .github/scripts/gateway-release.py invoke
 
-  return:
+  review_return:
     needs: intent
+    if: needs.intent.outputs.phase == 'return'
+    name: review return ${{ needs.intent.outputs.digest }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  return:
+    needs: [intent, review_return]
     if: needs.intent.outputs.phase == 'return'
     name: return ${{ needs.intent.outputs.digest }}
     runs-on: *vps
-    environment: ouf-vps-privileged
     permissions: *review
     timeout-minutes: 40
     env:
@@ -95,12 +104,21 @@ jobs:
       - *restore-checkout
       - *invoke
 
-  apply:
+  review_apply:
     needs: plan
+    if: needs.plan.outputs.phase == 'apply'
+    name: review apply ${{ needs.plan.outputs.digest }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  apply:
+    needs: [plan, review_apply]
     if: needs.plan.outputs.phase == 'apply'
     name: apply ${{ needs.plan.outputs.digest }}
     runs-on: *vps
-    environment: ouf-vps-privileged
     permissions: *review
     timeout-minutes: 40
     env:

@@ -114,11 +114,13 @@ def changes_table(changes, counts):
 def main():
     env = os.environ
     inputs = json.loads(env["DISPATCH_INPUTS"])
-    req = dict(operation="gateway-release", run=env["GITHUB_RUN_ID"], attempt=env["GITHUB_RUN_ATTEMPT"],
+    req = dict(operation="gateway-release", run=env["GITHUB_RUN_ID"], attempt="1",
                commit=env["GITHUB_SHA"])
     if inputs["action"] == "return":
         req.update(releaseRun=inputs["releaseRun"], phase="return", digest=inputs["receipt"])
     else:
+        if inputs["action"] == "open-chatbot":
+            req["opening"] = "chatbot"
         req.update({k: inputs[k] for k in ("sourceRun", "sourceCommit", "sourcePr", "artifact")})
         req["phase"] = env.get("PHASE", "plan")
         req["digest"] = env.get("DIGEST") or intent(req)
@@ -135,9 +137,20 @@ def main():
             summary.append("Return of release run " + req["releaseRun"] + ".")
     else:
         wire = json.dumps({"request": req, "token": env.pop("REVIEW_TOKEN")}).encode()
-        response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                                  input=wire, stdout=subprocess.PIPE, check=True)
-        result = json.loads(response.stdout)
+        import time
+        for delay in (5, 10, 0):
+            response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
+                                      input=wire, stdout=subprocess.PIPE, check=True)
+            result = json.loads(response.stdout)
+            if result["status"] != "RETRY":
+                break
+            if result["digest"] != req["digest"]:
+                raise ValueError
+            if not delay:
+                with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
+                    print("RETRY Gateway", req["phase"], req["digest"], "Re-run failed jobs", file=out)
+                raise SystemExit(75)
+            time.sleep(delay)
         status, stamp = result["status"], result["digest"]
         expected = {"plan": "PLANNED", "apply": "APPLIED", "return": "RETURNED"}
         if status != expected[req["phase"]] or not hex64(stamp):
@@ -146,6 +159,8 @@ def main():
         phase = ""
         if status == "PLANNED":
             facts.append("Gateway · stato PLANNED")
+            if "opening" in req:
+                facts.append("Apertura chatbot e THS. Confermare M8, policy, catalogo, isolamento e ritorno. Open data chiuso.")
             if "recoveringRun" in result:
                 facts.append(f"Le risorse corrispondono allo stato precedente o successivo del run sospeso {result['recoveringRun']}.")
                 summary.append(f"Live resources match the before or after state of pending run {result['recoveringRun']}.")

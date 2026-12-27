@@ -138,7 +138,7 @@ def install_files(args, dest, commit, profile, cfg):
         (1 + len(delays)) * level["timeoutSeconds"] + sum(delays) + len(delays) * inventory
         for level in cfg["levels"])
     for key, value in dict(CHECKSUM=checksum, DEST=str(dest), PYTHON=python, PROFILE_SHA=sha(profile),
-                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT=str(boot_timeout)).items():
+                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT="infinity" if "generation" in cfg else str(boot_timeout)).items():
         unit = unit.replace(f"@{key}@", value)
     meta["unitSha256"] = sha(unit.encode())
     sums = "".join(f"{digest}  {path}\n" for path, digest in

@@ -360,7 +360,7 @@ class Review(unittest.TestCase):
         review = mandate.authorize(req, self.cfg, get, self.state)
         if req["phase"] == "plan":
             self.assertEqual([call.args[0] for call in get.call_args_list], [
-                "/actions/runs/" + req["run"], "/actions/runs/" + req["run"] + "/attempts/1/jobs?per_page=100",
+                "/actions/runs/" + req["run"], "/actions/runs/" + req["run"] + f"/attempts/{self.run['run_attempt']}/jobs?per_page=100",
                 "/branches/protected", "/environments/private"])
         self.effects(review)
         return review
@@ -377,6 +377,7 @@ class Review(unittest.TestCase):
             op.cfg, op.req, op.root, op.path = self.cfg, req, self.state, self.state / req["run"]
             op.execute_phase = Mock(side_effect=[TimeoutError(), {"digest": "2"*64}])
             self.assertEqual(op.execute(review)["status"], "RETRY")
+            self.run["run_attempt"] += 1
             self.assertEqual(self.invoke(req), review)
             if phase != "plan":
                 with self.assertRaises(mandate.Held):
@@ -448,6 +449,33 @@ class Review(unittest.TestCase):
         with patch.dict(self.env, id=5), self.assertRaisesRegex(mandate.Held, "ENVIRONMENT_UNPROTECTED"):
             self.install_call(req)
         self.assertFalse(any(self.state.iterdir()))
+
+    def test_install_wait_after_job(self):
+        req = self.install_request()
+        self.cfg["modules"]["mcp"].update(module="mcp", generation={}, readiness=dict(
+            functionsPath=None, path="/health/ready", acceptStatus=[204]))
+        review = self.install_call(req)
+        path = self.state / req["run"]
+        store.save(path / "plan.review", dict(request=req, review=review))
+        store.save(path / "plan.retry", dict(status="RETRY"))
+        self.run["run_attempt"] = 2
+        self.assertEqual(self.install_call(req, id=9000), review)
+        plan = dict(module="mcp")
+        stamp = mandate.digest(plan)
+        store.save(path / "plan", dict(status="PLANNED", plan=plan, planSha256=stamp))
+        apply = dict(req, phase="apply", digest=stamp)
+        review = self.install_call(apply, id=9001)
+        store.save(path / "apply.review", dict(request=apply, review=review))
+        store.save(path / "apply.retry", dict(status="RETRY", planSha256=stamp))
+        self.run["run_attempt"] = 3
+        self.assertEqual(self.install_call(apply, id=9002), review)
+        self.assert_install_execution(apply, review, 9001)
+        for changed in (dict(apply, digest="f"*64), dict(apply, commit="c"*40)):
+            with self.assertRaises(mandate.Held):
+                self.install_call(changed)
+        store.save(path / "apply.result", dict(status="READY"))
+        with self.assertRaises(mandate.Held):
+            self.install_call(apply, id=9002)
 
     def test_install_host_survives_review_resume_and_return(self):
         req = self.install_request()
@@ -1720,20 +1748,22 @@ class Protocol(unittest.TestCase):
         wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text(encoding="utf-8"))
         jobs = wf["jobs"]
         self.assertIs(wf[True]["workflow_dispatch"]["inputs"]["worker_proof"]["default"], False)
-        self.assertEqual(jobs["proof"]["needs"], "sign")
-        self.assertEqual(jobs["proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
+        self.assertEqual(jobs["proof"]["needs"], ["sign", "review_proof"])
+        self.assertEqual(jobs["review_proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
                          "inputs.worker_proof && inputs.direction == 'forward' }}")
-        self.assertEqual(jobs["migrate"]["needs"], "apply")
+        self.assertEqual(jobs["migrate"]["needs"], ["apply", "review_migrate"])
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
         self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
-        self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate"])
+        self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate", "review_sign"])
         self.assertIn(full_cutover, jobs["sign"]["if"])
         for phase in mandate.PHASES:
             job = jobs[phase]
             if phase == "plan":
                 self.assertNotIn("environment", job)
             else:
-                self.assertEqual(job["environment"], "ouf-vps-privileged")
+                self.assertNotIn("environment", job)
+                self.assertEqual(jobs["review_" + phase]["environment"], "ouf-vps-privileged")
+                self.assertIn("review_" + phase, job["needs"])
             script = next(step["run"] for step in job["steps"] if step.get("id") == "call")
             self.assertIn('["module_call"](req, semantic=True)', script)
             self.assertNotIn("checkout", script)
@@ -1754,7 +1784,7 @@ class Protocol(unittest.TestCase):
                 exec(compile(code, "intent", "exec"), {})
             req["release"] = "next"
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
-            self.assertEqual(jobs["apply"]["needs"], "plan")
+            self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
             comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
                     "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}
             for run in ("78000001234", "78000001235", "78000001236"):

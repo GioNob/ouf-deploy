@@ -8,6 +8,83 @@ from mandate import Held, digest, hex64, intent, need
 from store import Journal, read, save
 
 
+def installed_worker(root, cfg):
+    from module_release import install_operation as install
+    from module_release.generation import transient
+    pointer = root / "module-mcp.installed"
+    need(pointer.is_file() and "mcp" in cfg["modules"], "MCP_WORKER_PROOF_PENDING")
+    tip = read(pointer)
+    path = root / tip["run"]
+    p = cfg["modules"]["mcp"]
+    stamp = tip["planSha256"]
+    need(hex64(stamp) and tip["phase"] == "apply" and "generation" in p, "WORKER_SCOPE")
+    journal = Path(p["journal"]) / stamp
+    need(not any((journal / name).exists() for name in ("park-intent.json", "parked.json", "install-return.json")),
+         "WORKER_RETURNING")
+    receipt = read(path / "apply.result")
+    need(receipt["planSha256"] == stamp and receipt == read(journal / "receipt.json")
+         and receipt["status"] == "READY" and (path / "maintenance.proof").is_file(), "WORKER_PROOF_DRIFT")
+    try:
+        maintenance_proof(p, install.engine(p), path, receipt)
+    except (OSError, ReleaseHeld) as error:
+        if transient(error):
+            raise Held("MCP_WORKER_PROOF_PENDING") from None
+        raise
+    return digest(read(path / "maintenance.proof"))
+
+
+def maintenance_proof(profile, rt, directory, receipt):
+    """Run one private cycle as the installed user. Never dispatch a second running exec."""
+    from module_release import generation, install_operation as install
+    cid = receipt["cid"]
+    need(receipt["readyHttp"] == 204 and receipt["imageId"] == profile["ci"]["imageId"]
+         and profile["install"]["user"] == "10005:10005", "WORKER_SCOPE")
+    binding = dict(cid=cid, planSha256=receipt["planSha256"], frameSha256=receipt["frameSha256"])
+    proof = directory / "maintenance.proof"
+    def live():
+        doc = rt.inspect(cid)
+        need(doc["Id"] == cid and doc["State"]["Running"] and install.snapshot(doc) == binding["frameSha256"],
+             "WORKER_FRAME_DRIFT")
+        return doc
+    generation.confirm_available(profile, rt, live)
+    if proof.is_file():
+        need(read(proof) == dict(binding, status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+        return
+    index = 0
+    while (directory / f"maintenance-{index}.failed").exists():
+        index += 1
+    key = f"maintenance-{index}.exec"
+    if not (directory / key).exists():
+        command = ["/usr/local/bin/ouf-mcp", "maintenance-worker", "--once"]
+        created = rt.api("POST", "/containers/" + cid + "/exec",
+                         dict(Cmd=command, User="10005:10005", AttachStdout=False, AttachStderr=False, Tty=False))
+        need(hex64(created["Id"]), "WORKER_EXEC_INVALID")
+        save(directory / key, dict(binding, execId=created["Id"]))
+    claim = read(directory / key)
+    ident = claim["execId"]
+    need(hex64(ident) and claim == dict(binding, execId=ident), "WORKER_EXEC_DRIFT")
+    path = "/exec/" + ident
+    for attempt in range(profile["readiness"]["attempts"]):
+        status = rt.api("GET", path + "/json")
+        need(status["ContainerID"] == cid and status["ID"] == ident, "WORKER_EXEC_DRIFT")
+        if status["Running"] is False:
+            code = status["ExitCode"]
+            if code is None and not attempt:
+                live()
+                rt.api("POST", path + "/start", dict(Detach=True, Tty=False))
+            elif code == 0:
+                generation.confirm_available(profile, rt, live)
+                save(proof, dict(binding, status="SUCCEEDED"))
+                return
+            elif code == 1:
+                save(directory / f"maintenance-{index}.failed", claim)
+                break
+            elif code is not None:
+                raise Held("WORKER_CONFIGURATION")
+        rt.pause()
+    raise generation.Retry("WORKER_PENDING")
+
+
 class ModuleInstall:
     def __init__(self, cfg, root, req):
         self.profile = cfg["modules"][req["module"]]
@@ -22,6 +99,9 @@ class ModuleInstall:
         operation.confirm(path, phase + ".review", {"request": req, "review": review})
         if phase == "plan":
             result = install.plan(profile, rt, resume=req.get("resumePlan"))
+            if result["status"] == "RETRY":
+                save(path / "plan.retry", result, replace=True)
+                return dict(result, digest=req["digest"], sameRun=True)
             save(path / "plan", result)
             need(result["status"] == "PLANNED", result.get("reason", "MODULE_INSTALL_PLAN_HELD"))
             return dict(status="PLANNED", digest=result["planSha256"], installReview=install.public_review(result["plan"]))
@@ -33,11 +113,20 @@ class ModuleInstall:
                  and proposal["status"] == "PLANNED" and stamp == proposal["planSha256"] == digest(proposal["plan"]),
                  "MODULE_PARENT_DRIFT")
             result = install.apply(profile, stamp, rt)
+            if result["status"] == "READY" and "generation" in profile and req["module"] == "mcp":
+                from module_release.generation import transient
+                try:
+                    maintenance_proof(profile, rt, path, result)
+                except (OSError, ReleaseHeld) as error:
+                    if not transient(error):
+                        raise
+                    result = dict(status="RETRY", reason="WORKER_PENDING", planSha256=stamp)
         else:
             result = install.rollback(profile, stamp, rt)
         if result["status"] == "RETRY":
             save(path / (phase + ".retry"), result, replace=True)
-            return {"status": "RETRY", "digest": stamp, "reason": result["reason"]}
+            return {"status": "RETRY", "digest": stamp, "reason": result["reason"],
+                    **({"sameRun": True} if "generation" in profile else {})}
         if result["status"] == "HELD":
             save(path / (phase + ".held"), result, replace=True)
             raise Held(result["reason"])
