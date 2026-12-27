@@ -926,22 +926,30 @@ def main():
             check(root,site,cfg,label)
 
 
+def position(exc):
+    """Where it stopped: our own frames and a reason without values."""
+    import traceback
+    for frame in traceback.extract_tb(exc.__traceback__):
+        path = Path(frame.filename)
+        if path.is_relative_to(ROOT):
+            print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    text = "" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc)
+    print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",
+          lambda m: m[0] if re.fullmatch("[A-Z_]+",m[0]) else "[omesso]",text))[:160],flush=True)
+
+
 if __name__ == "__main__":
     started = time.monotonic()
     try:
         main()
     except (OSError,subprocess.TimeoutExpired,generation.Retry,contract.Held) as exc:
-        import traceback
-        frame = traceback.extract_tb(exc.__traceback__)[-1]
-        print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__)
+        position(exc)
         if isinstance(exc,contract.Held) and not generation.transient(exc):
             sys.exit(2)
         print("Attesa, ripetere lo stesso passo",type(exc).__name__,getattr(exc,"filename",None))
         sys.exit(75)
     except Exception as exc:
-        import traceback
-        frame = traceback.extract_tb(exc.__traceback__)[-1]
-        print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__)
+        position(exc)
         sys.exit(2)
     finally:
         if sys.argv[1:2] and sys.argv[1] in STEPS:

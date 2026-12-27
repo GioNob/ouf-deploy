@@ -366,11 +366,15 @@ class MigrationInventory:
             before = len(self.members)
             with archive.open(member) as stream:
                 graph[name] = self.dependency(stream, member.file_size, name)
-            referenced.update(graph[name])
             if len(self.members) != before:
                 contributors.add(name)
+        # References resolve only inside this ZIP. Libraries still name versions that
+        # the build replaced: an entry that is not there cannot bring migrations.
+        for name in graph:
+            graph[name] &= graph.keys()
+            referenced.update(graph[name])
         # Retain the existing prohibition on implicit extra Boot resources.
-        require(contributors <= referenced <= graph.keys(), "FLYWAY_INVENTORY_CHANGED")
+        require(contributors <= referenced, "FLYWAY_INVENTORY_CHANGED")
         if referenced:
             check_cycles(graph)
 

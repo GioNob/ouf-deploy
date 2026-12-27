@@ -36,4 +36,4 @@ retry sudo unshare --mount --propagation private bash -ec '
   exec /usr/bin/python3 -B -u "$@"
 ' lab \
   tests/integration/prova_generale.py "$step" --name csv732 "${args[@]}" 2>&1 |
-  grep --line-buffered -E '^(Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Posizione [a-z_]+\.py [0-9]+ [a-zA-Z]+|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'
+  grep --line-buffered -E '^(Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'

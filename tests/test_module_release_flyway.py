@@ -296,6 +296,12 @@ class MigrationPlan(unittest.TestCase):
             manifest = newline.join([b"Manifest-Version: 1.0", b"cLaSs-PaTh: ", b" extra.jar", b"", b""])
             dependency = packaged(manifest=manifest).getvalue()
             jar = packaged(("migration", 1), libraries=[("lib.jar", dependency)])
+            # A library that names a version the build replaced brings no migrations.
+            with self.subTest(newline=newline):
+                self.assertEqual([r["version"] for r in flyway.java_migrations(jar)], ["1"])
+            # The absent name does not excuse a present library that nothing names.
+            jar = packaged(("migration", 1), libraries=[("lib.jar", dependency),
+                           ("other.jar", library("db/migration/V2__extra.sql"))])
             with self.subTest(newline=newline), self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
                 flyway.java_migrations(jar)
             jar = packaged(("migration", 1), libraries=[("lib.jar", dependency),
