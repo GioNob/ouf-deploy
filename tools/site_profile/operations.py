@@ -17,7 +17,7 @@ MODULES = d213.MODULES
 CLI = 'python3 -B -m tools.site_profile.operations '
 BASE = '"$BATCH" "$STATE"'
 BACK = 'python3 -B -m tools.site_profile.window "$BATCH" "$STATE" --routes "$ROUTES" --return'
-AUTH = 'python3 -B -m tools.site_profile.authorization_step "$BATCH" "$DB_SNAPSHOT" "$IAM_SNAPSHOT"'
+AUTH = 'python3 -B -m tools.site_profile.authorization_step "$BATCH" "$DB_SNAPSHOT" "$IAM_SNAPSHOT" --journal "$STATE/authorization.wait"'
 BUILD = ('python3 -B -m tools.site_profile.d213 "$SITE" "$OUTPUT" --database-state "$STATE" '
          '--a2-base "$A2" --require-access --ontopia "$POLICY" --artifact-inbox "$INBOX" '
          '--authorization-sources "$ONBOARDING" "$MCP" "$GATEWAY"')
@@ -36,14 +36,32 @@ def dispatch(row):
         for k, v in args.items())
 
 
-def catalogue_blocker(auth):
-    """The first invalidation reads the live catalogue even on an empty database."""
-    from .authorization import ROW
-    if not any(g["capabilityId"] == ROW and g.get("servicePrincipalId") == auth["clients"]["onboarding"]
-               and g.get("constraints") == dict(effect="ALLOW", resourceType="semantic.row-model",
-                                                resourceAttributes=dict(module="SEMANTIC"))
-               for g in auth["bundle"]["grants"]):
-        return "ACK OntoPiA al passo 15 richiede la lettura Onboarding prevista solo al 16 tramite MCP"
+class SizeError(ValueError):
+    pass
+
+
+def check_sizes(site):
+    root, storage = Path(site["root"]), site["access"]["storage"]
+    files = {"csv-semantic": (root/"csv-semantic", 32),
+             "udp-private-value": (root/"udp-private-value", 44),
+             "semantic-proposal": (root/"semantic-proposal", 64),
+             "mcp-fingerprint": (root/"mcp-fingerprint", 64)}
+    for role in ("onboarding", "udp", "ingestion"):
+        config = Path(storage["root"])/storage["spaces"][role+".config"]["name"]
+        files[role+"-owner"] = (config/"owner", 64)
+        if role == "onboarding":
+            files["cursors"] = (config/"cursors", 64)
+    for name, (path, size) in files.items():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if not info or not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise SizeError(f"{name} richiede un file regolare di {size} byte")
+
+
+def counts(schedule):
+    return {key:schedule[key] for key in ("github", "thsPermissions", "iamApprovals", "technicalMinimum")}
 
 
 def plan(batch, state, routes=None, folder=None):
@@ -66,7 +84,9 @@ def plan(batch, state, routes=None, folder=None):
                 check_file(folder/name, files[name])
         if "authorization.json" in files:
             auth = load(folder/"authorization.json")
-            require(auth["confirmations"] == len(auth["proposals"]), "Conteggio THS")
+            card, = auth["proposals"]
+            require(auth["confirmations"] == 1 and card["arguments"]["operation"] == "INSTALL_CSV_POLICY"
+                    and len(card["arguments"]["entries"]) == 11, "Conteggio THS")
         if "iam-additions.json" in files:
             iam = load(folder/"iam-additions.json")
     again = "Rileggere le stesse fonti e confrontare le impronte."
@@ -74,7 +94,7 @@ def plan(batch, state, routes=None, folder=None):
     isolate = "Isolare i writer, conservare i journal, poi " + BACK
     unchanged = "Nessun effetto applicativo da annullare."
     status = CLI + "receipt " + BASE
-    add("gestore", "Confrontare fotografia finale e materiali", [CHECK], "Origine invariata e preflight valido",
+    add("gestore", "Verificare dimensioni dei file riservati, fotografia e materiali", [CHECK], "Origine invariata e preflight valido",
         "SHA-256 distinta e origine", unchanged, again)
     add("responsabile", "Autorizzare distinta e revisione A2", [CLI+"plan "+BASE+' --routes "$ROUTES"'],
         "Revisione protetta e piano verificati", "Revisione e digest", "Sospendere il rilascio", again,
@@ -129,16 +149,17 @@ def plan(batch, state, routes=None, folder=None):
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
         [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
         "Due apply.result", isolate, retry, "GitHub apply, un planSha256 per modulo")
+    add("responsabile THS", "Preparare e confermare la scheda CSV prima del catalogo",
+        [AUTH+' --active "$ACTIVE"', AUTH+' --active "$ACTIVE" --status "$PROPOSAL_STATUS"'],
+        "PUBLISHED e ACTIVE versione 2 verificata, ALIGNED", "policyRef, revision, proposedHash",
+        "Chiudere le pratiche nuove", "GET della scheda. Senza ID conservare Idempotency-Key e proponente.",
+        dict(where="THS, undici voci, proposedHash e revisione", changes=[card["sha256"]] if auth else None))
     add("gestore moduli", "Preparare M8, rileggere il catalogo, reinstallare A2 e avviare MCP",
         ['python3 -B -m tools.analysis_mandate_deploy.fresh "$BATCH/m8-init.json" "$GATEWAY"',
          BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
         "M8 pronto, CSV recintato, MCP 204 e maintenance riuscita", "apply.result e maintenance.proof",
         isolate, retry, "GitHub apply, planSha256 MCP")
-    add("responsabile THS", "Confermare ruoli e regole CSV", [AUTH+' --active "$ACTIVE"'],
-        "ALIGNED e grant effettivi", "policyRef, revision, proposedHash", "Chiudere le pratiche nuove",
-        "Rileggere la proposta corrente, stessa commandKey finché valida.",
-        dict(where="THS, proposedHash e revisione di ogni proposta", changes=[s["sha256"] for s in auth["proposals"]] if auth else None))
-    add("gestore catalogo", "Verificare pubblicazione OntoPiA e indici del passo 15",
+    add("gestore catalogo", "Verificare pubblicazione OntoPiA e indici del passo 16",
         [status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
     add("responsabile CSV", "Verificare worker, poi aprire chatbot e THS e provare la pratica privata fino a UDP",
@@ -163,9 +184,7 @@ def plan(batch, state, routes=None, folder=None):
     known = count + auth["confirmations"] + 3 + len(iam_pins) if auth and iam else None
     blockers = []
     if "access" in batch:
-        blockers.append("Verificare accesso riservato in AVVIO, logout THS e isolamento degli ingressi")
-        if auth and "ontopia" in batch and (reason := catalogue_blocker(auth)):
-            blockers.append(reason)
+        blockers.append("Verificare accesso riservato in AVVIO e isolamento degli ingressi")
     upcoming = flow["next"]
     if "run" in upcoming:
         run = window.run_path(state, upcoming["run"])
@@ -178,7 +197,7 @@ def plan(batch, state, routes=None, folder=None):
         upcoming["onlyOnRetry"] = "gh run rerun "+run.name+" --failed"
     # These are checks or human interfaces. They must never be treated as an apply.
     for row in rows:
-        if row["number"] in (2,4,8,9,12,16,18,19,20):
+        if row["number"] in (2,4,8,9,12,15,18,19,20):
             row["interactive"] = True
     return dict(batchSha256=digest(batch), github=dict(before=count+len(MODULES), after=count),
                 blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
@@ -251,6 +270,7 @@ def preflight(args, batch):
     check_file(args.site, args.site_sha)
     check_file(args.batch/"a2.json", args.a2_sha)
     site = load(args.site)
+    check_sizes(site)
     check_code_root(site["access"]["codeRoot"])
     root = args.site.parent
     d213.inputs(site, root, args.inbox, calculate_frame=True)
@@ -300,7 +320,7 @@ def preflight(args, batch):
                 "Validità permessi insufficiente")
     capacity(args.space)
     return dict(status="VERIFIED", batchSha256=args.approved, originSha256=digest(batch["origin"]),
-                openingAuthorized=False)
+                openingAuthorized=False, **counts(plan(batch, args.state, folder=args.batch)))
 
 
 def job_times(rows, jobs, run, number, split=None):
@@ -329,9 +349,9 @@ def job_times(rows, jobs, run, number, split=None):
     require(previous is not None, "Tempi assenti")
 
 
-def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jobs=None, permissions=None):
+def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jobs=None, permissions=None, folder=None):
     """Only fixed labels, verified commits and hashes can leave the private directory."""
-    schedule = plan(batch, state)
+    schedule = plan(batch, state, folder=folder)
     rows = [dict(number=s["number"], change=s["change"], status="PLAN", machineMs=None,
                  waitMs=None, evidence=[]) for s in schedule["steps"]]
     def mark(i, status, value):
@@ -401,7 +421,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                     gateway = load(state/gateway["run"]/"gateway.plan")["parent"]
                 mark(11, "AVVIO", gateway)
                 job_times(rows, jobs, gateway["run"], 11)
-        for k, n in (("onboarding",10), ("udp",14), ("ingestion",14), ("mcp",15)):
+        for k, n in (("onboarding",10), ("udp",14), ("ingestion",14), ("mcp",16)):
             if lab:
                 result = load(lab/(k+".receipt"))
                 approval = load(lab/(k+".approval"))
@@ -422,20 +442,21 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
     if timings is not None:
         measure(rows, timings, digest(batch))
     if permissions:
-        profile, snapshot, iam, active = permissions
+        profile, snapshot, iam, active, status = permissions
         check_file(profile, batch["access"]["files"]["authorization.json"])
         policy = load(profile)
-        outcome = authorization_step.next_action(policy, load(snapshot), load(iam), load(active))
+        outcome = authorization_step.next_action(policy, load(snapshot), authorization_step.read_iam(iam),
+                                                 load(active), load(status))
         require(outcome["action"] == "ALIGNED", "Permessi non allineati")
         mark(12, "ACTIVE", policy["bundle"])
-        mark(16, "ALIGNED", outcome)
+        mark(15, "ALIGNED", outcome)
     require((proof is None) == (review is None), "Prova e revisione richieste insieme")
     if proof is not None:
         release.separate_return(batch, review, proof)
         mark(20, "RETURN_VERIFIED_ONLY", review)
     result = dict(batchSha256=digest(batch), originSha256=digest(batch["origin"]), versions=versions,
                   steps=rows, returnAvailable=proof is not None, returnProofSha256=digest(proof) if proof else None,
-                  simulation=lab is not None, openingAuthorized=False)
+                  simulation=lab is not None, openingAuthorized=False, **counts(schedule))
     return dict(result, receiptSha256=digest(result))
 
 
@@ -458,7 +479,7 @@ def measure(rows, lines, pin):
             row = rows[i-1]
             for k, value in (("machineMs", machine), ("waitMs", wait)):
                 row[k] = (row[k] or 0) + value
-    require(closed and all(rows[i-1]["machineMs"] is not None for i in (6,7,10,14,15,17,18,19)),
+    require(closed and all(rows[i-1]["machineMs"] is not None for i in (6,7,10,14,15,16,17,18,19)),
             "Giro incompleto")
     for row in rows:
         if row["machineMs"] is not None and row["status"] == "PLAN":
@@ -477,7 +498,7 @@ def main(argv=None):
             p.add_argument("--routes", type=Path)
         elif name == "receipt":
             p.add_argument("--jobs", type=Path)
-            p.add_argument("--permissions", type=Path, nargs=3, metavar=("SNAPSHOT","IAM","ACTIVE"))
+            p.add_argument("--permissions", type=Path, nargs=4, metavar=("SNAPSHOT","IAM","ACTIVE","STATUS"))
             p.add_argument("--review", type=Path)
             p.add_argument("--proof", type=Path)
         elif name == "preflight":
@@ -498,13 +519,13 @@ def main(argv=None):
             result = plan(batch, args.state, load(args.routes) if args.routes else None, args.batch)
         elif args.action == "simulate":
             root = args.batch.parent
-            result = receipt(batch, root, lab=root, timings=sys.stdin)
+            result = receipt(batch, root, lab=root, timings=sys.stdin, folder=args.batch)
         else:
-            result = receipt(batch, args.state, jobs=args.jobs,
+            result = receipt(batch, args.state, folder=args.batch, jobs=args.jobs,
                              permissions=[args.batch/"authorization.json", *args.permissions] if args.permissions else None,
                              proof=load(args.proof) if args.proof else None,
                              review=load(args.review) if args.review else None)
-    except CodeRootError as error:
+    except (CodeRootError, SizeError) as error:
         print(str(error), file=sys.stderr)
         return 2
     except FileNotFoundError:

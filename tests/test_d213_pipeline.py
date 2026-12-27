@@ -117,14 +117,14 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("bootstrap", available)
                 batch = dict(f.complete(), access=batch["access"], ontopia=batch["ontopia"])
                 batch["access"]["files"]["gateway.json"] = "a"*64
-            elif number in (10, 14, 15):
-                if number == 15:
+            elif number in (10, 14, 16):
+                if number == 16:
                     self.assertTrue({"udp", "ingestion", "sign"} <= available)
                     self.assertIn("--semantic-service", commands[1])
                     self.assertIn('"$BATCH/a2.json"', commands[1])
                     self.assertIn("catalogo vivo", window.window(batch, state)["next"]["step"])
                     batch["ontopia"]["phase"] = "ACKED"
-                for module in {10:["onboarding"], 14:["udp", "ingestion"], 15:["mcp"]}[number]:
+                for module in {10:["onboarding"], 14:["udp", "ingestion"], 16:["mcp"]}[number]:
                     self.assertIn("apply", advance("module-install.yml", module=module))
                     install(module, str(100+len(available)))
                     available.add(module)
@@ -165,8 +165,8 @@ class Pipeline(unittest.TestCase):
                 save(stage/"result", result)
                 save(stage/"closed-forward", archive)
                 save(state/"completed-forward", tip)
-            elif number == 16:
-                self.assertIn("mcp", available)
+            elif number == 15:
+                self.assertNotIn("mcp", available)
                 self.assertIn("--active", commands[0])
             elif number == 17:
                 self.assertEqual(batch["ontopia"]["phase"], "ACKED")
@@ -195,15 +195,15 @@ class Pipeline(unittest.TestCase):
 
     def test_catalogue_cannot_wait_for_mcp_permissions(self):
         from test_site_authorization import Authorization
-        from tools.site_profile import operations
         case = Authorization()
         self.addCleanup(case.doCleanups)
         case.setUp()
         case.published()
-        self.assertEqual(case.advance()["tool"], "authorization.permissions.propose")
-        self.assertIn("ACK", operations.catalogue_blocker(case.plan))
-        case.published(2)
-        self.assertIsNone(operations.catalogue_blocker(dict(case.plan, bundle=case.db["active"])))
+        self.assertEqual(case.advance()["method"], "POST")
+        from tools.site_profile.authorization import ROW
+        case.published(1)
+        self.assertTrue(any(g["capabilityId"] == ROW and g.get("servicePrincipalId") ==
+                            case.plan["clients"]["onboarding"] for g in case.db["active"]["grants"]))
 
     def test_operational(self):
         from tools.site_profile import operations
@@ -338,6 +338,24 @@ class Pipeline(unittest.TestCase):
                         operations.check_code_root(str(root))
                     modes[path] ^= mask
 
+    def test_sizes(self):
+        from tools.site_profile import operations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spaces = {}
+            site = dict(root=tmp, access=dict(storage=dict(root=tmp, spaces=spaces)))
+            for role in ("onboarding", "udp", "ingestion"):
+                spaces[role+".config"] = dict(name=role)
+                (root/role).mkdir()
+                (root/role/"owner").write_bytes(bytes(64))
+            for name in ("csv-semantic","udp-private-value","semantic-proposal","mcp-fingerprint","onboarding/cursors"):
+                (root/name).write_bytes(bytes({"csv-semantic":32,"udp-private-value":44}.get(name,64)))
+            with patch.object(Path,"open",side_effect=AssertionError):
+                operations.check_sizes(site)
+            (root/"udp-private-value").write_bytes(bytes(43))
+            with self.assertRaisesRegex(ValueError,"udp-private-value.*44"):
+                operations.check_sizes(site)
+
     def test_preflight_materials(self):
         from types import SimpleNamespace
         import test_site_access
@@ -372,7 +390,7 @@ class Pipeline(unittest.TestCase):
         report = dict(checkedAt="2026-12-27T00:00:00Z",
                       items=dict.fromkeys(expiry.IMPACT, dict(level=None, until=until)))
         artifacts = {"sha256:"+p.stem:dict(expired=False, expires_at=until) for p in root.glob("*.zip")}
-        args = SimpleNamespace(batch=folder, site=save(root/"site.json", site), inbox=root,
+        args = SimpleNamespace(batch=folder, state=root, site=save(root/"site.json", site), inbox=root,
             origin=save(root/"origin.json", site["origin"]), approved=contract.digest(batch),
             deadlines=save(root/"dates.json", report), expires=save(root/"expires.json", artifacts),
             until="2026-12-28T00:00:00Z", margin=3600, space=[(root,1)], a2_sha=operations.ontopia.file_hash(a2))
@@ -380,12 +398,19 @@ class Pipeline(unittest.TestCase):
         self.enterContext(patch.object(operations.ontopia, "snapshot"))
         self.enterContext(patch.object(operations.time, "time", return_value=expiry.instant(report["checkedAt"])))
         before = set(root.rglob("*"))
+        self.enterContext(patch.object(operations, "check_sizes"))
         with self.assertRaisesRegex(ValueError, "access.codeRoot"):
             operations.preflight(args, batch)
         with patch.object(operations, "check_code_root") as check:
-            self.assertEqual(operations.preflight(args, batch)["status"], "VERIFIED")
+            preflight = operations.preflight(args, batch)
+            self.assertEqual(preflight["status"], "VERIFIED")
             check.assert_called_once_with(site["access"]["codeRoot"])
-        self.assertEqual(operations.plan(batch, root, folder=folder)["thsPermissions"], 11)
+        for result in (preflight, operations.plan(batch, root, folder=folder),
+                       operations.receipt(batch, root, folder=folder),
+                       operations.receipt(batch, root, folder=folder, lab=root)):
+            self.assertEqual(result["thsPermissions"], 1)
+            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 16)
+            self.assertNotIn("logout", str(result.get("blockers")))
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
         self.assertEqual(before, set(root.rglob("*")))

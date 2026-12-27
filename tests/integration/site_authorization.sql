@@ -14,9 +14,9 @@ SELECT jsonb_build_object(
   'roles', ARRAY(SELECT jsonb_build_object('tenant',tenant_id,'payload',payload) FROM role_catalogue),
   'drafts', ARRAY(SELECT jsonb_build_object('id',draft_id,'revision',revision,'tenant',tenant_id,
                   'base',base_active_ref,'policy',payload) FROM policy_draft WHERE state='DRAFT'),
-  'proposals', ARRAY(SELECT jsonb_build_object('id',proposal_id,'tenant',tenant_id,'base',base_active_ref,
+  'proposals', ARRAY(SELECT jsonb_build_object('id',proposal_id,'key',idempotency_key,'tenant',tenant_id,'base',base_active_ref,
                   'revision',revision,'hash',proposed_hash,'change',change_payload,'policy',proposed_policy,
                   'state',CASE WHEN state='PENDING' AND expires_at <= now() THEN 'EXPIRED' ELSE state END)
-                  FROM permission_proposal WHERE state <> 'PUBLISHED' ORDER BY created_at,proposal_id)
+                  FROM permission_proposal ORDER BY created_at,proposal_id)
 ) FROM pg_database d WHERE d.datname=current_database();
 COMMIT;

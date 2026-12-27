@@ -18,11 +18,11 @@ python3 -B -m tools.site_profile.operations preflight "$BATCH" "$STATE" \
 - ARTIFACTS contiene l'elenco GitHub già esportato `{"artifacts":[{"digest":"sha256:…","expired":false,"expires_at":"…"}]}` dei sei ZIP e dell'evidence SQL. Gateway corrente e precedente sono accanto a SITE. Gli altri ZIP sono in INBOX. SCADENZE è lo [stato del gestore certificati](OUF_CERTIFICATI.md) del sito, completo e non più vecchio di 36 ore. Verificare che sia della generazione prevista. Si controllano anche i grant generati. END è la fine ISO 8601 con fuso, MARGIN i secondi di margine positivo. Una scadenza esattamente sul limite blocca.
 - Ripetere `--space directory byte` per ogni destinazione. Usare il fabbisogno approvato comprensivo di estrazioni, crescita, conservazione e riserva. Le richieste sul medesimo filesystem si sommano. Non si stima lo spazio dai soli ZIP.
 - Il preflight verifica i permessi di `access.codeRoot` senza aprire i file. Usare una copia del solo codice, leggibile da tutti, con cartelle leggibili e attraversabili e antenati attraversabili. Non allargare i permessi di home private, materiale di sito o credenziali.
-- Il controllo non interroga il sito. Il custode verifica a parte segreti, riferimenti privati R3 e testa autenticata. Il programma verifica presenza e formato dei riferimenti al book senza leggere le credenziali. Il preflight non attesta lo stato dei writer.
+- Il controllo non interroga il sito. Il custode verifica a parte i riferimenti privati R3 e la testa autenticata. Il programma verifica presenza e formato dei riferimenti al book senza leggere le credenziali. Il preflight non attesta lo stato dei writer.
 
 ### Formato dei file riservati del custode
 
-Un formato diverso ferma il modulo all'avvio. Il custode controlla solo la dimensione del file, mai il contenuto.
+Prima di ogni modifica sul VPS, il preflight controlla le dimensioni con `lstat`, senza aprire i file. Un file mancante, un link o una misura errata ferma la finestra con nome e byte attesi. I primi quattro file sono nella radice di sito. Per `cursors` e i tre `owner` valgono le directory di configurazione dei moduli definite in `access.storage.spaces`. La dimensione non garantisce la codifica.
 
 | File | Contenuto | Byte |
 |---|---|---|
@@ -38,7 +38,7 @@ Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dim
 
 1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
 2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
-3. Al passo 15 usare `--a2-base "$BATCH/a2.json" --semantic-service "$SEMANTIC_SERVICE"` sul BATCH BASE, con OUTPUT distinto. Le due letture della pubblicazione devono concordare. Il profilo ACKED conserva i percorsi BASE di Gateway e book e aggiunge solo MCP. Il modello MCP vincolato in BASE ammette la sola sostituzione del catalogo. Installare A2 ACKED, aggiornare BATCH, installare MCP e verificare maintenance. Completare le proposte THS e controllare il catalogo.
+3. Al passo 15 completare la scheda CSV come indicato sotto. Solo dopo `ALIGNED`, al passo 16 usare `--a2-base "$BATCH/a2.json" --semantic-service "$SEMANTIC_SERVICE"` sul BATCH BASE, con OUTPUT distinto. Le due letture della pubblicazione devono concordare. Il profilo ACKED conserva i percorsi BASE di Gateway e book e aggiunge solo MCP. Il modello MCP vincolato in BASE ammette la sola sostituzione del catalogo. Installare A2 ACKED, aggiornare BATCH, installare MCP e verificare maintenance. Controllare il catalogo.
 4. Al passo 18 avviare il solo workflow Gateway con `action=open-chatbot`. La distinta genera `ouf.semantic.discovery.selfcheck.{kind,intent,iri}` da `policy.search` e `tenant` dal sito. Semantic esegue il lavoro interno per generazione e frame. Il piano controlla la nuova banca, il catalogo ACKED, la richiesta del soggetto riservato, la chiave e le impronte, il candidato RDF del mirror e l’audit. Una prova assente o in corso lascia AVVIO e fa riprovare il job entro 35 minuti. Una prova fallita ferma il piano prima della revisione.
 5. Confermare una volta l’impronta del piano. Prima di scrivere, il gestore rilegge distinta, generazione, frame, prova e destinazioni. Una differenza ferma l’apertura. Una scrittura fallita attiva il ripristino di AVVIO tramite il giornale. Un guasto temporaneo mantiene la stessa approvazione durante la ripresa. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
 
@@ -46,7 +46,7 @@ Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dim
 
 | Stato | Percorso autorizzato nel sito isolato |
 |---|---|
-| AVVIO (release) | API amministrativa HUMAN con bearer personale, login e callback, sessione e CSRF della THS permessi. Politica attiva e comunicazioni interne dei servizi autorizzati. |
+| AVVIO (release) | API amministrativa HUMAN con bearer personale, login e callback, sessione, CSRF e logout locale della THS permessi. POST e GET amministrativi della scheda CSV. Politica attiva e comunicazioni interne dei servizi autorizzati. |
 | APERTO (open-chatbot) | Dopo prova interna e conferma unica, anche MCP, metadati OAuth, THS completa, proposte, discovery e pratica privata. |
 
 La pubblicazione anonima dei dati è esclusa in tutti gli stati. L’isolamento di rete è un prerequisito anche per le rotte senza host. La classificazione conserva i plugin del produttore. Una rotta sconosciuta ferma il piano.
@@ -61,13 +61,29 @@ Prova offline dalla radice di deploy con le dipendenze Python del produttore gi�
 OUF_GATEWAY_SOURCE="$GATEWAY" PYTHONPATH=tests python3 -B -m unittest -v test_gateway_release test_d213_pipeline test_site_ontopia test_interruption_matrix.InterruptionMatrix.test_d213_gateway_wait
 ```
 
-### Dipendenze applicative ancora aperte
+### Scheda unica al passo 15
 
-- Manca il logout nel bundle. In `ouf-api-gateway/tools/materialize_permission_proposals.py` riga 31 aggiungere alla lista `('logout', ['/trusted-human/authorization/logout'], ['POST'])`. In `tools/release_family_ths_pages.py` riga 16 includere `'authorization-ths-logout'` in `PAGE_IDS`. Conservare l’inoltro di sessione e CSRF verso Onboarding. In Onboarding, `PermissionThsSecurity.java` righe 126–133, configurare nella catena THS il logout POST su questo stesso percorso, con CSRF e invalidazione della sessione. Verificare la perdita di accesso dopo l’uscita.
-- Verificare con accesso personale login, callback, permessi, rifiuto di un soggetto estraneo, pubblicazione e lettura della politica. Il test locale non dimostra l’isolamento né il funzionamento OIDC. MCP e discovery restano indisponibili in AVVIO. Resta da qualificare il percorso delle proposte al passo 16.
-- L’ACK di Onboarding richiede la lettura del catalogo Semantic anche senza pratiche. Il grant `ouf.semantic.row-model.read` per Onboarding compare nella seconda proposta del passo 16. Le proposte passano dal chatbot che attende l’ACK al 15. Occorre rendere disponibile la decisione su questa lettura prima dell’ACK tramite un percorso governato indipendente dal chatbot. Il piano segnala il ciclo. Non anticipare il permesso senza la relativa decisione.
+Il profilo Onboarding installato al passo 10 abilita row-model v2 e row-control, monta `rotte.json` in sola lettura e imposta i workload, incluso MCP. Le rotte locali identificano ONBOARDING e AUTHORIZATION per l’ente. Al passo 12 registrare i descrittori, pubblicare la prima bozza con decisione HUMAN, verificare ACTIVE e togliere `authorization.bootstrap`. Conservare il profilo fino alla conferma.
+
+La CLI emette la richiesta per il trasporto amministrativo del gestore. Usare lo stesso proponente HUMAN e lo scope `authorization.policy.admin`. Non registrare il bearer.
+
+1. Acquisire la fotografia con `tests/integration/site_authorization.sql` sulla nuova banca e la lettura IAM. Fornire anche la GET di `/api/trusted-human/v1/authorization/policies/active` con `--active`.
+2. Per `PREPARE` inviare il POST a `/api/trusted-human/v1/authorization/permission-proposals` con `headers` e `body` prodotti, inclusi `Idempotency-Key` e `Arguments`. Dopo una risposta persa rileggere la fotografia. Con ID usare GET sulla rotta seguita da `/{id}`. Senza ID ripetere solo il POST identico con la stessa chiave.
+3. Passare la risposta GET con `--status "$PROPOSAL_STATUS"`. Per `HUMAN_THS` mostrare `approvalPath`. La persona verifica revisione, impronta e undici voci. La seconda voce autorizza la lettura del catalogo prima dell’ACK.
+4. Per `CHANGES_REQUESTED` visualizzare posizione da 1 e commento in `untrustedFeedback` come testo non fidato. Non eseguirlo. Dopo la correzione o la scadenza verificare nuovamente piano e ACTIVE, poi usare esplicitamente `--prepare-after` con l’ID concluso per una nuova chiave. Una base superata richiede una nuova preparazione sulla base verificata. Una politica estranea impedisce l’allineamento.
+5. Rileggere fotografia, stato e ACTIVE. Solo `PUBLISHED`, riferimento finale e politica completa attesa alla versione 2 consentono `ALIGNED`. Conservare stato GET e ACTIVE per il consuntivo.
+
+Per un errore HTTP fornire la proiezione JSON con `status` numerico, `headers` e `body`. Per IAM assente, 5xx o attesa esplicita, il codice 75 mantiene l’attesa in `$STATE/authorization.wait`. Conservare il giornale privato anche dopo riavvio. Rispettare `Retry-After` e usare cinque secondi se manca o è illeggibile. Riprendere con letture aggiornate. Verificare dal vivo isolamento, login, callback, esclusione dei soggetti estranei e perdita della sessione locale dopo il logout.
+
+Nella prova generale il passo `permessi` riprende dalla distinta CREATED. Un amministratore fittizio conferma sulle stesse rotte della pagina THS. Agisce solo sugli indirizzi `.test` del laboratorio usa e getta. Sul sito conferma sempre una persona.
 
 ### Prova PostgreSQL riservata all’architetto
+
+Su una nuova banca Onboarding vuota, dopo le migrazioni e prima della prima registrazione, con servizio libpq di sola lettura e TLS verificato, provare la stessa query del banco.
+
+```sh
+OUF_D213_ONBOARDING_PGSERVICE="$ONBOARDING_SERVICE" PYTHONPATH=tests python3 -B -m unittest -v test_site_authorization.Authorization.test_empty_onboarding_postgresql
+```
 
 Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0, poi usa righe sintetiche con il vettore Java di 772 e verifica i rifiuti per chiave, lingue, stato, generazione del worker, frame, candidato, contenuto e audit. Nessuna scrittura o migrazione.
 
@@ -77,24 +93,24 @@ OUF_D213_TEST_PGSERVICE="$SEMANTIC_SERVICE" PYTHONPATH=tests python3 -B -m unitt
 
 Per la verifica applicativa, dopo il collaudo CSV, usare anche il comando `tools.site_profile.ontopia_check` generato al passo 18. Il test SQL isolato non dimostra la raggiungibilità del Gateway.
 
-| Ambito | Prima | Con A2 | Impronta e sede |
+| Ambito | Prima della scheda unica | Ora | Impronta e sede |
 |---|---:|---:|---|
 | Trasporto | 1 | 1 | Profilo di trasporto vincolato, ambiente GitHub |
-| PostgreSQL | 6 | 2 | GitHub, digest di plan e poi di apply.result coi cinque piani |
+| PostgreSQL | 2 | 2 | GitHub, digest di plan e poi di apply.result coi cinque piani |
 | Quattro installazioni | 4 | 4 | GitHub, piano e binding di ciascun modulo |
-| Semantic | 4 | 3 | GitHub, digest di plan, apply e migrate |
+| Semantic | 3 | 3 | GitHub, digest di plan, apply e migrate |
 | Gateway | 2 | 2 | GitHub, piano AVVIO e successivo piano APERTO |
-| Bundle e proposte | 12 | 12 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi 11 proposedHash THS |
+| Bundle e scheda CSV | 12 | 2 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi una conferma THS sulle undici voci |
 | Scheda CSV e Internet | 2 | 2 | THS, configurationHash con lockVersion, poi cardHash |
-| Totale tecnico senza IAM | 31 | 26 | Per una pratica senza revisioni ulteriori |
+| Totale tecnico senza IAM | 26 | 16 | Per una pratica senza revisioni ulteriori |
 
-Il confronto è con cinque bootstrap singoli. Il repository già raggruppava i cinque, quindi **13 approvazioni GitHub prima, 12 dopo**. La prova interna elimina una conferma. Il totale senza IAM passa da 27 a 26. Le 7 conferme più IAM di D-217 richiedono anche gli altri accorpamenti. Il minimo tecnico calcolato aggiunge un'approvazione per ciascun delta IAM non vuoto (accesso e iamAfterAccess in sequenza). Le cinque decisioni organizzative del §14 e il verbale finale non sono ulteriori job. Si possono esaminare insieme i materiali iniziali, mantenendo distinte le autorità. Ogni piano derivato richiede l'esito precedente. Un hash di modifica preparata non sostituisce il proposedHash della proposta corrente. Nessuna conferma collettiva di revisioni THS future.
+Le 12 approvazioni GitHub restano invariate. Dalle 27 originarie si era già scesi a 26 con la prova interna. La scheda unica elimina altre dieci conferme. L’obiettivo D-217 di 7 più IAM richiede altri accorpamenti. Il minimo tecnico aggiunge una conferma per ciascun delta IAM non vuoto, prima accesso e poi `iamAfterAccess`. Ogni ulteriore piano AVVIO necessario per destinazioni differite aggiunge una conferma. Il verbale finale resta separato.
 
 ## Ripresa, consuntivo e ritorno
 
 ```sh
 python3 -B -m tools.site_profile.operations receipt "$BATCH" "$STATE" \
-  --permissions "$DB_SNAPSHOT" "$IAM_SNAPSHOT" "$ACTIVE" --jobs "$JOBS" \
+  --permissions "$DB_SNAPSHOT" "$IAM_SNAPSHOT" "$ACTIVE" "$PROPOSAL_STATUS" --jobs "$JOBS" \
   --review "$RETURN_REVIEW" --proof "$RETURN_PROOF"
 python3 -B -m tools.site_profile.window "$BATCH" "$STATE" --routes "$ROUTES" --return
 ```

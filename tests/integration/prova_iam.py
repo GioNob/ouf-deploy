@@ -7,9 +7,8 @@ import re
 import secrets
 import time
 from urllib.parse import urlsplit, parse_qs, urlencode, urljoin
-from uuid import uuid4
 
-from tools.row_model_profiles import load, require
+from tools.row_model_profiles import load, require, uuid
 from tools.site_profile import access, authorization_step as step
 from site_authorization_iam import project
 
@@ -126,7 +125,10 @@ class Lab:
             raise ValueError("TLS laboratorio") from None
         except requests.RequestException:
             raise TimeoutError from None
-        if r.status_code >= 500 or r.status_code in (408,409,412,429):
+        step.http_result(r.status_code, r.headers.get("Retry-After"))
+        if r.status_code == 409 and url.startswith(self.public+step.CARDS):
+            return r
+        if r.status_code in (409,412) or (url.startswith(self.iam+"/") and r.status_code in (401,404)):
             raise TimeoutError
         require(r.status_code < 400, f"HTTP {r.status_code} {urlsplit(url).path}")
         return r
@@ -196,29 +198,20 @@ class Lab:
         op = action["action"]
         if op == "REMOVE_TEMPORARY_SCOPE":
             self.remove_scope()
-        elif op == "PROPOSE":
-            tool = action["tool"]
-            version = "2026-07-28"
-            meta = {"io.modelcontextprotocol/"+k:v for k,v in dict(protocolVersion=version, clientCapabilities={},
-                    clientInfo=dict(name="lab", version="1")).items()}
-            scope, = [c["requiredScope"] for c in plan["bundle"]["capabilities"] if c["capabilityId"] == tool]
-            require(scope in plan["scopes"]["human"], "Scope proposta")
-            headers = self.bearer(sorted({"mcp.connect",scope}))
-            headers.update({"Mcp-Method":"tools/call", "Mcp-Name":tool, "Mcp-Protocol-Version":version,
-                            "Accept":"application/json, text/event-stream"})
-            body = dict(jsonrpc="2.0", id=str(uuid4()), method="tools/call",
-                        params=dict(name=tool, arguments=action["arguments"], _meta=meta))
-            r = self.send(self.public+"/mcp", "POST", json=body, headers=headers)
-            raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
-            result = json.loads(raw)
-            require("result" in result and not result["result"].get("isError"), "Proposta MCP")
         elif op == "HUMAN_THS":
+            # The administrator of the disposable laboratory decides on the real page's API.
+            # send() refuses every address outside it: on a site only a person can confirm.
+            step_, = plan["proposals"]
             callback = self.public+"/login/oauth2/code/ouf-ths"
             self.send(self.login(self.public+"/oauth2/authorization/ouf-ths", callback))
-            url = self.public+"/trusted-human/authorization/api/proposals/"+action["path"].split("=")[1]
+            ident = uuid(action["approvalPath"].split("proposal=")[1])
+            url = self.public+"/trusted-human/authorization/api/proposals/"+ident
             view = self.send(url, headers={"Accept":"application/json"}).json()
-            require(all(view["card"][k] == action[k] for k in ("revision","proposedHash")), "THS cambiata")
-            self.send(url+"/confirm", "POST", json={"expectedHash":action["proposedHash"]},
+            card = view["card"]
+            require(card["revision"] == action["revision"] and card["proposedHash"] == action["proposedHash"]
+                    and len(card["entries"]) == len(step_["arguments"]["entries"]), "THS cambiata")
+            self.send(url+"/confirm", "POST",
+                      json={"expectedHash":action["proposedHash"], "shownEntries":len(card["entries"])},
                       headers={"Origin":self.public, "If-Match":'"'+str(action["revision"])+'"',
                                view["csrfHeader"]:view["csrfToken"]})
         else:

@@ -944,31 +944,37 @@ def reader(root, out, role):
         revoke(out,role)
 
 
-def permissions(root, site, out, initial=False, check=False):
+def permissions(root, site, out, initial=False, check=False, prepare_after=None):
     from prova_iam import Lab
     from tools.site_profile import authorization_step as step
     lab = Lab(root, site)
     plan = load(out/"authorization.json")
     require(ontopia.file_hash(out/"authorization.json") == load(out/"d213.json")["access"]["files"]["authorization.json"],
             "Piano Authorization")
-    for _ in range(2*plan["confirmations"]+9):
+
+    def snapshot():
         with reader(root, out, "onboarding"):
-            db = json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
-                                "-f",HERE/"site_authorization.sql"))
-        iam = lab.iam_state(plan)
-        active = None
-        if db["active"] and not iam["bootstrap"]:
-            active = lab.send(lab.public+step.API+"/policies/active",
-                              headers=lab.bearer(["authorization.policy.admin"])).json()
-        action = step.next_action(plan, db, iam, active)
-        op = action["action"]
-        print("Authorization", op, flush=True)
-        if op == "ALIGNED" or initial and op in ("PROPOSE","HUMAN_THS"):
-            return
-        if check:
-            raise TimeoutError
-        lab.execute(action, plan)
-    raise TimeoutError
+            return json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
+                                  "-f",HERE/"site_authorization.sql"))
+
+    def request(action):
+        return step.administrative(action, lab.public, lab.bearer, lab.send)
+
+    with step.wait_budget(root/"authorization.wait"):
+        for _ in range(2*plan["confirmations"]+9):
+            action = step.advance(plan, snapshot, lab.iam_state(plan), request,
+                                  check=check or initial, prepare_after=prepare_after)
+            op = action["action"]
+            print("Authorization", op, flush=True)
+            if op == "ALIGNED" or initial and op in ("PREPARE", "HUMAN_THS", "CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
+                return
+            if check:
+                raise TimeoutError
+            if op in ("CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
+                print(json.dumps(action), flush=True)
+                raise TimeoutError
+            lab.execute(action, plan)
+        raise TimeoutError
 
 
 def live(root, cfg, out):
@@ -1101,6 +1107,7 @@ def main():
     parser.add_argument("step", choices=STEPS)
     parser.add_argument("--name", required=True)
     parser.add_argument("--input", type=Path)
+    parser.add_argument("--prepare-after", help="ID della scheda conclusa da sostituire")
     args = parser.parse_args()
     import fcntl
     root = lab_root(args.name)
@@ -1149,6 +1156,8 @@ def main():
                 gateway(root,site,cfg,out,label)
             with phase(10):
                 install(root,out,"onboarding")
+        elif args.step == "permessi":
+            out = root/"created"
             with phase(12):
                 permissions(root,site,out,initial=True)
             with phase(13):
@@ -1157,16 +1166,14 @@ def main():
                 for name in ("udp","ingestion"):
                     install(root,out,name)
             with phase(15):
+                permissions(root,site,out,prepare_after=args.prepare_after)
+            with phase(16):
                 start_m8(root,site,cfg,out,label)
             with phase(17):
                 final = live(root,cfg,out)
-            with phase(15):
+            with phase(16):
                 refresh(final)
                 install(root,final,"mcp")
-        elif args.step == "permessi":
-            refresh(root/"live")
-            with phase(16):
-                permissions(root,site,root/"live")
         elif args.step == "rinnova":
             rotate(root)
         elif args.step == "controlla":

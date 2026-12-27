@@ -235,16 +235,17 @@ def compile_policy(site, plan):
     grants = [service(row) for row in BASE]
     if "certificateSettings" in a:
         grants.append(service(("certificates", access.READ, None, None)))
-    # Needed before REPLACE_ROLES can be proposed via MCP. Admin authority itself is the protected binding.
+    # Preserve the initial grants. Admin authority comes from the protected binding.
     grants.extend(grant("d213-" + cap, cap, externalRoleRef=roles["amministratore"]) for cap in FIRST)
     plan["bundle"] = dict(bundleId=bundle_id, version=1, publishedAt=dates["validFrom"],
                           capabilities=[v["descriptor"] for v in plan["registrations"]], grants=grants)
     plan["bundleSha256"] = digest(plan["bundle"])
-    steps = plan["proposals"] = []
+    entries, grants = [], []
 
     def step(reason, members, **change):
         change["reason"] = reason
-        steps.append(dict(order=len(steps)+1, arguments=change, sha256=digest(change), members=members))
+        entries.append(change)
+        grants.extend(members)
 
     catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
     table = plan["table"] = []
@@ -283,7 +284,10 @@ def compile_policy(site, plan):
         step(reason, members, operation="UPSERT", grantId=name, grant=dict(members[0], grantId=name))
     for row in STABLE[3:]:
         stable(row)
-    plan["confirmations"] = len(steps)
+    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV.", entries=entries)
+    plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
+    plan["confirmations"] = 1
+    plan["publicOrigin"] = access.origins(site)["public"]
 
 
 def finish(site, ctx, staging, plan):
@@ -342,10 +346,10 @@ def check_exchange(exchange, scopes, descriptors):
 
 def check_routes(plan, routes):
     actual = [(r["clientId"], r["scope"]) for r in routes]
-    execution, = [s for s in plan["proposals"] if s["arguments"].get("grantId") == "csv-execution-v2"]
+    card, = plan["proposals"]
     callers = {plan["clients"][k] for k in OUTBOUND}
-    expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in execution["members"]
-                if g["servicePrincipalId"] in callers]
+    expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in card["members"]
+                if g["grantId"].startswith("csv-execution-v2:") and g["servicePrincipalId"] in callers]
     require(len(actual) == len(set(actual)) and sorted(actual) == sorted(expected), "Rotte e permessi CSV discordanti")
     for r in routes:
         require(r["tenant"] == plan["tenant"] and r["sourceId"] == "$CSV"

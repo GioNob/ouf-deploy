@@ -81,10 +81,10 @@ jobs:
         timeout-minutes: 18
         run: bash "$STEP" distinta
       - name: accendi
-        timeout-minutes: 45
+        timeout-minutes: 25
         run: bash "$STEP" accendi
       - name: permessi
-        timeout-minutes: 12
+        timeout-minutes: 45
         run: bash "$STEP" permessi
       - name: rinnova
         timeout-minutes: 20
