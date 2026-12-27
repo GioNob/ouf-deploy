@@ -1,12 +1,14 @@
 """Unprivileged transport of the reviewed module CI ZIP. Python standard library only: no gh CLI on the host."""
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import sys
 from urllib.parse import urlsplit
 import time
 from .contract import SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, package, require, valid_repository, validate_ci
@@ -43,6 +45,8 @@ def github(path, output=None):
     try:
         conn.request("GET", "/" + path, headers=headers)
         response = conn.getresponse()
+        if response.status in (408, 429, 500, 502, 503, 504):
+            raise ConnectionError
         if output is None:
             require(response.status == 200, "TRANSPORT_GITHUB_API")
             raw = response.read(API_LIMIT + 1)
@@ -61,6 +65,8 @@ def github(path, output=None):
         conn.request("GET", location.path + ("?" + location.query if location.query else ""),
                      headers={"User-Agent": "ouf-module-release-transport"})
         response = conn.getresponse()
+        if response.status in (408, 429, 500, 502, 503, 504):
+            raise ConnectionError
         require(response.status == 200, "TRANSPORT_DOWNLOAD")
         deadline = time.monotonic() + 360
         while chunk := response.read1(CHUNK):
@@ -83,6 +89,39 @@ def select(ci, run_id, artifact_id, api, *, artifact_prefix=None):
                            artifact_prefix=artifact_prefix)
 
 
+def publish_zip(path, inbox, pin):
+    final = inbox / (pin + ".zip")
+    try:
+        os.link(path, final)
+    except FileExistsError:
+        require(not final.is_symlink() and final.is_file(), "EXISTING_TRANSPORT_CHANGED")
+        with final.open("rb") as existing:
+            require(checksum(existing) == pin, "EXISTING_TRANSPORT_CHANGED")
+
+
+def mcp_evidence(row, facts, staging, inbox):
+    from tools.site_profile.d213 import evidence_sql
+    ci = row["ci"]
+    run = ci["runId"]
+    prefix = "repos/" + ci["repository"]
+    page = github(f"{prefix}/actions/runs/{run}/artifacts")
+    candidates = [item["id"] for item in page["artifacts"] if item["name"] == f"mcp-release-evidence-{run}"]
+    require(page["total_count"] == len(page["artifacts"]) and len(candidates) == 1, "MCP_EVIDENCE_AMBIGUOUS")
+    artifact = candidates[0]
+    selected = select(ci, run, artifact, github, artifact_prefix="mcp-release-evidence")
+    pin = row["evidenceSha256"]
+    require(selected["runAttempt"] == ci["runAttempt"] and selected["zipSha256"] == pin
+            and re.fullmatch("[0-9a-f]{64}", pin), "MCP_EVIDENCE_CHANGED")
+    path = staging / (pin + ".zip")
+    with path.open("xb") as out:
+        github(f"{prefix}/actions/artifacts/{artifact}/zip", out)
+        out.flush()
+        os.fsync(out.fileno())
+    rows = evidence_sql(row, facts, staging, staging)
+    publish_zip(path, inbox, pin)
+    return dict(evidenceSha256=pin, evidenceArtifactId=artifact, sqlCount=len(rows))
+
+
 def transport(profile, run_id, artifact_id, inbox):
     module = profile.get("module")
     spec = profile["ci"]
@@ -91,7 +130,8 @@ def transport(profile, run_id, artifact_id, inbox):
     if module in PUBLISHER_RECEIPT_MODULES:
         validate_transport_publisher(profile)
     ci = select(spec, run_id, artifact_id, github)
-    pinned = module in PINNED_MODULES or (spec.get("manifestSchema") == SEMANTIC_SCHEMA and "sourceBranch" in spec)
+    pinned = (profile.get("strategy") == "D-213" or (module == "mcp" and "evidenceSha256" in profile)
+              or module in PINNED_MODULES or (spec.get("manifestSchema") == SEMANTIC_SCHEMA and "sourceBranch" in spec))
     if pinned:
         validate_ci(profile["ci"])
         require(all(ci[k] == profile["ci"][k] for k in ("runId", "runAttempt", "artifactId", "zipSha256")),
@@ -106,12 +146,9 @@ def transport(profile, run_id, artifact_id, inbox):
             os.fsync(out.fileno())
         receipt = package({"ci": ci, "inbox": tmp}, transport=not pinned, migrations_field=profile.get("migrationsField"))
         verify_tested_tree(ci, receipt, lambda path: github(prefix + path))
-        final = inbox / path.name
-        try:
-            os.link(path, final)
-        except FileExistsError:
-            with final.open("rb") as existing:
-                require(checksum(existing) == ci["zipSha256"], "EXISTING_TRANSPORT_CHANGED")
+        if module == "mcp" and "evidenceSha256" in profile:
+            receipt.update(mcp_evidence(profile, receipt, Path(tmp), inbox))
+        publish_zip(path, inbox, ci["zipSha256"])
     fields = ("repository", "sourceCommit", "sourceTree", "runId", "runAttempt", "artifactId", "zipSha256")
     if module in PUBLISHER_RECEIPT_MODULES or ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("workflow", "pullRequest")
@@ -120,8 +157,29 @@ def transport(profile, run_id, artifact_id, inbox):
     return {k: ci[k] for k in fields} | receipt
 
 
+def site_transport(site, inbox):
+    from tools.site_profile.d213 import MODULES
+    require(set(site["modules"]) == set(MODULES), "TRANSPORT_MODULES")
+    receipts = {}
+    for module in MODULES:
+        row = site["modules"][module]
+        ci = row["ci"]
+        validate_ci(ci)
+        spec = dict(module=module, ci=ci, strategy="D-213")
+        if module == "mcp":
+            require(ci["publisherFormat"] == "acquisition-mcp", "TRANSPORT_MCP_PUBLISHER")
+            spec["evidenceSha256"] = row["evidenceSha256"]
+        if module == "semantic":
+            spec["migrationsField"] = "flywayMigrations"
+        result = transport(spec, ci["runId"], ci["artifactId"], inbox)
+        receipts[module] = {k: result[k] for k in ("runId", "runAttempt", "artifactId", "zipSha256",
+                             "evidenceSha256", "evidenceArtifactId", "sqlCount") if k in result}
+    return receipts
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--profile-sha256")
     parser.add_argument("--module", choices=PINNED_MODULES, metavar=LEGACY_MODULE_METAVAR)
     parser.add_argument("profile", type=Path)
     parser.add_argument("run_id", type=int)
@@ -129,10 +187,30 @@ def main(argv=None):
     parser.add_argument("inbox", type=Path)
     args = parser.parse_args(argv)
     try:
-        profile = admitted_profile(json.loads(args.profile.read_text(encoding="utf-8")))
-        require(args.module is None or profile.get("module") == args.module, "MODULE_PROFILE_MISMATCH")
-        print(json.dumps(transport(profile, args.run_id,
-                                   args.artifact_id, args.inbox), sort_keys=True))
+        raw = args.profile.read_bytes()
+        if args.profile_sha256 is not None:
+            require(hashlib.sha256(raw).hexdigest() == args.profile_sha256, "TRANSPORT_PROFILE_CHANGED")
+        profile = json.loads(raw)
+        batch = "modules" in profile and "mcp" in profile["modules"]
+        if batch:
+            require(args.run_id == args.artifact_id == 0 and args.module is None and args.profile_sha256,
+                    "TRANSPORT_SITE_INPUTS")
+        else:
+            profile = admitted_profile(profile)
+            require(args.module is None or profile.get("module") == args.module, "MODULE_PROFILE_MISMATCH")
+        for delay in (5, 10, 0):
+            try:
+                result = (site_transport(profile, args.inbox) if batch
+                          else transport(profile, args.run_id, args.artifact_id, args.inbox))
+            except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+                if not delay:
+                    if args.profile_sha256:
+                        print("RETRY MCP", args.profile_sha256, "Re-run failed jobs", file=sys.stderr)
+                    raise SystemExit(75) from None
+                time.sleep(delay)
+            else:
+                print(json.dumps(result, sort_keys=True))
+                return
     except Exception as error:
         raise SystemExit(str(error) if isinstance(error, Held) else "TRANSPORT_IO_OR_INPUT_ERROR") from None
 

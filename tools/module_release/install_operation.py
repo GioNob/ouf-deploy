@@ -145,6 +145,9 @@ def plan(p, runtime=None, *, resume=None):
                 require(snapshot(doc) == read(root, "receipt.json")["frameSha256"], "INSTALL_RECEIPT_DRIFT")
         return {"status": "PLANNED", "planSha256": stamp, "plan": body}
     except Exception as exc:
+        from .generation import transient
+        if "generation" in p and transient(exc):
+            return {"status": "RETRY", "reason": reason(exc)}
         return {"status": "HELD", "reason": reason(exc)}
 
 
@@ -549,6 +552,9 @@ def rollback(p, stamp, runtime=None):
         req = approved_create(p, root, body, defaults)
         return isolate(p, rt, root, body, req, defaults, cid)
     except Exception as exc:
+        from .generation import transient
+        if "generation" in p and transient(exc):
+            return {"status": "RETRY", "reason": reason(exc)}
         return {"status": "HELD", "reason": reason(exc)}
 
 
@@ -716,6 +722,9 @@ def apply_install(p, stamp, runtime):
                 return _rollback(p, stamp, rt)
         return _apply(p, stamp, rt)
     except Exception as exc:
+        from .generation import transient
+        if "generation" in p and transient(exc):
+            return {"status": "RETRY", "reason": reason(exc)}
         return {"status": "HELD", "reason": reason(exc)}
 
 

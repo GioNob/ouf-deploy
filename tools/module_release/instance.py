@@ -77,6 +77,8 @@ ROLLBACK;"""
     result = subprocess.run(local(p, cid) + ["-d", "postgres"], input=query,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
     value = result.stdout.decode().strip()
+    if result.returncode == 2:
+        raise ConnectionError
     require(not result.returncode and matches(r"[1-9][0-9]*", value), "POSTGRES_17_IDENTITY_REQUIRED")
     return value
 
@@ -149,7 +151,11 @@ def plan(profile, runtime=None):
                 and rt.api("GET", "/volumes/" + body["volume"], missing=True) is None, "INSTANCE_NAME_OCCUPIED")
         dns(rt, body)
         return dict(status="PLANNED", planSha256=digest(body), plan=body)
+    except (OSError, subprocess.TimeoutExpired):
+        return dict(status="RETRY", reason="POSTGRES_UNAVAILABLE")
     except Exception as exc:
+        if reason(exc) == "ENGINE_REQUEST_FAILED":
+            return dict(status="RETRY", reason=reason(exc))
         return dict(status="HELD", reason=reason(exc))
 
 
@@ -262,9 +268,11 @@ def apply(profile, stamp, runtime=None):
         receipt = dict(body, status="READY", planSha256=stamp, postgresCid=cid, system=init["system"])
         confirm(root, "receipt.json", receipt)
         return receipt
-    except TimeoutError:
+    except (OSError, subprocess.TimeoutExpired):
         return dict(status="RETRY", reason="POSTGRES_NOT_HEALTHY")
     except Exception as exc:
+        if reason(exc) in ("POSTGRES_EXITED_REAPPLY_OR_ABANDON", "START_UNCONFIRMED", "ENGINE_REQUEST_FAILED"):
+            return dict(status="RETRY", reason=reason(exc))
         return dict(status="HELD", reason=reason(exc))
 
 

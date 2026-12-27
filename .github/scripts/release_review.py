@@ -9,6 +9,11 @@ import time
 
 def module_call(req, *, semantic=False):
     phases = ("plan", "apply", "migrate", "sign", "proof") if semantic else ("apply", "migrate", "rollback")
+    databases = req.get("operation") == "d213-databases"
+    if databases:
+        phases = ("plan", "apply", "bootstrap")
+    elif req.get("operation") == "module-install":
+        phases += ("plan",)
     wire = json.dumps({"request": req, "token": os.environ.pop("REVIEW_TOKEN")}).encode()
     for attempt in range(3):
         out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
@@ -28,9 +33,11 @@ def module_call(req, *, semantic=False):
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", reason):
             reason = "TEMPORARY_FAILURE"
         action = "da riprendere" if attempt == 2 else "in attesa"
-        module = "semantic" if semantic else req["module"]
+        module = "semantic" if semantic else "postgres" if databases else req["module"]
         message = f"RETRY {reason} - {module} {phase} {stamp} - {action} sullo stesso giornale"
-        if attempt == 2 and not semantic:
+        if attempt == 2 and (semantic or databases or result.get("sameRun") is True):
+            message += " (Actions: Re-run failed jobs)"
+        elif attempt == 2:
             if phase == "rollback":
                 message += f" (return_plan={stamp})"
             elif req["operation"] == "module-install":

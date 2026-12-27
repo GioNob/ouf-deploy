@@ -397,7 +397,55 @@ public class Start {
         self.assertEqual(set(directories), {*JAVA, "mcp"})
         self.round_trip(directories)
 
-    def round_trip(self, directories=None):
+    def test_executor_databases(self):
+        self.round_trip(executor=True)
+
+    def executor_databases(self, root, profile, proposal):
+        from ipaddress import IPv4Network
+        from test_privileged_executor import Review, mandate, store
+        import d213 as executor
+        # The external review API and root custody on the temporary test directory
+        # are simulated. The executor, engine, DDL and OID readbacks are real.
+        f = Review()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.run["path"] = ".github/workflows/d213-databases.yml"
+        stamp = proposal["planSha256"]
+        network = IPv4Network(profile["subnet"])
+        db = {m: dict(module=m, database="fresh_"+m, role=m+"_writer", source=None,
+                      journal=str(root), instanceSha256=stamp, ip=str(network[i]))
+              for i, m in enumerate(executor.MODULES, 5)}
+        batch = dict(strategy="D-213", status="DRAFT", instance=profile, instancePlan=proposal["plan"],
+                     databases=db, receipts={}, instanceReceipt=None)
+        path = root / "batch.json"
+        path.write_bytes(mandate.canonical(batch))
+        f.cfg["d213"] = dict(path=str(path), sha256=mandate.digest(batch))
+        req = dict(operation="d213-databases", run="123", attempt="1", commit=f.cfg["commit"])
+        parent = mandate.intent(req)
+        with patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)):
+            for phase, expected in (("plan", "PLANNED"), ("apply", "READY"), ("bootstrap", "CREATED")):
+                req.update(phase=phase, digest=parent)
+                if phase == "bootstrap":
+                    f.reviews.append(f.reviews[0])
+                for _ in range(10):
+                    result = executor.execute(f.cfg, f.state, req, f.invoke(req))
+                    if result["status"] != "RETRY":
+                        break
+                    time.sleep(2)
+                self.assertEqual(result["status"], expected)
+                parent = result["digest"]
+            records = store.read(f.state / "123/bootstrap.result")
+            self.assertEqual(mandate.digest(records), parent)
+            self.assertEqual(store.read(f.state / "123/approvals"), ["apply", "bootstrap"])
+            peer = records["instanceReceipt"]
+            self.assertNotEqual(peer["system"], peer["sourceSystem"])
+            for module, p in db.items():
+                receipt = records["bootstrapReceipts"][module]
+                self.assertEqual(receipt, bootstrap.apply(p, receipt["planSha256"]))
+                self.assertEqual(receipt["postgresCid"], peer["postgresCid"])
+            self.assertEqual(instance.system_id(profile, profile["sourceCid"]), peer["sourceSystem"])
+
+    def round_trip(self, directories=None, *, executor=False):
         try:
             docker("info", "--format", "{{.ServerVersion}}")
         except subprocess.CalledProcessError:
@@ -446,7 +494,8 @@ public class Start {
             return f'  if [ ! -e {marker} ]; then touch {marker}; exit {code}; fi\n'
         init = instance.INIT.replace("  gosu postgres sh", crash_once("before") + "  gosu postgres sh")
         init = init.replace("  printf", crash_once("after") + "  printf", 1)
-        self.enterContext(patch.object(instance, "INIT", init))
+        if not executor:
+            self.enterContext(patch.object(instance, "INIT", init))
         proposal = instance.plan(profile)
         self.assertEqual(proposal["status"], "PLANNED", proposal)
         stamp = proposal["planSha256"]
@@ -462,6 +511,8 @@ public class Start {
                     docker("volume", "rm", volume)
 
         self.addCleanup(cleanup_peer)
+        if executor:
+            return self.executor_databases(root, profile, proposal)
         self.crash_before_proof(instance.apply, profile, stamp, "volume.json")
         self.crash_before_proof(instance.apply, profile, stamp, "created.json")
         cid = docker("inspect", "--format", "{{.Id}}", target)

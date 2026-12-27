@@ -87,14 +87,20 @@ class Routing(unittest.TestCase):
         self.assertEqual(WORKFLOW["concurrency"], {"group": "ouf-vps-privileged-operations",
                                                   "cancel-in-progress": False})
         self.assertEqual(JOBS["intent"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(JOBS["apply"]["needs"], ["intent", "plan"])
+        self.assertEqual(JOBS["apply"]["needs"], ["intent", "plan", "review_apply"])
         self.assertEqual(JOBS["plan"]["if"], "inputs.return_plan == ''")
         self.assertEqual(JOBS["rollback"]["if"], "inputs.return_plan != ''")
         for phase in ("plan", "apply", "rollback"):
             job = JOBS[phase]
-            if phase != "apply":
+            self.assertNotIn("environment", job)
+            if phase == "plan":
                 self.assertEqual(job["needs"], "intent")
-            self.assertEqual(job.get("environment"), None if phase == "plan" else "ouf-vps-privileged")
+            else:
+                review = JOBS["review_" + phase]
+                self.assertIn("review_" + phase, job["needs"])
+                self.assertEqual(review["environment"], "ouf-vps-privileged")
+                self.assertEqual(review["name"], "review " + job["name"])
+                self.assertEqual(review["permissions"], {})
             self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "deployments": "read"})
             self.assertEqual(job["runs-on"], ["self-hosted", "Linux", "X64", "${{ needs.intent.outputs.label }}"])
             self.assertNotIn("ROUTES", str(job))

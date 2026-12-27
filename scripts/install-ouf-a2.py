@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
+LIB += ("d213", "apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
@@ -130,7 +130,7 @@ def inspect(profile, *, initial=False):
                     "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                     "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
         optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
-                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
+                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "d213", "d213Gateway", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
         check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
               and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
         check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
@@ -276,6 +276,14 @@ def inspect(profile, *, initial=False):
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    if "d213Gateway" in cfg:
+        projection = cfg["d213Gateway"]
+        check("gateway" in cfg and set(projection) == {"sourceSha256", "zipSha256", "path", "sha256"}
+              and all(re.fullmatch("[0-9a-f]{64}", projection[k]) for k in ("sourceSha256", "zipSha256", "sha256")),
+              "D213_GATEWAY_BINDING")
+        book_file({k: projection[k] for k in ("path", "sha256")}, "D213_GATEWAY")
+    if "d213" in cfg:
+        book_file(cfg["d213"], "D213_BINDING")
     check("sourceApiQuota" not in cfg or (isinstance(quota := cfg["sourceApiQuota"], dict) and quota.keys() == {*QUOTA_DB_FIELDS.values(), "adapterRole"}
           and contract.valid_semantic_database({key: quota[field] for key, field in QUOTA_DB_FIELDS.items()})
           and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")

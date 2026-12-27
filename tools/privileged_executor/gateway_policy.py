@@ -57,6 +57,10 @@ def valid_request(req, common):
     number = r"[1-9][0-9]{0,19}"
     if req.get("phase") == "return":
         return set(req) == common | {"operation", "releaseRun"} and match(number, req["releaseRun"])
+    if "opening" in req:
+        if req["opening"] != "chatbot":
+            return False
+        common = common | {"opening"}
     return (set(req) == common | {"operation", "sourceRun", "artifact", "sourcePr", "sourceCommit"}
             and req["phase"] in ("plan", "apply") and match(r"[0-9a-f]{40}", req["sourceCommit"])
             and all(match(number, req[key]) for key in ("sourceRun", "sourcePr", "artifact")))

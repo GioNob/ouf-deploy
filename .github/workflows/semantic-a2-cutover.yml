@@ -103,7 +103,7 @@ jobs:
           /usr/bin/python3 -I - <<'PY'
           import json, os, re, runpy
           e = os.environ
-          req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
+          req = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"],
                      direction=e["DIRECTION"], queue=e["QUEUE"], phase=e["PHASE"], digest=e["DIGEST"])
           if e["RELEASE"] == "next":
               req["release"] = "next"
@@ -131,11 +131,19 @@ jobs:
               print("migration=" + str(migration).lower(), file=f)
           PY
 
+  review_apply:
+    name: review apply ${{ needs.plan.outputs.digest }}
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
   apply:
     name: apply ${{ needs.plan.outputs.digest }}
-    needs: plan
+    needs: [plan, review_apply]
     runs-on: *vps
-    environment: ouf-vps-privileged
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 40
     env:
@@ -150,12 +158,21 @@ jobs:
       - *client
       - *invoke
 
-  migrate:
-    name: migrate ${{ needs.apply.outputs.digest }}
+  review_migrate:
+    name: review migrate ${{ needs.apply.outputs.digest }}
     needs: apply
     if: (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.outputs.migration == 'true'
-    runs-on: *vps
+    runs-on: ubuntu-latest
+    permissions: {}
     environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  migrate:
+    name: migrate ${{ needs.apply.outputs.digest }}
+    needs: [apply, review_migrate]
+    if: (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.outputs.migration == 'true'
+    runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 10
     env:
@@ -168,15 +185,27 @@ jobs:
       - *client
       - *invoke
 
-  sign:
-    name: sign ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
+  review_sign:
+    name: review sign ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
     needs: [apply, migrate]
     if: >-
       ${{ !cancelled() && (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.result == 'success' &&
       ((needs.apply.outputs.migration == 'false' && needs.migrate.result == 'skipped') ||
        (needs.apply.outputs.migration == 'true' && needs.migrate.result == 'success')) }}
-    runs-on: *vps
+    runs-on: ubuntu-latest
+    permissions: {}
     environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  sign:
+    name: sign ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
+    needs: [apply, migrate, review_sign]
+    if: >-
+      ${{ !cancelled() && needs.review_sign.result == 'success' && (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.result == 'success' &&
+      ((needs.apply.outputs.migration == 'false' && needs.migrate.result == 'skipped') ||
+       (needs.apply.outputs.migration == 'true' && needs.migrate.result == 'success')) }}
+    runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 75
     env:
@@ -189,12 +218,21 @@ jobs:
       - *client
       - *invoke
 
-  proof:
+  review_proof:
     if: ${{ !cancelled() && needs.sign.result == 'success' && inputs.worker_proof && inputs.direction == 'forward' }}
-    name: proof ${{ needs.sign.outputs.digest }}
+    name: review proof ${{ needs.sign.outputs.digest }}
     needs: sign
-    runs-on: *vps
+    runs-on: ubuntu-latest
+    permissions: {}
     environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  proof:
+    if: ${{ !cancelled() && needs.review_proof.result == 'success' && needs.sign.result == 'success' && inputs.worker_proof && inputs.direction == 'forward' }}
+    name: proof ${{ needs.sign.outputs.digest }}
+    needs: [sign, review_proof]
+    runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 75
     env:

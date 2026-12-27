@@ -546,6 +546,66 @@ class Phases(unittest.TestCase):
         self.assertFalse((self.root / "gateway-head").exists())
         self.assertEqual(self.admin.writes, [])
 
+    def test_d213_open_and_close(self):
+        values = {"gateway.publicApiHost": "public", "gateway.sourceApi.internalHost": "private",
+                  "gateway.rowModel.exchangeHost": "exchange"}
+        rows = [row("routes", str(i), dict(host=host, uri=uri)) for i, (host, uri) in enumerate(
+            [("private", "/internal"), ("public", "/mcp"), ("public", "/trusted-human/test"),
+             ("public", "/data/*"), ("unknown", "/mcp")])]
+        for opening, expected in ((False, [1, 0, 0, 0, 0]), (True, [1, 1, 1, 0, 0])):
+            projected = dict(resources=deepcopy(rows))
+            operation.chatbot_routes(projected, values, opening)
+            self.assertEqual([r["body"].get("status", 1) for r in projected["resources"]], expected)
+        with self.assertRaises(mandate.Held):
+            operation.opening_proof(self.root, self.cfg, None)
+        with self.assertRaises(mandate.Held):
+            req = dict(REQ, opening="chatbot")
+            self.phase(dict(req, digest=mandate.intent(req)))
+        self.assertFalse(self.admin.writes)
+
+    def test_d213_open_requires_current_proofs(self):
+        digest = mandate.digest
+        parent = dict(projectionSha256="a" * 64)
+        self.cfg["d213Gateway"] = dict(sha256=parent["projectionSha256"])
+        head = dict(status="APPLIED", run="80", digest=operation.GatewayRelease.return_stamp(parent))
+        (self.root / "80").mkdir()
+        store.save(self.root / "80" / "gateway.snapshot", parent)
+        stage = self.root / "81"
+        stage.mkdir()
+        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED")
+        archive = dict(result=digest(result))
+        store.save(self.root / "completed-forward", dict(run="81", archive=digest(archive)))
+        store.save(stage / "closed-forward", archive)
+        store.save(stage / "result", result)
+        store.save(stage / "plan", dict(profileSha256=digest(self.cfg), semanticGeneration={}))
+        store.save(stage / "approvals", ["apply", "migrate", "sign", "proof"])
+        store.save(stage / "proof.review", dict(request=dict(digest=digest(result))))
+        with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+            operation.opening_proof(self.root, self.cfg, head)
+        store.save(stage / "worker-proof", dict(state="SUCCEEDED"))
+        with patch("module_operation.installed_worker", return_value="b" * 64) as worker:
+            self.assertEqual(operation.opening_proof(self.root, self.cfg, head)["maintenance"], "b" * 64)
+            store.save(stage / "result", dict(result, worker="off"), replace=True)
+            with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+                operation.opening_proof(self.root, self.cfg, head)
+            worker.assert_called_once_with(self.root, self.cfg)
+        self.assertFalse(self.admin.writes)
+
+    def test_d213_projection_bound_before_write(self):
+        ci, verified = self.package.return_value
+        self.cfg["gateway"]["values"].update({"gateway.sourceApi.internalHost": "private",
+            "gateway.rowModel.exchangeHost": "exchange", "gateway.publicApiHost": "public"})
+        path = self.root / "gateway.json"
+        path.write_bytes(mandate.canonical(verified))
+        self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(verified),
+                                       sourceSha256=mandate.digest(verified), zipSha256=ci["zipSha256"])
+        with patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)):
+            apply = self.plan()
+            path.write_bytes(b"{}")
+            with self.assertRaises(mandate.Held):
+                self.phase(apply)
+            self.assertFalse(self.admin.writes)
+
     def test_plan_blocks_route_conflict_on_create(self):
         self.select([row("routes", "new", {"uri": "/same", "methods": ["GET"]})], declarations=[])
         self.admin.data["routes", "foreign"] = {"uri": "/same", "methods": ["GET"], "desc": SECRET}
