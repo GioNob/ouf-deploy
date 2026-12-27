@@ -85,6 +85,44 @@ class Crash(BaseException):
 
 
 class Interruptions(unittest.TestCase):
+    def test_pending_scope_cannot_wait_on_a_different_head(self):
+        with patch.object(r3, "run"), patch.object(r3, "PENDING", Mock()), patch.object(
+                r3, "read_json", return_value={"scope": {"version": 41}}):
+            with self.assertRaisesRegex(r3.Held, "R3_PENDING_SCOPE"):
+                r3.cutover({}, "stage", 45, self.now)
+
+    def test_book_collision_is_transient_but_head_refusal_is_final(self):
+        class Denied(Exception):
+            pass
+        owner = object.__new__(r3.Owner)
+        owner.cfg, owner.version = {}, 45
+        owner.books = Mock(Held=Denied, RENEWAL_OBSERVATION_REASONS={"C_R3_G3_PUBLICATION_CHANGED"})
+        owner.books.observation_seconds.return_value = 30
+        book = Mock()
+        book.call.side_effect = [Denied("C_R3_G3_PUBLICATION_CHANGED"), Denied("R3_HEAD_DRIFT")]
+        with patch.object(owner, "book", return_value=book):
+            with self.assertRaises(BlockingIOError):
+                owner.idle()
+            with self.assertRaises(Denied):
+                owner.idle()
+
+    def test_tls_exit(self):
+        import subprocess
+        held = r3.Held
+        for error in (TimeoutError(), BlockingIOError(), subprocess.TimeoutExpired([], 2),
+                      held("RENEWAL_BUSY"), held("R3_RENEWAL_PENDING"), held("TLS_CONNECTION_REFUSED"),
+                      held("JVM_CONFIG_EXIT_1"), held("JSSE_HANDSHAKE_TIMEOUT")):
+            with patch.object(r3, "notify") as notify:
+                self.assertEqual(r3.failure(error), 75)
+                self.assertEqual(notify.call_args.args[0], "RETRY")
+        for error in (ValueError("private"), PermissionError(), held("R3_HEAD_DRIFT"), held("R3_POLICY_DRIFT"),
+                      held("R3_SIGNED_OBSERVER_REQUIRED"), held("R3_CA_DRIFT"), held("R3_TLS_SCOPE"),
+                      held("R3_CLIENT_PROFILE"), held("R3_ISSUER_CUSTODY"), held("R3_PAIR_CHANGED")):
+            with patch.object(r3, "notify") as notify:
+                self.assertEqual(r3.failure(error), 2)
+                self.assertEqual(notify.call_args.args[0], "REFUSED")
+                self.assertNotIn("private", str(notify.call_args))
+
     def setUp(self):
         self.now = datetime(2026, 12, 27, tzinfo=timezone.utc)
         self.old = [b"a", b"b", b"c"]
@@ -136,6 +174,24 @@ class Interruptions(unittest.TestCase):
         self.assertEqual(self.resume(), "RITORNO")
         self.assertEqual(self.resume(), "RITORNO")
         self.assertEqual(self.owner.verify.call_count, 3)
+
+    def test_return_preserves_failure_across_every_checkpoint(self):
+        for error, family in ((TimeoutError(), "RETRY"), (r3.Held("R3_PAIR_CHANGED"), "REFUSED")):
+            for phase in ("verify", "return", "verify-return", "returned"):
+                with self.subTest(family=family, phase=phase):
+                    self.saved.clear()
+                    self.live = self.old.copy()
+                    self.owner.verify.side_effect = [error, None]
+                    save = r3.atomic_json
+                    def interrupt(path, data, mode):
+                        save(path, data, mode)
+                        if path == r3.PENDING and data["phase"] == phase:
+                            raise Crash
+                    with patch.object(r3, "atomic_json", interrupt), self.assertRaises(Crash):
+                        self.resume()
+                    self.assertEqual(self.resume(), "RITORNO")
+                    self.assertEqual(self.saved[r3.PENDING]["failure"], family)
+                    self.assertEqual(self.live, self.old)
 
     def test_provider_and_clock_wait(self):
         self.owner.close.side_effect = [OSError(), None]

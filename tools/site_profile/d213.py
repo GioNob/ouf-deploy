@@ -1,10 +1,12 @@
 """Distinta privata D-213. Nessuna risoluzione di credenziali o chiamata al runtime."""
 import argparse
+import copy
 import hashlib
 import io
 import ipaddress
 import json
 import os
+import subprocess
 from pathlib import Path, PurePosixPath
 import sys
 import tarfile
@@ -447,7 +449,7 @@ def admit(p, defaults, network_id):
         flyway.datasource(dict(p["migration"]["flyway"], generationPeer=True), request, predecessor=False)
 
 
-def build(site, folder, staging, authorization_sources=None):
+def build(site, folder, staging, authorization_sources=None, *, previous=None):
     inputs(site, folder)
     original_access = site.get("access")
     permissions = None
@@ -479,7 +481,7 @@ def build(site, folder, staging, authorization_sources=None):
     ctx = None
     if "access" in site:
         from . import access
-        ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()})
+        ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()}, previous)
         if permissions:
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)
@@ -522,19 +524,41 @@ def build(site, folder, staging, authorization_sources=None):
                 inventories=inventories)
 
 
+def next_tls(site, folder, candidates):
+    from .renew import candidate_pin
+    result = copy.deepcopy(site)
+    access = result["access"]
+    pins = access["pins"]
+    for role, path, expected in candidates:
+        require(role in pins and pins[role] == site["access"]["pins"][role]
+                and pins[role] == access["certificates"][role]["sha256"]
+                and expected not in site["access"]["pins"].values() and matches(SHA, expected),
+                "TLS rotation scope")
+        require(candidate_pin(site, folder, role, Path(path)) == expected, "TLS issuance digest")
+        pins[role] = access["certificates"][role]["sha256"] = expected
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--require-access", action="store_true")
     parser.add_argument("--authorization-sources", nargs=3, type=Path, metavar=("ONBOARDING", "MCP", "GATEWAY"))
+    parser.add_argument("--next-tls", nargs=3, action="append", metavar=("ROLE", "PEM", "DER_SHA256"))
     args = parser.parse_args(argv)
     try:
         site = load(args.distinta)
         require(not args.require_access or "access" in site, "Manca access per CSV")
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
-            batch = build(site, args.distinta.parent, staging, args.authorization_sources)
+            previous = None
+            if args.next_tls:
+                with tempfile.TemporaryDirectory(dir=args.output.parent) as baseline:
+                    build(site, args.distinta.parent, Path(baseline), args.authorization_sources)
+                    previous = dict(pins=site["access"]["pins"], gateway=load(Path(baseline) / "gateway.json"))
+                site = next_tls(site, args.distinta.parent, args.next_tls)
+            batch = build(site, args.distinta.parent, staging, args.authorization_sources, previous=previous)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
@@ -567,7 +591,7 @@ def main(argv=None):
         return 0
     except FileNotFoundError:
         message = "Manca file della distinta o cartella di uscita — gestore"
-    except (TimeoutError, generation.Retry):
+    except (TimeoutError, subprocess.TimeoutExpired, generation.Retry):
         print("Attesa della verifica. Riprendere con le stesse approvazioni.", file=sys.stderr)
         return 75
     except OSError:

@@ -133,13 +133,25 @@ def transport(site, bundle):
     return projected
 
 
-def gateway(site, folder, staging, urls, data):
+def gateway(site, folder, staging, urls, data, previous=None):
     a = site["access"]
-    before = verified(folder, a["previousGateway"], {})
+    if previous is None:
+        before = verified(folder, a["previousGateway"], {})
+    else:
+        before = previous["gateway"]
     materialized = verified(folder, a["gateway"], gateway_values(site, urls, data))
     _write(staging / "gateway-materialized.json", materialized)
     after = transport(site, materialized)
-    require(before != after, "Gateway generation unchanged")
+    if previous is None:
+        require(before != after, "Gateway generation unchanged")
+    else:
+        for role in (*CSV, "semantic", "mcp"):
+            pin = a["pins"][role]
+            if previous["pins"][role] != pin:
+                label = "ouf-" + role + "-cert"
+                for bundle, expected in ((before, previous["pins"][role]), (after, pin)):
+                    require({r["body"]["labels"][label] for r in bundle["resources"]
+                             if label in r["body"].get("labels", {})} == {expected}, "Gateway TLS binding")
 
     def keyed(bundle):
         return {(r["kind"], r["id"]): r["body"] for r in bundle["resources"]}
@@ -147,7 +159,7 @@ def gateway(site, folder, staging, urls, data):
     old, new = keyed(before), keyed(after)
     inverse = [dict(kind=k[0], id=k[1], expected=new.get(k), restore=old.get(k))
                for k in sorted(old.keys() | new.keys(), reverse=True) if old.get(k) != new.get(k)]
-    require(inverse, "Gateway unchanged")
+    require(inverse or previous is not None, "Gateway unchanged")
     _write(staging / "gateway-inverse.json", inverse)
     # Keep retired resources and the entire previous projection for the inverse operation.
     _write(staging / "gateway-return.json", before)
@@ -319,7 +331,7 @@ def spaces(site, uids):
     return mounts, env
 
 
-def prepare(site, folder, staging, uids):
+def prepare(site, folder, staging, uids, previous=None):
     a = site["access"]
     fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
            "statePort installationId timeoutSeconds catalogHash openData control gateway previousGateway "
@@ -361,7 +373,7 @@ def prepare(site, folder, staging, uids):
     matrix = load(exchange_path)
     require(contract.digest(matrix) == a["exchangeSha256"], "Exchange contract")
     exchange = matrix["routes"]
-    resources = gateway(site, folder, staging, urls, data)
+    resources = gateway(site, folder, staging, urls, data, previous)
     index = route_index(resources, site, data)
     routes = controls(site, urls)
     files, scopes = tokens(site, index, routes, exchange)
@@ -464,13 +476,15 @@ def check(site, ctx, profiles, staging):
 
 
 def jobs(site, staging, producers):
-    from .renew import units
+    from tools.storage.generation import units as storage_units
+    from .renew import issuer_unit, units
     a = site["access"]
     code = str(frame_spec.path(a["codeRoot"]))
     generation = a["storage"]["generation"]
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", generation), "Generation unit name")
     tls = a["certificates"]
-    require(tls.keys() == a["pins"].keys() | {"iam", "public", "postgres", "storage"}, "TLS coverage")
+    issuers = []
+    require(tls.keys() - {"storage"} == a["pins"].keys() | {"iam", "public", "postgres"}, "TLS coverage")
     for role, row in tls.items():
         fields(row, "certificate chain sha256 renewalUnit")
         for key in ("certificate", "chain"):
@@ -479,7 +493,18 @@ def jobs(site, staging, producers):
                 and a["pins"].get(role, row["sha256"]) == row["sha256"]
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@_.-]+\.service", row["renewalUnit"]),
                 "TLS renewal or pin")
-    _write(staging / "tls.json", dict(certificates=tls, warningDays=a["warningDays"]))
+        if row["renewalUnit"].startswith("ouf-" + generation + "-issue-"):
+            require(role in (*a["pins"], "postgres") and
+                    row["renewalUnit"] == f"ouf-{generation}-issue-{role}.service", "TLS issuer role")
+            (staging / row["renewalUnit"]).write_bytes(issuer_unit(site, role).encode("ascii"))
+            issuers.append(role)
+    # Storage creates its own CA and leaf after compilation. Only its generation
+    # owner knows the actual mounts, expiry thresholds and pending rotation.
+    for name, content in storage_units(a["storage"], a["storage"]["root"],
+                                       entry=code + "/tools/storage/generation.py", python="/usr/bin/python3").items():
+        (staging / name).write_bytes(content.encode("ascii"))
+    _write(staging / "tls.json", dict(certificates={k: v for k, v in tls.items() if k != "storage"},
+                                      issuers=sorted(issuers), warningDays=a["warningDays"]))
     for label, interval, writable in [
             ("tls", 3600, None),
             *(("tokens-"+role, row["interval"], str(frame_spec.path(row["directory"]).parent))

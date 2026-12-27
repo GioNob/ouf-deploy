@@ -1583,7 +1583,13 @@ class Cutover:
             from module_operation import same_review
             need(read(retry) == pending and same_review(self.path, phase, claim), "SEMANTIC_RETRY_DRIFT")
         try:
-            result = self.execute_phase(review)
+            try:
+                result = self.execute_phase(review)
+            except Held as error:
+                if (str(error) != "R3_RENEWAL_REFUSED" or not separate or not self.forward
+                        or (self.path / "automatic-return").exists()):
+                    raise
+                result = self.automatic_return(review)
             if self.resuming:
                 save(retry, dict(pending, status="COMPLETE"), replace=True)
             return result
@@ -3540,7 +3546,8 @@ def generation_tls(action, version):
     result = subprocess.run(["/usr/bin/python3", "-I", "-B", str(program), action, str(version)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=300)
-    need(result.returncode == 0, "R3_RENEWAL_RETRY")
+    need(result.returncode != 75 and result.returncode >= 0, "R3_RENEWAL_RETRY")
+    need(result.returncode == 0, "R3_RENEWAL_REFUSED")
 
 
 def transient_generation(error):

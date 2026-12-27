@@ -321,12 +321,14 @@ def directories(root):
             for p in root.iterdir() if stat.S_ISDIR((s := p.lstat()).st_mode)}
 
 
-def units(cfg, root):
+def units(cfg, root, *, entry=None, python=None):
     name = "ouf-storage-" + component(cfg["generation"])
-    entry = Path(__file__).resolve()
-    check(all(re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in (str(entry), sys.executable)), "UNSAFE_ENTRYPOINT")
+    entry = entry or Path(__file__).resolve()
+    python = python or sys.executable
+    check(all(re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in (str(entry), python, str(root))), "UNSAFE_ENTRYPOINT")
     service = ("[Unit]\nAfter=docker.service\n[Service]\nType=oneshot\nUMask=0077\n"
-               f"ExecStart={sys.executable} -I -B {entry} renew {root}\n")
+               "TimeoutStartSec=45min\nTimeoutStopSec=15min\nKillMode=mixed\nNoNewPrivileges=yes\n"
+               f"ExecStart={python} -I -B {entry} renew {root}\n")
     timer = ("[Timer]\nOnBootSec=1min\n" + f"OnUnitInactiveSec={cfg['renewSeconds']}s\n"
              "[Install]\nWantedBy=timers.target\n")
     return {name + ".service": service, name + ".timer": timer}

@@ -39,7 +39,7 @@ def check_key(public, private):
     need(cert_key and cert_key == key, "CERT_PRIVATE_KEY_MISMATCH")
 
 
-def prepare_pair(window, renew_ca, *, profile=site):
+def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, aliases=()):
     issuer = profile.TARGETS["issuer.key"][0]
     ca = window / "ca.pem"
     key = window / "server.key"
@@ -50,10 +50,13 @@ def prepare_pair(window, renew_ca, *, profile=site):
     config.touch(exist_ok=False)
     ec = getattr(profile, "P256", False)
     usage = "digitalSignature" if ec else "digitalSignature,keyEncipherment"
+    hosts = (profile.HOST, *aliases)
+    san, purposes = extensions(hosts, client, server)
+    eku = ",".join(p + "Auth" for p in purposes)
     ext.write_text("basicConstraints=critical,CA:FALSE\n"
                    f"keyUsage=critical,{usage}\n"
-                   f"extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n"
-                   f"subjectAltName=DNS:{profile.HOST}\n", encoding="ascii")
+                   f"extendedKeyUsage={eku}\nauthorityKeyIdentifier=keyid\n"
+                   f"subjectAltName={san}\n", encoding="ascii")
     if renew_ca:
         issuer = window / "issuer.key"
         ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
@@ -72,13 +75,31 @@ def prepare_pair(window, renew_ca, *, profile=site):
         "-config", config, "-subj", f"/CN={profile.HOST}")
     ssl("LEAF_SIGNING", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", issuer,
         "-passin", "pass:", "-days", str(profile.LEAF_DAYS), "-sha256", "-extfile", ext, "-out", leaf)
-    check_key(leaf, key)
-    verify(ca, leaf, host=profile.HOST)
-    lifetime(leaf, profile.LEAF_DAYS)
+    verify_pair(window, profile.LEAF_DAYS, hosts, client, server)
+
+
+def extensions(hosts, client, server):
+    purposes = (["server"] if server else []) + (["client"] if client else [])
+    need(purposes and all(all(site.DNS.fullmatch(part) for part in h.split(".")) for h in hosts),
+         "INVALID_LEAF_PROFILE")
+    return ",".join("DNS:" + h for h in hosts), purposes
+
+
+def verify_pair(window, days, hosts, client, server):
+    ca, leaf = window / "ca.pem", window / "server.pem"
+    san, purposes = extensions(hosts, client, server)
+    check_key(leaf, window / "server.key")
+    if server:
+        for host in hosts:
+            verify(ca, leaf, host=host)
+    if client:
+        ssl("CLIENT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
+            "-purpose", "sslclient", "-CAfile", ca, leaf)
+    lifetime(leaf, days)
     need(dates(leaf.read_bytes())[1] <= dates(ca.read_bytes())[1], "LEAF_OUTLIVES_CA")
     fields = ssl("LEAF_EXTENSIONS", "x509", "-in", leaf, "-noout", "-ext",
                  "subjectAltName,extendedKeyUsage").stdout.decode("ascii")
     lines = [line.strip() for line in fields.splitlines()]
-    expected = {"X509v3 Subject Alternative Name:": f"DNS:{profile.HOST}",
-                "X509v3 Extended Key Usage:": "TLS Web Server Authentication"}
+    expected = {"X509v3 Subject Alternative Name:": san.replace(",", ", "),
+                "X509v3 Extended Key Usage:": ", ".join("TLS Web " + p.title() + " Authentication" for p in purposes)}
     need(len(lines) == 4 and dict(zip(lines[::2], lines[1::2])) == expected, "LEAF_SAN_OR_EKU")
