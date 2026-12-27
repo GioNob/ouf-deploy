@@ -227,16 +227,27 @@ def monitor(profile, directory, outcomes):
             if row.get("plannedLevel") is not None:
                 when += f" (termine previsto {row['plannedUntil']})"
             print(f"{key} {when}, {row['impact']} (rinnovo a cura di {row['owner']}).", flush=True)
+    report = dict(checkedAt=now.isoformat(), items=rows)
+    if "settings" in profile:
+        report["settings"] = profile["settings"]
     out = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
     tmp = Path(out.name)
     try:
         with out:
-            json.dump(dict(checkedAt=now.isoformat(), items=rows), out, indent=2, ensure_ascii=True)
+            json.dump(report, out, indent=2, ensure_ascii=True)
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
+    if "settings" in profile:
+        from tools.cert_autorenew.adapters import atomic
+        publication = profile["inventory"]["certificateSettings"]
+        try:
+            atomic(Path(publication["report"])/"scadenze.json", read(target), gid=publication["gid"])
+        except (ValueError, OSError):
+            print("Pubblicazione scadenze in attesa", flush=True)
+            return 75
     return 75 if pending else 0
 
 

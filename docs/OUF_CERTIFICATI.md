@@ -47,7 +47,7 @@ La sonda apre una nuova connessione nello spazio di rete del client e restituisc
 
 ## Tempi
 
-Pubblicare atomicamente `certificate-settings.json` accanto alla tabella. Schema e limiti sono in [settings.schema.json](../tools/cert_autorenew/settings.schema.json). La tabella segue [table.schema.json](../tools/cert_autorenew/table.schema.json).
+Con la pagina disattivata, pubblicare atomicamente `certificate-settings.json` accanto alla tabella. Schema e limiti sono in [settings.schema.json](../tools/cert_autorenew/settings.schema.json). La tabella segue [table.schema.json](../tools/cert_autorenew/table.schema.json).
 
 ```json
 {
@@ -61,4 +61,6 @@ Pubblicare atomicamente `certificate-settings.json` accanto alla tabella. Schema
 
 Il timer passa ogni 15 minuti. Una finestra può attraversare mezzanotte. Gli orari sono UTC. Usare la stessa finestra per le righe che cambiano insieme. Un file assente, incoerente o più vecchio lascia valide le ultime impostazioni accettate. Le autorità in osservazione conservano le proprie durate.
 
-Lettura Onboarding prevista, disattivata finché il servizio non è disponibile. `GET /internal/certificate-settings/v1` su HTTPS con token SERVICE restituisce il solo oggetto sopra. Per la consultazione esporre soltanto `checkedAt` e `items` di `scadenze.json` agli amministratori. Nessun accesso al giornale privato, alle chiavi o ai comandi.
+**Amministratore.** Con il ruolo indicato in `authorization.roles.amministratore`, aprire `/trusted-human/onboarding/certificate-settings/`, impostare i tempi comuni e le eventuali eccezioni, verificare l’anteprima e confermare. La pagina mostra l’ora italiana. Controllare la data dell’ultima osservazione. Il gestore acquisisce le modifiche al controllo successivo. Se `ouf-certificati stato` indica `settings: in attesa`, i rinnovi proseguono con le ultime impostazioni valide o, al primo avvio, con i valori iniziali. Il gestore riprova da solo.
+
+**Tecnico.** Nella distinta D-213 aggiungere ad `access` la voce `"certificateSettings":{"enabled":true,"client":"ouf-certificati","gid":19001}` con cliente e gruppo dedicati e a `secrets` il solo nome `client-certificates`. Il custode prepara la credenziale in `<root>/clients/certificates`. Senza interruttore attivo o senza `V122__certificate_settings.sql` nel JAR verificato la pagina rimane spenta. Usare le sorgenti Authorization della stessa versione e il Gateway con sessione THS GET/POST su `/trusted-human/onboarding/*`. Applicare le aggiunte IAM e i permessi generati, inclusa la conferma dei ruoli. Prima dei montaggi installare il file generato `ouf-<generazione>-certificates.conf` in `/etc/tmpfiles.d/` ed eseguire `systemd-tmpfiles --create ouf-<generazione>-certificates.conf` sostituendo il nome della generazione. Usare directory nuove e vuote. Installare il profilo `tokens-certificates.json` e abilitare `ouf-<generazione>-tokens-certificates.timer` con il suo servizio. Il gestore legge via HTTPS `GET /internal/certificate-settings/v1` all’IP di Onboarding verificando nome e CA. Conserva `certificate-settings.json` in `/var/lib/ouf-<generazione>-tls/`. Onboarding monta in sola lettura la sola cartella `certificate-report` con `scadenze.json` (root, gruppo Onboarding, 0440). Verificare con `ouf-certificati controlla` e `ouf-certificati stato` che `settings` sia `ok` e che la pagina mostri la nuova osservazione.

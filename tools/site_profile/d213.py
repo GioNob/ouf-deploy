@@ -90,6 +90,10 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
             errors.append(f"file {name} — PKI")
         need(site.get("files"), [name], "files.", "PKI")
     secrets = ACCESS_SECRETS if "access" in site else SECRETS
+    option = site.get("access", {}).get("certificateSettings", {})
+    require(isinstance(option, dict), "certificateSettings")
+    if option and "client-certificates" in site.get("secrets", []):
+        secrets += ("client-certificates",)
     for name in secrets:
         if name not in site.get("secrets", []):
             errors.append(f"segreto {name} — custode")
@@ -471,6 +475,21 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         from . import ontopia
         site = ontopia.initial(site, ontopia_policy)
     inputs(site, folder, inbox, calculate_frame=bool(ontopia_policy))
+    if original_access and "certificateSettings" in site["access"]:
+        a = site["access"]
+        option = a.pop("certificateSettings")
+        require(isinstance(option, dict) and type(option.get("enabled")) is bool
+                and option.keys() <= {"enabled", "client", "gid"}, "certificateSettings")
+        if option["enabled"]:
+            with tempfile.TemporaryFile() as archive:
+                contract.package(dict(ci=site["modules"]["onboarding"]["ci"], inbox=str(inbox or folder)), archive)
+                history = java_rows(archive, MODULES["onboarding"][3], "classpath:db/migration", None)
+            if any(r["script"] == "V122__certificate_settings.sql" for r in history):
+                require("authorization" in site and "client-certificates" in site["secrets"]
+                        and option.keys() == {"enabled", "client", "gid"} and "certificates" not in a["clients"],
+                        "Certificate settings require authorization, client, gid and client-certificates")
+                a["certificateSettings"] = option
+                a["clients"]["certificates"] = option["client"]
     permissions = None
     if "authorization" in site or authorization_sources is not None:
         from . import authorization
@@ -503,6 +522,9 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     if "access" in site:
         from . import access
         ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()})
+        if "certificateSettings" in site["access"]:
+            from tools.cert_autorenew.table import compile_rows
+            ctx["tlsRows"] = compile_rows(site, ctx, access.inventory(site), plan)
         if permissions:
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)

@@ -92,7 +92,7 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
-def catalogue(onboarding, mcp, gateway):
+def catalogue(onboarding, mcp, gateway, certificates=False):
     entries = {}
 
     def add(owner, cap, operation, actor, scope=None):
@@ -100,7 +100,8 @@ def catalogue(onboarding, mcp, gateway):
         entry = dict(ownerRef=owner, descriptor=descriptor)
         require(entries.setdefault(cap, entry) == entry, "Collisione capability " + cap)
 
-    for name in ("chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
+    extra = ("certificate-settings-capabilities",) if certificates else ()
+    for name in (*extra, "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
                  "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
                  "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search"):
@@ -156,9 +157,19 @@ def prepare(site, onboarding, mcp, gateway):
                 for role in roles.values()) and len(set(roles.values())) == 5
             and roles["openData"] == roles["titolare"] and site["access"]["operatorRole"] not in roles.values(),
             "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
-    entries = catalogue(onboarding, mcp, gateway)
+    certificates = "certificateSettings" in site["access"]
+    entries = catalogue(onboarding, mcp, gateway, certificates)
+    humans = human_ids()
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
-    for cap in sorted(services | human_ids()):
+    if certificates:
+        humans.add(access.MANAGE)
+        services.add(access.READ)
+        for cap, operation in ((access.MANAGE, "COMMAND"), (access.READ, "READ")):
+            require(cap in entries, "Capability mancante " + cap)
+            entry = entries[cap]
+            require(entry["ownerRef"] == "onboarding" and entry["descriptor"]["requiredScope"] == cap
+                    and entry["descriptor"]["operation"] == operation, "Certificate capability")
+    for cap in sorted(services | humans):
         require(cap in entries, "Capability mancante " + cap)
         desc = entries[cap]["descriptor"]
         service = cap in services
@@ -192,7 +203,7 @@ def prepare(site, onboarding, mcp, gateway):
                  (("admin-issuer", issuer), ("admin-tenant", site["tenant"]),
                   ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
     return site, dict(bootstrap=bootstrap, issuer=issuer, tenant=site["tenant"], clients=a["clients"],
-                      registrations=[entries[k] for k in sorted(services | human_ids())], operations=contract,
+                      registrations=[entries[k] for k in sorted(services | humans)], operations=contract,
                       temporaryScope=BOOT, iamKind=a["iamKind"], roles=roles)
 
 
@@ -221,6 +232,8 @@ def compile_policy(site, plan):
         return grant("d213-" + client + "-" + cap, cap, client, **constraints)
 
     grants = [service(row) for row in BASE]
+    if "certificateSettings" in a:
+        grants.append(service(("certificates", access.READ, None, None)))
     # Needed before REPLACE_ROLES can be proposed via MCP. Admin authority itself is the protected binding.
     grants.extend(grant("d213-" + cap, cap, externalRoleRef=roles["amministratore"]) for cap in FIRST)
     plan["bundle"] = dict(bundleId=bundle_id, version=1, publishedAt=dates["validFrom"],
@@ -236,6 +249,9 @@ def compile_policy(site, plan):
     table = plan["table"] = []
     members = []
     for key, (title, action, why, caps) in ROLES.items():
+        if key == "amministratore" and "certificateSettings" in a:
+            caps += " " + access.MANAGE
+            action += " e modifica i tempi dei certificati"
         table.append(dict(ruolo=title, keycloak=roles[key], azione=action, motivo=why))
         catalogue["roles"].append(dict(roleId=key, displayName=title,
                                        permissions=[dict(capabilityId=c) for c in caps.split()]))
