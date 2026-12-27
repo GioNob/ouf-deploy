@@ -151,6 +151,38 @@ class Recovery(unittest.TestCase):
             result = operation.migrate(self.p, self.stamp, approval, self.rt)
         self.assertEqual(result["status"], "READY", result)
         self.assertEqual(self.rt.events.count("spring-flyway"), 1)
+        self.assertEqual(operation.read(self.root, "release-signal-sent.json"),
+                         operation.read(self.root, "release-signal.json"))
+
+    def test_interrupted_send_never_targets_an_admitted_process(self):
+        approval = self.stage()
+        with patch.object(self.rt, "signal", side_effect=interruption(self.rt.signal, "after")), \
+                self.assertRaises(KeyboardInterrupt):
+            operation.migrate(self.p, self.stamp, approval, self.rt)
+        self.assertTrue((self.root / "release-signal.json").exists())
+        self.assertFalse((self.root / "release-signal-sent.json").exists())
+        with patch.object(self.rt, "signal", side_effect=AssertionError("second USR1")):
+            with patch.object(self.rt, "probe", return_value=(None, b"")):
+                self.assertEqual(self.resume()["status"], "RETRY")
+            self.assertEqual(self.resume()["status"], "READY")
+        self.assertTrue((self.root / "release-signal-sent.json").exists())
+        self.assertEqual(self.rt.events.count("spring-flyway"), 1)
+
+    def test_dead_gate_is_definitive(self):
+        approval = self.stage()
+        prepare = operation.reviewed.prepared_signal
+
+        def vanished(rt, checked):
+            if checked()["Id"] == NEW:
+                rt.stop(NEW)
+                raise ProcessLookupError
+            return prepare(rt, checked)
+
+        with patch.object(operation.reviewed, "prepared_signal", vanished):
+            result = operation.migrate(self.p, self.stamp, approval, self.rt)
+        self.assertEqual(result.get("rollback"), "ROLLED_BACK", result)
+        self.assertFalse((self.root / "release-signal.json").exists())
+        self.assertNotIn("spring-flyway", self.rt.events)
 
     def test_bounded_integration(self):
         source = Path(__file__).parent / "integration/test_postgres_generation.py"

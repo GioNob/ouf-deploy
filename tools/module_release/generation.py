@@ -305,6 +305,33 @@ def dispatch_once(action, *args):
     except (OSError, subprocess.TimeoutExpired, op.Held) as exc:
         if not transient(exc):
             raise
+        return False
+    return True
+
+
+def signal_state(root, name, claim):
+    """Old journals have only the dispatch marker. Never infer non-delivery from them."""
+    dispatch = root / (name + ".json")
+    sent = root / (name + "-sent.json")
+    if dispatch.exists():
+        reviewed.check_present(root, name + "-prepared.json", claim, "SIGNAL_GENERATION_CHANGED")
+        require(op.read(root, dispatch.name) == claim, "SIGNAL_GENERATION_CHANGED")
+        if sent.exists():
+            require(op.read(root, sent.name) == claim, "SIGNAL_GENERATION_CHANGED")
+            return "SENT"
+        # A pidfd pins a task, not its handler. Between observing an armed
+        # shell and a second send it can exec or reset USR1 (supervised gate).
+        return "UNKNOWN"
+    require(not sent.exists(), "SIGNAL_GENERATION_CHANGED")
+    op.confirm(root, name + "-prepared.json", claim)
+    return "UNSENT"
+
+
+def send_signal(root, name, claim, send, *args):
+    # No fallible observation between this immutable marker and the effect.
+    op.record(root, name + ".json", claim)
+    if dispatch_once(send, *args):
+        op.record(root, name + "-sent.json", claim)
 
 
 def migration_outcome(p, rt, old, checked, plan, proof):
@@ -339,15 +366,18 @@ def launch(p, rt, root, plan, old, stage, receipt, phase):
         migration_outcome(p, rt, old, checked, plan, proof)
         op.confirm(root, "migration-complete.json", {"cid": cid, "status": "SUCCEEDED"})
     claim = {"cid": cid, "epoch": op.epoch(checked())}
-    if phase == "SIGNALLING":
-        require(op.read(root, "release-signal.json") == claim, "SIGNAL_GENERATION_CHANGED")
-    else:
+    if signal_state(root, "release-signal", claim) == "UNSENT":
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        op.record(root, "release-signal.json", claim)
-        dispatch_once(reviewed.signal, rt, checked)
+        try:
+            with reviewed.prepared_signal(rt, checked) as dispatch:
+                send_signal(root, "release-signal", claim, *dispatch)
+        except ProcessLookupError:
+            raise op.Held("GATE_NOT_RUNNING") from None
     for _ in range(p["readiness"]["attempts"]):
         status = op.ready_status(rt, checked(), p["readiness"])
         if status:
+            # Admission of this exact generation also resolves a lost reply.
+            op.confirm(root, "release-signal-sent.json", claim)
             migration_outcome(p, rt, old, checked, plan, proof)
             op.retained(p, rt, old)
             return dict(receipt, status="READY", readiness="UP", readyHttp=status,

@@ -1,11 +1,11 @@
-"""Each row produces three crash points crossed with two independent continuations."""
-from contextlib import contextmanager
+"""Crash boundaries and single transient faults in the reads preceding each effect."""
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_module_release_generation import OLD, NEW, PG, generations, operation, return_operation
-from tools.module_release import recovery
+from tools.module_release import generation, install_operation as install, recovery, reviewed
 
 
 # Operation, state at dispatch, external effect, successful continuation, return.
@@ -70,6 +70,88 @@ def interrupt(rt, root, effect, when, phase):
         yield
 
 
+# Follow the real read sequence, including repeated calls to the same reader.
+# Parking covers stop through rename. Return covers parking and reconnection.
+WINDOWS = {
+    "stop-intent": "rename", "park-intent": "rename", "return-intent": "start",
+    "create-intent": "create", "install-intent": "create", "start-intent": "start",
+    "migration-intent": "migrate", "restore-signal": "signal",
+    "release-signal-prepared": "signal", "signal-prepared": "signal",
+    "release-signal": "signal", "signal": "signal",
+    "receipt": "unlock", "return-receipt": "unlock",
+}
+
+
+class Reads:
+    def __init__(self, fault=None):
+        self.fault = fault
+        self.points = []
+        self.window = None
+
+    def run(self, case, rt, root, action, resume, expected):
+        with ExitStack() as stack:
+            def wrap(owner, name, *, effect=False):
+                real = getattr(owner, name)
+
+                def call(*args, **kwargs):
+                    if effect:
+                        if WINDOWS.get(self.window) == name:
+                            self.window = None
+                    elif self.window:
+                        point = (self.window, name, len(self.points))
+                        self.points.append(point)
+                        if point == self.fault:
+                            raise TimeoutError
+                    return real(*args, **kwargs)
+
+                stack.enter_context(patch.object(owner, name, call))
+
+            record = operation.record
+            def publish(directory, name, data):
+                record(directory, name, data)
+                marker = name.removesuffix(".json")
+                if directory == root and marker in WINDOWS:
+                    self.window = marker
+
+            for module in (operation, install):
+                stack.enter_context(patch.object(module, "record", publish))
+                wrap(module, "read")
+            for name in ("inspect", "image_defaults", "process", "owned_containers"):
+                wrap(rt, name)
+            for name in ("generation_facts", "application_identity"):
+                wrap(operation.postgres, name)
+            wrap(operation.flyway, "observe")
+            wrap(generation.instance, "password")
+            for name in set(WINDOWS.values()) - {"unlock"}:
+                wrap(rt, name, effect=True)
+            # Exercise both checked() calls and the handler check on the pidfd
+            # path without touching any host process or requiring Linux.
+            if expected in ("READY", "ROLLED_BACK") and "install" not in rt.p:
+                cid = NEW if expected == "READY" else OLD
+                stack.enter_context(patch.object(reviewed, "Docker", type(rt)))
+                kernel = Mock(wraps=reviewed.os, pidfd_open=lambda pid: pid, close=Mock())
+                stack.enter_context(patch.object(reviewed, "os", kernel))
+                wrap(kernel, "pidfd_open")
+                signals = Mock(SIGUSR1=10, pidfd_send_signal=lambda fd, sig: rt.signal(cid))
+                stack.enter_context(patch.object(reviewed, "signals", signals))
+            result = action()
+        if self.fault:
+            case.assertIn(self.fault, self.points)
+            case.assertNotIn(self.fault[0], ("release-signal", "signal"), "read after dispatch marker")
+            case.assertFalse((root / "migration-failure.json").exists(), result)
+            case.assertFalse((root / "failure.json").exists(), result)
+            if self.fault[0] in ("release-signal-prepared", "signal-prepared") and self.fault[1] not in (
+                    "generation_facts", "application_identity", "observe"):
+                case.assertEqual(result["status"], "RETRY", result)
+                case.assertFalse((root / (self.fault[0].removesuffix("-prepared") + ".json")).exists())
+                case.assertNotIn("spring-flyway", rt.events)
+            # The lock can already be retired when a cleanup read fails.
+            result = resume() if reviewed.lock_path(rt.p).exists() else action()
+        case.assertEqual(result["status"], expected, result)
+        for event in ("create", "migrate", "spring-flyway", "signal:2", "signal:1"):
+            case.assertLessEqual(rt.events.count(event), 1, (event, rt.events))
+
+
 def check(case, row, when, returning):
     command, phase, effect, expected, restored = row
     with generations() as (p, rt, _, _, history):
@@ -86,6 +168,10 @@ def check(case, row, when, returning):
             if command == "rollback":
                 case.assertEqual(action()["status"], "READY")
                 action = rollback
+        if isinstance(when, Reads):
+            when.run(case, rt, root, action, lambda: recovery.resume(p, rt, recovery.proposal(p, rt)), expected)
+            case.assertEqual((rt.docs["3"*64], rt.docs[PG], history), original)
+            return
         with interrupt(rt, root, effect, when, phase), case.assertRaises(KeyboardInterrupt):
             action()
         if returning:
@@ -111,18 +197,37 @@ def check(case, row, when, returning):
 
 def matrix(command):
     def register(cls):
+        def exercise(self, row, when, returning):
+            if command == "dedicated":
+                self.mcp_interruption("matrix", (row, when, returning))
+            elif command in ("install", "uninstall"):
+                self.first_install("matrix:" + command, (row, when, returning))
+            else:
+                check(self, row, when, returning)
+
+        def transient_reads(self):
+            def run(trial):
+                if command == "install_dedicated":
+                    return self.first_mcp_install(trial)
+                row = next(r for r in EFFECTS if r[0] == command)
+                exercise(self, row, trial, False)
+
+            trace = Reads()
+            run(trace)
+            self.assertTrue(trace.points)
+            print(f"{command}: {len(trace.points)} transient read faults", flush=True)
+            for point in trace.points:
+                with self.subTest(read=point):
+                    run(Reads(point))
+
+        setattr(cls, f"test_{command}_transient_reads", transient_reads)
         for row in EFFECTS:
             if row[0] != command:
                 continue
             for when in ("before", "during", "after"):
                 for returning in (False, True):
                     def run(self, row=row, when=when, returning=returning):
-                        if command == "dedicated":
-                            self.mcp_interruption("matrix", (row, when, returning))
-                        elif command in ("install", "uninstall"):
-                            self.first_install("matrix:" + command, (row, when, returning))
-                        else:
-                            check(self, row, when, returning)
+                        exercise(self, row, when, returning)
                     suffix = "return" if returning else "resume"
                     setattr(cls, f"test_{row[2]}_{when}_{suffix}", run)
         return cls

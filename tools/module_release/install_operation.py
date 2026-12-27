@@ -304,25 +304,32 @@ def finish(p, rt, root, req, defaults, networks, cid):
         require(snapshot(current) == generation and read(root, "generation.json") == signal, "GENERATION_CHANGED")
         return current
 
-    if (root / "signal.json").exists():
-        require(read(root, "signal.json") == signal, "SIGNAL_GENERATION_CHANGED")
-    else:
-        for _ in range(p["readiness"]["attempts"]):
-            if rt.process(live(), gated=True):
-                break
-            rt.pause()
-        else:
-            raise GateFailure("GATE_NOT_PROVEN", generation)
-        prepare_signal(p, rt, root, live, signal)
-        require(rt.process(live(), gated=True), "GATE_CHANGED")
+    from .generation import signal_state, transient
+    if signal_state(root, "signal", signal) == "UNSENT":
+        try:
+            for _ in range(p["readiness"]["attempts"]):
+                if rt.process(live(), gated=True):
+                    break
+                rt.pause()
+            else:
+                raise GateFailure("GATE_NOT_PROVEN", generation)
+            prepare_signal(p, rt, root, live, signal)
+        except Exception as exc:
+            if transient(exc):
+                raise operation.SignalRetry(reason(exc)) from None
+            raise
+        record(root, "signal.json", signal)
         try:
             rt.signal(cid)
         except Exception as exc:
             record(root, "signal-failure.json", {"reason": reason(exc)})
+        else:
+            record(root, "signal-sent.json", signal)
     for _ in range(p["readiness"]["attempts"]):
         status = ready_status(rt, live(), p["readiness"])
         if status:
             doc = live()
+            confirm(root, "signal-sent.json", signal)
             installed_baseline(p, rt, root, doc, req, generation)
             return {"operation": "module-install", "status": "READY", "cid": cid, "imageId": req["Image"],
                     "frameSha256": generation, "planSha256": root.name, "readyHttp": status}
@@ -492,6 +499,8 @@ def apply(p, stamp, runtime=None):
             confirm(root, "created.json", {"cid": cid})
         try:
             result = finish(p, rt, root, req, defaults, body["preconditions"]["networks"], cid)
+        except operation.SignalRetry as exc:
+            return {"status": "RETRY", "reason": reason(exc), "planSha256": stamp}
         except GateFailure as exc:
             isolate(p, rt, root, body, req, defaults, cid, failure=exc)
             return {"status": "HELD", "reason": reason(exc), "rollback": "ROLLED_BACK", "planSha256": stamp}
@@ -640,20 +649,23 @@ def prepare_signal(p, rt, root, live, signal):
         try:
             if not (root / "install-migration.json").exists():
                 proof = review(p, rt, None, live(), plan)
-                record(root, "install-migration.json", proof)
                 if proof["mode"] == "dedicated":
                     require(rt.process(live(), gated=True), "GATE_CHANGED")
+                record(root, "install-migration.json", proof)
+                if proof["mode"] == "dedicated":
                     dispatch_once(rt.migrate, signal["cid"], p["migration"]["command"])
             proof = read(root, "install-migration.json")
             if p["migration"]["mode"] == "dedicated":
                 migration_outcome(p, rt, None, live, plan, proof)
             else:
                 require(review(p, rt, None, live(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
+            require(rt.process(live(), gated=True), "GATE_CHANGED")
         except Exception as exc:
             if transient(exc):
                 raise
             raise GateFailure(reason(exc), signal["generation"]) from None
-    record(root, "signal.json", signal)
+    else:
+        require(rt.process(live(), gated=True), "GATE_CHANGED")
 
 
 def installed_baseline(p, rt, root, doc, req, generation):

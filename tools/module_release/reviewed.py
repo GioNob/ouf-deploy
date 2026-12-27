@@ -1,4 +1,5 @@
 """Opt-in release and return journal. All callers hold the installation flock."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal as signals
@@ -125,6 +126,8 @@ def apply(p, stamp, runtime, previous, defer):
             result.update(dossier.receipt(body))
         try:
             op.execute(p, rt, body, old, root, result, defer)
+        except op.SignalRetry as exc:
+            return dict(result, status="RETRY", reason=op.reason(exc))
         except Exception as exc:
             result["reason"] = op.reason(exc)
         publish_result(rt, root, result)
@@ -364,24 +367,27 @@ def release_gate(check, p, rt, old, cid, restoring):
     return generation, checked
 
 
-def claim_signal(p, rt, checked, root, name, claim):
-    op.record(root, name, claim)
-    if p["configDelta"].get("binds"):
-        check_binds(p, rt, checked())
-
-
-def signal(rt, checked):
+@contextmanager
+def prepared_signal(rt, checked):
+    """Keep the verified task pinned across the caller's journal write and send."""
     if not isinstance(rt, Docker):
-        rt.signal(checked()["Id"])
+        yield rt.signal, checked()["Id"]
         return
     # Pin the task before the final CID, epoch, argv and installed-handler checks.
     doc = checked()
     fd = os.pidfd_open(doc["State"]["Pid"])
     try:
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        signals.pidfd_send_signal(fd, signals.SIGUSR1)
+        yield signals.pidfd_send_signal, fd, signals.SIGUSR1
     finally:
         os.close(fd)
+
+
+def signal(rt, checked, *, before_send=None):
+    with prepared_signal(rt, checked) as (send, *args):
+        if before_send:
+            before_send()
+        send(*args)
 
 
 def recycle_edge(root, cycle):
@@ -736,6 +742,8 @@ def resume(p, rt, stamp):
         op.retained(p, rt, old)
         try:
             op.finish_apply(p, rt, plan, old, cid, root, result, True)
+        except op.SignalRetry as exc:
+            return dict(result, status="RETRY", reason=op.reason(exc))
         except Exception as exc:
             rollback(p, rt, old, root, result, exc)
         publish_result(rt, root, result)

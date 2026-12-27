@@ -18,7 +18,8 @@ class Journal(unittest.TestCase):
             "apply": ("plan", "baseline.private", "return-frame", "stop-intent", "create-intent",
                       "created", "create-proof", "start-intent", "candidate-epoch", "start-generation",
                       "migration-plan", "stage"),
-            "migrate": ("migration-review-consumed", "release-signal", "receipt"),
+            "migrate": ("migration-review-consumed", "release-signal-prepared", "release-signal",
+                        "release-signal-sent", "receipt"),
             "return": ("return-intent", "park-epoch", "restore-stop-epoch", "restore-start",
                        "restore-generation", "restore-signal", "restore-dispatch", "return-receipt"),
         }

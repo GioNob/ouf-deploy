@@ -14,6 +14,38 @@ from module_release_return_cases import Crash, ReturnCases, interrupted, run_chi
 
 
 class ReadyReturn(ReturnCases, unittest.TestCase):
+    def test_reviewed_signal_preflight_retries_before_claim(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                rt, plan = self.case()
+                p = rt.p
+                if staged:
+                    p["migration"]["mode"] = "spring-flyway"
+                    plan = op.plan(p, rt)["plan"]
+                stamp = op.digest(plan)
+                root = Path(p["journal"]) / stamp
+                action = lambda: op.apply(p, stamp, rt)
+                if staged:
+                    approval = op.apply(p, stamp, rt, defer_migration=True)["migrationSha256"]
+                    action = lambda: op.migrate(p, stamp, approval, rt)
+                signal = reviewed.signal
+
+                def timeout(engine, checked, **kwargs):
+                    with patch.object(engine, "inspect", side_effect=TimeoutError):
+                        signal(engine, checked, **kwargs)
+
+                with patch.object(reviewed, "signal", timeout):
+                    self.assertEqual(action()["status"], "RETRY")
+                    self.assertFalse((root / "release-signal.json").exists())
+                    self.assertFalse((root / "rollback-intent.json").exists())
+                    self.assertFalse((root / "receipt.json").exists())
+                result = recovery.resume(p, rt, recovery.proposal(p, rt))
+                if staged:
+                    self.assertEqual(result["status"], "GATED", result)
+                    result = op.migrate(p, stamp, approval, rt, recover=True)
+                self.assertEqual(result["status"], "READY", result)
+                self.assertEqual(rt.events.count("signal:2"), 1)
+
     def test_DEP_58Q_04_same_image_and_simple_opt_in(self):
         for delta in (False, True):
             rt, plan = self.case(delta=delta)

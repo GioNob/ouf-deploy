@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from test_module_release_generation import (OLD, NEW, PASSWORD, application, database_reader,
                                             operation, provision, readonly_frame, return_operation)
-from module_generation_matrix import interrupt, matrix
+from module_generation_matrix import interrupt, matrix, Reads
 from tools.module_release import recovery
 
 
@@ -87,6 +87,10 @@ class Dedicated(unittest.TestCase):
                 row, when, returning = boundary
                 _, phase, effect, expected, restored = row
                 journal = Path(p["journal"]) / stamp
+                if isinstance(when, Reads):
+                    when.run(self, rt, journal, action, lambda: recovery.resume(p, rt, recovery.proposal(p, rt)), expected)
+                    self.assertEqual(rt.events.count("migrate"), 1)
+                    return
                 with interrupt(rt, journal, effect, when, phase), self.assertRaises(KeyboardInterrupt):
                     action()
                 if returning:

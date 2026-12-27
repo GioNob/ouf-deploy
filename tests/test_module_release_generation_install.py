@@ -5,10 +5,11 @@ from unittest.mock import patch
 
 from test_module_release_generation import (OLD, PG, PASSWORD, application, boundaries, database_reader,
                                             flyway, generations, interruption, operation, provision)
-from module_generation_matrix import interrupt as effect_cut, matrix
+from module_generation_matrix import interrupt as effect_cut, matrix, Reads
 
 
 @matrix("install")
+@matrix("install_dedicated")
 @matrix("uninstall")
 class FirstInstall(unittest.TestCase):
     def test_transient_history(self):
@@ -49,7 +50,7 @@ class FirstInstall(unittest.TestCase):
 
     def test_first_install_journal(self):
         for marker in ("plan", "install-intent", "created", "start-intent", "generation", "gate-run",
-                       "install-migration", "signal", "receipt", "park-intent", "parked"):
+                       "install-migration", "signal-prepared", "signal", "signal-sent", "receipt", "park-intent", "parked"):
             with self.subTest(marker=marker):
                 self.first_install(marker + ".json")
 
@@ -101,6 +102,11 @@ class FirstInstall(unittest.TestCase):
                 rollback = lambda: install.rollback(p, stamp, rt)
                 if command == "uninstall":
                     self.assertEqual(apply()["status"], "READY")
+                if isinstance(when, Reads):
+                    action = rollback if command == "uninstall" else apply
+                    when.run(self, rt, Path(p["journal"]) / stamp, action, action, expected)
+                    self.assertEqual(len(target), 2)
+                    return
                 with effect_cut(rt, Path(p["journal"]) / stamp, effect, when, phase), self.assertRaises(KeyboardInterrupt):
                     (rollback if command == "uninstall" else apply)()
                 result = (rollback if returning else apply)()
@@ -255,6 +261,9 @@ class FirstInstall(unittest.TestCase):
             self.assertFalse(rt.docs[OLD]["State"]["Running"])
 
     def test_first_mcp_install_does_not_repeat_migration(self):
+        self.first_mcp_install()
+
+    def first_mcp_install(self, trial=None):
         import test_module_install as first
         import test_module_release_mcp as mcp
         from tools.module_release import install_operation as install
@@ -294,7 +303,8 @@ class FirstInstall(unittest.TestCase):
             rt.events.append("migrate")
             facts["empty"] = False
             target["history"] = [[1, "a"*64, "UTC"]]
-            raise KeyboardInterrupt
+            if trial is None:
+                raise KeyboardInterrupt
 
         rt.migrate = migrate
         with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)), patch(
@@ -302,6 +312,11 @@ class FirstInstall(unittest.TestCase):
             planned = install.plan(p, rt)
             self.assertEqual(planned["status"], "PLANNED", planned)
             stamp = planned["planSha256"]
+            if trial:
+                action = lambda: install.apply(p, stamp, rt)
+                trial.run(self, rt, Path(p["journal"]) / stamp, action, action, "READY")
+                self.assertEqual(rt.events.count("migrate"), 1)
+                return
             with self.assertRaises(KeyboardInterrupt):
                 self.fail(install.apply(p, stamp, rt))
             ready = install.apply(p, stamp, rt)

@@ -285,6 +285,10 @@ def finish_migration(p, rt, old, cid, root, checked, expected_generation):
     record(root, "migration-complete.json", success)
 
 
+class SignalRetry(Held):
+    """Keep the reviewed gate resumable when its final checks fail transiently."""
+
+
 def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *, database_guard=None):
     signal_file = reviewed.signal_file(p, root, restoring)
     signalled = (root / signal_file).exists()
@@ -324,10 +328,27 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
             else:
                 confirm(root, "flyway-plan.json", proof)
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        reviewed.claim_signal(p, rt, checked, root, signal_file, signal_claim) if not restoring and "configDelta" in p else record(root, signal_file, signal_claim)
+        dispatched = False
+
+        def claim():
+            nonlocal dispatched
+            record(root, signal_file, signal_claim)
+            dispatched = True
+
         try:
-            reviewed.signal(rt, checked) if reviewed.enabled(p) else rt.signal(cid)
+            if reviewed.enabled(p):
+                if not restoring and p.get("configDelta", {}).get("binds"):
+                    reviewed.check_binds(p, rt, checked())
+                reviewed.signal(rt, checked, before_send=claim)
+            else:
+                claim()
+                rt.signal(cid)
         except Exception as exc:
+            if not dispatched:
+                from .generation import transient
+                if reviewed.enabled(p) and transient(exc) and not isinstance(exc, ProcessLookupError):
+                    raise SignalRetry(reason(exc)) from None
+                raise
             signalled = True
             record(root, signal_file + ".failure", {"reason": reason(exc)})
             # The daemon may have delivered the signal before losing the response.
@@ -500,6 +521,8 @@ def execute(p, rt, body, old, root, result, defer_migration):
         verify_created(p, rt, old, body, doc, root)
         start_candidate(p, rt, old, new, root)
         finish_apply(p, rt, body, old, new, root, result, defer_migration)
+    except SignalRetry:
+        raise
     except Exception as exc:
         rollback(p, rt, old, root, result, exc)
 
@@ -600,6 +623,8 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         retained(profile, rt, old)
         result.update(status="READY", readiness="UP")
         result.update(proof)
+    except SignalRetry as exc:
+        return dict(result, status="RETRY", reason=reason(exc))
     except Exception as exc:
         rollback(profile, rt, old, root, result, exc)
     if ("flyway" in profile["migration"] and result.get("rollback") == "HELD"
