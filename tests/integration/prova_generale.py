@@ -1,8 +1,10 @@
 """D-213 rehearsal on a dedicated, offline Linux Docker Engine (never Desktop's shared daemon)."""
 import argparse
 import base64
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import io
 import ipaddress
 import json
 import os
@@ -460,7 +462,11 @@ def generate(root, cfg, phase, **extra):
     if phase == "live":
         cmd.extend(["--semantic-service", "lab_semantic"])
     baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
-    result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
+    for line in said.getvalue().splitlines()[-3:]:
+        reason(line)
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
@@ -926,6 +932,11 @@ def main():
             check(root,site,cfg,label)
 
 
+def reason(text):
+    print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",
+          lambda m: m[0] if re.fullmatch("[A-Za-z_]+",m[0]) else "[omesso]",text))[:200],flush=True)
+
+
 def position(exc):
     """Where it stopped: our own frames and a reason without values."""
     import traceback
@@ -933,9 +944,7 @@ def position(exc):
         path = Path(frame.filename)
         if path.is_relative_to(Path(__file__).resolve().parents[2]):
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
-    text = "" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc)
-    print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",
-          lambda m: m[0] if re.fullmatch("[A-Z_]+",m[0]) else "[omesso]",text))[:160],flush=True)
+    reason("" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
 
 
 if __name__ == "__main__":
