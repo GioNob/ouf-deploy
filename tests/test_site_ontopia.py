@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from test_site_access import synthetic, script
 from tools.module_release.contract import digest
@@ -54,6 +56,20 @@ class Delivery(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 ontopia.snapshot(self.root, self.policy)
             path.write_bytes(original)
+
+    def test_calculator_reads_the_build_identity(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as jar:
+            jar.writestr("BOOT-INF/classes/application.yml", "a: b")
+            jar.writestr("BOOT-INF/lib/x.jar", b"x")
+            jar.writestr("META-INF/build-info.properties", b"build.version=1")
+
+        def run(cmd, cwd, **_):
+            self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
+            return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
+        with patch.object(ontopia.shutil, "which", side_effect=lambda name: "/"+name), \
+                patch.object(ontopia.subprocess, "run", side_effect=run):
+            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"]), "1"*64)
 
     def test_stage_replay(self):
         root = self.root / "next"

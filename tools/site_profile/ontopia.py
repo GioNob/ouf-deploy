@@ -154,6 +154,10 @@ def calculate(content, raw, probe):
             for name in jar.namelist():
                 if name.startswith(("BOOT-INF/classes/", "BOOT-INF/lib/")):
                     jar.extract(name, work)
+            # The launcher serves the root of the JAR too, and D-144 binds the build it reads there.
+            build = work / "BOOT-INF/classes/META-INF/build-info.properties"
+            build.parent.mkdir(parents=True, exist_ok=True)
+            build.write_bytes(jar.read("META-INF/build-info.properties"))
         cp = "BOOT-INF/classes:BOOT-INF/lib/*"
 
         def run(*cmd):
