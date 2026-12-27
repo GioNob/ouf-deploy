@@ -1,5 +1,6 @@
 """Offline only. No engine, network, PKI or credentials."""
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
