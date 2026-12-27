@@ -40,7 +40,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inputs(site, folder):
+def inputs(site, folder, *, calculate_frame=False):
     errors = []
 
     def need(obj, names, prefix="", owner="gestore del sito"):
@@ -56,7 +56,8 @@ def inputs(site, folder):
     need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
                                               "approved", "returnProof", "semanticR3", "access", "authorization"}, "Campi della distinta non ammessi")
-    need(site.get("semanticR3"), "originalCid networks queueRole semanticFrameSha256 targetSha256 predecessorMigrations rowRoles".split(),
+    need(site.get("semanticR3"), "originalCid networks queueRole targetSha256 predecessorMigrations rowRoles".split()
+         + ([] if calculate_frame else ["semanticFrameSha256"]),
          "semanticR3.", "gestore R3 e DBA")
     if site.get("semanticR3", {}).get("rowRoles"):
         need(site["semanticR3"], ["previousRowImage"], "semanticR3.", "gestore R3")
@@ -117,7 +118,7 @@ def inputs(site, folder):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
-def java_rows(archive, jar, locations, manifest):
+def java_rows(archive, jar, locations, manifest, inspect_jar=None):
     # Read only the application JAR from the verified docker-save, never unpack the filesystem.
     archive.seek(0)
     with tarfile.open(fileobj=archive, mode="r:gz") as image:
@@ -131,13 +132,15 @@ def java_rows(archive, jar, locations, manifest):
                         continue
                     require(file.isfile() and 0 < file.size <= flyway.MAX_JAR_BYTES, "JAR non valido")
                     scripts = {}
-                    rows = flyway.java_migrations(io.BytesIO(layer.extractfile(file).read()),
-                                                  locations=locations, scripts=scripts)
+                    content = layer.extractfile(file).read()
+                    rows = flyway.java_migrations(io.BytesIO(content), locations=locations, scripts=scripts)
                     require(rows, "Inventario Flyway vuoto")
                     if manifest is not None:
                         require(sorted(manifest, key=lambda x: x["name"]) ==
                                 [dict(name=k, sha256=sha(scripts[k])) for k in sorted(scripts)],
                                 "Inventario Semantic discordante")
+                    if inspect_jar:
+                        inspect_jar(content)
                     return rows
     raise ValueError("JAR assente nell'immagine")
 
@@ -264,7 +267,7 @@ def properties_bytes(props):
     return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii", "backslashreplace")
 
 
-def module_profile(site, module, plan, db, folder, staging, ctx=None):
+def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None):
     row, root = site["modules"][module], site["root"]
     peer = site.get("instanceReceipt")
     ci = row["ci"]
@@ -312,7 +315,8 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None):
                            effectiveDatasource="profile-env")
             if module == "udp":
                 binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
-            rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"), facts.get("migrations"))
+            rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"),
+                             facts.get("migrations"), inspect_jar)
             binding["expectedTail"] = [dict(version=r["version"], checksum=r["checksum"]) for r in rows]
             migration = dict(mode="spring-flyway", rollbackCompatible=False, flyway=binding)
             db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
@@ -449,9 +453,14 @@ def admit(p, defaults, network_id):
         flyway.datasource(dict(p["migration"]["flyway"], generationPeer=True), request, predecessor=False)
 
 
-def build(site, folder, staging, authorization_sources=None, *, previous=None):
-    inputs(site, folder)
+def build(site, folder, staging, authorization_sources=None, ontopia_policy=None, semantic_service=None, *,
+          previous=None):
     original_access = site.get("access")
+    require(not semantic_service or ontopia_policy, "Serve --ontopia")
+    if ontopia_policy is not None:
+        from . import ontopia
+        site = ontopia.initial(site, ontopia_policy)
+    inputs(site, folder, calculate_frame=bool(ontopia_policy))
     permissions = None
     if "authorization" in site or authorization_sources is not None:
         from . import authorization
@@ -486,6 +495,13 @@ def build(site, folder, staging, authorization_sources=None, *, previous=None):
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)
     profiles, databases, inventories = {}, {}, {}
+    delivery = {}
+
+    def inspect_semantic(content):
+        delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service))
+        site["semanticR3"]["semanticFrameSha256"] = delivery["frame"]
+        site["access"]["catalogHash"] = delivery["catalogHash"]
+
     for module in MODULES:
         row = site["modules"][module]
         ip = ipaddress.IPv4Address(row["ip"])
@@ -502,7 +518,8 @@ def build(site, folder, staging, authorization_sources=None, *, previous=None):
         databases[module] = db
         try:
             p, rows, facts = module_profile(site, module, plan, db, folder, staging,
-                                               ctx if module != "semantic" else None)
+                                               ctx if module != "semantic" else None,
+                                               inspect_semantic if module == "semantic" and ontopia_policy else None)
         except Invalid as exc:
             raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
         except contract.Held as exc:
@@ -512,7 +529,7 @@ def build(site, folder, staging, authorization_sources=None, *, previous=None):
         inventories[module] = dict(initial=initial, final=final, history=rows, artifact=facts, profileSha256=digest(p))
     release.separate(site, plan, observed, databases, profiles, inventories, receipts)
     status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
-    extra = {}
+    extra = {"ontopia": delivery} if delivery else {}
     if ctx:
         access.check(site, ctx, profiles, staging)
         extra["access"] = dict(inputSha256=digest(original_access),
@@ -544,6 +561,8 @@ def main(argv=None):
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--require-access", action="store_true")
+    parser.add_argument("--ontopia", type=Path, help="Perimetro D-180 approvato, JDK 21 e mirror locale")
+    parser.add_argument("--semantic-service", help="Servizio libpq di sola lettura per acquisire il catalogo vivo")
     parser.add_argument("--authorization-sources", nargs=3, type=Path, metavar=("ONBOARDING", "MCP", "GATEWAY"))
     parser.add_argument("--next-tls", nargs=3, action="append", metavar=("ROLE", "PEM", "DER_SHA256"))
     args = parser.parse_args(argv)
@@ -553,12 +572,13 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
             previous = None
+            sources = (args.authorization_sources, load(args.ontopia) if args.ontopia else None, args.semantic_service)
             if args.next_tls:
                 with tempfile.TemporaryDirectory(dir=args.output.parent) as baseline:
-                    build(site, args.distinta.parent, Path(baseline), args.authorization_sources)
+                    build(site, args.distinta.parent, Path(baseline), *sources)
                     previous = dict(pins=site["access"]["pins"], gateway=load(Path(baseline) / "gateway.json"))
                 site = next_tls(site, args.distinta.parent, args.next_tls)
-            batch = build(site, args.distinta.parent, staging, args.authorization_sources, previous=previous)
+            batch = build(site, args.distinta.parent, staging, *sources, previous=previous)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
@@ -568,11 +588,18 @@ def main(argv=None):
             if "book" in site["semanticR3"] and "semantic" in batch["receipts"]:
                 _write(staging / "semantic-site-v6.json", r3["site"])
             for module in MODULES:
-                _write(staging / (module + ".json"), batch["modules"][module])
+                if module != "mcp" or not args.ontopia or args.semantic_service:
+                    _write(staging / (module + ".json"), batch["modules"][module])
                 _write(staging / ("bootstrap-" + module + ".json"), batch["databases"][module])
-            _publish(staging, args.output)
-        print("D-213 — controllo offline superato. 5 banche, 5 schede,", end=" ")
+            if args.ontopia and args.output.exists():
+                from .ontopia import same_output
+                same_output(staging, args.output)
+            else:
+                _publish(staging, args.output)
+        print("D-213 — controllo superato. 5 banche, 5 schede,", end=" ")
         print(sum(len(v["history"]) for v in batch["inventories"].values()), "migrazioni.")
+        if args.ontopia and not args.semantic_service:
+            print("Base D-180. MCP sospeso fino alla lettura con --semantic-service.")
         if batch["status"] == "DRAFT":
             print("Bozze non installabili. Attesa ricevuta istanza dal DBA.")
         pending = sorted(batch["modules"].keys() - batch["receipts"].keys())

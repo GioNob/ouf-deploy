@@ -158,8 +158,26 @@ public class DiscoveryDigest {
   String discoveryDigestValue(List<SemanticDiscoveryProvider> providers, ObjectMapper json,
       BuildProperties build, ProviderCapacityProfile capacity, DiscoveryRecoveryPolicy recovery,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy policy,
-      @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId) {
+      @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
+      @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
+      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publication) throws ReflectiveOperationException {
     if (providers.size() != 2) throw new IllegalStateException();
+    String probe = System.getProperty("d213.search");
+    if (probe != null) {
+      if (!publish || !"D-180".equals(publication) || !"MIRROR_ONLY".equals(policy.name())
+          || providers.stream().filter(SemanticDiscoveryProvider::enabled).count() != 1) {
+        throw new IllegalStateException();
+      }
+      var mirror = providers.stream().filter(p -> p instanceof OntopiaMirrorProvider && p.enabled())
+          .findFirst().orElseThrow();
+      var query = new SemanticDiscoveryProvider.Query(System.getProperty("d213.kind"), probe, List.of("it", "en"));
+      for (int i = 0; i < 2; i++) {
+        if (mirror.search(query).stream().noneMatch(c -> c.canonicalUri().equals(System.getProperty("d213.iri")))) {
+          throw new IllegalStateException();
+        }
+      }
+      System.out.println("D213-LOCAL");
+    }
     for (var provider : providers) {
       if (provider instanceof OntopiaMirrorProvider mirror && mirror.enabled()
           && (mirror.checkpointIdentity() == null || mirror.checkpointIdentity().startsWith("missing:"))) {
@@ -167,6 +185,18 @@ public class DiscoveryDigest {
       }
     }
     // Deliberately NOT a Spring bean. SmartInitializingSingleton would write to the DB.
+    // Keep compilation against the predecessor possible. Never fall back to its
+    // publication-disabled constructor when the target requests D-180.
+    if (publish) {
+      return DiscoveryService.class.getConstructor(
+          org.springframework.jdbc.core.simple.JdbcClient.class, List.class,
+          it.comune.trieste.ouf.semantic.domain.SafeRdfParser.class, ObjectMapper.class,
+          org.springframework.transaction.support.TransactionTemplate.class, BuildProperties.class,
+          ProviderCapacityProfile.class, DiscoverySourcePolicy.class, DiscoveryRecoveryPolicy.class,
+          String.class, boolean.class, String.class)
+          .newInstance(null, providers, null, json, null, build, capacity, policy, recovery,
+              frameId, true, publication).configurationDigest();
+    }
     return new DiscoveryService(null, providers, null, json, null, build, capacity, policy,
         recovery, frameId).configurationDigest();
   }
