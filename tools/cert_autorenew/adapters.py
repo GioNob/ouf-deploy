@@ -64,6 +64,14 @@ def guard(path, uid=None):
         raise ValueError("Custodia TLS diversa da quella attesa")
 
 
+def closed_to_issuer(path=Path(__file__).resolve().with_name("issue.py")):
+    """The issuer is an unprivileged dynamic user and must be able to read its own program."""
+    try:
+        return not path.stat().st_mode & 0o004 or any(not p.stat().st_mode & 0o001 for p in path.parents)
+    except OSError:
+        return True
+
+
 class Internal:
     def __init__(self, state, role, row, inventory, tx):
         self.state, self.role, self.row, self.inv, self.tx = state, role, row, inventory, tx
@@ -95,7 +103,12 @@ class Internal:
         job = dict(role=self.role, attempt=self.tx["attempt"], ca=self.inv["caSha256"],
                    days=self.tx["days"], names=self.row["names"], uri=self.row["uri"], usage=self.row["usage"])
         save(self.state/(self.role+".job"), job)
-        run("systemctl", "start", "ouf-certificati@"+self.role+".service")
+        try:
+            run("systemctl", "start", "ouf-certificati@"+self.role+".service")
+        except subprocess.CalledProcessError:
+            if closed_to_issuer():
+                print("La cartella del programma non è leggibile da chi emette i certificati", flush=True)
+            raise
         current = self.check(self.new)
         if current == old:
             raise ValueError("Certificato invariato")

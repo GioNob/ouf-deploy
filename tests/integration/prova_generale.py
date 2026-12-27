@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,24 @@ def sql_directories(cfg):
 def lab_root(name):
     require(re.fullmatch("[a-z][a-z0-9]{2,10}", name), "Nome laboratorio non valido")
     return Path("/var/lib") / ("ouf-lab-" + name)
+
+
+def code_root(root):
+    return Path("/opt")/(root.name+"-code")
+
+
+def install_code(target, source=REPO):
+    """The issuer runs without privileges: a checkout under a private home is out of its reach."""
+    if target.exists():
+        return
+    work = target.with_name(target.name+".new")
+    if work.exists():
+        shutil.rmtree(work)
+    shutil.copytree(source, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    for path in (work, *work.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+    os.replace(work, target)
 
 
 def put(path, data, gid=0, mode=None):
@@ -424,7 +443,7 @@ def prepare(root, cfg, label):
         control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice="data",
         operatorRole="operator", owner="office", renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
-        codeRoot=str(REPO), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+        codeRoot=code_root(root).as_posix(), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
     site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
                                 amministratore="admin-lab", lettore="lettore", scadenza="scadenza"))
     urls = access.origins(site)
@@ -509,6 +528,9 @@ def certificate_command(root, role, *options):
                             timeout=600, capture_output=True)
     # The global expiry view includes R3 and policy observations absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
+    if result.returncode:
+        for line in result.stdout.decode("utf-8", "replace").splitlines()[-4:]:
+            reason(line)
     require(result.returncode in (0, 75), "Comando certificati")
     return transaction(root, role)
 
@@ -522,7 +544,7 @@ def initial(root, role, directory):
     if tx.get("phase") not in (manager.LIVE, manager.DONE):
         tx = certificate_command(root, role, "--iniziale")
     if tx.get("phase") not in (manager.LIVE, manager.DONE):
-        raise TimeoutError
+        raise TimeoutError("Prima emissione "+role)
     require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
 
 
@@ -633,6 +655,7 @@ def measure(table, role, entry):
 
 def databases(root, cfg):
     draft = root/"draft"
+    install_code(code_root(root))
     install_tls(root, draft)
     directory = root/"new/postgres-tls"
     directory.mkdir(exist_ok=True)

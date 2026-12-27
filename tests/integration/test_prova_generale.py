@@ -229,6 +229,24 @@ class Rehearsal(unittest.TestCase):
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
 
+    @unittest.skipIf(lab.os.name == "nt", "Permessi Linux")
+    def test_code_readable_by_issuer(self):
+        from tools.cert_autorenew import adapters
+        home = self.root/"home"
+        program = Path("tools/cert_autorenew/issue.py")
+        (home/program).parent.mkdir(parents=True)
+        (home/program).write_text("pass")
+        (home/program).chmod(0o600)
+        home.chmod(0o700)
+        self.assertTrue(adapters.closed_to_issuer(home/program))
+        for path in (self.root, *self.root.parents):
+            if not path.stat().st_mode & 0o001:
+                path.chmod(path.stat().st_mode | 0o001)
+        target = self.root/"code"
+        lab.install_code(target, home)
+        lab.install_code(target, home)
+        self.assertFalse(adapters.closed_to_issuer(target/program))
+
     def test_journal_times(self):
         journal = self.root/"giornale.json"
         journal.write_text('{"last":1.5,"items":{"mcp":{"phase":"LIVE","started":1.25}}}')
