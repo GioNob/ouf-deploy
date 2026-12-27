@@ -1,0 +1,13 @@
+[Unit]
+Description=Renew the two R3 leaves through the installed A2 books
+After=docker.service time-sync.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /opt/ouf-a2/lib/r3_cert/r3.py
+TimeoutStartSec=45min
+Restart=on-failure
+RestartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes

@@ -55,6 +55,13 @@ def java_process(row, config, deadline=None):
                (proc / "environ").read_bytes().decode().split("\0") if "=" in item)
     need(all(env.get(key) == config.get(key) for key in OPTIONS), "JVM_OPTIONS_DRIFT")
     opts = [arg for key in OPTIONS for arg in shlex.split(env.get(key, ""))]
+    # The R3 Semantic recipe passes exactly these three settings through java.args.
+    args_file = "/run/ouf-discovery-trust/java.args"
+    if row.get("r3") and opts == ["@" + args_file] and env.get("JDK_JAVA_OPTIONS") == opts[0]:
+        path = image_file(pid, args_file)
+        need(path.stat().st_size <= 1024, "JVM_TRUST_SETTINGS_UNPROVEN")
+        opts = path.read_text(encoding="ascii").splitlines()
+        need(len(opts) == 3, "JVM_TRUST_SETTINGS_UNPROVEN")
     trust = [arg for arg in opts if arg.startswith(PROP)]
     allowed = {PROP + "=" + row["trust"], PROP + "Type=PKCS12", PROP + "Password=changeit"}
     need(len(trust) == 3 and set(trust) == allowed

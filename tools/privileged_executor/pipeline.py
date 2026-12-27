@@ -1225,6 +1225,8 @@ class Cutover:
         issue, proof = None, gated_drain_proof(self, plan, cid)
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
+            if "semanticGeneration" in plan and self.forward:
+                generation_tls("stage", seq)
             issue = self.books.call("issue", seq)
             need(issue["previousHead"]["sequence"] == version and issue["payload"]["sequence"] == seq
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
@@ -1329,6 +1331,8 @@ class Cutover:
             if not (log.path / "upgrade.claim").exists():
                 self.closed(self.supervisor(plan["head"]))
             applied("upgrade", issuing_books, upgrade_scope)
+            if "semanticGeneration" in plan:
+                generation_tls("activate" if self.forward else "carry", seq)
         sup = self.supervisor(seq)
         need(sup["semanticIngress"]["profile"] == profile, "START_PROFILE_DRIFT")
         if recovering or stage["issue"]:
@@ -1403,6 +1407,8 @@ class Cutover:
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
                 row["observation"]["semantic"]["containerId"] == cid, "PROBE_CID_DRIFT"))
+            if "semanticGeneration" in plan and stage["issue"]:
+                generation_tls("verify", seq)
             need(self.authority() == chain, "FINAL_HEAD_DRIFT")
             self.ready(cid, profile, generation)
             until(lambda: self.check_verified(sup, profile, cid, seq), 60, "FINAL_READBACK_HELD",
@@ -3529,6 +3535,14 @@ def checked_queue_direction(self):
     return self.req["direction"]
 
 
+def generation_tls(action, version):
+    program = trusted(Path("/opt/ouf-a2/lib/r3_cert/r3.py"), private=True)
+    result = subprocess.run(["/usr/bin/python3", "-I", "-B", str(program), action, str(version)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=300)
+    need(result.returncode == 0, "R3_RENEWAL_RETRY")
+
+
 def transient_generation(error):
     if isinstance(error, db_generation.op.Held):
         return str(error) not in ("MIGRATION_NOT_STARTED", "MIGRATION_HISTORY_PENDING") and db_generation.transient(error)
@@ -3539,7 +3553,8 @@ def transient_generation(error):
             return False
         return reason in {
             "READINESS_HELD", "GATE_RELEASE_HELD", "INGRESS_WINDOW_EXPIRED", "FINAL_READBACK_HELD",
-            "INITIAL_INGRESS_HELD", "GATE_HELD", "LEASE_EXPIRED", "MCP_WORKER_PROOF_PENDING"}
+            "INITIAL_INGRESS_HELD", "GATE_HELD", "LEASE_EXPIRED", "MCP_WORKER_PROOF_PENDING",
+            "R3_RENEWAL_RETRY"}
     return isinstance(error, (ConnectionError, TimeoutError, BlockingIOError, subprocess.TimeoutExpired)) or (
         isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
         and isinstance(error.cmd, list) and "psql" in error.cmd)

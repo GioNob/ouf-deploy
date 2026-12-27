@@ -3864,6 +3864,7 @@ class RoundTrip(unittest.TestCase):
                         cfg["modules"] = dict(semantic=module)
                         pins = dict(profileSha256=mandate.digest(module), receiptSha256="4"*64, targetSha256="5"*64)
                         document.update(schema=row_rules.GENERATION_SITE, generation=pins, originalCid=old_id)
+                        renewal = patches.enter_context(patch.object(pipeline, "generation_tls"))
                         patches.enter_context(patch.object(pipeline.database, "generation_profile", return_value=module))
                         patches.enter_context(patch.object(pipeline.db_generation, "project", side_effect=lambda p, doc:
                             {"Config": dict(doc["Config"], Env=doc["Config"]["Env"] + ["DB=new"])}))
@@ -4063,6 +4064,10 @@ class RoundTrip(unittest.TestCase):
                 scenario("106", "return", back, old_id, release_next=True)
                 if separate:
                     self.assertTrue(checked.called)
+                    if next_mode is None:
+                        self.assertEqual([call.args for call in renewal.call_args_list], [
+                            ("stage", forward), ("activate", forward), ("verify", forward),
+                            ("carry", back), ("verify", back)])
                     self.assertTrue(all("candidate" not in call.kwargs for call in checked.call_args_list))
                     self.assertEqual(containers[old_id]["Config"], old["Config"])
 
