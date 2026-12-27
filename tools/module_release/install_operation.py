@@ -75,7 +75,7 @@ def summary(p):
     return {"imageId": p["ci"]["imageId"], "container": p["container"], "networks": p["networks"],
             "binds": [public_pin(row, {k: row[k] for k in ("target", "mode", "sha256") if k in row}) for row in section["binds"]],
             "tmpfs": section["tmpfs"], "user": section["user"], "env": [row["name"] for row in section["env"]],
-            "readiness": {key: ready[key] for key in ("port", "path", "acceptStatus", "jsonStatus", "attempts")
+            "readiness": {key: ready[key] for key in ("port", "path", "acceptStatus", "jsonStatus", "attempts", "functionsPath")
                           if key in ready}, "tls": "tls" in ready}
 
 
@@ -304,7 +304,7 @@ def finish(p, rt, root, req, defaults, networks, cid):
         require(snapshot(current) == generation and read(root, "generation.json") == signal, "GENERATION_CHANGED")
         return current
 
-    from .generation import signal_state, transient
+    from .generation import available, signal_state, transient
     # Ordinary installs use signal.json as their only dispatch witness. Still
     # validate extended witnesses if resuming a journal that already has them.
     extended = "generation" in p or (root / "signal-prepared.json").exists() or (root / "signal-sent.json").exists()
@@ -336,7 +336,7 @@ def finish(p, rt, root, req, defaults, networks, cid):
             if extended:
                 record(root, "signal-sent.json", signal)
     for _ in range(p["readiness"]["attempts"]):
-        status = ready_status(rt, live(), p["readiness"])
+        status = available(p, rt, live) if "generation" in p else ready_status(rt, live(), p["readiness"])
         if status:
             doc = live()
             if extended:
@@ -655,7 +655,7 @@ def installation_plan(p, rt, plan, request, defaults, resume):
 
 def prepare_signal(p, rt, root, live, signal):
     if "generation" in p:
-        from .generation import dispatch_once, migration_outcome, review, transient
+        from .generation import atomic_mcp, complete_dedicated, dispatch_once, review, transient
         plan = read(root, "plan.json")
         try:
             if not (root / "install-migration.json").exists():
@@ -663,11 +663,11 @@ def prepare_signal(p, rt, root, live, signal):
                 if proof["mode"] == "dedicated":
                     require(rt.process(live(), gated=True), "GATE_CHANGED")
                 record(root, "install-migration.json", proof)
-                if proof["mode"] == "dedicated":
+                if proof["mode"] == "dedicated" and not atomic_mcp(p):
                     dispatch_once(rt.migrate, signal["cid"], p["migration"]["command"])
             proof = read(root, "install-migration.json")
             if p["migration"]["mode"] == "dedicated":
-                migration_outcome(p, rt, None, live, plan, proof)
+                complete_dedicated(p, rt, None, live, plan, proof)
             else:
                 require(review(p, rt, None, live(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
             require(rt.process(live(), gated=True), "GATE_CHANGED")
@@ -695,7 +695,8 @@ def verify_installed(p, rt, root, saved, req, defaults, cid):
     doc = verify_creation(p, rt, root, saved, req, defaults, cid)
     if "generation" in p:
         installed_baseline(p, rt, root, doc, req, snapshot(doc))
-        require(ready_status(rt, doc, p["readiness"]), "TERMINAL_READINESS_CHANGED")
+        from .generation import confirm_available
+        confirm_available(p, rt, lambda: doc)
 
 
 def apply_install(p, stamp, runtime):

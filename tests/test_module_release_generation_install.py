@@ -15,6 +15,9 @@ class FirstInstall(unittest.TestCase):
     def test_transient_history(self):
         self.first_install("transient")
 
+    def test_functions_before_and_after_receipt(self):
+        self.first_install("functions")
+
     def test_transient_readiness(self):
         self.first_install("slow")
 
@@ -66,6 +69,8 @@ class FirstInstall(unittest.TestCase):
             del p["oldImage"]
             p["migration"]["flyway"]["database"] = "fresh"
             provision(p, facts)
+            if cut == "functions":
+                p["readiness"]["functionsPath"] = "/actuator/health/functions"
             rt = first.Engine(p, previous.blob)
             pg = PG
             rt.docs[pg] = dict(Id=pg, State={"Running": True}, Name="/nextpg", NetworkSettings={"Networks": {
@@ -76,7 +81,7 @@ class FirstInstall(unittest.TestCase):
                 signal(cid)
                 target.extend(flyway.reviewed_inventory(rt.inspect(cid), p["migration"]["flyway"]))
                 facts["empty"] = False
-                if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow"):
+                if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow", "functions"):
                     raise KeyboardInterrupt
 
             rt.signal = launch
@@ -121,6 +126,20 @@ class FirstInstall(unittest.TestCase):
                 self.assertLessEqual(rt.events.count("signal:1"), 1)
                 if expected == restored:
                     self.assertFalse(rt.docs[OLD]["State"]["Running"])
+                return
+            if cut == "functions":
+                up = (200, b'{"status":"UP"}')
+                down = (200, b'{"status":"INVALID","secret":"private.example"}')
+                for _ in range(2):
+                    with patch.object(rt, "probe", side_effect=[up, down]*2) as probe:
+                        result = install.apply(p, stamp, rt)
+                        self.assertEqual(result["status"], "RETRY", result)
+                        self.assertEqual(probe.call_count, 4)
+                    with patch.object(rt, "probe", side_effect=[up, up]):
+                        self.assertEqual(install.apply(p, stamp, rt)["status"], "READY")
+                self.assertEqual(rt.events.count("signal:1"), 1)
+                for file in (Path(p["journal"]) / stamp).glob("*.json"):
+                    self.assertNotIn(b"private.example", file.read_bytes())
                 return
             if cut == "slow":
                 with patch.object(rt, "probe", return_value=(None, b"")):
@@ -263,7 +282,10 @@ class FirstInstall(unittest.TestCase):
     def test_first_mcp_install_does_not_repeat_migration(self):
         self.first_mcp_install()
 
-    def first_mcp_install(self, trial=None):
+    def test_mcp_transaction_lost_before_and_after_commit(self):
+        self.first_mcp_install(atomic=True)
+
+    def first_mcp_install(self, trial=None, *, atomic=False):
         import test_module_install as first
         import test_module_release_mcp as mcp
         from tools.module_release import install_operation as install
@@ -283,6 +305,7 @@ class FirstInstall(unittest.TestCase):
         target = dict(databaseOid="43", tables=True, history=[], schema=["new table"])
         rt = first.Engine(p, case.rt.blob)
         defaults = {}
+        p["readiness"]["functionsPath"] = None
         operation.package(p, image_defaults=defaults)
         rt.image_defaults = lambda image: defaults
         pg = PG
@@ -307,6 +330,18 @@ class FirstInstall(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rt.migrate = migrate
+        if atomic:
+            p["migration"]["sqlDirectory"] = str(case.root)
+            self.enterContext(patch("tools.module_release.bootstrap.mcp_scripts", return_value=["SELECT 1;"]))
+
+            def transaction(*args):
+                if "aborted" not in rt.events:
+                    rt.events.append("aborted")
+                    return False
+                migrate(None, None)
+
+            self.enterContext(patch("tools.module_release.bootstrap.migrate_empty", side_effect=transaction))
+            rt.migrate = lambda *args: self.fail("unexpected native dispatch")
         with patch("tools.module_release.postgres.generation_facts", side_effect=database_reader(facts)), patch(
                 "tools.module_release.postgres.application_identity", side_effect=application):
             planned = install.plan(p, rt)
@@ -317,6 +352,10 @@ class FirstInstall(unittest.TestCase):
                 trial.run(self, rt, Path(p["journal"]) / stamp, action, action, "READY")
                 self.assertEqual(rt.events.count("migrate"), 1)
                 return
+            if atomic:
+                result = install.apply(p, stamp, rt)
+                self.assertEqual(result["status"], "RETRY", result)
+                self.assertTrue(facts["empty"])
             with self.assertRaises(KeyboardInterrupt):
                 self.fail(install.apply(p, stamp, rt))
             ready = install.apply(p, stamp, rt)

@@ -18,16 +18,16 @@ def reason(exc):
     return str(exc) if isinstance(exc, Held) else diagnostic("RELEASE_IO_OR_INPUT_ERROR", exc)
 
 
-def ready_status(rt, doc, contract):
+def ready_status(rt, doc, contract, *, path=None):
     if not rt.process(doc, gated=False):
         return None
-    status, body = rt.probe(doc)
+    status, body = rt.probe(doc) if path is None else rt.probe(doc, path)
     if status not in contract["acceptStatus"]:
         return None
     if "jsonStatus" in contract:
         try:
             value = json.loads(body)
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             return None
         if not isinstance(value, dict) or value.get("status") != contract["jsonStatus"]:
             return None

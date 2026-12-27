@@ -1,4 +1,5 @@
 """Linux, local Docker and a preloaded PostGIS 17 image. No pull, no published ports."""
+import hashlib
 import json
 import signal
 import os
@@ -77,7 +78,7 @@ class SeparatePostgres(unittest.TestCase):
         p.update(container="fixture", inbox=str(root), nsenter="/usr/bin/nsenter",
                  fingerprintKeyFile=str(key), oldImage="sha256:" + "a"*64,
                  gate={"command": ["java", "-jar", "/app/app.jar"]},
-                 readiness=dict(path="/ready", port=8000, attempts=3, acceptStatus=[200], jsonStatus="UP"))
+                 readiness=dict(path="/actuator/health/readiness", functionsPath=None, port=8000, attempts=3, acceptStatus=[200], jsonStatus="UP"))
         p["migration"] = dict(database["migration"], rollbackCompatible=False)
         network, = database["networks"]
         p["networks"] = {network: dict(database["networks"][network], aliases=["fixture"])}
@@ -152,6 +153,54 @@ class SeparatePostgres(unittest.TestCase):
                 self.assertEqual(claim.read_bytes(), before)
                 self.assertFalse((journal / "migration-failure.json").exists())
                 self.assertEqual(return_operation.run(p, stamp, rt)["status"], "ROLLED_BACK")
+
+    def mcp_round_trip(self, db, cid, directory):
+        db = dict(db, module="mcp", database="chat", role="chat_writer", source=None)
+        proposal = bootstrap.plan(db)
+        self.assertEqual(proposal["status"], "PLANNED", proposal)
+        stamp = proposal["planSha256"]
+        target = bootstrap.apply(db, stamp)
+        self.assertEqual(target["status"], "CREATED", target)
+        rows = [dict(version=i, checksum=hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+                for i, path in enumerate(sorted(Path(directory).glob("*.sql")), 1)]
+        p = dict(dockerSocket=SOCKET, generation=dict(bootstrapSha256=stamp),
+                 migration=dict(sqlDirectory=directory, migrations=rows))
+
+        def query(sql):
+            return docker("exec", "-u", "postgres", cid, "psql", "-XwqAt", "-d", "chat",
+                          "-v", "ON_ERROR_STOP=1", "-c", sql)
+
+        privileges = """SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+            AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+            FROM pg_roles r WHERE rolname='chat_writer'"""
+        run = subprocess.run
+        for version in (4, 6, 12, 13, 32, 38):
+            # Lose the client before the ledger insert. EOF rolls the transaction back.
+            def cut(args, *, input, **options):
+                prefix, marker, _ = input.partition(
+                    f"INSERT INTO ouf_mcp.schema_migration(version,checksum) VALUES ({version},".encode())
+                self.assertTrue(marker)
+                result = run(args, input=prefix, **options)
+                self.assertEqual(result.returncode, 0, version)
+                raise TimeoutError
+
+            with patch.object(bootstrap.subprocess, "run", side_effect=cut), self.assertRaises(TimeoutError):
+                bootstrap.migrate_empty(p, target)
+            self.assertEqual(query("SELECT to_regnamespace('ouf_mcp') IS NULL "
+                                   "AND to_regrole('ouf_mcp_retention_owner') IS NULL"), "t")
+            self.assertEqual(query(privileges), "t")
+        self.assertTrue(bootstrap.migrate_empty(p, target))
+        self.assertEqual(query("SELECT version,checksum FROM ouf_mcp.schema_migration ORDER BY version"),
+                         "\n".join(f"{r['version']}|{r['checksum']}" for r in rows))
+        self.assertEqual(query(privileges), "t")
+        self.assertEqual(query("""SELECT count(*) FROM pg_proc p JOIN pg_roles r ON p.proowner=r.oid
+            WHERE p.pronamespace='ouf_mcp'::regnamespace AND p.prosecdef AND NOT r.rolcanlogin
+              AND NOT has_schema_privilege(r.oid,'ouf_mcp','CREATE')
+              AND r.rolname IN ('ouf_mcp_retention_owner','ouf_mcp_operational_audit_owner')"""), "4")
+        query("CREATE TABLE public.saved AS SELECT 712 AS marker")
+        self.assertFalse(bootstrap.migrate_empty(p, target))
+        self.assertEqual(query("SELECT marker FROM public.saved"), "712")
+        self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), "38")
 
     def test_round_trip(self):
         try:
@@ -239,6 +288,8 @@ class SeparatePostgres(unittest.TestCase):
         ip = settings["Networks"][name]["IPAddress"]
         db = dict(journal=str(root), instanceSha256=stamp, database="fresh", role="writer",
                   module="udp", source="postgres", ip=ip)
+        if directory := os.getenv("MCP_SQL_DIRECTORY"):
+            self.mcp_round_trip(db, cid, directory)
         planned = bootstrap.plan(db)
         self.assertEqual(planned["status"], "PLANNED", planned)
         approved = planned["planSha256"]

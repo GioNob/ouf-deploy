@@ -47,6 +47,9 @@ def instance_profile(root, socket="/fixture"):
 def provision(p, facts, rt=None):
     from tools.module_release import bootstrap
     from tools.module_release.contract import digest
+    p["readiness"]["functionsPath"] = None
+    if p["module"] != "mcp":
+        p["readiness"]["path"] = "/actuator/health/readiness"
     source = None if "install" in p else ("old" if p["module"] == "mcp" else p["module"])
     profile = dict(module=p["module"], source=source, role="writer", database="fresh",
                    ip=next(iter(p["networks"].values()))["ipv4"])

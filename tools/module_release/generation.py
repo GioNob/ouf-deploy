@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-from . import contract, instance, flyway, operation as op, postgres, public_output, reviewed
+from . import bootstrap, contract, instance, flyway, operation as op, postgres, public_output, reviewed
 from .contract import SHA, digest, matches, require
 from .frame import merge_image, snapshot
 
@@ -115,10 +115,9 @@ def approved_target(p, source):
         require(source["postgresCid"] == peer["sourceCid"] and source["system"] == peer["sourceSystem"],
                 "ORIGIN_CHANGED")
     if p["module"] == "mcp":
-        first = contract.MCP_D129_MIGRATIONS[0][0]
-        suffix = [item for item in p["migration"]["migrations"] if item["version"] >= first]
-        if contract.mcp_retention_required(p["ci"], first - 1, suffix):
-            require(matches(SHA, body["admin032Sha256"]), "RETENTION_PROFILE_REQUIRED")
+        require(body["admin032Sha256"] is None, "INVALID_ADMIN_032")
+        if atomic_mcp(p):
+            require(p["ci"].get("sourceBranch") != contract.MCP_T2_SOURCE_BRANCH, "MCP_INVENTORY_CHANGED")
     return receipt
 
 
@@ -209,7 +208,14 @@ def destination(p, rt, old, candidate, source, *, empty, probe=False, final=Fals
             **{k: facts[k] for k in keys}}
 
 
+def atomic_mcp(p):
+    migration = p["migration"]
+    return p["module"] == "mcp" and ("sqlDirectory" in migration or len(migration["migrations"]) >= 4)
+
+
 def plan_binding(p, rt, old, request, defaults, *, networks=None, started=False):
+    if atomic_mcp(p) and not started:
+        bootstrap.mcp_scripts(p["migration"])
     if old is not None:
         shared = sorted(m.get("Source") or m["Destination"] for m in old["Mounts"] if m.get("RW") is not False)
         require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
@@ -347,6 +353,43 @@ def migration_outcome(p, rt, old, checked, plan, proof):
             rt.pause()
 
 
+def complete_dedicated(p, rt, old, checked, plan, proof, *, pending=True):
+    if pending and atomic_mcp(p):
+        pair = plan["generation"]
+        verify_origin(p, rt, old, plan)
+        try:
+            target = destination(p, rt, old, checked(), pair["origin"], empty=True, probe=True)
+        except op.Held as exc:
+            if str(exc) != "DATABASE_NOT_EMPTY":
+                raise
+            # A committed transaction must pass the full history and schema check below.
+        else:
+            require(target == pair["destination"] and rt.process(checked(), gated=True), "GATE_CHANGED")
+            require(proof == {"mode": "dedicated", "count": len(p["migration"]["migrations"]),
+                              "historySha256": digest(p["migration"]["migrations"])}, "MIGRATION_PLAN_CHANGED")
+            if not bootstrap.migrate_empty(p, target):
+                raise Retry("MCP_MIGRATION_UNVERIFIED")
+    migration_outcome(p, rt, old, checked, plan, proof)
+
+
+def available(p, rt, checked):
+    ready = p["readiness"]
+    status = op.ready_status(rt, checked(), ready)
+    if status and ready["functionsPath"] is not None:
+        if not op.ready_status(rt, checked(), ready, path=ready["functionsPath"]):
+            return None
+    return status
+
+
+def confirm_available(p, rt, checked):
+    for attempt in range(p["readiness"]["attempts"]):
+        if attempt:
+            rt.pause()
+        if available(p, rt, checked):
+            return
+    raise Retry("READINESS_NOT_UP")
+
+
 def launch(p, rt, root, plan, old, stage, receipt, phase):
     cid = stage["cid"]
     op.retained(p, rt, old)
@@ -359,11 +402,12 @@ def launch(p, rt, root, plan, old, stage, receipt, phase):
         require(review(p, rt, old, checked(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
         if proof["mode"] == "dedicated":
             op.record(root, "migration-intent.json", {"cid": cid})
-            dispatch_once(rt.migrate, cid, p["migration"]["command"])
+            if not atomic_mcp(p):
+                dispatch_once(rt.migrate, cid, p["migration"]["command"])
     if proof["mode"] == "dedicated":
         # After an interrupted exec, only a complete history can authorize serve.
         require(op.read(root, "migration-intent.json") == {"cid": cid}, "MIGRATION_PLAN_CHANGED")
-        migration_outcome(p, rt, old, checked, plan, proof)
+        complete_dedicated(p, rt, old, checked, plan, proof, pending=phase not in ("MIGRATED", "SIGNALLING"))
         op.confirm(root, "migration-complete.json", {"cid": cid, "status": "SUCCEEDED"})
     claim = {"cid": cid, "epoch": op.epoch(checked())}
     if signal_state(root, "release-signal", claim) == "UNSENT":
@@ -374,7 +418,7 @@ def launch(p, rt, root, plan, old, stage, receipt, phase):
         except ProcessLookupError:
             raise op.Held("GATE_NOT_RUNNING") from None
     for _ in range(p["readiness"]["attempts"]):
-        status = op.ready_status(rt, checked(), p["readiness"])
+        status = available(p, rt, checked)
         if status:
             # Admission of this exact generation also resolves a lost reply.
             op.confirm(root, "release-signal-sent.json", claim)
@@ -419,8 +463,8 @@ def confirm_ready(p, rt, root, plan, old, stage, receipt):
             and receipt["successorFrameSha256"] == stage["generation"], "RECOVERY_RECEIPT_CHANGED")
     op.retained(p, rt, old)
     candidate = rt.inspect(stage["cid"])
-    require(snapshot(candidate) == stage["generation"] and op.ready(rt, candidate, p["readiness"]),
-            "TERMINAL_READINESS_CHANGED")
+    require(snapshot(candidate) == stage["generation"], "MIGRATION_GENERATION_CHANGED")
+    confirm_available(p, rt, lambda: candidate)
     verify_final(p, rt, old, candidate, plan, stage["migration"])
     if "receiptSigning" in p and (root / "receipt.ed25519").exists():
         import module_receipt

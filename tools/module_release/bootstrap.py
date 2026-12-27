@@ -115,7 +115,7 @@ def inspect(sql, peer):
 
 def validate(p):
     ident = r"[a-z_][a-z0-9_]{0,62}"
-    require(set(p) - {"admin032"} == {"instanceSha256", "role", "database", "journal", "module", "source", "ip"}
+    require(set(p) == {"instanceSha256", "role", "database", "journal", "module", "source", "ip"}
             and matches(SHA, p["instanceSha256"]) and matches(r"[a-z][a-z0-9_-]*", p["module"])
             and str(IPv4Address(p["ip"])) == p["ip"] and (p["source"] is None or matches(ident, p["source"]))
             and all(matches(ident, p[k]) and p[k] not in ("postgres", "template0", "template1", "all")
@@ -128,21 +128,86 @@ def validate(p):
 
 
 def admin_sql(p):
-    if "admin032" in p:
-        spec = p["admin032"]
-        require(p["module"] == "mcp" and set(spec) == {"path", "sha256"}
-                and Path(spec["path"]).is_absolute(), "INVALID_ADMIN_032")
-        raw = Path(spec["path"]).read_bytes()
-        require(hashlib.sha256(raw).hexdigest() == spec["sha256"] and b"\\" not in raw,
-                "ADMIN_032_CHANGED")
-        # A reviewed transactional SQL artifact, not a psql script or a DSN.
-        return raw.decode() + """
-SELECT 1 / ((count(*)=2 AND bool_and(p.prosecdef AND NOT r.rolcanlogin
-  AND r.rolname='ouf_mcp_retention_owner') AND count(DISTINCT p.pronargs)=2)::int)
-FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_roles r ON r.oid=p.proowner
-WHERE n.nspname='ouf_mcp' AND p.proname='purge_analysis_run_history' AND p.pronargs IN (4,5);
-"""
+    require("admin032" not in p, "INVALID_ADMIN_032")
     return "CREATE EXTENSION postgis WITH SCHEMA public;" if p["module"] == "udp" else ""
+
+
+# SHA256 of the concatenated binary digests of 001..038 (D-129, LF).
+# These bytes run in a privileged session. A profile alone cannot authorize SQL.
+MCP_INVENTORY = "80a17c8f1feb0f09f74d27ae8251b1ee0f6a32c4815e2d37e0444d9eabda1dcf"
+
+
+def mcp_scripts(migration):
+    directory = Path(migration.get("sqlDirectory", ""))
+    require(directory.is_absolute(), "MCP_SQL_DIRECTORY_REQUIRED")
+    files = sorted(directory.glob("*.sql"))
+    rows = migration["migrations"]
+    require(len(files) == len(rows) == 38, "MCP_INVENTORY_CHANGED")
+    scripts = []
+    inventory = hashlib.sha256()
+    for version, (path, row) in enumerate(zip(files, rows), 1):
+        body = path.read_bytes().replace(b"\r\n", b"\n")
+        checksum = hashlib.sha256(body)
+        require(path.name.startswith(f"{version:03d}_")
+                and row == {"version": version, "checksum": checksum.hexdigest()}, "MCP_INVENTORY_CHANGED")
+        inventory.update(checksum.digest())
+        scripts.append(body.decode("utf-8"))
+    require(inventory.hexdigest() == MCP_INVENTORY, "MCP_INVENTORY_CHANGED")
+    return scripts
+
+
+def migrate_empty(p, target):
+    scripts = mcp_scripts(p["migration"])
+    args = instance.local(p, target["postgresCid"]) + ["-d", target["database"]]
+    for key in ("system", "databaseOid", "roleOid", "role"):
+        args.extend(["-v", key + "=" + target[key]])
+    args.extend(["-v", "marker=module-bootstrap/" + p["generation"]["bootstrapSha256"]])
+    # Serialize with the native migrator. Recheck the receipted empty database
+    # after acquiring the lock, including when a previous client lost its reply.
+    sql = ["""
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SET LOCAL lock_timeout='10s';
+SELECT pg_advisory_xact_lock(73012026);
+SELECT 1 / (EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
+ WHERE d.datname=current_database() AND d.oid=:'databaseOid' AND r.oid=:'roleOid'
+ AND r.rolname=:'role' AND shobj_description(r.oid,'pg_authid')=:'marker'
+ AND (SELECT system_identifier::text FROM pg_control_system())=:'system'
+ AND shobj_description(d.oid,'pg_database')=('inventory/' || (""" + INVENTORY + """))
+ AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+ AND NOT r.rolsuper AND NOT r.rolcreaterole AND NOT r.rolcreatedb))::int;
+CREATE ROLE ouf_mcp_evidence_ingress_role NOLOGIN;
+CREATE ROLE ouf_mcp_compensation_role NOLOGIN;
+CREATE ROLE ouf_mcp_maintenance_role NOLOGIN;
+CREATE ROLE ouf_mcp_retention_owner NOLOGIN;
+CREATE ROLE ouf_mcp_operational_audit_owner NOLOGIN;
+SET LOCAL ROLE :"role";
+CREATE SCHEMA ouf_mcp;
+CREATE TABLE ouf_mcp.schema_migration(version integer primary key,
+ checksum char(64) not null check (checksum ~ '^[0-9a-f]{64}$'),
+ applied_at timestamptz not null default transaction_timestamp());
+SET LOCAL search_path=pg_catalog,public;
+"""]
+    # ALTER FUNCTION OWNER needs SET and schema CREATE. Neither privilege
+    # nor membership can become visible to another session, even on a crash.
+    for version, (body, row) in enumerate(zip(scripts, p["migration"]["migrations"]), 1):
+        owner = {6: "ouf_mcp_retention_owner", 7: "ouf_mcp_retention_owner",
+                 12: "ouf_mcp_operational_audit_owner", 13: "ouf_mcp_retention_owner"}.get(version)
+        if owner:
+            sql.append(f'''RESET ROLE;
+GRANT {owner} TO :"role" WITH INHERIT TRUE, SET TRUE;
+SET LOCAL ROLE :"role";
+GRANT CREATE ON SCHEMA ouf_mcp TO {owner};''')
+        sql.append(body)
+        if owner:
+            sql.append(f'''REVOKE CREATE ON SCHEMA ouf_mcp FROM {owner};
+RESET ROLE;
+REVOKE {owner} FROM :"role";
+SET LOCAL ROLE :"role";''')
+        sql.append(f"INSERT INTO ouf_mcp.schema_migration(version,checksum) VALUES ({version},'{row['checksum']}');")
+    sql.append("COMMIT;")
+    return subprocess.run(args, input="\n".join(sql).encode(), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=120).returncode == 0
 
 
 def proposal(p, peer):
@@ -151,7 +216,7 @@ def proposal(p, peer):
             "module": p["module"], "source": p["source"], "ip": p["ip"],
             "sourceSystem": peer["sourceSystem"], "networkId": peer["networkId"],
             "instanceSha256": p["instanceSha256"], "postgresCid": peer["postgresCid"],
-            "admin032Sha256": p.get("admin032", {}).get("sha256"),
+            "admin032Sha256": None,
             "stepsSha256": digest([ROLE, DATABASE, OPEN, PREPARE, admin_sql(p)])}
 
 

@@ -255,7 +255,7 @@ class Instance(unittest.TestCase):
 
 
 class Preparation(unittest.TestCase):
-    def test_approved_sql_and_private_channel(self):
+    def test_empty_mcp_and_private_channel(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             sql = root / "032.sql"
@@ -264,6 +264,9 @@ class Preparation(unittest.TestCase):
                         dockerSocket="/local", system="456", networkId="1"*64)
             spec = dict(module="mcp", database="fresh", role="writer", admin032={
                 "path": str(sql), "sha256": hashlib.sha256(sql.read_bytes()).hexdigest()})
+            with self.assertRaisesRegex(Held, "INVALID_ADMIN_032"):
+                bootstrap.admin_sql(spec)
+            del spec["admin032"]
             secret = instance.password(root, create=True)
             with patch.object(bootstrap.subprocess, "run") as call:
                 call.return_value.returncode = 0
@@ -273,13 +276,10 @@ class Preparation(unittest.TestCase):
                 self.assertNotIn(peer["sourceCid"], args)
                 self.assertNotIn(secret, str(args))
                 query = call.call_args.kwargs["input"].decode()
-                self.assertLess(query.index("pg_control_system"), query.index("CREATE SCHEMA"))
-                self.assertLess(query.index("CREATE SCHEMA"), query.index("ALTER ROLE"))
-                self.assertIn("purge_analysis_run_history", query)
+                self.assertLess(query.index("pg_control_system"), query.index("ALTER ROLE"))
+                self.assertNotIn("CREATE SCHEMA", query)
+                self.assertNotIn("purge_analysis_run_history", query)
                 self.assertNotIn(secret, (root / "admin-intent.json").read_text())
-                sql.write_bytes(b"SELECT 2;")
-                with self.assertRaisesRegex(Held, "ADMIN_032_CHANGED"):
-                    bootstrap.admin_sql(spec)
                 self.assertEqual(call.call_count, 1)
         self.assertIn("CREATE EXTENSION postgis", bootstrap.admin_sql(dict(module="udp")))
         self.assertEqual("", bootstrap.admin_sql(dict(module="ingestion")))

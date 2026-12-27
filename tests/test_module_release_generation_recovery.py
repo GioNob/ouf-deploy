@@ -168,6 +168,48 @@ class Recovery(unittest.TestCase):
         self.assertTrue((self.root / "release-signal-sent.json").exists())
         self.assertEqual(self.rt.events.count("spring-flyway"), 1)
 
+    def test_function_wait_preserves_candidate(self):
+        self.p["readiness"]["functionsPath"] = "/actuator/health/functions"
+        self.stamp = operation.plan(self.p, self.rt)["planSha256"]
+        self.root = Path(self.p["journal"]) / self.stamp
+        approval = self.stage()
+
+        def probe(doc, path=None):
+            if path == "/actuator/health/functions":
+                return 200, b'{"status":"WAITING","detail":"private.example"}'
+            return 200, b'{"status":"UP"}'
+        with patch.object(self.rt, "probe", side_effect=probe):
+            result = operation.migrate(self.p, self.stamp, approval, self.rt)
+        self.assertEqual(result["status"], "RETRY", result)
+        self.assertFalse((self.root / "receipt.json").exists())
+        with patch.object(self.rt, "probe", return_value=(200, b'{"status":"UP"}')):
+            self.assertEqual(self.resume()["status"], "READY")
+        receipt = (self.root / "receipt.json").read_bytes()
+        up = (200, b'{"status":"UP"}')
+        for bad in ((503, b"private.example"), (200, b"private.example"), (None, b"")):
+            with patch.object(self.rt, "probe", side_effect=[up, bad]*2):
+                result = operation.apply(self.p, self.stamp, self.rt)
+                self.assertEqual(result["status"], "RETRY", result)
+                self.assertNotIn("private.example", str(result))
+                self.assertEqual((self.root / "receipt.json").read_bytes(), receipt)
+        with patch.object(self.rt, "probe", side_effect=[up, up]):
+            self.assertEqual(operation.apply(self.p, self.stamp, self.rt)["status"], "READY")
+        self.assertEqual(self.rt.events.count("spring-flyway"), 1)
+        for file in self.root.glob("*.json"):
+            self.assertNotIn(b"private.example", file.read_bytes())
+
+    def test_onboarding_cannot_skip_functions(self):
+        from tools.module_release.profile_options import validate_profile_options, UnsupportedOption
+        profile = dict(self.p, module="onboarding")
+        with self.assertRaises(UnsupportedOption):
+            validate_profile_options(profile)
+        profile["readiness"]["functionsPath"] = "/actuator/health/functions"
+        validate_profile_options(profile)
+
+    def test_missing_functions_declaration(self):
+        self.p["readiness"].pop("functionsPath", None)
+        self.assertEqual(operation.plan(self.p, self.rt)["status"], "HELD")
+
     def test_dead_gate_is_definitive(self):
         approval = self.stage()
         prepare = operation.reviewed.prepared_signal

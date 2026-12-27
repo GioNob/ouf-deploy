@@ -206,7 +206,7 @@ class Docker:
             time.sleep(1)
         raise Held("MIGRATION_TIMEOUT")
 
-    def probe(self, doc):
+    def probe(self, doc, path=None):
         r = self.p["readiness"]
         program = PROBE
         options = {}
@@ -216,7 +216,7 @@ class Docker:
             # and peer coordinates cross stdin; OpenSSL opens the files locally.
             options["input"] = json.dumps(r["tls"]).encode("ascii")
         args = [self.p["nsenter"], "--target", str(doc["State"]["Pid"]), "--net", sys.executable,
-                "-I", "-S", "-B", "-c", program, str(r["port"]), r["path"]]
+                "-I", "-S", "-B", "-c", program, str(r["port"]), path or r["path"]]
         try:
             run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options)
         except subprocess.TimeoutExpired:
