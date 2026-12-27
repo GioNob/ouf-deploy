@@ -218,12 +218,10 @@ def route_index(resources, site, data):
 def controls(site, urls):
     a = site["access"]
     rows = channels.catalogue("$CSV")
-    visibility = next(v for v in rows.values() if v["operation"] == "VISIBILITY")
-    path = "/api/internal/v1/udp/row-model/onboarding/open-data"
-    rows[path] = dict(visibility, operation="OPEN_DATA", scope="ouf.udp.onboarding.open-data.write", path=path)
     routes = []
     for path, rule in rows.items():
-        if rule["operation"] == "CUSTODY":
+        # Optional features, off until qualified: a route must not promise what the module refuses.
+        if rule["operation"] in ("CUSTODY", "CSV_VERSION"):
             continue
         role = rule["producer"].lower()
         row = {k: rule[k] for k in ("producer", "recipient", "operation", "scope")}

@@ -193,7 +193,8 @@ def prepare(site, onboarding, mcp, gateway):
     for rule in rules:
         props = rule["properties"]
         row = {k: props[k]["const"] for k in keys}
-        if row["operation"] != "CUSTODY":
+        # Optional features, off in the installer until qualified (see access.controls).
+        if row["operation"] not in ("CUSTODY", "CSV_VERSION"):
             contract.append(dict(row, path=props["url"]["pattern"].removesuffix("$")))
     generated = access.controls(site, access.origins(site))["routes"]
     projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
