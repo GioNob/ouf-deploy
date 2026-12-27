@@ -931,7 +931,7 @@ def position(exc):
     import traceback
     for frame in traceback.extract_tb(exc.__traceback__):
         path = Path(frame.filename)
-        if path.is_relative_to(ROOT):
+        if path.is_relative_to(Path(__file__).resolve().parents[2]):
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
     text = "" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc)
     print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",

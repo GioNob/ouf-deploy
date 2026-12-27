@@ -26,6 +26,20 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.pin("udp", "a"*64, "b"*64)
 
+    def test_position_names_our_code_and_hides_values(self):
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for reason in ("CI_PROVENANCE_CHANGED", "valore "+"a1"*20):
+                try:
+                    lab.require(False, reason)
+                except ValueError as exc:
+                    lab.position(exc)
+        self.assertRegex(out.getvalue(), r"Posizione test_prova_generale\.py \d+ ValueError")
+        self.assertIn("Motivo CI_PROVENANCE_CHANGED", out.getvalue())
+        self.assertIn("omesso", out.getvalue())
+        self.assertNotIn("a1a1", out.getvalue())
+
     def test_download_resume(self):
         import prova_ci as ci
         self.enterContext(patch.object(ci, "CI", self.root))
