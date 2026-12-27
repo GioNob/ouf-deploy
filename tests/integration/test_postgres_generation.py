@@ -348,6 +348,11 @@ class SeparatePostgres(unittest.TestCase):
         pair = generation.plan_binding(p, rt, previous, request, {})
         plan = {"generation": pair}
         generation.verify_empty(p, rt, previous, plan, candidate)
+        # At the gate this empty database is correct. The very same observation
+        # after a claimed successful startup must be terminal, never a retry.
+        with self.assertRaisesRegex(Held, "^FLYWAY_HISTORY_UNPROVEN$"):
+            generation.verify_ready(p, rt, previous, candidate, plan, proof)
+        generation.verify_origin(p, rt, previous, plan)
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with zipfile.ZipFile(jar) as bundle:
             for entry in bundle.namelist():
@@ -378,7 +383,7 @@ public class Start {
                    'exec java -cp "/tmp:$cp" it.comune.trieste.ouf.semantic.application.Start "$1"',
                    "start", "jdbc:postgresql://" + target + "/fresh_sem?sslmode=verify-full&sslrootcert=/fixture/ca.crt",
                    data=(password + "\n").encode())
-            generation.verify_final(p, rt, previous, candidate, plan, proof)
+            generation.verify_ready(p, rt, previous, candidate, plan, proof)
             frame = semantic.active_frame(queue, pair["destination"]["databaseOid"])
             self.assertEqual((frame["generation"], frame["digest"], queue.snapshot()), (0, "a"*64, []))
             generation.verify_origin(p, rt, previous, plan)

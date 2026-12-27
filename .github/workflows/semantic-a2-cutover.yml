@@ -101,7 +101,7 @@ jobs:
         shell: bash
         run: |
           /usr/bin/python3 -I - <<'PY'
-          import json, os, re, runpy, subprocess
+          import json, os, re, runpy
           e = os.environ
           req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                      direction=e["DIRECTION"], queue=e["QUEUE"], phase=e["PHASE"], digest=e["DIGEST"])
@@ -109,15 +109,9 @@ jobs:
               req["release"] = "next"
           if req["direction"] in ("compensate", "retry-probe"):
               req.update(failureRun=e["FAILURE_RUN"], claimSha256=e["FAILURE_CLAIM_SHA256"])
-          wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
-          out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                               input=wire, stdout=subprocess.PIPE, check=True)
-          result = json.loads(out.stdout)
-          if result.get("status") == "RETRY":
-              # Never hand the request digest to the next approval as a result.
-              with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-                  print("RETRY - Semantic in attesa. Conservato il journal della generazione.", file=f)
-              raise SystemExit("RETRY")
+          result = runpy.run_path(".github/scripts/release_review.py")["module_call"](req, semantic=True)
+          if result.get("status") == "RETURNED":
+              raise SystemExit("Semantic ripristinato. Passaggio non completato.")
           stamp = result["digest"]
           if not re.fullmatch("[0-9a-f]{64}", stamp):
               raise SystemExit("Risposta esecutore non valida")
