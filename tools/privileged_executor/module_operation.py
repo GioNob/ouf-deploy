@@ -53,6 +53,14 @@ class ModuleInstall:
         return {"status": result["status"], "digest": stamp, "receipt": result}
 
 
+def claim_review(path, phase, claim):
+    # Only a recorded RETRY lets the same approval continue its own journal.
+    if (path / (phase + ".retry")).is_file():
+        need(read(path / (phase + ".review")) == claim, "MODULE_RETRY_DRIFT")
+    else:
+        save(path / (phase + ".review"), claim)
+
+
 class ModuleRelease:
     def __init__(self, cfg, root, req):
         self.profile = cfg["modules"][req["module"]]
@@ -201,7 +209,7 @@ class ModuleRelease:
             save(path / (phase + ".result"), response)
             return response
         if phase == "rollback":
-            operation.confirm(path, "rollback.review", {"request": req, "review": review})
+            claim_review(path, "rollback", {"request": req, "review": review})
             result = self.reviewed_return() if operation.reviewed.enabled(self.profile) else return_operation.run(self.profile, req["digest"], self.runtime, recover=True)
             if result["status"] == "RETRY":
                 save(path / "rollback.retry", result, replace=True)
@@ -247,7 +255,7 @@ class ModuleRelease:
         if phase == "apply":
             need(req["digest"] == stamp, "APPROVED_PLAN_DRIFT")
             image_ids = self.image_ids(proposal["plan"])
-            operation.confirm(path, "apply.review", {"request": req, "review": review})
+            claim_review(path, "apply", {"request": req, "review": review})
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
             if ((path / "apply.retry").is_file() and operation.reviewed.enabled(self.profile)
@@ -267,7 +275,7 @@ class ModuleRelease:
             need(read(path / "apply.review")["request"]["digest"] == stamp and stage["status"] == "GATED"
                  and stage["planSha256"] == source and req["digest"] == stage["migrationSha256"],
                  "APPROVED_MIGRATION_DRIFT")
-            operation.confirm(path, "migrate.review", {"request": req, "review": review})
+            claim_review(path, "migrate", {"request": req, "review": review})
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
             try:

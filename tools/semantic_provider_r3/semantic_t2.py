@@ -1,7 +1,7 @@
 """Select the Semantic T2 peer over an authenticated R3 publication."""
 
 from copy import deepcopy
-from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, row_commitment, row_environment, row_projection
+from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, generation_commitment, row_commitment, row_environment, row_projection
 from pathlib import PurePosixPath
 import re
 
@@ -14,6 +14,7 @@ INPUT = 'semanticT2'
 SNAPSHOT = 'semanticOrigin/'
 RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v2'
 ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v5'
+GENERATION_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v6'
 ACTIVATION_BASE = 40
 RUNTIME = 'runtime-configuration.json'
 SUPERVISOR = 'supervisor/configuration.json'
@@ -91,7 +92,7 @@ def origin_pair(base):
 
 def selection(raw, document):
     value = document(raw)
-    if value.get('schema') in (RELEASE, ROW_RELEASE):
+    if value.get('schema') in (RELEASE, ROW_RELEASE, GENERATION_RELEASE):
         return release_selection(value)
     D115.exact(value, 'schema sequence base originalProfile originalCid selectedCid', DRIFT)
     require(value['schema'] == 'ouf.semantic-provider-r3-semantic-t2.v1'
@@ -106,8 +107,13 @@ def selection(raw, document):
 
 def release_selection(value):
     row = value['schema'] == ROW_RELEASE
-    require(row or value['schema'] == RELEASE, DRIFT)
+    separate = value['schema'] == GENERATION_RELEASE
+    require(row or separate or value['schema'] == RELEASE, DRIFT)
     extra = ' rowModel direction role siteSha256' if row else ''
+    if separate:
+        extra = ' generation siteSha256'
+        generation_commitment(value.get('generation'), require)
+        require(D115.hashed(value.get('siteSha256')), DRIFT)
     if row and 'allocationSha256' in value:
         require(D115.hashed(value['allocationSha256']), DRIFT)
         extra += ' allocationSha256'
@@ -115,7 +121,7 @@ def release_selection(value):
                'forwardAuthorization forwardProfile' + extra, DRIFT)
     base = A.validate(canonical(value['base']))
     forward, returning = origin_pair(base)
-    require(row or base['sequence'] not in LEGACY_EXCLUDED, DRIFT)
+    require(row or separate or base['sequence'] not in LEGACY_EXCLUDED, DRIFT)
     sequence = value['sequence']
     require(type(sequence) is int and sequence in (forward, returning), DRIFT)
     original = S.semantic_profile(value['originalProfile'])
@@ -210,7 +216,7 @@ def check_head(raw, document, previous, sequence, supersedes):
     base = requested['base']
     require(sequence == requested['sequence'] and previous['decision'] == 'OPERATE'
             and previous['sequence'] == sequence - 1 and sha(canonical(previous)) == supersedes, DRIFT)
-    if requested['schema'] in (RELEASE, ROW_RELEASE):
+    if requested['schema'] in (RELEASE, ROW_RELEASE, GENERATION_RELEASE):
         expected = requested['forwardAuthorization'] or base
         require(canonical(previous) == canonical(expected), DRIFT)
     elif sequence == 41:
@@ -223,7 +229,7 @@ def check_head(raw, document, previous, sequence, supersedes):
 
 def compose(composer, inputs, version, sequence, supersedes, document):
     selected = selection(inputs['files'][INPUT], document)
-    if selected['schema'] in (RELEASE, ROW_RELEASE):
+    if selected['schema'] in (RELEASE, ROW_RELEASE, GENERATION_RELEASE):
         return compose_release(inputs, selected, version, sequence, supersedes, document)
     base = selected['base']
     require(version == sequence == selected['sequence'] and D115.hashed(supersedes)
@@ -439,6 +445,8 @@ def observe(composed, raw, document):
     first, frame = S.semantic_observe(ingress['profile'], ingress['commands'])
     second, _ = S.semantic_observe(ingress['profile'], ingress['commands'])
     require(frame['Id'] == value['selectedCid'] and first == second, PEER)
+    if value['schema'] == GENERATION_RELEASE and value['selectedCid'] != value['originalCid']:
+        require(S.semantic_configuration(row_projection(frame)) == value['generation']['targetSha256'], PEER)
     if value.get('direction') == 'forward':
         check_row_target(frame, value['rowModel'])
     return first

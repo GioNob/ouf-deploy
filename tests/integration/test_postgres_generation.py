@@ -315,6 +315,74 @@ class SeparatePostgres(unittest.TestCase):
         self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), "38")
         return rows, migration["targetSchemaSha256"]
 
+    def semantic_round_trip(self, db, old, target, client, cert, jar):
+        # Reuse the two disposable PG17 instances. Execute Flyway and the
+        # actual package-private frame initializer from the qualified JAR.
+        import zipfile
+        sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "tools" / sub)
+                        for sub in ("privileged_executor", "")]
+        import semantic_database as semantic
+        from module_release import flyway
+        db = dict(db, module="semantic", database="fresh_sem", role="sem_writer")
+        stamp = bootstrap.plan(db)["planSha256"]
+        result = bootstrap.apply(db, stamp)
+        self.assertEqual(result["status"], "CREATED", result)
+        rows = flyway.java_migrations(jar)
+        proof = semantic.full_inventory(rows)
+        self.assertEqual(proof["count"], 55)  # regression fixture, never a deployment selector
+        name, = Docker({"dockerSocket": SOCKET}).inspect(client)["NetworkSettings"]["Networks"]
+        binding = dict(postgresCid=old, database="postgres", socket="/var/run/postgresql", schema="ouf_sem",
+                       urlEnv="OUF_SEM_DB_URL", userEnv="OUF_SEM_DB_USER", passwordEnv="OUF_SEM_DB_PASSWORD",
+                       effectiveDatasource="profile-env")
+        p = dict(module="semantic", journal=db["journal"], dockerSocket=SOCKET, readiness={"attempts": 2},
+                 networks={name: {"ipv4": db["ip"]}}, migration=dict(mode="spring-flyway", flyway=binding),
+                 generation=dict(mode="new", database=db["database"], role=db["role"], observer="postgres",
+                                 bootstrapSha256=stamp, environment=dict(OUF_SEM_DB_USER=db["role"],
+                                 OUF_SEM_DB_URL="jdbc:postgresql://" + target + "/fresh_sem")))
+        rt = Docker(p)
+        previous = dict(NetworkSettings=rt.inspect(client)["NetworkSettings"], Mounts=[], Config=dict(
+            Cmd=["java"], Entrypoint=[], Env=["OUF_SEM_DB_URL=jdbc:postgresql://" + name + "-old/postgres",
+                                             "OUF_SEM_DB_USER=postgres", "OUF_SEM_DB_PASSWORD=unused-socket"]))
+        candidate = generation.project(p, previous)
+        request = dict(candidate["Config"], HostConfig={})
+        pair = generation.plan_binding(p, rt, previous, request, {})
+        plan = {"generation": pair}
+        generation.verify_empty(p, rt, previous, plan, candidate)
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with zipfile.ZipFile(jar) as bundle:
+            for entry in bundle.namelist():
+                if entry.startswith(("BOOT-INF/classes/", "BOOT-INF/lib/")):
+                    bundle.extract(entry, work)
+        shutil.copyfile(cert, work / "ca.crt")
+        (work / "Start.java").write_text("""
+package it.comune.trieste.ouf.semantic.application;
+import org.flywaydb.core.Flyway;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+public class Start {
+  public static void main(String[] args) throws Exception {
+    var ds = new DriverManagerDataSource(args[0], "sem_writer",
+        new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine());
+    Flyway.configure().dataSource(ds).schemas("ouf_sem").defaultSchema("ouf_sem").load().migrate();
+    new DiscoveryFrame(JdbcClient.create(ds), "a".repeat(64)).initialize();
+  }
+}
+""")
+        password = instance.password(Path(db["journal"]) / ("bootstrap-" + stamp))
+        queue = semantic.generation_queue({"socket": SOCKET, "queue": {"subjectTenants": {}}}, pair)
+        for _ in range(2):
+            docker("run", "--rm", "-i", "--pull=never", "--network", "container:" + client,
+                   "-v", str(work) + ":/fixture:ro", "-w", "/fixture", "--entrypoint", "sh",
+                   os.environ["SEMANTIC_JDK_IMAGE"], "-ec",
+                   'cp="BOOT-INF/classes:BOOT-INF/lib/*"; javac -proc:none -cp "$cp" -d /tmp Start.java; '
+                   'exec java -cp "/tmp:$cp" it.comune.trieste.ouf.semantic.application.Start "$1"',
+                   "start", "jdbc:postgresql://" + target + "/fresh_sem?sslmode=verify-full&sslrootcert=/fixture/ca.crt",
+                   data=(password + "\n").encode())
+            generation.verify_final(p, rt, previous, candidate, plan, proof)
+            frame = semantic.active_frame(queue, pair["destination"]["databaseOid"])
+            self.assertEqual((frame["generation"], frame["digest"], queue.snapshot()), (0, "a"*64, []))
+            generation.verify_origin(p, rt, previous, plan)
+
     def test_round_trip(self):
         self.round_trip()
 
@@ -352,7 +420,9 @@ class SeparatePostgres(unittest.TestCase):
             self.fail("source did not start")
         # Seed only the disposable fixture, before taking the original snapshot.
         docker("exec", "-i", old, "psql", "-Xwq", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
-               data=HISTORY.replace("17,true", "21,true").encode())
+               data=(HISTORY.replace("17,true", "21,true") + (
+                   "CREATE SCHEMA ouf_sem; CREATE TABLE ouf_sem.flyway_schema_history AS "
+                   "SELECT * FROM public.flyway_schema_history;" if os.getenv("SEMANTIC_JAR") else "")).encode())
         target = name + "-new"
         cert, key = root / "server.crt", root / "server.key"
         subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
@@ -439,6 +509,8 @@ class SeparatePostgres(unittest.TestCase):
                     d213._write(output, proof)
                 print("MCP schemaProofSha256", pin)
             return
+        if jar := os.getenv("SEMANTIC_JAR"):
+            self.semantic_round_trip(db, old, target, client, cert, jar)
         if directory := os.getenv("MCP_SQL_DIRECTORY"):
             self.mcp_round_trip(db, cid, directory, client, target)
         planned = bootstrap.plan(db)

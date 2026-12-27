@@ -113,6 +113,11 @@ jobs:
           out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
                                input=wire, stdout=subprocess.PIPE, check=True)
           result = json.loads(out.stdout)
+          if result.get("status") == "RETRY":
+              # Never hand the request digest to the next approval as a result.
+              with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  print("RETRY - Semantic in attesa. Conservato il journal della generazione.", file=f)
+              raise SystemExit("RETRY")
           stamp = result["digest"]
           if not re.fullmatch("[0-9a-f]{64}", stamp):
               raise SystemExit("Risposta esecutore non valida")

@@ -132,11 +132,18 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     installed = profile["runbooks"]
     step = release_books.get("rowRoles") if isinstance(release_books, dict) else None
     replacing, activating = step == rules["STEP_A"], step == rules["STEP_B"]
+    separate = "generation" in profile.get("modules", {}).get("semantic", {})
+    if separate:
+        check(step is None and type(origin) is int and retire_return is not None, rules["HISTORY"])
+        binding = release_books["site"]
+        raw = Path(binding["path"]).read_bytes()
+        check(hashlib.sha256(raw).hexdigest() == binding["sha256"], rules["HISTORY"])
+        rules["generation_site"](json.loads(raw, object_pairs_hook=rules["unique"]), profile["modules"]["semantic"], check)
     if step is not None:
         check((replacing or activating) and type(origin) is int and retire_return is not None, rules["ROW_DRIFT"])
     else:
         check(model is None, rules["ROW_DRIFT"])
-    repeat_row = step is not None and f"retiredReturn{origin + 1}" in base
+    repeat_row = (step is not None or separate) and f"retiredReturn{origin + 1}" in base
     if activating:
         prior = base["releases"].get(str(origin - 1), {})
         check(model is not None and model["enabled"] == repeat_row and f"retiredReturn{origin}" in base
@@ -168,13 +175,14 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
                       and profile["commit"] == deploy and roles.keys() <= installed.keys(), rules["HISTORY"])
             elif repeat_row:
                 prior = base["releases"].get(str(origin), {})
-                proof = prior.get("rowModelReplacement")
-                check(model is not None and type(proof) is dict and type(release_books) is dict
-                      and prior == {**release_books, "rowModelReplacement": proof}
+                field = "generationReplacement" if separate else "rowModelReplacement"
+                proof = prior.get(field)
+                check((model is not None or separate) and type(proof) is dict and type(release_books) is dict
+                      and prior == {**release_books, field: proof}
                       and base[key] == retire_return and profile["commit"] == deploy
                       and roles.keys() <= installed.keys(), rules["HISTORY"])
             retirement[key] = retire_return
-        check(step is not None or origin not in rules["LEGACY_EXCLUDED"], rules["ROW_DRIFT"])
+        check(step is not None or separate or origin not in rules["LEGACY_EXCLUDED"], rules["ROW_DRIFT"])
         expected = set(installed)
         if (not {f"{op}-{origin}" for op in ("start", "stop", "probe")} <= expected
                 or not isinstance(release_books, dict)
@@ -197,6 +205,17 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         "d042", "volatileSource",
     } or not profile.get("nextSuccessorImage") or not profile.get("semanticDatabase"):
         raise Held("SEMANTIC_T2_PROFILE_REQUIRED")
+    if separate:
+        def safe(path):
+            check(path.is_absolute() and path.resolve(strict=True) == path, rules["HISTORY"])
+        chain = Path(profile["installRoot"]) / "authorization"
+        site = json.loads(raw, object_pairs_hook=rules["unique"])
+        rules["check_signed_origin"](site, retire_return, chain, check, safe, origin=origin)
+        if not repeat_row:
+            rules["vacant_pair"](chain, origin, check)
+        inputs = retire_return["inputs"]
+        profile = dict(profile, probe=dict(profile["probe"], C_R3_INPUTS=inputs["path"],
+                                          C_R3_INPUTS_SHA256=inputs["sha256"]))
     if replacing or activating:
         binding = release_books["site"]
         raw = Path(binding["path"]).read_bytes()
@@ -285,18 +304,18 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             previous = selected[role]
             if role in retired_roles and not repeat_row:
                 previous = {**previous, "artifactCommit": artifact}
-            if previous != pin and not (replacing and not repeat_row and role in retired_roles):
+            if previous != pin and not ((replacing or separate) and not repeat_row and role in retired_roles):
                 raise Held("SEMANTIC_T2_RELEASE_BOOK_OCCUPIED/" + role)
         selected[role] = pin
     if release:
-        if replacing:
+        if replacing or separate:
             before = proof["before"] if repeat_row else installed
             replacement = rules["row_replacement"](
                 origin, before, selected, release_books, base["releases"][str(origin - 1)],
                 lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),
                 lambda rev: reviewed_delivery(repo, rev, origin), check)
             check(not repeat_row or replacement == proof, rules["HISTORY"])
-            release_books = {**release_books, "rowModelReplacement": replacement}
+            release_books = {**release_books, ("generationReplacement" if separate else "rowModelReplacement"): replacement}
         if activating:
             rules["activation_pins"](origin, base["releases"][str(origin - 1)], release_books, selected,
                                      lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),

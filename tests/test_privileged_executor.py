@@ -40,6 +40,142 @@ DRAIN_B = dict(DRAIN, sourceMaterialsSha256=DRAIN["targetMaterialsSha256"],
 V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
 
+class SeparateSemantic(unittest.TestCase):
+    def test_gate_requires_complete_candidate_inventory(self):
+        image = {"migrations": [{"name": f"V{i}__test.sql", "sha256": "a"*64} for i in range(1, 56)]}
+        plan = {"semanticGeneration": {}, "successorImage": image}
+        cutover = SimpleNamespace(forward=True, engine=Mock())
+        with patch.object(pipeline.database, "reviewed", side_effect=mandate.Held("INVENTORY_DRIFT")):
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                pipeline.gated_drain_proof(cutover, plan, "candidate")
+
+    def test_separate_receipt_and_source_binding(self):
+        gen = pipeline.db_generation
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, new = "1"*64, "2"*64
+        instance = dict(operation="postgres-instance", sourceSystem="11", sourceCid=old,
+                        dockerSocket="/local", networkId="3"*64)
+        def record(kind, body, **extra):
+            stamp = mandate.digest(body)
+            path = root / (kind + "-" + stamp)
+            path.mkdir()
+            (path / "plan.json").write_bytes(mandate.canonical(body))
+            (path / "receipt.json").write_bytes(mandate.canonical(dict(body, planSha256=stamp, **extra)))
+            return stamp, path
+        peer, _ = record("instance", instance, status="READY", postgresCid=new, system="22")
+        body = dict(operation="module-database-bootstrap", module="semantic", database="registry",
+                    role="new_role", source="registry", system="22", sourceSystem="11", ip="192.0.2.3",
+                    postgresCid=new, instanceSha256=peer, networkId="3"*64)
+        stamp, directory = record("bootstrap", body, status="CREATED", roleOid="15", databaseOid="16")
+        p = dict(journal=str(root), module="semantic", dockerSocket="/local", networks={"net": {"ipv4": body["ip"]}},
+                 generation=dict(database="registry", role="new_role", bootstrapSha256=stamp))
+        p["readiness"] = dict(path="/actuator/health/readiness", functionsPath=None, acceptStatus=[200], jsonStatus="UP")
+        source = dict(database="registry", postgresCid=old, system="11")
+        self.assertEqual(gen.approved_target(p, source)["postgresCid"], new)
+        with self.assertRaisesRegex(gen.op.Held, "SAME_POSTGRES_INSTANCE"):
+            gen.approved_target(p, dict(source, system="22"))
+        path = directory / "receipt.json"
+        path.write_bytes(mandate.canonical(dict(json.loads(path.read_bytes()), postgresCid=old)))
+        with self.assertRaisesRegex(gen.op.Held, "BOOTSTRAP_RECEIPT_MISMATCH"):
+            gen.approved_target(p, source)
+        with self.assertRaisesRegex(mandate.Held, "SEMANTIC_R3_REQUIRED"):
+            mandate.validate(dict(operation="module-release", module="semantic"), {"modules": {"semantic": p}})
+        with self.assertRaisesRegex(mandate.Held, "SEMANTIC_R3_REQUIRED"):
+            mandate.validate(dict(operation="semantic-database-migration"), {"modules": {"semantic": p}})
+
+    def test_real_inventory_reader(self):
+        import io
+        import zipfile
+        manifest = []
+        jar = io.BytesIO()
+        with zipfile.ZipFile(jar, "w") as archive:
+            for i in range(1, 56):
+                name = f"V{i}__test.sql"
+                raw = f"SELECT {i};".encode()
+                archive.writestr("BOOT-INF/classes/db/migration/" + name, raw)
+                manifest.append(dict(name=name, sha256=hashlib.sha256(raw).hexdigest()))
+        db = pipeline.database
+        with patch.object(db.flyway, "inventory", side_effect=lambda doc, scripts:
+                          db.flyway.java_migrations(jar, scripts=scripts)):
+            rows, _ = db.reviewed({}, manifest)
+            self.assertEqual(db.full_inventory(rows)["count"], 55)
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                db.reviewed({}, manifest[:-1])
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                db.full_inventory(rows[:32] + rows[33:])
+
+    def test_history_after_gate_is_exact_not_just_latest(self):
+        gen = pipeline.db_generation
+        target = dict(postgresCid="2"*64, database="fresh", databaseOid="32")
+        rows = [dict(version=str(i), script=f"V{i}__test.sql", type="SQL", success=True, checksum=i)
+                for i in range(1, 56)]
+        proof = pipeline.database.full_inventory(rows)
+        p = dict(module="semantic", migration={"flyway": {"schema": "ouf_sem"}}, readiness={"attempts": 2})
+        plan = {"generation": {"origin": None, "destination": target}}
+        facts = dict(target, extensions={"pg_trgm": "public", "pgcrypto": "public"})
+        with (patch.object(gen, "destination", side_effect=lambda *a, **k: dict(facts)),
+              patch.object(gen.flyway, "reviewed_inventory", return_value=rows),
+              patch.object(gen.flyway, "observe") as observed):
+            current = dict(peer=target["postgresCid"], db="32", history=rows)
+            observed.side_effect = [ConnectionError(), current]
+            rt = Mock()
+            gen.verify_ready(p, rt, None, {}, plan, proof)
+            rt.pause.assert_called_once()
+            observed.side_effect = None
+            for bad in (rows[:33], rows[1:], rows[:5] + rows[6:], [dict(rows[0], checksum=0), *rows[1:]],
+                        rows + [rows[-1]]):
+                observed.return_value = dict(current, history=bad)
+                with self.assertRaisesRegex(gen.op.Held, "FLYWAY_HISTORY_UNPROVEN"):
+                    gen.verify_ready(p, rt, None, {}, plan, proof)
+
+    def test_empty_gate_then_verified_frame_and_read_only_return(self):
+        db, gen = pipeline.database, pipeline.db_generation
+        frame = dict(oid="1", generation=3, digest="1"*64)
+        pair = dict(origin={"databaseOid": "1"}, sourceFrame=frame,
+                    destination={"databaseOid": "1"}, targetFrame="2"*64)
+        plan = dict(semanticGeneration=pair, template={"Id": "old"})
+        source, target = Mock(), Mock()
+        source.query.return_value = [frame]
+        target.query.return_value = [dict(oid="1", generation=0, digest="2"*64)]
+        target.snapshot.return_value = []
+        with (patch.object(db, "generation_profile", return_value={"semanticFrameSha256": "2"*64}),
+              patch.object(db, "generation_queue", return_value=target),
+              patch.object(gen, "verify_origin") as origin, patch.object(gen, "verify_empty") as empty,
+              patch.object(gen, "verify_ready") as final, patch.object(db, "apply") as write):
+            db.verify_generation({}, source, plan, candidate={})
+            self.assertTrue(empty.call_args.kwargs["probe"])
+            target.query.assert_not_called()
+            for _ in range(2):
+                db.verify_generation({}, source, plan, candidate={}, proof={"count": 55})
+            self.assertEqual(final.call_count, 2)
+            target.query.return_value[0]["generation"] = 1
+            with self.assertRaisesRegex(mandate.Held, "FRAME_DRIFT"):
+                db.verify_generation({}, source, plan, candidate={}, proof={"count": 55})
+            target.query.side_effect = AssertionError("return must not depend on target")
+            db.verify_generation({}, source, plan)
+            write.assert_not_called()
+            self.assertEqual(origin.call_count, 5)
+            frame_copy = dict(frame, digest="3"*64)
+            source.query.return_value = [frame_copy]
+            with self.assertRaisesRegex(mandate.Held, "ORIGIN_CHANGED"):
+                db.verify_generation({}, source, plan)
+
+    def test_transient_observation_waits(self):
+        cutover = object.__new__(pipeline.Cutover)
+        cutover.cfg = {"modules": {"semantic": {"generation": {}}}}
+        cutover.req = {"digest": "1"*64}
+        cutover.execute_phase = Mock(side_effect=[pipeline.db_generation.Retry("DATABASE_CONNECTION_UNAVAILABLE"),
+                                                 {"status": "READY"}])
+        self.assertEqual(cutover.execute(None)["status"], "RETRY")
+        self.assertEqual(cutover.execute(None)["status"], "READY")
+
+    def test_separate_review_includes_every_script(self):
+        image = dict(migrations=[V33_PIN], newMigrations=[])
+        plan = dict(semanticGeneration={}, successorImage=image)
+        self.assertTrue(pipeline.migration_review(plan, {"generationReview": {"count": 1}}))
+        self.assertIsNone(pipeline.migration_review(dict(successorImage=image), {}))
+
+
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
 
@@ -2932,6 +3068,13 @@ class RoundTrip(unittest.TestCase):
             pipeline.signal_once.assert_not_called()
         self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
+    def test_separate_semantic_round_trip(self):
+        for mode in (None, "created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal",
+                     "return-signed", "return-signal", "stopped-return", "gated-return", "created-return"):
+            with self.subTest(mode=mode):
+                self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
+                                separate=True, next_mode=mode)
+
     def test_semantic_return_on_46_after_retiring_the_previous_return_45(self):
         self.round_trip(signed=True, migrations=["V30__a.sql", "V31__b.sql", "V32__c.sql"], source_sequence=44)
 
@@ -3111,7 +3254,7 @@ class RoundTrip(unittest.TestCase):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
     def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
-                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27):
+                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27, separate=False):
         from contextlib import ExitStack
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
             root = Path(d)
@@ -3344,6 +3487,9 @@ class RoundTrip(unittest.TestCase):
                     def legacy_prepare(row, profile, image):
                         return semantic.prepare(row, profile, image["ci"]["imageId"], {})
                     c.prepare_image = legacy_prepare
+                if separate and (run, next_mode) in (("105", "signed"), ("106", "return-signed")):
+                    stored["issue"] = store.read(root / ("104" if run == "105" else "109") / "stage")["issue"]
+                    patches.enter_context(patch.object(pipeline, "Books", return_value=c.books))
                 if (run, next_mode) in (("203", "signed"), ("211", "return-signed"), ("210", "before-upgrade")):
                     prior = store.read(root / ("210" if run == "211" else "202") / "stage")["issue"]
                     stored["issue"] = prior
@@ -3395,7 +3541,7 @@ class RoundTrip(unittest.TestCase):
                             self.assertRaisesRegex(mandate.Held, "SUCCESSOR_PLAN_DRIFT"):
                         c.prepare_stage(c.record("plan"))
                     self.assertFalse((root / "forward").exists())
-                if run == "201" and next_mode in ("detached", "stopped-return"):
+                if (run == "201" or separate and run == "104") and next_mode in ("detached", "stopped-return"):
                     effect = c.log.effect
                     def interrupt(name, claim, action):
                         if name == ("create" if next_mode == "detached" else "detach"):
@@ -3405,7 +3551,15 @@ class RoundTrip(unittest.TestCase):
                     with self.assertRaises(InterruptedError):
                         c.execute("review-apply")
                     return
-                if run == "201" and next_mode == "created":
+                if separate and run == "104" and next_mode in ("create.receipt", "start-gate.receipt"):
+                    def lost_receipt(path, data, **kw):
+                        if path.name == next_mode:
+                            raise InterruptedError
+                        return pipeline.save(path, data, **kw)
+                    with patch.object(store, "save", side_effect=lost_receipt), self.assertRaises(InterruptedError):
+                        c.execute("review-apply")
+                    return
+                if (run == "201" or separate and run == "104") and next_mode in ("created", "created-return"):
                     with patch.object(engine, "start_gate", side_effect=mandate.Held("fixture interruption")), self.assertRaises(mandate.Held):
                         c.execute("review-apply")
                     return
@@ -3452,8 +3606,9 @@ class RoundTrip(unittest.TestCase):
                     proof = c.record("semantic-dns-before-create")
                     self.assertEqual(proof["parent"], mandate.digest(c.record("plan")))
                     self.assertFalse(any(proof["owners"].values()))
-                if migrations and direction == "forward":
-                    self.assertEqual(second["migrationsSha256"], mandate.digest(migrations))
+                if migrations and direction == "forward" and not (separate and "committedFrom" in c.record("plan")):
+                    full = admission.return_value["migrations"] if separate else migrations
+                    self.assertEqual(second["migrationsSha256"], mandate.digest(full))
                     stage = c.record("stage")
                     signing = stage["issue"]["planSha256"] if stage["issue"] else mandate.digest(stage)
                     req.update(phase="sign", digest=signing)
@@ -3490,7 +3645,9 @@ class RoundTrip(unittest.TestCase):
                     self.assertNotIn(("start", seq), counts)
                     self.assertNotIn(("signal", cid), counts)
                     return
-                if ((run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
+                if ((separate and run == "104" and next_mode in ("signed", "signal"))
+                        or (separate and run == "109" and next_mode in ("return-signed", "return-signal"))
+                        or (run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
                         or (run == "210" and next_mode in ("return-signed", "return-signal"))
                         or (run == "106" and next_mode == "row-signed")):
                     class Interrupted(BaseException):
@@ -3573,7 +3730,28 @@ class RoundTrip(unittest.TestCase):
                 baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
                 if source_sequence == 44:
                     site = root / "site-44"
-                    store.save(site, {"image": new_image})
+                    document = {"image": new_image}
+                    if separate:
+                        module = dict(generation={"bootstrapSha256": "a"*64}, ci=cfg["successorImage"]["ci"])
+                        cfg["modules"] = dict(semantic=module)
+                        pins = dict(profileSha256=mandate.digest(module), receiptSha256="4"*64, targetSha256="5"*64)
+                        document.update(schema=row_rules.GENERATION_SITE, generation=pins, originalCid=old_id)
+                        patches.enter_context(patch.object(pipeline.database, "generation_profile", return_value=module))
+                        patches.enter_context(patch.object(pipeline.db_generation, "project", side_effect=lambda p, doc:
+                            {"Config": dict(doc["Config"], Env=doc["Config"]["Env"] + ["DB=new"])}))
+                        patches.enter_context(patch.object(pipeline.database, "generation_plan",
+                            return_value=dict(origin=dict(databaseOid="1"), sourceFrame={}, destination=dict(bootstrapReceiptSha256="4"*64))))
+                        patches.enter_context(patch.object(pipeline.database, "reviewed",
+                            return_value=([{"version": "1"}, {"version": "2"}], {})))
+                        patches.enter_context(patch.object(pipeline.database, "active_frame", return_value={}))
+                        checked = patches.enter_context(patch.object(pipeline.database, "verify_generation"))
+                        patches.enter_context(patch.object(pipeline.database, "generation_receipt"))
+                        _, projected = semantic.prepare(old, original, new_image, engine.call.return_value["Config"],
+                                                        worker_enabled=True, generation_profile=module)
+                        pins["targetSha256"] = projected["configurationSha256"]
+                        patches.enter_context(patch.object(pipeline.discovery, "Drain", side_effect=AssertionError))
+                        patches.enter_context(patch.object(pipeline.database, "apply", side_effect=AssertionError))
+                    store.save(site, document)
                     binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
                     cfg["semanticT2Base"] = {"releases": {"42": {}, "43": {}, "44": {"site": binding}},
                                              "retiredReturn44": {}, "retiredReturn45": {}}
@@ -3719,6 +3897,15 @@ class RoundTrip(unittest.TestCase):
                         return exercise(SimpleNamespace(root=root, counts=counts, head=head, db=db, admission=admission,
                             old=old_id, new=new_id, make_cutover=make_cutover, scenario=scenario,
                             cfg=cfg, model=model, metadata=metadata, book=book))
+                if separate and next_mode in ("stopped-return", "gated-return", "created-return"):
+                    scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=True)
+                    scenario("106", "return", source_sequence, old_id, release_next=True)
+                    self.assertEqual(containers[old_id]["Config"], old["Config"])
+                    self.assertEqual(counts, [("stop", source_sequence), ("start", source_sequence),
+                                              ("signal", old_id), ("probe", source_sequence)])
+                    return
+                if separate and next_mode in ("created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal"):
+                    scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=next_mode == "gated")
                 scenario("105", "forward", forward, new_id, release_next=True)
                 if source_sequence in (45, 46):
                     self.assertEqual(old["Image"] == new_image, source_sequence == 46)
@@ -3731,7 +3918,17 @@ class RoundTrip(unittest.TestCase):
                         self.assertEqual(store.read(root / "105" / "plan")["target"]["configurationSha256"], model["targetSha256"])
                 self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
+                if separate:
+                    self.assertIn("DB=new", containers[new_id]["Config"]["Env"])
+                    self.assertEqual(checked.call_args.kwargs["proof"]["count"], 2)
+                    checked.reset_mock()
+                    if next_mode in ("return-signed", "return-signal"):
+                        scenario("109", "return", back, old_id, release_next=True)
                 scenario("106", "return", back, old_id, release_next=True)
+                if separate:
+                    self.assertTrue(checked.called)
+                    self.assertTrue(all("candidate" not in call.kwargs for call in checked.call_args_list))
+                    self.assertEqual(containers[old_id]["Config"], old["Config"])
 
                 self.assertEqual(head.profile, original)
                 self.assertEqual((containers[old_id]["Name"], containers[old_id]["Image"]), ("/app", old["Image"]))

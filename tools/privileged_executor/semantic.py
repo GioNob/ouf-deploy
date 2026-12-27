@@ -80,7 +80,7 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None, generation_profile=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -113,6 +113,17 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         merge_image(cfg, image_config)
         cfg["Image"] = successor_image
         profile = {**profile, "image": successor_image}
+    if generation_profile is not None and successor_image is not None:
+        from module_release import generation
+        need(row_model is None and successor_image == generation_profile["ci"]["imageId"],
+             "SEMANTIC_GENERATION_PROFILE")
+        cfg = generation.project(generation_profile, {"Config": cfg})["Config"]
+        cfg["Labels"] = {**(cfg.get("Labels") or {}),
+                         "ouf.semantic.bootstrap": generation_profile["generation"]["bootstrapSha256"]}
+        # The retained process may have used governed SQL. Only the new
+        # process may run Flyway, and only after the R3 signal.
+        cfg["Env"] = ["SPRING_FLYWAY_ENABLED=true" if item == "SPRING_FLYWAY_ENABLED=false" else item
+                      for item in cfg["Env"]]
     if row_model is not None:
         need(cfg == expected["Config"], ROW_DRIFT)
         expected_digest = semantic_configuration(row_projection(expected))
@@ -120,7 +131,8 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == old["Id"][:12]:
         cfg["Hostname"] = ""
-    networking = original_networking(row_projection(old) if row_model is not None else old)
+    projected = row_model is not None or generation_profile is not None
+    networking = original_networking(row_projection(old) if projected else old)
     endpoints = networking["EndpointsConfig"]
     for ep in old["NetworkSettings"]["Networks"].values():
         ipam = ep.get("IPAMConfig") or {}
@@ -131,7 +143,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     if dns is not None:
         alias, aliases = dns
         name, ep = backend_endpoint(old, profile)
-        requested = requested_aliases(old, alias, aliases, row_model)
+        requested = requested_aliases(old, alias, aliases, row_model or generation_profile)
         retained = {a.lower() for a in requested} | {profile["containerName"].lower(), cfg["Hostname"].lower()}
         generated = {old["Id"], old["Id"][:12]}
         observed = {a.lower() for a in [*(ep.get("Aliases") or []), *(ep.get("DNSNames") or [])]}
@@ -152,7 +164,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         need(m["Type"] in ("volume", "bind") and declared.get(m["Destination"]) == (m["Type"], src),
              "EXPLICIT_MOUNT_REQUIRED")
     request = {**cfg, "HostConfig": host, "NetworkingConfig": networking}
-    target = semantic_configuration(row_projection(expected) if row_model is not None else expected)
+    target = semantic_configuration(row_projection(expected) if projected else expected)
     if row_model is not None:
         need(target == expected_digest and target != profile["configurationSha256"], ROW_DRIFT)
     return request, {**profile, "configurationSha256": target}
