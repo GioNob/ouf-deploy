@@ -45,27 +45,40 @@ def project(p, old):
     return dict(old, Config=dict(old["Config"], Env=updated))
 
 
+class Retry(op.Held):
+    """Observation budget exhausted. Preserve the journal and the gate."""
+
+
+def transient(exc):
+    return isinstance(exc, (Retry, OSError, subprocess.TimeoutExpired)) or (
+        isinstance(exc, op.Held) and str(exc) in {
+            "FLYWAY_READ_FAILED", "DATABASE_READ_FAILED", "ENGINE_REQUEST_FAILED", "MIGRATION_TIMEOUT"
+        })
+
+
 def database_read(p, rt, read, *args, **kwargs):
     # Retry only read-only observations, never a migration, DDL or a signal.
     for attempt in range(p["readiness"]["attempts"]):
         try:
             return read(*args, **kwargs)
-        except (ConnectionError, subprocess.TimeoutExpired, TimeoutError):
+        except (op.Held, OSError, subprocess.TimeoutExpired) as exc:
+            if not transient(exc):
+                raise
             if attempt + 1 == p["readiness"]["attempts"]:
-                raise op.Held("DATABASE_CONNECTION_UNAVAILABLE") from None
+                raise Retry("DATABASE_CONNECTION_UNAVAILABLE") from None
             rt.pause()
 
 
 def origin(p, rt, old):
     migration = p["migration"]
     if "flyway" in migration:
-        state = flyway.observe(rt, old, predecessor=True)
+        state = database_read(p, rt, flyway.observe, rt, old, predecessor=True)
         db = migration["flyway"]
         url, role = flyway.datasource(db, old["Config"], predecessor=True)
         name, oid = db["database"], state["db"]
     else:
         db = migration["database"]
-        state = postgres.observe(rt, old)
+        state = database_read(p, rt, postgres.observe, rt, old)
         require(len(state["history"]) == db["version"] > 0, "DATABASE_CHANGED")
         url, role, name = postgres.database_target(db, old, rt.inspect(db["postgresCid"]), batch_return=True)
         oid = state["databaseOid"]
@@ -144,7 +157,7 @@ def target_binding(p, receipt):
                 generationPeer=True)
 
 
-def destination(p, rt, old, candidate, source, *, empty, probe=False):
+def destination(p, rt, old, candidate, source, *, empty, probe=False, final=False):
     g = p["generation"]
     application_config(p, candidate["Config"], old)
     receipt = approved_target(p, source)
@@ -177,6 +190,11 @@ def destination(p, rt, old, candidate, source, *, empty, probe=False):
     require(all(matches(r"[1-9][0-9]*", facts[k]) for k in keys), "DATABASE_IDENTITY_REQUIRED")
     require(all(facts[k] == receipt[k] for k in keys)
             and facts["marker"] == "module-bootstrap/" + g["bootstrapSha256"], "BOOTSTRAP_RECEIPT_MISMATCH")
+    if final:
+        # The authenticated bootstrap inventory is readable even when the
+        # migration history relation has not been created. Poll this evidence
+        # before querying a missing relation as if the connection had failed.
+        require(facts["empty"] is False, "DATABASE_CHANGED")
     if probe:
         networks = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()
                     if ep["IPAddress"] == receipt["ip"]}
@@ -233,12 +251,12 @@ def review(p, rt, old, candidate, plan):
 
 def verify_final(p, rt, old, candidate, plan, proof):
     pair = plan["generation"]
-    target = destination(p, rt, old, candidate, pair["origin"], empty=False)
+    target = destination(p, rt, old, candidate, pair["origin"], empty=False, final=True)
     require(target == pair["destination"], "DESTINATION_CHANGED")
     migration = p["migration"]
     if "flyway" in migration:
         db = target_binding(p, target)
-        current = flyway.observe(rt, candidate, binding=db, observer="postgres")
+        current = database_read(p, rt, flyway.observe, rt, candidate, binding=db, observer="postgres")
         rows = current["history"]
         # Flyway can record creation of the configured schema before the first SQL migration.
         if rows and rows[0]["type"] == "SCHEMA":
@@ -251,7 +269,7 @@ def verify_final(p, rt, old, candidate, plan, proof):
     else:
         rt.candidate_cid = candidate["Id"]
         baseline = {"history": [], "schema": [], "databaseOid": target["databaseOid"]}
-        current = postgres.observed_state(rt.database(candidate, binding=target_binding(p, target)))
+        current = postgres.observed_state(database_read(p, rt, rt.database, candidate, binding=target_binding(p, target)))
         postgres.verify_state(current, baseline, migration, migrated=True)
     verify_origin(p, rt, old, plan)
 
@@ -279,6 +297,29 @@ def state(root):
     return next((value for name, value in STATES if (root / name).is_file()), "PREPARING")
 
 
+def dispatch_once(action, *args):
+    # The durable intent already exists. On a lost reply, fall through to
+    # observation just like a fresh executor finding that intent.
+    try:
+        action(*args)
+    except (OSError, subprocess.TimeoutExpired, op.Held) as exc:
+        if not transient(exc):
+            raise
+
+
+def migration_outcome(p, rt, old, checked, plan, proof):
+    for attempt in range(p["readiness"]["attempts"]):
+        try:
+            return verify_final(p, rt, old, checked(), plan, proof)
+        except op.Held as exc:
+            # An exec may still be committing. A stable mismatch at the
+            # deadline permits isolation, never replay or serving.
+            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN")
+                    or attempt + 1 == p["readiness"]["attempts"]):
+                raise
+            rt.pause()
+
+
 def launch(p, rt, root, plan, old, stage, receipt, phase):
     cid = stage["cid"]
     op.retained(p, rt, old)
@@ -291,10 +332,11 @@ def launch(p, rt, root, plan, old, stage, receipt, phase):
         require(review(p, rt, old, checked(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
         if proof["mode"] == "dedicated":
             op.record(root, "migration-intent.json", {"cid": cid})
-            rt.migrate(cid, p["migration"]["command"])
+            dispatch_once(rt.migrate, cid, p["migration"]["command"])
     if proof["mode"] == "dedicated":
         # After an interrupted exec, only a complete history can authorize serve.
-        verify_final(p, rt, old, checked(), plan, proof)
+        require(op.read(root, "migration-intent.json") == {"cid": cid}, "MIGRATION_PLAN_CHANGED")
+        migration_outcome(p, rt, old, checked, plan, proof)
         op.confirm(root, "migration-complete.json", {"cid": cid, "status": "SUCCEEDED"})
     claim = {"cid": cid, "epoch": op.epoch(checked())}
     if phase == "SIGNALLING":
@@ -302,20 +344,24 @@ def launch(p, rt, root, plan, old, stage, receipt, phase):
     else:
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
         op.record(root, "release-signal.json", claim)
-        reviewed.signal(rt, checked)
+        dispatch_once(reviewed.signal, rt, checked)
     for _ in range(p["readiness"]["attempts"]):
         status = op.ready_status(rt, checked(), p["readiness"])
         if status:
-            verify_final(p, rt, old, checked(), plan, proof)
+            migration_outcome(p, rt, old, checked, plan, proof)
             op.retained(p, rt, old)
             return dict(receipt, status="READY", readiness="UP", readyHttp=status,
                         successorFrameSha256=snapshot(checked()))
         rt.pause()
+    if not rt.process(checked(), gated=True):
+        raise Retry("READINESS_NOT_UP")
     raise op.Held("READINESS_NOT_UP")
 
 
-def finish_return(p, stamp, rt, root):
-    restored = reviewed.return_run(p, stamp, rt)
+def finish_return(p, stamp, rt, root, *, explicit=False, **publication):
+    restored = reviewed.restore_release(p, stamp, rt, **publication)
+    if explicit or restored["status"] == "RETRY":
+        return restored
     failure = reviewed.optional(root, "migration-failure.json")
     if failure is None:
         return restored
@@ -349,12 +395,32 @@ def confirm_ready(p, rt, root, plan, old, stage, receipt):
     if "receiptSigning" in p and (root / "receipt.ed25519").exists():
         import module_receipt
         module_receipt.attest(p["receiptSigning"], root)
-    lock = reviewed.lock_path(p)
-    if lock.exists():
-        reviewed.unlock(lock, root.name)
-    else:
-        reviewed.cleanup(lock, root.name)
+    return publish_ready(p, rt, root, receipt)
+
+
+def publish_ready(p, rt, root, receipt):
+    # A2 still has to persist its result, pointer and optional signature.
+    if not getattr(rt, "defer_ready_unlock", False):
+        release_ready(p, root)
     return receipt
+
+
+def release_ready(p, root):
+    # READY is immutable. A leftover lock is reconciled independently.
+    lock = reviewed.lock_path(p)
+    try:
+        if lock.exists():
+            reviewed.unlock(lock, root.name)
+        else:
+            reviewed.cleanup(lock, root.name)
+    except OSError as exc:
+        # Never replace READY with an I/O diagnostic. The next run checks
+        # ownership and retries cleanup. This sidecar is best effort only.
+        if not (root / "unlock-failure.json").exists():
+            try:
+                op.record(root, "unlock-failure.json", {"reason": op.reason(exc)})
+            except OSError:
+                pass
 
 
 def forward(p, rt, root, plan, phase, previous, observed):
@@ -411,7 +477,7 @@ def apply_candidate(p, rt, plan, old, root, result):
         rt.create(p["container"], reviewed.stamp_request(req, root))
 
     cid = op.reconcile(root, "create", {"requestSha256": plan["requestSha256"]}, created, create,
-                       proof="created.json")["cid"]
+                       proof="created.json", attempts=p["readiness"]["attempts"], pause=rt.pause)["cid"]
     result["successorCid"] = cid
     if op.never_started(rt.inspect(cid)):
         op.verify_created(p, rt, old, plan, rt.inspect(cid), root)
@@ -430,14 +496,33 @@ def apply_candidate(p, rt, plan, old, root, result):
         reviewed.before_start(p, root, cid)
         rt.start(cid)
 
-    op.reconcile(root, "start", {"cid": cid}, started, start, proof="start-generation.json")
+    op.reconcile(root, "start", {"cid": cid}, started, start, proof="start-generation.json",
+                 attempts=p["readiness"]["attempts"], pause=rt.pause)
     try:
         op.finish_apply(p, rt, plan, old, cid, root, result, True)
     except Exception as exc:
+        if transient(exc):
+            raise
         reviewed.rollback(p, rt, old, root, result, exc)
 
 
-def run(p, stamp, runtime, *, approval=None, previous=None):
+def transition(root, rt, *, returning):
+    """Select direction from durable facts before dispatching any effect."""
+    phase = state(root)
+    if returning or phase in ("RETURNING", "ROLLED_BACK"):
+        return "RETURNING"
+    if phase not in ("PREPARING", "FINISHED") and (root / "start-intent.json").exists():
+        cid = op.read(root, "created.json")["cid"]
+        require(matches(SHA, cid) and op.read(root, "start-intent.json") == {"cid": cid},
+                "START_GENERATION_CHANGED")
+        if rt.inspect(cid)["State"]["Status"] == "exited":
+            # return_state and park_guard authenticate the stopped frame
+            # even if no live process was ever observed.
+            return "RETURNING"
+    return phase
+
+
+def run(p, stamp, runtime, *, approval=None, previous=None, returning=False, **publication):
     result = {"operation": "module-release", "status": "HELD"}
     try:
         op.validate(p)
@@ -447,21 +532,21 @@ def run(p, stamp, runtime, *, approval=None, previous=None):
         root = lock.parent / stamp
         rt = runtime or op.Docker(p)
         observed = None
-        if not lock.exists() and not root.exists():
+        if not returning and not lock.exists() and not root.exists():
             require(approval is None, "MIGRATION_PLAN_CHANGED")
             observed = op.observe(p, rt, previous)
             require(digest(observed[0]) == stamp, "PLAN_CHANGED")
             reviewed.acquire(lock, stamp, observed[0])
         if lock.exists():
             reviewed.owner(lock, stamp)
+        phase = transition(root, rt, returning=returning)
+        if phase == "RETURNING":
+            if approval is not None:
+                staged(root, op.read(root, "plan.json"), approval)
+            return finish_return(p, stamp, rt, root, explicit=returning, **publication)
         plan = op.read(root if (root / "plan.json").exists() else lock, "plan.json")
         require(digest(plan) == stamp and plan["profileSha256"] == public_output.profile_binding(p, plan),
                 "PLAN_CHANGED")
-        phase = state(root)
-        if phase in ("RETURNING", "ROLLED_BACK"):
-            if approval is not None:
-                staged(root, plan, approval)
-            return finish_return(p, stamp, rt, root)
         if phase != "FINISHED":
             reviewed.owner(lock, stamp)
         if phase in ("PREPARING", "PARKING", "CREATING", "STARTING"):
@@ -470,27 +555,45 @@ def run(p, stamp, runtime, *, approval=None, previous=None):
         if phase == "FINISHED":
             receipt = op.read(root, "receipt.json")
             if receipt["status"] != "READY":
-                return reviewed.return_run(p, stamp, rt)
+                return reviewed.restore_release(p, stamp, rt)
         old = op.load_predecessor(p, rt, root)
         require(old["Id"] == plan["oldCid"] and snapshot(old) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
         stage, gated = staged(root, plan, approval)
         rt.candidate_cid = stage["cid"]
+        expected = {"digest": gated["migrationSha256"]}
+        consumed = reviewed.optional(root, "migration-review-consumed.json")
+        if phase != "GATED":
+            require(consumed == expected, "MIGRATION_REVIEW_UNPROVEN")
+        if approval is None and hasattr(rt, "migration_owner"):
+            # A2 validates the original claim even if dispatch died before
+            # copying its digest into the module journal.
+            issuer = rt.migration_owner(gated)
+            require(issuer or consumed is None, "MIGRATION_REVIEW_UNPROVEN")
+            if issuer:
+                rt.release_run = issuer
+                approval = expected["digest"]
         if phase == "FINISHED":
+            require(receipt.get("migrationSha256") == expected["digest"]
+                    and (not hasattr(rt, "migration_owner") or receipt.get("releaseRun") == rt.release_run),
+                    "RECOVERY_RECEIPT_CHANGED")
             return confirm_ready(p, rt, root, plan, old, stage, receipt)
-        if approval is None:
-            require(phase == "GATED", "MIGRATION_REVIEW_REQUIRED")
-            candidate = rt.inspect(stage["cid"])
-            require(rt.process(candidate, gated=True), "GATE_CHANGED")
+        if consumed is None and approval is None:
+            cid = reviewed.return_state(p, rt, old, root, plan)
+            require(cid == stage["cid"], "MIGRATION_GENERATION_CHANGED")
+            candidate = rt.inspect(cid)
+            require(snapshot(candidate) == stage["generation"] and rt.process(candidate, gated=True), "GATE_CHANGED")
             verify_empty(p, rt, old, plan, candidate)
-            return reviewed.resume(p, rt, stamp)
-        op.confirm(root, "migration-review-consumed.json", {"digest": approval})
+            return gated
+        if consumed is None:
+            op.record(root, "migration-review-consumed.json", expected)
         try:
             receipt = launch(p, rt, root, plan, old, stage, gated, phase)
-        except Exception as exc:
+        except op.Held as exc:
+            if transient(exc):
+                raise
             op.confirm(root, "migration-failure.json", {"reason": op.reason(exc)})
             return finish_return(p, stamp, rt, root)
         reviewed.publish_result(rt, root, receipt)
-        reviewed.unlock(lock, stamp)
-        return receipt
+        return publish_ready(p, rt, root, receipt)
     except Exception as exc:
-        return dict(result, reason=op.reason(exc))
+        return dict(result, status="RETRY" if transient(exc) else "HELD", reason=op.reason(exc))

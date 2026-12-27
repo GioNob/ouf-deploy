@@ -327,6 +327,10 @@ def finish(p, rt, root, req, defaults, networks, cid):
             return {"operation": "module-install", "status": "READY", "cid": cid, "imageId": req["Image"],
                     "frameSha256": generation, "planSha256": root.name, "readyHttp": status}
         rt.pause()
+    if "generation" in p and not rt.process(live(), gated=True):
+        # The signal was consumed. Keep observing the same process on retry.
+        from .generation import Retry
+        raise Retry("READINESS_NOT_UP")
     raise GateFailure("READINESS_NOT_UP", generation)
 
 
@@ -494,6 +498,10 @@ def apply(p, stamp, runtime=None):
         record(root, "receipt.json", result)
         return result
     except Exception as exc:
+        if "generation" in p:
+            from .generation import transient
+            if transient(exc):
+                return {"status": "RETRY", "reason": reason(exc), "planSha256": stamp}
         return {"status": "HELD", "reason": reason(exc)}
 
 
@@ -507,6 +515,11 @@ def rollback(p, stamp, runtime=None):
         body = public_output.use_plan(read(root, "plan.json"))
         require(body["operation"] == "module-install" and digest(body) == stamp
                 and body["profileSha256"] == public_output.binding("profile", p), "PLAN_CHANGED")
+        if "generation" in p and not (root / "created.json").exists():
+            defaults = rt.image_defaults(p["ci"]["imageId"])
+            req = approved_create(p, root, body, defaults)
+            confirm(root, "install-return.json", {"planSha256": stamp})
+            create_install(p, rt, root, body, req, defaults, install_claim(p, req, stamp), returning=True)
         require((root / "created.json").exists(), "CREATE_UNCERTAIN")
         cid = read(root, "created.json")["cid"]
         require(matches(SHA, cid), "CREATE_UNCERTAIN")
@@ -622,7 +635,7 @@ def installation_plan(p, rt, plan, request, defaults, resume):
 
 def prepare_signal(p, rt, root, live, signal):
     if "generation" in p:
-        from .generation import review, verify_final
+        from .generation import dispatch_once, migration_outcome, review, transient
         plan = read(root, "plan.json")
         try:
             if not (root / "install-migration.json").exists():
@@ -630,13 +643,15 @@ def prepare_signal(p, rt, root, live, signal):
                 record(root, "install-migration.json", proof)
                 if proof["mode"] == "dedicated":
                     require(rt.process(live(), gated=True), "GATE_CHANGED")
-                    rt.migrate(signal["cid"], p["migration"]["command"])
+                    dispatch_once(rt.migrate, signal["cid"], p["migration"]["command"])
             proof = read(root, "install-migration.json")
             if p["migration"]["mode"] == "dedicated":
-                verify_final(p, rt, None, live(), plan, proof)
+                migration_outcome(p, rt, None, live, plan, proof)
             else:
                 require(review(p, rt, None, live(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
         except Exception as exc:
+            if transient(exc):
+                raise
             raise GateFailure(reason(exc), signal["generation"]) from None
     record(root, "signal.json", signal)
 
@@ -644,10 +659,12 @@ def prepare_signal(p, rt, root, live, signal):
 def installed_baseline(p, rt, root, doc, req, generation):
     baseline(p, doc, predecessor_image=req["Image"])
     if "generation" in p:
-        from .generation import verify_final
+        from .generation import transient, verify_final
         try:
             verify_final(p, rt, None, doc, read(root, "plan.json"), read(root, "install-migration.json"))
         except Exception as exc:
+            if transient(exc):
+                raise
             raise GateFailure(reason(exc), generation) from None
 
 
@@ -664,7 +681,7 @@ def apply_install(p, stamp, runtime):
     try:
         validate(p)
         root = Path(p["journal"]) / stamp
-        if any((root / name).exists() for name in ("park-intent.json", "failure.json")):
+        if any((root / name).exists() for name in ("park-intent.json", "failure.json", "install-return.json")):
             return _rollback(p, stamp, runtime)
         rt = runtime or engine(p)
         if (root / "start-intent.json").exists() and not (root / "receipt.json").exists():
@@ -707,7 +724,7 @@ def dispatch_create(p, rt, req):
         raise Held("CREATE_UNCERTAIN") from None
 
 
-def create_install(p, rt, root, body, req, defaults, claim):
+def create_install(p, rt, root, body, req, defaults, claim, *, returning=False):
     def observed():
         doc = operation.named_effect(rt, p["container"], LABEL, root.name, "INSTALL_OWNER_CHANGED")
         if doc is None:
@@ -717,8 +734,11 @@ def create_install(p, rt, root, body, req, defaults, claim):
         verify_creation(p, rt, root, body, req, defaults, cid)
         return {"cid": cid}
 
-    return operation.reconcile(root, "install", claim, observed, lambda: dispatch_create(p, rt, req),
-                               proof="created.json")["cid"]
+    def create():
+        return dispatch_create(p, rt, req)
+
+    return operation.reconcile(root, "install", claim, observed, None if returning else create,
+                               proof="created.json", attempts=p["readiness"]["attempts"], pause=rt.pause)["cid"]
 
 
 def start_once(rt, root, cid):
@@ -741,7 +761,8 @@ def start_install(p, rt, root, networks, cid, checked):
         verify_empty(p, rt, None, read(root, "plan.json"), dict(checked(), NetworkSettings={"Networks": networks}))
         start_once(rt, root, cid)
 
-    operation.reconcile(root, "start", {"cid": cid}, observed, start, proof="started.json")
+    operation.reconcile(root, "start", {"cid": cid}, observed, start, proof="started.json",
+                        attempts=p["readiness"]["attempts"], pause=rt.pause)
     return checked()
 
 

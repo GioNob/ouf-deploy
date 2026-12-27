@@ -1,5 +1,6 @@
 """Linux, local Docker and a preloaded PostGIS 17 image. No pull, no published ports."""
 import json
+import signal
 import os
 from pathlib import Path
 import shutil
@@ -9,9 +10,12 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.module_release import bootstrap, generation, instance, operation
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from test_module_release import Engine, OLD, NEW, PROFILE, artifact
+from tools.module_release import bootstrap, generation, instance, operation, recovery, return_operation
 from tools.module_release.contract import Held, digest
 from tools.module_release.docker import Docker
 
@@ -46,8 +50,108 @@ class SeparatePostgres(unittest.TestCase):
                 apply(profile, stamp)
             finally:
                 os._exit(74)
-        _, status = os.waitpid(child, 0)
+        deadline = time.monotonic() + 180
+        killed = False
+        while True:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() >= deadline:
+                if killed:
+                    self.fail(f"child did not exit after SIGKILL at {proof}")
+                os.kill(child, signal.SIGKILL)
+                killed = True
+                deadline = time.monotonic() + 5
+            time.sleep(0.1)
         self.assertEqual(os.waitstatus_to_exitcode(status), 73, proof)
+
+    def release_cuts(self, database, docker_rt, previous, root, client, connection, password, rows, peer):
+        # The application frame and gate are synthetic. The two servers, SQL
+        # probes, credentials, history and the client network namespace are real.
+        from tools.module_release import flyway, postgres
+        p = json.loads(PROFILE.with_name("udp.example.json").read_bytes())
+        key = root / "release.key"
+        key.touch(mode=0o600)
+        key.write_bytes(os.urandom(32))
+        p.update(database)
+        p.update(container="fixture", inbox=str(root), nsenter="/usr/bin/nsenter",
+                 fingerprintKeyFile=str(key), oldImage="sha256:" + "a"*64,
+                 gate={"command": ["java", "-jar", "/app/app.jar"]},
+                 readiness=dict(path="/ready", port=8000, attempts=3, acceptStatus=[200], jsonStatus="UP"))
+        p["migration"] = dict(database["migration"], rollbackCompatible=False)
+        network, = database["networks"]
+        p["networks"] = {network: dict(database["networks"][network], aliases=["fixture"])}
+        p["ci"].update(workflow="ci.yml", pullRequest=2, runId=15, runAttempt=1, artifactId=17,
+                       sourceCommit="b"*40, sourceTree="c"*40, imageName="udp",
+                       manifestSchema="fixture.tested.v1", artifactPrefix="udp-artifact")
+        blob = artifact(p, root)
+        origin = p["migration"]["flyway"]["postgresCid"]
+
+        def identity(profile, candidate, url, address):
+            self.assertEqual(address, docker_rt.inspect(peer)["NetworkSettings"]["Networks"][network]["IPAddress"])
+            return json.loads(docker(*connection, data=(password + "\n" + postgres.APPLICATION_SQL).encode()))
+
+        for cut in ("first-exit", "approved"):
+            rt = Engine(p, blob)
+            rt.docs[OLD]["Mounts"] = []
+            rt.docs[OLD]["Config"]["Env"] = previous["Config"]["Env"]
+            net_id = docker_rt.inspect(client)["NetworkSettings"]["Networks"][network]["NetworkID"]
+            rt.nets[network]["NetworkID"] = net_id
+            rt.docs[OLD]["NetworkSettings"]["Networks"][network]["NetworkID"] = net_id
+            inspect = rt.inspect
+            def live(cid, missing=False):
+                if cid in (origin, peer):
+                    return docker_rt.inspect(cid)
+                return inspect(cid, missing=missing)
+            rt.inspect = live
+            planned = operation.plan(p, rt)
+            self.assertEqual(planned["status"], "PLANNED", planned)
+            stamp = planned["planSha256"]
+            journal = root / stamp
+            if cut == "first-exit":
+                start = rt.start
+                def exit_before_inspect(cid):
+                    start(cid)
+                    docker("stop", "-t", "1", client)
+                    rt.stop(cid)
+                    raise KeyboardInterrupt
+                with patch.object(rt, "start", exit_before_inspect), self.assertRaises(KeyboardInterrupt):
+                    operation.apply(p, stamp, rt)
+                self.assertFalse((journal / "candidate-epoch.json").exists())
+                result = operation.apply(p, stamp, rt)
+                self.assertEqual(result["status"], "ROLLED_BACK", result)
+                self.assertTrue(rt.docs[OLD]["State"]["Running"])
+                docker("start", client)
+                continue
+
+            with patch.object(postgres, "application_identity", identity), patch.object(flyway, "inventory", return_value=rows):
+                stage = operation.apply(p, stamp, rt)
+                self.assertEqual(stage["status"], "GATED", stage)
+                with patch.object(generation, "launch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    operation.migrate(p, stamp, stage["migrationSha256"], rt)
+                claim = journal / "migration-review-consumed.json"
+                before = claim.read_bytes()
+                send, observe = rt.signal, flyway.observe
+                reads = []
+                def deliver(cid):
+                    send(cid)
+                    if cid == NEW:
+                        docker(*connection, data=(password + "\n" + HISTORY).encode())
+                def timeout_once(*args, **kwargs):
+                    if not kwargs.get("predecessor"):
+                        reads.append(1)
+                        if len(reads) == 1:
+                            raise subprocess.TimeoutExpired("psql", 12)
+                    return observe(*args, **kwargs)
+                rt.signal = deliver
+                with patch.object(flyway, "observe", timeout_once):
+                    ready = recovery.resume(p, rt, recovery.proposal(p, rt))
+                self.assertEqual(ready["status"], "READY", ready)
+                self.assertEqual(len(reads), 2)
+                self.assertEqual(rt.events.count("signal:2"), 1)
+                self.assertEqual(claim.read_bytes(), before)
+                self.assertFalse((journal / "migration-failure.json").exists())
+                self.assertEqual(return_operation.run(p, stamp, rt)["status"], "ROLLED_BACK")
 
     def test_round_trip(self):
         try:
@@ -68,7 +172,7 @@ class SeparatePostgres(unittest.TestCase):
         self.addCleanup(docker, "rm", "-fv", old)
         for _ in range(60):
             if subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
-                              stdout=subprocess.DEVNULL).returncode == 0:
+                              stdout=subprocess.DEVNULL, timeout=5).returncode == 0:
                 break
             time.sleep(1)
         else:
@@ -80,7 +184,7 @@ class SeparatePostgres(unittest.TestCase):
         cert, key = root / "server.crt", root / "server.key"
         subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
                         "-subj", "/CN=" + target, "-addext", "subjectAltName=DNS:" + target,
-                        "-keyout", str(key), "-out", str(cert)], check=True, stderr=subprocess.DEVNULL)
+                        "-keyout", str(key), "-out", str(cert)], check=True, stderr=subprocess.DEVNULL, timeout=15)
         key.chmod(0o600)
         os.chown(key, int(docker("exec", old, "id", "-u", "postgres")), -1)
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
@@ -88,7 +192,6 @@ class SeparatePostgres(unittest.TestCase):
                        sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
         # Test-only entrypoint, itself bound into the approved plan. Exit PID 1
         # on either side of real initdb, leaving the staging directory intact.
-        from unittest.mock import patch
         def crash_once(edge):
             marker = '"$PGDATA.' + edge + '"'
             code = 71 if edge == "before" else 72
@@ -172,7 +275,8 @@ class SeparatePostgres(unittest.TestCase):
         connection = ["exec", "-i", client, "sh", "-ec",
                       'read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=verify-full PGSSLROOTCERT=/ca.crt; '
                       'exec psql -XwqAt -v ON_ERROR_STOP=1 -h "$1" -U writer -d fresh', "client", target]
-        docker(*connection, data=(password + "\n" + HISTORY).encode())
+        rows = [dict(version="1", script="V1__example.sql", type="SQL", checksum=17, success=True)]
+        self.release_cuts(p, rt, previous, root, client, connection, password, rows, cid)
         for _ in range(2):
             generation.verify_final(p, rt, previous, candidate, plan, proof)
             docker("stop", "-t", "1", client)

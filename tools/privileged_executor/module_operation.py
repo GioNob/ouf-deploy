@@ -35,6 +35,9 @@ class ModuleInstall:
             result = install.apply(profile, stamp, rt)
         else:
             result = install.rollback(profile, stamp, rt)
+        if result["status"] == "RETRY":
+            save(path / (phase + ".retry"), result, replace=True)
+            return {"status": "RETRY", "digest": stamp, "reason": result["reason"]}
         if result["status"] == "HELD":
             save(path / (phase + ".held"), result, replace=True)
             raise Held(result["reason"])
@@ -64,7 +67,12 @@ class ModuleRelease:
         if "sourcePlan" in plan:
             source = plan["sourcePlan"]
             need(hex64(source), "MODULE_PARENT_DRIFT")
-            plan = read(Path(self.profile["journal"]) / source / "plan.json")
+            parent = Path(self.profile["journal"])
+            directory = parent / source
+            if "generation" in self.profile and not (directory / "plan.json").exists():
+                directory = operation.reviewed.lock_path(self.profile)
+                operation.reviewed.owner(directory, source)
+            plan = read(directory / "plan.json")
             need(digest(plan) == source, "MODULE_PARENT_DRIFT")
         return {"candidateImageId": plan["ci"]["imageId"], "predecessorImageId": plan["oldImage"]}
 
@@ -196,6 +204,8 @@ class ModuleRelease:
             save(path / "rollback.review", {"request": req, "review": review})
             result = self.reviewed_return() if operation.reviewed.enabled(self.profile) else return_operation.run(self.profile, req["digest"], self.runtime, recover=True)
             save(path / "rollback.result", result)
+            if result["status"] == "RETRY":
+                return {"status": "RETRY", "digest": req["digest"], "reason": result["reason"]}
             need(result["status"] == "ROLLED_BACK", result.get("reason", "MODULE_RETURN_HELD"))
             response = {"digest": req["digest"], "status": result["status"]}
             if req["module"] == "mcp" and result.get("batchWriterFenced") is True:
@@ -258,7 +268,12 @@ class ModuleRelease:
                                            recover="sourcePlan" in proposal["plan"])
             except ReleaseHeld as error:
                 result = {"status": "HELD", "reason": str(error)}
+        if result["status"] == "RETRY":
+            save(path / (phase + ".retry"), result)
+            return {"status": "RETRY", "digest": result["planSha256"], "reason": result["reason"]}
         save(path / (phase + ".result"), result)
+        if "generation" in self.profile and result["status"] == "ROLLED_BACK":
+            return {"status": "ROLLED_BACK", "digest": result["planSha256"]}
         if result["status"] not in ("READY", "GATED"):
             cause = result.get("reason", "MODULE_RELEASE_HELD")
             if result.get("rollback") == "ROLLED_BACK":
@@ -280,6 +295,9 @@ class ModuleRelease:
              {"run": req["run"], "phase": phase, "planSha256": source}, replace=True)
         if "receiptSigning" in self.profile:
             module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
+        if "generation" in self.profile:
+            from module_release.generation import release_ready
+            release_ready(self.profile, directory)
         response = {"status": result["status"], "digest": source, **image_ids}
         if retention.ADMIN in proposal["plan"]:
             response["retentionReview"] = proposal["plan"][retention.ADMIN]
@@ -313,6 +331,46 @@ class ModuleRelease(_ModuleRelease):
         self.key_path = cfg.get("fingerprintKeyFile")
         if operation.reviewed.enabled(self.profile):
             self.runtime.release_run = req["run"]
+            if "generation" in self.profile:
+                self.runtime.migration_owner = self.migration_owner
+                self.runtime.defer_ready_unlock = True
+
+    def migration_owner(self, gated):
+        """Recover the one consumed claim under the host lock. Never call consume again."""
+        stamp = gated["migrationSha256"]
+        need(hex64(stamp), "MODULE_APPROVAL_DRIFT")
+        parent = self.path.parent
+        target = parent / ("module-migrate-" + stamp)
+        if not target.is_file():
+            return None
+        claim = read(target)
+        request = claim.get("request", {})
+        issuer = request.get("run")
+        need(isinstance(issuer, str) and issuer.isascii() and issuer.isdigit()
+             and hex64(claim.get("review")), "MODULE_APPROVAL_DRIFT")
+        run = parent / issuer
+        plan = read(run / "plan")
+        digest_plan = plan["planSha256"]
+        apply = read(run / "apply.review")
+        req = apply["request"]
+        need(plan["status"] == "PLANNED" and digest_plan == digest(plan["plan"])
+             and plan["plan"].get("sourcePlan", digest_plan) == gated["planSha256"]
+             and req["module"] == self.req["module"] and req["operation"] == "module-release"
+             and req["phase"] == "apply" and req["run"] == issuer and req["digest"] == digest_plan
+             and read(parent / ("module-apply-" + digest_plan)) == apply and hex64(apply["review"])
+             and read(run / "plan.review")["request"] == dict(req, phase="plan", digest=intent(req))
+             and read(run / "apply.result") == gated
+             and request == dict(req, phase="migrate", digest=stamp), "MODULE_APPROVAL_DRIFT")
+        phases = read(run / "approvals")
+        need(phases in (["apply"], ["apply", "migrate"]), "MODULE_APPROVAL_DRIFT")
+        # A claim is published before its per-run ledger and dispatch copy.
+        # Complete only those projections of the same authenticated claim.
+        if (run / "migrate.review").exists():
+            need(read(run / "migrate.review") == claim, "MODULE_APPROVAL_DRIFT")
+        if phases == ["apply"]:
+            save(run / "approvals", ["apply", "migrate"], replace=True)
+        operation.confirm(run, "migrate.review", claim)
+        return issuer
 
     def execute(self, review):
         with operation.public_output.scope(self.profile, self.req["run"], key_path=self.key_path):
@@ -368,9 +426,12 @@ class ModuleRelease(_ModuleRelease):
                 published = read(target)
                 if published != receipt:
                     reason = published.get("reason")
-                    need(not returning and phase == "apply" and run.name == origin and
+                    need(not returning and run.name == origin and
                          isinstance(reason, str) and reason.startswith("RELEASE_IO_OR_INPUT_ERROR/") and
-                         published == dict(receipt, status="HELD", reason=reason), "MODULE_RECEIPT_DRIFT")
+                         (published == dict(receipt, status="HELD", reason=reason) or
+                          phase == "migrate" and "generation" in self.profile and
+                          published == dict(operation="module-release", status="HELD", planSha256=stamp, reason=reason)),
+                         "MODULE_RECEIPT_DRIFT")
                     unlock_failure = published
             tip = {"run": run.name, "phase": phase, "planSha256": stamp}
             if current and current["planSha256"] == stamp and current["run"] != origin:
@@ -386,7 +447,7 @@ class ModuleRelease(_ModuleRelease):
                 operation.confirm(directory, "ready-before-signing.json", receipt)
                 module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
             if unlock_failure:
-                operation.confirm(run, "apply.unlock-failure", unlock_failure)
+                operation.confirm(run, phase + ".unlock-failure", unlock_failure)
                 save(target, receipt, replace=True)
             else:
                 operation.confirm(run, target.name, receipt)

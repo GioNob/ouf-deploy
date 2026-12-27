@@ -725,7 +725,7 @@ def verify_created(p, rt, old, body, doc, root):
         verify_empty(p, rt, old, body, dict(old, Config=doc["Config"]))
 
 
-def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False):
+def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False, attempts=1, pause=None):
     """Under the installation lock, observe returns a verified proof or None for absence.
 
     Never infer absence from an exception. Only the exact intent may adopt an
@@ -737,7 +737,23 @@ def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False
     pending = (root / claim).exists()
     if pending:
         confirm(root, claim, intent)
-    current = observe()
+    require(pending or perform is not None, "CREATE_UNCERTAIN")
+
+    def observed():
+        # A late Engine reply may be visible only on a subsequent inspect.
+        # Wait on the same identity, without repeating the dispatch.
+        for attempt in range(attempts):
+            if attempt:
+                pause()
+            current = observe()
+            if current is not None:
+                return current
+        return None
+
+    current = observed() if pending else observe()
+    if perform is None:
+        # Return is observation-only. An absent name is not proof of cancellation.
+        require(current is not None, "CREATE_UNCERTAIN")
     if not pending:
         require(current is None and not (root / proof).exists(), step.upper() + "_WITHOUT_INTENT")
         record(root, claim, intent)
@@ -746,11 +762,11 @@ def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False
         try:
             perform()
         except (OSError, Held):
-            current = observe()
+            current = observed()
             if current is None:
                 raise
         else:
-            current = observe()
+            current = observed()
         require(current is not None, step.upper() + "_UNCONFIRMED")
     confirm(root, proof, current)
     return current

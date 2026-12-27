@@ -264,8 +264,14 @@ def park_guard(p, rt, old, root, cid):
                     and (not signal or signal["epoch"] == observed), "START_GENERATION_CHANGED")
         else:
             require(state["Pid"] == 0 and (op.never_started(doc) or state["Status"] == "exited"), "STOP_UNCONFIRMED")
-            require(op.never_started(doc) or binding or signal or park or started,
-                    "START_GENERATION_UNCONFIRMED")
+            if not (op.never_started(doc) or binding or signal or park or started):
+                # The first process may have exited before the first inspect.
+                # This evidence authorizes isolation only, never a new START.
+                require("generation" in p and observed[1] and observed[1] != "0001-01-01T00:00:00Z"
+                        and optional(root, "created.json") == {"cid": cid}
+                        and optional(root, "create-proof.json") == {"cid": cid, "stableFrameSha256": stable(doc)}
+                        and optional(root, "start-intent.json") == {"cid": cid}
+                        and not (root / "migration-plan.json").exists(), "START_GENERATION_UNCONFIRMED")
             endpoints(projected(p, old), doc, candidate=True)
         return doc
     return verify
@@ -515,7 +521,7 @@ def confirm_return(root, cid, stamp):
         op.confirm(root, "return-intent.json", intent)
 
 
-def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, published_receipt=None):
+def restore_release(p, stamp, runtime, *, publication=None, approved_plan=None, published_receipt=None):
     from .profile_options import reviewed_return_allowed
     require(matches(SHA, stamp) and reviewed_return_allowed(p), "INVALID_RETURN_PLAN")
     lock = lock_path(p)
@@ -600,6 +606,10 @@ def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, publi
         return final
     except Exception as exc:
         result["reason"] = op.reason(exc)
+        if "generation" in p:
+            from .generation import transient
+            if transient(exc):
+                result["status"] = "RETRY"
         return result
 
 
@@ -785,7 +795,14 @@ def publish_result(rt, root, result):
 
 
 from .public_output import release_output
-return_run = release_output(return_run)
+
+
+@release_output
+def return_run(p, stamp, runtime, **publication):
+    if "generation" in p:
+        from .generation import run
+        return run(p, stamp, runtime, returning=True, **publication)
+    return restore_release(p, stamp, runtime, **publication)
 
 
 def projected(p, old):

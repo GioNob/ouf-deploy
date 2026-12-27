@@ -26,14 +26,16 @@ def proposal(p, rt):
     stamp = op.read(lock, "owner.json")["planSha256"]
     require(matches(SHA, stamp), "LOCK_OWNER_UNPROVEN")
     root = parent / stamp
-    require((root / "plan.json").is_file(), "RECOVERY_PLAN_UNPUBLISHED")
-    body = op.read(root, "plan.json")
+    preparing = "generation" in p and not (root / "stop-intent.json").exists()
+    source = lock if preparing and not (root / "plan.json").exists() else root
+    require((source / "plan.json").is_file(), "RECOVERY_PLAN_UNPUBLISHED")
+    body = op.read(source, "plan.json")
     require(digest(body) == stamp and body["profileSha256"] == op.public_output.profile_binding(p, body), "RECOVERY_PROFILE_CHANGED")
-    require(not (root / "return-intent.json").exists(), "REVIEWED_RETURN_REQUIRED")
-    require((root / "baseline.private.json").is_file(), "RECOVERY_BASELINE_UNPUBLISHED")
+    require("generation" in p or not (root / "return-intent.json").exists(), "REVIEWED_RETURN_REQUIRED")
+    require(preparing or (root / "baseline.private.json").is_file(), "RECOVERY_BASELINE_UNPUBLISHED")
     if "database" in p["migration"] and "generation" not in p:
         require((root / "database.private.json").is_file(), "DATABASE_BASELINE_UNPUBLISHED")
-    old = op.load_predecessor(p, rt, root)
+    old = rt.inspect(body["oldCid"]) if preparing else op.load_predecessor(p, rt, root)
     require(old["Id"] == body["oldCid"] and snapshot(old) == body["oldFrameSha256"], "RECOVERY_BASELINE_CHANGED")
     frames = {}
     for role in ("container", "retainedName", "failedName"):
@@ -46,6 +48,9 @@ def proposal(p, rt):
         proposal["candidateReview"] = body["candidateReview"]
     if "mcp-retention-admin-032" in body:
         proposal["mcp-retention-admin-032"] = body["mcp-retention-admin-032"]
+    if "generation" in p and hasattr(rt, "release_run"):
+        # Two bounded waits can leave identical frames and journal entries.
+        proposal["recoveryRun"] = rt.release_run
     return op.reviewed.recovery_review(p, root, body, proposal, old) if op.reviewed.enabled(p) else proposal
 
 
@@ -180,8 +185,5 @@ resume = op.public_output.release_output(resume)
 
 
 def generation_resume(p, rt, stamp):
-    from .generation import run, state
-    root = Path(p["journal"]) / stamp
-    if state(root) in ("PREPARING", "PARKING", "CREATING", "STARTING", "GATED", "FINISHED"):
-        return run(p, stamp, rt)
-    return op.reviewed.resume(p, rt, stamp)
+    from .generation import run
+    return run(p, stamp, rt)
