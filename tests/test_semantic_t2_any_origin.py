@@ -549,6 +549,30 @@ class AnyOrigin(unittest.TestCase):
         origin = self.issue(self.selected(base, retained), base)
         C = self.C
         pins = dict(profileSha256="3"*64, receiptSha256="4"*64, targetSha256="5"*64)
+        # Bind synthetic TLS sources into the fixture's original authenticated publication.
+        head = C.document(origin["authorization"])
+        docs = origin["documents"]
+        prefix = f"versions/{head['sequence']}/"
+        runtime = C.document(docs[prefix + T2.RUNTIME])
+        for role, row in head["roles"].items():
+            adapter = role == "adapter"
+            policy = prefix + f"documents/{role}/frame-policy.json"
+            broker = prefix + f"broker/{role}.json"
+            uid = 10006 if adapter else 636
+            sources = [dict(source="/fixture/" + name, readOnly=True, uid=uid, gid=uid, mode=0o600,
+                            maxBytes=131072, sha256="1"*64,
+                            target="/run/" + name if adapter else "/run/ouf-semantic-provider/historical-apisix.yaml")
+                       for name in (("server.crt", "server.key") if adapter else ("apisix.yaml",))]
+            docs[policy] = C.canonical(dict(C.document(docs[policy]), sources=sources))
+            admission = C.document(docs[broker])
+            admission["framePolicyBinding"]["sha256"] = row["framePolicySha256"] = C.sha(docs[policy])
+            admission["creationFrameObserverBinding"]["configuration"] = admission["framePolicyBinding"]
+            docs[broker] = C.canonical(admission)
+            row["admissionConfigurationSha256"] = C.sha(docs[broker])
+            runtime["admissionConfigurations"][row["containerId"]]["sha256"] = C.sha(docs[broker])
+        docs[prefix + T2.RUNTIME] = C.canonical(runtime)
+        head["runtimeConfigurationSha256"] = C.sha(docs[prefix + T2.RUNTIME])
+        origin["authorization"] = C.canonical(head)
 
         def select(forward=None):
             inputs = self.selected(origin, retained, forward)
@@ -556,6 +580,7 @@ class AnyOrigin(unittest.TestCase):
             choice = C.document(files[T2.INPUT])
             target = dict(choice["originalProfile"], image="sha256:"+"7"*64, configurationSha256="5"*64)
             choice.update(schema=T2.GENERATION_RELEASE, generation=pins, siteSha256="8"*64,
+                          renewal=dict(ca="7"*64, routes="6"*64),
                           forwardProfile=target if forward else None)
             files[T2.INPUT] = C.canonical(choice)
             files["semanticProfile"] = C.canonical(choice["originalProfile"] if forward else target)
@@ -573,6 +598,37 @@ class AnyOrigin(unittest.TestCase):
         back = self.issue(select(forward), forward)
         self.assertEqual(self.fixture.head(back)["authorization"]["supersedes"], C.sha(forward["authorization"]))
         T2.retained_authorization(selected["base"], self.fixture.head(back)["authorization"])
+        for publication in (forward, back):
+            result = C.document(publication["authorization"])
+            path = f"versions/{result['sequence']}/"
+            code = publication["documents"][path + "source/" + C.OBSERVER_V2]
+            compile(code, "<sealed renewal observer>", "exec")
+            self.assertIn(b"admitted(policy, json.loads(", code)
+            for role in head["roles"]:
+                broker = C.document(publication["documents"][path + f"broker/{role}.json"])
+                self.assertEqual(broker["creationFrameObserverBinding"]["source"]["sha256"], C.sha(code))
+        # The emergency book keeps the current Semantic CID and image.
+        def tls_only(prior=None):
+            data = select(prior)
+            files = data["files"]
+            choice = C.document(files[T2.INPUT])
+            del choice["generation"]
+            choice.update(schema=T2.TLS_RELEASE, selectedCid=choice["originalCid"],
+                          forwardProfile=choice["originalProfile"] if prior else None)
+            files["semanticProfile"] = C.canonical(choice["originalProfile"])
+            files[T2.INPUT] = C.canonical(choice)
+            return data
+
+        bridge = self.issue(tls_only(), origin)
+        restored = self.issue(tls_only(bridge), bridge)
+        self.assertEqual(C.document(restored["authorization"])["supersedes"], C.sha(bridge["authorization"]))
+        tampered = tls_only()
+        tampered["files"]["semanticProfile"] = inputs["files"]["semanticProfile"]
+        with self.assertRaises(T2.A.OperationDenied):
+            self.issue(tampered, origin)
+        del selected["renewal"]
+        with self.assertRaises(T2.A.OperationDenied):
+            T2.selection(C.canonical(selected), C.document)
 
     def test_row_model_signed_pair(self):
         base, retained = list(self.publications())[-1]
@@ -985,6 +1041,7 @@ class AnyOrigin(unittest.TestCase):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).decode().strip()
         names = ('scripts/semantic-t2-r3-book.py', 'tools/semantic_provider_r3/semantic_t2.py',
+                 'tools/semantic_provider_r3/renewable_tls.py',
                  'tools/privileged_executor/semantic_t2_install_books.py', self.C.MANDATES)
         overrides = {name: (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
                      for name in (*names, 'scripts/gen_r3_runbook_delivery.py',

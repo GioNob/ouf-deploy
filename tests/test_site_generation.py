@@ -64,6 +64,13 @@ class Generation(unittest.TestCase):
         path = self.root / "return.json"
         path.write_text(json.dumps(self.site))
         self.assertEqual(d213.main([str(path), str(self.root / "verified")]), 0)
+        semantic = observations["semantic"]
+        for section, key, value in (("return", "cid", "0"*64), ("candidate", "container", "other"),
+                                    ("receipt", "probe", "PENDING"), ("candidate", "frameSha256", "0"*64)):
+            with self.subTest(section=section), patch.dict(semantic[section], {key: value}), self.assertRaises(ValueError):
+                approved["observations"]["semantic"] = contract.digest(semantic)
+                release.separate_return(batch, approved, observations)
+        approved["observations"]["semantic"] = contract.digest(semantic)
         item = observations["ingestion"]
         with patch.dict(item, status="RETRY"), self.assertRaises(TimeoutError):
             release.separate_return(batch, approved, observations)
@@ -87,15 +94,59 @@ class Generation(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.build()
 
+    def test_semantic_r3(self):
+        batch = self.complete()
+        p = batch["modules"]["semantic"]
+        self.assertNotIn("install", p)
+        contract.validate(p)
+        self.assertEqual(p["oldImage"], self.site["origin"]["modules"]["semantic"]["imageId"])
+        self.assertEqual(p["container"], "old-semantic")
+        self.assertEqual(p["networks"]["apps"]["ipv4"], "192.0.2.14")
+        self.assertNotIn("fingerprintKeyFile", p)
+        artifact = batch["inventories"]["semantic"]["artifact"]
+        r3 = artifact["r3"]
+        self.assertEqual(p["semanticMigrationsSha256"], contract.digest(artifact["migrations"]))
+        self.assertEqual(set(p["ci"]), set(contract.CI_COORDINATES))
+        self.assertEqual(r3["queue"]["container"], batch["origin"]["sourceCid"])
+        self.assertEqual(r3["queue"]["database"], batch["databases"]["semantic"]["source"])
+        self.assertEqual(r3["site"]["generation"]["receiptSha256"], contract.digest(batch["receipts"]["semantic"]))
+        options = self.site["semanticR3"]
+        with patch.dict(options, rowRoles=True), self.assertRaisesRegex(ValueError, "previousRowImage"):
+            self.build()
+        with patch.dict(options, semanticFrameSha256="bad"), self.assertRaisesRegex(ValueError, "SEMANTIC_GENERATION_PROFILE"):
+            self.build()
+
+    def test_retained_identity_is_semantic_only(self):
+        for name, row in self.site["modules"].items():
+            for key in ("container", "ip"):
+                old = self.site["origin"]["modules"][name]
+                value = old[key] if name != "semantic" else ("wrong" if key == "container" else "192.0.2.72")
+                with self.subTest(name=name, key=key), patch.dict(row, {key: value}), self.assertRaises(ValueError):
+                    self.build()
+
     def test_command(self):
         self.complete()
+        book = {key: dict(path="/opt/r3/" + key, sha256="d"*64)
+                for key in ("baseInputs", "baseAuthorization", "authorityProfile", "docker", "systemctl")}
+        book["docker"]["socket"] = "unix://" + self.site["dockerSocket"]
+        self.site["semanticR3"]["book"] = dict(book, custody="/srv/r3/work", wrapper="/opt/r3/wrapper")
         path = self.root / "site.json"
         path.write_text(json.dumps(self.site))
         out = self.root / "out"
         self.assertEqual(d213.main([str(path), str(out)]), 0)
         batch = d213.load(out / "d213.json")
+        if os.name == "posix":
+            for entry in [out, *out.rglob("*")]:
+                self.assertEqual(entry.stat().st_mode & 0o777, 0o700 if entry.is_dir() else 0o600)
         self.assertEqual(batch["status"], "CREATED")
         for name, p in batch["modules"].items():
+            if name == "semantic":
+                contract.validate(p)
+                self.assertEqual(d213.load(out / "semantic-site-v6.json"),
+                                 batch["inventories"][name]["artifact"]["r3"]["site"])
+                self.assertEqual(d213.load(out / "semantic-r3.json"), batch["inventories"][name]["artifact"]["r3"])
+                self.assertEqual(d213.load(out / "semantic.json"), p)
+                continue
             install_contract.validate(p)
             self.assertEqual(d213.load(out / (name + ".json")), p)
             if name == "mcp":
@@ -181,6 +232,26 @@ def return_proof(batch, root):
         history = batch["inventories"][name]
         dest = {k: db[k] for k in ("postgresCid", "system", "database", "role", "databaseOid", "roleOid")}
         dest["bootstrapReceiptSha256"] = stamp(db)
+        if name == "semantic":
+            site = history["artifact"]["r3"]["site"]
+            origin = batch["origin"]
+            old = origin["modules"][name]
+            pair = dict(mode="new", migrationMode="spring-flyway",
+                        origin=dict(database=old["database"], postgresCid=origin["sourceCid"], system=origin["sourceSystem"]),
+                        destination=dest, targetFrame=p["semanticFrameSha256"], site=site["generation"])
+            image = dict(ci=p["ci"], migrations=history["artifact"]["migrations"])
+            result[name] = dict(plan=dict(old=site["originalCid"], successorImage=image, semanticGeneration=pair,
+                                          original=dict(image=old["imageId"], configurationSha256=old["configSha256"]),
+                                          target=dict(image=p["ci"]["imageId"], configurationSha256=pair["site"]["targetSha256"])),
+                                receipt=dict(ingress="VERIFIED", readiness="UP", probe="C_PROBE_PASSED", worker="on"),
+                                candidate=dict(destination=dest, cid=str(i)*64, imageId=p["ci"]["imageId"],
+                                               networks=p["networks"], container=p["container"], configSha256=pair["site"]["targetSha256"],
+                                               frameSha256=pair["targetFrame"], historySha256=stamp(history["history"]),
+                                               extensions=history["final"], emptyBefore=True))
+            result[name]["return"] = dict(old, cid=site["originalCid"], networks=p["networks"], paths=origin["paths"],
+                                          postgresCid=origin["sourceCid"], system=origin["sourceSystem"],
+                                          status="READY", probe="C_PROBE_PASSED")
+            continue
         plan = install_plan(p, batch, root)
         receipt = dict(status="READY", operation="module-install", cid=str(i)*64, imageId=p["ci"]["imageId"],
                        frameSha256="4"*64, planSha256=stamp(plan), readyHttp=p["readiness"]["acceptStatus"][0])
@@ -239,6 +310,14 @@ def example(root, directories=None):
                 if directories:
                     files = {path.parent.name + "/" + path.name: path.read_bytes()
                              for directory in directories[name] for path in Path(directory).glob("*.sql")}
+                if name == "semantic":
+                    row.update(container="old-semantic", ip="192.0.2.14")
+                    ci.update(repository="example/ouf-semantic-registry", artifactPrefix="semantic-registry-governed-image")
+                    first = sorted(files)[0]
+                    site["semanticR3"] = dict(originalCid="e"*64, queueRole="queue_reader", rowRoles=False,
+                        networks=dict(apps=dict(ipv4=row["ip"], aliases=[row["container"]])),
+                        semanticFrameSha256="f"*64, targetSha256="b"*64,
+                        predecessorMigrations=[dict(name=Path(first).name, sha256=d213.sha(files[first]))])
                 for key, raw in files.items():
                     archive.writestr("BOOT-INF/classes/db/" + key, raw)
             with tarfile.open(fileobj=layer, mode="w") as tar:

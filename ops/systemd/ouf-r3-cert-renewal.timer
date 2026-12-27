@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily R3 certificate check with catch-up after reboot
+
+[Timer]
+OnCalendar=daily
+OnBootSec=5min
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -264,6 +264,14 @@ def inspect(profile, *, initial=False):
                                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
                                      "TlsProbe.class"))):
         files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
+    if "semanticT2Base" in cfg:
+        tls = ROOT / "lib" / "r3_cert"
+        for name in ("r3.py", "main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py", "TlsProbe.class"):
+            files[tls / name] = (blob("tools/cert_autorenew/" + name), 0o600)
+        files[tls / "renewable_tls.py"] = (blob("tools/semantic_provider_r3/renewable_tls.py"), 0o600)
+        for unit in ("ouf-r3-cert-renewal.service", "ouf-r3-cert-renewal.timer"):
+            files[tls / unit] = (blob("ops/systemd/" + unit), 0o600)
     package = ROOT / "lib" / "module_release"
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
@@ -428,7 +436,9 @@ def install(files, spec, *, directories=None, readback=None, root_action=None):
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+        tls = ROOT / "lib/r3_cert"
+        tls_dirs = (tls,) if tls / "r3.py" in files else ()
+        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", *tls_dirs, ROOT / "books",
                                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if root_action == "create" or (root_action is None and not directory.exists()):
                 directory.mkdir(mode=0o700)

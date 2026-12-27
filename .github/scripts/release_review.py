@@ -7,7 +7,8 @@ import subprocess
 import time
 
 
-def module_call(req):
+def module_call(req, *, semantic=False):
+    phases = ("plan", "apply", "migrate", "sign", "proof") if semantic else ("apply", "migrate", "rollback")
     wire = json.dumps({"request": req, "token": os.environ.pop("REVIEW_TOKEN")}).encode()
     for attempt in range(3):
         out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
@@ -15,10 +16,10 @@ def module_call(req):
         if out.returncode:
             raise SystemExit(out.returncode)
         result = json.loads(out.stdout)
-        if result["status"] != "RETRY":
+        if (result.get("status") if semantic else result["status"]) != "RETRY":
             return result
         stamp, phase = req["digest"], req["phase"]
-        if (phase not in ("apply", "migrate", "rollback") or result.get("digest") != stamp
+        if (phase not in phases or result.get("digest") != stamp
                 or not re.fullmatch("[0-9a-f]{64}", stamp)):
             raise SystemExit("INVALID_EXECUTOR_RESPONSE")
         reason = result.get("reason")
@@ -27,8 +28,9 @@ def module_call(req):
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", reason):
             reason = "TEMPORARY_FAILURE"
         action = "da riprendere" if attempt == 2 else "in attesa"
-        message = f"RETRY {reason} - {req['module']} {phase} {stamp} - {action} sullo stesso giornale"
-        if attempt == 2:
+        module = "semantic" if semantic else req["module"]
+        message = f"RETRY {reason} - {module} {phase} {stamp} - {action} sullo stesso giornale"
+        if attempt == 2 and not semantic:
             if phase == "rollback":
                 message += f" (return_plan={stamp})"
             elif req["operation"] == "module-install":
@@ -39,8 +41,9 @@ def module_call(req):
             print(message, file=summary)
         print(message, flush=True)
         if attempt == 2:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print("digest=" + stamp, "status=RETRY", sep="\n", file=output)
+            if not semantic:
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    print("digest=" + stamp, "status=RETRY", sep="\n", file=output)
             raise SystemExit(75)
         time.sleep(5 * (attempt + 1))
 

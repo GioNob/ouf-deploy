@@ -68,7 +68,7 @@ def release_delivery(repo, revision, origin, generator, sources):
     checked = ("scripts/gen_r3_runbook_delivery.py", "scripts/stage-r3-v40-adapter-controllers.py",
                "scripts/semantic_t2_book_sources.py", "scripts/semantic-t2-r3-book.py",
                "tools/privileged_executor/semantic_t2_install_books.py",
-               "tools/semantic_provider_r3/semantic_t2.py", template, "ops/vps/r3-operate.sh",
+               "tools/semantic_provider_r3/semantic_t2.py", "tools/semantic_provider_r3/renewable_tls.py", template, "ops/vps/r3-operate.sh",
                "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh")
     for path in checked:
         if (repo / path).read_bytes().replace(b"\r\n", b"\n") != sources.read(path):

@@ -194,6 +194,24 @@ def install_host(req, policy, runner, state):
     return host
 
 
+def semantic_retry(req, policy, directory, review, index):
+    if "direction" not in req or "generation" not in policy.get("modules", {}).get("semantic", {}):
+        return False
+    from store import read
+    phase = req["phase"]
+    pending = directory / (phase + ".retry")
+    if not pending.is_file():
+        return False
+    from module_operation import same_review
+    ledger = read(directory / "approvals")
+    need(read(pending) == {"status": "RETRY", "digest": req["digest"], "review": review}
+         and same_review(directory, phase, {"request": req, "review": review})
+         and isinstance(ledger, list) and len(ledger) == len(set(ledger)) == index
+         and (ledger == [] if phase == "plan" else ledger and ledger[-1] == phase),
+         "SEMANTIC_RETRY_DRIFT")
+    return True
+
+
 def authorize(req, policy, get, state):
     from store import begin_plan, consume_approval, save
 
@@ -250,8 +268,10 @@ def authorize(req, policy, get, state):
         receipt = directory / (req["phase"] + ".execution")
     if req["phase"] == "plan":
         need(allowed, "ENVIRONMENT_UNPROTECTED")
-        begin_plan(state / req["run"])
         review = digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
+        if semantic_retry(req, policy, state / req["run"], review, 0):
+            return review
+        begin_plan(state / req["run"])
         if installing:
             save(directory / "plan.host", host)
             save(receipt, install_execution(req, runner, job_id, review))
@@ -268,6 +288,8 @@ def authorize(req, policy, get, state):
         check_r3_window()
     review = digest({"mandate": req, "environmentId": env["id"], "approvalIndex": index,
                      "reviewerIds": sorted(set(approvals))})
+    if semantic_retry(req, policy, state / req["run"], review, index):
+        return review
     if installing:
         from store import read
         execution = install_execution(req, runner, job_id, review)

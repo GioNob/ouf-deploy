@@ -900,6 +900,9 @@
     ["101/result", "pipeline.Cutover.database_operation", "dopo", "RESUMED"]
   ],
   "a2_recovery": [
+    ["r3-tls", "after each bind replacement", "RESUMED", "test_r3_renewal.Interruptions.test_partial_pair"],
+    ["r3-tls", "probe failure and reboot during return", "RETURNED", "test_r3_renewal.Interruptions.test_probe_return_and_reboot"],
+    ["r3-tls", "clock regression or provider absent", "RETRY", "test_r3_renewal.Interruptions.test_provider_and_clock_wait"],
     ["stop", "after initial claim, before the first request", "NEW_REVIEW_IF_ZERO_PROVED", "test_privileged_executor_compensation.PartialStop.test_initial_stop_cut_before_submission_proves_zero"],
     ["stop", "after request, before executor receipt", "RECONCILED_WITHOUT_REPLAY", "test_privileged_executor_compensation.PartialStop.test_initial_return_stop_recovers_after_effect_before_receipt"],
     ["failure-stop", "digest collision before Docker request", "NEW_REVIEW", "test_privileged_executor_compensation.PartialStop.test_zero_request_collision_requires_new_review_and_allows_approved_replacement"],

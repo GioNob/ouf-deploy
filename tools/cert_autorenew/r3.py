@@ -1,0 +1,430 @@
+"""R3 leaf renewal. Only the installed A2 books can change R3 lifecycle."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path("/opt/ouf-a2")
+sys.path[:0] = [str(HERE), str(ROOT / "lib")]
+import certs
+from common import docker, need, private_dir, run, sync_dir
+from main import atomic_json, journal, locked, read_json, utc_now
+import main as renewal
+import renewable_tls as tls
+
+STATE = Path("/var/lib/ouf-r3-cert-renewal")
+WORK = STATE / "private"
+CONFIG = Path("/etc/ouf/r3-cert-renewal")
+CA = CONFIG / "ca.crt"
+ISSUER = CONFIG / "issuer.key"
+PENDING = WORK / "pending.json"
+MANAGED = WORK / "managed.json"
+ACTIVE = STATE / "active.json"
+STATUS = STATE / "status.json"
+HOSTS = ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2")
+TIMER = "ouf-r3-cert-renewal.timer"
+
+
+def atomic_bytes(path, raw, uid=0):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(raw)
+            out.flush()
+            os.fchmod(out.fileno(), 0o600)
+            os.fchown(out.fileno(), uid, uid)
+            os.fsync(out.fileno())
+            os.replace(tmp, path)
+            sync_dir(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def live(files):
+    return [tls.read_file(row["source"], row["uid"], row["mode"], row["maxBytes"]) for row in files]
+
+
+def hashes(raw):
+    return [tls.digest(value) for value in raw]
+
+
+def pairs(raw):
+    return (tuple(raw[:2]), tls.routes(raw[2])[1])
+
+
+def validate(raw, pins):
+    need(tls.digest(tls.read_file(CA)) == pins["ca"] and tls.routes(raw[2])[0] == pins["routes"],
+         "R3_TLS_SCOPE")
+    for host, pair in zip(HOSTS, pairs(raw)):
+        tls.verify_leaf(CA, host, *pair)
+
+
+def expiry(raw):
+    return min(certs.dates(cert)[1] for cert, _ in pairs(raw))
+
+
+def prepare(scope, old, now):
+    private_dir(CONFIG)
+    need(tls.digest(tls.read_file(CA)) == scope["pins"]["ca"], "R3_CA_DRIFT")
+    info = ISSUER.lstat()
+    need(info.st_uid == info.st_gid == 0 and info.st_mode == 0o100600 and info.st_nlink == 1,
+         "R3_ISSUER_CUSTODY")
+    need(certs.dates(CA.read_bytes())[1] > now + timedelta(days=90), "R3_CA_ROLLOVER_REQUIRED")
+    window = Path(tempfile.mkdtemp(prefix="rotation-", dir=WORK))
+    issued = []
+    for host in HOSTS:
+        directory = window / host
+        directory.mkdir(mode=0o700)
+        profile = SimpleNamespace(HOST=host, P256=True, LEAF_DAYS=90,
+                                  TARGETS={"ca.pem": (CA,), "issuer.key": (ISSUER,)})
+        certs.prepare_pair(directory, False, profile=profile)
+        issued.append(tuple((directory / name).read_bytes() for name in ("server.pem", "server.key")))
+    new = [*issued[0], tls.routes(old[2], issued[1])[2]]
+    validate(new, scope["pins"])
+    need(all(len(value) <= row["maxBytes"] for value, row in zip(new, scope["files"])), "R3_TLS_SIZE")
+    for side, values in (("old", old), ("new", new)):
+        for i, value in enumerate(values):
+            atomic_bytes(window / f"{side}-{i}", value)
+    sync_dir(WORK)
+    return dict(scope=scope, runId=window.name, old=hashes(old), new=hashes(new),
+                phase="switch", started=now.isoformat())
+
+
+def snapshot(tx, side):
+    need(renewal.WINDOW_NAME.fullmatch(tx["runId"]), "R3_TLS_WINDOW")
+    window = WORK / tx["runId"]
+    private_dir(window)
+    raw = [tls.read_file(window / f"{side}-{i}") for i in range(3)]
+    need(hashes(raw) == tx[side], "R3_TLS_BACKUP_DRIFT")
+    return raw
+
+
+def install(tx, side):
+    raw = snapshot(tx, side)
+    scope = tx["scope"]
+    validate(raw, scope["pins"])
+    files = scope["files"]
+    current = hashes(live(files))
+    need(all(h in (old, new) for h, old, new in zip(current, tx["old"], tx["new"])), "R3_TLS_DRIFT")
+    for i, row in enumerate(files):
+        if current[i] != tx[side][i]:
+            atomic_bytes(Path(row["source"]), raw[i], row["uid"])
+    need(hashes(live(files)) == tx[side], "R3_TLS_READBACK")
+    # Both observers check the complete triplet. No mixed pair can start.
+    atomic_json(ACTIVE, tx[side], 0o600)
+
+
+def checkpoint(tx, phase):
+    tx["phase"] = phase
+    atomic_json(PENDING, tx, 0o600)
+
+
+def refresh_expired(tx, now):
+    """Replace an expired, unfinished window without trusting a torn pair for return."""
+    if tx["phase"] in ("renewed", "returned") or expiry(snapshot(tx, "new")) > now:
+        return tx
+    current = live(tx["scope"]["files"])
+    need(all(h in (old, new) for h, old, new in zip(hashes(current), tx["old"], tx["new"])),
+         "R3_TLS_DRIFT")
+    fresh = prepare(tx["scope"], current, now)
+    fresh.update(previousRun=tx["runId"], forwardOnly=True)
+    checkpoint(fresh, "switch")
+    return fresh
+
+
+def resume(tx, owner, now):
+    """Re-observe before every effect. Only a verified start admits a probe."""
+    need(now >= datetime.fromisoformat(tx["started"]), "R3_CLOCK_REGRESSED")
+    if tx["phase"] == "return" and expiry(snapshot(tx, "old")) <= now:
+        checkpoint(tx, "switch")
+    if tx["phase"] == "switch":
+        owner.close()
+        install(tx, "new")
+        checkpoint(tx, "verify")
+    if tx["phase"] == "verify":
+        try:
+            owner.start()
+            owner.verify(tx["new"])
+            checkpoint(tx, "renewed")
+        except Exception:
+            if tx.get("forwardOnly") or expiry(snapshot(tx, "old")) <= now:
+                checkpoint(tx, "switch")
+                raise
+            checkpoint(tx, "return")
+    if tx["phase"] == "return":
+        owner.close()
+        install(tx, "old")
+        checkpoint(tx, "verify-return")
+    if tx["phase"] == "verify-return":
+        if expiry(snapshot(tx, "old")) <= now:
+            checkpoint(tx, "switch")
+            return "RETRY"
+        try:
+            owner.start()
+        except Exception:
+            checkpoint(tx, "return")
+            raise
+        owner.verify(tx["old"])
+        checkpoint(tx, "returned")
+    need(tx["phase"] in ("renewed", "returned"), "R3_TLS_PHASE")
+    return "RINNOVATO" if tx["phase"] == "renewed" else "RITORNO"
+
+
+class Owner:
+    def __init__(self, cfg, version):
+        import runbooks
+        self.cfg, self.version, self.books = cfg, version, runbooks
+        root = Path(cfg["installRoot"])
+        self.base = root / "versions" / str(version)
+        raw = tls.read_file(root / "authorization" / f"{version}.json")
+        self.head = json.loads(raw)
+        self.sha = tls.digest(raw)
+        self.policies = {}
+        for role, row in self.head["roles"].items():
+            policy = tls.read_file(self.base / "documents" / role / "frame-policy.json")
+            need(tls.digest(policy) == row["framePolicySha256"], "R3_POLICY_DRIFT")
+            self.policies[role] = json.loads(policy)
+
+    def book(self):
+        book = self.books.Books(self.cfg, Path(tempfile.mkdtemp(prefix="book-", dir=WORK)))
+        book.probe_inputs = read_json(WORK / f"bridge-{self.version}.json")
+        return book
+
+    def check(self, obs):
+        auth = obs["authorization"]
+        need(auth["sha256"] == self.sha and auth["sequence"] == self.version
+             and auth["decision"] == "OPERATE"
+             and {r: v["cid"] for r, v in obs["candidates"].items()} ==
+                 {r: v["containerId"] for r, v in self.head["roles"].items()}, "R3_HEAD_DRIFT")
+
+    def idle(self):
+        book = self.book()
+        plan = book.call("start", self.version)
+        self.check(plan["observation"])
+        return book, plan
+
+    def close(self):
+        try:
+            self.idle()
+            return
+        except Exception:
+            pass
+        book = self.book()
+        stop = book.call("stop", self.version)
+        obs = stop["observation"]
+        self.check(obs)
+        if obs["lease"] == {"state": "QUIESCED", "leaseAuthorized": False}:
+            self.books.stop_quiesced(book, self.version, stop)
+        else:
+            self.books.stop(book, self.version, stop, lambda i, p: atomic_json(
+                book.home / f"retry-{i}", p, 0o600))
+        self.idle()
+
+    def start(self):
+        try:
+            book, plan = self.idle()
+        except Exception:
+            # Lost start acknowledgement: require both live epochs and probe them.
+            obs = self.book().call("stop", self.version)["observation"]
+            self.check(obs)
+            need(all(row["docker"]["Running"] and row["epoch"]["live"]
+                     and row["epoch"]["state"] == "STARTED" for row in obs["candidates"].values()),
+                 "R3_START_INCOMPLETE")
+            return
+        book.call("start", self.version, plan["planSha256"])
+
+    def verify(self, expected, *, application=True):
+        import probes
+        import java_tls
+        import site_profile as site
+        book = self.book()
+        proposal = book.call("probe", self.version)
+        obs = proposal["observation"]
+        self.check(obs["r3"])
+        raw = live(tls.select(self.policies))
+        need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
+        adapter, south = pairs(raw)
+        target = obs["targets"]
+        need((target["adapterHost"], target["southboundHost"]) == HOSTS, "R3_SNI_DRIFT")
+        pid = obs["r3"]["candidates"]["southbound"]["docker"]["Pid"]
+        site.HOST, site.PORT = HOSTS[0], target["adapterPort"]
+        need(probes.openssl_peer(pid, target["adapterAddress"], CA, None)
+             == certs.fingerprint(adapter[0]), "R3_ADAPTER_FINGERPRINT")
+        site.HOST, site.PORT = HOSTS[1], target["southboundPort"]
+        cid = obs["semantic"]["containerId"]
+        profile = json.loads(tls.read_file(CONFIG / "client.json"))
+        row = dict(cid=cid, java=profile["java"], trust=profile["trust"], r3=True)
+        options = json.loads(docker("JVM_CONFIG", "inspect", "--type", "container",
+                                    "--format", "{{json .Config.Env}}", cid).stdout)
+        config = dict(item.split("=", 1) for item in options if "=" in item)
+        need(java_tls.java_peer(row, config, target["southboundAddress"], Path(profile["store"]))
+             == certs.fingerprint(south[0]), "R3_SOUTHBOUND_FINGERPRINT")
+        if application:
+            book.call("probe", self.version, proposal["planSha256"])
+        need(hashes(live(tls.select(self.policies))) == expected, "R3_PAIR_CHANGED")
+
+
+def notify(status, **data):
+    result = dict(schema="ouf.r3.cert-renewal.status.v1", status=status,
+                  completedAt=utc_now().isoformat(), **data)
+    atomic_json(STATUS, result, 0o644)
+    journal("result", **result)
+
+
+def scope_for(owner, pins):
+    return dict(version=owner.version, head=owner.sha, pins=pins, files=tls.select(owner.policies))
+
+
+def cutover(cfg, action, version, now):
+    """Called under the executor lock, once per generation, before and after the signed upgrade."""
+    run("TIMER_REQUIRED", "/usr/bin/systemctl", "is-enabled", "--quiet", TIMER)
+    run("TIMER_REQUIRED", "/usr/bin/systemctl", "is-active", "--quiet", TIMER)
+    if PENDING.exists():
+        pending = read_json(PENDING)
+        need(action == "attach" and pending["scope"]["version"] == version
+             and (WORK / f"bridge-{version}.json").exists(), "R3_RENEWAL_PENDING")
+        atomic_json(MANAGED, pending["scope"], 0o600)
+        return
+    owner = Owner(cfg, version - 1 if action == "stage" else version)
+    staged = WORK / f"first-{version}.json"
+    observer = Path("source/tools/semantic_frame_compiler/frame-observer-v2.py")
+    if action == "stage":
+        client = json.loads(tls.read_file(CONFIG / "client.json"))
+        need(client.keys() == {"java", "trust", "store"}
+             and all(Path(name).is_absolute() and ".." not in Path(name).parts for name in client.values()),
+             "R3_CLIENT_PROFILE")
+        scope = scope_for(owner, tls.origin(owner.policies, tls.read_file(owner.base / observer)))
+        if not staged.exists() or expiry(snapshot(read_json(staged), "new")) <= now:
+            tx = prepare(scope, live(scope["files"]), now)
+            atomic_json(staged, tx, 0o600)
+        need(read_json(staged)["scope"] == scope, "R3_STAGING_DRIFT")
+        validate(snapshot(read_json(staged), "new"), scope["pins"])
+        return
+    if action == "verify":
+        scope = read_json(MANAGED)
+        need(scope == scope_for(owner, scope["pins"]), "R3_TLS_HEAD")
+        owner.verify(read_json(ACTIVE), application=False)  # A2 already ran C.
+        raw = live(scope["files"])
+        atomic_json(WORK / f"confirmed-{version}.json", hashes(raw), 0o600)
+        notify("RITORNO" if (WORK / f"restored-{version}.json").exists() else "RINNOVATO",
+               sequence=version, fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)],
+               leafNotAfter=expiry(raw).isoformat())
+        return
+    # Return to the original Semantic also retains the renewable TLS observer.
+    first = version - 1 if action == "carry" else version
+    tx = read_json(WORK / f"first-{first}.json")
+    scope = scope_for(owner, tx["scope"]["pins"])
+    need(scope["files"] == tx["scope"]["files"], "R3_TLS_SCOPE")
+    if read_json(MANAGED) == scope and hashes(live(scope["files"])) == read_json(ACTIVE):
+        return
+    owner.idle()
+    old = owner.base.parent / str(first - 1) / observer
+    expected = tls.observer(tls.read_file(old), owner.policies, scope["pins"])
+    need(tls.read_file(owner.base / observer) == expected, "R3_SIGNED_OBSERVER_REQUIRED")
+    if action == "attach":
+        # The operator has installed an OPERATE successor with the original Semantic.
+        # This command can use its authenticated C inputs, never issue a signature.
+        path = CONFIG / "tls-site.json"
+        raw = tls.read_file(path)
+        site = json.loads(raw)
+        need(site["schema"] == "ouf.semantic-provider-r3-tls-site.v1"
+             and site["baseAuthorization"]["sha256"] == tx["scope"]["head"]
+             and owner.head["supersedes"] == tx["scope"]["head"], "R3_ORIGIN_DRIFT")
+        inputs = owner.books.semantic_t2_probe_inputs(Path(site["custody"]), cfg["installRoot"], version,
+                                                     site=dict(sha256=tls.digest(raw)))
+        binding = dict(path=inputs["C_R3_INPUTS"], sha256=inputs["C_R3_INPUTS_SHA256"])
+        atomic_json(WORK / f"bridge-{version}.json", binding, 0o600)
+        # Publish the intent first. A kill before MANAGED can repeat attach safely.
+        checkpoint(dict(tx, scope=scope), "switch")
+        atomic_json(MANAGED, scope, 0o600)
+        return
+    # The A2 return may follow a failed first C/JSSE check. Never roll back
+    # a subsequently renewed pair, or select an expired predecessor.
+    if (action == "carry" and not (WORK / f"confirmed-{first}.json").exists()
+            and read_json(ACTIVE) in (None, tx["old"], tx["new"])
+            and expiry(snapshot(tx, "old")) > now):
+        install(tx, "old")
+        atomic_json(WORK / f"restored-{version}.json", tx["old"], 0o600)
+    elif action == "activate" or not ACTIVE.exists() or hashes(live(scope["files"])) != read_json(ACTIVE):
+        install(tx, "new")
+    validate(live(scope["files"]), scope["pins"])
+    atomic_json(MANAGED, scope, 0o600)
+
+
+def tick(cfg, now):
+    scope = read_json(MANAGED)
+    need(scope is not None, "R3_WAITING_FOR_SIGNED_HEAD")
+    owner = Owner(cfg, scope["version"])
+    need(scope_for(owner, scope["pins"]) == scope, "R3_TLS_HEAD")
+    tx = read_json(PENDING)
+    if tx is None:
+        raw = live(scope["files"])
+        need(hashes(raw) == read_json(ACTIVE), "R3_TLS_DRIFT")
+        leaf_end, ca_end = expiry(raw), certs.dates(tls.read_file(CA))[1]
+        need(all(certs.dates(cert)[0] <= now for cert, _ in pairs(raw)), "R3_CLOCK_REGRESSED")
+        due, _ = renewal.due((None, leaf_end, ca_end), now, 30, 0)
+        if not due:
+            validate(raw, scope["pins"])
+            owner.verify(hashes(raw), application=False)
+            notify("OK", sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
+                   caNotAfter=ca_end.isoformat(), caWarning=ca_end - now <= timedelta(days=180))
+            return
+        journal("due", sequence=owner.version, days=(leaf_end - now).days)
+        # Never turn a planned outage into an unattended start.
+        observation = owner.book().call("stop", owner.version)["observation"]
+        owner.check(observation)
+        need(all(row["docker"]["Running"] for row in observation["candidates"].values()),
+             "R3_PROVIDER_ABSENT")
+        if leaf_end > now:
+            owner.verify(hashes(raw), application=False)
+        tx = prepare(scope, raw, now)
+        checkpoint(tx, "switch")
+    need(tx["scope"] == scope, "R3_PENDING_SCOPE")
+    tx = refresh_expired(tx, now)
+    status = resume(tx, owner, now)
+    raw = live(scope["files"])
+    notify(status, sequence=owner.version, runId=tx["runId"], leafNotAfter=expiry(raw).isoformat(),
+           fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)])
+    if status != "RETRY":
+        PENDING.unlink()
+        sync_dir(WORK)
+
+
+def main():
+    import fcntl
+    need(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ONLY")
+    os.umask(0o077)
+    os.chdir("/")
+    installation = os.open(ROOT.parent, os.O_DIRECTORY)
+    fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    from pipeline import complete_policy, prepare_entry_environment
+    prepare_entry_environment()
+    with (ROOT / "lock").open("rb") as lock:
+        if len(sys.argv) == 1 or sys.argv[1] in ("prepare", "attach"):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with locked(STATE):
+            try:
+                private_dir(WORK)
+                cfg = complete_policy(ROOT)
+                if len(sys.argv) == 1:
+                    tick(cfg, utc_now())
+                else:
+                    _, action, number = sys.argv
+                    need(action in ("stage", "activate", "carry", "verify", "prepare", "attach"), "R3_TLS_ACTION")
+                    cutover(cfg, "stage" if action == "prepare" else action, int(number), utc_now())
+                return 75 if len(sys.argv) == 1 and read_json(STATUS)["status"] in ("RITORNO", "RETRY") else 0
+            except Exception as exc:
+                notify("RETRY", reason=renewal.reason(exc))
+                return 75
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        journal("result", status="RETRY", reason=type(error).__name__)
+        sys.exit(75)

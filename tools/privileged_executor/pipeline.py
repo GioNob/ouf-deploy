@@ -299,7 +299,7 @@ class Cutover:
         pointer = self.pointer("forward")
         need(pointer["plan"] == digest(self.original()) and first["head"] == version == self.source_head
              and first["authority"] == self.authority() and first["profileSha256"] == digest(self.cfg)
-             and not (self.root / "return").exists() and not (origin / "create.claim").exists(),
+             and not (self.root / "return").exists() and self.before_creation_allowed(origin, first),
              "CREATE_OUTCOME_REQUIRES_RECONCILIATION")
         stopped = self.book_result(origin, "stop", first["stop"])
         need(stopped["lastObservation"]["authorization"] == first["stop"]["observation"]["authorization"],
@@ -336,6 +336,16 @@ class Cutover:
             plan.pop("successorImage", None)
             plan.update(request=self.return_request(first), target=first["original"], sequence=version)
         return plan
+
+    def before_creation_allowed(self, origin, first):
+        if not (origin / "create.claim").exists():
+            return True
+        # A missing CREATE result only authorizes restoration of the retained CID.
+        return (not self.forward and "semanticGeneration" in first
+                and self.req["run"] == origin.name + "-return"
+                and not (origin / "create.receipt").exists()
+                and read(origin / "create.claim") == {"parent": digest(first), "request": digest(first["request"])}
+                and (origin / "automatic-return").is_file())
 
     def stage_before_create(self, plan, sup):
         origin = self.root / plan["beforeCreate"]
@@ -456,7 +466,7 @@ class Cutover:
             result = read(stage / "result")
             creation = self.forward_creation()
             if "beforeCreate" in plan:
-                need(not (creation / "create.claim").exists() and plan["source"] == plan["old"],
+                need(self.before_creation_allowed(creation, read(creation / "plan")) and plan["source"] == plan["old"],
                      "CREATE_OUTCOME_REQUIRES_RECONCILIATION")
             else:
                 need(read(creation / "create.receipt")["result"] == plan["source"], "RETURN_SOURCE_DRIFT")
@@ -672,7 +682,16 @@ class Cutover:
     def approved_issue(self, directory, stage, version):
         issue = stage["issue"]
         stamp = issue["planSha256"]
-        need(issue["payload"]["sequence"] == version and read(directory / "sign.review")["request"]["digest"] == stamp
+        if (directory / "compensation").is_file():
+            plan = read(directory / "plan")
+            parent = self.root / self.owner("forward-stage")
+            approval = read(parent / "sign.review")
+            need(read(directory / "compensation") == digest(approval) and directory.name == parent.name + "-return"
+                 and plan["old"] == stage["cid"] and version == self.source_head + 2,
+                 "RETURN_STAGE_DRIFT")
+        else:
+            need(read(directory / "sign.review")["request"]["digest"] == stamp, "SIGNED_STAGE_DRIFT")
+        need(issue["payload"]["sequence"] == version
              and read(directory / "issue.claim") == {"parent": digest(stage), "plan": stamp}, "SIGNED_STAGE_DRIFT")
         head = Path(self.cfg["installRoot"]) / "authorization" / f"{version}.json"
         need(hashlib.sha256(trusted(head, private=True).read_bytes()).hexdigest() == issue["payloadSha256"],
@@ -1004,6 +1023,77 @@ class Cutover:
             need(row["Id"] == cid and row["State"]["Status"] == "exited"
                  and row["State"]["Pid"] == 0, "COHORT_NOT_STOPPED")
 
+    def resume_generation_stage(self, plan):
+        version = plan["head"]
+        need(self.pointer(self.req["direction"]) == {"run": self.req["run"], "plan": digest(plan)}
+             and self.owner(self.req["direction"] + "-stage") == self.req["run"]
+             and self.current_version() == version and self.authority() == plan["authority"],
+             "GATED_RESUME_UNPROVEN")
+        verify_stage_inputs(self, plan)
+        if reconcile_generation_gate(self, version) is False:
+            return None
+        sup = self.supervisor(version)
+        if (self.path / "start-gate.receipt").exists():
+            active = self.resume_gated(version)["resume"]
+            cid = active["cid"]
+            self.effect_result(self.path, "start-gate", {"cid": cid, "parent": digest(plan)})
+            return self.issuance_stage(plan, cid, active["target"], sup)
+        if self.forward and (self.path / "create.receipt").exists():
+            current = self.created_plan(version)
+            if (self.path / "start-gate.claim").exists():
+                return None  # The same owned CID is still in created state.
+            return self.start_stage(plan, current["source"], sup)
+        if self.forward and (self.path / "stop.claim").exists():
+            current = self.before_create(version, self.path)
+            if not current["parked"]:
+                self.log.effect("detach", {"parent": digest(plan), "cid": plan["source"]},
+                                lambda: self.engine.detach(plan["source"], self.retained_name, plan["networks"]))
+            self.retained(plan)
+            return self.start_stage(plan, self.create_successor(plan, self.log), sup)
+        return self.prepare_stage(plan)
+
+    def automatic_return(self, review):
+        # A compensation belongs to this review. Never consume a second approval or
+        # reuse the candidate's effect slots to run the retained application.
+        parent = self.record(self.req["phase"] + ".review")
+        need(self.forward and self.next_release and self.req["queue"] == "empty"
+             and parent == {"request": self.req, "review": review}, "SEMANTIC_RETRY_DRIFT")
+        req = dict(self.req, direction="return", run=self.req["run"] + "-return")
+        if not (self.path / "automatic-return").exists():
+            save(self.path / "automatic-return", digest(parent))
+        need(self.record("automatic-return") == digest(parent), "RETURN_STAGE_DRIFT")
+        back = Cutover(self.cfg, self.root, req, self.source_get)
+        back.window = self.window
+        if back.window_guard:
+            back.check_window()
+        if not (back.path / "plan").exists():
+            plan = back.with_window(back.initial())
+            need(plan["old"] == self.record("plan")["old"] and "semanticGeneration" in plan
+                 and plan["sequence"] in (self.source_head, self.source_head + 2)
+                 and (plan["sequence"] == self.source_head or self.req["phase"] == "sign"),
+                 "RETURN_STAGE_DRIFT")
+            if not (back.path / "compensation").exists():
+                save(back.path / "compensation", digest(parent))
+            save(back.path / "plan", plan)
+        plan = back.record("plan")
+        need(back.record("compensation") == digest(parent) and plan["profileSha256"] == digest(self.cfg),
+             "RETURN_STAGE_DRIFT")
+        if not (back.path / "stage").exists():
+            stage = (back.resume_generation_stage(plan) if (back.path / "start-gate.claim").exists()
+                     else back.prepare_stage(plan))
+            save(back.path / "stage", stage)
+        stage = back.record("stage")
+        need(stage["cid"] == plan["old"] and stage["parent"] == digest(plan), "RETURN_STAGE_DRIFT")
+        if not (back.path / "result").exists():
+            result = back.resume_generation_finish(plan, stage)
+            save(back.path / "result", result)
+        result = back.record("result")
+        need(result["probe"] == "C_PROBE_PASSED" and result["readiness"] == "UP"
+             and result["ingress"] == "VERIFIED", "RETURN_COMPLETION_UNPROVEN")
+        back.close_return()
+        need(read(self.root / "last-closed")["run"] == req["run"], "RETURN_COMPLETION_UNPROVEN")
+        return {"status": "RETURNED", "digest": digest(result)}
+
     def prepare_stage(self, plan):
         if "committedFrom" in plan:
             need(self.with_window(self.committed_plan(), reviewed=plan) == plan, "SIGNED_PLAN_DRIFT")
@@ -1135,6 +1225,8 @@ class Cutover:
         issue, proof = None, gated_drain_proof(self, plan, cid)
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
+            if "semanticGeneration" in plan and self.forward:
+                generation_tls("stage", seq)
             issue = self.books.call("issue", seq)
             need(issue["previousHead"]["sequence"] == version and issue["payload"]["sequence"] == seq
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
@@ -1144,6 +1236,36 @@ class Cutover:
                 need(issue["previousHead"]["sha256"] == plan["quotaReturn"]["head"], "RETURN_HEAD_DRIFT")
         return {"cid": cid, "profile": target, "generation": generation, "epoch": epoch,
                 "issue": issue, "parent": digest(plan), **proof, **dns}
+
+    def resume_generation_finish(self, plan, stage):
+        if not any((self.path / (op + ".claim")).exists() for op in ("issue", "start", "signal")):
+            return self.finish(plan, stage)
+        if self.forward and (self.path / "issue.claim").exists() and self.current_version() == plan["head"]:
+            need(self.record("issue.claim") == {"plan": stage["issue"]["planSha256"], "parent": digest(stage)}
+                 and not (self.path / "issue.receipt").exists() and self.authority() == plan["authority"],
+                 "SIGNED_STAGE_DRIFT")
+            return None
+        if self.forward and (self.path / "signal.claim").exists():
+            need(self.record("signal.claim") == stage["generation"], "SIGNAL_GENERATION_DRIFT")
+            try:
+                self.engine.process(stage["cid"], stage["profile"], "APPLICATION_RUNNING")
+            except Held as error:
+                if str(error) != "PROCESS_KIND_UNPROVEN":
+                    raise
+                need(self.engine.process(stage["cid"], stage["profile"], "GATE_WAITING") == stage["generation"],
+                     "SIGNAL_GENERATION_DRIFT")
+                return None
+        try:
+            current = self.committed_plan()
+        except Held as error:
+            if not self.forward or str(error) != "RUNBOOK_OUTCOME_REQUIRES_RECONCILIATION":
+                raise
+            # A missing start/probe acknowledgement cannot justify another apply.
+            # The return planner independently authenticates the head and upgrade.
+            self.closed(self.supervisor(plan["sequence"]))
+            return None
+        need(current["committedFrom"] == self.req["run"], "SIGNED_STAGE_DRIFT")
+        return self.finish_issued(current, stage, self.log, self.books, recovering=True)
 
     def finish(self, plan, stage):
         if "committedFrom" in plan:
@@ -1209,6 +1331,8 @@ class Cutover:
             if not (log.path / "upgrade.claim").exists():
                 self.closed(self.supervisor(plan["head"]))
             applied("upgrade", issuing_books, upgrade_scope)
+            if "semanticGeneration" in plan:
+                generation_tls("activate" if self.forward else "carry", seq)
         sup = self.supervisor(seq)
         need(sup["semanticIngress"]["profile"] == profile, "START_PROFILE_DRIFT")
         if recovering or stage["issue"]:
@@ -1217,6 +1341,7 @@ class Cutover:
         if not (log.path / "start.claim").exists():
             self.closed(sup)
         start = pending_start = None
+        cleanup_name = "failure-stop"
         failed = False
 
         def before_start(proposal):
@@ -1235,7 +1360,22 @@ class Cutover:
                 self.closed(sup)
                 proposal = self.books.call("start", seq)
                 before_start(proposal)
-                self.apply_book("start", seq, proposal, digest(plan))
+                if self.path == log.path and "semanticGeneration" in plan:
+                    # The prior R3 start was closed by a verified compensating stop.
+                    # Never replay its slot, even if the new proposal is identical.
+                    index = 1
+                    while (log.path / f"restart-{index}.receipt").exists():
+                        restart = read(log.path / f"restart-{index}.claim")
+                        need(restart["parent"] == parent, "COMMITTED_STAGE_DRIFT")
+                        self.effect_result(log.path, f"restart-{index}", restart)
+                        stopped = f"failure-stop-{index}"
+                        self.effect_result(log.path, stopped, read(log.path / (stopped + ".claim")))
+                        index += 1
+                    cleanup_name = f"failure-stop-{index}"
+                    self.log.effect(f"restart-{index}", lifecycle_book_claim(parent, proposal, "start"),
+                                    lambda: self.books.call("start", seq, proposal["planSha256"]))
+                else:
+                    self.apply_book("start", seq, proposal, digest(plan))
                 start = proposal
             sent = recovering and (log.path / "signal.claim").exists()
             if sent:
@@ -1267,6 +1407,8 @@ class Cutover:
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
                 row["observation"]["semantic"]["containerId"] == cid, "PROBE_CID_DRIFT"))
+            if "semanticGeneration" in plan and stage["issue"]:
+                generation_tls("verify", seq)
             need(self.authority() == chain, "FINAL_HEAD_DRIFT")
             self.ready(cid, profile, generation)
             until(lambda: self.check_verified(sup, profile, cid, seq), 60, "FINAL_READBACK_HELD",
@@ -1291,8 +1433,8 @@ class Cutover:
                 cleanup_log, cleanup_books = log, self.books
                 if self.window_guard is not None:
                     cleanup_log, cleanup_books = Journal(log.path), Books(self.cfg, log.path)
-                cleanup_log.effect("failure-stop", fenced_stop_claim(log.path, cleanup, "failure-stop"), lambda: stop(
-                    cleanup_books, seq, cleanup, lambda i, p: save(log.path / f"failure-stop-retry-{i}", p)))
+                cleanup_log.effect(cleanup_name, fenced_stop_claim(log.path, cleanup, cleanup_name), lambda: stop(
+                    cleanup_books, seq, cleanup, lambda i, p: save(log.path / f"{cleanup_name}-retry-{i}", p)))
                 self.closed(sup)
         return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off",
                 "proofSince": time_floor, **dns}
@@ -1431,24 +1573,37 @@ class Cutover:
         return "owner=semantic residual=" + ",".join(residual) + " claim=" + claim
 
     def execute(self, review):
+        separate = "generation" in self.cfg.get("modules", {}).get("semantic", {})
+        phase = self.req["phase"]
+        retry = self.path / (phase + ".retry") if separate else None
+        self.resuming = separate and retry.is_file()
+        claim = {"request": self.req, "review": review}
+        pending = {"status": "RETRY", "digest": self.req["digest"], "review": review}
+        if self.resuming:
+            from module_operation import same_review
+            need(read(retry) == pending and same_review(self.path, phase, claim), "SEMANTIC_RETRY_DRIFT")
         try:
-            return self.execute_phase(review)
-        except (db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
-            if "generation" in self.cfg.get("modules", {}).get("semantic", {}) and (
-                    isinstance(error, (ConnectionError, TimeoutError, subprocess.TimeoutExpired))
-                    or isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
-                    or isinstance(error, db_generation.op.Held) and db_generation.transient(error)):
+            result = self.execute_phase(review)
+            if self.resuming:
+                save(retry, dict(pending, status="COMPLETE"), replace=True)
+            return result
+        except (Held, db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
+            if separate and transient_generation(error):
+                record = self.path / (phase + ".review")
+                if not record.exists():
+                    save(record, claim)
+                need(read(record) == claim, "SEMANTIC_RETRY_DRIFT")
+                save(retry, pending, replace=self.resuming)
                 return {"status": "RETRY", "reason": "SEMANTIC_GENERATION_UNAVAILABLE",
-                        "digest": self.req.get("digest")}
+                        "digest": self.req["digest"]}
+            if self.resuming:
+                save(retry, dict(pending, status="HELD"), replace=True)
             if isinstance(error, db_generation.op.Held):
+                if str(error) in ("MIGRATION_NOT_STARTED", "MIGRATION_HISTORY_PENDING"):
+                    raise Held("FLYWAY_HISTORY_UNPROVEN") from None
                 raise Held(str(error)) from None
-            raise
-        except Held as error:
-            if ("generation" in self.cfg.get("modules", {}).get("semantic", {}) and
-                    (str(error).split("/")[0] in {"READINESS_HELD", "GATE_RELEASE_HELD", "INGRESS_WINDOW_EXPIRED",
-                                                   "FINAL_READBACK_HELD", "GATE_HELD", "LEASE_EXPIRED"})):
-                return {"status": "RETRY", "reason": "SEMANTIC_GENERATION_UNAVAILABLE",
-                        "digest": self.req.get("digest")}
+            if not isinstance(error, Held):
+                raise
             if not any((self.root / key).is_file() for key in ("forward", "return", "completed-forward", "last-closed")):
                 raise
             prior = getattr(error, "public_context", None)
@@ -1458,7 +1613,8 @@ class Cutover:
     def execute_phase(self, review):
         phase = self.req["phase"]
         def accept():
-            save(self.path / (phase + ".review"), {"request": self.req, "review": review})
+            if not self.resuming:
+                save(self.path / (phase + ".review"), {"request": self.req, "review": review})
         # The interruption journal records execute_phase and accept by qualified name.
         if self.req["direction"] in ("compensate", PROBE_RETRY):
             return retry_probe(self, review, accept) if self.req["direction"] == PROBE_RETRY else compensate(self, review)
@@ -1513,7 +1669,15 @@ class Cutover:
             need(self.req["digest"] == digest(plan), "APPROVED_PLAN_DRIFT")
             self.verify_migration_recovery(plan)
             accept()
-            stage = self.prepare_stage(plan)
+            if self.resuming and (self.path / "automatic-return").exists():
+                return self.automatic_return(review)
+            if self.resuming and "semanticGeneration" in plan and any(
+                    (self.path / name).exists() for name in ("stop.claim", "start-gate.claim")):
+                stage = self.resume_generation_stage(plan)
+                if stage is None:
+                    return self.automatic_return(review)
+            else:
+                stage = self.prepare_stage(plan)
             if (self.forward and "successorImage" in plan and "committedFrom" not in plan
                     and database.route(plan["request"]) == "governed-sql"):
                 rows, scripts = self.staged_scripts(plan, stage)
@@ -1566,8 +1730,16 @@ class Cutover:
                 self.migration_guard(plan, stage)
                 database.verify(database.Database(self.cfg), stage["databaseMigration"])
         accept()
-        result = self.finish(plan, stage)
-        save(self.path / "result", result)
+        if self.resuming and (self.path / "automatic-return").exists():
+            return self.automatic_return(review)
+        if self.resuming and (self.path / "result").exists():
+            result = self.record("result")
+        else:
+            result = (self.resume_generation_finish(plan, stage) if self.resuming and "semanticGeneration" in plan
+                      else self.finish(plan, stage))
+            if result is None:
+                return self.automatic_return(review)
+            save(self.path / "result", result)
         if "committedFrom" in plan:
             save(self.root / (self.req["direction"] + "-stage"), {"run": self.req["run"]}, replace=True)
         if self.forward:
@@ -3363,6 +3535,31 @@ def checked_queue_direction(self):
     return self.req["direction"]
 
 
+def generation_tls(action, version):
+    program = trusted(Path("/opt/ouf-a2/lib/r3_cert/r3.py"), private=True)
+    result = subprocess.run(["/usr/bin/python3", "-I", "-B", str(program), action, str(version)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=300)
+    need(result.returncode == 0, "R3_RENEWAL_RETRY")
+
+
+def transient_generation(error):
+    if isinstance(error, db_generation.op.Held):
+        return str(error) not in ("MIGRATION_NOT_STARTED", "MIGRATION_HISTORY_PENDING") and db_generation.transient(error)
+    if isinstance(error, Held):
+        reason, _, cause = str(error).partition("/")
+        if cause and cause not in {"READINESS_HELD", "PROCESS_KIND_UNPROVEN", "LEASE_EXPIRED",
+                                   "INGRESS_VERIFICATION_REQUIRED", "INGRESS_CLOSED", "VERIFICATION_TIMEOUT"}:
+            return False
+        return reason in {
+            "READINESS_HELD", "GATE_RELEASE_HELD", "INGRESS_WINDOW_EXPIRED", "FINAL_READBACK_HELD",
+            "INITIAL_INGRESS_HELD", "GATE_HELD", "LEASE_EXPIRED", "MCP_WORKER_PROOF_PENDING",
+            "R3_RENEWAL_RETRY"}
+    return isinstance(error, (ConnectionError, TimeoutError, BlockingIOError, subprocess.TimeoutExpired)) or (
+        isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
+        and isinstance(error.cmd, list) and "psql" in error.cmd)
+
+
 def reconcile_generation_gate(self, version):
     """Repair only a lost receipt for an observed, owned effect. Never dispatch here."""
     direction = "return" if (self.root / "return").exists() else "forward"
@@ -3387,7 +3584,9 @@ def reconcile_generation_gate(self, version):
                  "CREATE_CLAIM_DRIFT")
             self.closed(self.supervisor(version))
             self.retained(first)
-            doc = self.engine.inspect(self.name)
+            doc = self.engine.inspect(self.name, True)
+            if doc is None:
+                return False
             cid = doc["Id"]
             need(hex64(cid) and cid != first["old"] and never_started(doc["State"])
                  and doc["Config"]["Labels"]["ouf.semantic.bootstrap"]
