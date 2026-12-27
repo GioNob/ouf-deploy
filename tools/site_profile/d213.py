@@ -28,7 +28,7 @@ MODULES = {
 }
 STATE = {"udp": ["indice"], "ingestion": ["giornale", "autorita"]}
 SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy", "udp-policy", "ingestion-policy")
-ACCESS_SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy",
+ACCESS_SECRETS = ("fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy",
                   "onboarding-private-value", "udp-private-value", "identity", "cursors", "gateway-oidc",
                   "onboarding-owner", "udp-owner", "ingestion-owner", "semantic-proposal",
                   "client-onboarding", "client-authorization", "client-ingestion", "client-udp", "client-semantic")
@@ -84,7 +84,8 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
             if pin and (not matches(SHA, pin) or (source / (pin + suffix)).is_symlink()
                         or not (source / (pin + suffix)).is_file()):
                 errors.append(f"file {module} {key} o impronta errata — CI / architetto")
-    for name in PUBLIC:
+    public = ("ca.pem", "truststore") if "access" in site else PUBLIC
+    for name in public:
         if not (folder / name).is_file():
             errors.append(f"file {name} — PKI")
         need(site.get("files"), [name], "files.", "PKI")
@@ -94,7 +95,7 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
             errors.append(f"segreto {name} — custode")
     if errors:
         raise ValueError("Manca " + "\nManca ".join(errors))
-    require(set(site["files"]) == set(PUBLIC) and set(site["postgres"]) == {
+    require(set(site["files"]) == set(public) and set(site["postgres"]) == {
         "container", "volume", "network", "subnet", "memoryMiB", "sharedBuffersMiB", "maxConnections"
     }, "Campi dei file o di PostgreSQL non ammessi")
     require(set(site["origin"]) == {"sourceCid", "sourceSystem", "image", "networkId", "volume", "paths", "modules"}
@@ -106,7 +107,7 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
     for item in site["origin"]["modules"].values():
         require(matches(contract.NAME, item["container"]) and matches(r"[a-z_][a-z0-9_]{0,62}", item["database"])
                 and str(ipaddress.IPv4Address(item["ip"])) == item["ip"], "Identità modulo precedente — gestore")
-    for name in PUBLIC:
+    for name in public:
         path = folder / name
         require(not path.is_symlink() and sha(path.read_bytes()) == site["files"][name], f"Impronta {name} — PKI")
     # The receipt includes PostgreSQL settings such as password_encryption=scram-sha-256.
@@ -455,8 +456,16 @@ def admit(p, defaults, network_id):
 
 
 def build(site, folder, staging, authorization_sources=None, ontopia_policy=None, semantic_service=None, *,
-          previous=None, inbox=None):
+          inbox=None):
     original_access = site.get("access")
+    if original_access:
+        from tools.cert_autorenew.identity import pin
+        site = copy.deepcopy(site)
+        a = site["access"]
+        pins = {k: pin("spiffe://" + a["installationId"] + "/ouf/" + k)
+                for k in (*MODULES, "authorization", "gateway", "m8")}
+        require(a.get("pins", pins) == pins, "Certificate pin diverso dall'URI")
+        a["pins"] = pins
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
         from . import ontopia
@@ -480,6 +489,8 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
             "Percorsi della versione precedente richiesti — gestore")
     pg = dict(site["postgres"], journal=root + "/journal", dockerSocket=site["dockerSocket"],
               sourceCid=old["sourceCid"], certFile=root + "/postgres.crt", keyFile=root + "/postgres.key")
+    if "access" in site:
+        pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old["sourceSystem"], None)
@@ -491,11 +502,10 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     ctx = None
     if "access" in site:
         from . import access
-        ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()}, previous)
+        ctx = access.prepare(site, folder, staging, {k: v[0] for k, v in MODULES.items()})
         if permissions:
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)
-        access.jobs(site, staging, ctx["producers"], permissions)
     profiles, databases, inventories = {}, {}, {}
     delivery = {}
 
@@ -535,6 +545,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     extra = {"ontopia": delivery} if delivery else {}
     if ctx:
         access.check(site, ctx, profiles, staging)
+        access.jobs(site, staging, ctx, permissions, profiles, plan)
         extra["access"] = dict(inputSha256=digest(original_access), gatewayCI=original_access["gateway"]["ci"],
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
         if permissions:
@@ -542,21 +553,6 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     return dict(**extra, strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
                 instanceReceipt=observed, receipts=receipts, databases=databases, modules=profiles,
                 inventories=inventories)
-
-
-def next_tls(site, folder, candidates):
-    from .renew import candidate_pin
-    result = copy.deepcopy(site)
-    access = result["access"]
-    pins = access["pins"]
-    for role, path, expected in candidates:
-        require(role in pins and pins[role] == site["access"]["pins"][role]
-                and pins[role] == access["certificates"][role]["sha256"]
-                and expected not in site["access"]["pins"].values() and matches(SHA, expected),
-                "TLS rotation scope")
-        require(candidate_pin(site, folder, role, Path(path)) == expected, "TLS issuance digest")
-        pins[role] = access["certificates"][role]["sha256"] = expected
-    return result
 
 
 def database_result(state, draft):
@@ -625,13 +621,11 @@ def main(argv=None):
     parser.add_argument("--ontopia", type=Path, help="Perimetro D-180 approvato, JDK 21 e mirror locale")
     parser.add_argument("--semantic-service", help="Servizio libpq di sola lettura per acquisire il catalogo vivo")
     parser.add_argument("--authorization-sources", nargs=3, type=Path, metavar=("ONBOARDING", "MCP", "GATEWAY"))
-    parser.add_argument("--next-tls", nargs=3, action="append", metavar=("ROLE", "PEM", "DER_SHA256"))
     args = parser.parse_args(argv)
     try:
         site = load(args.distinta)
         require(not args.require_access or "access" in site, "Manca access per CSV")
         if args.database_receipts or args.database_state:
-            require(not args.next_tls, "Rotazione TLS separata dal bootstrap")
             with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
                 draft = build(site, args.distinta.parent, Path(tmp), args.authorization_sources,
                               load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox)
@@ -640,14 +634,8 @@ def main(argv=None):
                 site = with_receipts(site, draft, records)
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             staging = Path(tmp)
-            previous = None
             sources = (args.authorization_sources, load(args.ontopia) if args.ontopia else None, args.semantic_service)
-            if args.next_tls:
-                with tempfile.TemporaryDirectory(dir=args.output.parent) as baseline:
-                    build(site, args.distinta.parent, Path(baseline), *sources, inbox=args.artifact_inbox)
-                    previous = dict(pins=site["access"]["pins"], gateway=load(Path(baseline) / "gateway.json"))
-                site = next_tls(site, args.distinta.parent, args.next_tls)
-            batch = build(site, args.distinta.parent, staging, *sources, previous=previous, inbox=args.artifact_inbox)
+            batch = build(site, args.distinta.parent, staging, *sources, inbox=args.artifact_inbox)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)

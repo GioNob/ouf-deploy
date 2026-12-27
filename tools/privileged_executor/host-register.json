@@ -519,6 +519,10 @@
         "unitPatterns": [
           "ouf-authority-mandate-renewal.service",
           "ouf-authority-mandate-renewal.timer",
+          "ouf-certificati.service",
+          "ouf-certificati.timer",
+          "ouf-certificati@.service",
+          "ouf-certificati-storage.service",
           "ouf-r3-cert-renewal.service",
           "ouf-r3-cert-renewal.timer",
           "ouf-seaweedfs-cert-renewal.service",

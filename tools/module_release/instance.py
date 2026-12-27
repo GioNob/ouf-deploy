@@ -121,6 +121,9 @@ def instance_plan(p, image, network_id, source_system, history):
         body["requestSha256"] = digest(request(body, PurePosixPath("/journal"), {}))
         return digest(body)
 
+    if p["certFile"] == str(PurePosixPath(p["journal"]).parent / "postgres-tls/server.crt"):
+        require(p["keyFile"] == str(PurePosixPath(p["certFile"]).with_suffix(".key")), "TLS_DIRECTORY")
+        body["settings"] = [v.replace("/run/server.", "/run/postgres-tls/server.") for v in body["settings"]]
     if history is None:
         next_stamp()
         return body
@@ -131,8 +134,12 @@ def instance_plan(p, image, network_id, source_system, history):
 
 def request(body, root, labels):
     mounts = [{"Type": "volume", "Source": body["volume"], "Target": DATA, "VolumeOptions": {"NoCopy": True}}]
-    for src, name in ((root / "password", "admin-password"), (body["certFile"], "server.crt"),
-                      (body["keyFile"], "server.key")):
+    sources = [(root / "password", "admin-password")]
+    if "ssl_cert_file=/run/postgres-tls/server.crt" in body["settings"]:
+        sources.append((PurePosixPath(body["certFile"]).parent, "postgres-tls"))
+    else:
+        sources.extend([(body["certFile"], "server.crt"), (body["keyFile"], "server.key")])
+    for src, name in sources:
         mounts.append(dict(Type="bind", Source=str(src), Target="/run/" + name, ReadOnly=True))
     return dict(Image=body["image"], Labels=labels, Env=["PGDATA=" + DATA + "/cluster",
                 "OUF_CREATION=" + labels.get("ouf.postgres.creation", "0"*64)],

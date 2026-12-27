@@ -34,8 +34,8 @@ IMPACT = {
 }
 
 
-def threshold(seconds):
-    return next((d for d in (0, 7, 14, 30, 60) if seconds <= d * DAY), None)
+def threshold(seconds, alerts=(7, 14, 30, 60)):
+    return next((d for d in (0, *alerts) if seconds <= d * DAY), None)
 
 
 def instant(value):
@@ -48,6 +48,7 @@ def instant(value):
 
 
 def read(path):
+    path.lstat()  # Distinguish an absent first journal from invalid or incomplete data.
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 1048576:
         raise ValueError
     return path.read_bytes()
@@ -105,7 +106,9 @@ def observe(profile, now, outcomes):
             row["lastRenewal"] = result
         try:
             end = source()
-            row.update(until=datetime.fromtimestamp(end, timezone.utc).isoformat(), level=threshold(end-now))
+            alerts = profile.get("thresholds", {}).get(key, [7, 14, 30, 60])
+            row.update(until=datetime.fromtimestamp(end, timezone.utc).isoformat(),
+                       level=threshold(end-now, alerts), alerts=alerts)
         except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError, OverflowError):
             pass
 
@@ -114,13 +117,22 @@ def observe(profile, now, outcomes):
         def leaf():
             if outcomes.get(name) in ("impronta diversa", "catena non valida", UNKNOWN):
                 raise ValueError
+            if "adapter" in spec:
+                if spec["adapter"] == "internal" and hashlib.sha256(read(Path(spec["chain"]))).hexdigest() != cfg["caSha256"]:
+                    raise ValueError
+                from tools.cert_autorenew.identity import validate
+                path = Path(spec["certificate"])
+                end, = dates(path)
+                validate(spec, path, expired=end <= now)
+                return end
             end, = dates(Path(spec["certificate"]), spec["sha256"])
             if name == "postgres":
                 actual, = dates(root/"postgres.crt", spec["sha256"], cfg["postgresSha256"])
                 if actual != end:
                     raise ValueError
             return end
-        add(name, IMPACT[name], owner, False, leaf, outcomes.get(name))
+        add(name, spec.get("impact") or IMPACT[name], spec.get("owner", owner),
+            spec.get("adapter") == "internal", leaf, outcomes.get(name))
     seen = set()
     try:
         authorities = list(dates(root/"ca.pem", file_pin=cfg["caSha256"], seen=seen))
@@ -164,7 +176,7 @@ def observe(profile, now, outcomes):
             result = status.get("lastRenewal", status.get("status"))
             if result not in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
                 result = None
-            add(key, IMPACT[key], "timer R3" if path == R3 else "timer SeaweedFS", True,
+            add(key, IMPACT[key], "gestore R3" if path == R3 else "gestore deposito", True,
                 observed, result)
             if result:
                 try:
@@ -198,12 +210,16 @@ def monitor(profile, directory, outcomes):
     pending = False
     for key, row in rows.items():
         old = previous.get(key, {})
+        if key in profile.get("phases", {}):
+            row["phase"] = profile["phases"][key]
         level = row["level"]
         if "lastRenewal" in row:
             row.setdefault("renewalAt", now.isoformat())
         else:
             row["lastRenewal"] = old.get("lastRenewal", "non osservato")
             row["renewalAt"] = old.get("renewalAt")
+        if row.get("phase") == "in attesa" and old.get("phase") != "in attesa":
+            print(f"{key} in attesa, {row['impact']} ({row['owner']}).", flush=True)
         if level == UNKNOWN:
             pending = True
         if level is not None and (level != old.get("level") or row.get("plannedLevel") != old.get("plannedLevel")):
@@ -234,17 +250,18 @@ def summary(path, now):
             raise ValueError
         pending = warning = False
         for key, row in items.items():
-            if key not in IMPACT and not re.fullmatch("chain-[0-9]+-[0-9]+", key):
+            if not re.fullmatch("[a-z][a-z0-9-]{0,62}", key):
                 raise ValueError
             level = row["level"]
-            if level == UNKNOWN:
+            if level == UNKNOWN or row.get("phase") == "in attesa":
                 pending = True
                 print(f"{key} da verificare.")
             else:
                 end = instant(row["until"])
-                if level != threshold(end-instant(data["checkedAt"])):
+                alerts = row.get("alerts", [7, 14, 30, 60])
+                if not alerts or max(alerts) < 7 or level != threshold(end-instant(data["checkedAt"]), alerts):
                     raise ValueError
-                if threshold(end-now) is not None:
+                if threshold(end-now, alerts) is not None:
                     warning = True
                     print(f"{key} scadenza {datetime.fromtimestamp(end, timezone.utc).date()}.")
         return 75 if pending else 1 if warning else 0

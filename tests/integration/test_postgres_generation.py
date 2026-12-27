@@ -388,6 +388,9 @@ public class Start {
             self.assertEqual((frame["generation"], frame["digest"], queue.snapshot()), (0, "a"*64, []))
             generation.verify_origin(p, rt, previous, plan)
 
+    def test_certificate_rotation(self):
+        self.round_trip(rotate=True)
+
     def test_round_trip(self):
         self.round_trip()
 
@@ -445,7 +448,7 @@ public class Start {
                 self.assertEqual(receipt["postgresCid"], peer["postgresCid"])
             self.assertEqual(instance.system_id(profile, profile["sourceCid"]), peer["sourceSystem"])
 
-    def round_trip(self, directories=None, *, executor=False):
+    def round_trip(self, directories=None, *, executor=False, rotate=False):
         try:
             docker("info", "--format", "{{.ServerVersion}}")
         except subprocess.CalledProcessError:
@@ -486,6 +489,26 @@ public class Start {
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
                        network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
                        sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
+        if rotate:
+            from types import SimpleNamespace
+            from tools.cert_autorenew import adapters, issue
+            ca = root/"authority"
+            ca.mkdir(mode=0o700)
+            issue.certs.prepare_pair(ca, True, profile=SimpleNamespace(P256=True, HOST="fixture", LEAF_DAYS=90,
+                CA_DAYS=365, TARGETS={"issuer.key": (None,)}, CA_NAME="Fixture"))
+            uid = key.stat().st_uid
+            tls = root/"postgres-tls"
+            tls.mkdir(mode=0o755)
+            cert = ca/"ca.pem"
+            uri = "spiffe://fixture/ouf/postgres"
+            def switch(which):
+                issue.stage(ca, ca, issue.sha(cert), which, "postgres", target, uri=uri)
+                for src, dst in (("server.pem", "server.crt"), ("server.key", "server.key")):
+                    adapters.atomic(tls/dst, (ca/which/src).read_bytes(), uid)
+            switch("initial")
+            root = root/"journal"
+            root.mkdir(mode=0o700)
+            profile.update(journal=str(root), certFile=str(tls/"server.crt"), keyFile=str(tls/"server.key"))
         # Test-only entrypoint, itself bound into the approved plan. Exit PID 1
         # on either side of real initdb, leaving the staging directory intact.
         def crash_once(edge):
@@ -606,6 +629,29 @@ public class Start {
                       'read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=verify-full PGSSLROOTCERT=/ca.crt; '
                       'exec psql -XwqAt -v ON_ERROR_STOP=1 -h "$1" -U writer -d fresh', "client", target]
         rows = [dict(version="1", script="V1__example.sql", type="SQL", checksum=17, success=True)]
+        if rotate:
+            from tools.cert_autorenew.identity import fingerprint
+            address = rt.inspect(cid)["NetworkSettings"]["Networks"][name]["IPAddress"]
+            receipt = root/("instance-"+stamp)/"receipt.json"
+            before = receipt.read_bytes()
+            for which in ("a"*64, "initial"):
+                switch(which)
+                docker("kill", "--signal=HUP", cid)
+                expected = fingerprint(tls/"server.crt")
+                for _ in range(30):
+                    served = subprocess.run(["openssl", "s_client", "-starttls", "postgres", "-connect",
+                        address+":5432", "-CAfile", cert, "-no-CApath", "-no-CAstore", "-verify_return_error",
+                        "-verify_hostname", target, "-servername", target], input=b"", capture_output=True, timeout=5)
+                    if not served.returncode and issue.certs.fingerprint(served.stdout) == expected:
+                        break
+                    time.sleep(1)
+                else:
+                    self.fail("Leaf not served by new PostgreSQL")
+                query = "BEGIN READ ONLY; SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid(); ROLLBACK;"
+                self.assertEqual(docker(*connection, data=(password+"\n"+query).encode()), "t")
+                self.assertEqual(receipt.read_bytes(), before)
+                self.assertEqual(instance.system_id(profile, old), peer["sourceSystem"])
+            return
         self.release_cuts(p, rt, previous, root, client, connection, password, rows, cid)
         for _ in range(2):
             generation.verify_final(p, rt, previous, candidate, plan, proof)

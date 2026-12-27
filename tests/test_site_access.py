@@ -43,6 +43,7 @@ def package(folder, routes, revision, pins=()):
 def synthetic(folder, matrix=None, directories=None):
     site = example(folder, directories)
     site["secrets"] = list(d213.ACCESS_SECRETS)
+    del site["files"]["postgres.crt"]
     base = PurePosixPath(site["root"])
     old = fixture(base, "old", "192.0.2.61", "image", {}, {})
     cfg = fixture(base, "new", "192.0.2.62", "image", {}, inventory(old))
@@ -54,7 +55,7 @@ def synthetic(folder, matrix=None, directories=None):
                       keytoolSha256=digest("keytool"), cacertsSha256=digest("cacerts"))
     clients = {k: "app-"+k for k in (*access.CSV, "semantic", "ths", "human", "identity")}
     clients["mcp"] = site["client"]
-    pins = {k: digest(k) for k in (*access.CSV, "semantic", "gateway", "m8", "mcp")}
+    pins = {k: hashlib.sha256(("spiffe://site-next/ouf/"+k).encode()).hexdigest() for k in (*access.CSV, "semantic", "gateway", "m8", "mcp")}
     data = load(ROOT / "profiles/row-model/open-data-settings.example.json")["openData"]
     data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True)
     data["switches"] = dict.fromkeys(data["switches"], True)
@@ -63,11 +64,15 @@ def synthetic(folder, matrix=None, directories=None):
         statePort=8444, timeoutSeconds=3, installationId="site-next", catalogHash="sha256:"+digest("tables"),
         eligibleFrom="2026-01-01T00:00:00Z", policyUntil="2099-01-01T00:00:00Z", schemaVersion="s1", policyVersion="p1",
         control=dict(container="control", port=8081), openData=data, reviewOffice="data", operatorRole="operator",
-        owner="office", renewSeconds=45, warningDays=30, iamKind="existing-iam", humanScopes=["mcp.connect"])
+        owner="office", renewSeconds=45, iamKind="existing-iam", humanScopes=["mcp.connect"])
     a.update(m8Uid=11234, storeSourceSha256=access.STORE_SOURCE)
     a["codeRoot"] = "/srv/deploy"
-    a["certificates"] = {k: dict(certificate="/cert/"+k+".pem", chain="/cert/chain.pem", sha256=digest(k),
-                                  renewalUnit="renew-"+k+".service") for k in (*pins, "iam", "public", "postgres", "storage")}
+    a["certificates"] = {k: dict(certificate="/cert/"+k+".pem", chain="/cert/chain.pem") for k in ("iam", "public")}
+    for k in (*pins, "postgres"):
+        a["certificates"][k] = dict(chain=site["root"]+"/ca.pem")
+    a["certificates"]["gateway"].update(certificate=site["root"]+"/tls/gateway.pem", uid=636)
+    a["certificates"]["postgres"]["uid"] = 999
+    cfg["renewal"].update(leafDays=30, leafThresholdDays=10)
     urls = access.origins(site)
     a["observation"] = dict(issuer=urls["issuer"], facts={"client/app-human/flow": "authorization_code"})
     rows = []
@@ -117,6 +122,39 @@ class Access(unittest.TestCase):
 
     def build(self):
         return d213.build(self.site, self.root, self.stage)
+
+    def test_certificati(self):
+        batch = self.build()
+        table = load(self.stage/"tls.json")
+        self.assertEqual(table["schema"], "ouf.certificates.v1")
+        self.assertIn("ouf-certificati.timer", batch["access"]["files"])
+        self.assertEqual(table["rows"]["mcp"]["uri"], "spiffe://site-next/ouf/mcp")
+
+    def test_processo_senza_riga(self):
+        (self.stage/"finto.properties").write_text("spring.ssl.bundle.pem.x.keystore.certificate=file:/config/finto.pem")
+        with self.assertRaisesRegex(ValueError, "finto.*riga.*finto"):
+            self.build()
+
+    def test_stable_profiles(self):
+        from tools.cert_autorenew.identity import verified_identity, fingerprint
+        vectors = Path(__file__).parent/"tls-identity"
+        self.a["installationId"] = "banco.test"
+        del self.a["pins"]
+        for spec in self.a["certificates"].values():
+            spec.pop("sha256", None)
+        source = json.dumps(self.site, sort_keys=True)
+        snapshots = []
+        for label in ("primo", "rinnovato"):
+            leaf = vectors/(label+".pem")
+            self.stage = self.root/label
+            self.stage.mkdir()
+            batch = self.build()
+            self.assertEqual(source, json.dumps(self.site, sort_keys=True))
+            self.assertIn(verified_identity(leaf), (self.stage/"ingestion.properties").read_text())
+            snapshots.append((json.dumps(batch, sort_keys=True).encode(),
+                              {p.name: p.read_bytes() for p in self.stage.iterdir() if p.is_file()}))
+        self.assertNotEqual(fingerprint(vectors/"primo.pem"), fingerprint(vectors/"rinnovato.pem"))
+        self.assertEqual(*snapshots)
 
     def test_batch(self):
         batch = self.build()
@@ -271,118 +309,45 @@ class Access(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(**bad)
 
-    def test_storage_renewal_unit(self):
-        cfg = self.a["storage"]
+    def test_units_and_identity(self):
         batch = self.build()
-        unit = "ouf-storage-" + cfg["generation"]
-        for suffix in (".service", ".timer"):
-            self.assertIn(unit + suffix, batch["access"]["files"])
-        service = (self.stage / (unit + ".service")).read_text()
-        self.assertIn("/tools/storage/generation.py renew " + cfg["root"] + "\n", service)
-        self.assertNotIn("storage", load(self.stage / "tls.json")["certificates"])
+        rows = load(self.stage/"tls.json")["rows"]
+        self.assertEqual(rows["gateway"]["names"], ["private.example", "exchange.example"])
+        self.assertEqual(rows["postgres"]["usage"], ["server"])
+        self.assertEqual(rows["public"]["adapter"], "watch")
+        self.assertTrue(all(rows[k]["days"] == 90 for k in self.a["pins"]))
+        self.assertIn("ssl_cert_file=/run/postgres-tls/server.crt", batch["instancePlan"]["settings"])
+        unit = (self.stage/"ouf-certificati@.service").read_text()
+        self.assertIn("DynamicUser=yes", unit)
+        self.assertIn("PrivateNetwork=yes", unit)
+        self.assertNotIn("ReadWritePaths=/run/docker.sock", unit)
+        self.assertNotIn("ouf-storage-new.timer", batch["access"]["files"])
+        self.assertIn("InaccessiblePaths=", (self.stage/"ouf-certificati.service").read_text())
+        self.assertIn(self.a["pins"]["gateway"], (self.stage/"rotte.json").read_text())
 
-    def test_initial_lifetime(self):
-        self.a["initialCertificateDays"] = 150
+    def test_coverage(self):
+        from tools.cert_autorenew.table import coverage
         self.build()
-        tls = load(self.stage / "tls.json")
-        self.assertEqual(set(tls["initial"]), set(self.a["pins"]))
-        self.assertEqual(tls["initial"]["gateway"][:2], ["--initial-days", "150"])
-        self.assertEqual(tls["inventory"]["policyUntil"], self.a["policyUntil"])
-        self.assertIn("StateDirectory=ouf-new-tls", (self.stage / "ouf-new-tls.service").read_text())
+        rows = load(self.stage/"tls.json")["rows"]
+        for process, value in (("apisix", {"ssl": {"cert": "/other/one"}}),
+                               ("pg", {"ssl_key_file": "/other/two"}),
+                               ("iam", {"TLS_CA_FILE": "/other/three"}),
+                               ("storage", {"truststore": "undeclared.p12"}),
+                               ("java", {"JDK_JAVA_OPTIONS": "-Djavax.net.ssl.trustStore=/other/four"})):
+            with self.subTest(process=process), self.assertRaisesRegex(ValueError, process+".*riga"):
+                coverage(rows, self.site, {process: value})
 
-    def test_internal_issuer(self):
-        for role in (*self.a["pins"], "postgres"):
-            self.a["certificates"][role]["renewalUnit"] = "ouf-new-issue-" + role + ".service"
+    def test_managed_iam(self):
+        self.a["certificates"]["iam"] = dict(chain=self.site["root"]+"/ca.pem",
+            certificate=self.site["root"]+"/iam/iam.pem", uid=1234)
         self.build()
-        for role in (*self.a["pins"], "postgres"):
-            unit = (self.stage / ("ouf-new-issue-" + role + ".service")).read_text()
-            self.assertIn("DynamicUser=yes", unit)
-            self.assertIn("PrivateNetwork=yes", unit)
-            self.assertIn(self.site["files"]["ca.pem"], unit)
-            self.assertIn(self.a["certificates"][role]["sha256"], unit)
-            self.assertNotIn("docker.sock", unit)
-        gateway = (self.stage / "ouf-new-issue-gateway.service").read_text()
-        self.assertIn("private.example exchange.example", gateway)
+        self.assertEqual(load(self.stage/"tls.json")["rows"]["iam"]["adapter"], "internal")
 
-    def test_gateway_requires_client_and_both_server_names(self):
-        from tools.site_profile import renew
-        from unittest.mock import Mock
-        leaf = self.root / "public.pem"
-        leaf.write_bytes(b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n")
-        with patch.object(renew.subprocess, "run", return_value=Mock(returncode=0)) as run:
-            self.assertEqual(renew.candidate_pin(self.site, self.root, "gateway", leaf), d213.sha(b"a"))
-            self.assertEqual([cmd.args[0][-1] for cmd in run.call_args_list[1:]],
-                             ["sslclient", "private.example", "exchange.example"])
-        with patch.object(renew.subprocess, "run", side_effect=[Mock(returncode=0), Mock(returncode=1)]):
-            with self.assertRaisesRegex(ValueError, "rejected"):
-                renew.candidate_pin(self.site, self.root, "gateway", leaf)
-
-    def test_next_tls(self):
-        from tools.site_profile import renew
-        with zipfile.ZipFile(self.root / (self.a["gateway"]["ci"]["zipSha256"] + ".zip")) as archive:
-            routes = json.loads(archive.read("bundle.json"))["resources"]
-        roles = ("mcp", "authorization", "ingestion")
-        for role in roles:
-            routes[-1]["body"]["labels"]["ouf-" + role + "-cert"] = {
-                "$installation": "gateway.rowModel.clientCertSha256." + role}
-        self.a["gateway"] = package(self.root, routes, "c", roles)
-        source = self.root / "site.json"
-        source.write_text(json.dumps(self.site))
-        dest = self.root / "rotation"
-        args = [str(source), str(dest)]
-        for role in ("gateway", "m8", "mcp", "authorization", "ingestion"):
-            args.extend(["--next-tls", role, str(self.root / role), digest("new-" + role)])
-        with patch.object(renew, "candidate_pin", side_effect=lambda site, folder, role, path: digest("new-" + role)):
-            self.assertEqual(d213.main(args[:-1] + ["0"*64]), 2)
-            self.assertFalse(dest.exists())
-            self.assertEqual(d213.main(args), 0)
-        self.assertEqual(load(source)["access"]["pins"], self.a["pins"])
-        inverse, = load(dest/"gateway-inverse.json")
-        for role in roles:
-            self.assertEqual(inverse["restore"]["labels"]["ouf-" + role + "-cert"], digest(role))
-            self.assertEqual(inverse["expected"]["labels"]["ouf-" + role + "-cert"], digest("new-" + role))
-        self.assertIn(digest("new-gateway"), (dest/"rotte.json").read_text())
-        self.assertIn(digest("new-m8"), (dest/"onboarding.properties").read_text())
-        self.assertIn(digest("new-m8"), (dest/"mcp.json").read_text())
-        self.assertIn(digest("new-ingestion"), (dest/"ingestion.properties").read_text())
-        for role, key in (("mcp", "mcpCertSha256"), ("authorization", "humanRelayCertSha256")):
-            self.assertEqual(load(dest/"m8.json")["listen"][key], digest("new-" + role))
-            self.assertEqual(load(dest/"tls.json")["certificates"][role]["sha256"], digest("new-" + role))
-
-    def test_tls_readback(self):
-        from tools.site_profile import renew
-        from unittest.mock import Mock
-        profile = dict(warningDays=10, certificates={"m8": self.a["certificates"]["m8"]})
-        for leaves, expected in (([b'other'], 2), ([b'"m8"', b'other'], 2), ([b'"m8"', b'"m8"'], 75)):
-            with self.subTest(leaves=leaves), patch.object(Path, "read_text", return_value="synthetic"), \
-                    patch.object(renew.ssl, "PEM_cert_to_DER_cert", side_effect=leaves), \
-                    patch.object(renew.subprocess, "run", side_effect=lambda cmd, **kw:
-                                 Mock(returncode=int("-checkend" in cmd))) as run:
-                self.assertEqual(renew.certificates(profile), expected)
-                self.assertEqual(sum(call.args[0][0] == "systemctl" for call in run.call_args_list), len(leaves)-1)
-
-    def test_tls_warning(self):
-        from tools.site_profile import renew
-        profile = dict(warningDays=10, certificates={"m8": self.a["certificates"]["m8"]})
-        from unittest.mock import Mock
-        with patch.object(Path, "read_text", return_value="synthetic"), \
-                patch.object(renew.ssl, "PEM_cert_to_DER_cert", return_value=b'"m8"'), \
-                patch.object(renew.subprocess, "run", side_effect=[Mock(returncode=1), Mock(returncode=1),
-                                                                 Mock(returncode=0)]) as run:
-            self.assertEqual(renew.certificates(profile), 75)
-        self.assertEqual(run.call_args_list[1].args[0], ("systemctl", "start", "renew-m8.service"))
-
-    def test_tls_issuer_outcome(self):
-        from tools.site_profile import renew
-        from unittest.mock import Mock
-        profile = dict(warningDays=10, certificates={"m8": dict(self.a["certificates"]["m8"],
-                       renewalUnit="ouf-new-issue-m8.service")}, issuers=["m8"])
-        for code, result in ((2, 2), (75, 75), (0, 2)):
-            with self.subTest(code=code), patch.object(Path, "read_text", return_value="synthetic"), \
-                    patch.object(renew.ssl, "PEM_cert_to_DER_cert", return_value=b'"m8"'), \
-                    patch.object(renew.subprocess, "run", side_effect=[Mock(returncode=1),
-                        Mock(returncode=int(code != 0)), Mock(returncode=0, stdout=str(code).encode())]):
-                self.assertEqual(renew.certificates(profile), result)
+    def test_extra_row(self):
+        self.a["certificates"]["altro"] = dict(certificate=self.site["root"]+"/altro/altro.pem",
+            chain=self.site["root"]+"/ca.pem", names=["altro.example"], uid=2304)
+        self.build()
+        self.assertEqual(load(self.stage/"tls.json")["rows"]["altro"]["adapter"], "internal")
 
     def test_cli_retry(self):
         self.a["observation"] = {"status": "RETRY"}
