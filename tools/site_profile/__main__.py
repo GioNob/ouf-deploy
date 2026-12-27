@@ -28,6 +28,8 @@ def main(argv=None):
         return 0
     except Invalid as error:
         diagnostic = {"code": error.code, "field": error.field}
+        if error.hint:
+            diagnostic["hint"] = error.hint
     print(canonical(diagnostic).decode(), file=sys.stderr)
     return 2
 

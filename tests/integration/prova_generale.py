@@ -1,0 +1,925 @@
+"""D-213 rehearsal on a dedicated, offline Linux Docker Engine (never Desktop's shared daemon)."""
+import argparse
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO))
+from tools.module_release import bootstrap, contract, generation, instance, install_operation
+from tools.row_model_profiles import load, require
+from tools.site_profile import access, d213, ontopia, renew
+from tools.analysis_mandate_deploy import fresh
+import seaweed_generation as sea
+import site_access
+
+SOCKET = "/var/run/docker.sock"
+WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
+MODULES = d213.MODULES
+STEPS = "raccogli prepara distinta accendi permessi controlla spegni".split()
+
+def gateway_defaults(names):
+    refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
+                semanticProposalOwnerKeyEnv="PROPOSAL_OWNER_KEY", semanticDiscoveryOwnerKeyEnv="DISCOVERY_OWNER_KEY",
+                semanticReadOwnerKeyEnv="READ_OWNER_KEY", ingestionReadOwnerKeyEnv="INGESTION_OWNER_KEY",
+                udpReadOwnerKeyEnv="UDP_OWNER_KEY", gatewayOperationalOwnerKeyEnv="GATEWAY_SUMMARY_KEY",
+                ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
+    values = {"gateway."+name:value for name,value in refs.items()}
+    values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
+                   "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
+                   "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
+    for name in names:
+        if name.startswith("gateway.rateLimits.") and ".openData." not in name:
+            defaults = dict(count=2000, timeWindowSeconds=60, key="remote_addr")
+            field = name.rsplit(".",1)[-1]
+            if field in defaults:
+                values[name] = defaults[field]
+    return {k:v for k,v in values.items() if k in names}
+
+
+def template():
+    modules = {}
+    memory = dict(onboarding=1536, udp=1536, ingestion=1024, semantic=3072, mcp=384)
+    for name in MODULES:
+        fields = contract.MCP_CI_COORDINATES+("transportSha256",) if name=="mcp" else contract.CI_COORDINATES+("artifactPrefix",)
+        ci = dict.fromkeys(fields)
+        modules[name] = dict(ci=ci,memoryMiB=memory[name])
+        if name=="mcp":
+            ci["publisherFormat"]="acquisition-mcp"
+            modules[name]["evidenceSha256"]=None
+        else:
+            ci["manifestSchema"]=f"ouf.{name}-tested-image.v1"
+    modules["semantic"]["ci"]["artifactPrefix"]="semantic-registry-governed-image"
+    gateway = dict(ci=dict.fromkeys(("repository","workflow","pullRequest","runId","runAttempt","artifactId",
+                                    "sourceCommit","zipSha256")), values={})
+    gateway["ci"]["repository"]="GioNob/ouf-api-gateway"
+    sources = {k:"/lab/"+v for k,v in dict(onboarding="wt-580b",mcp="wt-675",gateway="wt-629",
+                                           ingestion="wt-663",semantic="wt-641",udp="wt-601").items()}
+    return dict(modules=modules,gateway=gateway,sources=sources,snapshot="/lab/snapshot",
+                postgres=None,apisix=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
+
+
+def sql_directories(cfg):
+    sources = cfg["sources"]
+    result = {}
+    for name in MODULES:
+        if name=="mcp":
+            result[name] = sources[name]+"/internal/adapter/postgres/migrations"
+        else:
+            db = sources[name]+"/src/main/resources/db/"
+            result[name] = [db+"migration"] + ([db+"lot"] if name=="udp" else [])
+    return result
+
+
+def lab_root(name):
+    require(re.fullmatch("[a-z][a-z0-9]{2,10}", name), "Nome laboratorio non valido")
+    return Path("/var/lib") / ("ouf-lab-" + name)
+
+
+def put(path, data, gid=0, mode=None):
+    if path.exists():
+        require(not path.is_symlink() and path.read_bytes() == data, "Materiale cambiato " + path.name)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        out.flush()
+        if os.name == "posix":
+            os.fchown(out.fileno(), 0, gid)
+            os.fchmod(out.fileno(), mode or (0o440 if gid else 0o600))
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+
+
+def save(path, value):
+    put(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def copy_pin(source, dest, pin):
+    require(contract.matches(contract.SHA, pin) and not source.is_symlink(), "SHA-256 " + source.name)
+    if dest.exists():
+        require(ontopia.file_hash(dest) == pin, "Archivio cambiato " + dest.name)
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        target = Path(tmp)/"zip"
+        with source.open("rb") as src, target.open("xb") as out:
+            require(contract.checksum(src, out) == pin, "Impronta " + source.name)
+        target.rename(dest)
+
+
+def run(*args, data=None, timeout=180, env=None):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env)
+    if result.returncode:
+        if Path(args[0]).name in ("git","openssl","keytool","mount"):
+            raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
+        if len(args)>2 and args[2] == HERE/"test_postgres_generation.py" and b"AssertionError" in result.stderr:
+            raise ValueError("Prova PostgreSQL, asserzione fallita")
+        print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
+        raise TimeoutError
+    return result.stdout.decode().strip()
+
+
+def docker(*args, **kw):
+    return run("/usr/bin/docker", "--host", "unix://" + SOCKET, *args, **kw)
+
+
+def expect(result, status):
+    if result["status"] == "RETRY" or (result["status"] == "HELD" and
+            generation.transient(contract.Held(result.get("reason", "")))):
+        raise TimeoutError
+    require(result["status"] == status, str(result.get("reason", result["status"])))
+    return result
+
+
+def apply(root, name, runner, profile, status):
+    """729: replace local plan/apply dispatch here, preserving the approval on RETRY."""
+    path = root / (name + ".approval")
+    pin = contract.digest(profile)
+    if not path.exists():
+        plan = expect(runner.plan(profile), "PLANNED")
+        save(path, dict(profile=pin, stamp=plan["planSha256"]))
+    saved = load(path)
+    require(saved["profile"] == pin, "Profilo cambiato " + name)
+    print("Apply", name, saved["stamp"], flush=True)
+    return expect(runner.apply(profile, saved["stamp"]), status)
+
+
+def stop_label(label):
+    require(re.fullmatch(r"ouf\.[a-z.]+=[a-z0-9]+", label), "Etichetta")
+    for cid in docker("ps", "--no-trunc", "-q", "--filter", "label="+label).splitlines():
+        require(contract.matches(contract.SHA, cid), "CID")
+        docker("stop", "--time", "40", cid)
+
+
+def collect(root, source, cfg):
+    inbox = root/"new/inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    rows = cfg["modules"]
+    require(rows.keys() == MODULES.keys(), "Servono cinque moduli")
+    require(all(type(row["memoryMiB"]) is int and row["memoryMiB"] > 64 for row in rows.values()), "Memoria")
+    print("Limiti contenitori MiB", 6144+sum(row["memoryMiB"] for row in rows.values()))
+    for name, row in {**rows, "gateway": cfg["gateway"]}.items():
+        ci = row["ci"]
+        pin = ci["zipSha256"]
+        require(contract.matches(contract.SHA, pin), name)
+        dest = inbox/(pin+".zip")
+        copy_pin(source/(name+".zip"), dest, pin)
+        print(name, ci["sourceCommit"], pin, flush=True)
+        if name == "gateway":
+            with zipfile.ZipFile(dest) as z:
+                require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
+                bundle = json.loads(z.read("bundle.json"))
+                require(bundle["sourceCommit"] == ci["sourceCommit"], "Commit Gateway")
+                names = {p["name"] for p in bundle["placeholders"]}
+                require("gateway.managedUploadMediaTypes" not in names or
+                        "gateway.managedUploadMediaTypes" in row["values"], "Manca gateway.managedUploadMediaTypes")
+            continue
+        d213._package(dict(module=name, ci=ci), name)
+        with tempfile.TemporaryFile() as archive:
+            facts = contract.package(dict(ci=ci, inbox=str(inbox)), archive,
+                                     migrations_field="flywayMigrations" if name == "semantic" else None)
+            jar = MODULES[name][-1]
+            if jar:
+                loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
+                history = d213.java_rows(archive, jar, loc, facts.get("migrations"))
+                save(root/(name+"-history.json"), history)
+                if name == "semantic":
+                    save(root/"migrations.json", facts["migrations"])
+            else:
+                pin = row["evidenceSha256"]
+                require(contract.matches(contract.SHA, pin), name)
+                copy_pin(source/"evidence.zip", inbox/(pin+".zip"), pin)
+                with tempfile.TemporaryDirectory(dir=root) as tmp:
+                    d213.evidence_sql(row, facts, inbox, Path(tmp))
+    for role in (*MODULES, "gateway"):
+        checkout = Path(cfg["sources"][role])
+        require(run("git", "-C", checkout, "rev-parse", "HEAD") ==
+                (cfg["gateway"] if role == "gateway" else rows[role])["ci"]["sourceCommit"], "Checkout " + role)
+        require(not run("git", "-C", checkout, "status", "--porcelain", "--untracked-files=no"), "Checkout modificato")
+    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
+    save(inbox/(contract.digest(matrix)+".json"), matrix)
+    save(root/"policy.json", load(source/"policy.json"))
+    save(root/"lock.json", cfg)
+
+
+def key(path, gid=0, binary=False):
+    if not path.exists():
+        put(path, secrets.token_bytes(32) if binary else secrets.token_hex(32).encode(), gid)
+    return path.read_bytes()
+
+
+def certificates(root, site, pg_uid):
+    base = root/"new"
+    pki = root/"pki"
+    roles = (*access.CSV, "semantic", "gateway", "m8", "mcp", "postgres")
+    if not pki.exists():
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            work = Path(tmp)/"pki"
+            work.mkdir()
+            ca = work/"ca.pem"
+            run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
+                "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
+                "-keyout", work/"ca.key", "-out", ca)
+            names = {role: renew.names(site, role) for role in roles}
+            names.update(iam=[site["iamHost"]], public=[site["domain"]])
+            for role, hosts in names.items():
+                priv = work/(role+".key")
+                run("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048", "-keyout", priv,
+                    "-subj", "/CN="+hosts[0], "-out", work/"req")
+                (work/"ext").write_text("basicConstraints=critical,CA:FALSE\nsubjectAltName="+
+                                        ",".join("DNS:"+h for h in hosts)+"\n")
+                run("openssl", "x509", "-req", "-in", work/"req", "-CA", ca, "-CAkey", work/"ca.key",
+                    "-CAcreateserial", "-days", str(renew.initial_days(site["access"])), "-extfile", work/"ext",
+                    "-out", work/(role+".pem"))
+            run("keytool", "-importcert", "-noprompt", "-alias", "lab", "-file", ca, "-storepass", "changeit",
+                "-storetype", "PKCS12", "-keystore", work/"truststore")
+            work.rename(pki)
+    certs = {}
+    for role in (*roles, "iam", "public"):
+        path = pki/(role+".pem")
+        pin = d213.sha(ssl.PEM_cert_to_DER_cert(path.read_text()))
+        certs[role] = dict(certificate=str(path), chain=str(pki/"ca.pem"), sha256=pin,
+                           renewalUnit=root.name+"-"+role+".service")
+    site["access"].update(certificates=certs, pins={k: certs[k]["sha256"] for k in roles[:-1]})
+    for name in d213.PUBLIC:
+        data = (pki/("postgres.pem" if name == "postgres.crt" else name)).read_bytes()
+        put(base/name, data, mode=0o444)
+        put(base/"inbox"/name, data)
+        site["files"][name] = d213.sha(data)
+    put(base/"postgres.key", (pki/"postgres.key").read_bytes(), pg_uid)
+    os.chown(base/"postgres.key", pg_uid, pg_uid)
+    (base/"postgres.key").chmod(0o600)
+    key(base/"fingerprint", binary=True)
+    (base/"clients").mkdir(exist_ok=True)
+    for role in site["access"]["clients"]:
+        key(base/"clients"/role)
+        (base/"clients"/role).chmod(0o400)
+    for dest, role, owner in (("mcp-client","mcp","mcp"), ("onboarding-private-value","ths","onboarding")):
+        put(base/dest, (base/"clients"/role).read_bytes(), MODULES[owner][0])
+    key(base/"mcp-fingerprint", MODULES["mcp"][0])
+    if not (base/"udp-private-value").exists():
+        put(base/"udp-private-value", base64.b64encode(secrets.token_bytes(32)), MODULES["udp"][0])
+
+
+def network(name, subnet, label):
+    if not docker("network", "ls", "-q", "--filter", "name=^"+name+"$"):
+        docker("network", "create", "--internal", "--label", label, "--subnet", subnet, name)
+    net, = json.loads(docker("network", "inspect", name))
+    require(net["Internal"] and net["Labels"].get("ouf.lab") == label.split("=")[1]
+            and net["IPAM"]["Config"][0]["Subnet"] == subnet, "Rete estranea")
+    return net["Id"]
+
+
+def container(label, name, args, start=True):
+    ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/"+name+"$", "--filter", "label="+label)
+    if not ids:
+        ids = docker("create", "--pull=never", "--label", label, "--name", name, *args)
+    require(contract.matches(contract.SHA, ids), "Identità " + name)
+    if start and docker("inspect", "-f", "{{.State.Running}}", ids) != "true":
+        docker("start", ids)
+    return ids
+
+
+def schema_proof(root, cfg):
+    inbox = root/"new/inbox"
+    row = cfg["modules"]["mcp"]
+    save(inbox/"proof-input.json", dict(modules=dict(mcp=row)))
+    path = root/"schema.json"
+    if not path.exists():
+        env = dict(os.environ, OUF_D213_SITE=str(inbox/"proof-input.json"),
+                   OUF_SQL_DIRECTORIES=json.dumps(sql_directories(cfg)), POSTGIS_IMAGE=cfg["postgres"])
+        out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
+                  "SeparatePostgres.test_real_migrations", env=env, timeout=1200)
+        match = re.search(r"MCP schemaProofSha256 ([0-9a-f]{64})", out)
+        require(match, "Prova PostgreSQL assente o saltata")
+        save(path, match[1])
+    return load(path)
+
+
+def prepare(root, cfg, label):
+    base, old = root/"new", root/"old"
+    old.mkdir(exist_ok=True)
+    (base/"journal").mkdir(exist_ok=True)
+    prefix = root.name
+    subnet = ipaddress.IPv4Network(cfg.get("subnet", "172.29.232.0/24"))
+    require(subnet.is_private and subnet.prefixlen == 24, "Rete privata /24")
+    ip = lambda i: str(subnet[i])
+    pg = cfg["postgres"]
+    for image in (pg, WEED, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
+        require(contract.matches(contract.IMAGE, image) and
+                docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
+    proof = schema_proof(root, cfg)
+    net = network(prefix, str(subnet), label)
+    prior = prefix+"-old"
+    oldnet, = (n for n in subnet.supernet().subnets() if n != subnet)
+    network(prior, str(oldnet), label)
+    volume = prior+"-data"
+    if not docker("volume","ls","-q","--filter","name=^"+volume+"$"):
+        docker("volume", "create", "--label", label, volume)
+    require(docker("volume", "inspect", "-f", '{{index .Labels "ouf.lab"}}', volume) == label.split("=")[1],
+            "Volume estraneo")
+    cid = container(label, prior+"-pg", ["--network", prior, "--memory", "512m", "--user", "postgres",
+        "--mount", "type=volume,src="+volume+",dst=/var/lib/postgresql/data",
+        "--entrypoint", "sh", pg, "-ec", 'd=/var/lib/postgresql/data/origin; '
+        'if [ ! -f "$d/PG_VERSION" ]; then initdb -D "$d" --auth-local=peer --auth-host=reject; fi; '
+        'exec postgres -D "$d" -c listen_addresses='])
+    if docker("inspect", "-f", "{{.Image}}", cid) != pg:
+        raise ValueError("Origine diversa")
+    docker("exec", cid, "pg_isready", "-U", "postgres")
+    # Seed only our disposable fixture, before freezing its identity.
+    for role in MODULES:
+        run(*instance.local(dict(dockerSocket=SOCKET),cid), "-d", "postgres", data=(
+            f"SELECT 'CREATE DATABASE old_{role} TEMPLATE template0' WHERE NOT EXISTS "
+            f"(SELECT FROM pg_database WHERE datname='old_{role}') \\gexec\n").encode())
+    origin = dict(sourceCid=cid, sourceSystem=instance.system_id(dict(dockerSocket=SOCKET), cid),
+                  image=pg, volume=volume, networkId=net, paths=[str(old)], modules={})
+    site = dict(root=str(base), dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
+                observer="lab_reader", attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
+                domain="api."+prefix+".test", realm="lab", tenant="lab", audience="ouf-api", gatewayPort=443,
+                iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
+                postgres=dict(container=prefix+"-pg", network=prefix, subnet=str(subnet), volume=prefix+"-data",
+                              memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
+    before = sea.fixture(old, "previous", ip(60), WEED, {}, {})
+    storage = sea.fixture(base, prefix, ip(61), WEED, {}, sea.inventory(before))
+    storage["previous"]["paths"] = [str(old)]
+    storage["modules"] = {k:v[0] for k,v in MODULES.items()}
+    renewal = storage["renewal"]
+    renewal.update(network=prefix, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
+    for i, (name, row) in enumerate(cfg["modules"].items(), 1):
+        previous = prior+"-"+name
+        oldip = ip(10+i) if name == "semantic" else str(oldnet[10+i])
+        # Inert reservations, no application entrypoint, no connection to the previous PG.
+        identity = container(label, previous, ["--network", prefix if name=="semantic" else prior,
+                             "--ip", oldip, "--memory", "128m",
+                             "--entrypoint", "/bin/false", pg], start=False)
+        oldrow = dict(container=previous, ip=oldip, database="old_"+name, imageId=pg,
+                      configSha256=contract.digest([identity, prior]), historySha256=contract.digest([]))
+        origin["modules"][name] = oldrow
+        m = site["modules"][name] = dict(row, database="new_"+name, role="app_"+name,
+                container=prefix+"-"+name, ip=ip(20+i), port=8080, tmpMiB=64)
+        if name == "mcp":
+            m["schemaProofSha256"] = proof
+        else:
+            m["maxRamPercentage"] = 75
+        if name == "semantic":
+            m.update(container=previous, ip=oldip)
+            site["semanticR3"] = dict(originalCid=identity, queueRole="queue_reader", rowRoles=False,
+                networks={prefix:dict(ipv4=oldip, aliases=[previous])}, targetSha256=contract.digest(m),
+                predecessorMigrations=load(root/"migrations.json")[:1])
+        if name in sea.g.ROLES:
+            p = dict(ci=row["ci"], inbox=str(base/"inbox"), dockerSocket=SOCKET)
+            with tempfile.TemporaryFile() as archive:
+                facts = contract.package(p, archive)
+                archive.seek(0)
+                instance.Docker(p).load(archive, facts)
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                jdk = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
+            renewal["clients"][name].update(jdk, name=m["container"], uid=MODULES[name][0],
+                application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
+    clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
+    clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True)
+    data["switches"] = dict.fromkeys(data["switches"], True)
+    if not (root/"date").exists():
+        save(root/"date", datetime.now(timezone.utc).isoformat())
+    start = datetime.fromisoformat(load(root/"date"))
+    stamp = lambda days: (start+timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
+    a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+prefix+".test",
+        exchangeHost="exchange."+prefix+".test", privatePort=8443, m8Ip=ip(41), m8Port=9443,
+        m8Host="batch."+prefix+".test", statePort=8444, timeoutSeconds=3, installationId=prefix,
+        eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
+        control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice="data",
+        operatorRole="operator", owner="office", renewSeconds=45, warningDays=30, iamKind="keycloak-ouf",
+        humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
+        codeRoot=str(REPO), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+    site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
+                                amministratore="admin-lab", lettore="lettore", scadenza="scadenza"))
+    urls = access.origins(site)
+    a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
+    certificates(root, site, int(docker("exec", cid, "id", "-u", "postgres")))
+    previous = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
+    with zipfile.ZipFile(base/"inbox"/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
+        placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
+    values = gateway_defaults(placeholders) | a["gateway"]["values"]
+    missing = placeholders - previous.keys() - values.keys()
+    require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
+    a["gateway"] = dict(a["gateway"], values=values)
+    for service, role in access.SERVICES.items():
+        if role in MODULES:
+            previous["services.bindings."+service] = origin["modules"][role]["container"]
+    previous.pop("gateway.publicMcpChallenge")
+    a["previousGateway"] = dict(ci=cfg["gateway"]["ci"], values=values | previous)
+    mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
+    for path in [mirror, *mirror.rglob("*")]:
+        os.chown(path, 0, MODULES["semantic"][0])
+        path.chmod(0o550 if path.is_dir() else 0o440)
+    save(base/"inbox/sito.json", site)
+    return site
+
+
+def generate(root, cfg, phase, **extra):
+    print("Profili",phase,flush=True)
+    inbox = root/"new/inbox"
+    path = inbox/"sito.json"
+    if extra:
+        site = dict(load(path), **extra)
+        path = inbox/("sito-"+phase+".json")
+        save(path, site)
+    out = root/phase
+    cmd = [sys.executable, "-B", "-m", "tools.site_profile.d213", "--require-access", "--ontopia", root/"policy.json",
+           "--authorization-sources", *(cfg["sources"][k] for k in ("onboarding", "mcp", "gateway"))]
+    if phase == "live":
+        cmd.extend(["--semantic-service", "lab_semantic"])
+    result = subprocess.run([*cmd, path, out], cwd=REPO, stdout=subprocess.DEVNULL)
+    if result.returncode == 75:
+        raise TimeoutError
+    require(result.returncode == 0, "Generazione "+phase)
+    return out
+
+
+def databases(root, cfg):
+    draft = root/"draft"
+    peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
+    planned = generate(root, cfg, "planned", instanceReceipt=peer)
+    receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
+                for name in MODULES}
+    return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
+
+
+def mount(path, target):
+    return ["--mount", f"type=bind,src={path},dst={target},readonly"]
+
+
+def addresses(site):
+    a = site["access"]
+    subnet = ipaddress.ip_network(site["postgres"]["subnet"])
+    return {site["iamHost"]:str(subnet[40]), site["domain"]:str(subnet[42]), a["privateHost"]:str(subnet[43]),
+            a["exchangeHost"]:str(subnet[43]), a["m8Host"]:a["m8Ip"]}
+
+
+def hostnames(root, site):
+    # Private mount namespace of this command only. Docker uses its own network aliases.
+    require(os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt"), "Usare unshare --mount")
+    hosts = root/"hosts"
+    put(hosts, ("127.0.0.1 localhost\n"+"".join(f"{ip} {name}\n" for name,ip in addresses(site).items())).encode())
+    run("mount", "--bind", hosts, "/etc/hosts")
+    # module_release.postgres.application_identity uses PGSSLROOTCERT=system.
+    run("mount", "--bind", root/"new/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
+
+
+def tls(root, directory, gid, *roles):
+    for name in ["ca.pem", *(role+ext for role in roles for ext in (".key",".pem"))]:
+        put(directory/name, (root/"pki"/name).read_bytes(), gid)
+
+
+def start_iam(root, site, cfg, out, label):
+    from prova_iam import realm, Lab
+    folder = root/"iam"
+    folder.mkdir(exist_ok=True)
+    base = root/"new/clients"
+    doc = realm(site, out, lambda role:key(base/role).decode())
+    tls(root, folder, 1000, "iam")
+    put(folder/"lab-realm.json", json.dumps(doc, sort_keys=True).encode(), 1000)
+    os.chown(folder, 0, 1000)
+    folder.chmod(0o750)
+    env = root/"iam.env"
+    put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
+    hostname = site["iamHost"]
+    container(label, root.name+"-iam", ["--memory","1536m","--network",root.name,"--ip",addresses(site)[hostname],
+        "--network-alias",hostname,"--env-file",str(env),*mount(folder,"/lab"),
+        *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
+        cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
+        "--https-certificate-file=/lab/iam.pem","--https-certificate-key-file=/lab/iam.key","--http-enabled=false"])
+    lab = Lab(root, site)
+    keys = lab.send(lab.issuer+"/protocol/openid-connect/certs").json()["keys"]
+    rsa, = [k for k in keys if k["alg"] == "RS256" and k["use"] == "sig"]
+    issuer = run("openssl","x509","-inform","DER","-pubkey","-noout",data=base64.b64decode(rsa["x5c"][0]))
+    put(root/"issuer.pem", (issuer+"\n").encode())
+    lab.iam_state(load(out/"authorization.json"))
+
+
+def refresh(out):
+    files = load(out/"d213.json")["access"]["files"]
+    for path in sorted(out.glob("tokens-*.json")):
+        print("Token",path.stem,flush=True)
+        result = renew.main(path, files[path.name])
+        if result == 75:
+            raise TimeoutError
+        require(result == 0, path.name)
+
+
+def provision(root, site, cfg, out):
+    base = root/"new"
+    storage = load(out/"storage.json")
+    expect(sea.g.run(storage), "READY")
+    m8 = load(out/"m8-init.json")
+    fresh.provision(m8, Path(cfg["sources"]["gateway"]))
+    folder = Path(m8["root"])/"config"
+    tls(root, folder, m8["uid"], "m8")
+    put(folder/"m8.json", (out/"m8.json").read_bytes(), m8["uid"])
+    for role, (uid,*_) in MODULES.items():
+        dest = Path(storage["root"])/storage["spaces"][role+".config"]["name"]
+        tls(root, dest, uid, role, *(["authorization"] if role == "onboarding" else []))
+        if role != "mcp":
+            name = role+".properties"
+            put(base/name, (out/name).read_bytes(), uid)
+        if role in ("onboarding","udp","ingestion"):
+            key(dest/"owner", uid)
+        if role == "onboarding":
+            put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
+            put(dest/"issuer.pem", (root/"issuer.pem").read_bytes(), uid)
+            put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
+            key(dest/"cursors", uid)
+        if role == "semantic":
+            for name in ("semanticReadKey","semanticDiscoveryKey"):
+                put(dest/name, (folder/name).read_bytes(), uid)
+            for name in ("catalogo.json","rilascio.json"):
+                put(base/name, (out/name).read_bytes(), uid)
+            key(base/"csv-semantic", uid)
+            key(base/"semantic-proposal", uid)
+            put(base/"client-semantic", (base/"clients/semantic").read_bytes(), uid)
+    (base/"sql").mkdir(exist_ok=True)
+    for file in (out/"sql").glob("*.sql"):
+        put(base/"sql"/file.name, file.read_bytes())
+    refresh(out)
+
+
+def gateway(root, site, cfg, out, label):
+    """729: replace this local APISIX adapter with promotion of gateway.json and its inverse."""
+    import yaml
+    a = site["access"]
+    base = root/"new"
+    storage = a["storage"]
+    folder = Path(load(out/"m8-init.json")["root"])/"config"
+    def owner(role):
+        return Path(storage["root"])/storage["spaces"][role+".config"]["name"]/"owner"
+    keys = dict(OIDC_SECRET=base/"clients/gateway", DELEGATION_KEY=key_path(root,"delegation"),
+                ONBOARDING_OWNER_KEY=owner("onboarding"), INGESTION_OWNER_KEY=owner("ingestion"),
+                UDP_OWNER_KEY=owner("udp"), PROPOSAL_OWNER_KEY=base/"semantic-proposal",
+                READ_OWNER_KEY=folder/"semanticReadKey", DISCOVERY_OWNER_KEY=folder/"semanticDiscoveryKey",
+                ANALYSIS_START_KEY=folder/"startKey", GATEWAY_SUMMARY_KEY=key_path(root,"gateway-summary"),
+                INGESTION_SUMMARY_KEY=key_path(root,"ingestion-summary"))
+    env = root/"gateway.env"
+    put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
+    routes = load(out/"gateway.json")["resources"]
+    for role, names in (("public",[site["domain"]]), ("gateway",[a["privateHost"],a["exchangeHost"]])):
+        private = role == "gateway"
+        rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"
+                and r["body"].get("host",site["domain"]) in names]
+        require(rows, "Rotte "+role)
+        folder = root/role
+        folder.mkdir(exist_ok=True)
+        tls(root, folder, 0, "gateway")
+        cert = dict(id=role, snis=names, cert=(root/"pki"/(role+".pem")).read_text(),
+                    key=(root/"pki"/(role+".key")).read_text())
+        if private:
+            cert["client"] = dict(ca=(folder/"ca.pem").read_text(), depth=2)
+        snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
+                   "proxy_ssl_name $upstream_host;\nproxy_ssl_server_name on;\n"
+                   "proxy_ssl_certificate /lab/gateway.pem;\nproxy_ssl_certificate_key /lab/gateway.key;\n"
+                   "lua_check_client_abort on;")
+        config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
+            ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
+                     listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
+            plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
+            deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
+            nginx_config=dict(worker_processes=1, envs=list(keys),
+                http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
+                http_server_location_configuration_snippet=snippet))
+        put(folder/"config.yaml", yaml.safe_dump(config).encode())
+        put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode())
+        container(label, root.name+"-"+role, ["--network",root.name,"--memory","384m","--ip",addresses(site)[names[0]],
+            *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
+            "--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
+            "-ec","cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"])
+
+
+def key_path(root, name):
+    key(root/name)
+    return root/name
+
+
+def start_m8(root, site, cfg, out, label):
+    init = load(out/"m8-init.json")
+    uid = init["uid"]
+    a = site["access"]
+    container(label, root.name+"-m8", ["--network",root.name,"--memory","256m","--ip",a["m8Ip"],
+        "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
+        *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
+        "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",cfg["m8"],"analysis-batch"])
+
+
+def semantic(root, site, out, label):
+    """Lab first boot only. 729 replaces this adapter with signed semantic-a2-cutover."""
+    p = load(out/"semantic.json")
+    batch = load(out/"d213.json")
+    require(batch["status"] == "CREATED", "Ricevute mancanti")
+    origin = site["origin"]
+    generation.approved_target(p, dict(database=origin["modules"]["semantic"]["database"],
+        postgresCid=origin["sourceCid"], system=origin["sourceSystem"]))
+    with tempfile.TemporaryFile() as archive:
+        facts = contract.package(p, archive, migrations_field="flywayMigrations")
+        archive.seek(0)
+        instance.Docker(p).load(archive, facts)
+    base = root/"new"
+    env = generation.environment(p)
+    env["JDK_JAVA_OPTIONS"] = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+    put(root/"semantic.env", "".join(k+"="+v+"\n" for k,v in env.items()).encode())
+    mounts = dict(batch["ontopia"]["readOnly"])
+    mounts.update({"ca.pem":"/home/ouf/.postgresql/root.crt","truststore":"/trust/cacerts"})
+    for member in ("csv-semantic","client-semantic","semantic-proposal"):
+        mounts[member] = "/private/"+member
+    for b in sea.g.bindings(site["access"]["storage"], Path(site["access"]["storage"]["root"]))["semantic"]:
+        mounts[b["source"]] = b["target"]
+    # Preserve the inert reservation by CID. Never rename a candidate on resume.
+    old = site["semanticR3"]["originalCid"]
+    if docker("inspect","-f",'{{index .Config.Labels "ouf.lab"}}',old) != label.split("=")[1]:
+        raise ValueError("Origine Semantic estranea")
+    if docker("inspect","-f","{{.Name}}",old) == "/"+p["container"]:
+        docker("rename",old,p["retainedName"])
+    command = p["gate"]["command"]
+    container(label, p["container"], ["--network",root.name,"--ip",p["networks"][root.name]["ipv4"],
+        "--read-only","--cap-drop=ALL","--tmpfs","/tmp:rw,noexec,nosuid,size=64m,mode=1777","--memory",
+        str(p["resilience"]["memory"]["limitBytes"]),"--env-file",str(root/"semantic.env"),
+        *(arg for name,target in mounts.items() for arg in mount(base/name,target)),
+        "--entrypoint",command[0],p["ci"]["imageId"],*command[1:]])
+
+
+def install(root, out, name):
+    p = load(out/(name+".json"))
+    result = apply(root, name, install_operation, p, "READY")
+    save(root/(name+".receipt"), result)
+
+
+def revoke(out, role):
+    peer = load(out/"d213.json")["instanceReceipt"]
+    require(role in ("semantic", "onboarding") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
+            "Destinazione lettore")
+    sql = f"""SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM read_{role}'
+        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='read_{role}') \\gexec
+    """
+    run(*instance.local(peer,peer["postgresCid"]), "-d","postgres",data=sql.encode())
+
+
+@contextmanager
+def reader(root, out, role):
+    from tools.site_profile import ontopia_check
+    batch = load(out/"d213.json")
+    peer = batch["instanceReceipt"]
+    require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"])),
+            "PG receipt")
+    cid = peer["postgresCid"]
+    require(instance.system_id(peer, cid) == peer["system"], "PG identity")
+    receipt = batch["receipts"][role]
+    db = receipt["database"]
+    if role == "semantic":
+        schema = "ouf_sem"
+        tables = sorted(set(re.findall(r"ouf_sem\.([a-z0-9_]+)", ontopia_check.HEAD)))
+    else:
+        schema = "ouf_authorization"
+        tables = "bootstrap_latch superadmin_binding capability_descriptor_registry policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal".split()
+    user = "read_"+role
+    password = key(root/user).decode()
+    require(db == "new_"+role and role in ("semantic","onboarding"), "Banca osservatore")
+    sql = rf"""BEGIN;
+    SELECT 'CREATE ROLE {user} LOGIN PASSWORD ''{password}''' WHERE NOT EXISTS
+      (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
+    GRANT CONNECT ON DATABASE {db} TO {user};
+    GRANT USAGE ON SCHEMA {schema} TO {user};
+    GRANT SELECT ON {','.join(schema+'.'+t for t in tables)} TO {user};
+    COMMIT;"""
+    ip = docker("inspect","-f",'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',cid)
+    service = root/(role+".conf")
+    put(service, (f"[lab_{role}]\nhost={peer['container']}\nhostaddr={ip}\nuser={user}\n"
+                  f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={root}/new/ca.pem\n").encode())
+    try:
+        run(*instance.local(peer,cid), "-d",db,data=sql.encode())
+        os.environ["PGSERVICEFILE"] = str(service)
+        yield
+    finally:
+        os.environ.pop("PGSERVICEFILE",None)
+        revoke(out,role)
+
+
+def permissions(root, site, out, initial=False, check=False):
+    from prova_iam import Lab
+    from tools.site_profile import authorization_step as step
+    lab = Lab(root, site)
+    plan = load(out/"authorization.json")
+    require(ontopia.file_hash(out/"authorization.json") == load(out/"d213.json")["access"]["files"]["authorization.json"],
+            "Piano Authorization")
+    for _ in range(2*plan["confirmations"]+9):
+        with reader(root, out, "onboarding"):
+            db = json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
+                                "-f",HERE/"site_authorization.sql"))
+        iam = lab.iam_state(plan)
+        active = None
+        if db["active"] and not iam["bootstrap"]:
+            active = lab.send(lab.public+step.API+"/policies/active",
+                              headers=lab.bearer(["authorization.policy.admin"])).json()
+        action = step.next_action(plan, db, iam, active)
+        op = action["action"]
+        print("Authorization", op, action.get("policyRef",""), flush=True)
+        if op == "ALIGNED" or initial and op in ("PROPOSE","HUMAN_THS"):
+            return
+        if check:
+            raise TimeoutError
+        lab.execute(action, plan)
+    raise TimeoutError
+
+
+def live(root, cfg, out):
+    batch = load(out/"d213.json")
+    with reader(root, out, "semantic"):
+        return generate(root, cfg, "live", instanceReceipt=batch["instanceReceipt"], bootstrapReceipts=batch["receipts"])
+
+
+def health(out, name):
+    p = load(out/(name+".json"))
+    rt = instance.Docker(p)
+    doc = rt.inspect(p["container"])
+    require(doc["Image"] == p["ci"]["imageId"] and doc["HostConfig"]["Memory"] == p["resilience"]["memory"]["limitBytes"],
+            "Immagine o memoria "+name)
+    if not doc["State"]["Running"]:
+        raise TimeoutError
+    ready = p["readiness"]
+    for path in filter(None,(ready["path"], ready.get("functionsPath"))):
+        code, raw = rt.probe(doc, path)
+        if code not in ready["acceptStatus"] or "jsonStatus" in ready and json.loads(raw)["status"] != ready["jsonStatus"]:
+            raise TimeoutError
+
+
+def separation(root, site, label):
+    origin = site["origin"]
+    require(instance.system_id(site, origin["sourceCid"]) == origin["sourceSystem"], "Origine cambiata")
+    names = {m["container"] for m in origin["modules"].values()}
+    names.remove(origin["modules"]["semantic"]["container"])
+    names.add(load(root/"created/semantic.json")["retainedName"])
+    for name in names:
+        require(docker("inspect","-f",'{{.State.Running}} {{index .Config.Labels "ouf.lab"}}',name)
+                == "false "+label.split("=")[1], "Predecessore attivo o estraneo")
+    net, = json.loads(docker("network","inspect",root.name))
+    require(net["Id"] == origin["networkId"] and net["Internal"], "Rete cambiata")
+    for cid in net["Containers"]:
+        networks, mounts = json.loads(docker("inspect","-f",
+            '[{{json .NetworkSettings.Networks}},{{json .Mounts}}]',cid))
+        require(set(networks) == {root.name} and all(m.get("Name") != origin["volume"] and
+                not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
+
+
+def check(root, site, cfg, label):
+    import socket
+    from tools.site_profile import ontopia_check
+    out = root/"live"
+    def m8():
+        a = site["access"]
+        ctx = ssl.create_default_context(cafile=str(root/"new/ca.pem"))
+        ctx.load_cert_chain(root/"pki/mcp.pem", root/"pki/mcp.key")
+        with socket.create_connection((a["m8Host"],a["m8Port"]),timeout=6) as sock:
+            with ctx.wrap_socket(sock,server_hostname=a["m8Host"]) as tls_socket:
+                require(d213.sha(tls_socket.getpeercert(binary_form=True)) == a["pins"]["m8"], "M8 pin")
+
+    def publication():
+        batch = load(out/"d213.json")
+        delivery = batch["ontopia"]
+        with reader(root,out,"semantic"):
+            observed = ontopia_check.publication(dict(site,bootstrapReceipts=batch["receipts"]), "lab_semantic", delivery)
+        require(all(delivery[k] == v for k,v in observed.items()), "Catalogo cambiato")
+
+    checks = {name:lambda name=name:health(out if name=="mcp" else root/"created",name) for name in MODULES}
+    def postgres():
+        peer = load(out/"d213.json")["instanceReceipt"]
+        require(instance.system_id(peer,peer["postgresCid"]) == peer["system"] != peer["sourceSystem"], "PostgreSQL")
+
+    def storage():
+        profile = load(out/"storage.json")
+        folder = Path(profile["root"])
+        sea.g.site.configure(folder/"site.json")
+        doc = load(folder/profile["configDir"]/"s3.json")
+        sea.g.verify(profile,doc,False)
+
+    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(site,root/"new"),
+                  tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
+                  catalogo=publication, separazione=lambda:separation(root,site,label))
+    missing = []
+    for name, probe in checks.items():
+        try:
+            probe()
+            print("OK",name)
+        except Exception as exc:
+            print("Manca",name,type(exc).__name__,str(exc) if type(exc) is ValueError else "")
+            missing.append(exc)
+    print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
+    if any(isinstance(exc,ValueError) for exc in missing):
+        raise ValueError("Verifiche discordanti")
+    if missing:
+        raise TimeoutError
+
+
+def stop(root, label):
+    for name in ("mcp","ingestion","udp","onboarding"):
+        path = root/(name+".approval")
+        if path.exists():
+            stop_label("ouf.install.plan="+load(path)["stamp"])
+    stop_label(label)
+    owner = root/"new"/root.name/"owner.json"
+    if owner.exists():
+        stop_label(sea.g.LABEL+"="+load(owner)["nonce"])
+    if (root/"instance.approval").exists():
+        stop_label("ouf.postgres.plan="+load(root/"instance.approval")["stamp"])
+
+
+def main():
+    if sys.argv[1:] == ["--modello"]:
+        print(json.dumps(template(),indent=2))
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("step", choices=STEPS)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--input", type=Path)
+    args = parser.parse_args()
+    import fcntl
+    root = lab_root(args.name)
+    os.umask(0o077)
+    require(os.geteuid() == 0 and root.resolve() == root and not root.is_relative_to(REPO), "Radice laboratorio")
+    if args.step == "raccogli":
+        require(args.input and not args.input.resolve().is_relative_to(REPO), "Directory CI esterna")
+        root.mkdir(exist_ok=True)
+    sea.g.site.secure_directory(root)
+    require(root.stat().st_mode & 0o077 == 0, "Directory non privata")
+    with (root/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.step == "raccogli":
+            collect(root,args.input,load(args.input/"ci.json"))
+            return
+        cfg = load(root/"lock.json")
+        require("ouf.rehearsal="+args.name in (json.loads(docker("info","-f","{{json .Labels}}")) or []),
+                "Serve Docker Engine dedicato con etichetta ouf.rehearsal="+args.name)
+        if not (root/"owner").exists():
+            save(root/"owner",secrets.token_hex(16))
+        label = "ouf.lab="+load(root/"owner")
+        if args.step == "spegni":
+            return stop(root,label)
+        if args.step == "prepara":
+            if not (root/"new/inbox/sito.json").exists():
+                prepare(root,cfg,label)
+            return
+        site = load(root/"new/inbox/sito.json")
+        if args.step == "distinta":
+            generate(root,cfg,"draft")
+            return
+        hostnames(root,site)
+        if (root/"created").is_dir():
+            for role in ("onboarding","semantic"):
+                revoke(root/"created",role)
+        if args.step == "accendi":
+            out = databases(root,cfg)
+            start_iam(root,site,cfg,out,label)
+            provision(root,site,cfg,out)
+            gateway(root,site,cfg,out,label)
+            install(root,out,"onboarding")
+            permissions(root,site,out,initial=True)
+            semantic(root,site,out,label)
+            for name in ("udp","ingestion"):
+                install(root,out,name)
+            start_m8(root,site,cfg,out,label)
+            final = live(root,cfg,out)
+            refresh(final)
+            install(root,final,"mcp")
+        elif args.step == "permessi":
+            refresh(root/"live")
+            permissions(root,site,root/"live")
+        elif args.step == "controlla":
+            check(root,site,cfg,label)
+
+
+if __name__ == "__main__":
+    started = time.monotonic()
+    try:
+        main()
+    except (OSError,subprocess.TimeoutExpired,generation.Retry) as exc:
+        print("Attesa, ripetere lo stesso passo",type(exc).__name__,getattr(exc,"filename",None))
+        sys.exit(75)
+    except Exception as exc:
+        import traceback
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        print("Verificare",Path(frame.filename).name,frame.lineno,type(exc).__name__,
+              str(exc) if type(exc) in (ValueError,contract.Held) else "")
+        sys.exit(2)
+    finally:
+        if sys.argv[1:2] and sys.argv[1] in STEPS:
+            print(sys.argv[1], round(time.monotonic()-started,1), "s", file=sys.stderr)

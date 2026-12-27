@@ -16,9 +16,9 @@ def fingerprint(data):
     return hashlib.sha256(base64.b64decode(b"".join(match[1].split()), validate=True)).hexdigest()
 
 
-def verify(ca, leaf):
+def verify(ca, leaf, *, host=None):
     ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
-        "-purpose", "sslserver", "-verify_hostname", site.HOST, "-CAfile", ca, leaf)
+        "-purpose", "sslserver", "-verify_hostname", host or site.HOST, "-CAfile", ca, leaf)
 
 
 def dates(pem):
@@ -39,8 +39,8 @@ def check_key(public, private):
     need(cert_key and cert_key == key, "CERT_PRIVATE_KEY_MISMATCH")
 
 
-def prepare_pair(window, renew_ca):
-    issuer = site.TARGETS["issuer.key"][0]
+def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, aliases=()):
+    issuer = profile.TARGETS["issuer.key"][0]
     ca = window / "ca.pem"
     key = window / "server.key"
     leaf = window / "server.pem"
@@ -48,35 +48,58 @@ def prepare_pair(window, renew_ca):
     ext = window / "leaf.ext"
     config = window / "openssl.cnf"
     config.touch(exist_ok=False)
+    ec = getattr(profile, "P256", False)
+    usage = "digitalSignature" if ec else "digitalSignature,keyEncipherment"
+    hosts = (profile.HOST, *aliases)
+    san, purposes = extensions(hosts, client, server)
+    eku = ",".join(p + "Auth" for p in purposes)
     ext.write_text("basicConstraints=critical,CA:FALSE\n"
-                   "keyUsage=critical,digitalSignature,keyEncipherment\n"
-                   f"extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n"
-                   f"subjectAltName=DNS:{site.HOST}\n", encoding="ascii")
+                   f"keyUsage=critical,{usage}\n"
+                   f"extendedKeyUsage={eku}\nauthorityKeyIdentifier=keyid\n"
+                   f"subjectAltName={san}\n", encoding="ascii")
     if renew_ca:
         issuer = window / "issuer.key"
         ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
             "rsa_keygen_bits:2048", "-out", issuer)
         ssl("CA_CREATION", "req", "-new", "-x509", "-key", issuer, "-passin", "pass:",
-            "-sha256", "-out", ca, "-days", str(site.CA_DAYS), "-subj", f"/CN={site.CA_NAME}",
+            "-sha256", "-out", ca, "-days", str(profile.CA_DAYS), "-subj", f"/CN={profile.CA_NAME}",
             "-config", config, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
-        lifetime(ca, site.CA_DAYS)
+        lifetime(ca, profile.CA_DAYS)
     else:
-        ca.write_bytes(site.TARGETS["ca.pem"][0].read_bytes())
+        ca.write_bytes(profile.TARGETS["ca.pem"][0].read_bytes())
     check_key(ca, issuer)
-    ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
-        "rsa_keygen_bits:2048", "-out", key)
+    algorithm, option = ("EC", "ec_paramgen_curve:P-256") if ec else ("RSA", "rsa_keygen_bits:2048")
+    ssl("KEY_GENERATION", "genpkey", "-algorithm", algorithm, "-pkeyopt", option, "-out", key)
     ssl("CSR_CREATION", "req", "-new", "-key", key, "-passin", "pass:", "-sha256", "-out", csr,
-        "-config", config, "-subj", f"/CN={site.HOST}")
+        "-config", config, "-subj", f"/CN={profile.HOST}")
     ssl("LEAF_SIGNING", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", issuer,
-        "-passin", "pass:", "-days", str(site.LEAF_DAYS), "-sha256", "-extfile", ext, "-out", leaf)
-    check_key(leaf, key)
-    verify(ca, leaf)
-    lifetime(leaf, site.LEAF_DAYS)
+        "-passin", "pass:", "-days", str(profile.LEAF_DAYS), "-sha256", "-extfile", ext, "-out", leaf)
+    verify_pair(window, profile.LEAF_DAYS, hosts, client, server)
+
+
+def extensions(hosts, client, server):
+    purposes = (["server"] if server else []) + (["client"] if client else [])
+    need(purposes and all(all(site.DNS.fullmatch(part) for part in h.split(".")) for h in hosts),
+         "INVALID_LEAF_PROFILE")
+    return ",".join("DNS:" + h for h in hosts), purposes
+
+
+def verify_pair(window, days, hosts, client, server):
+    ca, leaf = window / "ca.pem", window / "server.pem"
+    san, purposes = extensions(hosts, client, server)
+    check_key(leaf, window / "server.key")
+    if server:
+        for host in hosts:
+            verify(ca, leaf, host=host)
+    if client:
+        ssl("CLIENT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
+            "-purpose", "sslclient", "-CAfile", ca, leaf)
+    lifetime(leaf, days)
     need(dates(leaf.read_bytes())[1] <= dates(ca.read_bytes())[1], "LEAF_OUTLIVES_CA")
     fields = ssl("LEAF_EXTENSIONS", "x509", "-in", leaf, "-noout", "-ext",
                  "subjectAltName,extendedKeyUsage").stdout.decode("ascii")
     lines = [line.strip() for line in fields.splitlines()]
-    expected = {"X509v3 Subject Alternative Name:": f"DNS:{site.HOST}",
-                "X509v3 Extended Key Usage:": "TLS Web Server Authentication"}
+    expected = {"X509v3 Subject Alternative Name:": san.replace(",", ", "),
+                "X509v3 Extended Key Usage:": ", ".join("TLS Web " + p.title() + " Authentication" for p in purposes)}
     need(len(lines) == 4 and dict(zip(lines[::2], lines[1::2])) == expected, "LEAF_SAN_OR_EKU")

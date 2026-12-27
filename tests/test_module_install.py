@@ -274,6 +274,20 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(sorted(m["Destination"] for m in parked["Mounts"]), ["/data", "/settings"])
         self.assertEqual(self.rt.events.count("signal:1"), 1)
 
+    def test_timeout_during_last_gate_check_leaves_signal_unsent(self):
+        stamp = self.plan()
+        prepare = install.prepare_signal
+
+        def timeout(*args):
+            with patch.object(self.rt, "inspect", side_effect=TimeoutError):
+                prepare(*args)
+
+        with patch.object(install, "prepare_signal", timeout):
+            self.assertEqual(self.apply(stamp)["status"], "RETRY")
+        self.assertFalse((self.root / stamp / "signal.json").exists())
+        self.assertEqual(self.apply(stamp)["status"], "READY")
+        self.assertEqual(self.rt.events.count("signal:1"), 1)
+
     def test_signal_claim_without_delivery_does_not_signal_again(self):
         stamp = self.plan()
         with patch.object(self.rt, "signal", side_effect=Interruption), self.assertRaises(Interruption):

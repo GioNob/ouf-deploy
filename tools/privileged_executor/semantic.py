@@ -15,7 +15,7 @@ from gateway_admin import connect, shared_endpoints
 from semantic_dns_policy import MAX_ENDPOINT_ALIASES, profile_binding
 from semantic_identity_v25 import semantic_configuration
 from mandate import Held, canonical, hex64, need
-from module_release.docker import Docker
+from module_release.docker import Docker, supervised_gate
 from module_release.frame import merge_image
 from semantic_t2_install_books import ROW_DRIFT, row_environment, row_profile, row_projection
 
@@ -80,7 +80,7 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None, generation_profile=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -89,7 +89,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     baseline = "true" if worker_enabled else "false"
     need(len(keys) == len(set(keys)) and WORKER+"="+baseline in env and PROVIDER+"=true" in env,
          "WORKER_BASELINE")
-    need(cfg["Entrypoint"] == ENTRY and cfg["Cmd"] == ["java", "-XX:MaxRAMPercentage=75", "-jar",
+    need(cfg["Entrypoint"] in (ENTRY, supervised_gate.ENTRY) and cfg["Cmd"] == ["java", "-XX:MaxRAMPercentage=75", "-jar",
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
@@ -113,6 +113,17 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         merge_image(cfg, image_config)
         cfg["Image"] = successor_image
         profile = {**profile, "image": successor_image}
+    if generation_profile is not None and successor_image is not None:
+        from module_release import generation
+        need(row_model is None and successor_image == generation_profile["ci"]["imageId"],
+             "SEMANTIC_GENERATION_PROFILE")
+        cfg = generation.project(generation_profile, {"Config": cfg})["Config"]
+        cfg["Labels"] = {**(cfg.get("Labels") or {}),
+                         "ouf.semantic.bootstrap": generation_profile["generation"]["bootstrapSha256"]}
+        # The retained process may have used governed SQL. Only the new
+        # process may run Flyway, and only after the R3 signal.
+        cfg["Env"] = ["SPRING_FLYWAY_ENABLED=true" if item == "SPRING_FLYWAY_ENABLED=false" else item
+                      for item in cfg["Env"]]
     if row_model is not None:
         need(cfg == expected["Config"], ROW_DRIFT)
         expected_digest = semantic_configuration(row_projection(expected))
@@ -120,7 +131,8 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == old["Id"][:12]:
         cfg["Hostname"] = ""
-    networking = original_networking(row_projection(old) if row_model is not None else old)
+    projected = row_model is not None or generation_profile is not None
+    networking = original_networking(row_projection(old) if projected else old)
     endpoints = networking["EndpointsConfig"]
     for ep in old["NetworkSettings"]["Networks"].values():
         ipam = ep.get("IPAMConfig") or {}
@@ -131,7 +143,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     if dns is not None:
         alias, aliases = dns
         name, ep = backend_endpoint(old, profile)
-        requested = requested_aliases(old, alias, aliases, row_model)
+        requested = requested_aliases(old, alias, aliases, row_model or generation_profile)
         retained = {a.lower() for a in requested} | {profile["containerName"].lower(), cfg["Hostname"].lower()}
         generated = {old["Id"], old["Id"][:12]}
         observed = {a.lower() for a in [*(ep.get("Aliases") or []), *(ep.get("DNSNames") or [])]}
@@ -152,7 +164,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         need(m["Type"] in ("volume", "bind") and declared.get(m["Destination"]) == (m["Type"], src),
              "EXPLICIT_MOUNT_REQUIRED")
     request = {**cfg, "HostConfig": host, "NetworkingConfig": networking}
-    target = semantic_configuration(row_projection(expected) if row_model is not None else expected)
+    target = semantic_configuration(row_projection(expected) if projected else expected)
     if row_model is not None:
         need(target == expected_digest and target != profile["configurationSha256"], ROW_DRIFT)
     return request, {**profile, "configurationSha256": target}
@@ -329,7 +341,7 @@ class Engine:
         expected = configuration(request)
         need(row["Id"] == cid and row["Name"] == "/" + name and row["Image"] == image
              and row["State"]["Pid"] == 0 and not row["State"]["Running"] and cfg == expected
-             and row["Config"]["Entrypoint"] == ENTRY, "STOPPED_GATE_FRAME_DRIFT")
+             and row["Config"]["Entrypoint"] in (ENTRY, supervised_gate.ENTRY), "STOPPED_GATE_FRAME_DRIFT")
         host = dict(row["HostConfig"])
         # API 1.44 represents the cgroup-v2 default as false until start.
         if host.get("OomKillDisable") is False and request["HostConfig"].get("OomKillDisable") is None:
@@ -362,7 +374,7 @@ class Engine:
         status = (Path("/proc") / str(pid) / "status").read_text()
         nspid, = [s for s in status.splitlines() if s.startswith("NSpid:")]
         need(nspid.split()[-1] == "1", "NAMESPACE_PID_ONE_REQUIRED")
-        observed = GatedProcessObservation(row["Config"]).observe(pid)
+        observed = observe_process(row["Config"], pid)
         need(observed["processKind"] == kind, "PROCESS_KIND_UNPROVEN")
         return {"cid": cid, "image": row["Image"], "startedAt": row["State"]["StartedAt"],
                 **observed["generation"]}
@@ -429,3 +441,21 @@ def requested_aliases(old, alias, aliases, row_model):
         # A compatibility requirement on the retiring CID conflicts with an allocation-free delta.
         need(old["Id"][:12] not in {a.lower() for a in requested}, ROW_DRIFT)
     return requested
+
+
+def observe_process(config, pid):
+    """The kind of process, always with the generation of PID 1, the one that holds the admission."""
+    if config["Entrypoint"] != supervised_gate.ENTRY:
+        return GatedProcessObservation(config).observe(pid)
+    observer = GatedProcessObservation({**config, "Entrypoint": ENTRY})
+    observer.gate_args = [*supervised_gate.ENTRY, *config["Cmd"]]
+    shell, root = observer.observe(pid), Path("/proc") / str(pid)
+    if shell["processKind"] != "UNPROVEN" or supervised_gate.shell_state(root, supervised_gate.ENTRY, config["Cmd"]) != "admitted":
+        return shell
+    child = supervised_gate.application(root, observer.application_args)
+    if child is None:  # Between two runs of the application.
+        return shell
+    java = observer.observe(int(child.name))
+    need(java["generation"]["namespaceInode"] == shell["generation"]["namespaceInode"]
+         and observer.observe(pid) == shell, "SUPERVISED_PROCESS_DRIFT")
+    return {**java, "generation": shell["generation"]}

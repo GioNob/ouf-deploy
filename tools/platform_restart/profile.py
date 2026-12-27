@@ -90,9 +90,10 @@ def validate_gate(gate, probe, level_timeout):
         fields(gate, "entrypoint identity")
         identity = gate["identity"]
         require(type(identity) is dict, "INVALID_IDENTITY")
-        if identity.get("source") == "module-release":
+        if identity.get("source") in ("module-release", "module-install"):
             keys = "source executorRoot module journalRoot"
             if "receiptSigning" in identity:
+                require(identity["source"] == "module-release", "INVALID_IDENTITY")
                 keys += " receiptSigning"
                 signer = identity["receiptSigning"]
                 fields(signer, "publicKey openssl")
@@ -114,8 +115,18 @@ def validate_gate(gate, probe, level_timeout):
         validate_command(gate["command"])
     entry = gate["entrypoint"]
     require(isinstance(entry, list) and len(entry) == 4 and safe_path(entry[0]).name == "sh"
-            and entry[1:] == ["-c", GATE_LOOP, "ouf-gated-application"], "INVALID_GATE_ENTRYPOINT")
+            and (entry[1:] == ["-c", GATE_LOOP, "ouf-gated-application"] or supervised_gate.is_supervised(entry)), "INVALID_GATE_ENTRYPOINT")
     required = "type address port path timeoutSeconds budgetSeconds acceptStatus"
+    if "tls" in probe:
+        required += " tls"
+        tls = probe["tls"]
+        fields(tls, "address serverName caFile")
+        safe_path(tls["caFile"])
+        name(tls["serverName"])
+        try:
+            require(str(ipaddress.IPv4Address(tls["address"])) == tls["address"], "INVALID_TLS_ADDRESS")
+        except ValueError:
+            raise Held("INVALID_TLS_ADDRESS") from None
     fields(probe, required + " jsonStatus" if "jsonStatus" in probe else required)
     codes = probe["acceptStatus"]
     require(type(codes) is list and codes and all(type(code) is int and 100 <= code <= 599 for code in codes)
@@ -135,13 +146,43 @@ def validate_gate(gate, probe, level_timeout):
     require(probe["timeoutSeconds"] <= probe["budgetSeconds"] <= level_timeout, "INVALID_READINESS_BUDGET")
 
 
+def validate_generation(cfg):
+    """D-213 cold boot uses the installed identities and a disjoint parked set."""
+    g = cfg["generation"]
+    fields(g, "strategy roles active retained")
+    roles, active, retained = g["roles"], g["active"], g["retained"]
+    fields(roles, "postgres storage iam onboarding semantic udp ingestion gateway mcp m8")
+    require(g["strategy"] == "D-213" and type(active) is dict and type(retained) is dict
+            and retained and set(retained) <= set(cfg["governedElsewhere"]), "GENERATION_SCOPE")
+    levels = {m["containerName"]: i for i, level in enumerate(cfg["levels"]) for m in level["containers"]}
+    require(set(active) == levels.keys() and set(active).isdisjoint(retained)
+            and all(isinstance(v, str) and HEX.fullmatch(v) for v in [*active.values(), *retained.values()])
+            and len(set(active.values()) | set(retained.values())) == len(active) + len(retained),
+            "GENERATION_IDENTITY")
+    last = -1
+    for group in (("postgres",), ("storage",), ("iam",), ("onboarding",), ("semantic",),
+                  ("udp", "ingestion"), ("gateway",), ("mcp",), ("m8",)):
+        require(all(isinstance(roles[r], str) and roles[r] in levels and levels[roles[r]] > last for r in group),
+                "GENERATION_ORDER")
+        last = max(levels[roles[r]] for r in group)
+    require(len(set(roles.values())) == len(roles), "GENERATION_ROLE_COLLISION")
+    for level in cfg["levels"]:
+        for item in level["containers"]:
+            for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
+                if item["containerName"] == roles[module]:
+                    source = item.get("gate", {}).get("identity", {})
+                    require(source.get("source") == ("semantic-a2" if module == "semantic" else "module-install")
+                            and source.get("module", "semantic") == module, "GENERATION_GATE")
+
+
 def load_profile(raw, expected):
     require(sha(raw) == expected, "PROFILE_HASH_CHANGED")
     try:
         cfg = json.loads(raw, object_pairs_hook=unique)
     except (ValueError, RecursionError):
         raise Held("INVALID_JSON") from None
-    fields(cfg, "schema levels governedElsewhere docker dockerSocket inventoryTimeoutSeconds stopTimeoutSeconds receipts incidents bootRetryDelaysSeconds")
+    fields(cfg, "schema levels governedElsewhere docker dockerSocket inventoryTimeoutSeconds stopTimeoutSeconds receipts incidents bootRetryDelaysSeconds"
+           + (" generation" if "generation" in cfg else ""))
     require(cfg["schema"] == SCHEMA, "INVALID_SCHEMA")
     fields(cfg["docker"], "path sha256")
     require(isinstance(cfg["docker"]["sha256"], str) and HEX.fullmatch(cfg["docker"]["sha256"]), "INVALID_HASH")
@@ -193,4 +234,12 @@ def load_profile(raw, expected):
             else:
                 fields(probe, "type")
                 require(kind == "healthy", "INVALID_PROBE")
+    if "generation" in cfg:
+        validate_generation(cfg)
     return cfg
+
+
+if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
+    from module_release import supervised_gate
+else:
+    from ..module_release import supervised_gate

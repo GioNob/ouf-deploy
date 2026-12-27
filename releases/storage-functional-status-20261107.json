@@ -5,6 +5,40 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "moduleReleaseGeneration": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_MODULE_RELEASE.md#generazione-nuova",
+    "task682": {
+      "supersedes": "review674",
+      "testedWith": "localDoubles",
+      "requires": ["distinctPostgresSystems", "instanceReceipt", "moduleBootstrapReceipt", "separateWritablePaths", "verifiedMigrationHistory"],
+      "integration": "tests/integration/test_postgres_generation.py",
+      "dockerQualification": "PENDING",
+      "siteChanged": false
+    },
+    "review674": {
+      "historical": true,
+      "testedWith": "localDoubles",
+      "requires": ["moduleBootstrapReceipt", "sourceConnectIsolation", "reservedPostgresLogin", "separateWritablePaths", "readOnlyConnectionProbe"],
+      "siteChanged": false
+    },
+    "pending": ["postgresqlQualification", "isolatedContainerQualification", "siteQualification"]
+  },
+  "moduleReleaseDossier": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_MODULE_RELEASE_DOSSIER.md",
+    "checks": ["approvedStep", "receiptPin", "expiry", "sensitiveValues", "mountedProperties", "return", "switchOff"],
+    "pending": ["a2Reinstallation", "siteQualification"]
+  },
+  "openDataPreparation": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_ROW_MODEL_PROFILES.md#open-data",
+    "enabledByDefault": false,
+    "checks": ["contractPins", "startupParameters", "gatewayPublicPrefix", "sharedPublicBase", "siteProjection", "stableRowIds", "activationOrder", "anonymousLocalFixture"]
+  },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",

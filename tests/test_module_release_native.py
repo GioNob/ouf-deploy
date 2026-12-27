@@ -302,9 +302,9 @@ class NativeRelease(unittest.TestCase):
                 from tools.module_release import reviewed
                 if interruption == "58q-exit":
                     deliver = reviewed.signal
-                    def exit_after_delivery(engine, checked):
+                    def exit_after_delivery(engine, checked, **kwargs):
                         cid = checked()["Id"]
-                        deliver(engine, checked)
+                        deliver(engine, checked, **kwargs)
                         for _ in range(100):
                             if engine.inspect(cid)["State"]["Status"] == "exited":
                                 raise KeyboardInterrupt

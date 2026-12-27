@@ -20,7 +20,8 @@ class Invalid(ValueError):
     def __init__(self, code, field="$"):
         self.code = code
         self.field = field
-        super().__init__(f"{code} {field}")
+        self.hint = _open_data_hint(code, field) if field.startswith("$.openData") else ""
+        super().__init__(f"{code} {field}" + (" — " + self.hint if self.hint else ""))
 
 
 class _Pairs(list):
@@ -223,9 +224,123 @@ def _check(value, rule, field):
         _check(value, child, field)
 
 
+OPEN_DATA_ORDER = ("semantic", "udp", "gateway", "mcp", "onboarding")
+
+
+def _open_data_hint(code, field):
+    if code == "MISSING_FIELD":
+        return "Compilare il campo obbligatorio come nell’esempio openData."
+    if code == "UNKNOWN_FIELD":
+        return "Rimuovere la proprietà non prevista dallo schema."
+    if code == "UNRESOLVED_REFERENCE":
+        return "Usare un identificativo presente in tenants."
+    if code == "TOO_MANY_ROOTS":
+        return "Ridurre a 32 le radici distinte."
+    if field.endswith(".license.type"):
+        return "Usare l’IRI HTTPS del tipo nel vocabolario italiano licences."
+    if field.endswith(".publicOrigin"):
+        return "Usare un’origine HTTPS senza percorso, credenziali, query o frammento."
+    if field.endswith(".license.uri"):
+        return "Usare un URI HTTPS normalizzato senza credenziali, query o frammento."
+    if code == "BASE_MISMATCH":
+        return "Usare publicOrigin seguito da path, senza barra finale."
+    if code == "ADDRESS_LIMIT":
+        return "Ridurre downloadsPerAddress entro downloadsTotal."
+    if code == "INVALID_PATTERN":
+        return "Usare il modello italiano o lettere, cifre, classi semplici e ripetizioni."
+    if code == "OPEN_DATA_ORDER":
+        return "Attivare prima il modulo indicato."
+    if code == "STABLE_ROW_IDS_REQUIRED":
+        return "Verificare gli identificativi stabili prima di pianificare l’attivazione."
+    rule = SCHEMA["$defs"]["open-data"]
+    for part in field.split(".")[2:]:
+        rule = _resolve(rule.get("properties", {}).get(part, rule.get("additionalProperties") or {}))
+    if "minimum" in rule:
+        return f"Inserire un intero da {rule['minimum']} a {rule['maximum']}."
+    if code == "INVALID_KEY":
+        if ".ibanLengths" in field:
+            return "Usare due lettere maiuscole per il Paese."
+        if ".offices" in field:
+            return "Usare lettere ASCII, cifre, trattino o sottolineatura e punti non iniziali."
+        return "Usare codici con lettere ASCII, cifre, trattino o sottolineatura."
+    if rule == SCHEMA["$defs"]["openDataText"]:
+        return "Inserire testo non vuoto senza caratteri di controllo, salvo tabulazioni e a capo."
+    if field.endswith(".path"):
+        return "Usare un prefisso libero come /dati-aperti, minuscolo e senza barra finale."
+    if field.endswith(".language"):
+        return "Usare l’IRI UE della lingua con codice di tre lettere maiuscole."
+    if field.endswith(".email"):
+        return "Inserire una casella funzionale completa di dominio."
+    if code == "EMPTY_MAP":
+        return "Inserire almeno una voce."
+    if "pattern" in rule:
+        return "Usare il formato " + rule["pattern"]
+    return "Seguire lo schema openData e i valori dell’esempio per questo campo."
+
+
+def _national_patterns(national, defaults):
+    # Java Pattern and Python re differ. Accept the tested UDP patterns verbatim
+    # or a common subset without groups, nested classes or engine-specific escapes.
+    atom = r"(?:[a-zA-Z0-9 ._-]|\\[dsw+().-]|\[[a-zA-Z0-9 ._-]+\])"
+    repeat = r"(?:[?*+]|\{[0-9]{1,4}(?:,[0-9]{1,4})?\})?"
+    for key in ("taxCode", "plate", "phone"):
+        pattern = national[key]
+        if pattern == defaults[key]:
+            continue
+        if re.fullmatch(r"\^?(?:" + atom + repeat + r")+\$?", pattern):
+            try:
+                re.compile(pattern)
+                continue
+            except re.error:
+                pass
+        raise Invalid("INVALID_PATTERN", "$.openData.national." + key)
+
+
+def open_data_settings(value):
+    """Resolve the installation defaults and check a planned prefix of the activation."""
+    _check(value, SCHEMA["properties"]["openData"], "$.openData")
+    folder = _SCHEMA_FILE.parents[2] / "profiles/row-model"
+    defaults = json.loads((folder / "open-data-defaults.json").read_bytes())
+    limits = defaults["limits"] | value["limits"]
+    value = defaults | value | {"limits": limits}
+    _check(value, SCHEMA["properties"]["openData"], "$.openData")
+    _national_patterns(value["national"], defaults["national"])
+    if limits["downloadsPerAddress"] > limits["downloadsTotal"]:
+        raise Invalid("ADDRESS_LIMIT", "$.openData.limits.downloadsPerAddress")
+    base = value["publicOrigin"] + value["path"]
+    for name in ("udpPublicBaseUrl", "mcpPublicBaseUrl"):
+        if value.get(name, base) != base:
+            raise Invalid("BASE_MISMATCH", "$.openData." + name)
+    for url, field in ((base, "publicOrigin"), (value["license"]["uri"], "license.uri")):
+        parts = urlsplit(url)
+        host = parts.hostname.rstrip(".")
+        numeric_suffix = ("." in host and ":" not in host and host.split(".")[-1][0].isdigit()
+                          and not re.fullmatch(r"[0-9.]+", host))
+        if (numeric_suffix or re.search(r'//|(?:^|/)\.{1,2}(?:/|$)|[<>"{}|^\x60\[\]]|%(?![0-9a-fA-F]{2})',
+                                        parts.path) or re.search(r"[\x80-\x9f]", parts.path)):
+            raise Invalid("INVALID_FORMAT", "$.openData." + field)
+    switches = value["switches"]
+    if any(switches.values()) and not value["stableRowIds"]:
+        raise Invalid("STABLE_ROW_IDS_REQUIRED", "$.openData.stableRowIds")
+    for previous, current in zip(OPEN_DATA_ORDER, OPEN_DATA_ORDER[1:]):
+        if switches[current] and not switches[previous]:
+            raise Invalid("OPEN_DATA_ORDER", "$.openData.switches." + previous)
+    path = folder / "open-data-roots.json"
+    roots = json.loads(path.read_bytes()) | value.get("roots", {})
+    for name in ("person", "organization", "address"):
+        _check(roots.get(name), SCHEMA["$defs"]["openDataRoots"], "$.openData.roots." + name)
+    if len(set().union(*roots.values())) > 32:
+        raise Invalid("TOO_MANY_ROOTS", "$.openData.roots")
+    return dict(value, roots=roots)
+
+
 def validate(profile):
     """Validate an in-memory object. Use loads/read_profile at the JSON boundary."""
     _check(profile, SCHEMA, "$")
+    if "openData" in profile:
+        settings = open_data_settings(profile["openData"])
+        if settings["tenant"] not in profile["tenants"]:
+            raise Invalid("UNRESOLVED_REFERENCE", "$.openData.tenant")
     seen = set()
     for key in ("installerKeyRef", "attestorKeyRef", "installerPublicKeyRef", "attestorPublicKeyRef"):
         reference = profile["pki"][key]

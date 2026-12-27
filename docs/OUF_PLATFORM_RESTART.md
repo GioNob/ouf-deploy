@@ -184,6 +184,8 @@ ricalcolare l’hash.
 
 Il budget del modulo decorre dall’operazione di start o skip. Ogni GET è limitata dal tempo residuo e da `timeoutSeconds`. Dimensionare il livello per l’avvio dei suoi membri e per le sonde. In caso di scadenza la ricevuta riporta `status=HELD`, `reason=READINESS_NOT_UP`, livello e modulo. Un rifiuto di apertura riporta `reason=GATE_HELD` e il dettaglio in `gateReason`. Entrambi gli esiti fermano anche il boot. Un nuovo apply verifica l’applicazione già avviata. Una shell trovata già in attesa richiede riconciliazione con l’owner dell’upgrade, anche dopo una risposta persa al segnale.
 
+Per un modulo con [ripartenza automatica](OUF_SERVICE_SELF_RECOVERY.md) indicare in `gate.entrypoint` il cancello con supervisione. La shell resta il PID 1 e il controller verifica comando ed eseguibile sul processo figlio. Se trova l’applicazione in pausa fra due avvii la considera già ammessa, non invia un secondo segnale e attende la prontezza.
+
 ### Comandi equivalenti in emergenza
 
 Lavorare in una finestra esclusiva con l’owner del modulo. Verificare nel journal dell’upgrade che l’immagine sia quella già migrata e che nessun rilascio del cancello sia in corso o abbia esito incerto. Usare il CID completo della ricevuta approvata, il profilo installato e il binding Docker verificato. Questi comandi Bash mostrano i controlli per **un solo modulo Java**. Coordinare gli altri membri e i livelli con il controller.

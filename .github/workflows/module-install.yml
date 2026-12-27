@@ -119,7 +119,7 @@ jobs:
           import hashlib, json, os
           e = os.environ
           name = hashlib.sha256(e["RUNNER_NAME"].encode()).hexdigest()
-          scope = [name, e["GITHUB_RUN_ID"], e["GITHUB_RUN_ATTEMPT"], e["GITHUB_SHA"], e["MODULE"]]
+          scope = [name, e["GITHUB_RUN_ID"], "1", e["GITHUB_SHA"], e["MODULE"]]
           if hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest() != e["SELECTED"]:
               raise SystemExit("RUNNER_MISMATCH")
           PY
@@ -135,19 +135,16 @@ jobs:
           REVIEW_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/python3 -I -B - <<'PY'
-          import json, os, re, subprocess, sys
+          import json, os, re, sys
           sys.path.insert(0, ".github/scripts")
-          from release_review import approval
+          from release_review import approval, module_call
           e = os.environ
-          req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
+          req = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"],
                      operation="module-install", schema="ouf.module-install.v1", module=e["MODULE"],
                      phase=e["PHASE"], digest=e["DIGEST"])
           if e["RESUME_PLAN"]:
               req["resumePlan"] = e["RESUME_PLAN"]
-          wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
-          out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                               input=wire, stdout=subprocess.PIPE, check=True)
-          result = json.loads(out.stdout)
+          result = module_call(req)
           stamp = result["digest"]
           expected = {"plan": "PLANNED", "apply": "READY", "rollback": "ROLLED_BACK"}
           if not re.fullmatch("[0-9a-f]{64}", stamp) or expected[req["phase"]] != result["status"]:
@@ -162,12 +159,20 @@ jobs:
           with open(e["GITHUB_OUTPUT"], "a") as out:
               print("digest=" + stamp, file=out)
           PY
-  apply:
+  review_apply:
     needs: [intent, plan]
+    name: review apply ${{ needs.plan.outputs.digest }} ${{ needs.intent.outputs.binding }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  apply:
+    needs: [intent, plan, review_apply]
     name: apply ${{ needs.plan.outputs.digest }} ${{ needs.intent.outputs.binding }}
     runs-on: *host
     permissions: *permissions
-    environment: ouf-vps-privileged
     timeout-minutes: 40
     env:
       PHASE: apply
@@ -176,13 +181,22 @@ jobs:
       - *identity
       - *client
       - *invoke
-  rollback:
+  review_rollback:
     if: inputs.return_plan != ''
     needs: intent
+    name: review rollback ${{ needs.intent.outputs.digest }} ${{ needs.intent.outputs.binding }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: ouf-vps-privileged
+    steps:
+      - run: echo "Review recorded"
+
+  rollback:
+    if: inputs.return_plan != ''
+    needs: [intent, review_rollback]
     name: rollback ${{ needs.intent.outputs.digest }} ${{ needs.intent.outputs.binding }}
     runs-on: *host
     permissions: *permissions
-    environment: ouf-vps-privileged
     timeout-minutes: 40
     env:
       PHASE: rollback

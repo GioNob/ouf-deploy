@@ -102,11 +102,11 @@ def _frame(profile, mod, spec):
             "BINDING_MISMATCH", MODULE + "binds")
     for field in ("uid", "gid"):
         require(0 < mod[field] < 2**32 - 1, "NONROOT_USER_REQUIRED", MODULE + field)
-    mounts = [{"Type": "bind", "ReadOnly": b["mode"] == "ro", "Target": b["target"]}
-              for b in section["binds"]]
+    mounts = [frame_spec.bind_mount(b, b.get("source") or b.get("secretRef") or b["volumeId"], b["target"]) for b in section["binds"]]
     try:
-        env = frame_spec.validate_env(section["env"])
-        frame_spec.check_file_env(env, mounts)
+        generation = "generation" in spec
+        env = frame_spec.validate_env(section["env"], mcp_install=generation and mod["module"] == "mcp")
+        frame_spec.check_file_env(env, mounts, generation=generation)
     except contract.Held:
         raise Invalid("FRAME_REJECTED", MODULE + "settings") from None
     values = dict(row.split("=", 1) for row in env)

@@ -1,5 +1,26 @@
 # Stato corrente OUF
 
+26 dicembre 2026 · Task 682. La [generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
+richiede un secondo PostgreSQL 17 e due approvazioni distinte per istanza e bootstrap.
+Supera la procedura di convivenza del task 674. Verifica locale con doppi.
+Prossimo passo per l'architetto, eseguire la [prova Docker](../tests/integration/test_postgres_generation.py)
+su Linux isolato, poi qualificare gli artefatti, compreso SQL MCP 032 ove richiesto.
+Nessuna installazione sul sito.
+
+26 dicembre 2026 · Task 674. Dopo la review, la [generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
+richiede isolamento preesistente, ricevuta per modulo e prova SQL prima della migrazione.
+Provate in locale con doppi le interruzioni e le riprese. Restano da qualificare su un
+ambiente isolato HBA effettiva, autenticazione, driver, percorsi separati e ritorno.
+Nessun intervento sul sito.
+
+26 dicembre 2026 · Task 565. [Open data](OUF_ROW_MODEL_PROFILES.md#open-data) preparati e spenti.
+Prove locali con dati sintetici. Nessuna modifica al sito.
+
+25 dicembre 2026 · Task 491. [Ripartenza automatica e memoria dei servizi](OUF_SERVICE_SELF_RECOVERY.md)
+disponibili nel codice e spente. La politica `on-failure` di Docker è stata
+provata e scartata. Aggiunto il programma che aggiorna la chiave pubblica
+dell'emittente, non ancora avviato da nessun servizio. Nessun intervento sul sito.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

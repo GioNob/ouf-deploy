@@ -1,0 +1,205 @@
+"""Offline only. No engine, network, PKI or credentials."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import prova_generale as lab
+
+
+class Rehearsal(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_bad_zip_never_published(self):
+        source = self.root / "artifact"
+        source.write_bytes(b"bad")
+        dest = self.root / "zip"
+        with self.assertRaises(ValueError):
+            lab.copy_pin(source, dest, lab.d213.sha(b"expected"))
+        self.assertFalse(dest.exists())
+
+    def test_same_bytes_or_refuse(self):
+        dest = self.root / "pin"
+        lab.put(dest, b"a")
+        lab.put(dest, b"a")
+        with self.assertRaises(ValueError):
+            lab.put(dest, b"b")
+        self.assertEqual(dest.read_bytes(), b"a")
+
+    def test_resume_same_approval(self):
+        runner = Mock()
+        runner.plan.return_value = dict(status="PLANNED", planSha256="a"*64)
+        runner.apply.side_effect = [dict(status="RETRY"), dict(status="READY")]
+        with self.assertRaises(TimeoutError):
+            lab.apply(self.root, "pg", runner, {}, "READY")
+        lab.apply(self.root, "pg", runner, {}, "READY")
+        runner.plan.assert_called_once()
+        self.assertEqual(runner.apply.call_args_list[0], runner.apply.call_args_list[1])
+        with self.assertRaises(ValueError):
+            lab.apply(self.root, "pg", runner, {"changed": True}, "READY")
+
+    def test_foreign_container_never_stopped(self):
+        with patch.object(lab, "docker", return_value="") as docker:
+            lab.stop_label("ouf.lab=abc")
+        self.assertEqual(docker.call_count, 1)
+        self.assertIn("label=ouf.lab=abc", docker.call_args.args)
+
+    def test_wrong_lab(self):
+        with self.assertRaises(ValueError):
+            lab.lab_root("../bank")
+
+    def test_compose(self):
+        import hashlib
+        import json
+        import shutil
+        import sys
+        import zipfile
+        sys.path.insert(0, str(lab.HERE.parent))
+        try:
+            from test_site_access import synthetic, package
+            from test_site_generation import script
+        finally:
+            sys.path.pop(0)
+        source = self.root/"input"
+        source.mkdir()
+        site = synthetic(source)
+        root = self.root/"ouf-lab-abc"
+        root.mkdir()
+        data = site["access"]
+        image = "sha256:"+"b"*64
+        cfg = dict(modules={}, gateway=data["gateway"], sources=dict.fromkeys((*lab.MODULES,"gateway"),str(source)),
+                   postgres=image, keycloak=image, apisix=image, m8=image, snapshot=str(source),
+                   applications=dict(onboarding="Onboarding",udp="Udp"))
+        for name, row in {**site["modules"],"gateway":data["gateway"]}.items():
+            ci = row["ci"]
+            shutil.copyfile(source/(ci["zipSha256"]+".zip"), source/(name+".zip"))
+            if name != "gateway":
+                cfg["modules"][name] = dict(ci=ci,memoryMiB=512)
+        mcp = site["modules"]["mcp"]
+        cfg["modules"]["mcp"]["evidenceSha256"] = mcp["evidenceSha256"]
+        shutil.copyfile(source/(mcp["evidenceSha256"]+".zip"),source/"evidence.zip")
+        matrix = source/"contracts/ouf.codelist-exchange.v1/routes.json"
+        matrix.parent.mkdir(parents=True)
+        shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
+        lab.save(source/"policy.json",{})
+        self.enterContext(patch.object(lab.bootstrap,"MCP_INVENTORY",hashlib.sha256(
+            b"".join(hashlib.sha256(script(i)).digest() for i in range(1,39))).hexdigest()))
+        commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
+                       [data["gateway"]["ci"]["sourceCommit"]])
+        self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
+        lab.collect(root,source,cfg)
+        inbox = root/"new/inbox"
+        proof = mcp["schemaProofSha256"]+".json"
+        shutil.copyfile(source/proof,inbox/proof)
+        def certs(root, generated, uid):
+            for name in lab.d213.PUBLIC:
+                shutil.copyfile(source/name,inbox/name)
+            generated.update(files=site["files"])
+            generated["access"].update(pins=data["pins"],certificates=data["certificates"])
+        def engine(*args):
+            if args[0]=="image":
+                return args[-1]
+            if args[0]=="volume":
+                return "abc"
+            return image if args[0]=="inspect" else "999"
+        for name, value in dict(network="a"*64, container="e"*64,schema_proof=mcp["schemaProofSha256"]).items():
+            self.enterContext(patch.object(lab,name,return_value=value))
+        self.enterContext(patch.object(lab,"docker",side_effect=engine))
+        self.enterContext(patch.object(lab,"certificates",side_effect=certs))
+        self.enterContext(patch.object(lab.instance,"system_id",return_value="81"))
+        self.enterContext(patch.object(lab.instance.Docker,"load"))
+        self.enterContext(patch.object(lab.sea,"jdk_profile",side_effect=lambda image,*a:dict(image=image,java="/jdk/java",
+             keytool="/jdk/keytool",cacerts="/jdk/cacerts",keytoolSha256="a"*64,cacertsSha256="b"*64,trustedEntries=10)))
+        mirror=root/"mirror"
+        mirror.mkdir()
+        self.enterContext(patch.object(lab.ontopia,"stage",return_value=mirror))
+        self.enterContext(patch.object(lab.os,"chown",create=True))
+        generated = lab.prepare(root,cfg,"ouf.lab=abc")
+        self.assertEqual(generated,lab.load(inbox/"sito.json"))
+        # Synthetic routes are literal. Rebind the fixture to the generated listeners.
+        a = generated["access"]
+        with zipfile.ZipFile(source/"gateway.zip") as z:
+            routes = json.loads(z.read("bundle.json"))["resources"]
+        for r in routes:
+            body=r["body"]
+            for field in ("privateHost","exchangeHost"):
+                if body["host"]==data[field]:
+                    body["host"]=a[field]
+            if body["host"]==site["domain"]:
+                body["host"]=generated["domain"]
+            node, = body["upstream"]["nodes"]
+            role=next(k for k,v in site["modules"].items() if v["container"]==node["host"])
+            node["host"]=generated["modules"][role]["container"]
+        a["gateway"]=package(inbox,routes,"c")
+        generated.pop("authorization")
+        a["catalogHash"]=data["catalogHash"]
+        generated["semanticR3"]["semanticFrameSha256"]="c"*64
+        out=root/"out"
+        out.mkdir()
+        if lab.os.name == "nt":
+            generated=json.loads(json.dumps(generated).replace(
+                json.dumps(str(root))[1:-1],"/var/lib/"+root.name).replace(
+                json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
+        batch=lab.d213.build(generated,inbox,out)
+        self.assertEqual("DRAFT",batch["status"])
+        self.assertEqual(5,len(batch["modules"]))
+        renewal = generated["access"]["storage"]["renewal"]
+        self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
+
+    def test_gateway_values_are_derived(self):
+        params = lab.gateway_defaults({"gateway.rateLimits.api.count","gateway.rateLimits.api.key",
+            "gateway.semanticReadOwnerKeyEnv","gateway.rowModel.exchangeHost"})
+        self.assertIsInstance(params["gateway.rateLimits.api.count"], int)
+        self.assertEqual("READ_OWNER_KEY",params["gateway.semanticReadOwnerKeyEnv"])
+        self.assertNotIn("gateway.rowModel.exchangeHost",params)
+
+    def test_lab_iam_only_planned_scopes(self):
+        from prova_iam import realm, step
+        clients = dict(human="chatbot", identity="users", onboarding="onboarding", ths="ths")
+        observed = {"client/chatbot/flow":"authorization_code"}
+        site = dict(tenant="lab", realm="lab", access=dict(observation=dict(facts=observed)))
+        scopes = dict(human=["mcp.connect"], onboarding=["ouf.x"], ths=["profile"])
+        issuer = "https://iam.lab.test/realms/lab"
+        delta = lab.access.plan.csv_additions("keycloak-ouf",issuer,dict(issuer=issuer,facts=observed),
+            clients,{k:set(v) for k,v in scopes.items()},"api","lab","https://api.lab.test/return")
+        lab.save(self.root/"iam-additions.json",delta)
+        plan = dict(tenant="lab", audience="api",clients=clients,roles=dict(amministratore="admin-lab"),
+                    scopes=scopes,iamAfterAccess=dict(additions=[]))
+        lab.save(self.root/"authorization.json",plan)
+        result = realm(site,self.root,lambda k:"synthetic")
+        rows = {r["clientId"]:r for r in result["clients"]}
+        self.assertEqual(["mcp.connect",step.BOOT],rows["chatbot"]["optionalClientScopes"])
+        self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
+        self.assertFalse(any(c["directAccessGrantsEnabled"] for c in rows.values()))
+        self.assertEqual(["service-account-users"],[u["username"] for u in result["users"] if u.get("clientRoles")])
+
+    def test_retry_held_io_and_refuse_acl(self):
+        with self.assertRaises(TimeoutError):
+            lab.expect(dict(status="HELD",reason="ENGINE_REQUEST_FAILED"), "READY")
+        with self.assertRaises(ValueError):
+            lab.expect(dict(status="HELD",reason="BOOTSTRAP_ACL_CHANGED"), "READY")
+
+    def test_disconnect_observer_on_interruption(self):
+        peer = dict(planSha256="a"*64, system="42", postgresCid="b"*64, container="pg",
+                    dockerSocket=lab.SOCKET, journal="/journal")
+        lab.save(self.root/"d213.json",dict(instanceReceipt=peer,receipts=dict(onboarding=dict(database="new_onboarding"))))
+        self.enterContext(patch.object(lab.instance,"approved",return_value=peer))
+        self.enterContext(patch.object(lab.instance,"system_id",return_value="42"))
+        self.enterContext(patch.object(lab,"docker",return_value="192.0.2.1"))
+        self.enterContext(patch.object(lab,"key",return_value=b"synthetic"))
+        self.enterContext(patch.dict(lab.os.environ,{}))
+        sql = self.enterContext(patch.object(lab,"run"))
+        with self.assertRaises(TimeoutError), lab.reader(self.root,self.root,"onboarding"):
+            raise TimeoutError
+        grant, revoke = [call.kwargs["data"] for call in sql.call_args_list]
+        self.assertIn(b"GRANT CONNECT ON DATABASE new_onboarding TO read_onboarding",grant)
+        self.assertIn(b"REVOKE CONNECT ON DATABASE new_onboarding FROM read_onboarding",revoke)
+        self.assertNotIn(b"GRANT ALL",grant)
+
+    def test_spegnimento(self):
+        self.enterContext(patch.object(lab,"docker",side_effect=["a"*64,""]))
+        lab.stop_label("ouf.lab=abc")
+        self.assertEqual(lab.docker.call_args.args,("stop","--time","40","a"*64))

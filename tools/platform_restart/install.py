@@ -27,7 +27,7 @@ def archive():
     with zipfile.ZipFile(result, "w") as delivery:
         files = {"__main__.py": SOURCE / "scripts/platform-restart.py"}
         files.update({f"platform_restart/{m}.py": SOURCE / f"tools/platform_restart/{m}.py" for m in MODULES})
-        for module in ("__init__", "contract", "frame", "public_output", "fingerprints"):
+        for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
         for member, path in files.items():
             delivery.writestr(zipfile.ZipInfo(member), path.read_bytes())
@@ -138,7 +138,7 @@ def install_files(args, dest, commit, profile, cfg):
         (1 + len(delays)) * level["timeoutSeconds"] + sum(delays) + len(delays) * inventory
         for level in cfg["levels"])
     for key, value in dict(CHECKSUM=checksum, DEST=str(dest), PYTHON=python, PROFILE_SHA=sha(profile),
-                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT=str(boot_timeout)).items():
+                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT="infinity" if "generation" in cfg else str(boot_timeout)).items():
         unit = unit.replace(f"@{key}@", value)
     meta["unitSha256"] = sha(unit.encode())
     sums = "".join(f"{digest}  {path}\n" for path, digest in

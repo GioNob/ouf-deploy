@@ -51,7 +51,7 @@ def validate(p):
     check(ready.keys() == ready.checked_keys, "INVALID_READINESS")
     ci = p["ci"]
     check(matches(NAME, ci["workflow"]) and type(ci["pullRequest"]) is int and ci["pullRequest"] > 0
-          and "publisherFormat" not in ci and matches(NAME, ci.get("manifestSchema"))
+          and install_publisher(p, ci)
           and matches(IMAGE, ci["imageId"]), "CI_PINS_REQUIRED")
 
 
@@ -72,3 +72,12 @@ def validate(p):
     if isinstance(ready, dict):
         check(matches(r"/[A-Za-z0-9._~/-]*", ready.get("path")), "READINESS_PATH_INVALID")
     return _validate(p)
+
+
+def install_publisher(p, ci):
+    if "generation" in p:
+        check("oldImage" not in p and "candidate" not in p, "INSTALL_ORIGIN_MUST_BE_ABSENT")
+        if p["module"] == "mcp":
+            return ci.get("publisherFormat") == "acquisition-mcp" and p["migration"]["database"]["version"] == 0
+        check(p["migration"]["flyway"]["database"] == p["generation"]["database"], "DATABASE_BINDING_CHANGED")
+    return "publisherFormat" not in ci and matches(NAME, ci.get("manifestSchema"))

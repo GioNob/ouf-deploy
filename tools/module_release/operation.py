@@ -5,7 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import tempfile
 
-from . import flyway, postgres, reviewed, public_output
+from . import flyway, postgres, resilience, reviewed, public_output
 from .contract import (CI_COORDINATES, INGESTION_STARTUP_FLAGS, MCP_CI_COORDINATES, Held, SHA, diagnostic,
                        digest, jar_name, matches, package, require, validate)
 from .docker import Docker
@@ -18,16 +18,16 @@ def reason(exc):
     return str(exc) if isinstance(exc, Held) else diagnostic("RELEASE_IO_OR_INPUT_ERROR", exc)
 
 
-def ready_status(rt, doc, contract):
+def ready_status(rt, doc, contract, *, path=None):
     if not rt.process(doc, gated=False):
         return None
-    status, body = rt.probe(doc)
+    status, body = rt.probe(doc) if path is None else rt.probe(doc, path)
     if status not in contract["acceptStatus"]:
         return None
     if "jsonStatus" in contract:
         try:
             value = json.loads(body)
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             return None
         if not isinstance(value, dict) or value.get("status") != contract["jsonStatus"]:
             return None
@@ -41,7 +41,7 @@ def ready(rt, doc, contract):
 
 def observe(p, rt, previous_release=None):
     validate(p)
-    require(p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
+    require("generation" in p or p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
     binding = p["migration"].get("flyway", {})
     defaults = {}
     artifact = package(p, image_defaults=defaults)
@@ -53,14 +53,14 @@ def observe(p, rt, previous_release=None):
                 "PREDECESSOR_CHANGED")
     check_persistent_paths(p, old)
     baseline(p, old, predecessor_image=previous["imageId"] if previous else None)
-    require(old["Image"] != p["ci"]["imageId"] or "configDelta" in p, "ALREADY_INSTALLED")
+    require(old["Image"] != p["ci"]["imageId"] or "generation" in p or "configDelta" in p or resilience.changes(p, old), "ALREADY_INSTALLED")
     require(all(rt.inspect(p[k], missing=True) is None for k in ("retainedName", "failedName")),
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")
     coordinates = MCP_CI_COORDINATES if p["ci"].get("publisherFormat") == "acquisition-mcp" else CI_COORDINATES
     create_request = reviewed.request(p, old, defaults) if reviewed.enabled(p) else request(
         old, p["ci"]["imageId"], provenance_labels(p), candidate=p.get("candidate"), image_defaults=defaults)
-    if "effectiveDatasource" in binding:
+    if "effectiveDatasource" in binding and "generation" not in p:
         prospective = {key: create_request.get(key) for key in ("Entrypoint", "Cmd", "Env")}
         merge_image(prospective, defaults)
         flyway.datasource(binding, prospective, predecessor=False)
@@ -83,7 +83,7 @@ def observe(p, rt, previous_release=None):
                             for arg in old["Config"]["Cmd"] if arg in removed],
             "envOperations": {"SPRING_FLYWAY_ENABLED": "enable"} if p["candidate"].get("enableFlyway") else {},
         }
-    if "database" in p["migration"]:
+    if "database" in p["migration"] and "generation" not in p:
         migration = p["migration"]
         state = postgres.observe(rt, old)
         require(len(state["history"]) == migration["database"]["version"], "DATABASE_CHANGED")
@@ -97,11 +97,11 @@ def observe(p, rt, previous_release=None):
             body[retention.ADMIN] = retention.binding(p, reference)
     if "artifactPrefix" in p["ci"]:
         body["ci"]["artifactPrefix"] = p["ci"]["artifactPrefix"]
-    if "flyway" in p["migration"]:
+    if "flyway" in p["migration"] and "generation" not in p:
         jar = PurePosixPath("/app", jar_name(p["gate"]["command"]))
         require(not any(jar.is_relative_to(m["Destination"]) for m in old["Mounts"]), "FLYWAY_JAR_SHADOWED")
         body["flywayBaseline"] = flyway.baseline(flyway.observe(rt, old, predecessor=True))
-    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+    return bind_plan(p, body, old, rt, create_request, defaults)
 
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
@@ -285,6 +285,10 @@ def finish_migration(p, rt, old, cid, root, checked, expected_generation):
     record(root, "migration-complete.json", success)
 
 
+class SignalRetry(Held):
+    """Keep the reviewed gate resumable when its final checks fail transiently."""
+
+
 def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *, database_guard=None):
     signal_file = reviewed.signal_file(p, root, restoring)
     signalled = (root / signal_file).exists()
@@ -324,10 +328,27 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
             else:
                 confirm(root, "flyway-plan.json", proof)
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        reviewed.claim_signal(p, rt, checked, root, signal_file, signal_claim) if not restoring and "configDelta" in p else record(root, signal_file, signal_claim)
+        dispatched = False
+
+        def claim():
+            nonlocal dispatched
+            record(root, signal_file, signal_claim)
+            dispatched = True
+
         try:
-            reviewed.signal(rt, checked) if reviewed.enabled(p) else rt.signal(cid)
+            if reviewed.enabled(p):
+                if not restoring and p.get("configDelta", {}).get("binds"):
+                    reviewed.check_binds(p, rt, checked())
+                reviewed.signal(rt, checked, before_send=claim)
+            else:
+                claim()
+                rt.signal(cid)
         except Exception as exc:
+            if not dispatched:
+                from .generation import transient
+                if reviewed.enabled(p) and transient(exc) and not isinstance(exc, ProcessLookupError):
+                    raise SignalRetry(reason(exc)) from None
+                raise
             signalled = True
             record(root, signal_file + ".failure", {"reason": reason(exc)})
             # The daemon may have delivered the signal before losing the response.
@@ -361,11 +382,11 @@ def restore(p, rt, old, new, root, *, database_guard=None):
     require(doc["Id"] == cid and doc["Name"] in (old["Name"], "/" + p["retainedName"])
             and (doc["State"]["StartedAt"] == old["State"]["StartedAt"] or
                  reviewed.enabled(p) or (root / "restore-start.json").exists()), "RESTORE_IDENTITY_CHANGED")
-    # Check the configured schema contract before touching either container.
+    # A separate generation can always be isolated before checking the origin.
     if database_guard:
         database_guard()
         verify_flyway_return(p, rt, old, root)
-    else:
+    elif "generation" not in p:
         reviewed.verify_restore_schema(p, rt, old, root)
     attached = reviewed.attachments(p, old, doc, root) if reviewed.enabled(p) else doc["NetworkSettings"]["Networks"]
     require(set(attached) <= set(networks) and all(ep.get("NetworkID") in ("", networks[name]["NetworkID"])
@@ -379,7 +400,7 @@ def restore(p, rt, old, new, root, *, database_guard=None):
         require(candidate["Id"] == new and candidate["Image"] == p["ci"]["imageId"] and
                 candidate["Name"] in (old["Name"], "/" + p["failedName"]), "RESTORE_SUCCESSOR_CHANGED")
         park(rt, new, p["failedName"], networks, verify=reviewed.parking(p, rt, old, root, new))
-    owner = rt.inspect(p["container"], missing=True)
+    owner = restore_owner(p, rt, old, root)
     require(owner is None or owner["Id"] == cid, "UNKNOWN_SERVICE_OWNER")
     if doc["State"]["Running"]:
         if (root / "restore-start.json").exists() or reviewed.enabled(p) and doc["State"]["StartedAt"] != old["State"]["StartedAt"]:
@@ -446,11 +467,12 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
         retained(p, rt, old)
         stage = {"planSha256": digest(body), "profileSha256": public_output.binding("profile", p), **public_output.run_fields(), "cid": new,
                  "generation": generation, "predecessorFrame": body["oldFrameSha256"], "migration": p["migration"]}
-        if "flyway" in p["migration"]:
+        if "flyway" in p["migration"] and "generation" not in p:
             proof = flyway.checkpoint(rt, checked())
             require(all(proof[k] == v for k, v in body["flywayBaseline"].items()), "FLYWAY_BASELINE_CHANGED")
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
             stage["flywayReview"] = proof
+        stage = save_stage(p, rt, old, checked, body, root, stage)
         confirm(root, "migration-plan.json", stage)
         result.update(status="GATED", migrationSha256=public_output.migration_binding(stage))
         return
@@ -465,7 +487,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
     result["predecessorCid"] = old["Id"]
     saved = {key: old[key] for key in ("Id", "Name", "NetworkSettings", "RestartCount")}
     saved["State"] = {key: old["State"][key] for key in ("Running", "Pid", "StartedAt")}
-    record(root, "plan.json", body)
+    confirm(root, "plan.json", body)
     reviewed.save_frame(root, saved, body) if reviewed.enabled(p) else record(root, "baseline.private.json", saved)
     with tempfile.TemporaryFile(dir=root) as archive:
         actual = package(p, archive)
@@ -478,15 +500,16 @@ def execute(p, rt, body, old, root, result, defer_migration):
                   image_defaults=rt.image_defaults(image) if "candidate" in p else None)
     require(public_output.binding("request", req) == body["requestSha256"], "CREATE_REQUEST_CHANGED")
     networks = old["NetworkSettings"]["Networks"]
-    if "database" in p["migration"]:
+    if "database" in p["migration"] and "generation" not in p:
         state = postgres.observe(rt, old)
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
         record(root, "database.private.json", state)
-    verify_flyway_return(p, rt, old, root)
+    verify_before_stop(p, rt, old, body, req, root)
     record(root, "stop-intent.json", {"cid": old["Id"]})
+    if "generation" in p: return apply_generation(p, rt, body, old, root, result)
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
-        retained(p, rt, old)
+        before_create(p, rt, old, body, req)
         record(root, "create-intent.json", {"requestSha256": public_output.binding("request", req)})
         new = rt.create(p["container"], reviewed.stamp_request(req, root) if reviewed.enabled(p) else req)
         require(matches(SHA, new) and new != old["Id"], "CREATE_ID_UNCONFIRMED")
@@ -497,9 +520,11 @@ def execute(p, rt, body, old, root, result, defer_migration):
                 and not doc["State"]["Running"], "CREATED_IDENTITY_CHANGED")
         check_body(*reviewed.body_args(p, old, doc, image, image, False), created=True, labels=reviewed.labels(p),
                    image_defaults=reviewed.defaults(p, rt.image_defaults(image), False), candidate=p.get("candidate"))
-        reviewed.created(p, old, doc, root)
+        verify_created(p, rt, old, body, doc, root)
         start_candidate(p, rt, old, new, root)
         finish_apply(p, rt, body, old, new, root, result, defer_migration)
+    except SignalRetry:
+        raise
     except Exception as exc:
         rollback(p, rt, old, root, result, exc)
 
@@ -600,6 +625,8 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         retained(profile, rt, old)
         result.update(status="READY", readiness="UP")
         result.update(proof)
+    except SignalRetry as exc:
+        return dict(result, status="RETRY", reason=reason(exc))
     except Exception as exc:
         rollback(profile, rt, old, root, result, exc)
     if ("flyway" in profile["migration"] and result.get("rollback") == "HELD"
@@ -634,7 +661,7 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
     except Held as exc:
         return {"operation": "module-release", "status": "HELD", "reason": reason(exc)}
     if reviewed.enabled(profile):
-        return reviewed.apply(profile, plan_sha256, runtime, previous_release, defer_migration)
+        return apply_reviewed(profile, plan_sha256, runtime, previous_release, defer_migration)
     return _apply(profile, plan_sha256, runtime, defer_migration=defer_migration, previous_release=previous_release)
 
 
@@ -654,7 +681,7 @@ def database_baseline(read_snapshot):
 
 plan = public_output.release_output(plan)
 apply = public_output.release_output(apply)
-migrate = public_output.release_output(migrate)
+_migrate = migrate
 observe = public_output.release_output(observe)
 
 
@@ -663,3 +690,142 @@ def prior_snapshot(profile, doc, previous):
     with public_output.scope(dict(profile)):
         public_output.use_plan(previous)
         return snapshot(doc, recorded=True)
+
+
+def bind_plan(p, body, old, rt, request, defaults):
+    if "generation" in p:
+        from .generation import plan_binding
+        body["generation"] = plan_binding(p, rt, old, request, defaults)
+    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+
+
+def verify_before_stop(p, rt, old, body, req, root):
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=req))
+    else:
+        verify_flyway_return(p, rt, old, root)
+
+
+def apply_generation(p, rt, body, old, root, result):
+    from .generation import apply_candidate
+    apply_candidate(p, rt, body, old, root, result)
+
+
+def save_stage(p, rt, old, checked, body, root, stage):
+    if "generation" in p:
+        from .generation import review
+        stage["migration"] = review(p, rt, old, checked(), body)
+        require(rt.process(checked(), gated=True), "GATE_CHANGED")
+    return stage
+
+
+def apply_reviewed(profile, stamp, runtime, previous, defer):
+    if "generation" in profile:
+        from .generation import run
+        return run(profile, stamp, runtime, previous=previous)
+    return reviewed.apply(profile, stamp, runtime, previous, defer)
+
+
+@public_output.release_output
+def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=False):
+    if "generation" in profile:
+        from .generation import run
+        require(matches(SHA, migration_sha256), "MIGRATION_DIGEST_REQUIRED")
+        return run(profile, plan_sha256, runtime, approval=migration_sha256)
+    return _migrate(profile, plan_sha256, migration_sha256, runtime, recover=recover)
+
+
+def before_create(p, rt, old, body, req):
+    retained(p, rt, old)
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=req))
+
+
+def verify_created(p, rt, old, body, doc, root):
+    reviewed.created(p, old, doc, root)
+    if "generation" in p:
+        from .generation import verify_empty
+        verify_empty(p, rt, old, body, dict(old, Config=doc["Config"]))
+
+
+def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False, attempts=1, pause=None):
+    """Under the installation lock, observe returns a verified proof or None for absence.
+
+    Never infer absence from an exception. Only the exact intent may adopt an
+    effect. Re-observe after dispatch, including a lost reply or a name conflict.
+    A confirmed identity cannot be replaced. Only liveness can be restarted.
+    """
+    claim = step + "-intent.json"
+    proof = proof or step + ".json"
+    pending = (root / claim).exists()
+    if pending:
+        confirm(root, claim, intent)
+    require(pending or perform is not None, "CREATE_UNCERTAIN")
+
+    def observed():
+        # A late Engine reply may be visible only on a subsequent inspect.
+        # Wait on the same identity, without repeating the dispatch.
+        for attempt in range(attempts):
+            if attempt:
+                pause()
+            current = observe()
+            if current is not None:
+                return current
+        return None
+
+    current = observed() if pending else observe()
+    if perform is None:
+        # Return is observation-only. An absent name is not proof of cancellation.
+        require(current is not None, "CREATE_UNCERTAIN")
+    if not pending:
+        require(current is None and not (root / proof).exists(), step.upper() + "_WITHOUT_INTENT")
+        record(root, claim, intent)
+    if current is None:
+        require(restart or not (root / proof).exists(), step.upper() + "_CONFIRMED_EFFECT_MISSING")
+        try:
+            perform()
+        except (OSError, Held):
+            current = observed()
+            if current is None:
+                raise
+        else:
+            current = observed()
+        require(current is not None, step.upper() + "_UNCONFIRMED")
+    confirm(root, proof, current)
+    return current
+
+
+def restore_owner(p, rt, old, root):
+    if "generation" in p:
+        reviewed.verify_restore_schema(p, rt, old, root)
+    return rt.inspect(p["container"], missing=True)
+
+
+def named_effect(rt, name, label, value, reason):
+    """Absence by name alone does not rule out a renamed creation."""
+    doc = rt.inspect(name, missing=True)
+    owned = rt.owned_containers(label, value)
+    if doc is None and owned:
+        doc = rt.inspect(name, missing=True)  # CREATE may have just completed
+    require(not owned if doc is None else owned == {doc["Id"]}, reason)
+    return doc
+
+
+def journal_history(directory, prefix, marker, next_stamp):
+    """Follow at most the distinct journal entries present at the first hit."""
+    stamp = next_stamp()
+    entry = directory / (prefix + stamp)
+    if not (entry / marker).exists():
+        return
+    remaining = set(directory.iterdir())
+    for _ in range(len(remaining)):
+        require(entry in remaining and (entry / marker).is_file(), "JOURNAL_HISTORY_CHANGED")
+        remaining.remove(entry)
+        yield stamp
+        stamp = next_stamp()
+        entry = directory / (prefix + stamp)
+        if not (entry / marker).exists():
+            return
+    raise Held("JOURNAL_HISTORY_CHANGED")

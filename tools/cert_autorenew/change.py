@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import signal
@@ -14,9 +15,18 @@ from site_profile import inspect
 
 GATE = 'OUF_APPLICATION_GATE=0; trap "OUF_APPLICATION_GATE=1" USR1; while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; exec "$@"'
 GATED_ENTRYPOINT = ["/bin/sh", "-c", GATE, "ouf-gated-application"]
+# Gate of tools/module_release/supervised_gate.py: its shell stays PID 1 and starts Java as a child.
+SUPERVISED_GATE_SHA256 = "cc0f6aca8808fb22f71b5c4d3dc115d18d2e1473da19fdb8dc0b2a661bf80cc8"
 START_INSPECT = ('[{{json .Config.Entrypoint}},{{json .State.Running}},'
                  '{{json .State.Pid}},{{json .State.StartedAt}}]')
 TIMESTAMP = re.compile(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
+
+
+def known_gate(entry):
+    if entry == GATED_ENTRYPOINT:
+        return True
+    return (isinstance(entry, list) and len(entry) == 4 and entry[:2] + entry[3:] == ["/bin/sh", "-c", "ouf-gated-application"]
+            and hashlib.sha256(entry[2].encode()).hexdigest() == SUPERVISED_GATE_SHA256)
 
 
 def startup_frame(row, deadline):
@@ -24,9 +34,9 @@ def startup_frame(row, deadline):
                     START_INSPECT, row["cid"], deadline=deadline)
     entry, running, pid, started_at = json.loads(result.stdout)
     need(TIMESTAMP.fullmatch(started_at.encode("ascii")), "CLIENT_START_GENERATION_UNPROVEN")
-    need("ouf-gated-application" not in (entry or []) or entry == GATED_ENTRYPOINT,
-         "CLIENT_GATE_ENTRYPOINT_UNPROVEN")
-    return entry == GATED_ENTRYPOINT, pid if running is True else 0, started_at
+    gated = known_gate(entry)
+    need("ouf-gated-application" not in (entry or []) or gated, "CLIENT_GATE_ENTRYPOINT_UNPROVEN")
+    return gated, pid if running is True else 0, started_at
 
 
 def gate_armed(pid):

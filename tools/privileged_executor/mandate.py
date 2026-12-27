@@ -72,6 +72,14 @@ def module_workflow(module):
 
 def validate(req, policy):
     common = {"commit", "run", "attempt", "phase", "digest"}
+    if "generation" in policy.get("modules", {}).get("semantic", {}):
+        # The profile supplies DB bindings only. A generic module approval
+        # must never bypass the R3 pair or migrate the retained database.
+        need(req.get("operation") != "semantic-database-migration"
+             and not (req.get("operation") in ("module-release", "module-install")
+                      and req.get("module") == "semantic"), "SEMANTIC_R3_REQUIRED")
+        if "direction" in req:
+            need(req.get("release") == "next" and req.get("queue") == "empty", "SEMANTIC_R3_REQUIRED")
     if req.get("operation") == "module-release":
         need(set(req) == common | {"operation", "module"} and isinstance(req["module"], str)
              and req["module"] in policy["modules"] and (req["phase"] in ("plan", "apply", "migrate")
@@ -83,6 +91,9 @@ def validate(req, policy):
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
         need(valid_request(req, policy, common), "MODULE_INSTALL_REQUEST_SCOPE")
+    elif req.get("operation") == "d213-databases":
+        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply", "bootstrap")
+             and "d213" in policy, "D213_DATABASE_SCOPE")
     elif req.get("operation") in ("semantic-database-migration", "source-api-quota"):
         profile, code = DATABASE_REQUESTS[req["operation"]]
         need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply") and profile in policy, code)
@@ -186,10 +197,51 @@ def install_host(req, policy, runner, state):
     return host
 
 
+def gateway_retry(directory, req, review, index):
+    from store import read
+    phase = req["phase"]
+    prefix = "gateway." + phase
+    pending = directory / (prefix + ".retry")
+    if not pending.is_file():
+        return False
+    phases = [] if phase == "plan" else [phase]
+    need(read(pending) == dict(status="RETRY", request=req, review=review)
+         and read(directory / "approvals") == phases and len(phases) == index
+         and not any((directory / (prefix + suffix)).exists() for suffix in (".review", ".held", ".result"))
+         and not (directory / "gateway.snapshot").exists(), "GATEWAY_RETRY_DRIFT")
+    return True
+
+
+def semantic_retry(req, policy, directory, review, index):
+    if "direction" not in req or "generation" not in policy.get("modules", {}).get("semantic", {}):
+        return False
+    from store import read
+    phase = req["phase"]
+    pending = directory / (phase + ".retry")
+    if not pending.is_file():
+        return False
+    from module_operation import same_review
+    ledger = read(directory / "approvals")
+    need(read(pending) == {"status": "RETRY", "digest": req["digest"], "review": review}
+         and same_review(directory, phase, {"request": req, "review": review})
+         and isinstance(ledger, list) and len(ledger) == len(set(ledger)) == index
+         and (ledger == [] if phase == "plan" else ledger and ledger[-1] == phase),
+         "SEMANTIC_RETRY_DRIFT")
+    return True
+
+
 def authorize(req, policy, get, state):
     from store import begin_plan, consume_approval, save
 
     validate(req, policy)
+    if ("d213Gateway" in policy and (req.get("direction") == "return" or req["phase"] == "rollback")
+            and (state / "gateway-head").is_file()):
+        from store import read
+        head = read(state / "gateway-head")
+        if head:
+            need(head["status"] == "APPLIED" and re.fullmatch("[1-9][0-9]{0,19}", head["run"])
+                 and not read(state / head["run"] / "gateway.snapshot").get("opening"),
+                 "CLOSE_CHATBOT_BEFORE_RETURN")
     path = "/actions/runs/" + req["run"]
     run = get(path)
     workflow = (module_workflow(req["module"]) if req.get("operation") == "module-release" else WORKFLOW)
@@ -202,13 +254,27 @@ def authorize(req, policy, get, state):
         workflow = f".github/workflows/{req['operation']}.yml"
     if req.get("operation") == "apisix-runtime-key":
         workflow = ".github/workflows/apisix-runtime-key.yml"
-    need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
+    databases = req.get("operation") == "d213-databases"
+    if databases:
+        workflow = ".github/workflows/d213-databases.yml"
+    attempt = run["run_attempt"]
+    directory = state / req["run"]
+    phase = req["phase"]
+    gateway = req.get("operation") == "gateway-release" and "d213Gateway" in policy
+    separate = databases or gateway or "generation" in policy.get("modules", {}).get(
+        "semantic" if "direction" in req else req.get("module"), {})
+    # The original intent stays at attempt 1. Only a journalled wait permits
+    # a failed-job rerun (and the still unapproved downstream jobs).
+    if attempt != 1:
+        need(type(attempt) is int and attempt > 1 and separate and any(directory.glob("*.retry")),
+             "RUN_NOT_AUTHORIZED")
+    need(str(run["id"]) == req["run"]
          and run["event"] == "workflow_dispatch" and run["status"] in ("in_progress", "queued")
          and run["path"] == workflow and run["head_sha"] == req["commit"]
          and run["head_branch"] == policy["branch"]
          and run["repository"]["id"] == run["head_repository"]["id"] == policy["repositoryId"],
          "RUN_NOT_AUTHORIZED")
-    page = get(path + "/attempts/1/jobs?per_page=100")
+    page = get(path + f"/attempts/{attempt}/jobs?per_page=100")
     jobs = page["jobs"]
     runner = policy.get("runnerName")
     expected = req["phase"] + " " + req["digest"]
@@ -242,8 +308,26 @@ def authorize(req, policy, get, state):
         receipt = directory / (req["phase"] + ".execution")
     if req["phase"] == "plan":
         need(allowed, "ENVIRONMENT_UNPROTECTED")
-        begin_plan(state / req["run"])
         review = digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
+        if gateway and gateway_retry(directory, req, review, 0):
+            return review
+        if semantic_retry(req, policy, state / req["run"], review, 0):
+            return review
+        if databases or (installing and separate):
+            from store import read
+            if directory.exists():
+                if databases and not any(directory.iterdir()):
+                    save(directory / "approvals", [])
+                need(read(directory / "approvals") == [] and not (directory / "plan").exists()
+                     and (databases or (directory / "plan.retry").is_file())
+                     and (not (directory / "plan.review").exists() or
+                          read(directory / "plan.review") == {"request": req, "review": review}),
+                     "PLAN_RETRY_DRIFT")
+                if installing:
+                    need(read(directory / "plan.host") == host and read(directory / "plan.retry")["status"] == "RETRY",
+                         "PLAN_RETRY_DRIFT")
+                return review
+        begin_plan(state / req["run"])
         if installing:
             save(directory / "plan.host", host)
             save(receipt, install_execution(req, runner, job_id, review))
@@ -260,16 +344,59 @@ def authorize(req, policy, get, state):
         check_r3_window()
     review = digest({"mandate": req, "environmentId": env["id"], "approvalIndex": index,
                      "reviewerIds": sorted(set(approvals))})
+    if databases:
+        from store import read
+        prior = [] if phase == "apply" else ["apply"]
+        parent = "plan" if phase == "apply" else "apply.result"
+        claim = {"request": req, "review": review}
+        record = directory / (phase + ".review")
+        need(index == len(prior) + 1 and digest(read(directory / parent)) == req["digest"]
+             and read(directory / "plan")["request"] == dict(req, phase="plan", digest=intent(req))
+             and not (directory / (phase + ".result")).exists(), "DATABASE_REVIEW_DRIFT")
+        if record.exists():
+            need(read(record) == claim, "DATABASE_REVIEW_DRIFT")
+        else:
+            need(read(directory / "approvals") == prior, "DATABASE_REVIEW_DRIFT")
+            save(record, claim)
+        if read(directory / "approvals") == prior:
+            consume_approval(directory, phase, index)
+        need(read(directory / "approvals") == prior + [phase], "DATABASE_REVIEW_DRIFT")
+        return review
+    if gateway and gateway_retry(directory, req, review, index):
+        return review
+    if semantic_retry(req, policy, state / req["run"], review, index):
+        return review
     if installing:
         from store import read
         execution = install_execution(req, runner, job_id, review)
         previous = directory / (req["phase"] + ".review")
+        if attempt > 1 and receipt.is_file() and (directory / (phase + ".retry")).is_file():
+            original = read(receipt)
+            need(not (directory / (phase + ".result")).exists() and not (directory / (phase + ".held")).exists()
+                 and read(directory / (phase + ".retry"))["status"] == "RETRY"
+                 and original == install_execution(req, runner, original["jobId"], review), "MODULE_INSTALL_REVIEW_DRIFT")
+            execution = original
         if previous.exists() or receipt.exists():
             need(previous.is_file() and receipt.is_file() and canonical(read(receipt)) == canonical(execution),
                  "MODULE_INSTALL_REVIEW_DRIFT")
             phases = read(directory / "approvals")
             need(phases == [req["phase"]] and index == 1
                  and read(previous) == {"request": req, "review": review}, "MODULE_INSTALL_REVIEW_DRIFT")
+            return review
+    if req.get("operation") == "module-release" and req["phase"] in ("apply", "migrate", "rollback"):
+        from store import read
+        directory = state / req["run"]
+        phase = req["phase"]
+        pending = directory / (phase + ".retry")
+        if pending.is_file():
+            phases = ["apply", "migrate"] if phase == "migrate" else [phase]
+            claim = {"request": req, "review": review}
+            need(read(pending)["status"] == "RETRY" and not (directory / (phase + ".result")).exists()
+                 and not (directory / (phase + ".held")).exists()
+                 and read(directory / "approvals") == phases and index == len(phases)
+                 and read(directory / (phase + ".review")) == claim, "MODULE_RETRY_DRIFT")
+            if phase != "rollback" and reviewed(policy["modules"][req["module"]]):
+                need(read(state / ("module-" + phase + "-" + req["digest"])) == claim, "MODULE_RETRY_DRIFT")
             return review
     consume_module_approval(req, policy, state, index, review, consume_approval)
     if installing:

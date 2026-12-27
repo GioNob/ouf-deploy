@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
 from change import change, restore
-from common import file, need, private_dir, reason, sync_dir
+from common import Held, file, need, private_dir, reason, sync_dir
 from probes import served
 from rotation import backups, metadata, preflight, prepare
 
@@ -154,6 +154,22 @@ def terminate(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def remember_renewal(path, result):
+    # A routine check must not erase the previous rotation between timer ticks.
+    if result["status"] in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
+        result["lastRenewal"] = result["status"]
+        result["renewalAt"] = result["completedAt"]
+        return
+    try:
+        old = read_json(path)
+        if isinstance(old, dict) and old.get("lastRenewal") in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
+            result.update(lastRenewal=old["lastRenewal"],
+                          renewalAt=datetime.fromisoformat(old["renewalAt"]).isoformat())
+    except (Held, OSError, ValueError, KeyError, TypeError):
+        # A missing history must never interrupt a rotation.
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description="Automatic SeaweedFS stage certificate renewal")
     parser.add_argument("--config", type=Path, default=CONFIG)
@@ -178,6 +194,7 @@ def main():
                 update_result(result, "ERRORE", reason(exc))
             result.setdefault("completedAt", utc_now().isoformat())
             if not args.check:
+                remember_renewal(status_file, result)
                 atomic_json(status_file, result, 0o644)
                 if window is not None:
                     pending.unlink()

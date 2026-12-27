@@ -2,7 +2,7 @@
 
 Il timer giornaliero persistente legge via TLS il certificato servito dal listener S3, dalla rete del primo client e con verifica di CA e SNI. Con i default, rinnova entro 10 giorni dalla scadenza del leaf e ruota CA e leaf entro 60 giorni dalla scadenza della CA. I nuovi certificati durano rispettivamente 30 e 365 giorni. Per il solo leaf usa la chiave della CA corrente e i truststore in uso. Per il rollover della CA ricostruisce entrambi i truststore dal `cacerts` del JRE dell'immagine, con gli anchor originari e le due CA stage.
 
-Preflight e verifica finale richiedono TLS JSSE e lettura S3 firmata SigV4 con SHA-256 atteso su ciascun client. Dopo il cambio e dopo un ritorno, il job aspetta il listener SeaweedFS, riavvia ciascun client e attende JVM e log `Started` della nuova generazione. Apre con `USR1` soltanto il cancello riconosciuto quando PID 1 ha installato il trap. Riusa i container nella stessa esecuzione. Li identifica per nome, immagine, utente, bind e rete e vincola i CID osservati per il resto della transazione.
+Preflight e verifica finale richiedono TLS JSSE e lettura S3 firmata SigV4 con SHA-256 atteso su ciascun client. Dopo il cambio e dopo un ritorno, il job aspetta il listener SeaweedFS, riavvia ciascun client e attende JVM e log `Started` della nuova generazione. Apre con `USR1` soltanto il cancello riconosciuto, quello semplice o quello con [ripartenza automatica](../../docs/OUF_SERVICE_SELF_RECOVERY.md), quando PID 1 ha installato il trap. Riusa i container nella stessa esecuzione. Li identifica per nome, immagine, utente, bind e rete e vincola i CID osservati per il resto della transazione.
 
 ## Profilo privato
 

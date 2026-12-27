@@ -1,7 +1,8 @@
+import hashlib
 import re
 
 from certs import fingerprint
-from common import docker, need, sha
+from common import docker, file, need, sha
 from java_tls import image_file, java_process
 from site_profile import inspect
 
@@ -39,10 +40,30 @@ def build(window, row, old_ca):
     cacerts = row["cacerts"]
     need(sha(image_file(pid, row["keytool"])) == row["keytoolSha256"]
          and sha(image_file(pid, cacerts)) == row["cacertsSha256"], "JDK_CONTENT_DRIFT")
+    return assemble(window, row, old_ca)
+
+
+def assemble(window, row, old_ca=None):
+    """First provisioning has only the new CA. Rollover retains both anchors."""
+    cacerts = row["cacerts"]
     work = window / row["label"]
     work.mkdir(mode=0o700)
-    for name, path in (("stage-old", old_ca), ("stage-new", window / "ca.pem")):
-        (work / f"{name}.pem").write_bytes(path.read_bytes())
+    anchors = {"stage-new": window / "ca.pem"}
+    if old_ca is not None:
+        anchors = {"stage-old": old_ca, **anchors}
+    if "siteCa" in row:
+        raw = file(row["siteCa"]).read_bytes()
+        need(hashlib.sha256(raw).hexdigest() == row["siteCaSha256"], "SITE_CA_DRIFT")
+        pattern = rb"-----BEGIN CERTIFICATE-----[a-zA-Z0-9+/=\s]+-----END CERTIFICATE-----"
+        certs = re.findall(pattern, raw)
+        need(certs and not re.sub(pattern, b"", raw).strip(), "SITE_CA_FORMAT")
+        for index, pem in enumerate(certs):
+            anchor = work / ("site-" + str(index) + ".pem")
+            anchor.write_bytes(pem + b"\n")
+            anchors[anchor.stem] = anchor
+    for name, path in anchors.items():
+        if path.parent != work:
+            (work / f"{name}.pem").write_bytes(path.read_bytes())
     original = listed(keytool(row, work, "-list", "-rfc", "-keystore", cacerts,
                               "-storetype", "PKCS12", "-storepass", PASSWORD))
     need(len(original) == row["trustedEntries"], "JDK_ANCHOR_COUNT")
@@ -52,7 +73,7 @@ def build(window, row, old_ca):
     keytool(row, work, "-importkeystore", "-noprompt", "-srckeystore", cacerts,
             "-srcstoretype", "PKCS12", "-srcstorepass", PASSWORD, "-destkeystore", target,
             "-deststoretype", "PKCS12", "-deststorepass", PASSWORD)
-    for alias in ("stage-old", "stage-new"):
+    for alias in anchors:
         pem = f"{alias}.pem"
         value = fingerprint((work / pem).read_bytes())
         need(alias not in expected and value not in expected.values(), "STAGE_CA_COLLISION")

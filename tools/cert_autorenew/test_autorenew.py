@@ -182,6 +182,49 @@ class RenewalTest(unittest.TestCase):
 
 @unittest.skipUnless(OPENSSL, "requires OpenSSL")
 class IssuanceTest(unittest.TestCase):
+    def test_remember_rotation(self):
+        old = dict(status="RITORNO", completedAt=NOW.isoformat())
+        main.remember_renewal(None, old)
+        with patch.object(main, "read_json", return_value=old):
+            result = dict(status="OK")
+            main.remember_renewal(None, result)
+        self.assertEqual(result["lastRenewal"], "RITORNO")
+        self.assertEqual(result["renewalAt"], NOW.isoformat())
+
+    @unittest.skipUnless(os.name == "posix", "Linux issuer and directory fsync")
+    def test_internal_stage(self):
+        import issue
+        from types import SimpleNamespace
+        from tools.site_profile import renew
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            authority = SimpleNamespace(P256=True, HOST="test", LEAF_DAYS=90, CA_DAYS=365,
+                                        TARGETS={"issuer.key": (None,)}, CA_NAME="Fixture")
+            certs.prepare_pair(root, True, profile=authority)
+            pin = issue.sha(root / "ca.pem")
+            cfg = dict(files={"ca.pem": pin}, access=dict(privateHost="private.example", exchangeHost="api.example",
+                       m8Host="batch.example", warningDays=30), modules=dict(mcp=dict(container="mcp")))
+            for role in ("gateway", "m8", "mcp", "authorization"):
+                state = root / role
+                state.mkdir()
+                args = (state, root, pin, "a"*64, role, *renew.names(cfg, role))
+                first = (state, root, pin, "initial", role, *renew.names(cfg, role))
+                issue.stage(*first, initial_days=120)
+                certs.lifetime(state / "initial/server.pem", 120)
+                with self.assertRaises(Held):
+                    issue.stage(*args, initial_days=120)
+                target = state / ("a"*64)
+                for cut in (1, 2):
+                    with patch.object(issue, "sync_dir", side_effect=[None]*(cut-1)+[InterruptedError()]), \
+                            self.assertRaises(InterruptedError):
+                        issue.stage(*args)
+                    self.assertEqual(target.exists(), cut == 2)
+                with patch.object(certs, "prepare_pair", side_effect=AssertionError):
+                    certs.lifetime(target / "server.pem", 90)
+                    self.assertEqual(issue.stage(*args), renew.candidate_pin(cfg, root, role, target / "server.pem"))
+                    with self.assertRaises(Held):
+                        issue.stage(*args[:5], "other.example")
+
     def test_reuses_ca_for_leaf_only_and_rolls_ca_with_a_new_key(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

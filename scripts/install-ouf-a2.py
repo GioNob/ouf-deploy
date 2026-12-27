@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
+LIB += ("d213", "apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
@@ -33,8 +33,8 @@ def library_sources():
             yield name, f"tools/{directory}/{name}"
     for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
         yield name, f"tools/privileged_executor/{name}"
-    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    release_modules = ("__init__ contract docker flyway frame generation bootstrap instance mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta dossier reviewed public_output fingerprints resilience supervised_gate")
     for module in release_modules.split():
         name = f"module_release/{module}.py"
         yield name, f"tools/{name}"
@@ -130,7 +130,7 @@ def inspect(profile, *, initial=False):
                     "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                     "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
         optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
-                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
+                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "d213", "d213Gateway", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
         check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
               and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
         check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
@@ -195,7 +195,7 @@ def inspect(profile, *, initial=False):
               and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
-        if "rowModel" in cfg.get("semantic", {}):
+        if "rowModel" in cfg.get("semantic", {}) or "generation" in cfg["modules"].get("semantic", {}):
             # The shared wrapper keeps its bytes. The new site changes its role.
             # Reproduce the displaced pins from the installation or archived proof.
             old = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
@@ -264,10 +264,26 @@ def inspect(profile, *, initial=False):
                                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
                                      "TlsProbe.class"))):
         files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
+    if "semanticT2Base" in cfg:
+        tls = ROOT / "lib" / "r3_cert"
+        for name in ("r3.py", "main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py", "TlsProbe.class"):
+            files[tls / name] = (blob("tools/cert_autorenew/" + name), 0o600)
+        files[tls / "renewable_tls.py"] = (blob("tools/semantic_provider_r3/renewable_tls.py"), 0o600)
+        for unit in ("ouf-r3-cert-renewal.service", "ouf-r3-cert-renewal.timer"):
+            files[tls / unit] = (blob("ops/systemd/" + unit), 0o600)
     package = ROOT / "lib" / "module_release"
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    if "d213Gateway" in cfg:
+        projection = cfg["d213Gateway"]
+        check("gateway" in cfg and set(projection) == {"sourceSha256", "zipSha256", "path", "sha256"}
+              and all(re.fullmatch("[0-9a-f]{64}", projection[k]) for k in ("sourceSha256", "zipSha256", "sha256")),
+              "D213_GATEWAY_BINDING")
+        book_file({k: projection[k] for k in ("path", "sha256")}, "D213_GATEWAY")
+    if "d213" in cfg:
+        book_file(cfg["d213"], "D213_BINDING")
     check("sourceApiQuota" not in cfg or (isinstance(quota := cfg["sourceApiQuota"], dict) and quota.keys() == {*QUOTA_DB_FIELDS.values(), "adapterRole"}
           and contract.valid_semantic_database({key: quota[field] for key, field in QUOTA_DB_FIELDS.items()})
           and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
@@ -428,7 +444,9 @@ def install(files, spec, *, directories=None, readback=None, root_action=None):
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+        tls = ROOT / "lib/r3_cert"
+        tls_dirs = (tls,) if tls / "r3.py" in files else ()
+        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", *tls_dirs, ROOT / "books",
                                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if root_action == "create" or (root_action is None and not directory.exists()):
                 directory.mkdir(mode=0o700)

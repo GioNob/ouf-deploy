@@ -19,6 +19,9 @@ class Response:
         self.status, self._body = status, io.BytesIO(body)
         self._headers = {"Location": location, "Link": link}
 
+    def read1(self, n):
+        return self._body.read1(n)
+
     def getheader(self, name):
         return self._headers.get(name)
 
@@ -67,6 +70,17 @@ class TransportHttp(unittest.TestCase):
         host, _, path, headers = conns.calls[1]
         self.assertEqual((host, path), ("blob.example.test", "/a.zip?sig=x"))
         self.assertNotIn("Authorization", headers)
+
+    def test_download_deadline_even_when_data_keeps_arriving(self):
+        conns = Connections([Response(302, location="https://blob.example.test/a.zip"),
+                             Response(200, b"ab")])
+        out = io.BytesIO()
+        with patch.object(transport.http.client, "HTTPSConnection", conns), \
+                patch.object(transport, "CHUNK", 1), \
+                patch.object(transport.time, "monotonic", side_effect=[0, 1, 360]):
+            with self.assertRaisesRegex(Held, "^TRANSPORT_DOWNLOAD$"):
+                transport.github("repos/o/r/actions/artifacts/9/zip", out)
+        self.assertEqual(out.getvalue(), b"a")
 
     def test_branch_pr_readers_accept_complete_results(self):
         conns = Connections([Response(200, b'[{"number":42}]'), Response(200, b'[{"number":42}]')])

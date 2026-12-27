@@ -263,6 +263,98 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     return approved["Entrypoint"], approved["Cmd"]
 
 
+def install_gate(identity, state, profile, name, live, docker, context):
+    """ModuleInstall publishes .installed after READY. Parking never republishes it."""
+    module = identity["module"]
+    journal = Path(identity["journalRoot"])
+    custody(journal, stat.S_ISDIR)
+    require(profile["journal"] == str(journal) and profile["container"] == name
+            and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
+    pointer = state / ("module-" + module + ".installed")
+    if not pointer.exists() or os.path.lexists(journal / (module + ".lock")):
+        raise OpenTransaction("install-pointer")
+    tip = read_head(pointer)
+    stamp = tip["planSha256"]
+    require(HEX.fullmatch(stamp) and RUN.fullmatch(tip["run"]) and tip["phase"] == "apply",
+            "INSTALL_POINTER_DRIFT")
+    run, root = state / tip["run"], journal / stamp
+    for attempt in state.iterdir():
+        if not RUN.fullmatch(attempt.name) or not (attempt / "approvals").exists():
+            continue
+        for phase in ("apply", "rollback"):
+            if phase not in read(attempt / "approvals"):
+                continue
+            review = attempt / (phase + ".review")
+            if not review.exists():
+                origin = attempt / "plan.review"
+                if not origin.exists() or read(origin)["request"].get("module") == module:
+                    raise OpenTransaction(phase + ".approval")
+            elif read(review)["request"].get("module") == module and not (attempt / (phase + ".result")).exists():
+                raise OpenTransaction(phase + ".review")
+    for folder in journal.iterdir():
+        if not HEX.fullmatch(folder.name):
+            continue
+        if not (folder / "plan.json").exists():
+            raise OpenTransaction("install-plan")
+        if read(folder / "plan.json")["module"] != module:
+            continue
+        if folder != root:
+            if not (folder / "parked.json").exists():
+                raise OpenTransaction("install-history")
+        elif any(os.path.lexists(folder / marker) for marker in
+                 ("park-intent.json", "parked.json", "failure.json", "install-return.json")):
+            raise OpenTransaction("install-return")
+    plan = read(root / "plan.json")
+    proposal = read(run / "plan")
+    review = read(run / "apply.review")
+    req = review["request"]
+    require(proposal["status"] == "PLANNED" and proposal["plan"] == plan
+            and digest(plan) == stamp == proposal["planSha256"] == req["digest"]
+            and req["module"] == plan["module"] == module and req["run"] == run.name
+            and req["operation"] == plan["operation"] == "module-install"
+            and req["phase"] == "apply" and HEX.fullmatch(review["review"])
+            and "apply" in read(run / "approvals"), "MODULE_APPROVAL_DRIFT")
+    receipt = read(root / "receipt.json")
+    cid = live["Id"]
+    require(receipt == read(run / "apply.result") and receipt["status"] == "READY"
+            and receipt["operation"] == "module-install" and receipt["planSha256"] == stamp
+            and receipt["cid"] == cid == read(root / "created.json")["cid"]
+            and receipt["imageId"] == live["Image"] == plan["ci"]["imageId"]
+            and HEX.fullmatch(receipt["frameSha256"])
+            and read(root / "generation.json") == read(root / "signal.json")
+            == {"cid": cid, "generation": receipt["frameSha256"]},
+            "INSTALL_RECEIPT_DRIFT")
+    if module == "mcp" and "generation" in docker.cfg:
+        require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
+                frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+    # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
+    found, label, mounts, networks = docker.install_frame(cid)
+    require(found == cid and label == stamp, "INSTALL_OWNER_CHANGED")
+    binds = profile["install"].get("binds", [])
+    require(len(mounts) == len(binds) and
+            {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
+            == {(b["source"], b["target"], b["mode"] == "rw") for b in binds}, "INSTALL_MOUNT_DRIFT")
+    facts = plan["preconditions"]["bindCustody"]
+    require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
+    for bind, fact in zip(binds, facts):
+        path = Path(bind["source"])
+        info = path.lstat()
+        require(path.resolve() == path and (info.st_dev, info.st_ino) == (fact["dev"], fact["ino"]),
+                "INSTALL_MOUNT_DRIFT")
+    require(networks.keys() == profile["networks"].keys() == plan["preconditions"]["networks"].keys(),
+            "INSTALL_NETWORK_DRIFT")
+    for key, endpoint in networks.items():
+        wanted = profile["networks"][key]
+        aliases = set(wanted["aliases"])
+        require((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == wanted["ipv4"]
+                and endpoint.get("IPAddress", "") in ("", wanted["ipv4"])
+                and set(endpoint.get("Aliases") or []) in (aliases, aliases | {cid[:12]})
+                and endpoint.get("NetworkID") in ("", plan["preconditions"]["networks"][key]["NetworkID"]),
+                "INSTALL_NETWORK_DRIFT")
+    context.update(planSha256=stamp, terminal="receipt.json")
+    return live["Config"]["Entrypoint"], profile["gate"]["command"]
+
+
 def semantic_gate(state, name, context):
     tip = read_head(state / "completed-forward")
     require(RUN.fullmatch(tip["run"]), "CLOSURE_POINTER_DRIFT")
@@ -313,12 +405,13 @@ def resolve(gate, name, row, docker, context):
     state = root / "state"
     try:
         custody(state, stat.S_ISDIR)
-        module = identity["source"] == "module-release"
-        if module:
+        module = identity["source"] in ("module-release", "module-install")
+        installing = identity["source"] == "module-install"
+        if module and not installing:
             journal = Path(identity["journalRoot"])
             custody(journal, stat.S_ISDIR)
             transaction = module_history(state, journal, identity["module"])
-        else:
+        elif not module:
             for marker in ("forward", "return", "forward-stage", "return-stage"):
                 if os.path.lexists(state / marker):
                     raise OpenTransaction(marker)
@@ -330,7 +423,15 @@ def resolve(gate, name, row, docker, context):
         if module:
             profile = policy["modules"][identity["module"]]
             require(profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
-            entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
+            if installing:
+                entry, cmd = install_gate(identity, state, profile, name, live, docker, context)
+                if "generation" in docker.cfg:
+                    probe = next(m["readiness"] for level in docker.cfg["levels"] for m in level["containers"]
+                                 if m["containerName"] == name)
+                    require("generation" in profile and all(probe.get(key) == profile["readiness"].get(key)
+                            for key in ("tls", "port", "path", "acceptStatus", "jsonStatus")), "GENERATION_PROBE_DRIFT")
+            else:
+                entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
         else:
             require(policy["socket"] == docker.cfg["dockerSocket"] and policy["originalProfile"]["containerName"] == name,
                     "SEMANTIC_PROFILE_DRIFT")

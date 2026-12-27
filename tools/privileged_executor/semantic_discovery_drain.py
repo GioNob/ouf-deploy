@@ -15,7 +15,7 @@ from urllib.parse import unquote
 from gated_creation_plan import ENTRY, RELEASED_ENTRY, released_environment
 from mandate import Held, digest, need
 from module_release.contract import Held as EngineHeld
-from module_release.docker import Docker
+from module_release.docker import Docker, supervised_gate
 import semantic_database as database
 from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
                                        competing_property, drain_profile, drained_file, evidence_digest, row_bytes, unique)
@@ -100,7 +100,7 @@ def check_inputs(config, env, mounts, *, pending=None, references=None):
         except ValueError:
             raise Held(MATERIALS) from None
     if references is not None:
-        references.launch(config, entries, cmd if entry == ENTRY else entry + cmd, jvm, mounts)
+        references.launch(config, entries, cmd if entry in (ENTRY, supervised_gate.ENTRY) else entry + cmd, jvm, mounts)
     options = entry + cmd + jvm + calculator_command(False)
     for token in options:
         if token.startswith("@"):
@@ -476,7 +476,7 @@ def calculate(socket, image, harness, config, mounts, *, inputs_only=False, requ
     need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
     pending = set(required)
     runtime, (_, names, properties) = checked_configuration(config, mounts, image, pending=pending)
-    request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") == ENTRY)
+    request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") in (ENTRY, supervised_gate.ENTRY))
     engine = Docker({"dockerSocket": socket})
     try:
         created = engine.api("POST", "/containers/create", request)
