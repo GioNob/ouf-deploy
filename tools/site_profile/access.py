@@ -127,7 +127,7 @@ def transport(site, bundle):
                                ("/api/internal/v1/ingestion/", "ingestion"),
                                ("/api/internal/v1/semantic/", "semantic")):
             require(not path.startswith(prefix) or owner == target, "Gateway route owner")
-        if owner in ("onboarding", "udp", "ingestion"):
+        if owner in ("onboarding", "udp", "ingestion", "semantic"):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
     return projected

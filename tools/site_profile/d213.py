@@ -519,7 +519,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         databases[module] = db
         try:
             p, rows, facts = module_profile(site, module, plan, db, folder, staging,
-                                               ctx if module != "semantic" else None,
+                                               ctx,
                                                inspect_semantic if module == "semantic" and ontopia_policy else None)
         except Invalid as exc:
             raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
