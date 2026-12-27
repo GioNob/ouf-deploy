@@ -514,6 +514,15 @@ def inventory(site):
                 policyUntil=a["policyUntil"], generation=storage["generation"], caSha256=site["files"]["ca.pem"])
 
 
+def installed_policy(permissions):
+    # One bootstrap publication, then the single card.
+    card, = permissions["proposals"]
+    catalogue, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
+    return dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"], version=2,
+                assignments=len(catalogue["assignments"]),
+                grants=len(permissions["bundle"]["grants"]) + len(card["members"]))
+
+
 def jobs(site, staging, ctx, permissions, profiles, plan):
     from .renew import units
     from tools.cert_autorenew.table import generate
@@ -523,12 +532,7 @@ def jobs(site, staging, ctx, permissions, profiles, plan):
     generation = storage["generation"]
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", generation), "Generation unit name")
     producers = ctx["producers"]
-    policy = None
-    if permissions and permissions["target"]:
-        steps = permissions["proposals"]
-        policy = dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"],
-                      version=len(steps)+1, assignments=len(steps[0]["arguments"]["roleCatalogue"]["assignments"]),
-                      grants=len(permissions["bundle"]["grants"])+sum(len(s["members"]) for s in steps))
+    policy = installed_policy(permissions) if permissions and permissions["target"] else None
     inv = dict(inventory(site), policy=policy)
     if "certificateSettings" in a:
         onb = site["modules"]["onboarding"]

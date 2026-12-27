@@ -53,6 +53,14 @@ class Authorization(unittest.TestCase):
                           if g["capabilityId"] == auth.access.MANAGE],
                          [ROLES["amministratore"]])
 
+    def test_policy_watched_after_installation(self):
+        watched = auth.access.installed_policy(self.plan)
+        self.published(1)
+        active = self.db["active"]
+        catalogue = self.db["roles"][0]["payload"]
+        self.assertEqual(watched, dict(target=self.plan["target"], bundle=active["bundleId"], version=active["version"],
+                                       assignments=len(catalogue["assignments"]), grants=len(active["grants"])))
+
     def test_draft_recovery_and_latch(self):
         self.assertEqual(self.advance()["action"], "CREATE_DRAFT")
         self.db["drafts"] = [dict(tenant=self.plan["tenant"], base="NONE", policy=self.plan["bundle"],
