@@ -27,18 +27,17 @@ Seguire `steps` in ordine, usare `nextA2` per individuare il run e la fase dell'
 Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dimostra che i percorsi applicativi siano disponibili. Conservare sito, origine, inbox, mirror e politica iniziali. Rileggere IAM dopo il primo delta e verificare la base del secondo. Ritirare lo scope temporaneo dopo la pubblicazione iniziale. Il rinnovo ordinario dei certificati di servizio con la stessa identità SPIFFE mantiene i pin. Una variazione di CA, identità o materiale vincolato richiede un nuovo confronto.
 
 1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
-2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty worker_proof=false`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
+2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
 3. Al passo 15 usare `--a2-base "$BATCH/a2.json" --semantic-service "$SEMANTIC_SERVICE"` sul BATCH BASE, con OUTPUT distinto. Le due letture della pubblicazione devono concordare. Il profilo ACKED conserva i percorsi BASE di Gateway e book e aggiunge solo MCP. Il modello MCP vincolato in BASE ammette la sola sostituzione del catalogo. Installare A2 ACKED, aggiornare BATCH, installare MCP e verificare maintenance. Completare le proposte THS e controllare il catalogo.
-4. Al passo 18 rileggere il piano. La nuova esecuzione Semantic usa `worker_proof=true` e `archive` uguale al digest canonico di `closed-forward`. Confermare una volta in `review_proof`. Attendere `nextA2.requestReady=true` prima della richiesta. Indica che esiste il file privato `STATE/<run-prova>/proof-since`. Usare una chiave mai consumata, il soggetto e la richiesta concordati nel profilo e il provider locale ONTOPIA_MIRROR. Una richiesta precedente o allo stesso microsecondo resta esclusa. Nessun job genera richieste chatbot.
-5. In attesa conservare lo stesso run, la stessa chiave e la stessa richiesta. Usare la ripresa dei soli job falliti. Il job verifica la banca nuova, l’ACK vivo e il risultato worker. Rileggere il piano dopo SUCCEEDED. Solo allora compare il comando di apertura. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
+4. Al passo 18 avviare il solo workflow Gateway con `action=open-chatbot`. La distinta genera `ouf.semantic.discovery.selfcheck.{kind,intent,iri}` da `policy.search` e `tenant` dal sito. Semantic esegue il lavoro interno per generazione e frame. Il piano controlla la nuova banca, il catalogo ACKED, la richiesta del soggetto riservato, la chiave e le impronte, il candidato RDF del mirror e l’audit. Una prova assente o in corso lascia AVVIO e fa riprovare il job entro 35 minuti. Una prova fallita ferma il piano prima della revisione.
+5. Confermare una volta l’impronta del piano. Prima di scrivere, il gestore rilegge distinta, generazione, frame, prova e destinazioni. Una differenza ferma l’apertura. Una scrittura fallita attiva il ripristino di AVVIO tramite il giornale. Un guasto temporaneo mantiene la stessa approvazione durante la ripresa. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
 
 ### Gateway privato al passo 11
 
 | Stato | Percorso autorizzato nel sito isolato |
 |---|---|
 | AVVIO (release) | API amministrativa HUMAN con bearer personale, login e callback, sessione e CSRF della THS permessi. Politica attiva e comunicazioni interne dei servizi autorizzati. |
-| COLLAUDO (solo tabella) | Anche MCP, metadati OAuth, THS completa, proposte e discovery. Nessun comando di attivazione in questa fase. |
-| APERTO (open-chatbot) | Dopo prova worker su AVVIO e approvazione esistente, anche operazioni della pratica privata. |
+| APERTO (open-chatbot) | Dopo prova interna e conferma unica, anche MCP, metadati OAuth, THS completa, proposte, discovery e pratica privata. |
 
 La pubblicazione anonima dei dati è esclusa in tutti gli stati. L’isolamento di rete è un prerequisito anche per le rotte senza host. La classificazione conserva i plugin del produttore. Una rotta sconosciuta ferma il piano.
 
@@ -49,18 +48,18 @@ Per RETRY riprendere i soli job falliti nello stesso run. Conservare `gateway-he
 Prova offline dalla radice di deploy con le dipendenze Python del produttore già installate e il checkout locale indicato da GATEWAY.
 
 ```sh
-OUF_GATEWAY_SOURCE="$GATEWAY" PYTHONPATH=tests python3 -B -m unittest -v test_gateway_release test_d213_pipeline
+OUF_GATEWAY_SOURCE="$GATEWAY" PYTHONPATH=tests python3 -B -m unittest -v test_gateway_release test_d213_pipeline test_site_ontopia test_interruption_matrix.InterruptionMatrix.test_d213_gateway_wait
 ```
 
 ### Dipendenze applicative ancora aperte
 
 - Manca il logout nel bundle. In `ouf-api-gateway/tools/materialize_permission_proposals.py` riga 31 aggiungere alla lista `('logout', ['/trusted-human/authorization/logout'], ['POST'])`. In `tools/release_family_ths_pages.py` riga 16 includere `'authorization-ths-logout'` in `PAGE_IDS`. Conservare l’inoltro di sessione e CSRF verso Onboarding. In Onboarding, `PermissionThsSecurity.java` righe 126–133, configurare nella catena THS il logout POST su questo stesso percorso, con CSRF e invalidazione della sessione. Verificare la perdita di accesso dopo l’uscita.
-- Verificare con accesso personale login, callback, permessi, rifiuto di un soggetto estraneo, pubblicazione e lettura della politica. Il test locale non dimostra l’isolamento né il funzionamento OIDC. MCP e discovery restano indisponibili in AVVIO. Prima dei passi 16 e 18 manca il collaudo riservato. Conservare le approvazioni distinte.
+- Verificare con accesso personale login, callback, permessi, rifiuto di un soggetto estraneo, pubblicazione e lettura della politica. Il test locale non dimostra l’isolamento né il funzionamento OIDC. MCP e discovery restano indisponibili in AVVIO. Resta da qualificare il percorso delle proposte al passo 16.
 - L’ACK di Onboarding richiede la lettura del catalogo Semantic anche senza pratiche. Il grant `ouf.semantic.row-model.read` per Onboarding compare nella seconda proposta del passo 16. Le proposte passano dal chatbot che attende l’ACK al 15. Occorre rendere disponibile la decisione su questa lettura prima dell’ACK tramite un percorso governato indipendente dal chatbot. Il piano segnala il ciclo. Non anticipare il permesso senza la relativa decisione.
 
 ### Prova PostgreSQL riservata all’architetto
 
-Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0, poi usa righe sintetiche per distinguere una richiesta nuova da una precedente, coeva o pendente. Nessuna scrittura o migrazione.
+Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0, poi usa righe sintetiche con il vettore Java di 772 e verifica i rifiuti per chiave, lingue, stato, generazione del worker, frame, candidato, contenuto e audit. Nessuna scrittura o migrazione.
 
 ```sh
 OUF_D213_TEST_PGSERVICE="$SEMANTIC_SERVICE" PYTHONPATH=tests python3 -B -m unittest -v test_d213_pipeline.Pipeline.test_worker_postgresql
@@ -73,13 +72,13 @@ Per la verifica applicativa, dopo il collaudo CSV, usare anche il comando `tools
 | Trasporto | 1 | 1 | Profilo di trasporto vincolato, ambiente GitHub |
 | PostgreSQL | 6 | 2 | GitHub, digest di plan e poi di apply.result coi cinque piani |
 | Quattro installazioni | 4 | 4 | GitHub, piano e binding di ciascun modulo |
-| Semantic e worker | 4 | 4 | GitHub, digest di plan, apply, migrate e closed-forward |
+| Semantic | 4 | 3 | GitHub, digest di plan, apply e migrate |
 | Gateway | 2 | 2 | GitHub, piano AVVIO e successivo piano APERTO |
 | Bundle e proposte | 12 | 12 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi 11 proposedHash THS |
 | Scheda CSV e Internet | 2 | 2 | THS, configurationHash con lockVersion, poi cardHash |
-| Totale tecnico senza IAM | 31 | 27 | Per una pratica senza revisioni ulteriori |
+| Totale tecnico senza IAM | 31 | 26 | Per una pratica senza revisioni ulteriori |
 
-Il confronto è con cinque bootstrap singoli. Il repository già raggruppava i cinque, quindi **13 approvazioni GitHub prima e dopo questa modifica**. Il minimo tecnico calcolato aggiunge un'approvazione per ciascun delta IAM non vuoto (accesso e iamAfterAccess in sequenza). Le cinque decisioni organizzative del §14 e il verbale finale non sono ulteriori job. Si possono esaminare insieme i materiali iniziali, mantenendo distinte le autorità. Ogni piano derivato richiede l'esito precedente. Un hash di modifica preparata non sostituisce il proposedHash della proposta corrente. Nessuna conferma collettiva di revisioni THS future.
+Il confronto è con cinque bootstrap singoli. Il repository già raggruppava i cinque, quindi **13 approvazioni GitHub prima, 12 dopo**. La prova interna elimina una conferma. Il totale senza IAM passa da 27 a 26. Le 7 conferme più IAM di D-217 richiedono anche gli altri accorpamenti. Il minimo tecnico calcolato aggiunge un'approvazione per ciascun delta IAM non vuoto (accesso e iamAfterAccess in sequenza). Le cinque decisioni organizzative del §14 e il verbale finale non sono ulteriori job. Si possono esaminare insieme i materiali iniziali, mantenendo distinte le autorità. Ogni piano derivato richiede l'esito precedente. Un hash di modifica preparata non sostituisce il proposedHash della proposta corrente. Nessuna conferma collettiva di revisioni THS future.
 
 ## Ripresa, consuntivo e ritorno
 

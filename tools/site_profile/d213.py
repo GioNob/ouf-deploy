@@ -269,8 +269,11 @@ def properties_bytes(props):
     def escape(value):
         value = str(value)
         require("${" not in value, "Spring placeholder not permitted")
+        # Java properties accept Unicode escapes, not Python's hex escapes.
+        if not value.isascii():
+            return json.dumps(value, ensure_ascii=True)[1:-1]
         return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
-    return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii", "backslashreplace")
+    return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii")
 
 
 def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None, inbox=None):
@@ -629,7 +632,7 @@ def executor_profile(base, batch, staging, destination):
                         "Catalogo o frame discordante")
                 entry["value"] = initial["catalogHash"]
                 cfg["d213Gateway"]["catalogue"] = dict(template=digest(template), tenant=delivery["tenant"],
-                    mirror=policy["manifestSha256"], commit=policy["commit"], base=initial["catalogHash"],
+                    mirror=policy["manifestSha256"], search=policy["search"], commit=policy["commit"], base=initial["catalogHash"],
                     destination=delivery["destinationSha256"], policy=digest(policy))
                 if delivery["phase"] == "ACKED":
                     manifest["publicationSetId"] = delivery["publicationSetId"]
@@ -644,7 +647,9 @@ def executor_profile(base, batch, staging, destination):
         r3 = batch["inventories"]["semantic"]["artifact"]["r3"]
         for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
             cfg[key] = r3[key]
-        require(cfg["queue"]["subjectTenants"] and "proof" in cfg["queue"], "Manca la prova worker R3")
+        cfg["queue"].pop("proof", None)
+        cfg["queue"].pop("proofWaitSeconds", None)
+        require(cfg["queue"]["subjectTenants"], "Manca il perimetro della coda R3")
         cfg["queue"].update({k: v for k, v in r3["queue"].items() if k != "subjectTenants"})
         releases = cfg["semanticT2Base"]["releases"]
         latest = releases[max(releases, key=int)]

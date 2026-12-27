@@ -107,7 +107,7 @@ def window(batch, state, *, returning=False, routes=None):
         if module == "semantic":
             semantic = "semantic-a2-cutover.yml"
             add("Semantic R3, migrazione e firma", "custode R3", semantic, 3, sem is not None,
-                dict(release="next", direction="forward", queue="empty", worker_proof=False))
+                dict(release="next", direction="forward", queue="empty"))
             if sem:
                 back("Ritorno Semantic R3", "custode R3", semantic, dict(release="next", direction="return", queue="empty"))
         else:
@@ -154,38 +154,18 @@ def window(batch, state, *, returning=False, routes=None):
     if gateway_pending:
         steps[-1]["run"] = gateway_pending
     steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
-    probe = pending = None
-    proof_done = False
-    if sem and all(row["done"] for row in steps):
-        tip = load(state / "completed-forward")
-        probe = dict(release="next", direction="forward", queue="empty", worker_proof=True, archive=tip["archive"])
-        if (sem / "worker-proof").is_file():
-            proof = load(sem / "worker-proof")
-            run = run_path(state, proof["run"])
-            armed = load(run / "proof-since")
-            maintenance = run_path(state, load(state / "module-mcp.installed")["run"])
-            req = load(run / "proof.review")["request"]
-            require(proof == dict(armed, run=run.name, state="SUCCEEDED", requestId=proof["requestId"])
-                    and proof["requestId"] and armed["scope"]["semantic"] == tip
-                    and armed["scope"]["maintenance"] == digest(load(maintenance / "maintenance.proof"))
-                    and armed["since"] >= load(sem / "result")["proofSince"]
-                    and load(run / "approvals") == ["proof"]
-                    and req["run"] == run.name and req["phase"] == "proof" and req["digest"] == tip["archive"]
-                    and armed["scope"]["gateway"] == (plan["parent"] if opened else gateway)
-                    and (not opened or plan["opening"]["discoverySha256"] == digest(proof)), "Sonda R3 discordante")
-            proof_done = True
-        else:
-            for path in state.glob("*/proof.review"):
-                if path.parent.name.isdigit() and load(path)["request"]["digest"] == tip["archive"]:
-                    require(pending is None, "Sonde R3 ambigue")
-                    pending = path.parent.name
-    add("Sonda discovery via chatbot", "gestore R3", "semantic-a2-cutover.yml", 1,
-        proof_done, probe)
-    if pending:
-        steps[-1]["run"] = pending
-        steps[-1]["requestReady"] = (state / pending / "proof-since").is_file()
+    ready_to_open = sem and all(row["done"] for row in steps)
+    if opened:
+        maintenance = run_path(state, load(state / "module-mcp.installed")["run"])
+        proof = plan["opening"]
+        require(ready_to_open and proof["semantic"] == load(state / "completed-forward")
+                and proof["maintenance"] == digest(load(maintenance / "maintenance.proof"))
+                and proof["frame"]["digest"] == batch["modules"]["semantic"]["semanticFrameSha256"]
+                and type(proof["frame"]["generation"]) is int and proof["frame"]["generation"] >= 0
+                and matches(SHA, proof["profileSha256"]) and matches(SHA, proof["discoverySha256"])
+                and load(run / "approvals") == ["apply"], "Prova interna Semantic discordante")
     add("Verificare M8, policy, catalogo e ritorno. Aprire chatbot e THS", "responsabile HUMAN",
-        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release and proof_done else None)
+        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release and ready_to_open and not opened else None)
     add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
     upcoming = next(row for row in steps if not row["done"])
     if gateway_pending:

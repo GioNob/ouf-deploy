@@ -100,10 +100,10 @@ def verify(pair):
     return bundle.verify(raw, ci, {"binding": SECRET})
 
 
-def invoke_client(planned, summary, output):
+def invoke_client(planned, summary, output, action="release"):
     inputs = {key: REQ[key] for key in ("sourceRun", "sourcePr", "sourceCommit", "artifact")}
     env = dict(GITHUB_RUN_ID=REQ["run"], GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=REQ["commit"],
-               DISPATCH_INPUTS=json.dumps(dict(inputs, action="release")), REVIEW_TOKEN=SECRET,
+               DISPATCH_INPUTS=json.dumps(dict(inputs, action=action)), REVIEW_TOKEN=SECRET,
                GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
     with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["client", "invoke"]), \
             patch("subprocess.run", return_value=Mock(stdout=encoded(planned))):
@@ -111,6 +111,14 @@ def invoke_client(planned, summary, output):
 
 
 class Contract(unittest.TestCase):
+    def test_opening_waits_before_review_within_deadline(self):
+        pending = dict(status="RETRY", digest=mandate.intent(dict(REQ, opening="chatbot")))
+        with tempfile.TemporaryDirectory() as tmp, patch("time.sleep") as sleep, patch(
+                "time.monotonic", side_effect=[0, 0, 5, 10, 2100]), self.assertRaises(SystemExit) as end:
+            invoke_client(pending, Path(tmp)/"summary", Path(tmp)/"output", "open-chatbot")
+        self.assertEqual(end.exception.code, 75)
+        self.assertEqual(sleep.call_count, 3)
+
     def test_only_declared_encrypted_path_accepts_opaque_readback(self):
         desired = {"plugins": {"openid-connect": {"client_secret": SECRET, "client_id": "id"},
                                "other": {"client_secret": SECRET}}}
@@ -532,7 +540,7 @@ class PublishedGateway(unittest.TestCase):
         cls.ci, cls.resources, cls.values = publisher()
 
     def test_selectors(self):
-        for state in ("AVVIO", "COLLAUDO", "APERTO"):
+        for state in ("AVVIO", "APERTO"):
             projected = deepcopy(self.resources)
             operation.chatbot_routes(projected, self.values, state)
             live = {r["id"] for r in projected["resources"] if r["body"].get("status", 1)}
@@ -674,17 +682,18 @@ class Phases(unittest.TestCase):
             store.save(self.root / "80" / "gateway.snapshot", other, replace=True)
             store.save(self.root / "80" / "gateway.apply.result", invalid, replace=True)
             with self.assertRaisesRegex(mandate.Held, "GATEWAY_AVVIO_REQUIRED"):
-                operation.worker_scope(self.root, self.cfg, invalid)
+                operation.opening_proof(self.root, self.cfg, invalid)
         store.save(self.root / "80" / "gateway.snapshot", parent, replace=True)
         store.save(self.root / "80" / "gateway.apply.result", head, replace=True)
         store.save(self.root / "gateway-head", head)
         stage = self.root / "81"
         stage.mkdir()
-        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED", proofSince=100)
-        self.cfg.update(modules={"semantic": {"generation": {}}}, queue={"proof": {}}, socket="fixture")
+        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED")
+        self.cfg.update(modules={"semantic": {"generation": {}, "semanticFrameSha256": "a"*64}}, queue={}, socket="fixture")
         mcp = dict(install=dict(env=[dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value="base")]))
-        self.cfg["d213Gateway"]["catalogue"] = dict(template=digest(mcp), base="base")
-        plan = dict(profileSha256=digest(self.cfg), sequence=5, semanticGeneration=dict(destination=dict(databaseOid="42")))
+        self.cfg["d213Gateway"]["catalogue"] = dict(template=digest(mcp), base="base", mirror="b"*64, tenant="city",
+            search=dict(kind="CLASS", intent="Indirizzo", iri="https://w3id.org/italia/onto/CLV/Address"))
+        plan = dict(profileSha256=digest(self.cfg), sequence=5, semanticGeneration=dict(targetFrame="a"*64, destination=dict(databaseOid="42")))
         archive = dict(result=digest(result), head=5, pointers=dict(forward=dict(run="81", plan=digest(plan))))
         store.save(self.root / "completed-forward", dict(run="81", archive=digest(archive)))
         store.save(stage / "closed-forward", archive)
@@ -692,64 +701,39 @@ class Phases(unittest.TestCase):
         store.save(stage / "plan", plan)
         with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
             operation.opening_proof(self.root, self.cfg, head)
-        from test_privileged_executor import pipeline, queue, Review
+        from test_privileged_executor import queue
         mcp["install"]["env"][0]["value"] = "sha256:" + digest(dict(publicationSetId="new", version="1", turtle="", valueMaps=[]))
         self.cfg["modules"]["mcp"] = mcp
         self.enterContext(patch("module_operation.installed_worker", return_value="b"*64))
-        reader = queue.Queue(dict(proof={}, proofWaitSeconds=1), "fixture")
+        reader = queue.Queue({}, "fixture")
         self.enterContext(patch("semantic_database.generation_queue", return_value=reader))
         live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED"]
-        def query(sql):
-            if "clock_timestamp" in sql:
-                return [200]
+        frame = dict(oid="42", generation=0, digest="a"*64)
+        rows = []
+        def query(sql, **kwargs):
             if "discovery_request" in sql:
-                self.assertIn("1000000 > (proof->>'since')", sql)
-                return ["new-request"]
+                return rows
+            if "discovery_frame" in sql:
+                return [frame.copy()]
             return [live]
-        reader.query = Mock(side_effect=query)
+        reader.query = query
+        def observe():
+            return operation.opening_proof(self.root, self.cfg, head)
         with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
-            operation.opening_proof(self.root, self.cfg, head)
-        case = Review()
-        case.setUp()
-        self.addCleanup(case.doCleanups)
-        case.state = self.root
-        case.cfg.update(self.cfg)
-        req = dict(case.req, phase="proof", release="next", commit=self.cfg["commit"], digest=digest(archive))
-        case.req = req
-        case.run["head_sha"] = req["commit"]
-        op = object.__new__(pipeline.Cutover)
-        op.cfg, op.req, op.root, op.path, op.forward = self.cfg, req, self.root, self.root/"123", True
-        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_SCOPE"):
-            case.invoke(dict(req, digest=digest(result)))
-        with patch.object(store, "consume_approval", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-            case.invoke(req)
-        self.assertEqual(store.read(op.path/"approvals"), [])
-        case.run["run_attempt"] = 2
-        review = case.invoke(req)
-        with patch.dict(case.run, id=124), self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_SCOPE"):
-            case.invoke(dict(req, run="124"))
-        with patch.object(reader, "worker", side_effect=mandate.Held("MCP_WORKER_PROOF_PENDING")):
-            self.assertEqual(op.execute(review)["status"], "RETRY")
-        self.assertFalse((stage/"worker-proof").exists())
-        case.run["run_attempt"] = 3
-        self.assertEqual(case.invoke(req), review)
-        def lost_reply(path, value, **kw):
-            store.save(path, value, **kw)
-            if path.name == "worker-proof":
-                raise InterruptedError
-        with patch.object(pipeline, "save", lost_reply):
-            self.assertEqual(op.execute(review)["status"], "RETRY")
-        case.run["run_attempt"] = 4
-        self.assertEqual(case.invoke(req), review)
-        self.assertEqual(op.execute(review)["proof"], "SUCCEEDED")
-        self.assertEqual(op.execute(review)["proof"], "SUCCEEDED")
-        self.assertEqual(sum("clock_timestamp" in c.args[0] for c in reader.query.call_args_list), 1)
-        self.assertEqual(sum("discovery_request" in c.args[0] for c in reader.query.call_args_list), 1)
-        self.assertEqual(store.read(op.path/"approvals"), ["proof"])
-        self.assertEqual(operation.opening_proof(self.root, self.cfg, head)["maintenance"], "b"*64)
-        with patch.object(reader, "query", side_effect=lambda sql: ["old"] if "discovery_request" in sql else query(sql)):
-            with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
-                operation.opening_proof(self.root, self.cfg, head)
+            observe()
+        rows.append(["SUCCEEDED", "new", 1, 1, True, "f"*64, True])
+        proof = observe()
+        self.assertEqual(proof["maintenance"], "b"*64)
+        with patch.dict(frame, generation=1):
+            self.assertNotEqual(proof, observe())
+        with patch.dict(frame, digest="e"*64), self.assertRaisesRegex(mandate.Held, "FRAME_DRIFT"):
+            observe()
+        for index, value, cause in ((2, 0, "WORKER"), (3, 0, "REQUEST"), (4, False, "REQUEST"),
+                                    (5, None, "RDF"), (6, False, "AUDIT")):
+            saved, rows[0][index] = rows[0][index], value
+            with self.assertRaisesRegex(mandate.Held, "SELFCHECK_" + cause):
+                observe()
+            rows[0][index] = saved
         for obj, key, value, reason in ((self.cfg, "socket", "changed", "PARENT_MANDATE_DRIFT"),
                                         (mcp, "image", "changed", "MCP_PROFILE_DRIFT"),
                                         (mcp["install"]["env"][0], "value", "wrong", "MCP_CATALOGUE_DRIFT")):
@@ -809,7 +793,8 @@ class Phases(unittest.TestCase):
         self.owners.clear()
         self.assertEqual(self.phase(apply)["status"], "RETRY")
         self.owners["onboarding"] = {"onboarding": {}}
-        self.admin.on_write = Mock(side_effect=TimeoutError())
+        import errno
+        self.admin.on_write = Mock(side_effect=OSError(errno.ENETUNREACH, "fixture"))
         self.assertEqual(self.phase(apply)["status"], "RETRY")
         self.admin.on_write.side_effect = None
         store.save(self.root / "70" / "approvals", ["apply"])
@@ -831,7 +816,33 @@ class Phases(unittest.TestCase):
             for name in ("semantic", "mcp", "control", "ingestion", "udp"):
                 self.owners[name] = {name: {}}
             with patch.object(gateway_admin, "check_semantic_owner"):
+                for error in (TimeoutError(), mandate.Held("MCP_WORKER_PROOF_PENDING")):
+                    proof.side_effect = error
+                    self.assertEqual(self.phase(req)["status"], "RETRY")
+                    self.assertFalse((self.root/"72"/"gateway.plan").exists())
+                    self.assertEqual(before, self.admin.data)
+                proof.side_effect = mandate.Held("SELFCHECK_AUDIT_MISSING")
+                denied = dict(req, run="74")
+                with self.assertRaisesRegex(mandate.Held, "AUDIT_MISSING"):
+                    self.phase(dict(denied, digest=mandate.intent(denied)))
+                self.assertFalse((self.root/"74"/"gateway.plan").exists())
+                proof.side_effect = None
+                for run in ("75", "76"):
+                    other = dict(req, run=run)
+                    candidate = self.phase(dict(other, digest=mandate.intent(other)))
+                    with self.assertRaisesRegex(mandate.Held, "PLAN_DRIFT" if run == "75" else "WRITE_FAILED_RESTORED"):
+                        if run == "75":
+                            proof.return_value = {"discoverySha256": "b"*64}
+                        else:
+                            self.admin.on_write = Mock(side_effect=[ValueError(), None])
+                        self.phase(dict(other, phase="apply", digest=candidate["digest"]))
+                    self.admin.on_write = Mock()
+                    proof.return_value = {"discoverySha256": "a"*64}
+                    self.assertEqual(before, self.admin.data)
+                    self.assertEqual(store.read(self.root/"gateway-head")["run"], "70")
                 opened = self.phase(req)
+                invoke_client(opened, self.root/"card", self.root/"out", "open-chatbot")
+                self.assertIn("Prova interna Semantic riuscita", (self.root/"card").read_text(encoding="utf-8"))
                 self.assertEqual(opened["stage"], "APERTO")
                 opening = dict(req, phase="apply", digest=opened["digest"])
                 del self.owners["mcp"]

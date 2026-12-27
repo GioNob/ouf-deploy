@@ -48,7 +48,8 @@ def initial(site, policy):
     probe = policy["search"]
     fields(probe, "kind intent iri")
     require(probe["kind"] in ("CLASS", "PROPERTY") and probe["iri"] in policy["terms"]
-            and re.fullmatch(r"[^\x00-\x1f]{1,256}", probe["intent"]), "Ricerca locale")
+            and probe["intent"] == probe["intent"].strip() and "://" not in probe["intent"]
+            and re.fullmatch(r"[^@\x00-\x1f\x7f-\x9f]{1,256}", probe["intent"]), "Ricerca locale")
     _, release = base(site["tenant"], policy["manifestSha256"])
     return dict(site, access=dict(site["access"], catalogHash=release["catalogHash"]),
                 semanticR3=dict(site["semanticR3"]))
@@ -135,7 +136,8 @@ def properties(site, ctx, directory, policy):
                      ontopia_mirror=dict(enabled=True, snapshot_directory=str(directory), manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
     workload = clients["mcp"]
-    return flatten(dict(providers=providers, row_model=row, column_meaning_enabled=True,
+    return flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
+                        providers=providers, row_model=row, column_meaning_enabled=True,
                         delegation=dict(key_file="/config/semanticReadKey", workload=workload),
                         discovery_delegation=dict(key_file="/config/semanticDiscoveryKey", workload=workload),
                         proposal_receipt=dict(key_file="/private/semantic-proposal", workload=workload,

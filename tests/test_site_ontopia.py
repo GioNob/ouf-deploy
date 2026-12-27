@@ -83,6 +83,10 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             ontopia.same_output(self.mirror, target)
 
+    def test_selfcheck_java_properties(self):
+        key = "ouf.semantic.discovery.selfcheck.intent"
+        self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
+
     def test_generation(self):
         self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", hashlib.sha256(
             b"".join(hashlib.sha256(script(i)).digest() for i in range(1, 39))).hexdigest()))
@@ -121,6 +125,8 @@ class Delivery(unittest.TestCase):
             self.assertIn("server.ssl.bundle=ingresso\n", properties)
             self.assertIn("ouf.authorization.registry-token-file=/tokens/semantic/policy\n", properties)
             self.assertNotIn("/private/policy", properties)
+            for key, value in dict(self.policy["search"], tenant=site["tenant"]).items():
+                self.assertIn(f"ouf.semantic.discovery.selfcheck.{key}={value}\n", properties)
             self.assertEqual("1"*64, batch["modules"]["semantic"]["semanticFrameSha256"])
             self.assertEqual(H(load(out/"catalogo.json")), load(out/"rilascio.json")["catalogHash"])
             raw = (out/"semantic.properties").read_text()

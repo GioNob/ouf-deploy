@@ -1,5 +1,7 @@
 """Reviewed release and return. The shared entrypoint holds the host lock throughout."""
 import copy
+import errno
+import socket
 import json
 import re
 import secrets
@@ -181,9 +183,9 @@ def uninstalled_services(root):
     return missing
 
 
-def worker_scope(root, cfg, head):
+def opening_proof(root, cfg, head):
     from module_operation import installed_worker
-    from semantic_database import generation_queue
+    from semantic_database import generation_queue, active_frame
     need(head and head["status"] == "APPLIED", "GATEWAY_AVVIO_REQUIRED")
     parent = read(root / head["run"] / "gateway.snapshot")
     need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and parent.get("stage") == "AVVIO" and "opening" not in parent
@@ -204,45 +206,29 @@ def worker_scope(root, cfg, head):
          and plan["sequence"] == archive["head"], "WORKER_PROOF_DRIFT")
     need("mcp" in cfg["modules"], "MCP_WORKER_PROOF_PENDING")
     queue = generation_queue(cfg, plan["semanticGeneration"])
-    if "catalogue" in cfg["d213Gateway"] or plan["profileSha256"] != digest(cfg):
-        base = copy.deepcopy(cfg)
-        mcp = base["modules"].pop("mcp")
-        pin = cfg["d213Gateway"].get("catalogue")
-        need(pin and plan["profileSha256"] == digest(base), "PARENT_MANDATE_DRIFT")
-        entries = [e for e in mcp["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
-        need(len(entries) == 1, "MCP_CATALOGUE_DRIFT")
-        live = entries[0]["value"]
-        entries[0]["value"] = pin["base"]
-        need(digest(mcp) == pin["template"], "MCP_PROFILE_DRIFT")
-        queue.catalogue(pin, live, plan["semanticGeneration"]["destination"]["databaseOid"])
-    scope = dict(semantic=tip, maintenance=installed_worker(root, cfg), gateway=head,
-                 profileSha256=digest(cfg), proofSince=result["proofSince"])
-    return stage, queue, scope
-
-
-def opening_proof(root, cfg, head):
-    stage, queue, scope = worker_scope(root, cfg, head)
-    need((stage / "worker-proof").is_file(), "MCP_WORKER_PROOF_PENDING")
-    proof = read(stage / "worker-proof")
-    need(isinstance(proof.get("run"), str) and re.fullmatch("[1-9][0-9]{0,19}", proof["run"])
-         and proof["run"] != stage.name, "WORKER_PROOF_DRIFT")
-    run = root / proof["run"]
-    approval = read(run / "proof.review")
-    req = approval["request"]
-    armed = read(run / "proof-since")
-    need(armed["scope"] == scope and armed["since"] >= scope["proofSince"]
-         and proof == dict(armed, run=run.name, requestId=proof["requestId"], state="SUCCEEDED")
-         and proof["requestId"] and read(run / "approvals") == ["proof"]
-         and req == dict(phase="proof", direction="forward", queue="empty", release="next", run=run.name,
-                         attempt="1", commit=cfg["commit"], digest=scope["semantic"]["archive"]),
-         "WORKER_PROOF_DRIFT")
-    queue.worker(armed["since"], expected=proof["requestId"])
-    return dict(semantic=scope["semantic"], discoverySha256=digest(proof), maintenance=scope["maintenance"])
+    base = copy.deepcopy(cfg)
+    mcp = base["modules"].pop("mcp")
+    pin = cfg["d213Gateway"].get("catalogue")
+    need(pin and plan["profileSha256"] == digest(base), "PARENT_MANDATE_DRIFT")
+    entries = [e for e in mcp["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
+    need(len(entries) == 1, "MCP_CATALOGUE_DRIFT")
+    live = entries[0]["value"]
+    entries[0]["value"] = pin["base"]
+    need(digest(mcp) == pin["template"], "MCP_PROFILE_DRIFT")
+    queue.catalogue(pin, live, plan["semanticGeneration"]["destination"]["databaseOid"])
+    pair = plan["semanticGeneration"]
+    frame = active_frame(queue, pair["destination"]["databaseOid"], quiescent=False)
+    need(frame["digest"] == pair["targetFrame"] == cfg["modules"]["semantic"]["semanticFrameSha256"],
+         "SEMANTIC_DISCOVERY_FRAME_DRIFT")
+    return dict(semantic=tip, maintenance=installed_worker(root, cfg), profileSha256=digest(cfg),
+                frame=frame, discoverySha256=queue.worker(pin, frame))
 
 
 def unavailable(exc):
     return (isinstance(exc, (TimeoutError, ConnectionError))
-            or isinstance(exc, AdminRequestError) and exc.status in (408, 429, 500, 502, 503, 504)
+            or isinstance(exc, socket.gaierror) and exc.errno == socket.EAI_AGAIN
+            or isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
+            or isinstance(exc, AdminRequestError) and (exc.status in (408, 429) or 500 <= exc.status < 600)
             or isinstance(exc, Held) and str(exc) in ("MCP_WORKER_PROOF_PENDING", "GATEWAY_UPSTREAM_UNRESOLVED"))
 
 
@@ -272,7 +258,7 @@ class GatewayRelease:
             self.diagnose(stage, row, ["$: unavailable"], **metadata)
             if isinstance(error, Held):
                 raise
-            if self.projection and isinstance(error, (TimeoutError, ConnectionError)):
+            if self.projection and unavailable(error):
                 raise
             self.error_location = diagnostic("GATEWAY_ADMIN_REQUEST", error)
             raise Held("GATEWAY_ADMIN_REQUEST") from None

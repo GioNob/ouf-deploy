@@ -1,4 +1,5 @@
 """PostgreSQL readback. The private subject directory maps every pending row to its tenant."""
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -100,28 +101,53 @@ class Queue:
              and live != pin["base"] and state not in ("BLOCKED", "EXHAUSTED"), "MCP_CATALOGUE_DRIFT")
         need(state == "ACKED", "MCP_WORKER_PROOF_PENDING")
 
-    def worker(self, since, *, expected=None):
-        need("proof" in self.cfg, "WORKER_PROOF_PROFILE_REQUIRED")
-        spec = self.cfg["proof"]
-        # Only hex enters SQL text. The private proof stays on stdin, including for Docker exec events.
-        binding = json.dumps(dict(spec, since=since), allow_nan=False).encode().hex()
-        sql = f"""
-        WITH input AS (SELECT convert_from(decode('{binding}', 'hex'), 'UTF8')::jsonb AS proof)
-        SELECT to_json(r.request_id) FROM ouf_sem.discovery_request r CROSS JOIN input
-        WHERE r.created_by_subject=(proof->>'subject') AND r.idempotency_key_hash=(proof->>'keyHash')
-          AND r.request_fingerprint=(proof->>'fingerprint')
-          AND extract(epoch from r.created_at) * 1000000 > (proof->>'since')::numeric
-          AND r.state='SUCCEEDED' AND r.worker_generation>0
-          AND EXISTS (SELECT 1 FROM ouf_sem.discovery_candidate c WHERE c.request_id=r.request_id
-              AND c.provider_id=(proof->>'provider') AND c.canonical_uri=(proof->>'uri')
-              AND octet_length(c.content_bytes)>0)
-        """
-        end = time.monotonic() + self.cfg["proofWaitSeconds"]
-        while time.monotonic() < end:
-            ids = self.query(sql)
-            if expected is not None:
-                need(ids == [expected], "WORKER_PROOF_DRIFT")
-            if len(ids) == 1:
-                return {"requestId": ids[0], "state": "SUCCEEDED"}
-            time.sleep(2)
-        need(False, "MCP_WORKER_PROOF_PENDING")
+    def worker(self, pin, frame):
+        # Jackson serializes these arrays as compact UTF-8 (DiscoveryJobService).
+        def fingerprint(values):
+            return hashlib.sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+        search = pin["search"]
+        args = [search["kind"], search["intent"], ["it", "en"]]
+        identity = fingerprint([frame["generation"], frame["digest"], pin["mirror"], *args[:2], search["iri"]])
+        spec = dict(search, tenant=pin["tenant"], identity=identity, frame=frame,
+                    legacy=fingerprint(args + [[]]), current=fingerprint(args))
+        binding = json.dumps(spec).encode().hex()
+        # Recheck the active frame in the same snapshot as the latest attempt.
+        rows = self.query(f"""
+        WITH input AS (SELECT convert_from(decode('{binding}', 'hex'), 'UTF8')::jsonb AS p),
+        latest AS (
+          SELECT request_id, created_by_subject, state, worker_generation, requested_artifact_type,
+                 intent, preferred_languages, request_fingerprint, idempotency_key_hash,
+                 p, provider_policy AS policy, provider_policy->'selfcheck' AS check_info
+          FROM ouf_sem.discovery_request r CROSS JOIN input
+          WHERE created_by_subject='ouf-discovery-selfcheck'
+            AND provider_policy->>'frameDigest'=p#>>'{{frame,digest}}'
+            AND provider_policy->'frameGeneration'=p#>'{{frame,generation}}'
+          ORDER BY (provider_policy->'selfcheck'->>'attempt')::bigint DESC LIMIT 1)
+        SELECT json_build_array(state, request_id, worker_generation, check_info->'attempt',
+          requested_artifact_type=p->>'kind' AND intent=p->>'intent' AND preferred_languages=ARRAY['it','en']
+          AND check_info->>'tenant'=p->>'tenant' AND check_info->>'digest'=p->>'identity'
+          AND NOT (policy ? 'discoveryContext') AND policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb
+          AND policy->'legacyProviderIds'='[]'::jsonb AND request_fingerprint=p->>'legacy'
+          AND policy->'requestFingerprint'=jsonb_build_object('version',2,'sha256',p->>'current')
+          AND idempotency_key_hash=encode(sha256(convert_to('selfcheck:v1:'||(p->>'identity')||':'||
+              (check_info->>'attempt'),'UTF8')),'hex'),
+          (SELECT min(c.content_hash) FROM ouf_sem.discovery_candidate c WHERE c.request_id=r.request_id
+            AND c.provider_id='ONTOPIA_MIRROR' AND c.artifact_type=p->>'kind' AND c.canonical_uri=p->>'iri'
+            AND octet_length(c.content_bytes)>0 AND c.content_hash=encode(sha256(c.content_bytes),'hex')),
+          EXISTS(SELECT FROM ouf_sem.audit_event e WHERE e.event_id=r.request_id
+            AND e.event_type='DISCOVERY_COMPLETED' AND e.resource_type='DISCOVERY_REQUEST'
+            AND e.resource_id=r.request_id::text AND e.subject_ref=r.created_by_subject))
+        FROM latest r WHERE EXISTS(SELECT FROM ouf_sem.discovery_frame f
+          WHERE f.state='ACTIVE' AND NOT f.urgent AND f.deadline IS NULL
+          AND f.configuration_digest=p#>>'{{frame,digest}}' AND f.generation=(p#>>'{{frame,generation}}')::bigint
+          AND (SELECT oid::text FROM pg_database WHERE datname=current_database())=p#>>'{{frame,oid}}')
+        """)
+        need(rows and rows[0][0] not in ("PENDING", "RUNNING"), "MCP_WORKER_PROOF_PENDING")
+        need(rows[0][0] == "SUCCEEDED", "SELFCHECK_REQUEST_FAILED")
+        state, request, worker, attempt, valid, rdf, audit = rows[0]
+        need(valid is True and request and type(attempt) is int and attempt > 0, "SELFCHECK_REQUEST_DRIFT")
+        need(type(worker) is int and worker > 0, "SELFCHECK_WORKER_INVALID")
+        need(rdf and re.fullmatch("[0-9a-f]{64}", rdf), "SELFCHECK_RDF_INVALID")
+        need(audit is True, "SELFCHECK_AUDIT_MISSING")
+        return digest([spec, rows[0]])

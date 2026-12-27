@@ -51,7 +51,7 @@ def plan(batch, state, routes=None, folder=None):
     steps = flow["steps"]
     modules = {s["step"]: s for s in steps}
     gateway = modules["Gateway AVVIO"]
-    worker, opening = steps[-3:-1]
+    opening = steps[-2]
     sem, = [s for s in steps if s["step"].startswith("Semantic R3")]
     rows = []
     def add(owner, change, commands, gate, receipt, back, resume, approval=None):
@@ -125,7 +125,7 @@ def plan(batch, state, routes=None, folder=None):
         "V55, frame, lease, sonda C e ingress verificati", "closed-forward e result",
         "Dopo firma usare direction=return con coppia successiva. "+isolate,
         "Verificare fase e claim. Difetto se occorre compensazione umana dopo guasto transitorio.",
-        "GitHub, piani apply, migrate e firma R3. Sonda worker al 18")
+        "GitHub, piani apply, migrate e firma R3. Verifica automatica al 18")
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
         [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
         "Due apply.result", isolate, retry, "GitHub apply, un planSha256 per modulo")
@@ -142,14 +142,14 @@ def plan(batch, state, routes=None, folder=None):
         [status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
     add("responsabile CSV", "Verificare worker, poi aprire chatbot e THS e provare la pratica privata fino a UDP",
-        [status, *([dispatch(worker)] if worker["inputs"] and "run" not in worker else []),
+        [status,
          *([dispatch(opening)] if opening["inputs"] else []),
          'python3 -B -m tools.site_profile.ontopia_check "$BATCH/d213.json" --semantic "$SEMANTIC_SERVICE" '
          '--udp "$UDP_SERVICE" --ingestion "$INGESTION_SERVICE" --source "$SOURCE" --bundle "$BUNDLE" --wait 60'],
-        "Worker SUCCEEDED, ACK e lotto visibile", "worker-proof e outcomeHash",
+        "Worker SUCCEEDED, ACK e lotto visibile", "gateway.plan.opening e outcomeHash",
         "Chiudere chatbot, conservare nuove scritture non visibili sul vecchio sistema",
         "Riaprire la stessa pratica. Difetto del banco se percorso interrotto richiede nuovo avvio.",
-        "GitHub review_proof separata sul digest closed-forward. Dopo proof-since, nuova richiesta chatbot riservata. Dopo SUCCEEDED, apertura Gateway e pratica THS /trusted-human/onboarding/ su configurationHash e lockVersion")
+        "GitHub, una conferma di apertura dopo la verifica interna di Semantic e pratica THS /trusted-human/onboarding/ su configurationHash e lockVersion")
     add("responsabile pubblicazione", "Controllare anteprima e decidere Internet",
         [status], "Pagina e formati pubblici senza campi esclusi", "commandId e stato ACTIVE",
         "Chiudere Internet, copie già scaricate non revocabili", "Rileggere stato e commandId prima di decidere.",
@@ -163,7 +163,7 @@ def plan(batch, state, routes=None, folder=None):
     known = count + auth["confirmations"] + 3 + len(iam_pins) if auth and iam else None
     blockers = []
     if "access" in batch:
-        blockers.append("Verificare accesso riservato in AVVIO, logout THS e collaudo di MCP e discovery prima della prova worker")
+        blockers.append("Verificare accesso riservato in AVVIO, logout THS e isolamento degli ingressi")
         if auth and "ontopia" in batch and (reason := catalogue_blocker(auth)):
             blockers.append(reason)
     upcoming = flow["next"]
@@ -180,7 +180,7 @@ def plan(batch, state, routes=None, folder=None):
     for row in rows:
         if row["number"] in (2,4,8,9,12,16,18,19,20):
             row["interactive"] = True
-    return dict(batchSha256=digest(batch), github=dict(before=count+len(MODULES)-1, after=count),
+    return dict(batchSha256=digest(batch), github=dict(before=count+len(MODULES), after=count),
                 blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
                 iamApprovals=len(iam_pins) if iam and auth else None,
                 technicalMinimum=known,
@@ -392,10 +392,6 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
             if sem:
                 job_times(rows, jobs, sem.name, 13)
                 mark(13, "C_PROBE_PASSED", load(sem/"result"))
-                if flow["steps"][-3]["done"]:
-                    worker = load(sem/"worker-proof")
-                    job_times(rows, jobs, worker["run"], 18)
-                    mark(18, "WORKER_ONLY", worker)
             if flow["steps"][4]["done"]:
                 gateway = load(state/"gateway-head")
                 opened = flow["steps"][-2]["done"]
