@@ -3,7 +3,7 @@ import argparse
 from ipaddress import IPv4Network
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import subprocess
 import tempfile
@@ -81,16 +81,21 @@ ROLLBACK;"""
     return value
 
 
-def proposal(p, rt):
+def validate_profile(p, path=Path):
     require(set(p) == {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
                        "memoryMiB", "sharedBuffersMiB", "maxConnections", "certFile", "keyFile"}
             and all(matches(r"[a-z][a-z0-9_.-]{1,62}", p[k]) for k in ("container", "volume", "network"))
             and matches(SHA, p["sourceCid"]) and str(IPv4Network(p["subnet"])) == p["subnet"]
             and all(type(p[k]) is int for k in ("memoryMiB", "sharedBuffersMiB", "maxConnections"))
             and 16 <= p["sharedBuffersMiB"] <= p["memoryMiB"] // 2 and 5 <= p["maxConnections"] <= 10000
-            and all(Path(p[k]).is_absolute() and ".." not in Path(p[k]).parts
+            and all(path(p[k]).is_absolute() and ".." not in path(p[k]).parts
                     for k in ("journal", "certFile", "keyFile"))
-            and p["dockerSocket"].startswith("/") and Path(p["journal"]).is_dir()
+            and p["dockerSocket"].startswith("/"), "INVALID_INSTANCE_PROFILE")
+
+
+def proposal(p, rt):
+    validate_profile(p)
+    require(Path(p["journal"]).is_dir()
             and all(Path(p[k]).is_file() for k in ("certFile", "keyFile")), "INVALID_INSTANCE_PROFILE")
     src = rt.inspect(p["sourceCid"])
     net = rt.api("GET", "/networks/" + p["network"])
@@ -99,18 +104,25 @@ def proposal(p, rt):
     require(net["Name"] == p["network"] and net["Driver"] == "bridge" and matches(SHA, net["Id"])
             and [c["Subnet"] for c in net["IPAM"]["Config"] if ":" not in c["Subnet"]] == [p["subnet"]],
             "NETWORK_CHANGED")
-    body = dict(p, operation="postgres-instance", image=src["Image"], networkId=net["Id"],
-                sourceSystem=system_id(p, src["Id"]), initSha256=digest(INIT),
+    return instance_plan(p, src["Image"], net["Id"], system_id(p, src["Id"]), journal_history)
+
+
+def instance_plan(p, image, network_id, source_system, history):
+    body = dict(p, operation="postgres-instance", image=image, networkId=network_id,
+                sourceSystem=source_system, initSha256=digest(INIT),
                 settings=["-c", "listen_addresses=*", "-c", "ssl=on", "-c", "ssl_cert_file=/run/server.crt",
                           "-c", "ssl_key_file=/run/server.key", "-c", "password_encryption=scram-sha-256",
                           "-c", f"shared_buffers={p['sharedBuffersMiB']}MB", "-c", f"max_connections={p['maxConnections']}"])
     # Docker volumes cannot be renamed. Keep the abandoned physical volume
     # and derive the next physical name from the committed abandonment.
     def next_stamp():
-        body["requestSha256"] = digest(request(body, Path("/journal"), {}))
+        body["requestSha256"] = digest(request(body, PurePosixPath("/journal"), {}))
         return digest(body)
 
-    for previous in journal_history(Path(p["journal"]), "instance-", "abandoned.json", next_stamp):
+    if history is None:
+        next_stamp()
+        return body
+    for previous in history(Path(p["journal"]), "instance-", "abandoned.json", next_stamp):
         body.update(volume=p["volume"] + "-" + previous, previousInstance=previous)
     return body
 

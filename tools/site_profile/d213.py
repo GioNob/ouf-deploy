@@ -1,0 +1,412 @@
+"""Distinta privata D-213. Nessuna risoluzione di credenziali o chiamata al runtime."""
+import argparse
+import hashlib
+import io
+import ipaddress
+import json
+from pathlib import Path, PurePosixPath
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+from tools.module_release import bootstrap, contract, flyway, frame, frame_spec, generation, instance, install_contract
+from tools.module_release.contract import digest, matches, SHA
+from tools.row_model_profiles import require, load, release
+from .generate import _package, _check_literals, _publish, _write, Invalid
+
+# Dockerfile, application.yml e contratti di avvio dei cinque publisher.
+MODULES = {
+    "onboarding": (10003, "ONB", "ouf_onboarding", "application.jar"),
+    "udp": (10004, "UDP", "ouf_udp", "app.jar"),
+    "ingestion": (10002, "ING", "ouf_ingestion", "app.jar"),
+    "semantic": (10001, "SEM", "ouf_sem", "application.jar"),
+    "mcp": (10005, None, "ouf_mcp", None),
+}
+STATE = {"udp": ["indice"], "ingestion": ["giornale", "autorita"]}
+SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy", "udp-policy", "ingestion-policy")
+PUBLIC = ("ca.pem", "postgres.crt", "truststore")
+SPRING = "/app/config/application.properties"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def inputs(site, folder):
+    errors = []
+
+    def need(obj, names, prefix="", owner="gestore del sito"):
+        for key in names:
+            if not isinstance(obj, dict) or obj.get(key) in (None, "", [], {}):
+                errors.append(f"valore {prefix}{key} — {owner}")
+
+    required = ("domain iamHost iamPort dockerSocket nsenter tenant audience realm client gatewayPort "
+                "root observer attempts postgres origin modules").split()
+    need(site, required)
+    need(site.get("postgres"), "container volume network subnet memoryMiB sharedBuffersMiB maxConnections".split(),
+         "postgres.", "DBA")
+    need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
+    require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
+                                              "approved", "returnProof"}, "Campi della distinta non ammessi")
+    for module in MODULES:
+        row = site.get("modules", {}).get(module, {})
+        common = "container ip port database role memoryMiB tmpMiB".split()
+        need(row, common, module + ".")
+        options = {"evidenceSha256", "schemaProofSha256"} if module == "mcp" else {"maxRamPercentage"}
+        require(row.keys() <= {"ci", *common} | options, module + " — opzione o configurazione non ammessa")
+        if module != "mcp":
+            need(row, ["maxRamPercentage"], module + ".")
+        else:
+            need(row, ["evidenceSha256", "schemaProofSha256"], module + ".", "CI e architetto PostgreSQL")
+        ci = row.get("ci", {})
+        names = (contract.MCP_CI_COORDINATES + ("transportSha256",) if module == "mcp"
+                 else contract.CI_COORDINATES + ("artifactPrefix",))
+        need(ci, names, module + ".ci.", "CI")
+        need(site.get("origin", {}).get("modules", {}).get(module, {}),
+             "database imageId historySha256 configSha256 container ip".split(), "origin." + module + ".", "gestore")
+        for key, pin, suffix in (("immagine", ci.get("zipSha256"), ".zip"),
+                                 ("SQL", row.get("evidenceSha256"), ".zip"),
+                                 ("schema", row.get("schemaProofSha256"), ".json")):
+            if pin and (not matches(SHA, pin) or (folder / (pin + suffix)).is_symlink()
+                        or not (folder / (pin + suffix)).is_file()):
+                errors.append(f"file {module} {key} o impronta errata — CI / architetto")
+    for name in PUBLIC:
+        if not (folder / name).is_file():
+            errors.append(f"file {name} — PKI")
+        need(site.get("files"), [name], "files.", "PKI")
+    for name in SECRETS:
+        if name not in site.get("secrets", []):
+            errors.append(f"segreto {name} — custode")
+    if errors:
+        raise ValueError("Manca " + "\nManca ".join(errors))
+    require(set(site["files"]) == set(PUBLIC) and set(site["postgres"]) == {
+        "container", "volume", "network", "subnet", "memoryMiB", "sharedBuffersMiB", "maxConnections"
+    }, "Campi dei file o di PostgreSQL non ammessi")
+    require(set(site["origin"]) == {"sourceCid", "sourceSystem", "image", "networkId", "volume", "paths", "modules"}
+            and all(set(m) == {"database", "imageId", "historySha256", "configSha256", "container", "ip"}
+                    for m in site["origin"]["modules"].values()), "Campi origine non ammessi")
+    require(set(site["modules"]) == set(MODULES) == set(site["origin"]["modules"]), "Moduli discordanti")
+    require(isinstance(site["secrets"], list) and sorted(site["secrets"]) == sorted(SECRETS),
+            "Attesi solo nomi dei segreti del custode")
+    for item in site["origin"]["modules"].values():
+        require(matches(contract.NAME, item["container"]) and matches(r"[a-z_][a-z0-9_]{0,62}", item["database"])
+                and str(ipaddress.IPv4Address(item["ip"])) == item["ip"], "Identità modulo precedente — gestore")
+    for name in PUBLIC:
+        path = folder / name
+        require(not path.is_symlink() and sha(path.read_bytes()) == site["files"][name], f"Impronta {name} — PKI")
+    # The receipt includes PostgreSQL settings such as password_encryption=scram-sha-256.
+    # Its entire content is compared with the regenerated instance plan below.
+    _check_literals({k: v for k, v in site.items() if k != "instanceReceipt"})
+    require(matches(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}", site["domain"])
+            and matches(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}", site["iamHost"])
+            and all(matches(contract.NAME, site[k]) for k in ("tenant", "audience", "client", "realm"))
+            and all(type(site[k]) is int and 0 < site[k] < 65536 for k in ("iamPort", "gatewayPort")),
+            "Dominio, ente, IAM o porta Gateway non validi — gestore")
+
+
+def java_rows(archive, jar, locations, manifest):
+    # Read only the application JAR from the verified docker-save, never unpack the filesystem.
+    archive.seek(0)
+    with tarfile.open(fileobj=archive, mode="r:gz") as image:
+        entry, = json.load(image.extractfile("manifest.json"))
+        for name in reversed(entry["Layers"]):
+            with image.extractfile(name) as stream, tarfile.open(fileobj=stream, mode="r|*") as layer:
+                for file in layer:
+                    path = file.name.removeprefix("./")
+                    require(path not in (".wh.app", "app/.wh." + jar, "app/.wh..wh..opq"), "JAR oscurato")
+                    if path != "app/" + jar:
+                        continue
+                    require(file.isfile() and 0 < file.size <= flyway.MAX_JAR_BYTES, "JAR non valido")
+                    scripts = {}
+                    rows = flyway.java_migrations(io.BytesIO(layer.extractfile(file).read()),
+                                                  locations=locations, scripts=scripts)
+                    require(rows, "Inventario Flyway vuoto")
+                    if manifest is not None:
+                        require(sorted(manifest, key=lambda x: x["name"]) ==
+                                [dict(name=k, sha256=sha(scripts[k])) for k in sorted(scripts)],
+                                "Inventario Semantic discordante")
+                    return rows
+    raise ValueError("JAR assente nell'immagine")
+
+
+def chatbot(row, facts, folder, staging):
+    ci = row["ci"]
+    require(ci["sourceBranch"] != contract.MCP_T2_SOURCE_BRANCH, "Serie MCP precedente")
+    rows = evidence_sql(row, facts, folder, staging)
+    proof = load(folder / (row["schemaProofSha256"] + ".json"))
+    require(digest(proof) == row["schemaProofSha256"] and matches(SHA, proof["targetSchemaSha256"]),
+            "Impronta prova schema MCP — architetto")
+    require(proof == schema_proof(row, rows, proof["targetSchemaSha256"]), "Prova schema, run o SQL MCP discordanti")
+    return rows, proof["targetSchemaSha256"]
+
+
+def schema_proof(row, rows, target):
+    ci = row["ci"]
+    return dict(runId=ci["runId"], runAttempt=ci["runAttempt"], imageId=ci["imageId"],
+                evidenceSha256=row["evidenceSha256"], historySha256=digest(rows), targetSchemaSha256=target)
+
+
+def evidence_sql(row, facts, folder, staging):
+    pin = row["evidenceSha256"]
+    require(matches(SHA, pin), "Impronta evidence MCP")
+    sql = staging / "sql"
+    sql.mkdir(mode=0o700)
+    with (folder / (pin + ".zip")).open("rb") as stream:
+        require(contract.checksum(stream) == pin, "Impronta evidence MCP")
+        with zipfile.ZipFile(stream) as evidence:
+            require(sha(evidence.read("internal/manifest/capabilities.json")) == facts["capabilitiesSha256"],
+                    "Manifest MCP discordante")
+            prefix = "internal/adapter/postgres/migrations/"
+            for member in evidence.infolist():
+                if member.filename.startswith(prefix) and member.filename.endswith(".sql"):
+                    name = member.filename[len(prefix):]
+                    require(matches(r"[0-9]{3}_[A-Za-z0-9_.-]+\.sql", name)
+                            and member.file_size <= 16 << 20 and not (sql / name).exists(), "SQL MCP non valido")
+                    (sql / name).write_bytes(evidence.read(member))
+    rows = [dict(version=i, checksum=sha(file.read_bytes().replace(b"\r\n", b"\n")))
+            for i, file in enumerate(sorted(sql.glob("*.sql")), 1)]
+    bootstrap.mcp_scripts(dict(sqlDirectory=str(sql.resolve()), migrations=rows))
+    return rows
+
+def application(site, module, row, staging, binds):
+    root = site["root"]
+    port = "" if site["iamPort"] == 443 else ":" + str(site["iamPort"])
+    issuer = f"https://{site['iamHost']}{port}/realms/{site['realm']}"
+    base = f"https://{site['domain']}:{site['gatewayPort']}/internal/capabilities/v1/"
+    policy = base + "authorization/policy-bundle/active"
+
+    def mount(name, target, pin=None):
+        bind = dict(source=f"{root}/{name}", target=target, mode="ro")
+        if pin:
+            bind["sha256"] = pin
+        binds.append(bind)
+        return target
+
+    ca = site["files"]["ca.pem"]
+    if module == "mcp":
+        require(row["port"] == 8080, "MCP server richiede porta 8080")
+        return dict(SSL_CERT_FILE=mount("ca.pem", "/trust/ca.pem", ca),
+                    MCP_GATEWAY_ENDPOINT=base + "execute", MCP_GATEWAY_RECOVERY_ENDPOINT=base + "recovery",
+                    MCP_AUTHORIZATION_BUNDLE_ENDPOINT=policy, MCP_OIDC_CLIENT_ID=site["client"],
+                    MCP_OIDC_TOKEN_ENDPOINT=issuer + "/protocol/openid-connect/token",
+                    MCP_OIDC_CLIENT_SECRET_FILE=mount("mcp-client", "/private/client"),
+                    MCP_FINGERPRINT_KEY_FILE=mount("mcp-fingerprint", "/private/fingerprint"),
+                    OUF_ANALYSIS_RUN_ENABLED="false")
+
+    # PgJDBC verify-full uses user.home/.postgresql/root.crt. No DB setting in the file.
+    home = "onboarding" if module == "onboarding" else "ouf"
+    mount("ca.pem", f"/home/{home}/.postgresql/root.crt", ca)
+    mount("truststore", "/trust/cacerts", site["files"]["truststore"])
+    iam = "ouf.iam" if module in ("semantic", "onboarding") else f"ouf.{module}.iam"
+    props = {"server.port": row["port"], iam + ".enabled": "true", iam + ".issuer": issuer,
+             iam + ".audience": site["audience"]}
+    if module == "onboarding":
+        props["ouf.runtime-publications.tenant-id"] = site["tenant"]
+    else:
+        props["ouf.authorization.registry-url"] = policy
+        props["ouf.authorization.registry-token-file"] = mount(module + "-policy", "/private/policy")
+    env = {}
+    if module == "udp":
+        props["ouf.udp.codelist-index-directory"] = "/stato/indice"
+        env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
+    if module == "ingestion":
+        props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
+        props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
+        props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"
+    raw = "".join(f"{key}={value}\n" for key, value in sorted(props.items())).encode("ascii")
+    name = module + ".properties"
+    (staging / name).write_bytes(raw)
+    mount(name, SPRING, sha(raw))
+    return env
+
+
+def module_profile(site, module, plan, db, folder, staging):
+    row, root = site["modules"][module], site["root"]
+    peer = site.get("instanceReceipt")
+    ci = row["ci"]
+    uid, prefix, schema, jar = MODULES[module]
+    user = f"{uid}:{uid}"
+    java = jar is not None
+    if java:
+        require(ci["manifestSchema"] == f"ouf.{module}-tested-image.v1", "Schema publisher discordante")
+    else:
+        require(ci["publisherFormat"] == "acquisition-mcp", "Publisher MCP discordante")
+    _package(dict(module=module, ci=ci), module)
+    binds = [dict(source=f"{root}/stato/{path}", target="/stato/" + path, mode="rw")
+             for path in STATE.get(module, [])]
+    env = application(site, module, row, staging, binds)
+    ready = dict(port=row["port"], attempts=site["attempts"], functionsPath=None,
+                 path="/health/ready", acceptStatus=[204])
+    memory = dict(limitBytes=row["memoryMiB"] << 20)
+    command = ["/usr/local/bin/ouf-mcp", "server"]
+    binding = dict(database=db["database"], postgresCid=peer and peer["postgresCid"], socket="/var/run/postgresql")
+    host = site["postgres"]["container"]
+    defaults = {}
+    with tempfile.TemporaryFile() as archive:
+        facts = contract.package(dict(ci=ci, inbox=str(folder)), archive, image_defaults=defaults,
+                                 migrations_field="flywayMigrations" if module == "semantic" else None)
+        require(defaults.get("User") == user and defaults.get("WorkingDir") == "/app",
+                "UID:GID o WORKDIR discordante")
+        if java:
+            ready.update(path="/actuator/health/readiness", acceptStatus=[200], jsonStatus="UP")
+            if module == "onboarding":
+                ready["functionsPath"] = "/actuator/health/functions"
+            memory["maxRamPercentage"] = row["maxRamPercentage"]
+            command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
+            key = "OUF_" + prefix + "_DB_"
+            binding.update(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
+                           effectiveDatasource="profile-env")
+            if module == "udp":
+                binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
+            rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"), facts.get("migrations"))
+            binding["expectedTail"] = [dict(version=r["version"], checksum=r["checksum"]) for r in rows]
+            migration = dict(mode="spring-flyway", rollbackCompatible=False, flyway=binding)
+            db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
+                      key+"USER": db["role"]}
+        else:
+            rows, target = chatbot(row, facts, folder, staging)
+            binding.update(urlEnv="MCP_DATABASE_URL", version=0)
+            migration = dict(mode="dedicated", rollbackCompatible=False, database=binding,
+                             command=[command[0], "migrate"], migrations=rows,
+                             targetSchemaSha256=target, sqlDirectory=root + "/sql")
+            db_env = dict(MCP_DATABASE_URL=f"postgresql://{db['role']}@{host}/{db['database']}?sslmode=verify-full")
+    proposal = peer and bootstrap.proposal(db, peer)
+    gen = dict(mode="new", database=db["database"], role=db["role"], observer=site["observer"],
+               bootstrapSha256=peer and digest(proposal), environment=db_env, previousWritablePaths=site["origin"]["paths"])
+    install = dict(user=user, failedName=row["container"] + "-failed", readonlyRootfs=True,
+                   bindRoots=[root], binds=binds, env=[dict(name=k, value=v) for k, v in env.items()],
+                   tmpfs=[dict(target="/tmp", options=f"rw,nosuid,nodev,noexec,size={row['tmpMiB']}m,mode=1777")])
+    p = dict(schema=install_contract.SCHEMA, module=module, container=row["container"], ci=ci, install=install,
+             journal=db["journal"], inbox=root + "/inbox", dockerSocket=plan["dockerSocket"], nsenter=site["nsenter"],
+             fingerprintKeyFile=root + "/fingerprint", gate=dict(command=command), generation=gen,
+             networks={plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])},
+             readiness=ready, migration=migration, resilience=dict(restart=True, memory=memory))
+    admit(p, defaults, plan["networkId"])
+    facts.pop("migrations", None)
+    return p, rows, facts
+
+
+def admit(p, defaults, network_id):
+    if p["generation"]["bootstrapSha256"] is None:
+        # As in install_contract.validate, placeholders exist only in the grammar check.
+        key = "database" if p["module"] == "mcp" else "flyway"
+        migration = p["migration"]
+        p = dict(p, generation=dict(p["generation"], bootstrapSha256="0"*64),
+                 migration={**migration, key: dict(migration[key], postgresCid="0"*64)})
+    install_contract.validate(p)
+    live = {k: dict(NetworkID=network_id, ips=[], aliases=[]) for k in p["networks"]}
+    facts = dict(imageId=p["ci"]["imageId"], Config=defaults, networks=live)
+    request = frame_spec.create_request(p, facts, digest(p))
+    # Same merge and selectors as plan_binding. Never read a bootstrap password.
+    projected = generation.project_environment(p, "offline")
+    request["Env"].extend(k + "=" + v for k, v in projected.items())
+    frame.merge_image(request, defaults)
+    generation.check_application_config(p, request, projected)
+    if "flyway" in p["migration"]:
+        flyway.datasource(dict(p["migration"]["flyway"], generationPeer=True), request, predecessor=False)
+
+
+def build(site, folder, staging):
+    inputs(site, folder)
+    root, old = site["root"], site["origin"]
+    for path in (root, site["dockerSocket"], site["nsenter"]):
+        frame_spec.path(path)
+    require(matches(SHA, old["networkId"]) and matches(contract.IMAGE, old["image"])
+            and matches(r"[1-9][0-9]*", old["sourceSystem"]), "Identità origine — gestore")
+    require(matches(r"[a-z_][a-z0-9_]{0,62}", site["observer"]) and site["observer"] != "postgres"
+            and not site["observer"].startswith("pg_"), "Osservatore dedicato richiesto — DBA")
+    require(matches(contract.NAME, old["volume"]), "Nome volume precedente — gestore")
+    require(isinstance(old["paths"], list) and all(isinstance(v, str) for v in old["paths"]),
+            "Percorsi della versione precedente richiesti — gestore")
+    pg = dict(site["postgres"], journal=root + "/journal", dockerSocket=site["dockerSocket"],
+              sourceCid=old["sourceCid"], certFile=root + "/postgres.crt", keyFile=root + "/postgres.key")
+    instance.validate_profile(pg, PurePosixPath)
+    subnet = ipaddress.IPv4Network(pg["subnet"])
+    plan = instance.instance_plan(pg, old["image"], old["networkId"], old["sourceSystem"], None)
+    observed = site.get("instanceReceipt")
+    receipts = site.get("bootstrapReceipts", {})
+    if any(v.get("status") == "RETRY" for v in [observed or {}, *receipts.values()]):
+        raise TimeoutError
+    require(observed is None or {"postgresCid", "system"} <= observed.keys(), "Ricevuta istanza incompleta — DBA")
+    profiles, databases, inventories = {}, {}, {}
+    for module in MODULES:
+        row = site["modules"][module]
+        ip = ipaddress.IPv4Address(row["ip"])
+        require(ip in subnet and ip not in (subnet.network_address, subnet.broadcast_address),
+                module + " — indirizzo fuori rete")
+        require(all(type(row[k]) is int and row[k] > 0 for k in ("memoryMiB", "port", "tmpMiB"))
+                and row["tmpMiB"] <= row["memoryMiB"] and type(site["attempts"]) is int,
+                module + " — porte o limiti non validi")
+        db = dict(module=module, database=row["database"], role=row["role"], source=None,
+                  journal=pg["journal"], instanceSha256=digest(plan), ip=row["ip"])
+        require(not db["role"].startswith("pg_"), module + " — ruolo riservato")
+        bootstrap.validate_profile(db, PurePosixPath)
+        databases[module] = db
+        try:
+            p, rows, facts = module_profile(site, module, plan, db, folder, staging)
+        except Invalid as exc:
+            raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
+        except contract.Held as exc:
+            raise ValueError(f"{module} — scheda o artefatto CI rifiutato ({exc})") from None
+        profiles[module] = p
+        initial, final = generation.extension_inventory(module)
+        inventories[module] = dict(initial=initial, final=final, history=rows, artifact=facts, profileSha256=digest(p))
+    release.separate(site, plan, observed, databases, profiles, inventories, receipts)
+    status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
+    return dict(strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
+                instanceReceipt=observed, receipts=receipts, databases=databases, modules=profiles,
+                inventories=inventories)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
+    parser.add_argument("distinta", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        site = load(args.distinta)
+        with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+            staging = Path(tmp)
+            batch = build(site, args.distinta.parent, staging)
+            if "returnProof" in site or "approved" in site:
+                release.separate_return(batch, site["approved"], site["returnProof"])
+            _write(staging / "d213.json", batch)
+            _write(staging / "instance.json", batch["instance"])
+            for module in MODULES:
+                _write(staging / (module + ".json"), batch["modules"][module])
+                _write(staging / ("bootstrap-" + module + ".json"), batch["databases"][module])
+            _publish(staging, args.output)
+        print("D-213 — controllo offline superato. 5 banche, 5 schede,", end=" ")
+        print(sum(len(v["history"]) for v in batch["inventories"].values()), "migrazioni.")
+        if batch["status"] == "DRAFT":
+            print("Bozze non installabili. Attesa ricevuta istanza dal DBA.")
+        pending = sorted(batch["modules"].keys() - batch["receipts"].keys())
+        if pending:
+            print("Attesa ricevute bootstrap dal DBA per", ", ".join(pending))
+        print("Il custode ha dichiarato i nomi dei segreti", ", ".join(SECRETS))
+        if "returnProof" in site:
+            print("Confronto delle ricevute e del ritorno superato.")
+        return 0
+    except FileNotFoundError:
+        message = "Manca file della distinta o cartella di uscita — gestore"
+    except (TimeoutError, generation.Retry):
+        print("Attesa della verifica. Riprendere con le stesse approvazioni.", file=sys.stderr)
+        return 75
+    except OSError:
+        print("Attesa I/O. Ripetere lo stesso comando.", file=sys.stderr)
+        return 75
+    except Invalid as exc:
+        message = "Distinta o destinazione non valida — gestore (" + exc.code + ")"
+    except contract.Held as exc:
+        message = f"Contratto di installazione rifiutato — gestore ({exc})"
+    except ValueError as exc:
+        message = str(exc) if type(exc) is ValueError else "Formato non valido — gestore"
+    except (KeyError, TypeError, AttributeError, IndexError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, EOFError):
+        message = "Distinta, ricevute o archivi non validi — gestore e CI"
+    print(message, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

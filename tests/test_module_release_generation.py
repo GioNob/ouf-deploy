@@ -176,6 +176,7 @@ class Generation(unittest.TestCase):
             self.assertEqual(result["reason"], "ADMIN_PREPARATION_CHANGED", result)
 
     def test_interrupted_extensions_resume_once(self):
+        from tools.module_release import generation
         with generations() as (p, rt, facts, target, _):
             stamp = self.plan(p, rt)
             migration = operation.apply(p, stamp, rt)["migrationSha256"]
@@ -187,7 +188,8 @@ class Generation(unittest.TestCase):
                     pending.append(target.pop())
                     facts["extensions"] = {"postgis": "public"}
             rt.signal = partial
-            result = operation.migrate(p, stamp, migration, rt)
+            with patch.object(generation, "available", return_value=None):
+                result = operation.migrate(p, stamp, migration, rt)
             self.assertEqual(result["status"], "RETRY", result)
             facts["extensions"]["pgcrypto"] = "ouf_udp"
             target.extend(pending)
@@ -335,23 +337,26 @@ class Generation(unittest.TestCase):
             self.assertEqual(len(target), 2)
             self.assertEqual(rt.events.count("spring-flyway"), 1)
 
-    def test_divergent_partial_history_rolls_back(self):
-        with generations() as (p, rt, facts, target, history):
-            stamp = self.plan(p, rt)
-            stage = operation.apply(p, stamp, rt)
-            deliver = rt.signal
+    def test_partial_history_of_available_application_rolls_back(self):
+        for divergent in (False, True):
+            with self.subTest(divergent=divergent), generations() as (p, rt, facts, target, history):
+                stamp = self.plan(p, rt)
+                stage = operation.apply(p, stamp, rt)
+                deliver = rt.signal
 
-            def partial(cid):
-                deliver(cid)
-                if cid == NEW:
-                    target.pop()
-                    target[0] = dict(target[0], checksum=-1)
+                def partial(cid):
+                    deliver(cid)
+                    if cid == NEW:
+                        target.pop()
+                        if divergent:
+                            target[0] = dict(target[0], checksum=-1)
 
-            rt.signal = partial
-            result = operation.migrate(p, stamp, stage["migrationSha256"], rt)
-            self.assertEqual(result["rollback"], "ROLLED_BACK", result)
-            self.assertEqual(len(target), 1)
-            self.assertTrue(rt.docs[OLD]["State"]["Running"])
+                rt.signal = partial
+                result = operation.migrate(p, stamp, stage["migrationSha256"], rt)
+                self.assertEqual(result["rollback"], "ROLLED_BACK", result)
+                self.assertEqual(result["reason"], "FLYWAY_HISTORY_UNPROVEN", result)
+                self.assertEqual(len(target), 1)
+                self.assertTrue(rt.docs[OLD]["State"]["Running"])
 
     def test_changed_destination_before_migration(self):
         with generations() as (p, rt, facts, *_):

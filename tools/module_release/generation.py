@@ -11,8 +11,13 @@ from .frame import merge_image, snapshot
 
 def environment(p, inherited=()):
     g = p["generation"]
-    env = g["environment"].copy()
     secret = instance.password(Path(p["journal"]) / ("bootstrap-" + g["bootstrapSha256"]))
+    return project_environment(p, secret, inherited)
+
+
+def project_environment(p, secret, inherited=()):
+    g = p["generation"]
+    env = g["environment"].copy()
     db = p["migration"].get("flyway") or p["migration"]["database"]
     key = db["urlEnv"]
     if "sslmode=verify-full" not in env[key].split("?", 1)[-1].split("&"):
@@ -123,6 +128,10 @@ def approved_target(p, source):
 
 def application_config(p, config, old=None):
     env = environment(p, old["Config"]["Env"] if old else ())
+    check_application_config(p, config, env, old)
+
+
+def check_application_config(p, config, env, old=None):
     entries = [item.partition("=") for item in config["Env"]]
     values = {key: value for key, _, value in entries}
     require(len(entries) == len(values) and env.items() <= values.items(), "INVALID_GENERATION_ENV")
@@ -156,10 +165,15 @@ def target_binding(p, receipt):
                 generationPeer=True)
 
 
-def check_extensions(module, actual, *, empty, final):
+def extension_inventory(module):
     initial = {"postgis": "public"} if module == "udp" else {}
     expected = {"udp": {**initial, "pgcrypto": "ouf_udp"},
                 "semantic": {"pg_trgm": "public", "pgcrypto": "public"}}.get(module, initial)
+    return initial, expected
+
+
+def check_extensions(module, actual, *, empty, final):
+    initial, expected = extension_inventory(module)
     require(isinstance(actual, dict) and initial.items() <= actual.items() <= expected.items()
             and (not empty or actual == initial), "ADMIN_PREPARATION_CHANGED")
     require(not final or actual == expected, "ADMIN_PREPARATION_CHANGED")
@@ -362,14 +376,25 @@ def send_signal(root, name, claim, send, *args):
         op.record(root, name + "-sent.json", claim)
 
 
+def verify_ready(p, rt, old, candidate, plan, proof):
+    try:
+        return verify_final(p, rt, old, candidate, plan, proof)
+    except Retry as exc:
+        # Flyway finishes before the application becomes available. A short
+        # history is pending only until then, afterwards it is unproven.
+        if str(exc) in ("MIGRATION_NOT_STARTED", "MIGRATION_HISTORY_PENDING"):
+            raise op.Held("FLYWAY_HISTORY_UNPROVEN") from None
+        raise
+
+
 def migration_outcome(p, rt, old, checked, plan, proof):
     for attempt in range(p["readiness"]["attempts"]):
         try:
-            return verify_final(p, rt, old, checked(), plan, proof)
+            return verify_ready(p, rt, old, checked(), plan, proof)
         except op.Held as exc:
             # An exec may still be committing. A stable mismatch at the
             # deadline permits isolation, never replay or serving.
-            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN", "MIGRATION_HISTORY_PENDING")
+            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN")
                     or attempt + 1 == p["readiness"]["attempts"]):
                 raise
             rt.pause()
@@ -487,7 +512,7 @@ def confirm_ready(p, rt, root, plan, old, stage, receipt):
     candidate = rt.inspect(stage["cid"])
     require(snapshot(candidate) == stage["generation"], "MIGRATION_GENERATION_CHANGED")
     confirm_available(p, rt, lambda: candidate)
-    verify_final(p, rt, old, candidate, plan, stage["migration"])
+    verify_ready(p, rt, old, candidate, plan, stage["migration"])
     if "receiptSigning" in p and (root / "receipt.ed25519").exists():
         import module_receipt
         module_receipt.attest(p["receiptSigning"], root)

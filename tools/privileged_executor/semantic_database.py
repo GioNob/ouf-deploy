@@ -383,7 +383,7 @@ def verify_generation(cfg, queue, plan, *, candidate=None, proof=None, deadline=
     if proof is None:
         generation.verify_empty(p, rt, old, binding, candidate, probe=True)
         return
-    generation.verify_final(p, rt, old, candidate, binding, proof)
+    generation.verify_ready(p, rt, old, candidate, binding, proof)
     target = pair["destination"]
     current = generation_queue(cfg, pair)
     observed = active_frame(current, target["databaseOid"], deadline=deadline)
