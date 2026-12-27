@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_module_release_generation import generations, OLD, NEW, instance_profile
+from test_module_release_generation import boundaries, interruption, generations, OLD, NEW, instance_profile
 from tools.module_release import bootstrap as b, operation, recovery, docker
 
 
@@ -33,6 +33,46 @@ class Isolation(unittest.TestCase):
         else:
             self.facts.update(open=True)
 
+    def test_all_bootstrap_boundaries(self):
+        for event, when in boundaries(("role", "database", "open", "admin")):
+            with self.subTest(event=event, when=when), tempfile.TemporaryDirectory() as journal:
+                p = dict(self.p, journal=journal, instanceSha256=instance_profile(journal)[0])
+                facts = self.facts.copy()
+                calls = []
+                def effect(step):
+                    calls.append(step)
+                    facts.update({"role": dict(roleOid="71", safe=True),
+                                  "database": dict(databaseOid="43", owner="71"),
+                                  "open": dict(open=True, enabled=True, pristine=False),
+                                  "admin": dict(login=True)}[step])
+                cut = True
+                def dispatch(step):
+                    if cut and step == event:
+                        interruption(effect, when)(step)
+                    effect(step)
+                def sql(query):
+                    if query == b.CATALOG:
+                        return facts.copy()
+                    dispatch({b.ROLE: "role", b.DATABASE: "database", b.OPEN: "open"}[query])
+                stamp = b.plan(p, sql)["planSha256"]
+                with patch.object(b, "prepare_database", side_effect=lambda *a: dispatch("admin")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        b.apply(p, stamp, sql)
+                    cut = False
+                    final = b.apply(p, stamp, sql)
+                    self.assertEqual(final["status"], "CREATED", final)
+                    self.assertEqual(b.apply(p, stamp, sql), final)
+                self.assertEqual(calls, ["role", "database", "open", "admin"])
+
+    def test_unproven_database(self):
+        stamp = b.plan(self.p, self.sql)["planSha256"]
+        with self.assertRaises(KeyboardInterrupt):
+            b.apply(self.p, stamp, self.sql)
+        for changes in (dict(pristine=False), dict(login=True), dict(safe=False), dict(owner="72"), dict(enabled=True)):
+            with self.subTest(changes=changes), patch.dict(self.facts, changes):
+                self.assertEqual(b.apply(self.p, stamp, self.sql)["status"], "HELD")
+                self.assertNotIn(b.OPEN, self.events)
+
     def test_same_instance(self):
         self.facts["system"] = "123"
         self.assertEqual(b.plan(self.p, self.sql).get("reason"), "SAME_POSTGRES_INSTANCE")
@@ -41,6 +81,8 @@ class Isolation(unittest.TestCase):
         stamp = b.plan(self.p, self.sql)["planSha256"]
         with self.assertRaises(KeyboardInterrupt):
             b.apply(self.p, stamp, self.sql)
+        # A recorded OID is immutable even if a replacement looks pristine.
+        b.confirm(Path(self.p["journal"]) / ("bootstrap-" + stamp), "database.json", {"databaseOid": "43"})
         self.facts["databaseOid"] = "51"
         self.assertEqual(b.apply(self.p, stamp, self.sql)["status"], "HELD")
         self.assertNotIn(b.OPEN, self.events)
@@ -82,12 +124,12 @@ class Isolation(unittest.TestCase):
             proc = start.return_value.__enter__.return_value
             proc.stdout.readline.side_effect = [
                 b"t\n", end, row(), end, end, row(roleOid="71", safe=True), end,
-                end, row(databaseOid="43", owner="71"), end, end, row(open=True), end]
+                end, row(databaseOid="43", owner="71"), end, end, row(open=True, enabled=True), end, row(login=True), end]
             result = b.apply(self.p, stamp)
             self.assertEqual(result["status"], "CREATED", result)
             start.assert_called_once()
             queries = [call.args[0].decode().split("\n\\echo")[0] for call in proc.stdin.write.call_args_list]
-            self.assertEqual(queries[1:], [b.CATALOG, b.ROLE, b.CATALOG, b.DATABASE, b.CATALOG, b.OPEN, b.CATALOG])
+            self.assertEqual(queries[1:], [b.CATALOG, b.ROLE, b.CATALOG, b.DATABASE, b.CATALOG, b.OPEN, b.CATALOG, b.CATALOG])
 
     def test_decoy(self):
         with generations() as (p, rt, *_):
@@ -133,6 +175,8 @@ class Isolation(unittest.TestCase):
                        return_value={"databaseOid": "42"}) as probe:
                 result = operation.apply(p, stamp, rt)
             self.assertNotEqual(result["status"], "GATED")
+            self.assertEqual(result.get("rollback"), "ROLLED_BACK", result)
+            self.assertFalse(operation.reviewed.lock_path(p).exists())
             probe.assert_called_once()
             self.assertNotIn("spring-flyway", rt.events)
 

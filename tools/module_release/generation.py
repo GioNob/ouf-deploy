@@ -1,4 +1,5 @@
 """New database on a dedicated PostgreSQL instance. Caller owns the installation lock."""
+import json
 from pathlib import Path
 import subprocess
 from urllib.parse import unquote, urlsplit
@@ -8,7 +9,7 @@ from .contract import SHA, digest, matches, require
 from .frame import merge_image, snapshot
 
 
-def environment(p):
+def environment(p, inherited=()):
     g = p["generation"]
     env = g["environment"].copy()
     secret = instance.password(Path(p["journal"]) / ("bootstrap-" + g["bootstrapSha256"]))
@@ -18,6 +19,11 @@ def environment(p):
         env[key] += ("&" if "?" in env[key] else "?") + "sslmode=verify-full"
     if "flyway" in p["migration"]:
         env[db["passwordEnv"]] = secret
+        raw = dict(item.split("=", 1) for item in inherited if "=" in item).get("SPRING_APPLICATION_JSON", "{}")
+        obj, _ = flyway.check_application_json(raw, db)
+        require(isinstance(obj.setdefault("spring", {}), dict), "COMPETING_DATABASE_CONFIG")
+        obj["spring"].update(flyway.spring_properties(db, env))
+        env["SPRING_APPLICATION_JSON"] = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
     else:
         url = urlsplit(env[key])
         require(url.username == g["role"] and url.password is None and url.netloc.count("@") == 1,
@@ -27,10 +33,14 @@ def environment(p):
 
 
 def project(p, old):
-    env = environment(p)
     values = old["Config"]["Env"]
+    env = environment(p, values)
     names = [e.partition("=")[0] for e in values]
-    require(len(names) == len(set(names)) and env.keys() <= set(names), "INVALID_GENERATION_ENV")
+    require(len(names) == len(set(names)) and env.keys() - {"SPRING_APPLICATION_JSON"} <= set(names),
+            "INVALID_GENERATION_ENV")
+    if "SPRING_APPLICATION_JSON" in env and "SPRING_APPLICATION_JSON" not in names:
+        values = [*values, "SPRING_APPLICATION_JSON="]
+        names.append("SPRING_APPLICATION_JSON")
     updated = [name + "=" + env[name] if name in env else value for name, value in zip(names, values)]
     return dict(old, Config=dict(old["Config"], Env=updated))
 
@@ -100,7 +110,7 @@ def approved_target(p, source):
 
 
 def application_config(p, config, old=None):
-    env = environment(p)
+    env = environment(p, old["Config"]["Env"] if old else ())
     entries = [item.partition("=") for item in config["Env"]]
     values = {key: value for key, _, value in entries}
     require(len(entries) == len(values) and env.items() <= values.items(), "INVALID_GENERATION_ENV")
@@ -121,9 +131,10 @@ def application_config(p, config, old=None):
     else:
         db = p["migration"]["flyway"]
         prefix = db["urlEnv"][:-3]
-        require(not any(k not in env and (k.startswith(prefix) or
-                    flyway.canonical_property(k).startswith(("springdatasource", "springconfig", "springprofiles")))
-                    for k in values), "COMPETING_DATABASE_CONFIG")
+        protected = ("springdatasource", "springconfig", "springprofiles", "springmain",
+                     "springapplicationjson", "springautoconfigure", "springjndi")
+        require(not any(k not in env and (k.startswith(prefix) or flyway.canonical_property(k).startswith(protected))
+                        for k in values), "COMPETING_DATABASE_CONFIG")
 
 
 def target_binding(p, receipt):
@@ -346,6 +357,86 @@ def confirm_ready(p, rt, root, plan, old, stage, receipt):
     return receipt
 
 
+def forward(p, rt, root, plan, phase, previous, observed):
+    result = dict(operation="module-release", status="HELD", planSha256=root.name, predecessorCid=plan["oldCid"])
+    if "configDeltaSha256" in plan:
+        result.update(reviewed.dossier.receipt(plan))
+    if phase == "PREPARING":
+        # No stop intent yet. Recheck the entire live plan, including custody.
+        current, old = observed or op.observe(p, rt, previous)
+        require(current == plan, "PLAN_CHANGED")
+        root.mkdir(mode=0o700, exist_ok=True)
+        op.sync_dir(root.parent)
+        op.execute(p, rt, plan, old, root, result, True)
+    else:
+        old = op.load_predecessor(p, rt, root)
+        require(old["Id"] == plan["oldCid"] and snapshot(old) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
+        apply_candidate(p, rt, plan, old, root, result)
+    reviewed.publish_result(rt, root, result)
+    if result.get("rollback") == "ROLLED_BACK":
+        reviewed.unlock(reviewed.lock_path(p), root.name)
+    return result
+
+
+def apply_candidate(p, rt, plan, old, root, result):
+    image = p["ci"]["imageId"]
+    defaults = rt.image_defaults(image)
+    req = reviewed.request(p, old, defaults)
+    require(public_output.binding("request", req) == plan["requestSha256"], "CREATE_REQUEST_CHANGED")
+    require(op.read(root, "stop-intent.json") == {"cid": old["Id"]}, "STOP_CLAIM_CHANGED")
+    networks = old["NetworkSettings"]["Networks"]
+    retained = rt.inspect(p["retainedName"], missing=True)
+    if retained is None:
+        verify_empty(p, rt, old, plan, dict(old, Config=req))
+        op.park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old))
+    op.before_create(p, rt, old, plan, req)
+    op.confirm(root, "retained.json", {"cid": old["Id"]})
+
+    def created():
+        doc = op.named_effect(rt, p["container"], reviewed.OWNER_LABEL, root.name, "CREATE_OWNER_CHANGED")
+        if doc is None:
+            return None
+        cid = doc["Id"]
+        require(matches(SHA, cid) and cid != old["Id"] and doc["Name"] == old["Name"]
+                and (doc["Config"].get("Labels") or {}).get(reviewed.OWNER_LABEL) == root.name,
+                "CREATE_OWNER_CHANGED")
+        reviewed.park_guard(p, rt, old, root, cid)(doc)
+        if op.never_started(doc):
+            op.check_created_networks(reviewed.projected(p, old), doc)
+        else:
+            require(reviewed.optional(root, "start-intent.json") == {"cid": cid}, "START_UNPROVEN")
+        return {"cid": cid}
+
+    def create():
+        rt.create(p["container"], reviewed.stamp_request(req, root))
+
+    cid = op.reconcile(root, "create", {"requestSha256": plan["requestSha256"]}, created, create,
+                       proof="created.json")["cid"]
+    result["successorCid"] = cid
+    if op.never_started(rt.inspect(cid)):
+        op.verify_created(p, rt, old, plan, rt.inspect(cid), root)
+    require(op.read(root, "create-proof.json")["cid"] == cid, "CREATE_ID_UNCONFIRMED")
+
+    def started():
+        doc = rt.inspect(cid)
+        if op.never_started(doc):
+            return None
+        _, checked = op.checked_generation(p, rt, old, cid)
+        doc = checked()
+        reviewed.candidate_generation(root, cid, doc)
+        return reviewed.start_proof(cid, doc, include_epoch=True)
+
+    def start():
+        reviewed.before_start(p, root, cid)
+        rt.start(cid)
+
+    op.reconcile(root, "start", {"cid": cid}, started, start, proof="start-generation.json")
+    try:
+        op.finish_apply(p, rt, plan, old, cid, root, result, True)
+    except Exception as exc:
+        reviewed.rollback(p, rt, old, root, result, exc)
+
+
 def run(p, stamp, runtime, *, approval=None, previous=None):
     result = {"operation": "module-release", "status": "HELD"}
     try:
@@ -355,9 +446,12 @@ def run(p, stamp, runtime, *, approval=None, previous=None):
         lock = reviewed.lock_path(p)
         root = lock.parent / stamp
         rt = runtime or op.Docker(p)
+        observed = None
         if not lock.exists() and not root.exists():
             require(approval is None, "MIGRATION_PLAN_CHANGED")
-            return reviewed.apply(p, stamp, rt, previous, True)
+            observed = op.observe(p, rt, previous)
+            require(digest(observed[0]) == stamp, "PLAN_CHANGED")
+            reviewed.acquire(lock, stamp, observed[0])
         if lock.exists():
             reviewed.owner(lock, stamp)
         plan = op.read(root if (root / "plan.json").exists() else lock, "plan.json")
@@ -372,7 +466,7 @@ def run(p, stamp, runtime, *, approval=None, previous=None):
             reviewed.owner(lock, stamp)
         if phase in ("PREPARING", "PARKING", "CREATING", "STARTING"):
             require(approval is None, "MIGRATION_PLAN_CHANGED")
-            return reviewed.return_run(p, stamp, rt)
+            return forward(p, rt, root, plan, phase, previous, observed)
         if phase == "FINISHED":
             receipt = op.read(root, "receipt.json")
             if receipt["status"] != "READY":

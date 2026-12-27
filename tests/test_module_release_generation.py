@@ -12,8 +12,23 @@ from test_module_release_java import fixture
 from tools.module_release import operation, return_operation, flyway
 
 
+real_observe = flyway.observe
 PG = "4"*64
 PASSWORD = "f"*64
+
+
+def boundaries(names):
+    for name in names:
+        for when in ("before", "after"):
+            yield name, when
+
+
+def interruption(effect, when):
+    def interrupted(*args, **kwargs):
+        if when == "after":
+            effect(*args, **kwargs)
+        raise KeyboardInterrupt
+    return interrupted
 
 
 def instance_profile(root, socket="/fixture"):
@@ -136,6 +151,64 @@ class Generation(unittest.TestCase):
                 self.assertEqual(operation.plan(p, rt)["reason"], reason)
                 self.assertNotIn("stop:1", rt.events)
 
+    def test_spring_pin_survives_ordinary_release(self):
+        with generations() as (p, rt, *_):
+            stamp = self.plan(p, rt)
+            stage = operation.apply(p, stamp, rt)
+            self.assertEqual(stage["status"], "GATED", stage)
+            cfg = rt.docs[NEW]["Config"]
+            env = dict(item.split("=", 1) for item in cfg["Env"])
+            pins = json.loads(env["SPRING_APPLICATION_JSON"])
+            self.assertEqual(pins["ouf"]["udp"]["storage"], "private-marker")
+            self.assertEqual(pins["spring"]["datasource"]["hikari"]["jdbc-url"], env["OUF_UDP_DB_URL"])
+            for component, login in (("datasource", "username"), ("flyway", "user")):
+                section = pins["spring"][component]
+                self.assertEqual(section["url"], "jdbc:postgresql://nextpg/fresh?sslmode=verify-full")
+                self.assertEqual(section[login], "writer")
+                self.assertEqual(section["password"], PASSWORD)
+            self.assertNotIn(PASSWORD, str(cfg["Cmd"] + cfg["Entrypoint"]))
+            binding = dict(p["migration"]["flyway"], database="fresh", effectiveDatasource="profile-env")
+            self.assertEqual(flyway.datasource(binding, cfg, predecessor=True)[1], "writer")
+            env["SPRING_APPLICATION_JSON"] = env["SPRING_APPLICATION_JSON"].replace("nextpg", "oldpg")
+            cfg["Env"] = [k + "=" + v for k, v in env.items()]
+            with self.assertRaises(operation.Held):
+                flyway.datasource(binding, cfg, predecessor=True)
+
+    def test_ordinary_peer_socket(self):
+        with generations() as (p, rt, *_):
+            stage = operation.apply(p, self.plan(p, rt), rt)
+            self.assertEqual(stage["status"], "GATED", stage)
+            db = dict(p["migration"]["flyway"], database="fresh", postgresCid=PG)
+            db.pop("effectiveDatasource", None)
+            candidate = rt.inspect(NEW)
+            with patch.object(flyway.subprocess, "run") as call:
+                call.return_value = SimpleNamespace(returncode=0, stdout=b'{"databaseOid":"43","history":[]}')
+                real_observe(rt, candidate, binding=db, predecessor=True)
+                args = call.call_args.args[0]
+                self.assertEqual(args[args.index("-U")+1], "postgres")
+                self.assertEqual(args[args.index("-u")+1], "postgres")
+                self.assertIn(b"READ ONLY", call.call_args.kwargs["input"])
+
+    def test_conflicting_json_from_old(self):
+        with generations() as (p, rt, *_):
+            cfg = rt.docs[OLD]["Config"]
+            cfg["Env"] = [s for s in cfg["Env"] if not s.startswith("SPRING_APPLICATION_JSON=")]
+            cfg["Env"].append('SPRING_APPLICATION_JSON={"spring.flyway.url":"jdbc:postgresql://other/old"}')
+            self.assertEqual(operation.plan(p, rt)["status"], "HELD")
+
+    def test_no_inherited_spring_override(self):
+        for item in ('SPRING_APPLICATION_JSON={"feature":true}', "SPRING_MAIN_ADD_COMMAND_LINE_PROPERTIES=false"):
+            with self.subTest(item=item), generations() as (p, rt, *_):
+                rt.docs[OLD]["Config"]["Env"].append(item)
+                self.assertEqual(operation.plan(p, rt)["status"], "HELD")
+
+    def test_ordinary_tls(self):
+        binding = dict(schema="public")
+        for query in ("sslmode=verify-full", "currentSchema=public&sslmode=verify-full"):
+            self.assertTrue(flyway.valid_query(binding, query))
+        self.assertFalse(flyway.valid_query(binding, "sslmode=require"))
+        self.assertFalse(flyway.valid_query(dict(binding, generationPeer=True), ""))
+
     def test_old_credential_even_in_unrelated_variable(self):
         with generations() as (p, rt, *_):
             rt.docs[OLD]["Config"]["Env"].append("EXTRA=previous-secret")
@@ -153,6 +226,10 @@ class Generation(unittest.TestCase):
             result = operation.migrate(p, stamp, stage["migrationSha256"], rt)
             self.assertEqual(result["status"], "HELD")
             self.assertFalse((Path(p["journal"]) / stamp / "receipt.json").exists())
+            self.assertFalse(rt.docs[NEW]["State"]["Running"])
+            self.assertFalse(rt.docs[NEW]["NetworkSettings"]["Networks"])
+            self.assertEqual(rt.docs[NEW]["Name"], "/" + p["failedName"])
+            self.assertFalse(rt.docs[OLD]["State"]["Running"])
 
     def test_same_oids_are_local_to_each_server(self):
         with generations() as (p, rt, facts, *_):
@@ -223,8 +300,8 @@ class Generation(unittest.TestCase):
         for command, names in (("apply", ["load", "stop", "disconnect", "rename", "create", "start"]),
                                ("migrate", ["signal"]), ("return", ["stop", "disconnect", "rename",
                                                                      "connect", "start", "signal"])):
-            for name in names:
-                with self.subTest(command=command, name=name), generations() as (p, rt, facts, target, history):
+            for name, when in boundaries(names):
+                with self.subTest(command=command, name=name, when=when), generations() as (p, rt, facts, target, history):
                     stamp = self.plan(p, rt)
                     apply = lambda: operation.apply(p, stamp, rt)
                     action = apply
@@ -236,14 +313,17 @@ class Generation(unittest.TestCase):
                             action = lambda: return_operation.run(p, stamp, rt)
                     original = getattr(rt, name)
 
-                    def interrupt(*args, **kwargs):
-                        original(*args, **kwargs)
-                        raise KeyboardInterrupt
-
-                    with patch.object(rt, name, side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    with patch.object(rt, name, side_effect=interruption(original, when)), self.assertRaises(KeyboardInterrupt):
                         action()
                     final = action()
-                    self.assertIn(final["status"], ("READY", "ROLLED_BACK"), final)
+                    if command == "apply":
+                        self.assertEqual(final["status"], "GATED", final)
+                    elif command == "migrate" and when == "before":
+                        # A consumed USR1 is never replayed. Require automatic isolation.
+                        self.assertEqual(final.get("rollback"), "ROLLED_BACK", final)
+                        self.assertTrue(rt.docs[OLD]["State"]["Running"])
+                    else:
+                        self.assertEqual(final["status"], "READY" if command == "migrate" else "ROLLED_BACK", final)
                     self.assertEqual(action(), final)
                     self.assertLessEqual(rt.events.count("create"), 1)
 
@@ -384,6 +464,36 @@ class Generation(unittest.TestCase):
             with self.subTest(cut=cut):
                 self.first_install(cut)
 
+    def test_create_does_not_duplicate_a_renamed_candidate(self):
+        with generations() as (p, rt, *_):
+            stamp = self.plan(p, rt)
+            with patch.object(rt, "create", side_effect=interruption(rt.create, "after")), self.assertRaises(KeyboardInterrupt):
+                operation.apply(p, stamp, rt)
+            rt.rename(NEW, "moved")
+            self.assertEqual(operation.apply(p, stamp, rt).get("reason"), "CREATE_OWNER_CHANGED")
+            self.assertEqual(rt.events.count("create"), 1)
+
+    def test_recovery_before_create(self):
+        from tools.module_release import recovery
+        with generations() as (p, rt, *_):
+            stamp = self.plan(p, rt)
+            with patch.object(rt, "create", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                operation.apply(p, stamp, rt)
+            result = recovery.resume(p, rt, recovery.proposal(p, rt))
+            self.assertEqual(result["status"], "GATED", result)
+            self.assertEqual(operation.apply(p, stamp, rt), result)
+
+    def test_foreign_install_after_intent(self):
+        self.first_install("foreign")
+
+    def test_late_install_race(self):
+        self.first_install("name-race")
+
+    def test_first_install_effects(self):
+        for name, when in boundaries(("create", "start")):
+            with self.subTest(name=name, when=when):
+                self.first_install(name + ":" + when)
+
     def test_first_install_journal(self):
         for marker in ("plan", "install-intent", "created", "start-intent", "generation", "gate-run",
                        "install-migration", "signal", "receipt", "park-intent", "parked"):
@@ -412,7 +522,7 @@ class Generation(unittest.TestCase):
                 signal(cid)
                 target.extend(flyway.reviewed_inventory(rt.inspect(cid), p["migration"]["flyway"]))
                 facts["empty"] = False
-                if not cut.endswith(".json"):
+                if not cut.endswith(".json") and ":" not in cut:
                     raise KeyboardInterrupt
 
             rt.signal = launch
@@ -431,6 +541,17 @@ class Generation(unittest.TestCase):
             self.assertEqual(planned["status"], "PLANNED", planned)
             self.assertIsNone(planned["plan"]["generation"]["origin"])
             stamp = planned["planSha256"]
+            if ":" in cut:
+                name, when = cut.split(":")
+                action = lambda: install.apply(p, stamp, rt)
+                with patch.object(rt, name, side_effect=interruption(getattr(rt, name), when)), self.assertRaises(KeyboardInterrupt):
+                    action()
+                final = action()
+                self.assertEqual(final["status"], "READY", final)
+                self.assertEqual(action(), final)
+                self.assertEqual(rt.events.count("create"), 1)
+                self.assertEqual(rt.events.count("gate:1"), 1)
+                return
             if cut.endswith(".json"):
                 original = operation.record
                 def interrupt(directory, name, data):
@@ -446,20 +567,40 @@ class Generation(unittest.TestCase):
                         install, "record", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
                     action()
                 final = action()
-                if cut == "install-intent.json":
-                    self.assertEqual(final["reason"], "CREATE_UNCERTAIN")
-                elif cut in ("signal.json", "park-intent.json", "parked.json"):
+                if cut in ("signal.json", "park-intent.json", "parked.json"):
                     self.assertEqual(final.get("rollback", final["status"]), "ROLLED_BACK", final)
                 else:
                     self.assertEqual(final["status"], "READY", final)
                 self.assertLessEqual(rt.events.count("create"), 1)
+                return
+            if cut == "foreign":
+                create = rt.create
+                with patch.object(rt, "create", side_effect=interruption(create, "after")), self.assertRaises(KeyboardInterrupt):
+                    install.apply(p, stamp, rt)
+                rt.docs[OLD]["Config"]["Labels"][install.LABEL] = "unrelated"
+                self.assertEqual(install.apply(p, stamp, rt).get("reason"), "INSTALL_OWNER_CHANGED")
+                self.assertNotIn("gate:1", rt.events)
+                return
+            if cut == "name-race":
+                action = lambda: install.apply(p, stamp, rt)
+                with patch.object(rt, "create", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    action()
+                self.assertEqual(install.plan(p, rt, resume=stamp), planned)
+                create = rt.create
+                def conflict(name, req):
+                    create(name, req)
+                    raise operation.Held("ENGINE_REQUEST_FAILED")
+                with patch.object(rt, "create", side_effect=conflict), self.assertRaises(KeyboardInterrupt):
+                    action()
+                self.assertEqual(action()["status"], "READY")
+                self.assertEqual(rt.events.count("create"), 1)
                 return
             if cut == "uncertain":
                 absent = install.apply(p, stamp, rt)
                 self.assertEqual(absent["reason"], "CREATE_UNCERTAIN", absent)
                 self.assertFalse((Path(p["journal"]) / stamp / "parked.json").exists())
                 self.assertEqual(absent, install.apply(p, stamp, rt))
-                self.assertEqual(rt.events.count("create"), 1)
+                self.assertEqual(rt.events.count("create"), 2)
                 rt.cut = None
                 # Simulate the pending daemon request finishing after both calls.
                 body = operation.read(Path(p["journal"]) / stamp, "plan.json")
@@ -633,11 +774,11 @@ class Generation(unittest.TestCase):
                     facts.update(databaseOid="43", owner="71", open=False)
                     return
                 else:
-                    facts.update(open=True)
+                    facts.update(open=True, enabled=True)
                 raise KeyboardInterrupt
 
             self.enterContext(patch.object(bootstrap, "check_source"))
-            self.enterContext(patch.object(bootstrap, "prepare_database"))
+            self.enterContext(patch.object(bootstrap, "prepare_database", side_effect=lambda *a: facts.update(login=True)))
             stamp = bootstrap.plan(profile, sql)["planSha256"]
             self.assertEqual(bootstrap.apply(profile, "0"*64, sql)["status"], "HELD")
             self.assertEqual(events, [])

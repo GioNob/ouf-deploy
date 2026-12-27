@@ -302,8 +302,8 @@ def check_present(root, name, expected, reason):
 def save_frame(root, saved, plan):
     # Docker cannot report detached endpoints. Retain their authenticated
     # preimage and the approved plan together before the first stop.
-    op.record(root, "baseline.private.json", saved)
-    op.record(root, "return-frame.json", {"baseline": saved, "plan": plan})
+    op.confirm(root, "baseline.private.json", saved)
+    op.confirm(root, "return-frame.json", {"baseline": saved, "plan": plan})
 
 
 def return_state(p, rt, old, root, plan, receipt=None):

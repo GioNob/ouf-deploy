@@ -78,7 +78,7 @@ def canonical_property(name):
     return re.sub(r"[._-]", "", name).lower()
 
 
-def check_application_json(raw, binding):
+def check_application_json(raw, binding, values=None):
     """Check Spring's nested and dotted properties without exporting keys or values."""
     denied = "FLYWAY_DATASOURCE_UNPROVEN"
 
@@ -105,7 +105,7 @@ def check_application_json(raw, binding):
     try:
         obj = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
         require(isinstance(obj, dict), denied)
-        walk(obj, "")
+        return checked_spring_properties(obj, binding, values, walk)
     except (ValueError, RecursionError):
         raise Held(denied) from None
 
@@ -117,10 +117,10 @@ def datasource(binding, config, *, predecessor):
     options = jvm_options(values, config["Cmd"])
     allowed = location_keys(binding, config["Env"], values, predecessor)
     args = config["Cmd"]
-    if binding.get("effectiveDatasource") == "profile-env":
+    if binding.get("effectiveDatasource") == "profile-env" or pinned_peer(binding, values):
         allowed.update(("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_APPLICATION_JSON"))
         if "SPRING_APPLICATION_JSON" in values:
-            check_application_json(values["SPRING_APPLICATION_JSON"], binding)
+            check_application_json(values["SPRING_APPLICATION_JSON"], binding, values)
         if values.get("SPRING_FLYWAY_ENABLED") in (("true", "false") if predecessor else ("true",)):
             allowed.add("SPRING_FLYWAY_ENABLED")
         if predecessor:
@@ -162,7 +162,7 @@ def observe(rt, candidate, *, predecessor=False, binding=None, observer=None):
     if binding is None:
         require(rt.p["module"] == "onboarding" and rt.flyway_peer, "FLYWAY_BINDING_UNPROVEN")
         binding = dict(rt.flyway_peer, urlEnv="OUF_ONB_DB_URL", userEnv="OUF_ONB_DB_USER", schema="ouf_onboarding")
-    url, user = datasource(binding, candidate["Config"], predecessor=predecessor)
+    url, user, observer = reader(binding, candidate["Config"], predecessor, observer)
     pg = rt.inspect(binding["postgresCid"])
     nets = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()}
     require(pg["Id"] == binding["postgresCid"] and pg["State"]["Running"] and any(
@@ -426,4 +426,48 @@ def valid_query(binding, query):
     schema = "currentSchema=" + binding["schema"]
     if binding.get("generationPeer"):
         return query in ("sslmode=verify-full", schema + "&sslmode=verify-full")
-    return query in ("", schema)
+    return query in ("", schema, "sslmode=verify-full", schema + "&sslmode=verify-full")
+
+
+def spring_properties(binding, values):
+    url = values[binding["urlEnv"]]
+    user = values[binding["userEnv"]]
+    password = values[binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD")]
+    pool = {"jdbc-url": url, "username": user, "password": password}
+    return {"datasource": dict(url=url, username=user, password=password, hikari=pool),
+            "flyway": dict(url=url, user=user, password=password)}
+
+
+def checked_spring_properties(obj, binding, values, walk):
+    # A subsequent ordinary release may inherit exactly the two generated
+    # sections. All other JSON, including dotted aliases, follows the old rules.
+    spring = obj.get("spring")
+    pinned = bool(values and isinstance(spring, dict) and spring.keys() >= {"datasource", "flyway"})
+    if pinned:
+        url = values.get(binding["urlEnv"], "")
+        require("sslmode=verify-full" in url.partition("?")[2].split("&")
+                and binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD") in values
+                and binding["userEnv"] in values, "FLYWAY_DATASOURCE_UNPROVEN")
+        for key, expected in spring_properties(binding, values).items():
+            require(spring.pop(key) == expected, "FLYWAY_DATASOURCE_UNPROVEN")
+    walk(obj, "")
+    return obj, pinned
+
+
+def pinned_peer(binding, values):
+    raw = values.get("SPRING_APPLICATION_JSON")
+    if not raw or "sslmode=verify-full" not in values.get(binding["urlEnv"], "").partition("?")[2].split("&"):
+        return False
+    # Reject duplicates, aliases and any partial or altered pin first.
+    _, pinned = check_application_json(raw, binding, values)
+    return pinned
+
+
+def reader(binding, config, predecessor, observer):
+    url, user = datasource(binding, config, predecessor=predecessor)
+    values = dict(item.split("=", 1) for item in config["Env"] if "=" in item)
+    if observer is None and pinned_peer(binding, values):
+        # The dedicated cluster permits only postgres via local peer. SQL
+        # remains the fixed read-only history query on the bound CID.
+        observer = "postgres"
+    return url, user, observer

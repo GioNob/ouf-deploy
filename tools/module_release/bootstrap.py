@@ -9,7 +9,7 @@ from threading import Timer
 
 from . import instance
 from .contract import SHA, digest, matches, require
-from .operation import confirm, reason, sync_dir
+from .operation import confirm, reason, reconcile, sync_dir
 from .postgres import INVENTORY
 
 
@@ -19,7 +19,8 @@ SET LOCAL search_path=pg_catalog;
 SELECT json_build_object(
  'system',(SELECT system_identifier::text FROM pg_control_system()),
  'roleOid',r.oid::text, 'databaseOid',d.oid::text, 'owner',d.datdba::text,
- 'pristine', NOT d.datallowconn AND d.datacl IS NULL AND NOT r.rolcanlogin,
+ 'pristine', NOT d.datallowconn AND d.datacl IS NULL AND NOT r.rolcanlogin
+             AND NOT d.datistemplate AND d.datconnlimit=-1 AND shobj_description(d.oid,'pg_database') IS NULL,
  'safe',NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
         AND NOT r.rolreplication AND NOT r.rolbypassrls
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
@@ -218,36 +219,46 @@ def provision(profile, stamp, sql, peer):
     require(digest(body) == stamp, "PLAN_CHANGED")
     if not (root / "role-intent.json").exists():
         require(facts["roleOid"] is None and facts["databaseOid"] is None, "BOOTSTRAP_NAME_OCCUPIED")
-    require(not facts["databaseOid"] or (root / "database.json").exists(), "DATABASE_CREATION_UNPROVEN")
     confirm(root.parent / ("instance-" + profile["instanceSha256"]), profile["module"] + ".bootstrap.json", stamp)
     root.mkdir(mode=0o700, exist_ok=True)
     sync_dir(root.parent)
     confirm(root, "plan.json", body)
-    instance.password(root, create=not (root / "role-intent.json").exists())
-    for step, query, field in (("role", ROLE, "roleOid"), ("database", DATABASE, "databaseOid"),
-                               ("open", OPEN, "open")):
-        intent = step + "-intent.json"
-        proof = step + ".json"
-        if not (root / intent).exists():
-            require(not facts[field] and (step != "role" or facts["databaseOid"] is None),
-                    "BOOTSTRAP_NAME_OCCUPIED")
-        confirm(root, intent, {"planSha256": stamp})
-        if not facts[field]:
-            require(not (root / proof).exists(), "BOOTSTRAP_IDENTITY_CHANGED")
-            if step != "role":
-                require(not facts["enabled"] and not facts["login"], "BOOTSTRAP_ACL_CHANGED")
-            if step == "open":
-                require(facts["pristine"] is True, "BOOTSTRAP_ACL_CHANGED")
-            check_source(peer)
+    instance.password(root, create=True)
+
+    def observed():
+        if facts["roleOid"]:
+            require(facts["safe"] is True, "BOOTSTRAP_IDENTITY_CHANGED")
+        if facts["databaseOid"]:
+            require(facts["roleOid"] and facts["owner"] == facts["roleOid"], "BOOTSTRAP_IDENTITY_CHANGED")
+        if step != "role":
+            confirm(root, "role.json", {"roleOid": facts["roleOid"]})
+        if step in ("open", "admin"):
+            confirm(root, "database.json", {"databaseOid": facts["databaseOid"]})
+        # CREATE DATABASE cannot share a transaction with COMMENT. Under the
+        # lock the marked role, owner and closed state bind the pending OID.
+        if (step == "database" and facts[field] and not (root / "database.json").exists()
+                or step == "open" and not facts[field]):
+            require(facts["pristine"] is True and not facts["enabled"] and not facts["open"]
+                    and not facts["login"], "BOOTSTRAP_ACL_CHANGED")
+        if step == "database" and not facts[field]:
+            require(not facts["login"], "BOOTSTRAP_ACL_CHANGED")
+        if step == "admin":
+            require(facts["open"] and facts["enabled"], "BOOTSTRAP_ACL_CHANGED")
+        return {field: facts[field]} if facts[field] else None
+
+    def dispatch():
+        nonlocal facts
+        check_source(peer)
+        if step == "admin":
+            prepare_database(profile, peer, facts, root, stamp)
+        else:
             sql(query)
-            facts = inspect(sql, peer)
-        require(facts["system"] == body["system"] and facts["safe"] is True and facts[field]
-                and (step == "role" or facts["owner"] == facts["roleOid"]), "BOOTSTRAP_IDENTITY_CHANGED")
-        confirm(root, proof, {field: facts[field]})
-        confirm(root, "role.json", {"roleOid": facts["roleOid"]})
-    confirm(root, "database.json", {"databaseOid": facts["databaseOid"]})
+        facts = inspect(sql, peer)
+
+    for step, query, field in (("role", ROLE, "roleOid"), ("database", DATABASE, "databaseOid"),
+                               ("open", OPEN, "open"), ("admin", None, "login")):
+        reconcile(root, step, {"planSha256": stamp}, observed, dispatch)
     check_source(peer)
-    prepare_database(profile, peer, facts, root, stamp)
     receipt = {"status": "CREATED", "planSha256": stamp, **body,
                "databaseOid": facts["databaseOid"], "roleOid": facts["roleOid"]}
     confirm(root, "receipt.json", receipt)

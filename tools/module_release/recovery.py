@@ -180,7 +180,8 @@ resume = op.public_output.release_output(resume)
 
 
 def generation_resume(p, rt, stamp):
-    if (Path(p["journal"]) / stamp / "receipt.json").is_file():
-        from .generation import run
+    from .generation import run, state
+    root = Path(p["journal"]) / stamp
+    if state(root) in ("PREPARING", "PARKING", "CREATING", "STARTING", "GATED", "FINISHED"):
         return run(p, stamp, rt)
     return op.reviewed.resume(p, rt, stamp)

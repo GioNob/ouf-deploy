@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from test_module_release_generation import boundaries, interruption
 from tools.module_release import instance, bootstrap
 from tools.module_release.contract import Held
 
@@ -13,12 +14,20 @@ class Engine:
     def __init__(self):
         self.volume = self.doc = self.cut = None
         self.events = []
+        self.aliases = {}
         self.image = "sha256:" + "a"*64
 
     def inspect(self, name, missing=False):
         if name == "3"*64:
-            return dict(Id=name, Image=self.image, State=dict(Running=True))
-        return self.doc
+            return dict(Id=name, Name="/old", Image=self.image, State=dict(Running=True),
+                        NetworkSettings=dict(Networks={"net": self.aliases}))
+        if self.doc and name in (self.doc["Id"], self.doc["Name"][1:]):
+            return self.doc
+
+    def owned_containers(self, label, value):
+        if self.doc and self.doc["Config"]["Labels"].get(label) == value:
+            return {self.doc["Id"]}
+        return set()
 
     def effect(self, event):
         self.events.append(event)
@@ -26,11 +35,13 @@ class Engine:
             raise KeyboardInterrupt
 
     def api(self, method, path, body=None, **kw):
+        if path == "/containers/json?all=1":
+            return [{"Id": "3"*64}] + ([{"Id": self.doc["Id"]}] if self.doc else [])
         if path.startswith("/networks/"):
             return dict(Name="net", Id="1"*64, Driver="bridge",
                         IPAM=dict(Config=[dict(Subnet="192.0.2.0/24")]))
         if method == "GET" and path.startswith("/volumes/"):
-            return self.volume
+            return self.volume if self.volume and path == "/volumes/" + self.volume["Name"] else None
         if path == "/volumes/create":
             self.volume = dict(body, CreatedAt="now")
             self.effect("volume")
@@ -69,6 +80,120 @@ class Instance(unittest.TestCase):
         self.assertEqual(result["plan"]["image"], self.rt.image)
         return result["planSha256"]
 
+    def test_dns(self):
+        stamp = self.plan()
+        for key in ("Aliases", "DNSNames"):
+            self.rt.aliases = {key: ["NEXTpg"]}
+            self.assertEqual(instance.plan(self.p, self.rt).get("reason"), "ALIAS_UNAVAILABLE")
+            self.assertEqual(instance.apply(self.p, stamp, self.rt).get("reason"), "ALIAS_UNAVAILABLE")
+        self.assertFalse(self.rt.events)
+
+    def test_all_boundaries(self):
+        for event, when in boundaries(("password", "volume", "create", "start")):
+            with self.subTest(event=event, when=when), tempfile.TemporaryDirectory() as journal:
+                self.p["journal"] = journal
+                self.rt = Engine()
+                stamp = self.plan()
+                def apply():
+                    return instance.apply(self.p, stamp, self.rt)
+                if event == "password":
+                    owner, method = instance.os, "replace"
+                elif event == "start":
+                    owner, method = self.rt, "start"
+                else:
+                    owner, method = self.rt, "api"
+                original = getattr(owner, method)
+                def dispatch(*args, **kwargs):
+                    if method == "api" and (args[0] != "POST" or not args[1].startswith(
+                            "/volumes/" if event == "volume" else "/containers/")):
+                        return original(*args, **kwargs)
+                    return interruption(original, when)(*args, **kwargs)
+                with patch.object(owner, method, side_effect=dispatch), self.assertRaises(KeyboardInterrupt):
+                    apply()
+                final = apply()
+                self.assertEqual(final["status"], "READY", final)
+                self.assertEqual(apply(), final)
+                self.assertEqual(self.rt.events, ["volume", "create", "start"])
+
+    def test_password_not_published_on_write_failure(self):
+        root = Path(self.p["journal"])
+        with patch.object(instance.secrets, "token_hex", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            instance.password(root, create=True)
+        self.assertTrue((root / "password-intent.json").exists())
+        self.assertFalse((root / "password").exists())
+        self.assertEqual(len(instance.password(root, create=True)), 64)
+
+    def test_initdb_boundaries(self):
+        for step, when in boundaries(("initdb",)):
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as journal:
+                self.p["journal"] = journal
+                self.rt = Engine()
+                stamp = self.plan()
+                reconcile = instance.reconcile
+                def cut(root, name, intent, observe, perform, **kwargs):
+                    if name == step:
+                        perform = interruption(perform, when)
+                    return reconcile(root, name, intent, observe, perform, **kwargs)
+                with patch.object(instance, "reconcile", side_effect=cut), self.assertRaises(KeyboardInterrupt):
+                    instance.apply(self.p, stamp, self.rt)
+                self.assertEqual(instance.apply(self.p, stamp, self.rt)["status"], "READY")
+                self.assertEqual(self.rt.events, ["volume", "create", "start"])
+
+    def test_initdb_private_input(self):
+        # postgres cannot reopen the root-only bind via /dev/stdin.
+        self.assertIn("cat | initdb", instance.INIT)
+
+    def test_restart_and_init(self):
+        stamp = self.plan()
+        self.rt.cut = "start"
+        with self.assertRaises(KeyboardInterrupt):
+            instance.apply(self.p, stamp, self.rt)
+        self.rt.cut = None
+        self.rt.doc["State"].update(Status="exited", Running=False, Pid=0)
+        final = instance.apply(self.p, stamp, self.rt)
+        self.assertEqual(final["status"], "READY", final)
+        self.assertEqual(self.rt.events, ["volume", "create", "start", "start"])
+        root = Path(self.p["journal"]) / ("instance-" + stamp)
+        self.assertTrue((root / "initdb.json").exists())
+        self.assertIn("mktemp -d", instance.INIT)
+        self.assertIn("mv ", instance.INIT)
+        self.assertEqual(instance.abandon(self.p, stamp, self.rt)["status"], "HELD")
+
+    def test_abandon_volume_only(self):
+        stamp = self.plan()
+        self.rt.cut = "volume"
+        with self.assertRaises(KeyboardInterrupt):
+            instance.apply(self.p, stamp, self.rt)
+        self.assertEqual(instance.abandon(self.p, "0"*64, self.rt)["status"], "HELD")
+        result = instance.abandon(self.p, stamp, self.rt)
+        self.assertEqual(result["status"], "ABANDONED", result)
+        self.assertEqual(result["volume"], self.rt.volume["Name"])
+        self.assertEqual(self.rt.events, ["volume"])
+        self.assertEqual(instance.plan(self.p, self.rt)["status"], "PLANNED")
+
+    def test_abandon(self):
+        stamp = self.plan()
+        self.rt.cut = "start"
+        with self.assertRaises(KeyboardInterrupt):
+            instance.apply(self.p, stamp, self.rt)
+        self.rt.doc["State"]["Health"]["Status"] = "unhealthy"
+        self.rt.stop = lambda cid: self.rt.doc["State"].update(Status="exited", Running=False, Pid=0)
+        self.rt.disconnect = lambda *a: self.rt.doc["NetworkSettings"]["Networks"].clear()
+        self.rt.rename = lambda cid, name: self.rt.doc.update(Name="/" + name)
+        with patch.object(self.rt, "rename", side_effect=interruption(self.rt.rename, "after")), self.assertRaises(KeyboardInterrupt):
+            instance.abandon(self.p, stamp, self.rt)
+        result = instance.abandon(self.p, stamp, self.rt)
+        self.assertEqual(result["status"], "ABANDONED", result)
+        self.assertEqual(instance.abandon(self.p, stamp, self.rt), result)
+        self.assertEqual(instance.apply(self.p, stamp, self.rt)["status"], "HELD")
+        self.assertNotEqual(self.rt.doc["Name"], "/nextpg")
+        self.assertFalse(self.rt.doc["NetworkSettings"]["Networks"])
+        self.assertIsNotNone(self.rt.volume)
+        replacement = instance.plan(self.p, self.rt)
+        self.assertEqual(replacement["status"], "PLANNED", replacement)
+        self.assertNotEqual(replacement["planSha256"], stamp)
+        self.assertNotEqual(replacement["plan"]["volume"], self.rt.volume["Name"])
+
     def test_interrupted(self):
         for event in ("volume", "create", "start"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as journal:
@@ -96,7 +221,7 @@ class Instance(unittest.TestCase):
     def test_foreign_resources(self):
         stamp = self.plan()
         for attr in ("volume", "doc"):
-            setattr(self.rt, attr, {"Labels": {}})
+            setattr(self.rt, attr, {"Labels": {}, "Id": "5"*64, "Name": "/nextpg" if attr == "doc" else "next-data"})
             self.assertEqual(instance.plan(self.p, self.rt)["status"], "HELD")
             self.assertEqual(instance.apply(self.p, stamp, self.rt)["status"], "HELD")
             setattr(self.rt, attr, None)

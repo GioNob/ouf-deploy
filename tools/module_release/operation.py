@@ -361,11 +361,11 @@ def restore(p, rt, old, new, root, *, database_guard=None):
     require(doc["Id"] == cid and doc["Name"] in (old["Name"], "/" + p["retainedName"])
             and (doc["State"]["StartedAt"] == old["State"]["StartedAt"] or
                  reviewed.enabled(p) or (root / "restore-start.json").exists()), "RESTORE_IDENTITY_CHANGED")
-    # Check the configured schema contract before touching either container.
+    # A separate generation can always be isolated before checking the origin.
     if database_guard:
         database_guard()
         verify_flyway_return(p, rt, old, root)
-    else:
+    elif "generation" not in p:
         reviewed.verify_restore_schema(p, rt, old, root)
     attached = reviewed.attachments(p, old, doc, root) if reviewed.enabled(p) else doc["NetworkSettings"]["Networks"]
     require(set(attached) <= set(networks) and all(ep.get("NetworkID") in ("", networks[name]["NetworkID"])
@@ -379,7 +379,7 @@ def restore(p, rt, old, new, root, *, database_guard=None):
         require(candidate["Id"] == new and candidate["Image"] == p["ci"]["imageId"] and
                 candidate["Name"] in (old["Name"], "/" + p["failedName"]), "RESTORE_SUCCESSOR_CHANGED")
         park(rt, new, p["failedName"], networks, verify=reviewed.parking(p, rt, old, root, new))
-    owner = rt.inspect(p["container"], missing=True)
+    owner = restore_owner(p, rt, old, root)
     require(owner is None or owner["Id"] == cid, "UNKNOWN_SERVICE_OWNER")
     if doc["State"]["Running"]:
         if (root / "restore-start.json").exists() or reviewed.enabled(p) and doc["State"]["StartedAt"] != old["State"]["StartedAt"]:
@@ -465,7 +465,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
     result["predecessorCid"] = old["Id"]
     saved = {key: old[key] for key in ("Id", "Name", "NetworkSettings", "RestartCount")}
     saved["State"] = {key: old["State"][key] for key in ("Running", "Pid", "StartedAt")}
-    record(root, "plan.json", body)
+    confirm(root, "plan.json", body)
     reviewed.save_frame(root, saved, body) if reviewed.enabled(p) else record(root, "baseline.private.json", saved)
     with tempfile.TemporaryFile(dir=root) as archive:
         actual = package(p, archive)
@@ -483,7 +483,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
         record(root, "database.private.json", state)
     verify_before_stop(p, rt, old, body, req, root)
-    record(root, "stop-intent.json", {"cid": old["Id"]})
+    if "generation" in p: return apply_generation(p, rt, body, old, root, result)
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
         before_create(p, rt, old, body, req)
@@ -678,6 +678,12 @@ def verify_before_stop(p, rt, old, body, req, root):
         verify_empty(p, rt, old, body, dict(old, Config=req))
     else:
         verify_flyway_return(p, rt, old, root)
+    record(root, "stop-intent.json", {"cid": old["Id"]})
+
+
+def apply_generation(p, rt, body, old, root, result):
+    from .generation import apply_candidate
+    apply_candidate(p, rt, body, old, root, result)
 
 
 def save_stage(p, rt, old, checked, body, root, stage):
@@ -717,3 +723,50 @@ def verify_created(p, rt, old, body, doc, root):
     if "generation" in p:
         from .generation import verify_empty
         verify_empty(p, rt, old, body, dict(old, Config=doc["Config"]))
+
+
+def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False):
+    """Under the installation lock, observe returns a verified proof or None for absence.
+
+    Never infer absence from an exception. Only the exact intent may adopt an
+    effect. Re-observe after dispatch, including a lost reply or a name conflict.
+    A confirmed identity cannot be replaced. Only liveness can be restarted.
+    """
+    claim = step + "-intent.json"
+    proof = proof or step + ".json"
+    pending = (root / claim).exists()
+    if pending:
+        confirm(root, claim, intent)
+    current = observe()
+    if not pending:
+        require(current is None and not (root / proof).exists(), step.upper() + "_WITHOUT_INTENT")
+        record(root, claim, intent)
+    if current is None:
+        require(restart or not (root / proof).exists(), step.upper() + "_CONFIRMED_EFFECT_MISSING")
+        try:
+            perform()
+        except (OSError, Held):
+            current = observe()
+            if current is None:
+                raise
+        else:
+            current = observe()
+        require(current is not None, step.upper() + "_UNCONFIRMED")
+    confirm(root, proof, current)
+    return current
+
+
+def restore_owner(p, rt, old, root):
+    if "generation" in p:
+        reviewed.verify_restore_schema(p, rt, old, root)
+    return rt.inspect(p["container"], missing=True)
+
+
+def named_effect(rt, name, label, value, reason):
+    """Absence by name alone does not rule out a renamed creation."""
+    doc = rt.inspect(name, missing=True)
+    owned = rt.owned_containers(label, value)
+    if doc is None and owned:
+        doc = rt.inspect(name, missing=True)  # CREATE may have just completed
+    require(not owned if doc is None else owned == {doc["Id"]}, reason)
+    return doc

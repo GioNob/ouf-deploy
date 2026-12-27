@@ -11,7 +11,7 @@ import unittest
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.module_release import bootstrap, generation, instance
+from tools.module_release import bootstrap, generation, instance, operation
 from tools.module_release.contract import Held, digest
 from tools.module_release.docker import Docker
 
@@ -31,6 +31,24 @@ def docker(*args, data=None):
 @unittest.skipUnless(sys.platform == "linux" and shutil.which(CLI[0]) and Path(SOCKET).is_socket(),
                      "requires local Linux Docker")
 class SeparatePostgres(unittest.TestCase):
+    def crash_before_proof(self, apply, profile, stamp, proof):
+        # Kill the executor without unwinding context managers or flushing a
+        # receipt. Docker/psql have already carried out the real effect.
+        child = os.fork()
+        if child == 0:
+            original = operation.record
+            def record(root, name, data):
+                if name == proof:
+                    os._exit(73)
+                original(root, name, data)
+            operation.record = record
+            try:
+                apply(profile, stamp)
+            finally:
+                os._exit(74)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 73, proof)
+
     def test_round_trip(self):
         try:
             docker("info", "--format", "{{.ServerVersion}}")
@@ -68,6 +86,16 @@ class SeparatePostgres(unittest.TestCase):
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
                        network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
                        sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
+        # Test-only entrypoint, itself bound into the approved plan. Exit PID 1
+        # on either side of real initdb, leaving the staging directory intact.
+        from unittest.mock import patch
+        def crash_once(edge):
+            marker = '"$PGDATA.' + edge + '"'
+            code = 71 if edge == "before" else 72
+            return f'  if [ ! -e {marker} ]; then touch {marker}; exit {code}; fi\n'
+        init = instance.INIT.replace("  gosu postgres sh", crash_once("before") + "  gosu postgres sh")
+        init = init.replace("  printf", crash_once("after") + "  printf", 1)
+        self.enterContext(patch.object(instance, "INIT", init))
         proposal = instance.plan(profile)
         self.assertEqual(proposal["status"], "PLANNED", proposal)
         stamp = proposal["planSha256"]
@@ -83,10 +111,23 @@ class SeparatePostgres(unittest.TestCase):
                     docker("volume", "rm", volume)
 
         self.addCleanup(cleanup_peer)
+        self.crash_before_proof(instance.apply, profile, stamp, "volume.json")
+        self.crash_before_proof(instance.apply, profile, stamp, "created.json")
+        cid = docker("inspect", "--format", "{{.Id}}", target)
+        for edge, code in (("before", "71"), ("after", "72")):
+            interrupted = instance.apply(profile, stamp)
+            self.assertIn(interrupted.get("reason"),
+                          ("POSTGRES_EXITED_REAPPLY_OR_ABANDON", "START_UNCONFIRMED"), (edge, interrupted))
+            self.assertEqual(docker("inspect", "--format", "{{.State.ExitCode}}", cid), code)
         peer = instance.apply(profile, stamp)
+        self.assertEqual(peer.get("postgresCid"), cid, peer)
         self.assertEqual(peer["status"], "READY", peer)
         self.assertNotEqual(peer["system"], peer["sourceSystem"])
+        docker("stop", "-t", "10", cid)
         self.assertEqual(peer, instance.apply(profile, stamp))
+        self.assertEqual(docker("exec", cid, "sh", "-ec",
+                         'test -f "$PGDATA.before" && test -f "$PGDATA.after"; '
+                         'ls -d "$PGDATA".init.* | wc -l'), "2")
         client = docker("run", "-d", "--pull=never", "--network", name, "-v", str(cert) + ":/ca.crt:ro",
                         "--entrypoint", "sleep", image, "600")
         self.addCleanup(docker, "rm", "-fv", client)
@@ -98,8 +139,17 @@ class SeparatePostgres(unittest.TestCase):
         planned = bootstrap.plan(db)
         self.assertEqual(planned["status"], "PLANNED", planned)
         approved = planned["planSha256"]
-        result = bootstrap.apply(db, approved)
+        self.crash_before_proof(bootstrap.apply, db, approved, "database.json")
+        # A dead executor closes stdin to docker exec. The old backend may
+        # still hold its advisory lock while that EOF is being propagated.
+        for _ in range(20):
+            result = bootstrap.apply(db, approved)
+            if result.get("reason") != "BOOTSTRAP_BUSY":
+                break
+            time.sleep(0.5)
         self.assertEqual(result["status"], "CREATED", result)
+        self.assertEqual(result["databaseOid"], docker("exec", "-u", "postgres", cid, "psql", "-XwqAt",
+                         "-d", "postgres", "-c", "SELECT oid FROM pg_database WHERE datname='fresh'"))
         self.assertEqual(result, bootstrap.apply(db, approved))
         binding = dict(postgresCid=old, database="postgres", socket="/var/run/postgresql", schema="public",
                        urlEnv="OUF_UDP_DB_URL", userEnv="OUF_UDP_DB_USER", passwordEnv="OUF_UDP_DB_PASSWORD")

@@ -54,18 +54,18 @@ def network_inventory(p, rt, own=None):
             ips.update((subnet.get("AuxiliaryAddresses") or {}).values())
         result[name] = {"NetworkID": net["Id"], "ips": ips, "aliases": set()}
     # Network inspect lacks DNS aliases and stopped containers' reservations.
-    for row in rt.api("GET", "/containers/json?all=1"):
-        if row["Id"] == own:
-            continue
-        doc = rt.inspect(row["Id"])
-        for name, ep in doc["NetworkSettings"]["Networks"].items():
-            if name in result:
-                result[name]["ips"].update((ep.get("IPAddress"), (ep.get("IPAMConfig") or {}).get("IPv4Address")))
-                result[name]["aliases"].update(ep.get("Aliases") or ())
-                result[name]["aliases"].update(ep.get("DNSNames") or ())
-                result[name]["aliases"].add(doc["Name"].lstrip("/"))
-    require(all(p["container"].lower() not in {a.lower() for a in net["aliases"]} for net in result.values()),
-            "ALIAS_UNAVAILABLE")
+    for peer in network_peers(rt, own):
+        collect_aliases(result, peer)
+        endpoints = peer["NetworkSettings"]["Networks"]
+        for network in result.keys() & endpoints.keys():
+            endpoint = endpoints[network]
+            allocation = endpoint.get("IPAMConfig") or {}
+            addresses = result[network]["ips"]
+            addresses.update((
+                endpoint.get("IPAddress"),
+                allocation.get("IPv4Address"),
+            ))
+    require_free_name(p["container"], result)
     return result
 
 
@@ -83,7 +83,7 @@ def ownership(p, rt, stamp):
     candidate = rt.inspect(p["container"], missing=True)
     require(candidate and matches(SHA, candidate["Id"]) and candidate["Name"] == "/" + p["container"]
             and (candidate["Config"].get("Labels") or {}).get(LABEL) == stamp
-            and candidate["Image"] == p["ci"]["imageId"], "CREATE_UNCERTAIN")
+            and candidate["Image"] == p["ci"]["imageId"], owner_error(p, candidate))
     return candidate
 
 
@@ -102,7 +102,7 @@ def observe(p, rt, *, resume=None, archive=None, verified_package=None):
         elif rt.inspect(p["container"], missing=True) is None:
             raise Held("INSTALLED_SERVICE_MISSING")
     if resume:
-        own = ownership(p, rt, resume)["Id"]
+        own = resume_owner(p, rt, resume)
     else:
         require(rt.inspect(p["container"], missing=True) is None, "SERVICE_EXISTS")
         own = None
@@ -138,9 +138,9 @@ def plan(p, runtime=None, *, resume=None):
         stamp = hashlib.sha256(frame_spec.canonical(body)).hexdigest()
         if resume:
             require(stamp == resume and read(root, "plan.json") == body, "PLAN_CHANGED")
-            cid = ownership(p, rt, resume)["Id"]
+            cid = resume_owner(p, rt, resume)
             req["Labels"][LABEL] = stamp
-            doc = verify_creation(p, rt, root, body, req, defaults, cid)
+            doc = verify_resume(p, rt, root, body, req, defaults, cid)
             if (root / "receipt.json").exists():
                 require(snapshot(doc) == read(root, "receipt.json")["frameSha256"], "INSTALL_RECEIPT_DRIFT")
         return {"status": "PLANNED", "planSha256": stamp, "plan": body}
@@ -286,10 +286,10 @@ def finish(p, rt, root, req, defaults, networks, cid):
         return doc
 
     doc = checked()
-    if never_started(doc):
-        require(not any((root / name).exists() for name in ("generation.json", "signal.json")), "GENERATION_CHANGED")
-        confirm_start(p, rt, root, doc, networks, cid)
-        rt.start(cid)
+    if "generation" in p:
+        doc = start_install(p, rt, root, networks, cid, checked)
+    elif never_started(doc):
+        start_once(rt, root, cid)
         doc = checked()
     require(read(root, "start-intent.json") == {"cid": cid} and doc["State"]["Running"]
             and doc["State"]["Pid"] > 0 and doc["RestartCount"] == 0, "GATE_NOT_RUNNING")
@@ -466,10 +466,10 @@ def apply(p, stamp, runtime=None):
             require(digest(body) == stamp, "PLAN_CHANGED")
             req["Labels"][LABEL] = stamp
             claim = install_claim(p, req, stamp)
-            if pending:
-                require(read(root, "install-intent.json") == claim, "INSTALL_INTENT_CHANGED")
-                cid = ownership(p, rt, stamp)["Id"]
-            else:
+            if pending and "generation" not in p:
+                cid = ordinary_owner(p, rt, root, claim)
+            elif not pending:
+                # The same immutable image is used if CREATE needs another dispatch.
                 archive.seek(0)
                 rt.load(archive, body["artifact"])
                 frame_spec.check_image_volumes(rt.image_defaults(req["Image"]).get("Volumes"), p)
@@ -478,11 +478,11 @@ def apply(p, stamp, runtime=None):
                 root.mkdir(mode=0o700, exist_ok=True)
                 sync_dir(root.parent)
                 confirm(root, "plan.json", body)
-                record(root, "install-intent.json", claim)
-                try:
-                    cid = rt.create(p["container"], req)
-                except Exception:
-                    raise Held("CREATE_UNCERTAIN") from None
+            if "generation" in p:
+                cid = create_install(p, rt, root, body, req, defaults, claim)
+            elif not pending:
+                operation.record(root, "install-intent.json", claim)
+                cid = dispatch_create(p, rt, req)
             require(matches(SHA, cid), "CREATE_UNCERTAIN")
             verify_creation(p, rt, root, body, req, defaults, cid)
             confirm(root, "created.json", {"cid": cid})
@@ -673,27 +673,76 @@ def apply_install(p, stamp, runtime):
             if rt.inspect(cid)["State"]["Status"] == "exited":
                 # isolate() verifies the CID, started epoch, frame and signal before parking.
                 return _rollback(p, stamp, rt)
-        intent = root / "install-intent.json"
-        if not intent.exists():
-            result = _apply(p, stamp, rt)
-            if result.get("reason") != "CREATE_UNCERTAIN" or not intent.is_file():
-                return result
-            # Lost reply. Reconcile the durable claim once, never dispatch CREATE again.
-            rt.pause()
-            require(intent.is_file(), "INSTALL_INTENT_CHANGED")
-        # Absence cannot distinguish a delayed CREATE from one never sent.
-        # Pending requests pass through ownership() and cannot dispatch again.
         return _apply(p, stamp, rt)
     except Exception as exc:
         return {"status": "HELD", "reason": reason(exc)}
 
 
-def confirm_start(p, rt, root, doc, networks, cid):
-    if "generation" in p:
-        from .generation import verify_empty
-        saved = read(root, "plan.json")
-        verify_empty(p, rt, None, saved, dict(doc, NetworkSettings={"Networks": networks}))
+def owner_error(p, candidate):
+    return "INSTALL_OWNER_CHANGED" if "generation" in p and candidate is not None else "CREATE_UNCERTAIN"
+
+
+def resume_owner(p, rt, stamp):
+    if "generation" in p and rt.inspect(p["container"], missing=True) is None:
+        return None
+    return ownership(p, rt, stamp)["Id"]
+
+
+def verify_resume(p, rt, root, body, req, defaults, cid):
+    if cid is not None:
+        return verify_creation(p, rt, root, body, req, defaults, cid)
+    require(not any((root / f).exists() for f in ("created.json", "start-intent.json", "receipt.json"))
+            and read(root, "install-intent.json") == install_claim(p, req, root.name), "INSTALL_INTENT_CHANGED")
+
+
+def ordinary_owner(p, rt, root, claim):
+    require(read(root, "install-intent.json") == claim, "INSTALL_INTENT_CHANGED")
+    return ownership(p, rt, root.name)["Id"]
+
+
+def dispatch_create(p, rt, req):
+    try:
+        return rt.create(p["container"], req)
+    except Exception:
+        raise Held("CREATE_UNCERTAIN") from None
+
+
+def create_install(p, rt, root, body, req, defaults, claim):
+    def observed():
+        doc = operation.named_effect(rt, p["container"], LABEL, root.name, "INSTALL_OWNER_CHANGED")
+        if doc is None:
+            return None
+        cid = ownership(p, rt, root.name)["Id"]
+        require(cid == doc["Id"], "INSTALL_OWNER_CHANGED")
+        verify_creation(p, rt, root, body, req, defaults, cid)
+        return {"cid": cid}
+
+    return operation.reconcile(root, "install", claim, observed, lambda: dispatch_create(p, rt, req),
+                               proof="created.json")["cid"]
+
+
+def start_once(rt, root, cid):
+    require(not any((root / name).exists() for name in ("generation.json", "signal.json")), "GENERATION_CHANGED")
     confirm(root, "start-intent.json", {"cid": cid})
+    rt.start(cid)
+
+
+def start_install(p, rt, root, networks, cid, checked):
+    from .generation import verify_empty
+
+    def observed():
+        doc = checked()
+        if never_started(doc):
+            return None
+        require(doc["State"]["Running"] and doc["RestartCount"] == 0, "GATE_NOT_RUNNING")
+        return {"cid": cid, "epoch": operation.epoch(doc)}
+
+    def start():
+        verify_empty(p, rt, None, read(root, "plan.json"), dict(checked(), NetworkSettings={"Networks": networks}))
+        start_once(rt, root, cid)
+
+    operation.reconcile(root, "start", {"cid": cid}, observed, start, proof="started.json")
+    return checked()
 
 
 def gate_entries(p, signal, proof):
@@ -710,3 +759,29 @@ def stopped_proof(root, doc, observed):
             and doc["RestartCount"] == 0 and doc["State"]["StartedAt"] not in
             ("", "0001-01-01T00:00:00Z") and doc["State"]["Status"] == "exited", "GENERATION_CHANGED")
     return observed
+
+
+def network_peers(rt, own):
+    for row in rt.api("GET", "/containers/json?all=1"):
+        if row["Id"] != own:
+            yield rt.inspect(row["Id"])
+
+
+def check_aliases(rt, container, result, own=None):
+    for doc in network_peers(rt, own):
+        collect_aliases(result, doc)
+    require_free_name(container, result)
+
+
+def collect_aliases(result, doc):
+    for name, ep in doc["NetworkSettings"]["Networks"].items():
+        if name in result:
+            aliases = result[name]["aliases"]
+            aliases.update(ep.get("Aliases") or ())
+            aliases.update(ep.get("DNSNames") or ())
+            aliases.add(doc["Name"].lstrip("/"))
+
+
+def require_free_name(container, result):
+    require(all(container.lower() not in {a.lower() for a in net["aliases"]} for net in result.values()),
+            "ALIAS_UNAVAILABLE")
