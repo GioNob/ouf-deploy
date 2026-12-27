@@ -1763,7 +1763,13 @@ class Protocol(unittest.TestCase):
         self.assertNotIn("review_proof", jobs)
         self.assertEqual(jobs["migrate"]["needs"], ["apply", "review_migrate"])
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
-        self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
+        self.assertEqual(" ".join(jobs["migrate"]["if"].split()),
+            "${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.migration == 'true' && "
+            "((needs.review_migrate.result == 'success' && inputs.window_run == '') || "
+            "(inputs.window_run != '' && needs.review_migrate.result == 'skipped')) && " + full_cutover + " }}")
+        for phase in ("apply", "migrate"):
+            self.assertIn("inputs.window_run == ''", jobs["review_" + phase]["if"])
+        self.assertNotIn("window_run", jobs["review_sign"]["if"] + jobs["sign"]["if"])
         self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate", "review_sign"])
         self.assertIn(full_cutover, jobs["sign"]["if"])
         for phase in mandate.PHASES:
