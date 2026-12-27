@@ -39,9 +39,18 @@ def build(window, row, old_ca):
     cacerts = row["cacerts"]
     need(sha(image_file(pid, row["keytool"])) == row["keytoolSha256"]
          and sha(image_file(pid, cacerts)) == row["cacertsSha256"], "JDK_CONTENT_DRIFT")
+    return assemble(window, row, old_ca)
+
+
+def assemble(window, row, old_ca=None):
+    """First provisioning has only the new CA. Rollover retains both anchors."""
+    cacerts = row["cacerts"]
     work = window / row["label"]
     work.mkdir(mode=0o700)
-    for name, path in (("stage-old", old_ca), ("stage-new", window / "ca.pem")):
+    anchors = {"stage-new": window / "ca.pem"}
+    if old_ca is not None:
+        anchors = {"stage-old": old_ca, **anchors}
+    for name, path in anchors.items():
         (work / f"{name}.pem").write_bytes(path.read_bytes())
     original = listed(keytool(row, work, "-list", "-rfc", "-keystore", cacerts,
                               "-storetype", "PKCS12", "-storepass", PASSWORD))
@@ -52,7 +61,7 @@ def build(window, row, old_ca):
     keytool(row, work, "-importkeystore", "-noprompt", "-srckeystore", cacerts,
             "-srcstoretype", "PKCS12", "-srcstorepass", PASSWORD, "-destkeystore", target,
             "-deststoretype", "PKCS12", "-deststorepass", PASSWORD)
-    for alias in ("stage-old", "stage-new"):
+    for alias in anchors:
         pem = f"{alias}.pem"
         value = fingerprint((work / pem).read_bytes())
         need(alias not in expected and value not in expected.values(), "STAGE_CA_COLLISION")

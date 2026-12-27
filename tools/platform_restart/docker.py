@@ -152,6 +152,13 @@ class Docker:
         found, name, _, _, _, image, entry, cmd = json.loads(raw)
         return dict(Id=found, Name=name, Image=image, Config=dict(Entrypoint=entry, Cmd=cmd))
 
+    def install_frame(self, cid):
+        require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
+        # No environment or credentials are needed to identify the installed generation.
+        fmt = ('[{{json .Id}},{{json (index .Config.Labels "ouf.install.plan")}},'
+               '{{json .Mounts}},{{json .NetworkSettings.Networks}}]')
+        return json.loads(self.command("inspect", "--type", "container", "--format", fmt, cid))
+
     def release_frame(self, cid):
         # The compact journal owns the other fields of the API 1.44 snapshot.
         require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")

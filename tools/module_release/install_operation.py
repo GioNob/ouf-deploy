@@ -115,7 +115,7 @@ def observe(p, rt, *, resume=None, archive=None, verified_package=None):
     live = network_inventory(p, rt, own)
     facts = {"imageId": p["ci"]["imageId"], "Config": defaults, "networks": live}
     section = p["install"]
-    body, custody = approved_custody(p, facts, defaults)
+    body, custody = approved_custody(p, facts, defaults, fresh="generation" in p and not resume)
     plan = {**public_output.run_fields(), "operation": "module-install", "module": p["module"], "profileSha256": public_output.binding("profile", p),
             "ci": public_ci(p["ci"]), "artifact": artifact, "review": summary(p),
             "preconditions": {"absent": [p["container"], section["failedName"]], "pending": False,
@@ -601,8 +601,8 @@ def public_pin(row, facts):
     return facts
 
 
-def approved_custody(profile, facts, defaults):
-    body, custody = frame_spec.create_with_custody(profile, facts, EMPTY_LABEL)
+def approved_custody(profile, facts, defaults, *, fresh=False):
+    body, custody = frame_spec.create_with_custody(profile, facts, EMPTY_LABEL, fresh=fresh)
     public_output.begin(profile, {}, defaults)
     binds = profile["install"].get("binds", [])
     return install_environment(profile, body), [public_pin(row, observed) for row, observed in zip(binds, custody, strict=True)]
