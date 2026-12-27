@@ -8,8 +8,8 @@
     "semantic": ["ouf-semantic-registry", "5d16113302b9e26d999a6fccf1edc32d7ab690f2", 52087133920, "semantic-registry-governed-image"]
   },
   "sha256": {
-    "gateway": null, "m8": null, "udp": null, "ingestion": null, "mcp": null,
-    "evidence": null, "onboarding": null, "semantic": null, "snapshot": null, "postgres": null
+    "gateway": null, "m8": "3ad391f5efabdc7781304ac5927decdd455cf3c5833ad7dbedb1c9981e708b7b", "udp": "65aab644c333467a2f5ac7853bcba9967fc42817c48655743b3fbae15836fc23", "ingestion": "ed6cd6863bb1622441d572962d94b462aa3c828ec927a1f1ea291c1e847d4617", "mcp": "f8d8c22ad7127c4bd815856e4739ecbba5e67fef5864bbbe20df5effac9175fe",
+    "evidence": "3b668061b4b97a4151e2150ad2c0ff9c18ce4ac234b1c8becd5b9e84aaeaa018", "onboarding": "a66ddbe33689885fa0a37b593ba45a306de14f48064338ddf30e2d72520e1a73", "semantic": "1d2d9ab60bcc9eacf04f831e0683b60b1c417ec3da31e76b03c34085b44df271", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
   },
   "images": {
     "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",

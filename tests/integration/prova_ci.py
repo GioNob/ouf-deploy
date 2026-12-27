@@ -216,7 +216,7 @@ def snapshot(cfg):
             lab.run("java", "-Xmx4g", "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder",
                     "-cp", CI/"semantic.jar", "org.springframework.boot.loader.launch.PropertiesLauncher",
                     src, stage, timeout=1200)
-            shutil.copyfile(src/"LICENSE", stage/"LICENSE")
+            shutil.copyfile(src/"LICENSE.md", stage/"LICENSE")
             stage.rename(target)
     policy = lab.ontopia.inventory(target)
     lab.require(policy["commit"] == commit, "OntoPiA")
