@@ -25,8 +25,8 @@ from vertical_mock_admin import OPERATION, VerticalMockAdmin
 from source_api_quota import execute as quota
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
-    if (state / "d213-active").exists() and (req["phase"] in ("rollback", "return")
-            or req.get("direction") in ("return", "compensate") and req["phase"] != "plan"):
+    if (req.get("phase") in ("rollback", "return") or req.get("direction") in ("return", "compensate")
+            and req.get("phase") != "plan") and (state / "d213-active").exists():
         from store import save
         save(state / "d213-active", None, replace=True)
     if req.get("operation") == "d213-databases":
