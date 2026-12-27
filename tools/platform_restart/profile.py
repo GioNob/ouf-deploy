@@ -90,9 +90,10 @@ def validate_gate(gate, probe, level_timeout):
         fields(gate, "entrypoint identity")
         identity = gate["identity"]
         require(type(identity) is dict, "INVALID_IDENTITY")
-        if identity.get("source") == "module-release":
+        if identity.get("source") in ("module-release", "module-install"):
             keys = "source executorRoot module journalRoot"
             if "receiptSigning" in identity:
+                require(identity["source"] == "module-release", "INVALID_IDENTITY")
                 keys += " receiptSigning"
                 signer = identity["receiptSigning"]
                 fields(signer, "publicKey openssl")

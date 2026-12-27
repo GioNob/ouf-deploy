@@ -83,7 +83,7 @@ def bind_shape(entry, roots, profile):
     return bind_mount(entry, source, target)
 
 
-def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
+def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=(), fresh=False):
     mount = bind_shape(entry, roots, profile)
     check(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"), "BIND_CUSTODY_UNPROVEN")
     parts = path(entry["source"]).parts[1:]
@@ -103,6 +103,21 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
         fd = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK, fd)
         info = os.fstat(fd)
         owners = bind_owners(entry, mount, info, writable_uid)
+        if fresh and not mount["ReadOnly"]:
+            check(stat.S_ISDIR(info.st_mode) and info.st_uid == writable_uid
+                  and stat.S_IMODE(info.st_mode) == 0o700, "GENERATION_WRITABLE_OWNER_OR_MODE")
+            with os.scandir(fd) as entries:
+                check(next(entries, None) is None, "GENERATION_WRITABLE_NOT_EMPTY")
+        if entry["mode"] == "dirRo" and "generation" in profile:
+            for variable in profile["install"].get("env", []):
+                if not variable["name"].endswith("_FILE"):
+                    continue
+                child = path(variable["value"])
+                if child.parent == path(entry["target"]):
+                    meta = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+                    check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                          and meta.st_uid in owners and not meta.st_mode & 0o027,
+                          "GENERATION_FILE_CUSTODY")
         shared = not mount["ReadOnly"] and info.st_gid in writable_groups
         check(info.st_uid in owners and not info.st_mode & (0o002 if shared else 0o022)
               and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)), "BIND_SOURCE_CUSTODY")
@@ -196,17 +211,19 @@ def install_shape(spec):
     targets = [path(m["Target"]) for m in mounts] + [path(target) for target, _ in tmp]
     check(all(disjoint(target, targets[:i]) for i, target in enumerate(targets)), "MOUNT_TARGET_OVERLAP")
     env = validate_env(section["env"], mcp_install=spec.get("module") == "mcp" and "generation" in spec)
-    check_file_env(env, mounts)
+    check_file_env(env, mounts, generation="generation" in spec)
     return mounts, dict(tmp), env
 
 
-def check_file_env(env, mounts):
+def check_file_env(env, mounts, *, generation=False):
     """Check validated NAME=value entries against the final Docker HostConfig.Mounts."""
-    ro = {m["Target"] for m in mounts if m["Type"] == "bind" and m.get("ReadOnly") is True}
+    ro = {m["Target"]: m for m in mounts if m["Type"] == "bind" and m.get("ReadOnly") is True}
     for entry in env:
         name, _, value = entry.partition("=")
         if name.endswith("_FILE"):
-            check(value in ro, "FILE_ENV_REQUIRES_RO_BIND")
+            parent = ro.get(str(path(value).parent), {})
+            check(value in ro or generation and parent.get("BindOptions") == {"NonRecursive": True},
+                  "FILE_ENV_REQUIRES_RO_BIND")
 
 
 def check_image_volumes(image_config_volumes, spec) -> None:
@@ -237,13 +254,14 @@ def create_request(spec, image_facts, plan_sha256):
                            "RestartPolicy": {"Name": "no"}}})
 
 
-def create_with_custody(spec, image_facts, plan_sha256):
+def create_with_custody(spec, image_facts, plan_sha256, *, fresh=False):
     request = create_request(spec, image_facts, plan_sha256)
     section = install_section(spec["install"])
     uid = int(section["user"].split(":")[0])
     groups = set(map(int, section["groupAdd"] + section["user"].split(":")[1:]))
     try:
-        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid, writable_groups=groups)[1]
+        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid,
+                              writable_groups=groups, fresh=fresh)[1]
                    for row in section["binds"]]
     except OSError:
         raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
