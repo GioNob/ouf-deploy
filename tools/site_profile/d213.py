@@ -30,7 +30,7 @@ STATE = {"udp": ["indice"], "ingestion": ["giornale", "autorita"]}
 SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy", "udp-policy", "ingestion-policy")
 ACCESS_SECRETS = ("fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy",
                   "onboarding-private-value", "udp-private-value", "identity", "cursors", "gateway-oidc",
-                  "onboarding-owner", "udp-owner", "ingestion-owner", "semantic-proposal",
+                  "onboarding-owner", "udp-owner", "ingestion-owner", "semantic-proposal", "csv-semantic",
                   "client-onboarding", "client-authorization", "client-ingestion", "client-udp", "client-semantic")
 PUBLIC = ("ca.pem", "postgres.crt", "truststore")
 SPRING = "/app/config/application.properties"

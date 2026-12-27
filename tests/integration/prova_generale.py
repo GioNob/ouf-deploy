@@ -762,7 +762,7 @@ def provision(root, site, cfg, out):
                 put(dest/name, (folder/name).read_bytes(), uid)
             for name in ("catalogo.json","rilascio.json"):
                 put(base/name, (out/name).read_bytes(), uid)
-            key(base/"csv-semantic", uid)
+            key(base/"csv-semantic", uid, binary=True)
             key(base/"semantic-proposal", uid)
             put(base/"client-semantic", (base/"clients/semantic").read_bytes(), uid)
     (base/"sql").mkdir(exist_ok=True)

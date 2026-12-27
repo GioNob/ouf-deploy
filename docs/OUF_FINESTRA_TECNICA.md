@@ -20,6 +20,16 @@ python3 -B -m tools.site_profile.operations preflight "$BATCH" "$STATE" \
 - Il preflight verifica i permessi di `access.codeRoot` senza aprire i file. Usare una copia del solo codice, leggibile da tutti, con cartelle leggibili e attraversabili e antenati attraversabili. Non allargare i permessi di home private, materiale di sito o credenziali.
 - Il controllo non interroga il sito. Il custode verifica a parte segreti, riferimenti privati R3 e testa autenticata. Il programma verifica presenza e formato dei riferimenti al book senza leggere le credenziali. Il preflight non attesta lo stato dei writer.
 
+### Formato dei file riservati del custode
+
+Un formato diverso ferma il modulo all'avvio. Il custode controlla solo la dimensione del file, mai il contenuto.
+
+| File | Contenuto | Byte |
+|---|---|---|
+| `csv-semantic` | 32 byte casuali, senza codifica | 32 |
+| `udp-private-value` | 32 byte casuali in base64 | 44 |
+| `semantic-proposal`, `mcp-fingerprint`, `cursors`, `onboarding-owner`, `udp-owner`, `ingestion-owner` | 32 byte casuali in esadecimale, senza a capo | 64 |
+
 ## Esecuzione e conferme
 
 Seguire `steps` in ordine, usare `nextA2` per individuare il run e la fase dell'esecutore. Le righe interattive contengono comandi di consultazione e decisioni da dare nel sistema indicato. Non eseguire la lista come script. I passi 4 e 8 richiedono i controlli locali IAM e di isolamento del gestore. Manca un comando unico per applicarli su qualsiasi sito. Non arrestare i predecessori richiesti pronti da apply. Non permettere scritture sui due archivi.
