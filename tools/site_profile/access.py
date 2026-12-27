@@ -333,7 +333,7 @@ def spaces(site, uids):
 
 def prepare(site, folder, staging, uids, previous=None):
     a = site["access"]
-    fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
+    fields({k: v for k, v in a.items() if k != "initialCertificateDays"}, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
            "statePort installationId timeoutSeconds catalogHash openData control gateway previousGateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
            "operatorRole owner renewSeconds warningDays certificates codeRoot")
@@ -409,7 +409,6 @@ def prepare(site, folder, staging, uids, previous=None):
     _write(staging / "storage.json", storage)
     for role, profile in producers.items():
         _write(staging / ("tokens-" + role + ".json"), profile)
-    jobs(site, staging, producers)
     return dict(mounts=mounts, env=env, urls=urls, scopes=scopes, data=data, exchange=exchange,
                 routes=routes, listener=listener, producers=producers)
 
@@ -475,9 +474,9 @@ def check(site, ctx, profiles, staging):
         require(expected.items() <= env.items(), "CSV env drift")
 
 
-def jobs(site, staging, producers):
+def jobs(site, staging, producers, permissions=None):
     from tools.storage.generation import units as storage_units
-    from .renew import issuer_unit, units
+    from .renew import initial_days, issuer_unit, names, units
     a = site["access"]
     code = str(frame_spec.path(a["codeRoot"]))
     generation = a["storage"]["generation"]
@@ -503,7 +502,21 @@ def jobs(site, staging, producers):
     for name, content in storage_units(a["storage"], a["storage"]["root"],
                                        entry=code + "/tools/storage/generation.py", python="/usr/bin/python3").items():
         (staging / name).write_bytes(content.encode("ascii"))
-    _write(staging / "tls.json", dict(certificates={k: v for k, v in tls.items() if k != "storage"},
+    days = initial_days(a)
+    initial = {role: ["--initial-days", str(days), site["files"]["ca.pem"], "initial", role, *names(site, role)]
+               for role in sorted(a["pins"])}
+    storage = a["storage"]
+    policy = None
+    if permissions and permissions["target"]:
+        steps = permissions["proposals"]
+        policy = dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"],
+                      version=len(steps)+1, assignments=len(steps[0]["arguments"]["roleCatalogue"]["assignments"]),
+                      grants=len(permissions["bundle"]["grants"])+sum(len(s["members"]) for s in steps))
+    inventory = dict(root=site["root"], storageRoot=storage["root"],
+                     storageTls=storage["configDir"]+"/"+storage["renewal"]["server"]["tlsDir"],
+                     policyUntil=a["policyUntil"], policy=policy, generation=generation,
+                     caSha256=site["files"]["ca.pem"], postgresSha256=site["files"]["postgres.crt"])
+    _write(staging / "tls.json", dict(initial=initial, inventory=inventory, certificates={k: v for k, v in tls.items() if k != "storage"},
                                       issuers=sorted(issuers), warningDays=a["warningDays"]))
     for label, interval, writable in [
             ("tls", 3600, None),

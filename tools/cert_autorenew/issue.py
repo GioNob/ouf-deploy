@@ -11,8 +11,15 @@ import certs
 from common import Held, file, need, sha, sync_dir
 
 
-def stage(state, credentials, ca_pin, current, role, *hosts):
-    need(re.fullmatch("[a-f0-9]{64}", current) and hosts and role in
+def stage(state, credentials, ca_pin, current, role, *hosts, initial_days=None):
+    days = 90
+    if initial_days is not None:
+        need(current == "initial" and role != "postgres" and type(initial_days) is int
+             and 90 <= initial_days <= 180, "INITIAL_LIFETIME")
+        days = initial_days
+    else:
+        need(re.fullmatch("[a-f0-9]{64}", current), "ISSUANCE_SCOPE")
+    need(hosts and role in
          ("mcp", "m8", "gateway", "semantic", "onboarding", "authorization", "udp", "ingestion", "postgres"),
          "ISSUANCE_SCOPE")
     ca = credentials / "ca.pem"
@@ -21,7 +28,7 @@ def stage(state, credentials, ca_pin, current, role, *hosts):
     target = state / current
     server, client = role != "authorization", role != "postgres"
     if not target.exists():
-        profile = SimpleNamespace(HOST=hosts[0], LEAF_DAYS=90, P256=True,
+        profile = SimpleNamespace(HOST=hosts[0], LEAF_DAYS=days, P256=True,
                                   TARGETS={"ca.pem": (ca,), "issuer.key": (file(credentials / "issuer.key"),)})
         with tempfile.TemporaryDirectory(dir=state) as work:
             pair = Path(work) / "pair"
@@ -37,7 +44,7 @@ def stage(state, credentials, ca_pin, current, role, *hosts):
     need(target.resolve() == target and sha(target / "ca.pem") == ca_pin, "ISSUANCE_DRIFT")
     leaf = file(target / "server.pem")
     file(target / "server.key")
-    certs.verify_pair(target, 90, hosts, client, server)
+    certs.verify_pair(target, days, hosts, client, server)
     pin = certs.fingerprint(leaf.read_bytes())
     need(pin != current, "ISSUANCE_UNCHANGED")
     return pin
@@ -46,7 +53,13 @@ def stage(state, credentials, ca_pin, current, role, *hosts):
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        print(stage(Path(os.environ["STATE_DIRECTORY"]), Path(os.environ["CREDENTIALS_DIRECTORY"]), *sys.argv[1:]))
+        args = sys.argv[1:]
+        initial = None
+        if args[:1] == ["--initial-days"]:
+            need(len(args) >= 6 and args[1].isdigit(), "INITIAL_LIFETIME")
+            initial, args = int(args[1]), args[2:]
+        print(stage(Path(os.environ["STATE_DIRECTORY"]), Path(os.environ["CREDENTIALS_DIRECTORY"]),
+                    *args, initial_days=initial))
     except Held as error:
         print(str(error), file=sys.stderr)
         sys.exit(75 if str(error).endswith("_TIMEOUT") else 2)

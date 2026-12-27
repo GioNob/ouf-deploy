@@ -281,6 +281,15 @@ class Access(unittest.TestCase):
         self.assertIn("/tools/storage/generation.py renew " + cfg["root"] + "\n", service)
         self.assertNotIn("storage", load(self.stage / "tls.json")["certificates"])
 
+    def test_initial_lifetime(self):
+        self.a["initialCertificateDays"] = 150
+        self.build()
+        tls = load(self.stage / "tls.json")
+        self.assertEqual(set(tls["initial"]), set(self.a["pins"]))
+        self.assertEqual(tls["initial"]["gateway"][:2], ["--initial-days", "150"])
+        self.assertEqual(tls["inventory"]["policyUntil"], self.a["policyUntil"])
+        self.assertIn("StateDirectory=ouf-new-tls", (self.stage / "ouf-new-tls.service").read_text())
+
     def test_internal_issuer(self):
         for role in (*self.a["pins"], "postgres"):
             self.a["certificates"][role]["renewalUnit"] = "ouf-new-issue-" + role + ".service"

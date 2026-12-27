@@ -283,9 +283,12 @@ class Owner:
         need(hashes(live(tls.select(self.policies))) == expected, "R3_PAIR_CHANGED")
 
 
-def notify(status, **data):
+def notify(status, *, observed=None, **data):
+    if observed is not None:
+        data["leafDates"] = [certs.dates(cert)[1].isoformat() for cert, _ in pairs(observed)]
     result = dict(schema="ouf.r3.cert-renewal.status.v1", status=status,
                   completedAt=utc_now().isoformat(), **data)
+    renewal.remember_renewal(STATUS, result)
     atomic_json(STATUS, result, 0o644)
     journal("result", **result)
 
@@ -333,7 +336,7 @@ def cutover(cfg, action, version, now):
         raw = live(scope["files"])
         atomic_json(WORK / f"confirmed-{version}.json", hashes(raw), 0o600)
         notify("RITORNO" if (WORK / f"restored-{version}.json").exists() else "RINNOVATO",
-               sequence=version, fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)],
+               observed=raw, sequence=version, fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)],
                leafNotAfter=expiry(raw).isoformat())
         return
     # Return to the original Semantic also retains the renewable TLS observer.
@@ -392,7 +395,7 @@ def tick(cfg, now):
         if not due:
             validate(raw, scope["pins"])
             owner.verify(hashes(raw), application=False)
-            notify("OK", sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
+            notify("OK", observed=raw, sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
                    caNotAfter=ca_end.isoformat(), caWarning=ca_end - now <= timedelta(days=180))
             return
         journal("due", sequence=owner.version, days=(leaf_end - now).days)
@@ -409,7 +412,7 @@ def tick(cfg, now):
     tx = refresh_expired(tx, now)
     status = resume(tx, owner, now)
     raw = live(scope["files"])
-    notify(status, sequence=owner.version, runId=tx["runId"], leafNotAfter=expiry(raw).isoformat(),
+    notify(status, observed=raw, sequence=owner.version, runId=tx["runId"], leafNotAfter=expiry(raw).isoformat(),
            **({"failure": tx["failure"]} if status == "RITORNO" and "failure" in tx else {}),
            fingerprints=[certs.fingerprint(cert) for cert, _ in pairs(raw)])
     if status != "RETRY":

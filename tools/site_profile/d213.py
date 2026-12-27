@@ -494,6 +494,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         if permissions:
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)
+        access.jobs(site, staging, ctx["producers"], permissions)
     profiles, databases, inventories = {}, {}, {}
     delivery = {}
 

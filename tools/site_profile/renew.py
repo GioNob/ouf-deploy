@@ -20,6 +20,8 @@ def units(root, code, name, filename, pin, interval, writable=None):
     service = ("[Unit]\nAfter=network-online.target\n[Service]\nType=oneshot\nUMask=0077\n"
                "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nSuccessExitStatus=75\n"
                f"ExecStart=/usr/bin/python3 -I -B {code}/tools/site_profile/renew.py {root}/{filename} {pin}\n")
+    if filename == "tls.json":
+        service += f"StateDirectory={base}\nStateDirectoryMode=0700\n"
     if writable:
         service += f"ReadWritePaths={writable}\n"
     timer = ("[Timer]\nOnBootSec=10s\nAccuracySec=1s\n"
@@ -106,6 +108,13 @@ def refresh(profile):
     return 75 if pending else 0
 
 
+def initial_days(access):
+    days = access.get("initialCertificateDays", 120)
+    if type(days) is not int or not 90 <= days <= 180:
+        raise ValueError("Initial certificate lifetime")
+    return days
+
+
 def names(site, role):
     a = site["access"]
     if role == "gateway":
@@ -156,7 +165,8 @@ def candidate_pin(site, folder, role, path):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
 
 
-def certificates(profile):
+def certificates(profile, outcomes=None):
+    outcomes = {} if outcomes is None else outcomes
     pending = refused = False
     for name, row in profile["certificates"].items():
         path = row["certificate"]
@@ -167,19 +177,22 @@ def certificates(profile):
             for attempt in range(2):
                 der = ssl.PEM_cert_to_DER_cert(Path(path).read_text(encoding="ascii"))
                 if hashlib.sha256(der).hexdigest() != row["sha256"]:
-                    print("TLS pin refused", name, file=sys.stderr)
+                    outcomes[name] = "impronta diversa"
                     refused = True
                     break
                 if not run("openssl", "x509", "-in", path, "-noout", "-checkend", str(profile["warningDays"]*86400)):
                     if run("openssl", "verify", "-no-CApath", "-no-CAstore", "-CAfile", row["chain"],
                            "-untrusted", row["chain"], path):
+                        outcomes[name] = "catena non valida"
                         refused = True
+                    elif attempt:
+                        outcomes[name] = "verificato"
                     break
-                print("TLS renewal due", name, file=sys.stderr)
                 if attempt:
                     pending = True
                     break
                 unit = row["renewalUnit"]
+                outcomes[name] = "in attesa"
                 failed = run("systemctl", "start", unit)
                 if name in profile.get("issuers", ()):
                     if failed:
@@ -188,29 +201,41 @@ def certificates(profile):
                         if result.returncode or result.stdout.strip() != b"2":
                             pending = True
                             break
-                        print("TLS issuance refused", name, file=sys.stderr)
+                        outcomes[name] = "emissione rifiutata"
                     else:
-                        print("TLS staged, coordinated switch missing", name, file=sys.stderr)
+                        outcomes[name] = "preparato, cambio da coordinare"
                     refused = True
                     break
                 if failed:
                     pending = True
                     break
         except ValueError:
+            outcomes[name] = "da verificare"
             refused = True
         except (OSError, subprocess.TimeoutExpired):
+            outcomes[name] = "da verificare"
             pending = True
     return 2 if refused else 75 if pending else 0
 
 
-def main(path, expected):
+def main(path, expected, check_only=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     try:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != expected:
             return 2
         profile = json.loads(raw)
-        return certificates(profile) if path.name == "tls.json" else refresh(profile)
+        if check_only and (path.name != "tls.json" or "inventory" not in profile):
+            return 2
+        if path.name != "tls.json":
+            return refresh(profile)
+        outcomes = {}
+        result = 0 if check_only else certificates(profile, outcomes)
+        if "inventory" in profile:
+            from tools.site_profile.expiry import monitor
+            check = monitor(profile, Path(os.environ["STATE_DIRECTORY"]), outcomes)
+            return result or check
+        return result
     except OSError:
         return 75
     except Exception:
@@ -218,4 +243,6 @@ def main(path, expected):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), sys.argv[2]))
+    if sys.argv[3:] not in ([], ["--check"]):
+        sys.exit(2)
+    sys.exit(main(Path(sys.argv[1]), sys.argv[2], bool(sys.argv[3:])))

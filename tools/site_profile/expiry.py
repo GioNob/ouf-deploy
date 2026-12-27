@@ -1,0 +1,258 @@
+"""Read public certificates and redacted owner observations. Never activate a renewal."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import tempfile
+
+DAY = 86400
+UNKNOWN = "da verificare"
+R3 = Path("/var/lib/ouf-r3-cert-renewal/status.json")
+IMPACT = {
+    "gateway": "si interrompono le chiamate interne tra servizi",
+    "public": "gli utenti non raggiungono il sito in HTTPS",
+    "iam": "i servizi non ottengono nuovi token di accesso",
+    "m8": "non partono nuove analisi delegate",
+    "mcp": "il chatbot non raggiunge i servizi protetti",
+    "authorization": "si blocca la verifica dei permessi",
+    "onboarding": "si fermano caricamenti e gestione delle pratiche",
+    "semantic": "si fermano analisi e verifiche dei significati",
+    "udp": "si fermano consegna e lettura dei dati",
+    "ingestion": "si ferma il trasferimento dei lotti CSV",
+    "postgres": "i moduli non aprono nuove connessioni alla banca dati",
+    "ca": "i servizi non riconoscono i certificati interni",
+    "storage": "si fermano accesso ai file e lettura del lago",
+    "storage-ca": "i servizi non riconoscono lo spazio dei file",
+    "r3-provider": "Semantic non raggiunge il fornitore di vocabolari",
+    "r3-southbound": "il fornitore non raggiunge il collegamento esterno",
+    "r3-ca": "si interrompe la ricerca esterna di vocabolari",
+    "policy": "scadono i permessi e si fermano i controlli delle pratiche CSV",
+}
+
+
+def threshold(seconds):
+    return next((d for d in (0, 7, 14, 30, 60) if seconds <= d * DAY), None)
+
+
+def instant(value):
+    if not isinstance(value, str):
+        raise ValueError
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError
+    return dt.timestamp()
+
+
+def read(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1048576:
+        raise ValueError
+    return path.read_bytes()
+
+
+def fresh(path, now):
+    data = json.loads(read(path))
+    if not isinstance(data, dict) or not 0 <= now - instant(data["completedAt"]) <= 36 * 3600:
+        raise ValueError
+    return data
+
+
+def dates(path, pin=None, file_pin=None, seen=None):
+    raw = read(path)
+    if file_pin and hashlib.sha256(raw).hexdigest() != file_pin:
+        raise ValueError
+    pattern = rb"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+    if not raw.strip() or re.sub(pattern, b"", raw).strip():
+        raise ValueError
+    for pem in re.findall(pattern, raw):
+        der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
+        if seen is not None and der in seen:
+            continue
+        if pin and hashlib.sha256(der).hexdigest() != pin:
+            raise ValueError
+        output = subprocess.run(["openssl", "x509", "-noout", "-enddate"], input=pem+b"\n",
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5)
+        end = ssl.cert_time_to_seconds(output.stdout.decode("ascii").split("=", 1)[1].strip())
+        if seen is not None:
+            seen.add(der)
+        yield end
+
+
+def policy(cfg, now):
+    rows = json.loads(read(Path(cfg["root"])/"rotte.json"))["routes"]
+    until = cfg["policyUntil"]
+    if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
+            or [r.get("policyUntil") for r in rows if r.get("operation") == "PREFLIGHT"] != [until]):
+        raise ValueError
+    data = fresh(Path("/run") / ("ouf-"+cfg["generation"]+"-policy.json"), now)
+    if (not cfg["policy"] or any(data[k] != v for k, v in cfg["policy"].items())
+            or data["complete"] is not True or instant(data["until"]) != instant(until)):
+        raise ValueError
+    return instant(until)
+
+
+def observe(profile, now, outcomes):
+    cfg = profile["inventory"]
+    root, storage = Path(cfg["root"]), Path(cfg["storageRoot"])
+    rows = {}
+
+    def add(key, impact, owner, automatic, source, result=None):
+        row = rows[key] = dict(impact=impact, owner=owner, automatic=automatic, until=None, level=UNKNOWN)
+        if result:
+            row["lastRenewal"] = result
+        try:
+            end = source()
+            row.update(until=datetime.fromtimestamp(end, timezone.utc).isoformat(), level=threshold(end-now))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError, OverflowError):
+            pass
+
+    for name, spec in profile["certificates"].items():
+        owner = {"iam": "gestore IAM", "public": "gestore Gateway", "postgres": "DBA"}.get(name, "gestore OUF")
+        def leaf():
+            if outcomes.get(name) in ("impronta diversa", "catena non valida", UNKNOWN):
+                raise ValueError
+            end, = dates(Path(spec["certificate"]), spec["sha256"])
+            if name == "postgres":
+                actual, = dates(root/"postgres.crt", spec["sha256"], cfg["postgresSha256"])
+                if actual != end:
+                    raise ValueError
+            return end
+        add(name, IMPACT[name], owner, False, leaf, outcomes.get(name))
+    seen = set()
+    try:
+        authorities = list(dates(root/"ca.pem", file_pin=cfg["caSha256"], seen=seen))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        authorities = [None]
+    for i, end in enumerate(authorities):
+        add("ca" if not i else f"chain-0-{i}", IMPACT["ca"], "custode CA interna", False, lambda: end)
+    # A chain can contain multiple intermediates. Keep each deadline separately.
+    chains = {}
+    for name, spec in profile["certificates"].items():
+        chains.setdefault(spec["chain"], []).append(name)
+    for i, (path, names) in enumerate(sorted(chains.items()), 1):
+        key = "chain-"+str(i)
+        impact = "si interrompe la fiducia TLS per " + ", ".join(sorted(names))
+        try:
+            ends = list(dates(Path(path), seen=seen))
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            ends = [None]
+        for j, end in enumerate(ends):
+            add(key+"-"+str(j), impact, "gestore della catena TLS", False, lambda: end)
+
+    for path, keys in ((storage/"state/status.json", ("storage", "storage-ca")),
+                       (R3, ("r3-provider", "r3-southbound"))):
+        try:
+            status = fresh(path, now)
+            if status["status"] not in ("OK", "RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OSError):
+            status = {}
+        for index, key in enumerate(keys):
+            def observed():
+                if status["status"] not in ("OK", "RINNOVATO", "RITORNO"):
+                    raise ValueError
+                if path == R3:
+                    return instant(status["leafDates"][index])
+                filename, field = (("server.pem", "leafNotAfter"), ("ca.pem", "caNotAfter"))[index]
+                end, = dates(storage/cfg["storageTls"]/filename)
+                if end != instant(status["served"][field]):
+                    raise ValueError
+                return end
+            result = status.get("lastRenewal", status.get("status"))
+            if result not in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
+                result = None
+            add(key, IMPACT[key], "timer R3" if path == R3 else "timer SeaweedFS", True,
+                observed, result)
+            if result:
+                try:
+                    at = instant(status.get("renewalAt", status.get("completedAt")))
+                    rows[key]["renewalAt"] = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    rows[key]["level"] = UNKNOWN
+    add("r3-ca", IMPACT["r3-ca"], "custode CA R3", False,
+        lambda: min(dates(Path("/etc/ouf/r3-cert-renewal/ca.crt"))))
+    add("policy", IMPACT["policy"], "amministratore Authorization e gestore rotte", False,
+        lambda: policy(cfg, now))
+    if rows["policy"]["level"] == UNKNOWN:
+        rows["policy"]["plannedUntil"] = cfg["policyUntil"]
+        rows["policy"]["plannedLevel"] = threshold(instant(cfg["policyUntil"])-now)
+    return rows
+
+
+def monitor(profile, directory, outcomes):
+    now = datetime.now(timezone.utc)
+    target = directory / "scadenze.json"
+    previous = {}
+    try:
+        previous = json.loads(read(target))["items"]
+        if not isinstance(previous, dict) or not all(isinstance(v, dict) for v in previous.values()):
+            raise ValueError
+    except FileNotFoundError:
+        pass
+    except (OSError, KeyError, TypeError, ValueError):
+        previous = {}
+    rows = observe(profile, now.timestamp(), outcomes)
+    pending = False
+    for key, row in rows.items():
+        old = previous.get(key, {})
+        level = row["level"]
+        if "lastRenewal" in row:
+            row.setdefault("renewalAt", now.isoformat())
+        else:
+            row["lastRenewal"] = old.get("lastRenewal", "non osservato")
+            row["renewalAt"] = old.get("renewalAt")
+        if level == UNKNOWN:
+            pending = True
+        if level is not None and (level != old.get("level") or row.get("plannedLevel") != old.get("plannedLevel")):
+            when = UNKNOWN if level == UNKNOWN else ("scaduto" if not level else f"entro {level} giorni")
+            if row.get("plannedLevel") is not None:
+                when += f" (termine previsto {row['plannedUntil']})"
+            print(f"{key} {when}, {row['impact']} (rinnovo a cura di {row['owner']}).", flush=True)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
+    tmp = Path(out.name)
+    try:
+        with out:
+            json.dump(dict(checkedAt=now.isoformat(), items=rows), out, indent=2, ensure_ascii=True)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return 75 if pending else 0
+
+
+def summary(path, now):
+    """Fixed status reader for an operator or a scheduled, read-only job."""
+    try:
+        data = json.loads(read(path))
+        items = data["items"]
+        if (not 0 <= now - instant(data["checkedAt"]) <= 36*3600
+                or not IMPACT.keys() <= items.keys()):
+            raise ValueError
+        pending = warning = False
+        for key, row in items.items():
+            if key not in IMPACT and not re.fullmatch("chain-[0-9]+-[0-9]+", key):
+                raise ValueError
+            level = row["level"]
+            if level == UNKNOWN:
+                pending = True
+                print(f"{key} da verificare.")
+            else:
+                end = instant(row["until"])
+                if level != threshold(end-instant(data["checkedAt"])):
+                    raise ValueError
+                if threshold(end-now) is not None:
+                    warning = True
+                    print(f"{key} scadenza {datetime.fromtimestamp(end, timezone.utc).date()}.")
+        return 75 if pending else 1 if warning else 0
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        print("Scadenze da verificare.")
+        return 75
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(summary(Path(sys.argv[1]), datetime.now(timezone.utc).timestamp()))

@@ -182,6 +182,15 @@ class RenewalTest(unittest.TestCase):
 
 @unittest.skipUnless(OPENSSL, "requires OpenSSL")
 class IssuanceTest(unittest.TestCase):
+    def test_remember_rotation(self):
+        old = dict(status="RITORNO", completedAt=NOW.isoformat())
+        main.remember_renewal(None, old)
+        with patch.object(main, "read_json", return_value=old):
+            result = dict(status="OK")
+            main.remember_renewal(None, result)
+        self.assertEqual(result["lastRenewal"], "RITORNO")
+        self.assertEqual(result["renewalAt"], NOW.isoformat())
+
     @unittest.skipUnless(os.name == "posix", "Linux issuer and directory fsync")
     def test_internal_stage(self):
         import issue
@@ -199,6 +208,11 @@ class IssuanceTest(unittest.TestCase):
                 state = root / role
                 state.mkdir()
                 args = (state, root, pin, "a"*64, role, *renew.names(cfg, role))
+                first = (state, root, pin, "initial", role, *renew.names(cfg, role))
+                issue.stage(*first, initial_days=120)
+                certs.lifetime(state / "initial/server.pem", 120)
+                with self.assertRaises(Held):
+                    issue.stage(*args, initial_days=120)
                 target = state / ("a"*64)
                 for cut in (1, 2):
                     with patch.object(issue, "sync_dir", side_effect=[None]*(cut-1)+[InterruptedError()]), \
@@ -206,6 +220,7 @@ class IssuanceTest(unittest.TestCase):
                         issue.stage(*args)
                     self.assertEqual(target.exists(), cut == 2)
                 with patch.object(certs, "prepare_pair", side_effect=AssertionError):
+                    certs.lifetime(target / "server.pem", 90)
                     self.assertEqual(issue.stage(*args), renew.candidate_pin(cfg, root, role, target / "server.pem"))
                     with self.assertRaises(Held):
                         issue.stage(*args[:5], "other.example")
