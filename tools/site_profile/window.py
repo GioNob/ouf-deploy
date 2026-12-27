@@ -162,10 +162,12 @@ def window(batch, state, *, returning=False, routes=None):
     head = state / "gateway-head"
     applied = opened = False
     gateway_pending = None
+    gateway_phase = "plan"
     if ready and head.is_file() and "gateway.json" in batch.get("access", {}).get("files", {}):
         gateway = load(head)
         if gateway and gateway["status"] == "PENDING":
             gateway_pending = run_path(state, gateway["run"]).name
+            gateway_phase = gateway["phase"]
         elif gateway and gateway["status"] == "APPLIED":
             run = run_path(state, gateway["run"])
             plan = load(run / "gateway.plan")
@@ -187,8 +189,22 @@ def window(batch, state, *, returning=False, routes=None):
                 and (not head.exists() or (load(head) or {}).get("status") != "PENDING"), "Transazione aperta")
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
-    add("Gateway AVVIO", "gestore Gateway", "gateway-release.yml", 1, applied,
-        dict(release, action="release") if release and not gateway_pending else None)
+    gateway_votes = 0
+    inputs = dict(release, action="release", window_run=window_run or "$WINDOW_RUN") if release else None
+    if applied:
+        private = plan["parent"] if opened else gateway
+        gateway_votes = len(load(run_path(state, private["run"]) / "approvals"))
+    elif not gateway_pending and release and window_run and (slot := state / window_run / "gateway-AVVIO.run").is_file():
+        attempt = run_path(state, load(slot)["run"])
+        if any(attempt.glob("gateway.*.held")):
+            gateway_votes = 1
+            inputs.pop("window_run")
+        else:
+            gateway_pending = attempt.name
+            if (attempt / "gateway.plan").is_file():
+                gateway_phase = "apply"
+    add("Gateway AVVIO", "gestore Gateway", "gateway-release.yml", gateway_votes, applied,
+        None if gateway_pending else inputs)
     if gateway_pending:
         steps[-1]["run"] = gateway_pending
     steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
@@ -207,13 +223,13 @@ def window(batch, state, *, returning=False, routes=None):
     add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
     upcoming = next(row for row in steps if not row["done"])
     if gateway_pending:
-        upcoming = dict(steps[4], step="Riprendere transazione Gateway", phase=gateway["phase"])
+        upcoming = dict(steps[4], step="Riprendere transazione Gateway", phase=gateway_phase)
     if upcoming["workflow"] == db and resume:
         upcoming["run"] = resume
     if "run" in upcoming:
         upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
     votes = sum(row["approvals"] for row in steps)
-    absorbed = ("transport", "semantic.apply", "semantic.migrate")
+    absorbed = ("transport", "semantic.apply", "semantic.migrate") + (() if gateway_votes else ("gateway.AVVIO",))
     return dict(steps=steps, next=upcoming, a2Approvals=votes, previousApprovals=votes + len(absorbed),
                 transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=0, githubApprovals=votes,
                 openingAuthorized=False)

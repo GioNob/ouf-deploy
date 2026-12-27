@@ -47,10 +47,13 @@ def target(cfg):
                                      "environment", "environmentId", "reviewerIds", "socket")}
 
 
-def proposal_for(cfg, req, batch):
-    return dict(batchSha256=digest(batch), request=dict(req, phase="plan", digest=intent(req)),
+def proposal_for(cfg, req, batch, gateway=None):
+    proposal = dict(batchSha256=digest(batch), request=dict(req, phase="plan", digest=intent(req)),
                 instanceSha256=digest(batch["instancePlan"]), target=target(cfg), draft=cfg["d213"],
                 subjects=digest(cfg.get("queue", {}).get("subjectTenants")), order=list(ORDER), bootstrapOrder=list(MODULES), rules=RULES)
+    if gateway is not None:
+        proposal["gateway"] = gateway
+    return proposal
 
 
 def verify_profile(batch, cfg, module, receipt):
@@ -183,7 +186,8 @@ def derive(cfg, state, req, run, get):
 
 def window_parent(cfg, state, req, run, get):
     parent = state / req["windowRun"]
-    module = "semantic" if "direction" in req else req["module"]
+    gateway_step = req.get("operation") == "gateway-release"
+    module = "gateway-AVVIO" if gateway_step else "semantic" if "direction" in req else req["module"]
     need((parent / "bootstrap.result").is_file(), "WINDOW_ORDER")
     proposal = read(parent / "plan")
     active(state, parent, proposal)
@@ -191,7 +195,7 @@ def window_parent(cfg, state, req, run, get):
     batch = json.loads(bound(proposal["draft"]).read_bytes())
     verify_transport(batch)
     need(request["run"] == parent.name and request["commit"] == req["commit"]
-         and proposal == proposal_for(dict(cfg, d213=proposal["draft"]), request, batch)
+         and proposal == proposal_for(dict(cfg, d213=proposal["draft"]), request, batch, proposal.get("gateway"))
          and read(parent / "approvals") == ["apply"]
          and read(parent / "apply.review")["request"] == dict(request, phase="apply", digest=digest(proposal)),
          "WINDOW_PARENT_DRIFT")
@@ -221,13 +225,28 @@ def window_parent(cfg, state, req, run, get):
             verify_profile(batch, cfg, name, receipt)
     if module != "semantic":
         previous_steps(state, parent, module, cfg)
-    if module == "semantic":
+    if gateway_step:
+        ci = batch["access"]["gatewayCI"]
+        pin = cfg["d213Gateway"]
+        need("gateway" in proposal and "opening" not in req and req["phase"] in ("plan", "apply")
+             and not (parent / "semantic.run").exists()
+             and pin["sha256"] == proposal["gateway"]["projection"] == batch["access"]["files"]["gateway.json"]
+             and pin["zipSha256"] == ci["zipSha256"]
+             and all(req[k] == str(ci[v]) for k, v in (("sourceRun", "runId"), ("sourcePr", "pullRequest"),
+                     ("sourceCommit", "sourceCommit"), ("artifact", "artifactId"))), "WINDOW_GATEWAY_SCOPE")
+    elif module == "semantic":
         from gateway_operation import private_gateway
         need((state / "gateway-head").is_file(), "WINDOW_ORDER")
         gateway = read(state / "gateway-head")
         snapshot = private_gateway(state, cfg, gateway)
+        approvals = read(state / gateway["run"] / "approvals")
+        if approvals == []:
+            link = read(parent / "gateway-AVVIO.run")
+            need(link["run"] == gateway["run"] and link["window"] == digest(proposal)
+                 and snapshot["windowSnapshot"] == digest(proposal["gateway"])
+                 and snapshot["scope"] == link["intent"], "WINDOW_GATEWAY_DRIFT")
         need(snapshot.get("onboarding") == gateway_onboarding(state, cfg)
-             and read(state / gateway["run"] / "approvals") == ["apply"]
+             and approvals in ([], ["apply"])
              and cfg["d213Gateway"]["sha256"] == batch["access"]["files"]["gateway.json"], "WINDOW_ORDER")
         receipt = records["bootstrapReceipts"]["semantic"]
         site = semantic_inputs(cfg, batch, receipt)
@@ -300,15 +319,27 @@ def execute(cfg, state, req, review):
          and all(db[m]["module"] == m and db[m]["journal"] == pg["journal"]
                  and db[m]["instanceSha256"] == digest(plan) for m in MODULES), "DATABASE_SCOPE")
     check_deadline(req)
-    proposal = proposal_for(cfg, req, batch)
     confirm(directory, phase + ".review", dict(request=req, review=review))
     try:
+        photo = None
+        if "gateway-return.json" in batch.get("access", {}).get("files", {}):
+            if phase == "plan":
+                from gateway_operation import window_snapshot, unavailable
+                try:
+                    photo = window_snapshot(cfg, state, batch["access"]["files"])
+                except Exception as exc:
+                    if unavailable(exc, window=True):
+                        raise Waiting from exc
+                    raise
+            else:
+                photo = read(directory / "plan")["gateway"]
+        proposal = proposal_for(cfg, req, batch, photo)
         if phase == "plan":
             checked(instance.plan(pg), "PLANNED", plan)
             confirm(directory, "plan", proposal)
             return dict(status="PLANNED", digest=digest(proposal), batchSha256=stamp,
                         instanceSha256=digest(plan), until=req["until"],
-                        transportSha256=digest(batch.get("transport")))
+                        transportSha256=digest(batch.get("transport")), gatewaySha256=digest(photo) if photo else None)
         need(read(directory / "plan") == proposal, "DATABASE_PARENT_DRIFT")
         if phase == "apply":
             need(req["digest"] == digest(proposal), "DATABASE_PARENT_DRIFT")

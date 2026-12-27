@@ -41,7 +41,7 @@ class Pipeline(unittest.TestCase):
             self.assertLessEqual(args.keys(), inputs.keys())
             values = {"github.ref_protected": True, "github.run_attempt": "1",
                       "github.ref_name": "main", "github.event.repository.default_branch": "main",
-                      "needs.apply.outputs.migration": "true", "needs.intent.outputs.phase": "plan",
+                      "needs.apply.outputs.migration": "true", "needs.intent.outputs.phase": "return" if args.get("action") == "return" else "plan",
                       "needs.plan.outputs.phase": "apply"}
             for key, spec in inputs.items():
                 value = args.get(key, spec.get("default", ""))
@@ -134,11 +134,18 @@ class Pipeline(unittest.TestCase):
                     install(module, str(100+len(available)))
                     available.add(module)
             elif number == 11:
-                self.assertIn("apply", advance("gateway-release.yml", action="release"))
+                self.assertIn("apply", advance("gateway-release.yml", action="release", window_run="17"))
+                save(state/"17/gateway-AVVIO.run", dict(run="80"))
+                save(state/"80/gateway.plan.held", dict(reason="GATEWAY_WINDOW_DRIFT_SEPARATE_REVIEW_REQUIRED"))
+                fallback = window.window(batch, state)
+                self.assertEqual(fallback["githubApprovals"], 4)
+                self.assertNotIn("window_run", fallback["next"]["inputs"])
+                (state/"80/gateway.plan.held").unlink()
                 save(state/"gateway-head", dict(status="PENDING", phase="apply", run="80"))
                 pending = operations.plan(batch, state)["nextA2"]
                 self.assertEqual(pending["run"], "80")
                 self.assertIsNone(pending["inputs"])
+                save(state/"80/approvals", [])
                 private = dict(stage="AVVIO", projectionSha256="a"*64)
                 head = dict(status="APPLIED", run="80", digest=contract.digest(dict(
                     phase="return", snapshot=contract.digest(private))))
@@ -202,12 +209,14 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("Internet", row["change"])
             elif number == 20:
                 self.assertIn("--proof", commands[0])
-        self.assertEqual(len(reviews), 4)
+        self.assertEqual(len(reviews), 3)
         self.assertEqual(reviews.count("review_sign"), 1)
         self.assertNotIn("review_migrate", reviews)
         self.assertEqual(window.window(batch, state)["githubApprovals"], len(reviews))
         self.assertIn("review_apply", dispatch("module-install.yml", dict(module="udp")))
-        self.assertEqual(len(reviews), 5)
+        self.assertEqual(len(reviews), 4)
+        self.assertIn("review_apply", dispatch("gateway-release.yml", dict(action="release")))
+        self.assertIn("review_return", dispatch("gateway-release.yml", dict(action="return")))
         self.assertIn("review", dispatch(flow["transportWorkflow"], dict(source_run="1", source_artifact="2")))
         for direction in ("forward", "return"):
             jobs = dispatch("semantic-a2-cutover.yml", dict(direction=direction, queue="empty", release="next"))
@@ -235,7 +244,7 @@ class Pipeline(unittest.TestCase):
         state.mkdir()
         plan = operations.plan(batch, state)
         self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
-        self.assertEqual(plan["github"], dict(before=7, after=4))
+        self.assertEqual(plan["github"], dict(before=7, after=3))
         for row in plan["steps"]:
             for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
                 self.assertTrue(row[key])
@@ -435,7 +444,7 @@ class Pipeline(unittest.TestCase):
                        operations.receipt(batch, root, folder=folder),
                        operations.receipt(batch, root, folder=folder, lab=root)):
             self.assertEqual(result["thsPermissions"], 1)
-            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 8)
+            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 7)
             self.assertNotIn("logout", str(result.get("blockers")))
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
@@ -477,7 +486,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
         self.assertNotIn("worker_proof", window.window(final, state)["steps"][5]["inputs"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
-        self.assertEqual(window.window(draft, state)["githubApprovals"], 4)
+        self.assertEqual(window.window(draft, state)["githubApprovals"], 3)
         (f.root / "site.json").write_text(json.dumps(site))
         self.assertEqual(d213.main([str(f.root / "site.json"), str(f.root / "out"), "--database-state", str(state)]), 0)
         self.assertEqual(json.loads((f.root / "out/d213.json").read_bytes()), final)
@@ -637,7 +646,9 @@ class Pipeline(unittest.TestCase):
         self.enterContext(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
         state, cfg = github.state, github.cfg
         draft, final = f.build(), f.complete()
-        draft["access"] = dict(files={"gateway.json": "d"*64})
+        draft["access"] = dict(files={"gateway.json": "d"*64, "gateway-return.json": "e"*64},
+                               gatewayCI=dict(runId=1, pullRequest=2, sourceCommit="a"*40, artifactId=3, zipSha256="b"*64))
+        self.enterContext(patch("gateway_operation.window_snapshot", return_value=dict(projection="d"*64)))
         cfg["queue"] = dict(subjectTenants={"test": "test"})
         source = f.root / "batch"
         source.write_bytes(mandate.canonical(draft))
@@ -736,7 +747,8 @@ class Pipeline(unittest.TestCase):
         site = f.root / "site"
         site.write_bytes(mandate.canonical(r3["site"]))
         cfg["semanticT2Base"] = dict(releases={"51": dict(site=dict(path=str(site), sha256=mandate.digest(r3["site"])))})
-        cfg["d213Gateway"] = dict(sha256="d"*64)
+        cfg["gateway"] = {}
+        cfg["d213Gateway"] = dict(sha256="d"*64, zipSha256="b"*64)
         req = dict(run="126", windowRun="123", attempt="1", direction="forward", queue="empty",
                    release="next", commit=cfg["commit"], phase="plan")
         req["digest"] = mandate.intent(req)
@@ -757,11 +769,41 @@ class Pipeline(unittest.TestCase):
         store.save(state/"module-onboarding.installed", dict(run="124", phase="apply", planSha256=stamp))
         with self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
             authorize()
-        snapshot = dict(projectionSha256="d"*64, stage="AVVIO", onboarding=executor.gateway_onboarding(state, cfg))
+        gateway = dict(operation="gateway-release", run="125", windowRun="123", attempt="1",
+                       sourceRun="1", sourcePr="2", sourceCommit="a"*40, artifact="3", phase="plan", commit=cfg["commit"])
+        gateway["digest"] = mandate.intent(gateway)
+        def grant(request, actor=7):
+            mandate.validate(request, cfg)
+            run = dict(github.run, path=".github/workflows/gateway-release.yml", id=int(request["run"]),
+                       actor=dict(id=actor), created_at="2026-01-01T11:00:00Z")
+            job = dict(status="in_progress", runner_name="vps", name=request["phase"]+" "+request["digest"])
+            get = Mock(side_effect=[run, dict(jobs=[job]), dict(protected=True, commit=dict(sha=cfg["commit"])),
+                                    github.env, parent, []])
+            return mandate.authorize(request, cfg, get, state)
+        with patch("time.time", return_value=5000000000), self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+            grant(gateway)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
+            grant(gateway, 8)
+        active = store.read(state/"d213-active")
+        store.save(state/"d213-active", None, replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
+            grant(gateway)
+        store.save(state/"d213-active", active, replace=True)
+        review = grant(gateway)
+        other = dict(gateway, run="127")
+        other["digest"] = mandate.intent(other)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
+            grant(other)
+        snapshot = dict(projectionSha256="d"*64, stage="AVVIO", onboarding=executor.gateway_onboarding(state, cfg),
+                        scope=gateway["digest"], windowSnapshot=mandate.digest(store.read(state/"123/plan")["gateway"]))
+        store.save(state/"125/gateway.plan", snapshot)
+        store.save(state/"125/gateway.plan.review", dict(request=gateway, review=review))
+        apply = dict(gateway, phase="apply", digest=mandate.digest(snapshot))
+        grant(apply)
+        self.assertEqual(store.read(state/"125/approvals"), [])
         head = dict(status="APPLIED", run="125", digest=GatewayRelease.return_stamp(snapshot))
-        (state/"125").mkdir()
         for path, obj in (("gateway-head", head), ("125/gateway.snapshot", snapshot),
-                          ("125/gateway.apply.result", head), ("125/approvals", ["apply"])):
+                          ("125/gateway.apply.result", head)):
             store.save(state/path, obj)
         with patch.dict(cfg["queue"], database="other"), self.assertRaisesRegex(mandate.Held, "WINDOW_SEMANTIC"):
             authorize()
@@ -870,6 +912,63 @@ class Pipeline(unittest.TestCase):
                 with self.subTest(module=module, key=key), patch.dict(profile[section], {key:"changed"}):
                     with self.assertRaisesRegex(mandate.Held, "WINDOW_PROFILE_DRIFT"):
                         executor.verify_profile(draft, cfg, module, receipt)
+
+    def test_window_container_interruptions(self):
+        from unittest.mock import Mock
+        import pipeline
+        from test_privileged_executor import store
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: path))
+        self.enterContext(patch.object(store, "sync_dir"))
+        self.enterContext(patch.object(pipeline, "verify_stage_inputs"))
+        for effect in ("detach", "create", "start-gate"):
+            for after in (False, True):
+                with self.subTest(effect=effect, after=after):
+                    root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                    cut = Mock(root=root, path=root/"2", cfg={}, forward=True, req=dict(
+                        direction="forward", phase="apply", windowRun="1", run="2"))
+                    cut.log = store.Journal(cut.path)
+                    cut.create_successor = pipeline.Cutover.create_successor.__get__(cut)
+                    cut.start_stage = pipeline.Cutover.start_stage.__get__(cut)
+                    cid = "c"*64
+                    cut.cfg.update(modules=dict(semantic=dict(generation=dict(bootstrapSha256="b"*64))))
+                    cut.forward_creation.return_value = cut.path
+                    cut.queue.snapshot.return_value = []
+                    cut.engine.inspect.return_value = dict(Id=cid, Config=dict(Labels={"ouf.semantic.bootstrap":"b"*64}),
+                        State=dict(Status="created", Pid=0, Running=False, StartedAt="0001-01-01T00:00:00Z"))
+                    if effect == "create" and not after:
+                        cut.engine.inspect.return_value = None
+                    if effect == "start-gate" and after:
+                        cut.engine.inspect.return_value["State"] = dict(Running=True)
+                    cut.engine.detach.return_value = "old"
+                    cut.engine.create.return_value = cid
+                    cut.engine.start_gate.return_value = None
+                    cut.issuance_stage.return_value = "stage"
+                    cut.before_create.return_value = dict(parked=after, remainingNetworks={})
+                    cut.created_plan.return_value = dict(source=cid)
+                    cut.resume_gated.return_value = dict(resume=dict(cid=cid, target={}))
+                    plan = dict(head=1, authority="authority", source="old", old="old", request={}, target=dict(image="image"))
+                    plan.update(semanticGeneration={}, profileSha256=mandate.digest(cut.cfg))
+                    store.save(cut.path/"plan", plan)
+                    store.save(root/"forward", dict(run="2", plan=mandate.digest(plan)))
+                    cut.pointer.return_value = dict(run="2", plan=mandate.digest(plan))
+                    cut.owner.return_value = "2"
+                    cut.current_version.return_value = 1
+                    cut.authority.return_value = "authority"
+                    cut.effect_result = pipeline.Cutover.effect_result
+                    store.save(cut.path/"stop.claim", {})
+                    claims = {"detach":dict(cid="old"), "create":dict(request=mandate.digest({})),
+                              "start-gate":dict(cid=cid)}
+                    for name, body in claims.items():
+                        claim = dict(body, parent=mandate.digest(plan))
+                        store.save(cut.path/(name+".claim"), claim)
+                        if name == effect:
+                            break
+                        store.save(cut.path/(name+".receipt"), dict(planSha256=mandate.digest(claim),
+                                   result={"detach":"old", "create":cid, "start-gate":None}[name]))
+                    with patch.object(pipeline, "allocated_profile", return_value={}):
+                        self.assertEqual(pipeline.Cutover.resume_generation_stage(cut, plan), "stage")
+                    self.assertTrue((cut.path/(effect+".receipt")).exists())
+                    self.assertEqual(getattr(cut.engine, effect.replace("-", "_")).call_count, int(not after))
 
     def test_window_expiry_and_order(self):
         import d213 as executor

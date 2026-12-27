@@ -201,17 +201,22 @@ class Cutover:
                            cid=row["Id"], frame=row, stable=stable)
         return {**proof, "stable": stable}
 
-    def create_successor(self, plan, journal):
+    def create_successor(self, plan, journal, *, resume_verified=False):
         if "semanticDns" in plan:
             self.retained(plan)
             binding = installation_dns(self.cfg)
             check_compatibility(self.cfg, plan["template"], binding)
             proof = dns_owners(self.cfg, plan["original"], binding, scope=plan["semanticDns"]["scope"])
-            save(self.path / "semantic-dns-before-create", {"parent": digest(plan), **proof})
+            path = self.path / "semantic-dns-before-create"
+            if "windowRun" in self.req and path.exists():
+                need(read(path) == {"parent": digest(plan), **proof}, "SUCCESSOR_PLAN_DRIFT")
+            else:
+                save(path, {"parent": digest(plan), **proof})
         if "rowModel" in plan:
             verify_row_request(self, plan)
-        return journal.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
-                              lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
+        effect = journal.resume_verified if resume_verified else journal.effect
+        return effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
+                      lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
 
     def dns_after_start(self, plan, cid, profile):
         if "semanticDns" not in plan:
@@ -1036,9 +1041,18 @@ class Cutover:
              and self.current_version() == version and self.authority() == plan["authority"],
              "GATED_RESUME_UNPROVEN")
         verify_stage_inputs(self, plan)
-        if reconcile_generation_gate(self, version) is False:
+        window = self.forward and "windowRun" in self.req and self.req["phase"] == "apply"
+        missing = reconcile_generation_gate(self, version) is False
+        if missing and not window:
             return None
         sup = self.supervisor(version)
+        if missing:
+            # Closed supervisor, retained predecessor and absent name verified above.
+            need(self.effect_result(self.path, "detach", {"parent": digest(plan), "cid": plan["old"]})
+                 == plan["old"] and not (self.path / "start-gate.claim").exists(), "DETACH_RECEIPT_DRIFT")
+            permit(self.queue.snapshot(), "empty", [])
+            cid = self.create_successor(plan, self.log, resume_verified=True)
+            return self.start_stage(plan, cid, sup)
         if (self.path / "start-gate.receipt").exists():
             active = self.resume_gated(version)["resume"]
             cid = active["cid"]
@@ -1047,11 +1061,20 @@ class Cutover:
         if self.forward and (self.path / "create.receipt").exists():
             current = self.created_plan(version)
             if (self.path / "start-gate.claim").exists():
-                return None  # The same owned CID is still in created state.
+                if window:  # created_plan verified the exact frame and never_started.
+                    return self.start_stage(plan, current["source"], sup, resume_verified=True)
+                return None
             return self.start_stage(plan, current["source"], sup)
         if self.forward and (self.path / "stop.claim").exists():
             current = self.before_create(version, self.path)
-            if not current["parked"]:
+            if window:
+                cid = plan["source"]
+                need(not current["parked"] or (self.path / "detach.claim").exists(), "DETACH_CLAIM_DRIFT")
+                effect = self.log.resume_verified if (self.path / "detach.claim").exists() else self.log.effect
+                effect("detach", {"parent": digest(plan), "cid": cid},
+                       lambda: cid if current["parked"] else self.engine.detach(
+                           cid, self.retained_name, current["remainingNetworks"]))
+            elif not current["parked"]:
                 self.log.effect("detach", {"parent": digest(plan), "cid": plan["source"]},
                                 lambda: self.engine.detach(plan["source"], self.retained_name, plan["networks"]))
             self.retained(plan)
@@ -1225,9 +1248,10 @@ class Cutover:
                     plan["request"]["NetworkingConfig"]["EndpointsConfig"], plan["networks"]))
         return self.start_stage(plan, cid, sup)
 
-    def start_stage(self, plan, cid, sup):
-        self.log.effect("start-gate", {"cid": cid, "parent": digest(plan)},
-                        lambda: self.engine.start_gate(cid, self.name, plan["request"], plan["target"]["image"]))
+    def start_stage(self, plan, cid, sup, *, resume_verified=False):
+        effect = self.log.resume_verified if resume_verified else self.log.effect
+        effect("start-gate", {"cid": cid, "parent": digest(plan)},
+               lambda: self.engine.start_gate(cid, self.name, plan["request"], plan["target"]["image"]))
         target = allocated_profile(plan, cid) if self.forward else plan["original"]
         return self.issuance_stage(plan, cid, target, sup)
 
@@ -1613,7 +1637,7 @@ class Cutover:
                 save(retry, dict(pending, status="COMPLETE", **({"result": result} if window else {})), replace=True)
             return result
         except (Held, db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
-            if separate and transient_generation(error):
+            if separate and (transient_generation(error) or window and isinstance(error, InterruptedError)):
                 record = self.path / (phase + ".review")
                 if not record.exists():
                     save(record, claim)

@@ -339,6 +339,7 @@ def authorize(req, policy, get, state):
              or databases and (directory / "plan.review").is_file()
              or window_semantic and (state / req["windowRun"] / "semantic.run").is_file()
              or derived and (directory / "plan.execution").is_file()
+             or gateway and derived and (state / req["windowRun"] / "gateway-AVVIO.run").is_file()
              or gateway and (directory / f"gateway.{phase}.review").is_file()),
              "RUN_NOT_AUTHORIZED")
     need(str(run["id"]) == req["run"]
@@ -391,6 +392,14 @@ def authorize(req, policy, get, state):
         review = digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
         if derived:
             review = proof
+        if gateway and derived and directory.exists():
+            from store import read
+            if not any(directory.iterdir()):
+                save(directory / "approvals", [])
+            need(read(directory / "approvals") == [] and not (directory / "gateway.plan.held").exists()
+                 and not (directory / "gateway.apply.review").exists()
+                 and (attempt > 1 or (directory / "gateway.plan.retry").is_file()), "WINDOW_ALREADY_USED")
+            return proof
         if gateway and gateway_retry(directory, req, review, 0):
             return review
         if window_semantic:
@@ -462,6 +471,15 @@ def authorize(req, policy, get, state):
         return review
     if window_semantic:
         return semantic_window_review(directory, req, review if phase == "sign" else proof, index, attempt)
+    if gateway and derived:
+        from store import read
+        need(index == 0 and read(directory / "approvals") == []
+             and not any((directory / ("gateway.apply." + k)).exists() for k in ("held", "failure"))
+             and (not (directory / "gateway.apply.result").exists() or attempt > 1
+                  or read(state / "gateway-head") == dict(status="PENDING", phase="apply", run=req["run"])),
+             "WINDOW_ALREADY_USED")
+        need(digest(read(directory / "gateway.plan")) == req["digest"], "WINDOW_PLAN_DRIFT")
+        return proof
     if gateway and gateway_retry(directory, req, review, index):
         return review
     if semantic_retry(req, policy, state / req["run"], review, index):

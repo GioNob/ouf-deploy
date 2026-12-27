@@ -64,8 +64,11 @@ jobs:
                            "Sono inclusi immagini, configurazioni e migrazioni della distinta " + result["batchSha256"],
                            "Impronta del trasporto " + result["transportSha256"],
                            "Verificare deposito, artefatti e provenienza. Solo andata Semantic a coda vuota sulla nuova banca.",
-                           "Preparazione e verifica SQL incluse. Firma R3 e Gateway separati. Rifiuta se qualcosa cambia.",
+                           "Preparazione e verifica SQL incluse. Firma R3 e apertura separate. Rifiuta se qualcosa cambia.",
                            "Revisione " + req["commit"] + " - Scadenza UTC " + result["until"]]
+                  if result.get("gatewaySha256"):
+                      facts.extend(["Gateway AVVIO privato, senza chatbot, THS completa o Internet.",
+                                    "Fotografia APISIX e proiezione AVVIO " + result["gatewaySha256"]])
                   runpy.run_path(".github/scripts/release_review.py")["approval"](out, "apply", result["digest"], facts)
               else:
                   print(json.dumps(result, sort_keys=True), file=out)

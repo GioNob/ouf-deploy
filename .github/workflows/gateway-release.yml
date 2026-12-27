@@ -7,6 +7,9 @@ on:
         options: [release, open-chatbot, return]
         default: release
         description: Release a CI bundle or restore an applied snapshot
+      window_run:
+        type: string
+        description: Distinta D-213 per il solo AVVIO privato
       sourceRun:
         type: string
         description: Publisher CI run ID for release
@@ -106,7 +109,7 @@ jobs:
 
   review_apply:
     needs: plan
-    if: needs.plan.outputs.phase == 'apply'
+    if: needs.plan.outputs.phase == 'apply' && inputs.window_run == ''
     name: review apply ${{ needs.plan.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions: {}
@@ -116,7 +119,9 @@ jobs:
 
   apply:
     needs: [plan, review_apply]
-    if: needs.plan.outputs.phase == 'apply'
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.phase == 'apply' &&
+      (needs.review_apply.result == 'success' || (inputs.action == 'release' && inputs.window_run != '' && needs.review_apply.result == 'skipped'))
     name: apply ${{ needs.plan.outputs.digest }}
     runs-on: *vps
     permissions: *review

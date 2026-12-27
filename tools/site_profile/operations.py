@@ -123,7 +123,7 @@ def plan(batch, state, routes=None, folder=None):
     add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0])],
         "READY, CID e sistema distinti", "apply.result", "Conservare istanza e volume isolati", retry,
         "GitHub, distinta per PostgreSQL separato, cinque banche vuote e installazioni di Onboarding, UDP, "
-        "Ingestion e MCP, deposito e preparazione Semantic con verifica SQL a coda vuota. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
+        "Ingestion e MCP, deposito, Gateway AVVIO con fotografia APISIX e preparazione Semantic con verifica SQL a coda vuota. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
         "Istanza "+digest(batch["instancePlan"]))
     add("DBA", "Creare cinque banche vuote", [status, BUILD],
         "Cinque CREATED dello stesso run, rigenerare e installare A2", "bootstrap.result",
@@ -139,7 +139,7 @@ def plan(batch, state, routes=None, folder=None):
         [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore Gateway", "Abilitare Gateway AVVIO e percorso amministrativo",
         [dispatch(gateway)] if gateway["inputs"] else [status], "API HUMAN, login e permessi THS, politica attiva e scambi interni verificati. MCP e dati pubblici chiusi",
-        "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan")
+        "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan" if gateway["approvals"] else None)
     add("amministratore", "Registrare capacità e pubblicare il bundle iniziale",
         [AUTH, AUTH+' --active "$ACTIVE"'], "ACTIVE verificata e scope temporaneo rimosso",
         "policyRef e versione", "Tenere chiusi gli ingressi",

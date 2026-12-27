@@ -59,6 +59,10 @@ def valid_request(req, common):
     number = r"[1-9][0-9]{0,19}"
     if req.get("phase") == "return":
         return set(req) == common | {"operation", "releaseRun"} and match(number, req["releaseRun"])
+    if "windowRun" in req:
+        if "opening" in req or not match(number, req["windowRun"]) or req["windowRun"] == req["run"]:
+            return False
+        common = common | {"windowRun"}
     if "opening" in req:
         if req["opening"] != "chatbot":
             return False

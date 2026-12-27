@@ -718,12 +718,13 @@ def main(argv=None, *, baseline_frame=None):
             if args.a2_base:
                 base = load(args.a2_base)
                 cfg = executor_profile(base, batch, staging, args.output.resolve())
-                if "d213Gateway" in cfg and batch["status"] == "CREATED":
+                if "access" in batch:
                     from . import access
                     a = site["access"]
                     data = access._open_data_projection(access.open_data_settings(a["openData"]))
                     cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
-                    cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
+                    if batch["status"] == "CREATED":
+                        cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
                 if args.semantic_service:
                     previous = copy.deepcopy(cfg)
                     previous["modules"].pop("mcp")

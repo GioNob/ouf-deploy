@@ -90,7 +90,16 @@ class Journal:
         directory.mkdir(mode=0o700, exist_ok=True)
         sync_dir(directory.parent)
 
+    def resume_verified(self, name, plan, action):
+        """Only for the window after Cutover inspected the exact container state."""
+        need(name in ("detach", "create", "start-gate") and (self.path / (name + ".claim")).is_file(),
+             "EFFECT_OUTCOME_REQUIRES_RECONCILIATION")
+        return self._effect(name, plan, action, resume_verified=True)
+
     def effect(self, name, plan, action):
+        return self._effect(name, plan, action, resume_verified=False)
+
+    def _effect(self, name, plan, action, *, resume_verified):
         from mandate import digest
         stamp = digest(plan)
         claim = self.path / (name + ".claim")
@@ -99,17 +108,21 @@ class Journal:
             row = read(receipt)
             need(read(claim) == plan and row["planSha256"] == stamp, "RECEIPT_PLAN_DRIFT")
             return row["result"]
-        need(not claim.exists(), "EFFECT_OUTCOME_REQUIRES_RECONCILIATION")
-        if self.guard is not None:
-            self.guard()
-        save(claim, plan)
+        if claim.exists():
+            need(resume_verified and read(claim) == plan, "EFFECT_OUTCOME_REQUIRES_RECONCILIATION")
+        else:
+            if self.guard is not None:
+                self.guard()
+            save(claim, plan)
         try:
             if self.guard is not None:
                 self.guard()
             result = action()
         except Exception as error:
-            save(self.path / (name + ".failure"), {"planSha256": stamp,
-                 "reason": str(error) if isinstance(error, Held) else "EFFECT_OUTCOME_UNPROVEN"})
+            failure = self.path / (name + ".failure")
+            if not failure.exists():
+                save(failure, {"planSha256": stamp,
+                     "reason": str(error) if isinstance(error, Held) else "EFFECT_OUTCOME_UNPROVEN"})
             raise
         save(receipt, {"planSha256": stamp, "result": result})
         return result

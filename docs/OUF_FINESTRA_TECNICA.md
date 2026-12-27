@@ -40,7 +40,7 @@ gh workflow run mcp-release-artifact-transport.yml -f site_sha256="$SITE_SHA"
 
 Lasciare vuoti i due ID singoli. Configurare sul repository le variabili D213_SITE, MODULE_RELEASE_INBOX e D213_CODE_ROOT. Quest’ultima indica la copia installata della revisione qualificata, con tools e gli antenati sotto custodia root, senza scrittura per gruppo e altri. Il runner opera senza privilegi. Il job deposit non esegue checkout, installazioni o comandi dagli archivi. Usa solo il profilo fissato per impronta e il deposito canonico `root/inbox` del sito. Verifica provenienza, tentativo CI, ZIP e SQL in una cartella temporanea privata del deposito. Pubblica per impronta con link senza sostituzione. Un file esistente diverso blocca la consegna. A parità di dati si può ripetere il deposito. Senza site_sha256 resta il trasporto con review.
 
-Il piano, il preflight e il consuntivo riportano transportSha256. Confrontare la sezione transport della distinta con i materiali. Prima di procedere controllare i quattro voti GitHub e le quattro decisioni applicative in aggiunta alle eventuali conferme IAM.
+Il piano, il preflight e il consuntivo riportano transportSha256. Confrontare la sezione transport della distinta con i materiali. Prima di procedere controllare i tre voti GitHub e le quattro decisioni applicative in aggiunta alle eventuali conferme IAM.
 
 ## Esecuzione e conferme
 
@@ -50,7 +50,7 @@ Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dim
 
 Al passo 6 usare `gh workflow run d213-databases.yml -f until="$END"` con la stessa scadenza del preflight. Leggere la scheda del job plan e confrontare il digest con quello di review apply. La revisione copre la distinta DRAFT completa, la destinazione A2, la sequenza, i vincoli sui valori ancora ignoti e la scadenza. Conservare il file DRAFT originale sotto custodia A2 al percorso iniziale. Il giornale registra solo `["apply"]`. Prima del primo bootstrap A2 ricostruisce tutti e cinque i piani dalla stessa istanza READY.
 
-Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro `window_run` delle quattro installazioni ordinarie e di Semantic è l’ID del run PostgreSQL riuscito. Usare lo stesso account GitHub che ha avviato quel run. Il primo run ammesso per ciascun modulo resta vincolato alla distinta. A2 ricalcola il profilo con il CID e l’impronta di bootstrap, confronta rete, inventario, destinazione e piano nativo e verifica nuovamente il catalogo vivo prima di MCP. Il giornale dei moduli ordinari derivati ha `approvals=[]`. Semantic registra soltanto `["sign"]`. Un ritorno chiude la finestra. Per RETRY usare i job falliti dello stesso run entro la scadenza. Senza `window_run` la singola installazione conserva la propria review GitHub. Non usare questa modalità per proseguire una finestra rifiutata.
+Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro `window_run` delle quattro installazioni ordinarie, di Gateway AVVIO e di Semantic è l’ID del run PostgreSQL riuscito. Usare lo stesso account GitHub che ha avviato quel run. Il primo run ammesso per ciascun modulo resta vincolato alla distinta. A2 ricalcola il profilo con il CID e l’impronta di bootstrap, confronta rete, inventario, destinazione e piano nativo e verifica nuovamente il catalogo vivo prima di MCP. Il giornale dei moduli ordinari derivati ha `approvals=[]`. Semantic registra soltanto `["sign"]`. Un ritorno chiude la finestra. Per RETRY usare i job falliti dello stesso run entro la scadenza. Senza `window_run` la singola installazione conserva la propria review GitHub. Non usare questa modalità per proseguire una finestra rifiutata.
 
 1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
 2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty window_run=$WINDOW_RUN`. A2 confronta la ricevuta di Onboarding nel piano AVVIO, il sito R3, la coda, l’immagine e la banca CREATED dello stesso run. A cancello chiuso ricontrolla coda vuota, banca vuota, inventario completo e candidato prima di proporre la firma e subito prima dell’emissione. Spring Flyway applica le migrazioni all’avvio. La verifica della storia effettiva e del frame precede la chiusura. Verificare `migrate.complete`, `sign.review`, `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
@@ -59,6 +59,12 @@ Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro 
 5. Confermare una volta l’impronta del piano. Prima di scrivere, il gestore rilegge distinta, generazione, frame, prova e destinazioni. Una differenza ferma l’apertura. Una scrittura fallita attiva il ripristino di AVVIO tramite il giornale. Un guasto temporaneo mantiene la stessa approvazione durante la ripresa. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
 
 ### Gateway privato al passo 11
+
+Al passo 6 A2 legge con il canale amministrativo già configurato i sei inventari gestiti da Gateway. Vincola nel piano generazione, profilo, puntatore, impronta delle liste complete, predecessore, proiezione AVVIO e ritiri dichiarati. `gateway-return.json` identifica il predecessore. Possono esistere soltanto sue risorse conformi comprese nella nuova proiezione o nei ritiri. Le altre devono mancare. Le liste includono anche i campi opachi e i tempi restituiti da APISIX. GitHub mostra solo l’impronta. Conservare i file del DRAFT accanto a `d213.json`.
+
+Dopo Onboarding usare `gateway-release.yml` con `action=release` e `window_run=$WINDOW_RUN`. A2 confronta nuovamente liste e letture individuali nel piano e in apply. La distinta autorizza soltanto le modifiche della proiezione AVVIO e i ritiri previsti. In caso di `GATEWAY_WINDOW_DRIFT_SEPARATE_REVIEW_REQUIRED` prima delle scritture, confrontare le differenze e usare un nuovo run `release` senza `window_run` con la propria approvazione. La conferma aggiuntiva porta il totale a 8 più IAM. Non aprire un altro run con transazione PENDING.
+
+In ripresa A2 verifica gli intenti e le ricevute. Per APISIX riconosce il corpo precedente o quello atteso, per i contenitori verifica identità, configurazione e stato, per le banche interroga l’istanza separata e verifica proprietario, OID e marcatori. Un’indisponibilità temporanea restituisce RETRY. Serve una verifica umana se l’identità è discordante, un corpo parziale o cifrato impedisce il confronto, manca una prova univoca di consegna di un segnale, arresto o firma R3, oppure la compensazione è incerta. Non ripetere queste emissioni. Una distinta scaduta, ritirata o consumata non autorizza un altro run.
 
 | Stato | Percorso autorizzato nel sito isolato |
 |---|---|
@@ -111,16 +117,16 @@ Per la verifica applicativa, dopo il collaudo CSV, usare anche il comando `tools
 
 | Ambito | Prima della distinta vincolante | Ora | Impronta e sede |
 |---|---:|---:|---|
-| Trasporto | 1 | 1 | Profilo di trasporto vincolato, ambiente GitHub |
+| Trasporto | 1 | 0 | Profilo di trasporto vincolato alla distinta |
 | PostgreSQL e distinta | 2 | 1 | GitHub, digest di plan e scadenza UTC |
 | Quattro installazioni | 4 | 0 | Verifica automatica di ciascun piano derivato |
-| Semantic | 3 | 3 | GitHub, digest di plan, apply e migrate |
-| Gateway | 2 | 2 | GitHub, piano AVVIO e successivo piano APERTO |
+| Semantic | 3 | 1 | GitHub, firma e avvio R3 |
+| Gateway | 2 | 1 | GitHub, apertura dopo AVVIO derivato |
 | Bundle e scheda CSV | 2 | 2 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi una conferma THS sulle undici voci |
 | Scheda CSV e Internet | 2 | 2 | THS, configurationHash con lockVersion, poi cardHash |
-| Totale tecnico senza IAM | 16 | 11 | Per una pratica senza revisioni ulteriori |
+| Totale tecnico senza IAM | 16 | 7 | Per una pratica senza revisioni ulteriori |
 
-Le approvazioni GitHub passano da 12 a 7. Per arrivare a 8 conferme tecniche restano da accorpare il trasporto e i due passi Semantic precedenti alla firma. L’obiettivo D-217 di 7 più IAM richiede altri accorpamenti. Il minimo tecnico aggiunge una conferma per ciascun delta IAM non vuoto, prima accesso e poi `iamAfterAccess`. Ogni ulteriore piano AVVIO necessario per destinazioni differite aggiunge una conferma. Il verbale finale resta separato.
+Le approvazioni GitHub passano da 12 a 3 rispetto al percorso iniziale. Il piano confronta anche le 7 approvazioni GitHub precedenti agli ultimi quattro accorpamenti con le 3 attuali. Alle 3 si sommano le 4 decisioni applicative e una conferma per ciascun delta IAM non vuoto. Piani AVVIO ulteriori richiedono approvazione propria. Il verbale finale resta separato.
 
 ## Ripresa, consuntivo e ritorno
 

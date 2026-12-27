@@ -116,6 +116,10 @@ def main():
     inputs = json.loads(env["DISPATCH_INPUTS"])
     req = dict(operation="gateway-release", run=env["GITHUB_RUN_ID"], attempt="1",
                commit=env["GITHUB_SHA"])
+    if inputs.get("window_run"):
+        if inputs["action"] != "release":
+            raise ValueError
+        req["windowRun"] = inputs["window_run"]
     if inputs["action"] == "return":
         req.update(releaseRun=inputs["releaseRun"], phase="return", digest=inputs["receipt"])
     else:
@@ -207,10 +211,10 @@ def main():
             summary.append(f"Return inputs: releaseRun `{req['run']}`, receipt `{stamp}`.")
     if phase:
         summary.append(f"Job `{phase} {stamp}`")
-        if phase != "plan":
+        if phase != "plan" and "windowRun" not in req:
             summary.append("Approvare il job (nessun commento richiesto)")
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-        if phase in ("apply", "return"):
+        if phase in ("apply", "return") and "windowRun" not in req:
             approval(stream, phase, stamp, facts)
         print(*summary, sep="\n\n", file=stream)
     with open(env["GITHUB_OUTPUT"], "a") as stream:

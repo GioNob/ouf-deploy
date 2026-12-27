@@ -484,6 +484,9 @@ class MemoryAdmin:
         self.reads.append(key)
         return deepcopy(self.data.get(key))
 
+    def list_resources(self, kind):
+        return {i: deepcopy(body) for (k, i), body in self.data.items() if k == kind}
+
     def list_routes(self):
         return {ident: deepcopy(body) for (kind, ident), body in self.data.items() if kind == "routes"}
 
@@ -778,6 +781,89 @@ class Phases(unittest.TestCase):
             self.phase(dict(REQ, phase="apply", digest=plan["digest"]))
         self.assertFalse(self.admin.writes)
 
+    def test_window_interruptions(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                case = Phases()
+                self.addCleanup(case.doCleanups)
+                case.setUp()
+                path = case.projection()
+                projected = json.loads(path.read_bytes())
+                ci, verified = deepcopy(case.package.return_value)
+                for data in (projected, verified):
+                    data["resources"] = [r for r in data["resources"] if r["id"].startswith(
+                        ("authorization-ths-", "trusted-human-authorization-", "mcp-authorization-policy-bundle-read"))]
+                    data.pop("retired", None)
+                case.package.return_value = ci, verified
+                path.write_bytes(mandate.canonical(projected))
+                case.cfg["d213Gateway"].update(sha256=mandate.digest(projected), sourceSha256=mandate.digest(verified))
+                req = dict(REQ, windowRun="123")
+                req["digest"] = mandate.intent(req)
+                case.window_photo()
+                apply = dict(req, phase="apply", digest=case.phase(req)["digest"])
+                original = case.admin.write
+                interrupted = set()
+                def write(row, body):
+                    key = row["kind"], row["id"]
+                    if key not in interrupted:
+                        interrupted.add(key)
+                        if after:
+                            original(row, body)
+                        raise InterruptedError()
+                    return original(row, body)
+                case.admin.write = write
+                for _ in range(len(store.read(case.root / "70/gateway.plan")["rows"]) + 1):
+                    result = case.phase(apply)
+                    if result["status"] != "RETRY":
+                        break
+                self.assertEqual(result["status"], "APPLIED")
+                self.assertTrue(interrupted)
+                self.assertEqual(len(case.admin.writes), len(interrupted))
+                self.assertEqual(case.phase(apply), result)
+
+    def window_photo(self, resources=()):
+        prior = dict(resources=list(resources))
+        (self.root / "gateway-return.json").write_bytes(mandate.canonical(prior))
+        files = {"gateway-return.json": mandate.digest(prior), "gateway.json": self.cfg["d213Gateway"]["sha256"]}
+        self.cfg["d213"] = dict(path=str(self.root / "d213.json"))
+        photo = operation.window_snapshot(self.cfg, self.root, files)
+        store.Journal(self.root / "123")
+        proposal = dict(gateway=photo, request=dict(until="2099-01-01T00:00:00Z"))
+        store.save(self.root / "123/plan", proposal)
+        store.save(self.root / "d213-active", dict(run="123", digest=mandate.digest(proposal)))
+        self.enterContext(patch("d213.gateway_onboarding", return_value="onboarding"))
+        return files
+
+    def test_window_gateway(self):
+        path = self.projection()
+        item = next(r for r in json.loads(path.read_bytes())["resources"] if r["id"] == "public-mcp-endpoint")
+        item["body"]["status"] = 1
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_OPENING"):
+            operation.private_projection([item])
+        self.admin.data["routes", item["id"]] = deepcopy(item["body"])
+        files = self.window_photo([item])
+        with patch.dict(self.admin.data["routes", item["id"]], filter_func="foreign"):
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+                operation.window_snapshot(self.cfg, self.root, files)
+        self.admin.data["routes", "outside"] = dict(uri="/foreign")
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+            operation.window_snapshot(self.cfg, self.root, files)
+        del self.admin.data["routes", "outside"]
+        req = dict(REQ, windowRun="123")
+        req["digest"] = mandate.intent(req)
+        with self.assertRaises(mandate.Held):
+            mandate.validate(dict(req, opening="chatbot"), self.cfg)
+        with self.assertRaises(mandate.Held):
+            mandate.validate(dict(self.return_req(dict(digest="a"*64)), windowRun="123"), self.cfg)
+        plan = self.phase(req)
+        private = store.read(self.root / "70/gateway.plan")
+        self.assertFalse(any(row["after"]["status"] for row in private["rows"]
+                             if row["id"] == "public-mcp-endpoint"))
+        self.admin.data["routes", item["id"]]["status"] = 0
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+            self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        self.assertFalse(self.admin.writes)
+
     def test_d213_bootstrap(self):
         self.projection()
         plan = self.phase(REQ)
@@ -787,7 +873,8 @@ class Phases(unittest.TestCase):
         self.assertNotIn("onboarding", journal["deferredUpstreams"])
         invoke_client(plan, self.root / "summary", self.root / "output")
         summary = (self.root / "summary").read_text(encoding="utf-8")
-        for text in ("accesso personale", "AVVIO", "Logout THS assente", "Restano chiusi chatbot", "dati e Internet"):
+        logout = any(r["id"] == "authorization-ths-logout" and r["after"]["status"] for r in journal["rows"])
+        for text in ("accesso personale", "AVVIO", "Logout THS disponibile" if logout else "Logout THS assente", "Restano chiusi chatbot", "dati e Internet"):
             self.assertIn(text, summary)
         apply = dict(REQ, phase="apply", digest=plan["digest"])
         self.owners.clear()
