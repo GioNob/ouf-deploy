@@ -1579,6 +1579,8 @@ class Cutover:
         self.resuming = separate and retry.is_file()
         claim = {"request": self.req, "review": review}
         pending = {"status": "RETRY", "digest": self.req["digest"], "review": review}
+        if self.resuming and phase == "proof" and "d213Gateway" in self.cfg and read(retry) == dict(pending, status="COMPLETE"):
+            return self.closed_worker(review)
         if self.resuming:
             from module_operation import same_review
             need(read(retry) == pending and same_review(self.path, phase, claim), "SEMANTIC_RETRY_DRIFT")
@@ -1594,7 +1596,7 @@ class Cutover:
                 save(retry, dict(pending, status="COMPLETE"), replace=True)
             return result
         except (Held, db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
-            if separate and transient_generation(error):
+            if separate and (transient_generation(error) or phase == "proof" and isinstance(error, InterruptedError)):
                 record = self.path / (phase + ".review")
                 if not record.exists():
                     save(record, claim)
@@ -1610,17 +1612,42 @@ class Cutover:
                 raise Held(str(error)) from None
             if not isinstance(error, Held):
                 raise
-            if not any((self.root / key).is_file() for key in ("forward", "return", "completed-forward", "last-closed")):
+            if phase == "proof" or not any((self.root / key).is_file() for key in ("forward", "return", "completed-forward", "last-closed")):
                 raise
             prior = getattr(error, "public_context", None)
             error.public_context = " ".join(filter(None, (self.interruption_context(), prior)))
             raise
+
+    def closed_worker(self, review):
+        from gateway_operation import worker_scope
+        need(self.forward and self.record("approvals") == ["proof"]
+             and self.record("proof.review") == {"request": self.req, "review": review}
+             and "proof" in self.cfg["queue"], "WORKER_PROOF_SCOPE")
+        stage, queue, scope = worker_scope(self.root, self.cfg, read(self.root / "gateway-head"))
+        need(self.req["digest"] == scope["semantic"]["archive"], "WORKER_PROOF_SCOPE")
+        path = stage / "worker-proof"
+        if not (self.path / "proof-since").exists():
+            need(not path.exists(), "WORKER_PROOF_ALREADY_RECORDED")
+            since, = queue.query("SELECT (extract(epoch from clock_timestamp()) * 1000000)::bigint")
+            save(self.path / "proof-since", dict(scope=scope, since=max(since, scope["proofSince"])))
+        armed = self.record("proof-since")
+        need(armed["scope"] == scope and armed["since"] >= scope["proofSince"], "WORKER_PROOF_DRIFT")
+        if not path.exists():
+            result = queue.worker(armed["since"])
+            need(result["state"] == "SUCCEEDED" and result["requestId"], "WORKER_PROOF_DRIFT")
+            save(path, dict(armed, run=self.req["run"], **result))
+        proof = read(path)
+        need(proof == dict(armed, run=self.req["run"], state="SUCCEEDED", requestId=proof["requestId"])
+             and proof["requestId"], "WORKER_PROOF_DRIFT")
+        return {"digest": digest(proof), "proof": proof["state"]}
 
     def execute_phase(self, review):
         phase = self.req["phase"]
         def accept():
             if not self.resuming:
                 save(self.path / (phase + ".review"), {"request": self.req, "review": review})
+        if phase == "proof" and "d213Gateway" in self.cfg:
+            return self.closed_worker(review)
         # The interruption journal records execute_phase and accept by qualified name.
         if self.req["direction"] in ("compensate", PROBE_RETRY):
             return retry_probe(self, review, accept) if self.req["direction"] == PROBE_RETRY else compensate(self, review)
@@ -1666,9 +1693,6 @@ class Cutover:
             queue = self.queue
             if "semanticGeneration" in plan:
                 queue = database.generation_queue(self.cfg, plan["semanticGeneration"])
-            if "semanticGeneration" in plan and "d213Gateway" in self.cfg:
-                from module_operation import installed_worker
-                installed_worker(self.root, self.cfg)
             proof = queue.worker(result["proofSince"])
             save(self.path / "worker-proof", proof)
             return {"digest": digest(proof), "proof": proof["state"]}

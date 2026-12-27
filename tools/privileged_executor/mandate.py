@@ -263,10 +263,11 @@ def authorize(req, policy, get, state):
     gateway = req.get("operation") == "gateway-release" and "d213Gateway" in policy
     separate = databases or gateway or "generation" in policy.get("modules", {}).get(
         "semantic" if "direction" in req else req.get("module"), {})
-    # The original intent stays at attempt 1. Only a journalled wait permits
-    # a failed-job rerun (and the still unapproved downstream jobs).
+    worker = phase == "proof" and separate and "d213Gateway" in policy
+    # The read-only proof can also lose its response after publication.
+    # Its exact review and single-entry ledger are checked below.
     if attempt != 1:
-        need(type(attempt) is int and attempt > 1 and separate and any(directory.glob("*.retry")),
+        need(type(attempt) is int and attempt > 1 and separate and (worker or any(directory.glob("*.retry"))),
              "RUN_NOT_AUTHORIZED")
     need(str(run["id"]) == req["run"]
          and run["event"] == "workflow_dispatch" and run["status"] in ("in_progress", "queued")
@@ -361,6 +362,29 @@ def authorize(req, policy, get, state):
         if read(directory / "approvals") == prior:
             consume_approval(directory, phase, index)
         need(read(directory / "approvals") == prior + [phase], "DATABASE_REVIEW_DRIFT")
+        return review
+    if worker:
+        from store import Journal, read
+        tip = read(state / "completed-forward")
+        need(index == 1 and req["digest"] == tip["archive"] and not tip.get("restored")
+             and req["run"] != tip["run"] and "confirmNoReturn" not in req
+             and not any((state / k).exists() for k in ("forward", "forward-stage", "return", "return-stage")),
+             "WORKER_PROOF_SCOPE")
+        Journal(directory)
+        claim = {"request": req, "review": review}
+        record = directory / "proof.review"
+        ledger = directory / "approvals"
+        if not record.exists():
+            need(not ledger.exists() and not any(
+                read(path)["request"]["digest"] == tip["archive"]
+                for path in state.glob("*/proof.review") if path.parent.name.isdigit()), "WORKER_PROOF_SCOPE")
+            save(record, claim)
+        need(read(record) == claim, "SEMANTIC_RETRY_DRIFT")
+        if not ledger.exists():
+            save(ledger, [])
+        if read(ledger) == []:
+            consume_approval(directory, phase, index)
+        need(read(ledger) == ["proof"], "SEMANTIC_RETRY_DRIFT")
         return review
     if gateway and gateway_retry(directory, req, review, index):
         return review

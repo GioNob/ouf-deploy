@@ -49,15 +49,23 @@ class Queue:
             # privileges before reading any application tables.
             need(re.fullmatch("[a-z_][a-z0-9_]{0,62}", c["role"]), "QUEUE_PROFILE")
             args[3:3] = ["-u", "postgres"]
+            args.extend(["-v", "VERBOSITY=verbose"])
             args[args.index("-U") + 1] = "postgres"
             statement = 'SET LOCAL ROLE "' + c["role"] + '";\n' + statement
         timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
         need(timeout > 0, "INGRESS_WINDOW_EXPIRED")
         sql = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL row_security=off;\n"
                "SET LOCAL statement_timeout='5s';\nSET LOCAL timezone='UTC';\n" + statement + ";\nCOMMIT;\n")
-        run = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env={"PATH": "/usr/bin:/bin", "DOCKER_HOST": "unix://" + self.socket},
-                             timeout=timeout, check=True)
+        try:
+            run = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE if self.peer else subprocess.DEVNULL,
+                                 env={"PATH": "/usr/bin:/bin", "DOCKER_HOST": "unix://" + self.socket},
+                                 timeout=timeout, check=True)
+        except subprocess.CalledProcessError as error:
+            diagnostic, error.stderr = error.stderr, None
+            if self.peer and re.search(rb"\b(08...|40...|53...|55P03|57014|57P0[123]):", diagnostic or b""):
+                raise TimeoutError from None
+            raise
         return [json.loads(line) for line in run.stdout.splitlines()]
 
     def snapshot(self, *, deadline=None):
@@ -67,7 +75,32 @@ class Queue:
         need(all(isinstance(r, dict) and set(r) == set(COLUMNS) for r in rows), "QUEUE_PROJECTION_DRIFT")
         return inventory(([r[k] for k in COLUMNS] for r in rows), self.cfg["subjectTenants"])
 
-    def worker(self, since):
+    def catalogue(self, pin, catalog_hash, oid):
+        # Same head and ACK as site_profile.ontopia_check, on the new database only.
+        binding = json.dumps(pin).encode().hex()
+        rows = self.query(f"""
+        WITH input AS (SELECT convert_from(decode('{binding}', 'hex'), 'UTF8')::jsonb AS p),
+        head AS (SELECT publication_set_id FROM ouf_sem.semantic_publication_set
+                 WHERE status='PUBLISHED' ORDER BY publication_no DESC LIMIT 1),
+        live AS (SELECT tenant_id, epoch, publication_set_id, base_epoch, base_hash, mirror_hash
+                 FROM ouf_sem.row_model_live_catalog l, input
+                 WHERE l.tenant_id=(p->>'tenant') ORDER BY epoch DESC LIMIT 1)
+        SELECT json_build_array(d.oid::text, o.catalog_hash, l.publication_set_id, o.state)
+        FROM live l JOIN head USING(publication_set_id)
+        JOIN ouf_sem.row_model_catalog_outbox o USING(tenant_id,epoch,publication_set_id)
+        JOIN ouf_sem.ontopia_release r USING(publication_set_id), input, pg_database d
+        WHERE d.datname=current_database() AND l.base_epoch=1 AND l.base_hash=(p->>'base')
+          AND l.mirror_hash=(p->>'mirror') AND r.manifest_sha256=l.mirror_hash
+          AND r.source_commit=(p->>'commit') AND o.destination_hash=(p->>'destination')
+        """)
+        need(len(rows) == 1, "MCP_CATALOGUE_DRIFT")
+        database, live, publication, state = rows[0]
+        manifest = dict(publicationSetId=publication, version="1", turtle="", valueMaps=[])
+        need(database == oid and live == catalog_hash == "sha256:" + digest(manifest)
+             and live != pin["base"] and state not in ("BLOCKED", "EXHAUSTED"), "MCP_CATALOGUE_DRIFT")
+        need(state == "ACKED", "MCP_WORKER_PROOF_PENDING")
+
+    def worker(self, since, *, expected=None):
         need("proof" in self.cfg, "WORKER_PROOF_PROFILE_REQUIRED")
         spec = self.cfg["proof"]
         # Only hex enters SQL text. The private proof stays on stdin, including for Docker exec events.
@@ -77,7 +110,7 @@ class Queue:
         SELECT to_json(r.request_id) FROM ouf_sem.discovery_request r CROSS JOIN input
         WHERE r.created_by_subject=(proof->>'subject') AND r.idempotency_key_hash=(proof->>'keyHash')
           AND r.request_fingerprint=(proof->>'fingerprint')
-          AND r.created_at >= to_timestamp((proof->>'since')::numeric / 1000000)
+          AND extract(epoch from r.created_at) * 1000000 > (proof->>'since')::numeric
           AND r.state='SUCCEEDED' AND r.worker_generation>0
           AND EXISTS (SELECT 1 FROM ouf_sem.discovery_candidate c WHERE c.request_id=r.request_id
               AND c.provider_id=(proof->>'provider') AND c.canonical_uri=(proof->>'uri')
@@ -86,6 +119,8 @@ class Queue:
         end = time.monotonic() + self.cfg["proofWaitSeconds"]
         while time.monotonic() < end:
             ids = self.query(sql)
+            if expected is not None:
+                need(ids == [expected], "WORKER_PROOF_DRIFT")
             if len(ids) == 1:
                 return {"requestId": ids[0], "state": "SUCCEEDED"}
             time.sleep(2)

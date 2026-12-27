@@ -14,6 +14,199 @@ from tools.platform_restart import profile
 
 
 class Pipeline(unittest.TestCase):
+    def test_window_workflows(self):
+        import re
+        import yaml
+        from tools.site_profile import operations
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        batch = f.build()
+        batch.update(ontopia=dict(phase="BASE", policy={}), access=dict(files={}, gatewayCI=dict(
+            runId=1, pullRequest=2, sourceCommit="a"*40, artifactId=3)))
+        state = f.root / "state"
+        state.mkdir()
+        flow = window.window(batch, state)
+        rows = operations.plan(batch, state)["steps"]
+        available = set()
+        reviews = []
+
+        def dispatch(name, args):
+            wf = yaml.safe_load((Path(".github/workflows") / name).read_text(encoding="utf-8"))
+            group = wf.get("concurrency", {}).get("group")
+            if name != flow["transportWorkflow"]:
+                self.assertEqual(group, "ouf-vps-privileged-operations")
+                self.assertFalse(wf["concurrency"]["cancel-in-progress"])
+            inputs = (wf[True]["workflow_dispatch"] or {}).get("inputs", {})
+            self.assertLessEqual(args.keys(), inputs.keys())
+            values = {"github.ref_protected": True, "github.run_attempt": "1",
+                      "github.ref_name": "main", "github.event.repository.default_branch": "main",
+                      "needs.apply.outputs.migration": "true", "needs.intent.outputs.phase": "plan",
+                      "needs.plan.outputs.phase": "apply"}
+            for key, spec in inputs.items():
+                value = args.get(key, spec.get("default", ""))
+                if spec.get("required"):
+                    self.assertTrue(value)
+                self.assertIn(value, spec.get("options", [value]))
+                values["inputs."+key] = value
+            active = []
+            for job, spec in wf["jobs"].items():
+                needs = spec.get("needs", [])
+                if isinstance(needs, str):
+                    needs = [needs]
+                expr = str(spec.get("if", "true")).removeprefix("${{").removesuffix("}}").strip()
+                enabled = "!cancelled()" in expr or all(n in active for n in needs)
+                expr = expr.replace("!cancelled()", "true").replace("!inputs.worker_proof", str(not args.get("worker_proof")))
+                expr = re.sub(r"(?:inputs|github|needs)[.\w]+", lambda m: repr(values[m[0]]), expr)
+                # Only the small boolean grammar used by these jobs. Unknown conditions fail closed.
+                def condition(s):
+                    for op, combine in (("||", any), ("&&", all)):
+                        if op in s:
+                            return combine(condition(x.strip()) for x in s.split(op))
+                    for op in (" == ", " != "):
+                        if op in s:
+                            a, b = s.split(op)
+                            return (a == b) == (op == " == ")
+                    return {"true": True, "false": False, "True": True, "False": False}[s]
+                while "(" in expr:
+                    expr = re.sub(r"\(([^()]*)\)", lambda m: str(condition(m[1].strip())), expr)
+                if enabled and condition(expr):
+                    active.append(job)
+                    if "environment" in spec:
+                        reviews.append(job)
+                    if job == "review_proof":
+                        self.assertIn("mcp", available, f"{group} occupato da R3 prima di MCP")
+                values["needs."+job+".result"] = "success" if job in active else "skipped"
+            return active
+
+        def save(path, data):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(data))
+
+        def install(module, run):
+            p = batch["modules"][module]
+            plan = fixtures.install_plan(p, batch, f.root)
+            stamp = contract.digest(plan)
+            save(state/("module-"+module+".installed"), dict(run=run, phase="apply", planSha256=stamp))
+            save(state/run/"plan", dict(plan=plan))
+            save(state/run/"approvals", ["apply"])
+            data = dict(planSha256=stamp, cid="1"*64, frameSha256="2"*64)
+            save(state/run/"apply.result", dict(data, status="READY", imageId=p["ci"]["imageId"], readyHttp=204))
+            if module == "mcp":
+                save(state/run/"maintenance.proof", dict(data, status="SUCCEEDED"))
+
+        def advance(expected, **args):
+            step = window.window(batch, state)["next"]
+            self.assertEqual(step["workflow"], expected)
+            self.assertEqual(dict(step["inputs"], **args), step["inputs"])
+            self.assertIn(operations.dispatch(step), row["commands"])
+            return dispatch(expected, step["inputs"])
+
+        for number in range(1, 21):
+            row = operations.plan(batch, state)["steps"][number-1]
+            self.assertEqual(row["number"], number)
+            commands = row["commands"]
+            if number < 18:
+                self.assertFalse(any("ontopia_check" in c for c in commands))
+            if number == 3:
+                self.assertIn("transport", dispatch(flow["transportWorkflow"], {}))
+            elif number == 4:
+                self.assertIn("iam-additions.json", commands[0])
+                self.assertIn("iamAfterAccess", commands[1])
+            elif number == 6:
+                available.update(advance("d213-databases.yml"))
+            elif number == 7:
+                self.assertIn("bootstrap", available)
+                batch = dict(f.complete(), access=batch["access"], ontopia=batch["ontopia"])
+                batch["access"]["files"]["gateway.json"] = "a"*64
+            elif number in (10, 14, 15):
+                if number == 15:
+                    self.assertTrue({"udp", "ingestion", "sign"} <= available)
+                    self.assertIn("--semantic-service", commands[1])
+                    self.assertIn('"$BATCH/a2.json"', commands[1])
+                    self.assertIn("catalogo vivo", window.window(batch, state)["next"]["step"])
+                    batch["ontopia"]["phase"] = "ACKED"
+                for module in {10:["onboarding"], 14:["udp", "ingestion"], 15:["mcp"]}[number]:
+                    self.assertIn("apply", advance("module-install.yml", module=module))
+                    install(module, str(100+len(available)))
+                    available.add(module)
+            elif number == 11:
+                self.assertIn("apply", advance("gateway-release.yml", action="release"))
+                private = dict(projectionSha256="a"*64)
+                head = dict(status="APPLIED", run="80", digest=contract.digest(dict(
+                    phase="return", snapshot=contract.digest(private))))
+                save(state/"gateway-head", head)
+                save(state/"80"/"gateway.plan", private)
+                save(state/"80"/"gateway.apply.result", head)
+                available.add("private")
+            elif number == 12:
+                self.assertIn("private", available)
+                self.assertIn("--active", commands[-1])
+            elif number == 13:
+                jobs = advance("semantic-a2-cutover.yml", direction="forward")
+                self.assertTrue({"apply", "migrate", "sign"} <= set(jobs))
+                self.assertNotIn("proof", jobs)
+                available.update(jobs)
+                stage = state/"71"
+                plan = dict(semanticGeneration=dict(destination=dict(
+                    bootstrapReceiptSha256=contract.digest(batch["receipts"]["semantic"]))))
+                result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED", proofSince=100)
+                archive = dict(pointers=dict(forward=dict(run="71", plan=contract.digest(plan))),
+                               result=contract.digest(result))
+                tip = dict(run="71", archive=contract.digest(archive))
+                save(stage/"plan", plan)
+                save(stage/"result", result)
+                save(stage/"closed-forward", archive)
+                save(state/"completed-forward", tip)
+            elif number == 16:
+                self.assertIn("mcp", available)
+                self.assertIn("--active", commands[0])
+            elif number == 17:
+                self.assertEqual(batch["ontopia"]["phase"], "ACKED")
+            elif number == 18:
+                jobs = advance("semantic-a2-cutover.yml", archive=tip["archive"], worker_proof=True)
+                self.assertEqual(jobs, ["intent", "review_proof", "proof"])
+                run = state/"90"
+                save(run/"proof.review", dict(request=dict(run="90", phase="proof", digest=tip["archive"])))
+                save(run/"approvals", ["proof"])
+                pending = operations.plan(batch, state)
+                self.assertEqual(pending["nextA2"]["run"], "90")
+                self.assertFalse(any("gh workflow run" in c for c in pending["steps"][17]["commands"]))
+                mcp = state/json.loads((state/"module-mcp.installed").read_bytes())["run"]
+                armed = dict(since=200, scope=dict(semantic=tip, gateway=head,
+                    maintenance=contract.digest(json.loads((mcp/"maintenance.proof").read_bytes()))))
+                save(run/"proof-since", armed)
+                self.assertTrue(window.window(batch, state)["next"]["requestReady"])
+                proof = dict(armed, run="90", state="SUCCEEDED", requestId="new")
+                save(stage/"worker-proof", proof)
+                row = operations.plan(batch, state)["steps"][17]
+                self.assertIn("apply", advance("gateway-release.yml", action="open-chatbot"))
+                self.assertIn("ontopia_check", row["commands"][-1])
+                opened = dict(private, parent=head, opening=dict(discoverySha256=contract.digest(proof)))
+                successor = dict(status="APPLIED", run="91", digest=contract.digest(dict(
+                    phase="return", snapshot=contract.digest(opened))))
+                save(state/"gateway-head", successor)
+                save(state/"91"/"gateway.plan", opened)
+                save(state/"91"/"gateway.apply.result", successor)
+                self.assertIsNone(window.window(batch, state)["next"]["workflow"])
+            elif number == 19:
+                self.assertIn("Internet", row["change"])
+            elif number == 20:
+                self.assertIn("--proof", commands[0])
+        self.assertEqual(len(reviews), 13)
+
+    def test_catalogue_cannot_wait_for_mcp_permissions(self):
+        from test_site_authorization import Authorization
+        from tools.site_profile import operations
+        case = Authorization()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.published()
+        self.assertEqual(case.advance()["tool"], "authorization.permissions.propose")
+        self.assertIn("ACK", operations.catalogue_blocker(case.plan))
+        case.published(2)
+        self.assertIsNone(operations.catalogue_blocker(dict(case.plan, bundle=case.db["active"])))
+
     def test_operational(self):
         from tools.site_profile import operations
         f = fixtures.Generation()
@@ -207,7 +400,8 @@ class Pipeline(unittest.TestCase):
         (app / "approvals").write_text('["apply"]')
         (app / "apply.result").write_text(json.dumps(dict(planSha256=stamp, cid="1"*64, status="READY",
                 imageId=final["modules"]["onboarding"]["ci"]["imageId"])))
-        self.assertTrue(window.window(final, state)["next"]["inputs"]["worker_proof"])
+        self.assertEqual(window.window(final, state)["next"]["step"], "Gateway privato")
+        self.assertFalse(window.window(final, state)["steps"][5]["inputs"]["worker_proof"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
         self.assertEqual(window.window(draft, state)["githubApprovals"], 13)
         (f.root / "site.json").write_text(json.dumps(site))
@@ -236,6 +430,70 @@ class Pipeline(unittest.TestCase):
             self.assertEqual("mcp" in d213.executor_profile(base, batch, f.root, f.root)["modules"], chatbot)
             step = [s for s in window.window(batch, state)["steps"] if "catalogo vivo" in s["step"]]
             self.assertEqual([s["done"] for s in step], [chatbot])
+
+        from tools.site_profile import ontopia
+        policy = dict(manifestSha256="a"*64, commit="c"*40)
+        manifest, release = ontopia.base("city", policy["manifestSha256"])
+        final["access"] = dict(files={"gateway.json": "1"*64})
+        (f.root/"gateway-materialized.json").write_text("{}")
+        delivery = final["ontopia"] = dict(phase="BASE", policy=policy, tenant="city", destinationSha256="d"*64,
+            frame=final["modules"]["semantic"]["semanticFrameSha256"], catalogHash=release["catalogHash"])
+        entry = dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value=delivery["catalogHash"])
+        final["modules"]["mcp"]["install"]["env"].append(entry)
+        first = d213.executor_profile(base, final, f.root, f.root)
+        self.assertFalse(any("fingerprintKeyFile" in p for p in first["modules"].values()))
+        for profile in first["modules"].values():
+            if "install" in profile:
+                d213.install_contract.validate(profile)
+        self.assertEqual(first["fingerprintKeyFile"], final["modules"]["mcp"]["fingerprintKeyFile"])
+        manifest["publicationSetId"] = "new"
+        delivery.update(phase="ACKED", publicationSetId="new", catalogHash=ontopia.hash_json(manifest))
+        with self.assertRaises(ValueError):
+            d213.executor_profile(first, final, f.root, f.root/"live")
+        entry["value"] = delivery["catalogHash"]
+        second = d213.executor_profile(first, final, f.root, f.root/"live")
+        second["modules"].pop("mcp")
+        self.assertEqual(mandate.canonical(first), mandate.canonical(second))
+
+    def test_worker_postgresql(self):
+        """Opt-in, read-only on a separate PostgreSQL 17 with Semantic migrations."""
+        import os
+        import subprocess
+        from test_privileged_executor import queue
+        service = os.environ.get("OUF_D213_TEST_PGSERVICE")
+        if not service:
+            self.skipTest("PostgreSQL riservato alla prova dell’architetto")
+        self.assertRegex(service, r"^[A-Za-z0-9_-]+$")
+        reader = queue.Queue(dict(proofWaitSeconds=1, proof=dict(subject="test", keyHash="a"*64,
+            fingerprint="b"*64, provider="ONTOPIA_MIRROR", uri="urn:test")), "")
+        def query(sql):
+            proc = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+                "-d", "service="+service+" sslmode=verify-full connect_timeout=5"],
+                input="BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; "+sql+"; ROLLBACK;",
+                text=True, capture_output=True, timeout=15, check=True)
+            return [json.loads(row) for row in proc.stdout.splitlines()]
+        # Check names, types and SELECT rights without fetching application data.
+        def explain(sql):
+            query("SELECT * FROM ("+sql+") AS q LIMIT 0")
+            return []
+        reader.query = explain
+        with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+            reader.catalogue({}, "", "")
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            reader.worker(100, expected="new")
+        # Use the same SQL predicate against synthetic tuples, including the exact boundary.
+        def sample(sql):
+            requests = """(SELECT id AS request_id, 'test' AS created_by_subject, repeat('a',64) AS idempotency_key_hash,
+                repeat('b',64) AS request_fingerprint, 'epoch'::timestamptz + us * interval '1 microsecond' AS created_at,
+                status AS state, 1 AS worker_generation FROM (VALUES ('old',99,'SUCCEEDED'),('equal',100,'SUCCEEDED'),
+                ('pending',101,'PENDING'),('new',101,'SUCCEEDED')) AS v(id,us,status))"""
+            candidates = """(SELECT id AS request_id, 'ONTOPIA_MIRROR' AS provider_id, 'urn:test' AS canonical_uri,
+                'x'::bytea AS content_bytes FROM unnest(array['old','equal','pending','new']) AS t(id))"""
+            return query(sql.replace("ouf_sem.discovery_request", requests).replace("ouf_sem.discovery_candidate", candidates))
+        reader.query = sample
+        self.assertEqual(reader.worker(100, expected="new")["requestId"], "new")
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            reader.worker(101, expected="new")
 
     def test_mandate(self):
         req = dict(operation="d213-databases", run="18", attempt="1", commit="a"*40, phase="plan")

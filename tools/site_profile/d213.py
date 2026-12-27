@@ -602,7 +602,14 @@ def executor_profile(base, batch, staging, destination):
         require(batch["status"] == "CREATED" and (staging / "semantic-site-v6.json").is_file(),
                 "Servono cinque ricevute e il book R3")
         cfg.pop("d213", None)
-        cfg["modules"].update(batch["modules"])
+        # A2 accepts a single key reference at the top level. Keep standalone
+        # module files intact and never replace the custodian's existing binding.
+        modules = copy.deepcopy(batch["modules"])
+        for profile in modules.values():
+            if "fingerprintKeyFile" in profile:
+                key = profile.pop("fingerprintKeyFile")
+                require(cfg.setdefault("fingerprintKeyFile", key) == key, "Riferimento fingerprint A2 discordante")
+        cfg["modules"].update(modules)
         if batch.get("ontopia", {}).get("phase") == "BASE":
             # The chatbot pins the live catalogue, unknown until Semantic publishes it.
             cfg["modules"].pop("mcp")
@@ -610,6 +617,30 @@ def executor_profile(base, batch, staging, destination):
             cfg["d213Gateway"] = dict(sourceSha256=digest(load(staging / "gateway-materialized.json")),
                                       path=str(destination / "gateway.json"),
                                       sha256=batch["access"]["files"]["gateway.json"])
+            if "ontopia" in batch:
+                from .ontopia import base as base_catalogue, hash_json
+                delivery = batch["ontopia"]
+                policy = delivery["policy"]
+                manifest, initial = base_catalogue(delivery["tenant"], policy["manifestSha256"])
+                template = copy.deepcopy(modules["mcp"])
+                entry, = [e for e in template["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
+                require(entry["value"] == delivery["catalogHash"] and
+                        delivery["frame"] == cfg["modules"]["semantic"]["semanticFrameSha256"],
+                        "Catalogo o frame discordante")
+                entry["value"] = initial["catalogHash"]
+                cfg["d213Gateway"]["catalogue"] = dict(template=digest(template), tenant=delivery["tenant"],
+                    mirror=policy["manifestSha256"], commit=policy["commit"], base=initial["catalogHash"],
+                    destination=delivery["destinationSha256"], policy=digest(policy))
+                if delivery["phase"] == "ACKED":
+                    manifest["publicationSetId"] = delivery["publicationSetId"]
+                    require(hash_json(manifest) == delivery["catalogHash"] != initial["catalogHash"],
+                            "Pubblicazione MCP discordante")
+                    # Keep the installed BASE paths. The ACKED output has its own directory.
+                    destination = Path(base["d213Gateway"]["path"]).parent
+                    cfg["d213Gateway"]["path"] = str(destination / "gateway.json")
+                else:
+                    require(delivery["phase"] == "BASE" and initial["catalogHash"] == delivery["catalogHash"],
+                            "Fase catalogo inattesa")
         r3 = batch["inventories"]["semantic"]["artifact"]["r3"]
         for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
             cfg[key] = r3[key]
@@ -672,13 +703,18 @@ def main(argv=None, *, baseline_frame=None):
                     _write(staging / (module + ".json"), batch["modules"][module])
                 _write(staging / ("bootstrap-" + module + ".json"), batch["databases"][module])
             if args.a2_base:
-                cfg = executor_profile(load(args.a2_base), batch, staging, args.output.resolve())
+                base = load(args.a2_base)
+                cfg = executor_profile(base, batch, staging, args.output.resolve())
                 if "d213Gateway" in cfg and batch["status"] == "CREATED":
                     from . import access
                     a = site["access"]
                     data = access._open_data_projection(access.open_data_settings(a["openData"]))
                     cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
                     cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
+                if args.semantic_service:
+                    previous = copy.deepcopy(cfg)
+                    previous["modules"].pop("mcp")
+                    require(digest(previous) == digest(base), "Profilo BASE cambiato oltre MCP")
                 _write(staging / "a2.json", cfg)
             if args.ontopia and args.output.exists():
                 from .ontopia import same_output

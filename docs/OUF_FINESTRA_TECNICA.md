@@ -23,14 +23,35 @@ python3 -B -m tools.site_profile.operations preflight "$BATCH" "$STATE" \
 
 Seguire `steps` in ordine, usare `nextA2` per individuare il run e la fase dell'esecutore. Le righe interattive contengono comandi di consultazione e decisioni da dare nel sistema indicato. Non eseguire la lista come script. I passi 4 e 8 richiedono i controlli locali IAM e di isolamento del gestore. Manca un comando unico per applicarli su qualsiasi sito. Non arrestare i predecessori richiesti pronti da apply. Non permettere scritture sui due archivi.
 
-A2, POLICY, SNAPSHOT e le tre radici dei sorgenti sono gli input del generatore. Usare un OUTPUT distinto per CREATED e per il catalogo vivo. Installare il profilo A2 revisionato e aggiornare BATCH a ogni passaggio. Ripetere la lettura dopo ogni effetto. La prima installazione incorpora le migrazioni. I passi 10, 13, 14 e 15 ripartiscono i cinque moduli. La prova worker resta in attesa sul run R3 fino a MCP, prima di aprire il Gateway. Il controllo finale dei vocabolari usa i servizi libpq di sola lettura e source e bundle della stessa pratica. Nessuno dei venti obiettivi è caduto. Non aggiungere rinnovi manuali di token o certificati.
+Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dimostra che i percorsi applicativi siano disponibili. Conservare sito, origine, inbox, mirror e politica iniziali. Rileggere IAM dopo il primo delta e verificare la base del secondo. Ritirare lo scope temporaneo dopo la pubblicazione iniziale. Il rinnovo ordinario dei certificati di servizio con la stessa identità SPIFFE mantiene i pin. Una variazione di CA, identità o materiale vincolato richiede un nuovo confronto.
+
+1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
+2. Installare Onboarding, applicare il Gateway privato e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty worker_proof=false`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
+3. Al passo 15 usare `--a2-base "$BATCH/a2.json" --semantic-service "$SEMANTIC_SERVICE"` sul BATCH BASE, con OUTPUT distinto. Le due letture della pubblicazione devono concordare. Il profilo ACKED conserva i percorsi BASE di Gateway e book e aggiunge solo MCP. Il modello MCP vincolato in BASE ammette la sola sostituzione del catalogo. Installare A2 ACKED, aggiornare BATCH, installare MCP e verificare maintenance. Completare le proposte THS e controllare il catalogo.
+4. Al passo 18 rileggere il piano. La nuova esecuzione Semantic usa `worker_proof=true` e `archive` uguale al digest canonico di `closed-forward`. Confermare una volta in `review_proof`. Attendere `nextA2.requestReady=true` prima della richiesta. Indica che esiste il file privato `STATE/<run-prova>/proof-since`. Usare una chiave mai consumata, il soggetto e la richiesta concordati nel profilo e il provider locale ONTOPIA_MIRROR. Una richiesta precedente o allo stesso microsecondo resta esclusa. Nessun job genera richieste chatbot.
+5. In attesa conservare lo stesso run, la stessa chiave e la stessa richiesta. Usare la ripresa dei soli job falliti. Il job verifica la banca nuova, l’ACK vivo e il risultato worker. Rileggere il piano dopo SUCCEEDED. Solo allora compare il comando di apertura. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
+
+### Dipendenze applicative ancora aperte
+
+- In `ouf-api-gateway` serve un ingresso di collaudo riservato per il solo operatore autorizzato, con mTLS e controlli HUMAN, delega e scope invariati. Conservare le regole ordinarie disabilitate. Verificare anche la lettura della policy, il bootstrap amministrativo e THS permessi. In `ouf-mcp-server` la creazione discovery passa per l’endpoint ordinario. Occorre instradare la sola prova autorizzata verso la corrispondente rotta privata di esecuzione, vincolata al client MCP. Adeguare la proiezione di sito se cambia l’endpoint. L’apertura ordinaria abilita solo /mcp, THS e metadati. Verificare separatamente tutte le chiamate interne. Il plan privato richiede già la risoluzione di tutti gli upstream locali, anche quelli delle rotte disabilitate.
+- L’ACK di Onboarding richiede la lettura del catalogo Semantic anche senza pratiche. Il grant `ouf.semantic.row-model.read` per Onboarding compare nella seconda proposta del passo 16. Le proposte passano dal chatbot che attende l’ACK al 15. Occorre rendere disponibile la decisione su questa lettura prima dell’ACK tramite un percorso governato indipendente dal chatbot. Il piano segnala il ciclo. Non anticipare il permesso senza la relativa decisione.
+
+### Prova PostgreSQL riservata all’architetto
+
+Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0, poi usa righe sintetiche per distinguere una richiesta nuova da una precedente, coeva o pendente. Nessuna scrittura o migrazione.
+
+```sh
+OUF_D213_TEST_PGSERVICE="$SEMANTIC_SERVICE" PYTHONPATH=tests python3 -B -m unittest -v test_d213_pipeline.Pipeline.test_worker_postgresql
+```
+
+Per la verifica applicativa, dopo il collaudo CSV, usare anche il comando `tools.site_profile.ontopia_check` generato al passo 18. Il test SQL isolato non dimostra la raggiungibilità del Gateway.
 
 | Ambito | Prima | Con A2 | Impronta e sede |
 |---|---:|---:|---|
 | Trasporto | 1 | 1 | Profilo di trasporto vincolato, ambiente GitHub |
 | PostgreSQL | 6 | 2 | GitHub, digest di plan e poi di apply.result coi cinque piani |
 | Quattro installazioni | 4 | 4 | GitHub, piano e binding di ciascun modulo |
-| Semantic e worker | 4 | 4 | GitHub, digest di plan, apply, migrate, sign |
+| Semantic e worker | 4 | 4 | GitHub, digest di plan, apply, migrate e closed-forward |
 | Gateway | 2 | 2 | GitHub, piano privato e successivo piano di apertura |
 | Bundle e proposte | 12 | 12 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi 11 proposedHash THS |
 | Scheda CSV e Internet | 2 | 2 | THS, configurationHash con lockVersion, poi cardHash |
