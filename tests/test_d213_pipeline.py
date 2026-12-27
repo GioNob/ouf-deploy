@@ -87,7 +87,9 @@ class Pipeline(unittest.TestCase):
             stamp = contract.digest(plan)
             save(state/("module-"+module+".installed"), dict(run=run, phase="apply", planSha256=stamp))
             save(state/run/"plan", dict(plan=plan))
-            save(state/run/"approvals", ["apply"])
+            save(state/run/"approvals", [])
+            save(state/run/"apply.review", dict(request=dict(windowRun="17", run=run, module=module, digest=stamp)))
+            save(state/"17"/(module+".plan"), dict(run=run, digest=stamp))
             data = dict(planSha256=stamp, cid="1"*64, frameSha256="2"*64)
             save(state/run/"apply.result", dict(data, status="READY", imageId=p["ci"]["imageId"], readyHttp=204))
             if module == "mcp":
@@ -117,6 +119,9 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("bootstrap", available)
                 batch = dict(f.complete(), access=batch["access"], ontopia=batch["ontopia"])
                 batch["access"]["files"]["gateway.json"] = "a"*64
+                save(state/"17"/"approvals", ["apply"])
+                save(state/"17"/"bootstrap.result", dict(instanceReceipt=batch["instanceReceipt"],
+                                                        bootstrapReceipts=batch["receipts"]))
             elif number in (10, 14, 16):
                 if number == 16:
                     self.assertTrue({"udp", "ingestion", "sign"} <= available)
@@ -191,7 +196,10 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("Internet", row["change"])
             elif number == 20:
                 self.assertIn("--proof", commands[0])
-        self.assertEqual(len(reviews), 12)
+        self.assertEqual(len(reviews), 7)
+        self.assertEqual(window.window(batch, state)["githubApprovals"], len(reviews))
+        self.assertIn("review_apply", dispatch("module-install.yml", dict(module="udp")))
+        self.assertEqual(len(reviews), 8)
 
     def test_catalogue_cannot_wait_for_mcp_permissions(self):
         from test_site_authorization import Authorization
@@ -215,7 +223,7 @@ class Pipeline(unittest.TestCase):
         state.mkdir()
         plan = operations.plan(batch, state)
         self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
-        self.assertEqual(plan["github"], dict(before=17, after=12))
+        self.assertEqual(plan["github"], dict(before=12, after=7))
         for row in plan["steps"]:
             for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
                 self.assertTrue(row[key])
@@ -409,7 +417,7 @@ class Pipeline(unittest.TestCase):
                        operations.receipt(batch, root, folder=folder),
                        operations.receipt(batch, root, folder=folder, lab=root)):
             self.assertEqual(result["thsPermissions"], 1)
-            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 16)
+            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 11)
             self.assertNotIn("logout", str(result.get("blockers")))
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
@@ -432,12 +440,12 @@ class Pipeline(unittest.TestCase):
         state = f.root / "state"
         run = state / "17"
         run.mkdir(parents=True)
-        for key, value in (("bootstrap.result", records), ("approvals", ["apply", "bootstrap"])):
+        for key, value in (("bootstrap.result", records), ("approvals", ["apply"])):
             (run / key).write_text(json.dumps(value))
         self.assertEqual(d213.database_result(state, draft), records)
         self.assertEqual(window.window(final, state)["next"]["step"], "onboarding")
         self.assertEqual(window.window(final, state, routes=dict(hosts=[dict(
-            instances={"city-" + k: k for k in d213.MODULES})]))["next"]["inputs"], dict(module="city-onboarding"))
+            instances={"city-" + k: k for k in d213.MODULES})]))["next"]["inputs"], dict(module="city-onboarding", window_run="17"))
         self.assertIsNone(window.window(final, state, returning=True)["next"])
         plan = fixtures.install_plan(final["modules"]["onboarding"], final, f.root)
         stamp = d213.digest(plan)
@@ -451,7 +459,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
         self.assertNotIn("worker_proof", window.window(final, state)["steps"][5]["inputs"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
-        self.assertEqual(window.window(draft, state)["githubApprovals"], 12)
+        self.assertEqual(window.window(draft, state)["githubApprovals"], 7)
         (f.root / "site.json").write_text(json.dumps(site))
         self.assertEqual(d213.main([str(f.root / "site.json"), str(f.root / "out"), "--database-state", str(state)]), 0)
         self.assertEqual(json.loads((f.root / "out/d213.json").read_bytes()), final)
@@ -594,8 +602,154 @@ class Pipeline(unittest.TestCase):
                 with self.assertRaisesRegex(mandate.Held, cause):
                     reader.worker(pin, frame)
 
+    def test_window_one_review_and_same_run_retry(self):
+        import copy
+        import hashlib
+        from unittest.mock import Mock
+        import d213 as executor
+        from test_privileged_executor import Review, store
+        from module_operation import ModuleInstall
+        from module_release import install_operation as install
+
+        f = fixtures.Generation()
+        github = Review()
+        for case in (f, github):
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
+        state, cfg = github.state, github.cfg
+        draft, final = f.build(), f.complete()
+        source = f.root / "batch"
+        source.write_bytes(mandate.canonical(draft))
+        cfg["d213"] = dict(path=str(source), sha256=mandate.digest(draft))
+        github.run["path"] = ".github/workflows/d213-databases.yml"
+        def planned(body):
+            return dict(status="PLANNED", planSha256=mandate.digest(body), plan=body)
+        self.enterContext(patch.object(executor.instance, "plan", return_value=planned(draft["instancePlan"])))
+        for method in ("apply", "approved"):
+            self.enterContext(patch.object(executor.instance, method, return_value=final["instanceReceipt"]))
+        self.enterContext(patch.object(executor.bootstrap, "plan", side_effect=lambda db:
+            planned(executor.bootstrap.proposal(db, final["instanceReceipt"]))))
+        self.enterContext(patch.object(executor.bootstrap, "apply", side_effect=lambda db, pin:
+            final["receipts"][db["module"]]))
+        req = dict(operation="d213-databases", run="123", commit=cfg["commit"], attempt="1",
+                   until="2099-01-01T00:00:00Z")
+        stamp = mandate.intent(req)
+        for phase in ("plan", "apply", "bootstrap"):
+            req.update(phase=phase, digest=stamp)
+            review = github.invoke(req)
+            stamp = executor.execute(cfg, state, req, review)["digest"]
+        self.assertEqual(store.read(state/"123/approvals"), ["apply"])
+        parent = dict(github.run, conclusion="success", actor=dict(id=7), updated_at="2026-01-01T10:00:00Z")
+        del cfg["d213"]
+        cfg["modules"] = copy.deepcopy(final["modules"])
+        profile = cfg["modules"]["onboarding"]
+        for installed in cfg["modules"].values():
+            if "fingerprintKeyFile" in installed:
+                cfg["fingerprintKeyFile"] = installed.pop("fingerprintKeyFile")
+        req = dict(operation="module-install", module="onboarding", windowRun="123", run="124",
+                   schema="ouf.module-install.v1", phase="plan", commit=cfg["commit"], attempt="1")
+        req["digest"] = mandate.intent(req)
+        def invoke(request, attempt=1):
+            run = dict(github.run, path=".github/workflows/module-install.yml", id=int(request["run"]),
+                       actor=dict(id=7), created_at="2026-01-01T11:00:00Z", run_attempt=attempt)
+            binding = mandate.digest([hashlib.sha256(b"vps").hexdigest(), request["run"], "1",
+                                      cfg["commit"], request["module"]])
+            job = dict(id=800+attempt, status="in_progress", runner_name="vps",
+                       name=request["phase"]+" "+request["digest"]+" "+binding)
+            get = Mock(side_effect=[run, dict(jobs=[job]), dict(protected=True, commit=dict(sha=cfg["commit"])),
+                                    github.env, parent, []])
+            review = mandate.authorize(request, cfg, get, state)
+            return ModuleInstall(cfg, state, request).execute(review)
+        body = fixtures.install_plan(final["modules"]["onboarding"], final, f.root)
+        self.enterContext(patch.object(install, "engine"))
+        self.enterContext(patch.object(install.public_output, "fingerprint", return_value="1"*64))
+        self.enterContext(patch.object(install, "plan", return_value=planned(body)))
+        apply = self.enterContext(patch.object(install, "apply", return_value=dict(status="RETRY", reason="WAIT")))
+        original = store.read(state / "123/plan")
+        store.save(state / "123/plan", dict(original, order=original["order"][::-1]), replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
+            invoke(req)
+        store.save(state / "123/plan", original, replace=True)
+        with patch.dict(parent, actor=dict(id=8)), self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
+            invoke(req)
+        with patch("time.time", return_value=5000000000), self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+            invoke(req)
+        result = invoke(req)
+        other = dict(req, run="125")
+        other["digest"] = mandate.intent(other)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
+            invoke(other)
+        req.update(phase="apply", digest=result["digest"])
+        with patch.dict(profile["ci"], imageId="changed"), self.assertRaisesRegex(mandate.Held, "WINDOW_PROFILE"):
+            invoke(req)
+        apply.assert_not_called()
+        apply.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            invoke(req)
+        apply.side_effect = None
+        self.assertEqual(invoke(req, 2)["status"], "RETRY")
+        self.assertEqual(invoke(req, 3)["status"], "RETRY")
+        self.assertEqual(store.read(state/"124/approvals"), [])
+        store.save(state/"124/apply.result", dict(status="READY"))
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_ALREADY_USED"):
+            invoke(req)
+        store.save(state/"d213-active", None, replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
+            invoke(req)
+
+    def test_window_profile_derivation(self):
+        import d213 as executor
+        import copy
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        draft, final = f.build(), f.complete()
+        from module_release import public_output
+        from test_privileged_executor import store
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
+        self.enterContext(patch.object(public_output, "fingerprint", return_value="1"*64))
+        source = f.root / "batch"
+        source.write_bytes(mandate.canonical(draft))
+        (f.root / "plan").write_text(json.dumps(dict(draft=dict(path=str(source), sha256=mandate.digest(draft)))))
+        (f.root / "bootstrap.result").write_text(json.dumps(dict(bootstrapReceipts=final["receipts"])))
+        cfg = dict(modules=copy.deepcopy(final["modules"]))
+        for profile in cfg["modules"].values():
+            if "fingerprintKeyFile" in profile:
+                cfg["fingerprintKeyFile"] = profile.pop("fingerprintKeyFile")
+        for module in ("onboarding", "udp", "ingestion", "mcp"):
+            receipt = final["receipts"][module]
+            profile = cfg["modules"][module]
+            executor.verify_profile(draft, cfg, module, receipt)
+            body = fixtures.install_plan(final["modules"][module], final, f.root)
+            with public_output.scope(profile):
+                executor.verify_install(f.root, profile, body)
+                for section, key, reason in ((body["artifact"], "archiveSha256", "ARTIFACT"),
+                                             (body["generation"]["destination"], "databaseOid", "DESTINATION"),
+                                             (body["generation"], "migrationMode", "DESTINATION"),
+                                             (body["preconditions"], "networks", "PLAN"), (body, "extra", "PLAN")):
+                    with self.subTest(module=module, key=key), patch.dict(section, {key:"changed"}):
+                        with self.assertRaisesRegex(mandate.Held, "WINDOW_"+reason+"_DRIFT"):
+                            executor.verify_install(f.root, profile, body)
+            for section, key in (("ci", "imageId"), ("migration", "mode"), ("networks", "apps"),
+                                 ("generation", "database"), ("install", "env")):
+                with self.subTest(module=module, key=key), patch.dict(profile[section], {key:"changed"}):
+                    with self.assertRaisesRegex(mandate.Held, "WINDOW_PROFILE_DRIFT"):
+                        executor.verify_profile(draft, cfg, module, receipt)
+
+    def test_window_expiry_and_order(self):
+        import d213 as executor
+        req = dict(run="123", commit="a"*40, until="2026-12-28T00:00:00Z")
+        with patch("time.time", return_value=1):
+            executor.check_deadline(req)
+        with patch("time.time", return_value=2000000000), self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+            executor.check_deadline(req)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
+                executor.previous_steps(Path(root), Path(root)/"123", "udp", {})
+
     def test_mandate(self):
-        req = dict(operation="d213-databases", run="18", attempt="1", commit="a"*40, phase="plan")
+        req = dict(operation="d213-databases", until="2099-01-01T00:00:00Z", run="18", attempt="1", commit="a"*40, phase="plan")
         req["digest"] = mandate.intent(req)
         mandate.validate(req, dict(commit=req["commit"], d213={"path": "/x", "sha256": "a"*64}))
 

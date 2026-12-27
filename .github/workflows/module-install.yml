@@ -6,6 +6,9 @@ on:
         description: ID logico dell'istanza nel profilo privato
         required: true
         type: string
+      window_run:
+        description: Solo finestra completa, run della distinta D-213 approvata
+        type: string
       resume_plan:
         description: Digest originale per riprendere una creazione interrotta
         type: string
@@ -18,6 +21,7 @@ concurrency:
   cancel-in-progress: false
 env:
   RESUME_PLAN: ${{ inputs.resume_plan }}
+  WINDOW_RUN: ${{ inputs.window_run }}
   RETURN_PLAN: ${{ inputs.return_plan }}
 jobs:
   intent:
@@ -82,6 +86,9 @@ jobs:
                        operation="module-install", schema="ouf.module-install.v1", module=module)
           binding = sha(json.dumps([runner, scope["run"], scope["attempt"], scope["commit"], module],
                                    separators=(",", ":")))
+          if e.get("WINDOW_RUN"):
+              check(not resume and not rollback and re.fullmatch("[1-9][0-9]{0,19}", e["WINDOW_RUN"]))
+              scope["windowRun"] = e["WINDOW_RUN"]
           if resume:
               scope["resumePlan"] = resume
           stamp = rollback or hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -142,6 +149,8 @@ jobs:
           req = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"],
                      operation="module-install", schema="ouf.module-install.v1", module=e["MODULE"],
                      phase=e["PHASE"], digest=e["DIGEST"])
+          if e.get("WINDOW_RUN"):
+              req["windowRun"] = e["WINDOW_RUN"]
           if e["RESUME_PLAN"]:
               req["resumePlan"] = e["RESUME_PLAN"]
           result = module_call(req)
@@ -150,7 +159,9 @@ jobs:
           if not re.fullmatch("[0-9a-f]{64}", stamp) or expected[req["phase"]] != result["status"]:
               raise SystemExit("INVALID_EXECUTOR_RESPONSE")
           with open(e["GITHUB_STEP_SUMMARY"], "a") as summary:
-              if req["phase"] == "plan":
+              if req["phase"] == "plan" and "windowRun" in req:
+                  print("Piano derivato dalla distinta del run", req["windowRun"], stamp, file=summary)
+              elif req["phase"] == "plan":
                   facts = [f"{k} = {json.dumps(v, ensure_ascii=True)}"
                            for k, v in result["installReview"].items() if k != "networks"]
                   approval(summary, "apply", stamp, facts)
@@ -160,6 +171,7 @@ jobs:
               print("digest=" + stamp, file=out)
           PY
   review_apply:
+    if: inputs.window_run == ''
     needs: [intent, plan]
     name: review apply ${{ needs.plan.outputs.digest }} ${{ needs.intent.outputs.binding }}
     runs-on: ubuntu-latest
@@ -169,6 +181,10 @@ jobs:
       - run: echo "Review recorded"
 
   apply:
+    if: >-
+      !cancelled() && needs.intent.result == 'success' && needs.plan.result == 'success' &&
+      ((needs.review_apply.result == 'success' && inputs.window_run == '') ||
+       (inputs.window_run != '' && needs.review_apply.result == 'skipped'))
     needs: [intent, plan, review_apply]
     name: apply ${{ needs.plan.outputs.digest }} ${{ needs.intent.outputs.binding }}
     runs-on: *host

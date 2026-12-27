@@ -82,7 +82,7 @@ class Routing(unittest.TestCase):
 
     def test_structure(self):
         dispatch = WORKFLOW[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch.keys(), {"module", "resume_plan", "return_plan"})
+        self.assertEqual(dispatch.keys(), {"module", "resume_plan", "return_plan", "window_run"})
         self.assertEqual(WORKFLOW["permissions"], {})
         self.assertEqual(WORKFLOW["concurrency"], {"group": "ouf-vps-privileged-operations",
                                                   "cancel-in-progress": False})
@@ -128,11 +128,13 @@ class Routing(unittest.TestCase):
     def test_resume_and_return_use_same_runner_and_digest_protocol(self):
         raw = self.project(v2())
         stamp = "d" * 64
-        for changes in ({}, {"RESUME_PLAN": stamp}, {"RETURN_PLAN": stamp}):
+        for changes in ({}, {"WINDOW_RUN": "122"}, {"RESUME_PLAN": stamp}, {"RETURN_PLAN": stamp}):
             output = self.select(raw, **changes)
             self.assertEqual(output["label"], "label-edge")
             scope = dict(run="123", attempt="1", commit="b" * 40, operation="module-install",
                          schema="ouf.module-install.v1", module="mcp")
+            if "WINDOW_RUN" in changes:
+                scope["windowRun"] = changes["WINDOW_RUN"]
             if "RESUME_PLAN" in changes:
                 scope["resumePlan"] = stamp
             self.assertEqual(output["digest"], changes.get("RETURN_PLAN", sha(scope)))
@@ -167,6 +169,7 @@ class Routing(unittest.TestCase):
             self.assertEqual((self.root / "output").read_bytes(), b"")
         for change in (dict(instance="missing"), dict(instance="a\nlabel=other"), dict(ROUTES_SHA256="0" * 64),
                        dict(GITHUB_REPOSITORY="other/repo"), dict(GITHUB_SHA="f" * 40),
+                       dict(WINDOW_RUN="../0"), dict(WINDOW_RUN="122", RETURN_PLAN="a" * 64),
                        dict(RESUME_PLAN="x"), dict(RETURN_PLAN="a" * 64, RESUME_PLAN="b" * 64)):
             reject(raw, **change)
         reject(raw.replace(b'"label":', b'"label":"duplicate","label":'))

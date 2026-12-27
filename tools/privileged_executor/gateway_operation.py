@@ -183,9 +183,7 @@ def uninstalled_services(root):
     return missing
 
 
-def opening_proof(root, cfg, head):
-    from module_operation import installed_worker
-    from semantic_database import generation_queue, active_frame
+def semantic_parent(root, cfg, head):
     need(head and head["status"] == "APPLIED", "GATEWAY_AVVIO_REQUIRED")
     parent = read(root / head["run"] / "gateway.snapshot")
     need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and parent.get("stage") == "AVVIO" and "opening" not in parent
@@ -204,6 +202,12 @@ def opening_proof(root, cfg, head):
     plan = read(root / origin["run"] / "plan")
     need(digest(plan) == origin["plan"] and "semanticGeneration" in plan
          and plan["sequence"] == archive["head"], "WORKER_PROOF_DRIFT")
+    return plan
+
+
+def verified_catalogue(root, cfg, head):
+    from semantic_database import generation_queue
+    plan = semantic_parent(root, cfg, head)
     need("mcp" in cfg["modules"], "MCP_WORKER_PROOF_PENDING")
     queue = generation_queue(cfg, plan["semanticGeneration"])
     base = copy.deepcopy(cfg)
@@ -216,6 +220,14 @@ def opening_proof(root, cfg, head):
     entries[0]["value"] = pin["base"]
     need(digest(mcp) == pin["template"], "MCP_PROFILE_DRIFT")
     queue.catalogue(pin, live, plan["semanticGeneration"]["destination"]["databaseOid"])
+    return plan, queue, pin
+
+
+def opening_proof(root, cfg, head):
+    from module_operation import installed_worker
+    from semantic_database import active_frame
+    plan, queue, pin = verified_catalogue(root, cfg, head)
+    tip = read(root / "completed-forward")
     pair = plan["semanticGeneration"]
     frame = active_frame(queue, pair["destination"]["databaseOid"], quiescent=False)
     need(frame["digest"] == pair["targetFrame"] == cfg["modules"]["semantic"]["semanticFrameSha256"],

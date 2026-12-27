@@ -102,11 +102,31 @@ class ModuleInstall:
         phase = req["phase"]
         rt = install.engine(profile)
         operation.confirm(path, phase + ".review", {"request": req, "review": review})
+        if "windowRun" in req:
+            from d213 import active
+            parent = path.parent / req["windowRun"]
+            if req["module"] == "mcp":
+                from gateway_operation import verified_catalogue
+                from pipeline import transient_generation
+                try:
+                    verified_catalogue(path.parent, self.cfg, read(path.parent / "gateway-head"))
+                except Exception as error:
+                    if not transient_generation(error):
+                        raise
+                    pending = dict(status="RETRY", reason="CATALOGUE_PENDING", digest=req["digest"], sameRun=True)
+                    save(path / (phase + ".retry"), pending, replace=True)
+                    return pending
+            active(path.parent, parent, read(parent / "plan"))
         if phase == "plan":
             result = install.plan(profile, rt, resume=req.get("resumePlan"))
             if result["status"] == "RETRY":
                 save(path / "plan.retry", result, replace=True)
                 return dict(result, digest=req["digest"], sameRun=True)
+            if "windowRun" in req and result["status"] == "PLANNED":
+                body = result["plan"]
+                from d213 import verify_install
+                verify_install(parent, profile, body)
+                operation.confirm(parent, req["module"] + ".plan", dict(run=req["run"], digest=digest(body)))
             save(path / "plan", result)
             need(result["status"] == "PLANNED", result.get("reason", "MODULE_INSTALL_PLAN_HELD"))
             return dict(status="PLANNED", digest=result["planSha256"], installReview=install.public_review(result["plan"]))
@@ -117,6 +137,9 @@ class ModuleInstall:
             need(intent(req) == approved["digest"] == intent(approved)
                  and proposal["status"] == "PLANNED" and stamp == proposal["planSha256"] == digest(proposal["plan"]),
                  "MODULE_PARENT_DRIFT")
+            if "windowRun" in req:
+                need(read(parent / (req["module"] + ".plan")) == dict(run=req["run"], digest=stamp),
+                     "WINDOW_PLAN_DRIFT")
             result = install.apply(profile, stamp, rt)
             if result["status"] == "READY" and "generation" in profile and req["module"] == "mcp":
                 from module_release.generation import transient
@@ -430,6 +453,7 @@ class ModuleInstall(_ModuleInstall):
         if isinstance(req, dict):
             validate_module_profiles(req.get("module"), cfg, release=False, check=need)
         super().__init__(cfg, root, req)
+        self.cfg = cfg
         self.key_path = cfg.get("fingerprintKeyFile")
 
 

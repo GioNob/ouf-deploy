@@ -601,16 +601,13 @@ def d213_scenario(trace):
             if db["module"] == "ingestion" and "wait" not in created:
                 created["wait"] = True
                 return wait
-            return created.setdefault(stamp, dict(body, status="CREATED", planSha256=stamp, roleOid="1", databaseOid="2"))
+            return created.setdefault(stamp, dict(body, status="CREATED", planSha256=stamp, roleOid=str(10+len(created)), databaseOid=str(20+len(created))))
         stack.enter_context(patch.object(d213.bootstrap, "apply", side_effect=create))
         def run():
-            req = dict(run="123", attempt="1", commit=f.cfg["commit"], operation="d213-databases")
+            req = dict(run="123", attempt="1", commit=f.cfg["commit"], operation="d213-databases", until="2099-01-01T00:00:00Z")
             digest = mandate.intent(req)
-            for i, (phase, target) in enumerate(zip(("plan", "apply", "bootstrap"),
-                                                     ("plan", "apply.result", "bootstrap.result"))):
+            for phase, target in zip(("plan", "apply", "bootstrap"), ("plan", "apply.result", "bootstrap.result")):
                 req.update(phase=phase, digest=digest)
-                if i == 2:
-                    f.reviews[:] = [f.reviews[0]] * 2
                 if (path / target).exists():
                     digest = mandate.digest(store.read(path / target))
                     continue
@@ -620,7 +617,7 @@ def d213_scenario(trace):
                         digest = outcome["digest"]
                         break
                     f.run["run_attempt"] += 1
-            assert store.read(path / "approvals") == ["apply", "bootstrap"]
+            assert store.read(path / "approvals") == ["apply"]
             result = store.read(path / "bootstrap.result")
             assert set(result["bootstrapReceipts"]) == set(databases) and result["batchSha256"] == mandate.digest(batch)
             assert digest == mandate.digest(result) and len(created) == 6

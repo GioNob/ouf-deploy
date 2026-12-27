@@ -1,6 +1,13 @@
 name: D-213 PostgreSQL
 on:
   workflow_dispatch:
+    inputs:
+      until:
+        description: Scadenza UTC della distinta, come nel preflight (AAAA-MM-GGThh:mm:ssZ)
+        type: string
+        required: true
+env:
+  WINDOW_END: ${{ inputs.until }}
 permissions: {}
 concurrency:
   group: ouf-vps-privileged-operations
@@ -17,7 +24,7 @@ jobs:
           python3 -I - <<'PY'
           import hashlib, json, os
           e = os.environ
-          scope = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"], operation="d213-databases")
+          scope = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"], operation="d213-databases", until=e["WINDOW_END"])
           with open(e["GITHUB_OUTPUT"], "a") as out:
               print("digest=" + hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), file=out)
           PY
@@ -45,13 +52,21 @@ jobs:
           import json, os, re, runpy
           e = os.environ
           req = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"],
-                     operation="d213-databases", phase=e["PHASE"], digest=e["DIGEST"])
+                     operation="d213-databases", until=e["WINDOW_END"], phase=e["PHASE"], digest=e["DIGEST"])
           result = runpy.run_path(".github/scripts/release_review.py")["module_call"](req)
           expected = {"plan": "PLANNED", "apply": "READY", "bootstrap": "CREATED"}
           if result["status"] != expected[req["phase"]] or not re.fullmatch("[0-9a-f]{64}", result["digest"]):
               raise SystemExit("INVALID_EXECUTOR_RESPONSE")
           with open(e["GITHUB_STEP_SUMMARY"], "a") as out:
-              print(json.dumps(result, sort_keys=True), file=out)
+              if req["phase"] == "plan":
+                  facts = ["Creare PostgreSQL separato e cinque banche vuote. Conservare i vecchi dati.",
+                           "Installare Onboarding, poi dopo Gateway privato e Semantic installare UDP, Ingestion e MCP.",
+                           "Sono inclusi immagini, configurazioni e migrazioni della distinta " + result["batchSha256"],
+                           "Trasporto, Gateway e Semantic hanno conferme separate. Rifiuta se qualcosa cambia.",
+                           "Revisione " + req["commit"] + " - Scadenza UTC " + result["until"]]
+                  runpy.run_path(".github/scripts/release_review.py")["approval"](out, "apply", result["digest"], facts)
+              else:
+                  print(json.dumps(result, sort_keys=True), file=out)
           with open(e["GITHUB_OUTPUT"], "a") as out:
               print("digest=" + result["digest"], file=out)
           PY
@@ -73,15 +88,8 @@ jobs:
       DIGEST: ${{ needs.plan.outputs.digest }}
     outputs: *outputs
     steps: *steps
-  review_bootstrap:
-    needs: apply
-    name: review bootstrap ${{ needs.apply.outputs.digest }}
-    environment: ouf-vps-privileged
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Review recorded"
   bootstrap:
-    needs: [apply, review_bootstrap]
+    needs: apply
     name: bootstrap ${{ needs.apply.outputs.digest }}
     runs-on: *host
     permissions: *read

@@ -101,6 +101,13 @@ class ManualVpsWorkflows(unittest.TestCase):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
                 phases = {key for key in jobs if not key.startswith("review_")} - {"intent", "plan"}
+                if name == "d213-databases":
+                    self.assertEqual(jobs["bootstrap"]["needs"], "apply")
+                    self.assertNotIn("environment", jobs["bootstrap"])
+                    phases.remove("bootstrap")
+                if name == "module-install":
+                    self.assertEqual(jobs["review_apply"]["if"], "inputs.window_run == ''")
+                    self.assertIn("inputs.window_run != '' && needs.review_apply.result == 'skipped'", jobs["apply"]["if"])
                 self.assertTrue(phases)
                 self.assertEqual({key for key in jobs if key.startswith("review_")}, {"review_" + p for p in phases})
                 self.assertNotIn("environment", jobs["plan"])

@@ -1,6 +1,7 @@
 """Read the D-213 batch and the executor receipts. Never call the engine."""
 import argparse
 import copy
+import os
 import json
 from pathlib import Path
 import re
@@ -26,8 +27,17 @@ def install_receipt(batch, state, module):
     plan = load(run / "plan")["plan"]
     result = load(run / "apply.result")
     stamp = digest(plan)
+    ledger = load(run / "approvals")
+    if ledger == []:
+        request = load(run / "apply.review")["request"]
+        parent = run_path(state, request["windowRun"])
+        require(request["run"] == run.name and request["module"] == module and request["digest"] == stamp
+                and load(parent / (module + ".plan")) == dict(run=run.name, digest=stamp)
+                and load(parent / "approvals") == ["apply"]
+                and load(parent / "bootstrap.result")["bootstrapReceipts"] == batch["receipts"],
+                "Discendenza del modulo discordante")
     require(tip["phase"] == "apply" and stamp == tip["planSha256"] == result["planSha256"]
-            and plan["module"] == module and load(run / "approvals") == ["apply"]
+            and plan["module"] == module and ledger in ([], ["apply"])
             and plan["generation"]["destination"]["bootstrapReceiptSha256"] == digest(batch["receipts"][module])
             and result["status"] == "READY" and matches(SHA, result["cid"])
             and result["imageId"] == batch["modules"][module]["ci"]["imageId"], "Installazione discordante")
@@ -77,6 +87,16 @@ def window(batch, state, *, returning=False, routes=None):
     created = ready
     batch_pin = digest(batch)
     resume = None
+    window_run = None
+    if ready:
+        for path in state.glob("*/bootstrap.result"):
+            if not path.parent.name.isdigit():
+                continue
+            records = load(path)
+            if records["instanceReceipt"] == batch["instanceReceipt"]:
+                require(window_run is None and records["bootstrapReceipts"] == batch["receipts"]
+                        and load(path.parent / "approvals") == ["apply"], "Giornale DB discordante")
+                window_run = run_path(state, path.parent.name).name
     if not ready:
         for path in state.glob("*/plan.review"):
             run = path.parent
@@ -91,13 +111,13 @@ def window(batch, state, *, returning=False, routes=None):
             if (run / "bootstrap.result").is_file():
                 records = load(run / "bootstrap.result")
                 require(instance and records["batchSha256"] == batch_pin and
-                        load(run / "approvals") == ["apply", "bootstrap"] and
+                        load(run / "approvals") == ["apply"] and
                         set(records["bootstrapReceipts"]) == set(MODULES), "Ricevute A2 discordanti")
                 created = True
                 break
             resume = run.name
-    add("PostgreSQL separato", "DBA", db, 1, instance, {})
-    add("Cinque bootstrap", "DBA", db, 1, created)
+    add("PostgreSQL separato", "DBA", db, 1, instance, dict(until=os.environ.get("END", "$END")))
+    add("Cinque bootstrap", "DBA", db, 0, created)
     add("Rigenerare le schede e installare A2", "gestore", "tools.site_profile.d213 --database-state", 0, ready)
     sem = semantic_receipt(batch, state) if ready else None
     for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
@@ -117,7 +137,14 @@ def window(batch, state, *, returning=False, routes=None):
                 keys = [k for host in routes["hosts"] for k, v in host["instances"].items() if v == module]
                 require(len(keys) == 1, "ID logico del modulo ambiguo")
                 logical = keys[0]
-            add(module, "gestore modulo", "module-install.yml", 1, row is not None, dict(module=logical))
+            votes = 0
+            if row:
+                installed = run_path(state, load(state / ("module-" + module + ".installed"))["run"])
+                votes = len(load(installed / "approvals"))
+            add(module, "gestore modulo", "module-install.yml", votes, row is not None,
+                dict(module=logical, window_run=window_run or "$WINDOW_RUN"))
+            if window_run and not row and (state / window_run / (module + ".run")).is_file():
+                steps[-1]["run"] = run_path(state, load(state / window_run / (module + ".run"))["run"]).name
             if row:
                 back("Isolare " + module, "gestore modulo", "module-install.yml",
                      dict(module=logical, return_plan=row["planSha256"]))
@@ -239,6 +266,7 @@ def main(argv=None):
             step = result["next"]
             require(step and step.get("inputs") is not None and not step.get("resume"), "Nessun nuovo dispatch")
             result = step["inputs"]
+            require("$END" not in result.values() and "$WINDOW_RUN" not in result.values(), "Coordinate mancanti")
     except OSError:
         print("RETRY", file=sys.stderr)
         return 75

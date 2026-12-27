@@ -31,9 +31,13 @@ def dispatch(row):
         return CLI + "receipt " + BASE
     args = row["inputs"]
     require(args is not None, "Coordinate workflow mancanti")
-    return "gh workflow run " + row["workflow"] + "".join(
-        " -f " + shlex.quote(k + "=" + (str(v).lower() if isinstance(v, bool) else str(v)))
-        for k, v in args.items())
+    if "run" in row:
+        return "gh run view " + row["run"]
+    def field(key, value):
+        if (key, value) in (("until", "$END"), ("window_run", "$WINDOW_RUN")):
+            return key + '="${' + value[1:] + ':?}"'
+        return shlex.quote(key + "=" + (str(value).lower() if isinstance(value, bool) else str(value)))
+    return "gh workflow run " + row["workflow"] + "".join(" -f " + field(k, v) for k, v in args.items())
 
 
 class SizeError(ValueError):
@@ -96,9 +100,8 @@ def plan(batch, state, routes=None, folder=None):
     status = CLI + "receipt " + BASE
     add("gestore", "Verificare dimensioni dei file riservati, fotografia e materiali", [CHECK], "Origine invariata e preflight valido",
         "SHA-256 distinta e origine", unchanged, again)
-    add("responsabile", "Autorizzare distinta e revisione A2", [CLI+"plan "+BASE+' --routes "$ROUTES"'],
-        "Revisione protetta e piano verificati", "Revisione e digest", "Sospendere il rilascio", again,
-        "Revisione protetta, distinta " + digest(batch))
+    add("responsabile", "Controllare la distinta e la revisione A2 prima del voto al passo 6", [CLI+"plan "+BASE+' --routes "$ROUTES"'],
+        "Revisione protetta e piano verificati", "Revisione e digest", "Sospendere il rilascio", again)
     add("custode", "Consegnare ZIP, SQL, profili e mirror",
         ["gh workflow run "+flow["transportWorkflow"],
          'python3 -B -m tools.site_profile.ontopia "$SNAPSHOT" --stage "$SITE" "$POLICY"', CHECK],
@@ -119,10 +122,12 @@ def plan(batch, state, routes=None, folder=None):
         "Isolare il nuovo volume, ripristinare i binding precedenti", "Stesso profilo e journal di generazione.")
     add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0])],
         "READY, CID e sistema distinti", "apply.result", "Conservare istanza e volume isolati", retry,
-        "GitHub apply, digest di plan contenente instanceSha256 "+digest(batch["instancePlan"]))
+        "GitHub, distinta per PostgreSQL separato, cinque banche vuote e installazioni di Onboarding, UDP, "
+        "Ingestion e MCP. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
+        "Istanza "+digest(batch["instancePlan"]))
     add("DBA", "Creare cinque banche vuote", [status, BUILD],
         "Cinque CREATED dello stesso run, rigenerare e installare A2", "bootstrap.result",
-        "Isolare la nuova istanza, nessun downgrade SQL", retry, "GitHub bootstrap, digest di apply.result dopo READY")
+        "Isolare la nuova istanza, nessun downgrade SQL", retry)
     add("gestore", "Recintare upload, automatismi e writer, mantenere revoche e ACK",
         [status], "Nessuna operazione ambigua, predecessori pronti per apply", "Riscontro isolamento",
         "Riaprire solo la linea verificata", "Rileggere code e writer prima di proseguire.")
@@ -131,8 +136,7 @@ def plan(batch, state, routes=None, folder=None):
         "Testa autenticata, coppia libera e ritorno qualificato", "Book e impronta origine",
         "Conservare i book", "Rileggere i puntatori, mai riusare claim.")
     add("gestore moduli", "Installare Onboarding chiuso, differire gli altri a 13–15",
-        [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry,
-        "GitHub apply, planSha256 Onboarding")
+        [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore Gateway", "Abilitare Gateway AVVIO e percorso amministrativo",
         [dispatch(gateway)] if gateway["inputs"] else [status], "API HUMAN, login e permessi THS, politica attiva e scambi interni verificati. MCP e dati pubblici chiusi",
         "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan")
@@ -148,7 +152,7 @@ def plan(batch, state, routes=None, folder=None):
         "GitHub, piani apply, migrate e firma R3. Verifica automatica al 18")
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
         [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
-        "Due apply.result", isolate, retry, "GitHub apply, un planSha256 per modulo")
+        "Due apply.result", isolate, retry)
     add("responsabile THS", "Preparare e confermare la scheda CSV prima del catalogo",
         [AUTH+' --active "$ACTIVE"', AUTH+' --active "$ACTIVE" --status "$PROPOSAL_STATUS"'],
         "PUBLISHED e ACTIVE versione 2 verificata, ALIGNED", "policyRef, revision, proposedHash",
@@ -158,7 +162,7 @@ def plan(batch, state, routes=None, folder=None):
         ['python3 -B -m tools.analysis_mandate_deploy.fresh "$BATCH/m8-init.json" "$GATEWAY"',
          BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
         "M8 pronto, CSV recintato, MCP 204 e maintenance riuscita", "apply.result e maintenance.proof",
-        isolate, retry, "GitHub apply, planSha256 MCP")
+        isolate, retry)
     add("gestore catalogo", "Verificare pubblicazione OntoPiA e indici del passo 16",
         [status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
@@ -190,16 +194,16 @@ def plan(batch, state, routes=None, folder=None):
         run = window.run_path(state, upcoming["run"])
         if upcoming["workflow"] == steps[0]["workflow"]:
             rows[5]["commands"] = [status]
-            for idx, name in ((5,"plan"), (6,"apply.result")):
-                if (run/name).is_file():
-                    rows[idx]["approval"] += " / "+digest(load(run/name))
+            if (run/"plan").is_file():
+                proposal = load(run/"plan")
+                rows[5]["approval"] += " / "+digest(proposal)+" / "+proposal["request"]["until"]
         upcoming["inspect"] = "gh run view "+run.name
         upcoming["onlyOnRetry"] = "gh run rerun "+run.name+" --failed"
     # These are checks or human interfaces. They must never be treated as an apply.
     for row in rows:
         if row["number"] in (2,4,8,9,12,15,18,19,20):
             row["interactive"] = True
-    return dict(batchSha256=digest(batch), github=dict(before=count+len(MODULES), after=count),
+    return dict(batchSha256=digest(batch), github=dict(before=12, after=count),
                 blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
                 iamApprovals=len(iam_pins) if iam and auth else None,
                 technicalMinimum=known,
@@ -403,7 +407,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                 records = load(path)
                 if records.get("instanceReceipt") == peer:
                     require(records["bootstrapReceipts"] == batch["receipts"]
-                            and load(path.parent/"approvals") == ["apply","bootstrap"], "Giornale DB discordante")
+                            and load(path.parent/"approvals") == ["apply"], "Giornale DB discordante")
                     runs.append(path.parent.name)
             require(len(runs) <= 1, "Giornale DB ambiguo")
             if runs:

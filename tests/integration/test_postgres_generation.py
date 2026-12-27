@@ -423,13 +423,11 @@ public class Start {
         path = root / "batch.json"
         path.write_bytes(mandate.canonical(batch))
         f.cfg["d213"] = dict(path=str(path), sha256=mandate.digest(batch))
-        req = dict(operation="d213-databases", run="123", attempt="1", commit=f.cfg["commit"])
+        req = dict(operation="d213-databases", until="2099-01-01T00:00:00Z", run="123", attempt="1", commit=f.cfg["commit"])
         parent = mandate.intent(req)
         with patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)):
             for phase, expected in (("plan", "PLANNED"), ("apply", "READY"), ("bootstrap", "CREATED")):
                 req.update(phase=phase, digest=parent)
-                if phase == "bootstrap":
-                    f.reviews.append(f.reviews[0])
                 for _ in range(10):
                     result = executor.execute(f.cfg, f.state, req, f.invoke(req))
                     if result["status"] != "RETRY":
@@ -439,7 +437,7 @@ public class Start {
                 parent = result["digest"]
             records = store.read(f.state / "123/bootstrap.result")
             self.assertEqual(mandate.digest(records), parent)
-            self.assertEqual(store.read(f.state / "123/approvals"), ["apply", "bootstrap"])
+            self.assertEqual(store.read(f.state / "123/approvals"), ["apply"])
             peer = records["instanceReceipt"]
             self.assertNotEqual(peer["system"], peer["sourceSystem"])
             for module, p in db.items():

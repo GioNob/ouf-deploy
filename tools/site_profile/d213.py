@@ -588,7 +588,7 @@ def database_result(state, draft):
         if path.parent.name.isascii() and path.parent.name.isdigit():
             value = load(path)
             if value["batchSha256"] == pin:
-                require(load(path.parent / "approvals") == ["apply", "bootstrap"], "Approvazioni A2 discordanti")
+                require(load(path.parent / "approvals") == ["apply"], "Approvazioni A2 discordanti")
                 found.append(value)
     require(len(found) <= 1, "Ricevute A2 ambigue")
     if not found:

@@ -1,12 +1,179 @@
-"""Two reviews under the A2 lock. Only the installed batch selects resources."""
+"""One window review under the A2 lock. Only the installed batch selects resources."""
+import copy
+from datetime import datetime, timezone
 import json
+from pathlib import Path
+import re
+import time
 
 from mandate import digest, intent, need
 from module_release import bootstrap, instance
 from module_release.operation import confirm
-from store import bound, read
+from store import bound, read, save
 
 MODULES = ("onboarding", "udp", "ingestion", "semantic", "mcp")
+ORDER = ("apply", "bootstrap", "onboarding", "gateway-AVVIO", "semantic-R3", "udp", "ingestion", "mcp")
+ORDINARY = tuple(name for name in ORDER if name in MODULES)
+# These rules are part of the reviewed digest. The protected commit fixes the calculators.
+RULES = {
+    "postgresCid": "instance.apply READY, exact instancePlan",
+    "system": "READY, distinct sourceSystem",
+    "databaseOid": "bootstrap CREATED, unique per instance",
+    "roleOid": "bootstrap CREATED, unique per instance",
+    "bootstrapSha256": "bootstrap.proposal(database, READY)",
+    "catalogHash": "MCP only, live Semantic publication and ACK on approved mirror and destination",
+    "run": "same actor, protected workflow, first run per ordered module",
+    "bootstrapReceiptSha256": "exact CREATED row from this run",
+    "fingerprintRun": "native CI repository, run and attempt from approved profile",
+    "profileSha256": "native binding of reconstructed profile",
+    "requestSha256": "native binding of reconstructed install request",
+    "bindCustody": "native approved_custody, fresh",
+    "cid": "native install claim and verified frame",
+    "frameSha256": "native signal and READY for that cid",
+}
+
+
+def check_deadline(req):
+    try:
+        end = datetime.strptime(req["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        need(False, "WINDOW_DEADLINE_INVALID")
+    need(time.time() < end.timestamp(), "WINDOW_EXPIRED")
+
+
+def target(cfg):
+    return {k: cfg.get(k) for k in ("commit", "repositoryId", "branch", "runnerName", "runner",
+                                     "environment", "environmentId", "reviewerIds", "socket")}
+
+
+def proposal_for(cfg, req, batch):
+    return dict(batchSha256=digest(batch), request=dict(req, phase="plan", digest=intent(req)),
+                instanceSha256=digest(batch["instancePlan"]), target=target(cfg), draft=cfg["d213"],
+                order=list(ORDER), bootstrapOrder=list(MODULES), rules=RULES)
+
+
+def verify_profile(batch, cfg, module, receipt):
+    expected = copy.deepcopy(batch["modules"][module])
+    expected["generation"]["bootstrapSha256"] = receipt["planSha256"]
+    migration = expected["migration"]
+    migration["database" if module == "mcp" else "flyway"]["postgresCid"] = receipt["postgresCid"]
+    need(expected.pop("fingerprintKeyFile") == cfg.get("fingerprintKeyFile"), "WINDOW_PROFILE_DRIFT")
+    if module == "mcp" and "ontopia" in batch:
+        delivery = batch["ontopia"]
+        policy = delivery["policy"]
+        pin = dict(template=digest(expected), tenant=delivery["tenant"], mirror=policy["manifestSha256"],
+                   search=policy["search"], commit=policy["commit"], base=delivery["catalogHash"],
+                   destination=delivery["destinationSha256"], policy=digest(policy))
+        need(cfg["d213Gateway"].get("catalogue") == pin, "WINDOW_CATALOGUE_DRIFT")
+        def entry(profile):
+            rows = [r for r in profile["install"]["env"] if r["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
+            need(len(rows) == 1, "WINDOW_CATALOGUE_DRIFT")
+            return rows[0]
+        entry(expected)["value"] = entry(cfg["modules"][module])["value"]
+    need(digest(expected) == digest(cfg["modules"][module]), "WINDOW_PROFILE_DRIFT")
+
+
+def verify_install(parent, profile, body):
+    """The native planner and apply independently compute custody and request bindings."""
+    from module_release import install_operation as install, public_output
+    module = profile["module"]
+    proposal = read(parent / "plan")
+    batch = json.loads(bound(proposal["draft"]).read_bytes())
+    receipt = read(parent / "bootstrap.result")["bootstrapReceipts"][module]
+    destination = {k: receipt[k] for k in ("postgresCid", "system", "database", "databaseOid", "role", "roleOid")}
+    destination["bootstrapReceiptSha256"] = digest(receipt)
+    migration = profile["migration"]
+    pair = dict(mode="new", origin=None, destination=destination, migrationMode=migration["mode"])
+    if module == "mcp":
+        pair.update(migrationsSha256=digest(migration["migrations"]), targetSchemaSha256=migration["targetSchemaSha256"])
+    public_output.begin(profile, {}, {})
+    need(digest(body["artifact"]) == digest(batch["inventories"][module]["artifact"]), "WINDOW_ARTIFACT_DRIFT")
+    need(digest(body["generation"]) == digest(pair), "WINDOW_DESTINATION_DRIFT")
+    preconditions = dict(absent=[profile["container"], profile["install"]["failedName"]], pending=False,
+                         bindingsFree=True, bindCustody=body["preconditions"]["bindCustody"], previousIsolations=[],
+                         networks={k: {"NetworkID": receipt["networkId"]} for k in profile["networks"]})
+    expected = dict(public_output.run_fields(), operation="module-install", module=module,
+                    profileSha256=public_output.binding("profile", profile), ci=install.public_ci(profile["ci"]),
+                    artifact=body["artifact"], review=install.summary(profile), preconditions=preconditions,
+                    requestSha256=body["requestSha256"], generation=pair)
+    need(digest(expected) == digest(body), "WINDOW_PLAN_DRIFT")
+
+
+def previous_steps(state, parent, module, cfg):
+    for name in ORDINARY[:ORDINARY.index(module)]:
+        slot = parent / (name + ".run")
+        need(slot.is_file(), "WINDOW_ORDER")
+        run = read(slot)["run"]
+        path = state / run
+        need((path / "apply.result").is_file(), "WINDOW_ORDER")
+        receipt = read(path / "apply.result")
+        stamp = receipt["planSha256"]
+        journal = Path(cfg["modules"][name]["journal"]) / stamp
+        need(read(parent / (name + ".plan")) == dict(run=run, digest=stamp)
+             and read(path / "approvals") == [] and digest(read(path / "plan")["plan"]) == stamp
+             and receipt["status"] == "READY" and read(journal / "receipt.json") == receipt
+             and read(state / ("module-" + name + ".installed")) == dict(run=run, phase="apply", planSha256=stamp)
+             and not any((journal / f).exists() for f in ("park-intent.json", "parked.json", "install-return.json")),
+             "WINDOW_RETURNED")
+
+
+def active(state, parent, proposal):
+    check_deadline(proposal["request"])
+    need((state / "d213-active").is_file() and read(state / "d213-active") == dict(run=parent.name, digest=digest(proposal)), "WINDOW_CLOSED")
+
+
+def derive(cfg, state, req, run, get):
+    parent = state / req["windowRun"]
+    module = req["module"]
+    need((parent / "bootstrap.result").is_file(), "WINDOW_ORDER")
+    proposal = read(parent / "plan")
+    active(state, parent, proposal)
+    request = proposal["request"]
+    batch = json.loads(bound(proposal["draft"]).read_bytes())
+    need(request["run"] == parent.name and request["commit"] == req["commit"]
+         and proposal == proposal_for(dict(cfg, d213=proposal["draft"]), request, batch)
+         and read(parent / "approvals") == ["apply"]
+         and read(parent / "apply.review")["request"] == dict(request, phase="apply", digest=digest(proposal)),
+         "WINDOW_PARENT_DRIFT")
+    source = get("/actions/runs/" + parent.name)
+    need(str(source["id"]) == parent.name and source["conclusion"] == "success"
+         and source["path"] == ".github/workflows/d213-databases.yml"
+         and source["head_sha"] == req["commit"] and source["actor"]["id"] == run["actor"]["id"]
+         and source["updated_at"] <= run["created_at"], "WINDOW_RUN_DRIFT")
+    records = read(parent / "bootstrap.result")
+    group = read(parent / "apply.result")
+    peer = group["instanceReceipt"]
+    need(group["parent"] == digest(proposal) and records["batchSha256"] == digest(batch)
+         and records["instanceReceipt"] == peer and read(parent / "bootstrap.review")["request"] ==
+         dict(request, phase="bootstrap", digest=digest(group)), "WINDOW_DATABASE_DRIFT")
+    need(set(records["bootstrapReceipts"]) == set(MODULES) and set(group["plans"]) == set(MODULES),
+         "WINDOW_DATABASE_DRIFT")
+    for name in MODULES:
+        receipt = records["bootstrapReceipts"][name]
+        body = bootstrap.proposal(batch["databases"][name], peer)
+        need(body == group["plans"][name] and receipt == dict(body, status="CREATED", planSha256=digest(body),
+             roleOid=receipt["roleOid"], databaseOid=receipt["databaseOid"]), "WINDOW_DATABASE_DRIFT")
+        if name == "semantic":
+            expected = copy.deepcopy(batch["modules"][name])
+            expected["generation"]["bootstrapSha256"] = receipt["planSha256"]
+            need(digest(cfg["modules"][name]) == digest(expected), "WINDOW_PROFILE_DRIFT")
+        elif name != "mcp" or module == "mcp":
+            verify_profile(batch, cfg, name, receipt)
+    previous_steps(state, parent, module, cfg)
+    if module != "onboarding":
+        need((state / "gateway-head").is_file() and (state / "completed-forward").is_file(), "WINDOW_ORDER")
+        from gateway_operation import semantic_parent
+        plan = semantic_parent(state, cfg, read(state / "gateway-head"))
+        need(plan["semanticGeneration"]["destination"]["bootstrapReceiptSha256"] ==
+             digest(records["bootstrapReceipts"]["semantic"]), "WINDOW_SEMANTIC_DRIFT")
+    slot = parent / (module + ".run")
+    claim = dict(run=req["run"], window=digest(proposal), databases=digest(records), intent=intent(req))
+    if slot.exists():
+        need(read(slot) == claim, "WINDOW_RUN_DRIFT")
+    else:
+        need(req["phase"] == "plan" and not (state / req["run"]).exists(), "WINDOW_ORDER")
+        save(slot, claim)
+    return digest(dict(claim=claim, request=req))
 
 
 class Waiting(Exception):
@@ -34,19 +201,29 @@ def execute(cfg, state, req, review):
          and not batch["instanceReceipt"] and not batch["receipts"] and set(db) == set(MODULES)
          and all(db[m]["module"] == m and db[m]["journal"] == pg["journal"]
                  and db[m]["instanceSha256"] == digest(plan) for m in MODULES), "DATABASE_SCOPE")
-    request = dict(req, phase="plan", digest=intent(req))
-    proposal = dict(batchSha256=stamp, request=request, instanceSha256=digest(plan))
+    check_deadline(req)
+    proposal = proposal_for(cfg, req, batch)
     confirm(directory, phase + ".review", dict(request=req, review=review))
     try:
         if phase == "plan":
             checked(instance.plan(pg), "PLANNED", plan)
             confirm(directory, "plan", proposal)
             return dict(status="PLANNED", digest=digest(proposal), batchSha256=stamp,
-                        instanceSha256=digest(plan))
+                        instanceSha256=digest(plan), until=req["until"])
         need(read(directory / "plan") == proposal, "DATABASE_PARENT_DRIFT")
         if phase == "apply":
             need(req["digest"] == digest(proposal), "DATABASE_PARENT_DRIFT")
+            current = state / "d213-active"
+            token = dict(run=req["run"], digest=digest(proposal))
+            if not (directory / "activated").exists():
+                save(current, token, replace=True)
+                save(directory / "activated", token)
+            active(state, directory, proposal)
             peer = checked(instance.apply(pg, digest(plan)), "READY", plan)
+            need(peer == dict(plan, status="READY", planSha256=digest(plan),
+                              postgresCid=peer["postgresCid"], system=peer["system"])
+                 and peer["system"] != plan["sourceSystem"] and peer["postgresCid"] != plan.get("sourceCid"),
+                 "DATABASE_RECEIPT_DRIFT")
             plans = {m: checked(bootstrap.plan(db[m]), "PLANNED", bootstrap.proposal(db[m], peer))["plan"]
                      for m in MODULES}
             group = dict(parent=digest(proposal), instanceReceipt=peer, plans=plans)
@@ -55,11 +232,17 @@ def execute(cfg, state, req, review):
         group = read(directory / "apply.result")
         need(req["digest"] == digest(group) and group["parent"] == digest(proposal)
              and instance.approved(db["mcp"]) == group["instanceReceipt"], "DATABASE_GROUP_DRIFT")
+        need(group["plans"] == {m: bootstrap.proposal(db[m], group["instanceReceipt"]) for m in MODULES},
+             "DATABASE_GROUP_DRIFT")
         receipts = {}
         for module in MODULES:
             body = group["plans"][module]
-            need(body == bootstrap.proposal(db[module], group["instanceReceipt"]), "DATABASE_GROUP_DRIFT")
+            active(state, directory, proposal)
             receipts[module] = checked(bootstrap.apply(db[module], digest(body)), "CREATED", body)
+        for key in ("databaseOid", "roleOid"):
+            values = {row[key] for row in receipts.values()}
+            need(len(values) == len(MODULES) and all(re.fullmatch("[1-9][0-9]*", v) for v in values),
+                 "DATABASE_OID_DRIFT")
         result = dict(batchSha256=stamp, instanceReceipt=group["instanceReceipt"], bootstrapReceipts=receipts)
         confirm(directory, "bootstrap.result", result)
         return dict(status="CREATED", digest=digest(result), receipts={m: digest(r) for m, r in receipts.items()})

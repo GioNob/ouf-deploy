@@ -15,7 +15,7 @@ python3 -B -m tools.site_profile.operations preflight "$BATCH" "$STATE" \
 ```
 
 - Dalla revisione indipendente prendere i SHA-256 dei byte di sito.json e a2.json e il digest canonico di d213.json (`module_release.contract.digest`). OBSERVED è la fotografia corrente nel formato di `origin`, acquisita dal gestore. Non copiarla dalla distinta.
-- ARTIFACTS contiene l'elenco GitHub già esportato `{"artifacts":[{"digest":"sha256:…","expired":false,"expires_at":"…"}]}` dei sei ZIP e dell'evidence SQL. Gateway corrente e precedente sono accanto a SITE. Gli altri ZIP sono in INBOX. SCADENZE è lo [stato del gestore certificati](OUF_CERTIFICATI.md) del sito, completo e non più vecchio di 36 ore. Verificare che sia della generazione prevista. Si controllano anche i grant generati. END è la fine ISO 8601 con fuso, MARGIN i secondi di margine positivo. Una scadenza esattamente sul limite blocca.
+- ARTIFACTS contiene l'elenco GitHub già esportato `{"artifacts":[{"digest":"sha256:…","expired":false,"expires_at":"…"}]}` dei sei ZIP e dell'evidence SQL. Gateway corrente e precedente sono accanto a SITE. Gli altri ZIP sono in INBOX. SCADENZE è lo [stato del gestore certificati](OUF_CERTIFICATI.md) del sito, completo e non più vecchio di 36 ore. Verificare che sia della generazione prevista. Si controllano anche i grant generati. END è la fine in UTC nel formato `AAAA-MM-GGThh:mm:ssZ`, MARGIN i secondi di margine positivo. Una scadenza esattamente sul limite blocca.
 - Ripetere `--space directory byte` per ogni destinazione. Usare il fabbisogno approvato comprensivo di estrazioni, crescita, conservazione e riserva. Le richieste sul medesimo filesystem si sommano. Non si stima lo spazio dai soli ZIP.
 - Il preflight verifica i permessi di `access.codeRoot` senza aprire i file. Usare una copia del solo codice, leggibile da tutti, con cartelle leggibili e attraversabili e antenati attraversabili. Non allargare i permessi di home private, materiale di sito o credenziali.
 - Il controllo non interroga il sito. Il custode verifica a parte i riferimenti privati R3 e la testa autenticata. Il programma verifica presenza e formato dei riferimenti al book senza leggere le credenziali. Il preflight non attesta lo stato dei writer.
@@ -35,6 +35,10 @@ Prima di ogni modifica sul VPS, il preflight controlla le dimensioni con `lstat`
 Seguire `steps` in ordine, usare `nextA2` per individuare il run e la fase dell'esecutore. Le righe interattive contengono comandi di consultazione e decisioni da dare nel sistema indicato. Non eseguire la lista come script. I passi 4 e 8 richiedono i controlli locali IAM e di isolamento del gestore. Manca un comando unico per applicarli su qualsiasi sito. Non arrestare i predecessori richiesti pronti da apply. Non permettere scritture sui due archivi.
 
 Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dimostra che i percorsi applicativi siano disponibili. Conservare sito, origine, inbox, mirror e politica iniziali. Rileggere IAM dopo il primo delta e verificare la base del secondo. Ritirare lo scope temporaneo dopo la pubblicazione iniziale. Il rinnovo ordinario dei certificati di servizio con la stessa identità SPIFFE mantiene i pin. Una variazione di CA, identità o materiale vincolato richiede un nuovo confronto.
+
+Al passo 6 usare `gh workflow run d213-databases.yml -f until="$END"` con la stessa scadenza del preflight. Leggere la scheda del job plan e confrontare il digest con quello di review apply. La revisione copre la distinta DRAFT completa, la destinazione A2, la sequenza, i vincoli sui valori ancora ignoti e la scadenza. Conservare il file DRAFT originale sotto custodia A2 al percorso iniziale. Il giornale registra solo `["apply"]`. Prima del primo bootstrap A2 ricostruisce tutti e cinque i piani dalla stessa istanza READY.
+
+Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro `window_run` delle quattro installazioni è l’ID del run PostgreSQL riuscito. Usare lo stesso account GitHub che ha avviato quel run. Il primo run ammesso per ciascun modulo resta vincolato alla distinta. A2 ricalcola il profilo con il CID e l’impronta di bootstrap, confronta rete, inventario, destinazione e piano nativo e verifica nuovamente il catalogo vivo prima di MCP. Il giornale di ogni modulo derivato ha `approvals=[]`. Un ritorno chiude la finestra. Per RETRY usare i job falliti dello stesso run entro la scadenza. Senza `window_run` la singola installazione conserva la propria review GitHub. Non usare questa modalità per proseguire una finestra rifiutata.
 
 1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
 2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
@@ -93,18 +97,18 @@ OUF_D213_TEST_PGSERVICE="$SEMANTIC_SERVICE" PYTHONPATH=tests python3 -B -m unitt
 
 Per la verifica applicativa, dopo il collaudo CSV, usare anche il comando `tools.site_profile.ontopia_check` generato al passo 18. Il test SQL isolato non dimostra la raggiungibilità del Gateway.
 
-| Ambito | Prima della scheda unica | Ora | Impronta e sede |
+| Ambito | Prima della distinta vincolante | Ora | Impronta e sede |
 |---|---:|---:|---|
 | Trasporto | 1 | 1 | Profilo di trasporto vincolato, ambiente GitHub |
-| PostgreSQL | 2 | 2 | GitHub, digest di plan e poi di apply.result coi cinque piani |
-| Quattro installazioni | 4 | 4 | GitHub, piano e binding di ciascun modulo |
+| PostgreSQL e distinta | 2 | 1 | GitHub, digest di plan e scadenza UTC |
+| Quattro installazioni | 4 | 0 | Verifica automatica di ciascun piano derivato |
 | Semantic | 3 | 3 | GitHub, digest di plan, apply e migrate |
 | Gateway | 2 | 2 | GitHub, piano AVVIO e successivo piano APERTO |
-| Bundle e scheda CSV | 12 | 2 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi una conferma THS sulle undici voci |
+| Bundle e scheda CSV | 2 | 2 | HUMAN_PUBLISH su bundleSha256 e If-Match 0, poi una conferma THS sulle undici voci |
 | Scheda CSV e Internet | 2 | 2 | THS, configurationHash con lockVersion, poi cardHash |
-| Totale tecnico senza IAM | 26 | 16 | Per una pratica senza revisioni ulteriori |
+| Totale tecnico senza IAM | 16 | 11 | Per una pratica senza revisioni ulteriori |
 
-Le 12 approvazioni GitHub restano invariate. Dalle 27 originarie si era già scesi a 26 con la prova interna. La scheda unica elimina altre dieci conferme. L’obiettivo D-217 di 7 più IAM richiede altri accorpamenti. Il minimo tecnico aggiunge una conferma per ciascun delta IAM non vuoto, prima accesso e poi `iamAfterAccess`. Ogni ulteriore piano AVVIO necessario per destinazioni differite aggiunge una conferma. Il verbale finale resta separato.
+Le approvazioni GitHub passano da 12 a 7. Per arrivare a 8 conferme tecniche restano da accorpare il trasporto e i due passi Semantic precedenti alla firma. L’obiettivo D-217 di 7 più IAM richiede altri accorpamenti. Il minimo tecnico aggiunge una conferma per ciascun delta IAM non vuoto, prima accesso e poi `iamAfterAccess`. Ogni ulteriore piano AVVIO necessario per destinazioni differite aggiunge una conferma. Il verbale finale resta separato.
 
 ## Ripresa, consuntivo e ritorno
 
