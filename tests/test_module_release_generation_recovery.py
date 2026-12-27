@@ -272,6 +272,55 @@ class Executor(unittest.TestCase):
         self.req.update(phase="rollback", run="3", digest=self.stamp)
         self.assertEqual(self.call(1)["status"], "ROLLED_BACK")
 
+    def test_retry_rejects_changed_approval(self):
+        with patch.object(self.executor.operation.flyway, "observe", side_effect=TimeoutError):
+            self.assertEqual(self.call(2)["status"], "RETRY")
+        with self.assertRaises(self.executor.Held):
+            self.call(3)
+        self.req["digest"] = "b"*64
+        with self.assertRaises(self.executor.Held):
+            self.call(2)
+        self.assertNotIn("spring-flyway", self.rt.events)
+
+    def test_retry_recovery_apply(self):
+        with patch("module_release.generation.launch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.call(2)
+        self.req.update(phase="plan", run="2")
+        self.req["digest"] = self.executor.intent(self.req)
+        self.req.update(phase="apply", digest=self.call(0)["digest"])
+        observe = self.executor.operation.flyway.observe
+        def unavailable(*args, **kwargs):
+            if not kwargs.get("predecessor"):
+                raise TimeoutError
+            return observe(*args, **kwargs)
+        with patch.object(self.executor.operation.flyway, "observe", side_effect=unavailable):
+            result = self.call(1)
+            self.assertEqual(result["status"], "RETRY", result)
+            self.assertEqual(result["digest"], self.req["digest"])
+        self.assertEqual(self.call(1)["status"], "READY")
+        self.assertEqual(operation.read(self.root / "2", "approvals"), ["apply"])
+        self.assertEqual(self.rt.events.count("spring-flyway"), 1)
+
+    def test_retry_rollback_same_review(self):
+        self.assertEqual(self.call(2)["status"], "READY")
+        self.req.update(phase="rollback", run="3", digest=self.stamp)
+        with patch.object(self.executor.operation.flyway, "observe", side_effect=TimeoutError):
+            self.assertEqual(self.call(1)["status"], "RETRY")
+        self.assertEqual(self.call(1)["status"], "ROLLED_BACK")
+        self.assertEqual(operation.read(self.root / "3", "approvals"), ["rollback"])
+
+    def test_retry_same_review(self):
+        with patch.object(self.executor.operation.flyway, "observe", side_effect=TimeoutError):
+            for _ in range(2):
+                result = self.call(2)
+                self.assertEqual(result["status"], "RETRY")
+                self.assertEqual(result["digest"], self.approval)
+        self.assertEqual(self.call(2)["status"], "READY")
+        self.assertEqual(operation.read(self.root / "1", "approvals"), ["apply", "migrate"])
+        self.assertEqual(self.rt.events.count("spring-flyway"), 1)
+        with self.assertRaises(self.executor.Held):
+            self.call(2)
+
     def test_resume_after_retry(self):
         with patch.object(self.executor.operation.flyway, "observe", side_effect=TimeoutError):
             self.assertEqual(self.call(2)["status"], "RETRY")

@@ -54,7 +54,7 @@ def provision(p, facts, rt=None):
     profile = dict(module=p["module"], source=source, role="writer", database="fresh",
                    ip=next(iter(p["networks"].values()))["ipv4"])
     profile["instanceSha256"], peer = instance_profile(p["journal"], p["dockerSocket"])
-    facts.update(system="456", extensions=["postgis"] if p["module"] == "udp" else [])
+    facts.update(system="456", extensions={"postgis": "public"} if p["module"] == "udp" else {})
     body = bootstrap.proposal(profile, peer)
     stamp = digest(body)
     p["generation"]["bootstrapSha256"] = stamp
@@ -128,6 +128,7 @@ def generations():
             if cid == NEW:
                 target.extend(rows)
                 facts["empty"] = False
+                facts["extensions"]["pgcrypto"] = "ouf_udp"
 
         def observe(engine, doc, *, predecessor=False, binding=None, observer=None):
             return dict(peer="3"*64 if predecessor else binding["postgresCid"], db="42" if predecessor else "43", history=history if predecessor else target)
@@ -140,6 +141,59 @@ def generations():
 
 
 class Generation(unittest.TestCase):
+    def test_extensions_per_phase(self):
+        from tools.module_release import generation
+        from tools.module_release.contract import Held
+        for module, initial, final in (
+                ("udp", {"postgis": "public"}, {"postgis": "public", "pgcrypto": "ouf_udp"}),
+                ("semantic", {}, {"pgcrypto": "public", "pg_trgm": "public"}),
+                ("ingestion", {}, {}), ("onboarding", {}, {}), ("mcp", {}, {})):
+            with self.subTest(module=module):
+                check = generation.check_extensions
+                check(module, initial, empty=True, final=False)
+                check(module, final, empty=False, final=True)
+                for empty, done in ((True, False), (False, False), (False, True)):
+                    for bad in (dict(final, hstore="public"), dict(final, pgcrypto="wrong")):
+                        with self.assertRaisesRegex(Held, "ADMIN_PREPARATION_CHANGED"):
+                            check(module, bad, empty=empty, final=done)
+                if initial != final:
+                    check(module, initial, empty=False, final=False)
+                    with self.assertRaisesRegex(Held, "ADMIN_PREPARATION_CHANGED"):
+                        check(module, final, empty=True, final=False)
+                    with self.assertRaisesRegex(Held, "ADMIN_PREPARATION_CHANGED"):
+                        check(module, initial, empty=False, final=True)
+
+    def test_complete_history_requires_all_extensions(self):
+        with generations() as (p, rt, facts, *_):
+            stamp = self.plan(p, rt)
+            approval = operation.apply(p, stamp, rt)["migrationSha256"]
+            signal = rt.signal
+            def missing(cid):
+                signal(cid)
+                facts["extensions"] = {"postgis": "public"}
+            rt.signal = missing
+            result = operation.migrate(p, stamp, approval, rt)
+            self.assertEqual(result["reason"], "ADMIN_PREPARATION_CHANGED", result)
+
+    def test_interrupted_extensions_resume_once(self):
+        with generations() as (p, rt, facts, target, _):
+            stamp = self.plan(p, rt)
+            migration = operation.apply(p, stamp, rt)["migrationSha256"]
+            signal = rt.signal
+            pending = []
+            def partial(cid):
+                signal(cid)
+                if cid == NEW:
+                    pending.append(target.pop())
+                    facts["extensions"] = {"postgis": "public"}
+            rt.signal = partial
+            result = operation.migrate(p, stamp, migration, rt)
+            self.assertEqual(result["status"], "RETRY", result)
+            facts["extensions"]["pgcrypto"] = "ouf_udp"
+            target.extend(pending)
+            self.assertEqual(operation.migrate(p, stamp, migration, rt)["status"], "READY")
+            self.assertEqual(rt.events.count("signal:2"), 1)
+
     def plan(self, p, rt):
         result = operation.plan(p, rt)
         self.assertEqual(result["status"], "PLANNED", result)
@@ -281,7 +335,7 @@ class Generation(unittest.TestCase):
             self.assertEqual(len(target), 2)
             self.assertEqual(rt.events.count("spring-flyway"), 1)
 
-    def test_partial_history_rolls_back(self):
+    def test_divergent_partial_history_rolls_back(self):
         with generations() as (p, rt, facts, target, history):
             stamp = self.plan(p, rt)
             stage = operation.apply(p, stamp, rt)
@@ -291,6 +345,7 @@ class Generation(unittest.TestCase):
                 deliver(cid)
                 if cid == NEW:
                     target.pop()
+                    target[0] = dict(target[0], checksum=-1)
 
             rt.signal = partial
             result = operation.migrate(p, stamp, stage["migrationSha256"], rt)
@@ -367,7 +422,7 @@ class Generation(unittest.TestCase):
                 elif input == postgres.GENERATION_SQL.encode():
                     self.assertEqual((user, name), ("postgres", "fresh"))
                     self.assertIn("role=writer", command)
-                    result = dict(system="456", databaseOid="43", roleOid="71", extensions=[], marker=facts["marker"],
+                    result = dict(system="456", databaseOid="43", roleOid="71", extensions={}, marker=facts["marker"],
                                   empty="spring-flyway" not in rt.events, exclusive=True)
                 else:
                     self.assertEqual(input, flyway.SQL.encode())
