@@ -198,7 +198,6 @@ def validate(cfg, path=None):
         check(all(not (t.is_relative_to(u) or u.is_relative_to(t)) for u in targets[:i]),
               "MOUNT_TARGET_OVERLAP")
     leaves = [component(cfg["dataDir"]), cfg["configDir"], *(cfg["clientDirs"][r] for r in ROLES),
-              *("ouf-storage-" + cfg["generation"] + suffix for suffix in (".service", ".timer")),
               *(v[0] for v in layout(cfg).values()), "work", "issuer", "state", "site.json",
               "owner.json", "cid", "ready", "final.json"]
     check(len(leaves) == len(set(leaves)), "SHARED_PATH")
@@ -305,8 +304,6 @@ def provision(cfg, root, final):
     iam["identities"].append(bootstrap)
     publish(config / "s3.json", encode(iam), uid)
     publish(root / "site.json", encode(renewal(cfg, final)))
-    for unit, content in units(cfg, final).items():
-        publish(root / unit, content.encode(), mode=0o644)
     publish(root / "owner.json", encode({"digest": sha(encode(cfg)), "nonce": secrets.token_hex(16),
             "initial": sha(encode(iam)), "final": sha(final_iam), "directories": directories(root)}))
     common.sync_dir(tls)
@@ -319,19 +316,6 @@ def provision(cfg, root, final):
 def directories(root):
     return {p.name: [s.st_dev, s.st_ino, s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)]
             for p in root.iterdir() if stat.S_ISDIR((s := p.lstat()).st_mode)}
-
-
-def units(cfg, root, *, entry=None, python=None):
-    name = "ouf-storage-" + component(cfg["generation"])
-    entry = entry or Path(__file__).resolve()
-    python = python or sys.executable
-    check(all(re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in (str(entry), python, str(root))), "UNSAFE_ENTRYPOINT")
-    service = ("[Unit]\nAfter=docker.service\n[Service]\nType=oneshot\nUMask=0077\n"
-               "TimeoutStartSec=45min\nTimeoutStopSec=15min\nKillMode=mixed\nNoNewPrivileges=yes\n"
-               f"ExecStart={python} -I -B {entry} renew {root}\n")
-    timer = ("[Timer]\nOnBootSec=1min\n" + f"OnUnitInactiveSec={cfg['renewSeconds']}s\n"
-             "[Install]\nWantedBy=timers.target\n")
-    return {name + ".service": service, name + ".timer": timer}
 
 
 def docker(*args):

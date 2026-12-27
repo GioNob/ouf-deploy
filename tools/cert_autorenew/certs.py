@@ -52,6 +52,9 @@ def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, a
     usage = "digitalSignature" if ec else "digitalSignature,keyEncipherment"
     hosts = (profile.HOST, *aliases)
     san, purposes = extensions(hosts, client, server)
+    uri = getattr(profile, "URI", None)
+    if uri:
+        san += ",URI:" + uri
     eku = ",".join(p + "Auth" for p in purposes)
     ext.write_text("basicConstraints=critical,CA:FALSE\n"
                    f"keyUsage=critical,{usage}\n"
@@ -75,7 +78,7 @@ def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, a
         "-config", config, "-subj", f"/CN={profile.HOST}")
     ssl("LEAF_SIGNING", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", issuer,
         "-passin", "pass:", "-days", str(profile.LEAF_DAYS), "-sha256", "-extfile", ext, "-out", leaf)
-    verify_pair(window, profile.LEAF_DAYS, hosts, client, server)
+    verify_pair(window, profile.LEAF_DAYS, hosts, client, server, uri)
 
 
 def extensions(hosts, client, server):
@@ -85,9 +88,11 @@ def extensions(hosts, client, server):
     return ",".join("DNS:" + h for h in hosts), purposes
 
 
-def verify_pair(window, days, hosts, client, server):
+def verify_pair(window, days, hosts, client, server, uri=None):
     ca, leaf = window / "ca.pem", window / "server.pem"
     san, purposes = extensions(hosts, client, server)
+    if uri:
+        san += ",URI:" + uri
     check_key(leaf, window / "server.key")
     if server:
         for host in hosts:
