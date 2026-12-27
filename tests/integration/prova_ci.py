@@ -245,6 +245,12 @@ EVENT = re.compile(r"\b(?:ERROR|FATAL|WARN|PANIC|OutOfMemoryError|Permission den
                    r"FlywayException|AccessDeniedException|NoSuchFileException|PKIX|BindException)\b")
 
 
+# Code identifiers only: never the message, which may quote a setting.
+CAUSE = re.compile(r"^Caused by: ([A-Za-z0-9_$.]{1,160})", re.M)
+BEAN = re.compile(r"creating bean with name '([A-Za-z0-9_$.]{1,120})'")
+FUNCTION = re.compile(r"CONFIGURATION_INVALID function=([A-Z_]{1,40})")
+
+
 def safe_logs(lines):
     events = []
     for line in lines.splitlines():
@@ -252,7 +258,9 @@ def safe_logs(lines):
         if codes:
             stamp = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
             events.append(dict(time=stamp[0] if stamp else None, codes=codes[:8]))
-    return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:])
+    return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:],
+                causes=sorted(set(CAUSE.findall(lines)))[:20], beans=sorted(set(BEAN.findall(lines)))[:20],
+                functions=sorted(set(FUNCTION.findall(lines))))
 
 
 def diagnostics():
@@ -260,14 +268,15 @@ def diagnostics():
     rows = []
     for cid in lab.docker("ps", "-aq").splitlines():
         try:
-            name, state = json.loads(lab.docker("inspect", "-f", "[{{json .Name}},{{json .State}}]", cid))
+            name, state, restarts = json.loads(lab.docker("inspect", "-f",
+                                                          "[{{json .Name}},{{json .State}},{{.RestartCount}}]", cid))
             role = name.removeprefix("/ouf-lab-csv732-").removeprefix("old-")
             if role not in (*lab.MODULES, "pg", "gateway", "public", "iam", "m8"):
                 role = "seaweedfs" if name == "/ouf-lab-csv732" else "other"
             logs = subprocess.run(["docker", "logs", "--timestamps", "--tail", "500", cid], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=15)
             rows.append(dict(cid=cid[:12], role=role, running=bool(state["Running"]), exit=int(state["ExitCode"]),
-                             oom=bool(state["OOMKilled"]), logAvailable=not logs.returncode,
+                             oom=bool(state["OOMKilled"]), restarts=int(restarts), logAvailable=not logs.returncode,
                              logs=safe_logs(logs.stdout.decode(errors="replace"))))
         except (OSError, subprocess.TimeoutExpired):
             rows.append(dict(cid=cid[:12], unavailable=True))
