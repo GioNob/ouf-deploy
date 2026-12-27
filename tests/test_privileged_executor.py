@@ -110,21 +110,23 @@ class SeparateSemantic(unittest.TestCase):
         rows = [dict(version=str(i), script=f"V{i}__test.sql", type="SQL", success=True, checksum=i)
                 for i in range(1, 56)]
         proof = pipeline.database.full_inventory(rows)
-        p = dict(migration={"flyway": {"schema": "ouf_sem"}}, readiness={"attempts": 2})
+        p = dict(module="semantic", migration={"flyway": {"schema": "ouf_sem"}}, readiness={"attempts": 2})
         plan = {"generation": {"origin": None, "destination": target}}
-        with (patch.object(gen, "destination", return_value=target),
+        facts = dict(target, extensions={"pg_trgm": "public", "pgcrypto": "public"})
+        with (patch.object(gen, "destination", side_effect=lambda *a, **k: dict(facts)),
+              patch.object(gen.flyway, "reviewed_inventory", return_value=rows),
               patch.object(gen.flyway, "observe") as observed):
             current = dict(peer=target["postgresCid"], db="32", history=rows)
             observed.side_effect = [ConnectionError(), current]
             rt = Mock()
-            gen.verify_final(p, rt, None, {}, plan, proof)
+            gen.verify_ready(p, rt, None, {}, plan, proof)
             rt.pause.assert_called_once()
             observed.side_effect = None
             for bad in (rows[:33], rows[1:], rows[:5] + rows[6:], [dict(rows[0], checksum=0), *rows[1:]],
                         rows + [rows[-1]]):
                 observed.return_value = dict(current, history=bad)
                 with self.assertRaisesRegex(gen.op.Held, "FLYWAY_HISTORY_UNPROVEN"):
-                    gen.verify_final(p, rt, None, {}, plan, proof)
+                    gen.verify_ready(p, rt, None, {}, plan, proof)
 
     def test_empty_gate_then_verified_frame_and_read_only_return(self):
         db, gen = pipeline.database, pipeline.db_generation
@@ -139,7 +141,7 @@ class SeparateSemantic(unittest.TestCase):
         with (patch.object(db, "generation_profile", return_value={"semanticFrameSha256": "2"*64}),
               patch.object(db, "generation_queue", return_value=target),
               patch.object(gen, "verify_origin") as origin, patch.object(gen, "verify_empty") as empty,
-              patch.object(gen, "verify_final") as final, patch.object(db, "apply") as write):
+              patch.object(gen, "verify_ready") as final, patch.object(db, "apply") as write):
             db.verify_generation({}, source, plan, candidate={})
             self.assertTrue(empty.call_args.kwargs["probe"])
             target.query.assert_not_called()

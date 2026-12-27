@@ -362,14 +362,25 @@ def send_signal(root, name, claim, send, *args):
         op.record(root, name + "-sent.json", claim)
 
 
+def verify_ready(p, rt, old, candidate, plan, proof):
+    try:
+        return verify_final(p, rt, old, candidate, plan, proof)
+    except Retry as exc:
+        # Flyway finishes before the application becomes available. A short
+        # history is pending only until then, afterwards it is unproven.
+        if str(exc) in ("MIGRATION_NOT_STARTED", "MIGRATION_HISTORY_PENDING"):
+            raise op.Held("FLYWAY_HISTORY_UNPROVEN") from None
+        raise
+
+
 def migration_outcome(p, rt, old, checked, plan, proof):
     for attempt in range(p["readiness"]["attempts"]):
         try:
-            return verify_final(p, rt, old, checked(), plan, proof)
+            return verify_ready(p, rt, old, checked(), plan, proof)
         except op.Held as exc:
             # An exec may still be committing. A stable mismatch at the
             # deadline permits isolation, never replay or serving.
-            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN", "MIGRATION_HISTORY_PENDING")
+            if (str(exc) not in ("DATABASE_CHANGED", "FLYWAY_HISTORY_UNPROVEN")
                     or attempt + 1 == p["readiness"]["attempts"]):
                 raise
             rt.pause()
@@ -487,7 +498,7 @@ def confirm_ready(p, rt, root, plan, old, stage, receipt):
     candidate = rt.inspect(stage["cid"])
     require(snapshot(candidate) == stage["generation"], "MIGRATION_GENERATION_CHANGED")
     confirm_available(p, rt, lambda: candidate)
-    verify_final(p, rt, old, candidate, plan, stage["migration"])
+    verify_ready(p, rt, old, candidate, plan, stage["migration"])
     if "receiptSigning" in p and (root / "receipt.ed25519").exists():
         import module_receipt
         module_receipt.attest(p["receiptSigning"], root)
