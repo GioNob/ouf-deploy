@@ -280,6 +280,11 @@ def diagnostics():
                              logs=safe_logs(logs.stdout.decode(errors="replace"))))
         except (OSError, subprocess.TimeoutExpired):
             rows.append(dict(cid=cid[:12], unavailable=True))
+    try:
+        root = lab.lab_root("csv732")
+        rows.append(dict(readiness=lab.readiness(root, root/"created")))
+    except Exception as exc:
+        rows.append(dict(readiness=type(exc).__name__))
     Path("/lab/status.json").write_text(json.dumps(rows, indent=2))
 
 

@@ -182,7 +182,7 @@ def weed_image():
 def expect(result, status):
     if result["status"] == "RETRY" or (result["status"] == "HELD" and
             generation.transient(contract.Held(result.get("reason", "")))):
-        raise TimeoutError
+        raise TimeoutError(str(result.get("reason", "")))
     require(result["status"] == status, str(result.get("reason", result["status"])))
     return result
 
@@ -992,6 +992,32 @@ def health(out, name):
             raise TimeoutError
 
 
+CODE = re.compile(r'"([A-Za-z_]{1,40})"\s*:\s*"([A-Z][A-Z_]{1,39})"')
+
+
+def readiness(root, out):
+    """What each running module answers: process, HTTP status and fixed codes only."""
+    rows = []
+    for name in MODULES:
+        path = next((p for p in (root/"created"/(name+".json"), out/(name+".json")) if p.exists()), None)
+        if path is None:
+            continue
+        row = dict(module=name)
+        try:
+            p = load(path)
+            rt = instance.Docker(p)
+            doc = rt.inspect(p["container"])
+            row["process"] = rt.process(doc, gated=False)
+            for key in ("path", "functionsPath"):
+                if p["readiness"].get(key):
+                    code, raw = rt.probe(doc, p["readiness"][key])
+                    row[key] = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+        except Exception as exc:
+            row["error"] = type(exc).__name__
+        rows.append(row)
+    return rows
+
+
 def separation(root, site, label):
     origin = site["origin"]
     require(instance.system_id(site, origin["sourceCid"]) == origin["sourceSystem"], "Origine cambiata")
@@ -1169,7 +1195,9 @@ def position(exc):
     if sys.argv[1:2] == ["percorso"]:
         reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
         return
-    reason("" if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
+    # Our own TimeoutError carries a code. Every other OSError may quote a path.
+    code = str(exc) if isinstance(exc, TimeoutError) and re.fullmatch("[A-Z_]{1,60}", str(exc)) else ""
+    reason(code if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
 
 
 if __name__ == "__main__":

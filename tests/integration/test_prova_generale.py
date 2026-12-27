@@ -20,6 +20,23 @@ class Rehearsal(unittest.TestCase):
         self.assertLess(steps[-2], simulation)
         self.assertLess(simulation, steps[-1])
 
+    def test_a_wait_names_its_code_and_never_a_path(self):
+        with self.assertRaises(TimeoutError) as caught:
+            lab.expect(dict(status="RETRY", reason="READINESS_NOT_UP"), "READY")
+        for exc, line in ((caught.exception, "Motivo READINESS_NOT_UP"),
+                          (TimeoutError(110, "timed out", "/private/x"), "Motivo "), (OSError("/private/x"), "Motivo ")):
+            with patch("builtins.print") as said:
+                lab.position(exc)
+            self.assertEqual(said.call_args.args, ("Motivo", line[7:]))
+
+    def test_readiness_keeps_fixed_codes_only(self):
+        raw = b'{"status":"OUT_OF_SERVICE","db":{"details":{"IAM":"WAITING","url":"https://private.example","n":"Rossi"}}}'
+        runtime = Mock(**{"inspect.return_value":{}, "process.return_value":True, "probe.return_value":(503, raw)})
+        (self.root/"udp.json").write_text(json.dumps(dict(container="new-udp", readiness=dict(path="/r", functionsPath=None))))
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            self.assertEqual(lab.readiness(self.root, self.root),
+                [dict(module="udp", process=True, path=dict(http=503, codes=["IAM=WAITING", "status=OUT_OF_SERVICE"]))])
+
     def test_measurement_excludes_wait(self):
         with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:
             with lab.phase(18) as waits:
