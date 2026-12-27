@@ -473,6 +473,7 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
             stage["flywayReview"] = proof
         stage = save_stage(p, rt, old, checked, body, root, stage)
+        confirm(root, "migration-plan.json", stage)
         result.update(status="GATED", migrationSha256=public_output.migration_binding(stage))
         return
     proof = release(p, rt, old, new, root, expected_generation=start["generation"])
@@ -504,6 +505,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
         record(root, "database.private.json", state)
     verify_before_stop(p, rt, old, body, req, root)
+    record(root, "stop-intent.json", {"cid": old["Id"]})
     if "generation" in p: return apply_generation(p, rt, body, old, root, result)
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
@@ -703,7 +705,6 @@ def verify_before_stop(p, rt, old, body, req, root):
         verify_empty(p, rt, old, body, dict(old, Config=req))
     else:
         verify_flyway_return(p, rt, old, root)
-    record(root, "stop-intent.json", {"cid": old["Id"]})
 
 
 def apply_generation(p, rt, body, old, root, result):
@@ -716,7 +717,6 @@ def save_stage(p, rt, old, checked, body, root, stage):
         from .generation import review
         stage["migration"] = review(p, rt, old, checked(), body)
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
-    confirm(root, "migration-plan.json", stage)
     return stage
 
 
