@@ -8,7 +8,7 @@ import time
 
 
 def module_call(req, *, semantic=False):
-    phases = ("plan", "apply", "migrate", "sign", "proof") if semantic else ("apply", "migrate", "rollback")
+    phases = ("plan", "apply", "migrate", "sign") if semantic else ("apply", "migrate", "rollback")
     databases = req.get("operation") == "d213-databases"
     if databases:
         phases = ("plan", "apply", "bootstrap")

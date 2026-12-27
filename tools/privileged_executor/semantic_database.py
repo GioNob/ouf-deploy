@@ -323,12 +323,12 @@ def generation_queue(cfg, pair):
                       role=target["role"], socket="/var/run/postgresql"), cfg["socket"], peer=True)
 
 
-def active_frame(queue, oid, *, deadline=None):
+def active_frame(queue, oid, *, deadline=None, quiescent=True):
     rows = queue.query("""SELECT json_build_object(
         'oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
         'generation',generation,'digest',configuration_digest)
         FROM ouf_sem.discovery_frame WHERE state='ACTIVE' AND NOT urgent
-        AND deadline IS NULL AND ouf_sem.discovery_quiescent()""", deadline=deadline)
+        AND deadline IS NULL""" + (" AND ouf_sem.discovery_quiescent()" if quiescent else ""), deadline=deadline)
     need(len(rows) == 1 and rows[0]["oid"] == oid and type(rows[0]["generation"]) is int
          and rows[0]["generation"] >= 0 and re.fullmatch("[0-9a-f]{64}", rows[0]["digest"]),
          "SEMANTIC_DISCOVERY_FRAME_DRIFT")

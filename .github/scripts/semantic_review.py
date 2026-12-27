@@ -40,8 +40,6 @@ def cutover(summary, request, result, next_phase, previous):
     if next_phase:
         print(f"Job `{next_phase} {result['digest']}`", file=summary)
         print("Approvare il job (nessun commento richiesto)", file=summary)
-    elif "proof" in result:
-        print("Prova chatbot", result["proof"], file=summary)
     return context
 
 

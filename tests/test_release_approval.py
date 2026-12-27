@@ -230,7 +230,7 @@ class Approval(unittest.TestCase):
 
     def test_semantic_cutover_all_gates(self):
         wf = "semantic-a2-cutover"
-        env = dict(RELEASE="next", DIRECTION="forward", QUEUE="inventory", WORKER_PROOF="true")
+        env = dict(RELEASE="next", DIRECTION="forward", QUEUE="inventory")
         image = "sha256:" + "c"*64
         plan = dict(digest=STAMP, migrationMode="governed-sql", imageId=image, zipSha256="d"*64,
                     inventorySha256="e"*64, queueCount=1, queueDigest=STAMP,
@@ -245,8 +245,6 @@ class Approval(unittest.TestCase):
         env["PLAN_REVIEW"] = outputs["context"]
         self.review(self.client(wf, "migrate", dict(digest=STAMP), **env), "sign", image, "f"*64)
         done = dict(digest=STAMP, ingress="VERIFIED", readiness="UP", worker="on")
-        self.review(self.client(wf, "sign", done, **env), "proof", "Ingresso VERIFIED", "worker on")
-        env["WORKER_PROOF"] = "false"
         self.assertEqual(self.client(wf, "sign", done, **env)[0], [])
 
     def test_semantic_database_migration(self):
@@ -259,7 +257,7 @@ class Approval(unittest.TestCase):
 
     def test_partial_stop_review_ends_at_apply(self):
         wf = "semantic-a2-cutover"
-        env = dict(RELEASE="next", DIRECTION="compensate", QUEUE="empty", WORKER_PROOF="false",
+        env = dict(RELEASE="next", DIRECTION="compensate", QUEUE="empty",
                    FAILURE_RUN="47090705786", FAILURE_CLAIM_SHA256="f" * 64)
         cids = dict(adapter="1" * 64, southbound="2" * 64)
         scope = dict(run=env["FAILURE_RUN"], claimSha256=env["FAILURE_CLAIM_SHA256"], head=38,
@@ -297,7 +295,7 @@ class Approval(unittest.TestCase):
                 self.check_long_review(run, "migrate")
         semantic = dict(digest=STAMP, pending=rows, migrationCount=len(rows), migrationsSha256=STAMP)
         run = self.client("semantic-a2-cutover", "apply", semantic, DIRECTION="forward", QUEUE="empty",
-                          RELEASE="next", WORKER_PROOF="false")
+                          RELEASE="next")
         self.check_long_review(run, "migrate")
         wf = "semantic-database-migration"
         self.check_long_review(self.client(wf, "plan", dict(digest=STAMP, pending=rows, head=29), OPERATION=wf), "apply")

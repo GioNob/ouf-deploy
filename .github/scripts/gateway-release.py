@@ -138,7 +138,9 @@ def main():
     else:
         wire = json.dumps({"request": req, "token": env.pop("REVIEW_TOKEN")}).encode()
         import time
-        for delay in (5, 10, 0):
+        deadline = time.monotonic() + 35 * 60
+        delays = iter((5, 10))
+        while True:
             response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
                                       input=wire, stdout=subprocess.PIPE, check=True)
             result = json.loads(response.stdout)
@@ -146,6 +148,7 @@ def main():
                 break
             if result["digest"] != req["digest"]:
                 raise ValueError
+            delay = (5 if time.monotonic() + 5 < deadline else 0) if "opening" in req else next(delays, 0)
             if not delay:
                 with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
                     print("RETRY Gateway", req["phase"], req["digest"], "Re-run failed jobs", file=out)
@@ -176,7 +179,8 @@ def main():
                 if stage == "AVVIO":
                     facts.append("Restano chiusi chatbot MCP, metadati OAuth, altre pagine THS, proposte MCP e discovery.")
                 else:
-                    facts.append("Gli operatori abilitati accedono anche a chatbot MCP, metadati OAuth, tutta la THS, "
+                    facts.append("Prova interna Semantic riuscita sul frame attivo con candidato OntoPiA e audit verificati. "
+                                 "Conferma unica da AVVIO ad APERTO. Gli operatori abilitati accedono anche a chatbot MCP, metadati OAuth, tutta la THS, "
                                  "proposte, discovery e pratica CSV. Confermare M8, policy, catalogo, isolamento e ritorno.")
             elif "opening" in req:
                 raise ValueError

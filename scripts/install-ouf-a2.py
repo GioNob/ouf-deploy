@@ -138,18 +138,11 @@ def inspect(profile, *, initial=False):
             Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal", "socket")), "INSTALL_PROFILE_BINDINGS")
         queue = cfg["queue"]
         required_queue = {"container", "socket", "role", "database", "subjectTenants"}
-        check(set(queue) in (required_queue, required_queue | {"proof", "proofWaitSeconds"})
+        check(set(queue) == required_queue
               and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", queue[k]) for k in ("container", "role", "database"))
               and re.fullmatch(r"/[A-Za-z0-9_./-]+", queue["socket"]) and ".." not in Path(queue["socket"]).parts
               and isinstance(queue["subjectTenants"], dict)
               and all(isinstance(v, str) and v for v in queue["subjectTenants"].values()), "QUEUE_PROFILE")
-        if "proof" in queue:
-            proof = queue["proof"]
-            check(type(queue["proofWaitSeconds"]) is int and queue["proofWaitSeconds"] > 0
-                  and set(proof) == {"subject","keyHash","fingerprint","provider","uri"}
-                  and proof["subject"] in queue["subjectTenants"] and all(isinstance(v,str) and v for v in proof.values())
-                  and all(re.fullmatch("[0-9a-f]{64}", proof[k]) for k in ("keyHash","fingerprint")),
-                  "WORKER_PROOF_PROFILE")
         check(set(cfg["probe"]) == {"C_R3_INPUTS","C_R3_INPUTS_SHA256","C_INSTALLATION_PROFILE",
                                     "C_INSTALLATION_PROFILE_SHA256"}, "PROBE_BINDINGS")
         import pwd
@@ -283,7 +276,10 @@ def inspect(profile, *, initial=False):
               "D213_GATEWAY_BINDING")
         if "catalogue" in projection:
             pin = projection["catalogue"]
-            check(set(pin) == {"template", "tenant", "mirror", "commit", "base", "destination", "policy"}
+            check(set(pin) == {"template", "tenant", "mirror", "commit", "base", "destination", "policy", "search"}
+                  and set(pin["search"]) == {"kind", "intent", "iri"}
+                  and pin["search"]["kind"] in ("CLASS", "PROPERTY")
+                  and all(isinstance(v, str) and v for v in pin["search"].values())
                   and all(re.fullmatch("[0-9a-f]{64}", pin[k]) for k in ("template", "mirror", "destination", "policy"))
                   and re.fullmatch("sha256:[0-9a-f]{64}", pin["base"]) and re.fullmatch("[0-9a-f]{40}", pin["commit"])
                   and isinstance(pin["tenant"], str) and pin["tenant"], "D213_CATALOGUE_BINDING")

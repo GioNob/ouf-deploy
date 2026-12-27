@@ -7,13 +7,6 @@ on:
         type: choice
         options: [a2, next]
         default: a2
-      worker_proof:
-        description: "Solo verifica worker su una chiusura R3"
-        type: boolean
-        default: false
-      archive:
-        description: "SHA-256 closed-forward per la sola prova worker"
-        type: string
       direction:
         type: choice
         options: [forward, return, compensate, retry-probe]
@@ -39,8 +32,6 @@ env:
   RELEASE: ${{ inputs.release }}
   DIRECTION: ${{ inputs.direction }}
   QUEUE: ${{ inputs.queue }}
-  ARCHIVE: ${{ inputs.archive }}
-  WORKER_PROOF: ${{ inputs.worker_proof }}
   FAILURE_RUN: ${{ inputs.failure_run }}
   FAILURE_CLAIM_SHA256: ${{ inputs.failure_claim_sha256 }}
 
@@ -65,7 +56,7 @@ jobs:
           failure_run = e.get("FAILURE_RUN", "")
           claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
           if scope["direction"] in ("compensate", "retry-probe"):
-              if (scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
+              if (scope["queue"] != "empty"
                       or not re.fullmatch("[1-9][0-9]{0,19}", failure_run) or failure_run == scope["run"]
                       or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
                   raise SystemExit("Mandato di recupero non valido")
@@ -73,24 +64,14 @@ jobs:
           elif (scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory")
                 or failure_run or claim_hash):
               raise SystemExit("Mandato sconosciuto")
-          if e.get("WORKER_PROOF") == "true":
-              digest = e["ARCHIVE"]
-              if (scope["direction"] != "forward" or scope["queue"] != "empty"
-                      or e["RELEASE"] != "next" or not re.fullmatch("[0-9a-f]{64}", digest)):
-                  raise SystemExit("Chiusura R3 non valida")
-          else:
-              if e.get("ARCHIVE"):
-                  raise SystemExit("Archivio inatteso")
-              digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
           with open(e["GITHUB_STEP_SUMMARY"], "a") as f:
-              phase = "proof" if e.get("WORKER_PROOF") == "true" else "plan"
-              print(f"Job `{phase} {digest}`", file=f)
+              print(f"Job `plan {digest}`", file=f)
           with open(e["GITHUB_OUTPUT"], "a") as f:
               print("digest=" + digest, file=f)
           PY
 
   plan:
-    if: ${{ !inputs.worker_proof }}
     name: plan ${{ needs.intent.outputs.digest }}
     needs: intent
     runs-on: *vps
@@ -226,30 +207,6 @@ jobs:
       DIGEST: ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
     outputs:
       digest: ${{ steps.call.outputs.digest }}
-    steps:
-      - *client
-      - *invoke
-
-  review_proof:
-    if: inputs.worker_proof && inputs.direction == 'forward'
-    name: review proof ${{ needs.intent.outputs.digest }}
-    needs: intent
-    runs-on: ubuntu-latest
-    permissions: {}
-    environment: ouf-vps-privileged
-    steps:
-      - run: echo "Review recorded"
-
-  proof:
-    if: inputs.worker_proof && inputs.direction == 'forward'
-    name: proof ${{ needs.intent.outputs.digest }}
-    needs: [intent, review_proof]
-    runs-on: *vps
-    permissions: {contents: read, actions: read, deployments: read}
-    timeout-minutes: 75
-    env:
-      PHASE: proof
-      DIGEST: ${{ needs.intent.outputs.digest }}
     steps:
       - *client
       - *invoke

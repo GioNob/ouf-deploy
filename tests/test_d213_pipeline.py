@@ -56,7 +56,7 @@ class Pipeline(unittest.TestCase):
                     needs = [needs]
                 expr = str(spec.get("if", "true")).removeprefix("${{").removesuffix("}}").strip()
                 enabled = "!cancelled()" in expr or all(n in active for n in needs)
-                expr = expr.replace("!cancelled()", "true").replace("!inputs.worker_proof", str(not args.get("worker_proof")))
+                expr = expr.replace("!cancelled()", "true")
                 expr = re.sub(r"(?:inputs|github|needs)[.\w]+", lambda m: repr(values[m[0]]), expr)
                 # Only the small boolean grammar used by these jobs. Unknown conditions fail closed.
                 def condition(s):
@@ -74,8 +74,6 @@ class Pipeline(unittest.TestCase):
                     active.append(job)
                     if "environment" in spec:
                         reviews.append(job)
-                    if job == "review_proof":
-                        self.assertIn("mcp", available, f"{group} occupato da R3 prima di MCP")
                 values["needs."+job+".result"] = "success" if job in active else "skipped"
             return active
 
@@ -159,7 +157,7 @@ class Pipeline(unittest.TestCase):
                 stage = state/"71"
                 plan = dict(semanticGeneration=dict(destination=dict(
                     bootstrapReceiptSha256=contract.digest(batch["receipts"]["semantic"]))))
-                result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED", proofSince=100)
+                result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED")
                 archive = dict(pointers=dict(forward=dict(run="71", plan=contract.digest(plan))),
                                result=contract.digest(result))
                 tip = dict(run="71", archive=contract.digest(archive))
@@ -173,37 +171,27 @@ class Pipeline(unittest.TestCase):
             elif number == 17:
                 self.assertEqual(batch["ontopia"]["phase"], "ACKED")
             elif number == 18:
-                jobs = advance("semantic-a2-cutover.yml", archive=tip["archive"], worker_proof=True)
-                self.assertEqual(jobs, ["intent", "review_proof", "proof"])
-                run = state/"90"
-                save(run/"proof.review", dict(request=dict(run="90", phase="proof", digest=tip["archive"])))
-                save(run/"approvals", ["proof"])
-                pending = operations.plan(batch, state)
-                self.assertEqual(pending["nextA2"]["run"], "90")
-                self.assertFalse(any("gh workflow run" in c for c in pending["steps"][17]["commands"]))
                 mcp = state/json.loads((state/"module-mcp.installed").read_bytes())["run"]
-                armed = dict(since=200, scope=dict(semantic=tip, gateway=head,
-                    maintenance=contract.digest(json.loads((mcp/"maintenance.proof").read_bytes()))))
-                save(run/"proof-since", armed)
-                self.assertTrue(window.window(batch, state)["next"]["requestReady"])
-                proof = dict(armed, run="90", state="SUCCEEDED", requestId="new")
-                save(stage/"worker-proof", proof)
+                proof = dict(semantic=tip, discoverySha256="a"*64, profileSha256="b"*64,
+                    frame=dict(generation=0, digest=batch["modules"]["semantic"]["semanticFrameSha256"]),
+                    maintenance=contract.digest(json.loads((mcp/"maintenance.proof").read_bytes())))
                 row = operations.plan(batch, state)["steps"][17]
                 self.assertIn("apply", advance("gateway-release.yml", action="open-chatbot"))
                 self.assertIn("ontopia_check", row["commands"][-1])
-                opened = dict(private, stage="APERTO", parent=head, opening=dict(discoverySha256=contract.digest(proof)))
+                opened = dict(private, stage="APERTO", parent=head, opening=proof)
                 successor = dict(status="APPLIED", run="91", digest=contract.digest(dict(
                     phase="return", snapshot=contract.digest(opened))))
                 save(state/"gateway-head", successor)
                 save(state/"91"/"gateway.plan", opened)
                 save(state/"91"/"gateway.snapshot", opened)
                 save(state/"91"/"gateway.apply.result", successor)
+                save(state/"91"/"approvals", ["apply"])
                 self.assertIsNone(window.window(batch, state)["next"]["workflow"])
             elif number == 19:
                 self.assertIn("Internet", row["change"])
             elif number == 20:
                 self.assertIn("--proof", commands[0])
-        self.assertEqual(len(reviews), 13)
+        self.assertEqual(len(reviews), 12)
 
     def test_catalogue_cannot_wait_for_mcp_permissions(self):
         from test_site_authorization import Authorization
@@ -227,7 +215,7 @@ class Pipeline(unittest.TestCase):
         state.mkdir()
         plan = operations.plan(batch, state)
         self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
-        self.assertEqual(plan["github"], dict(before=17, after=13))
+        self.assertEqual(plan["github"], dict(before=17, after=12))
         for row in plan["steps"]:
             for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
                 self.assertTrue(row[key])
@@ -436,9 +424,9 @@ class Pipeline(unittest.TestCase):
         (app / "apply.result").write_text(json.dumps(dict(planSha256=stamp, cid="1"*64, status="READY",
                 imageId=final["modules"]["onboarding"]["ci"]["imageId"])))
         self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
-        self.assertFalse(window.window(final, state)["steps"][5]["inputs"]["worker_proof"])
+        self.assertNotIn("worker_proof", window.window(final, state)["steps"][5]["inputs"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
-        self.assertEqual(window.window(draft, state)["githubApprovals"], 13)
+        self.assertEqual(window.window(draft, state)["githubApprovals"], 12)
         (f.root / "site.json").write_text(json.dumps(site))
         self.assertEqual(d213.main([str(f.root / "site.json"), str(f.root / "out"), "--database-state", str(state)]), 0)
         self.assertEqual(json.loads((f.root / "out/d213.json").read_bytes()), final)
@@ -467,7 +455,7 @@ class Pipeline(unittest.TestCase):
             self.assertEqual([s["done"] for s in step], [chatbot])
 
         from tools.site_profile import ontopia
-        policy = dict(manifestSha256="a"*64, commit="c"*40)
+        policy = dict(manifestSha256="a"*64, commit="c"*40, search=dict(kind="CLASS", intent="Indirizzo", iri="https://w3id.org/italia/onto/CLV/Address"))
         manifest, release = ontopia.base("city", policy["manifestSha256"])
         final["access"] = dict(files={"gateway.json": "1"*64})
         (f.root/"gateway-materialized.json").write_text("{}")
@@ -476,6 +464,7 @@ class Pipeline(unittest.TestCase):
         entry = dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value=delivery["catalogHash"])
         final["modules"]["mcp"]["install"]["env"].append(entry)
         first = d213.executor_profile(base, final, f.root, f.root)
+        self.assertEqual(first["d213Gateway"]["catalogue"]["search"], policy["search"])
         self.assertFalse(any("fingerprintKeyFile" in p for p in first["modules"].values()))
         for profile in first["modules"].values():
             if "install" in profile:
@@ -490,6 +479,22 @@ class Pipeline(unittest.TestCase):
         second["modules"].pop("mcp")
         self.assertEqual(mandate.canonical(first), mandate.canonical(second))
 
+    def test_selfcheck(self):
+        from test_privileged_executor import queue
+        reader = queue.Queue({}, "")
+        pin = dict(tenant="city", mirror="b"*64, search=dict(kind="CLASS", intent="Indirizzo",
+                   iri="https://w3id.org/italia/onto/CLV/Address"))
+        frame = dict(oid="42", generation=7, digest="a"*64)
+        with patch.object(reader, "query") as query:
+            for rows, reason in (([], "PENDING"), ([["RUNNING"]], "PENDING"), ([["FAILED"]], "FAILED")):
+                query.return_value = rows
+                with self.assertRaisesRegex(mandate.Held, reason):
+                    reader.worker(pin, frame)
+            sql = query.call_args.args[0]
+            import re
+            binding = json.loads(bytes.fromhex(re.search(r"decode\('([a-f0-9]+)'", sql)[1]))
+            self.assertEqual(binding["identity"], "2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f")
+
     def test_worker_postgresql(self):
         """Opt-in, read-only on a separate PostgreSQL 17 with Semantic migrations."""
         import os
@@ -499,8 +504,9 @@ class Pipeline(unittest.TestCase):
         if not service:
             self.skipTest("PostgreSQL riservato alla prova dell’architetto")
         self.assertRegex(service, r"^[A-Za-z0-9_-]+$")
-        reader = queue.Queue(dict(proofWaitSeconds=1, proof=dict(subject="test", keyHash="a"*64,
-            fingerprint="b"*64, provider="ONTOPIA_MIRROR", uri="urn:test")), "")
+        reader = queue.Queue({}, "")
+        pin = dict(tenant="city", mirror="b"*64, search=dict(kind="CLASS", intent="Indirizzo",
+                   iri="https://w3id.org/italia/onto/CLV/Address"))
         def query(sql):
             proc = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
                 "-d", "service="+service+" sslmode=verify-full connect_timeout=5"],
@@ -514,21 +520,54 @@ class Pipeline(unittest.TestCase):
         reader.query = explain
         with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
             reader.catalogue({}, "", "")
-        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
-            reader.worker(100, expected="new")
-        # Use the same SQL predicate against synthetic tuples, including the exact boundary.
+        oid, = query("SELECT to_json(oid::text) FROM pg_database WHERE datname=current_database()")
+        frame = dict(oid=oid, generation=7, digest="a"*64)
+        with self.assertRaisesRegex(mandate.Held, "PENDING"):
+            reader.worker(pin, frame)
+        # 772 Java vector, no INSERT, no changes to the Semantic schema.
+        args = ["CLASS", "Indirizzo", ["it", "en"]]
+        policy = dict(frameDigest=frame["digest"], frameGeneration=7, admittedProviderIds=["ONTOPIA_MIRROR"],
+                      legacyProviderIds=[], requestFingerprint=dict(version=2, sha256=mandate.digest(args)),
+                      selfcheck=dict(tenant="city", attempt=1,
+                          digest="2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f"))
+        samples = {
+            "discovery_frame": "SELECT 'ACTIVE' state, false urgent, NULL deadline, repeat('a',64) configuration_digest, 7 generation",
+            "discovery_request": f"""SELECT 'r' request_id, 'ouf-discovery-selfcheck' created_by_subject,
+                'SUCCEEDED' state, 1 worker_generation, 'CLASS' requested_artifact_type, 'Indirizzo' intent,
+                ARRAY['it','en'] preferred_languages, '{json.dumps(policy)}'::jsonb provider_policy,
+                '{mandate.digest(args+[[]])}' request_fingerprint,
+                '4f8f195a370ff18988fd90323f62d83dfddced3e92b35e67ebf0646e021dc0de' idempotency_key_hash""",
+            "discovery_candidate": f"""SELECT 'r' request_id, 'ONTOPIA_MIRROR' provider_id,
+                'CLASS' artifact_type, '{pin["search"]["iri"]}' canonical_uri,
+                'rdf'::bytea content_bytes, encode(sha256('rdf'::bytea),'hex') content_hash""",
+            "audit_event": """SELECT 'r' event_id, 'DISCOVERY_COMPLETED' event_type, 'DISCOVERY_REQUEST' resource_type,
+                'r' resource_id, 'ouf-discovery-selfcheck' subject_ref"""}
         def sample(sql):
-            requests = """(SELECT id AS request_id, 'test' AS created_by_subject, repeat('a',64) AS idempotency_key_hash,
-                repeat('b',64) AS request_fingerprint, 'epoch'::timestamptz + us * interval '1 microsecond' AS created_at,
-                status AS state, 1 AS worker_generation FROM (VALUES ('old',99,'SUCCEEDED'),('equal',100,'SUCCEEDED'),
-                ('pending',101,'PENDING'),('new',101,'SUCCEEDED')) AS v(id,us,status))"""
-            candidates = """(SELECT id AS request_id, 'ONTOPIA_MIRROR' AS provider_id, 'urn:test' AS canonical_uri,
-                'x'::bytea AS content_bytes FROM unnest(array['old','equal','pending','new']) AS t(id))"""
-            return query(sql.replace("ouf_sem.discovery_request", requests).replace("ouf_sem.discovery_candidate", candidates))
+            for name, body in samples.items():
+                sql = sql.replace("ouf_sem."+name, "("+body+")")
+            return query(sql)
         reader.query = sample
-        self.assertEqual(reader.worker(100, expected="new")["requestId"], "new")
-        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
-            reader.worker(101, expected="new")
+        self.assertEqual(len(reader.worker(pin, frame)), 64)
+        request = samples["discovery_request"]
+        newer = request.replace("'SUCCEEDED'", "'RUNNING'").replace('"attempt": 1', '"attempt": 2')
+        with patch.dict(samples, discovery_request=request+" UNION ALL "+newer), self.assertRaisesRegex(mandate.Held, "PENDING"):
+            reader.worker(pin, frame)
+        for table, old, new, cause in (
+                ("request", "4f8f195a", "ffffffff", "REQUEST_DRIFT"),
+                ("request", "'it','en'", "'en','it'", "REQUEST_DRIFT"),
+                ("request", "'SUCCEEDED'", "'FAILED'", "REQUEST_FAILED"),
+                ("request", "1 worker", "0 worker", "WORKER_INVALID"),
+                ("candidate", "ONTOPIA_MIRROR", "other", "RDF"),
+                ("candidate", "CLASS", "PROPERTY", "RDF"),
+                ("candidate", "Address", "Other", "RDF"),
+                ("candidate", "'rdf'::bytea content", "'bad'::bytea content", "RDF"),
+                ("candidate", "'rdf'", "''", "RDF"),
+                ("frame", "7 generation", "8 generation", "PENDING"),
+                ("audit_event", "'r' resource_id", "'other' resource_id", "AUDIT")):
+            key = table if table == "audit_event" else "discovery_"+table
+            with self.subTest(old=old), patch.dict(samples, {key:samples[key].replace(old, new)}):
+                with self.assertRaisesRegex(mandate.Held, cause):
+                    reader.worker(pin, frame)
 
     def test_mandate(self):
         req = dict(operation="d213-databases", run="18", attempt="1", commit="a"*40, phase="plan")

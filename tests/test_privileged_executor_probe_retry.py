@@ -126,7 +126,6 @@ class ProbeRetry(unittest.TestCase):
                                  ("stop", stop, stop_result)):
             put(self.origin / ("book-" + op), {"operation": op, "version": 74, "mode": "apply",
                        "returncode": 1, "approved": book["planSha256"], "result": result})
-        put(self.origin / "proof-since", 1733317200)
 
     def test_retry_probe_holds_after_unrecorded_stop_retry(self):
         claim = store.read(self.origin / "failure-stop.claim")
