@@ -51,7 +51,7 @@ def install_receipt(batch, state, module):
     return result
 
 
-def semantic_receipt(batch, state):
+def semantic_receipt(batch, state, window_run=None):
     path = state / "completed-forward"
     if not path.is_file() or any((state / key).exists() for key in ("forward", "forward-stage", "return", "return-stage")):
         return None
@@ -70,6 +70,15 @@ def semantic_receipt(batch, state):
         return None
     require(digest(plan) == origin["plan"] and plan["semanticGeneration"]["destination"]["bootstrapReceiptSha256"]
             == digest(batch["receipts"]["semantic"]), "Banca R3 discordante")
+    if window_run:
+        parent = run_path(state, window_run)
+        request = load(run / "sign.review")["request"]
+        migration = load(run / "migrate.complete")["migration"]
+        require(origin["run"] == run.name == load(parent / "semantic.run")["run"]
+                and load(run / "approvals") == ["sign"] and request["windowRun"] == window_run
+                and request["phase"] == "sign" and request["digest"] == load(run / "stage")["issue"]["planSha256"]
+                and matches(SHA, migration) and load(run / "migrate.review")["request"] ==
+                dict(request, phase="migrate", digest=migration), "Discendenza Semantic discordante")
     return run
 
 
@@ -119,15 +128,17 @@ def window(batch, state, *, returning=False, routes=None):
     add("PostgreSQL separato", "DBA", db, 1, instance, dict(until=os.environ.get("END", "$END")))
     add("Cinque bootstrap", "DBA", db, 0, created)
     add("Rigenerare le schede e installare A2", "gestore", "tools.site_profile.d213 --database-state", 0, ready)
-    sem = semantic_receipt(batch, state) if ready else None
+    sem = semantic_receipt(batch, state, window_run) if ready else None
     for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
         if module == "mcp" and "ontopia" in batch:
             add("Leggere il catalogo vivo, rigenerare e reinstallare A2", "gestore",
                 "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] == "ACKED")
         if module == "semantic":
             semantic = "semantic-a2-cutover.yml"
-            add("Semantic R3, migrazione e firma", "custode R3", semantic, 3, sem is not None,
-                dict(release="next", direction="forward", queue="empty"))
+            add("Semantic R3, migrazione e firma", "custode R3", semantic, 1, sem is not None,
+                dict(release="next", direction="forward", queue="empty", window_run=window_run or "$WINDOW_RUN"))
+            if window_run and not sem and (state / window_run / "semantic.run").is_file():
+                steps[-1]["run"] = run_path(state, load(state / window_run / "semantic.run")["run"]).name
             if sem:
                 back("Ritorno Semantic R3", "custode R3", semantic, dict(release="next", direction="return", queue="empty"))
         else:
@@ -201,8 +212,10 @@ def window(batch, state, *, returning=False, routes=None):
         upcoming["run"] = resume
     if "run" in upcoming:
         upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
-    return dict(steps=steps, next=upcoming, a2Approvals=sum(row["approvals"] for row in steps),
-                transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=1, githubApprovals=1 + sum(row["approvals"] for row in steps),
+    votes = sum(row["approvals"] for row in steps)
+    absorbed = ("transport", "semantic.apply", "semantic.migrate")
+    return dict(steps=steps, next=upcoming, a2Approvals=votes, previousApprovals=votes + len(absorbed),
+                transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=0, githubApprovals=votes,
                 openingAuthorized=False)
 
 

@@ -62,7 +62,9 @@ jobs:
                   facts = ["Creare PostgreSQL separato e cinque banche vuote. Conservare i vecchi dati.",
                            "Installare Onboarding, poi dopo Gateway privato e Semantic installare UDP, Ingestion e MCP.",
                            "Sono inclusi immagini, configurazioni e migrazioni della distinta " + result["batchSha256"],
-                           "Trasporto, Gateway e Semantic hanno conferme separate. Rifiuta se qualcosa cambia.",
+                           "Impronta del trasporto " + result["transportSha256"],
+                           "Verificare deposito, artefatti e provenienza. Solo andata Semantic a coda vuota sulla nuova banca.",
+                           "Preparazione e verifica SQL incluse. Firma R3 e Gateway separati. Rifiuta se qualcosa cambia.",
                            "Revisione " + req["commit"] + " - Scadenza UTC " + result["until"]]
                   runpy.run_path(".github/scripts/release_review.py")["approval"](out, "apply", result["digest"], facts)
               else:

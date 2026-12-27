@@ -183,12 +183,17 @@ def uninstalled_services(root):
     return missing
 
 
-def semantic_parent(root, cfg, head):
+def private_gateway(root, cfg, head):
     need(head and head["status"] == "APPLIED", "GATEWAY_AVVIO_REQUIRED")
     parent = read(root / head["run"] / "gateway.snapshot")
     need(parent.get("projectionSha256") == cfg["d213Gateway"]["sha256"] and parent.get("stage") == "AVVIO" and "opening" not in parent
          and GatewayRelease.return_stamp(parent) == head["digest"]
          and read(root / head["run"] / "gateway.apply.result") == head, "GATEWAY_AVVIO_REQUIRED")
+    return parent
+
+
+def semantic_parent(root, cfg, head):
+    private_gateway(root, cfg, head)
     tip = read(root / "completed-forward")
     need(not tip.get("restored") and not any((root / k).exists() for k in
          ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_NOT_ACTIVE")
@@ -572,6 +577,9 @@ class GatewayRelease:
                             deferredUpstreams=sorted(deferred) if phase == "plan" else prepared["deferredUpstreams"])
                 if "opening" in req:
                     plan["opening"] = self.proof(prior)
+                elif (self.root / "d213-active").is_file() and read(self.root / "d213-active"):
+                    from d213 import gateway_onboarding
+                    plan["onboarding"] = gateway_onboarding(self.root, self.cfg)
             obsolete = [entry["id"] for entry in verified.get("retired", []) if entry["supersededBy"] is None]
             if obsolete:
                 plan["obsolete"] = obsolete

@@ -109,7 +109,7 @@ class Pipeline(unittest.TestCase):
             if number < 18:
                 self.assertFalse(any("ontopia_check" in c for c in commands))
             if number == 3:
-                self.assertIn("transport", dispatch(flow["transportWorkflow"], {}))
+                self.assertIn("deposit", dispatch(flow["transportWorkflow"], dict(site_sha256="b"*64)))
             elif number == 4:
                 self.assertIn("iam-additions.json", commands[0])
                 self.assertIn("iamAfterAccess", commands[1])
@@ -166,6 +166,12 @@ class Pipeline(unittest.TestCase):
                 archive = dict(pointers=dict(forward=dict(run="71", plan=contract.digest(plan))),
                                result=contract.digest(result))
                 tip = dict(run="71", archive=contract.digest(archive))
+                save(state/"17/semantic.run", dict(run="71", gateway=head))
+                save(stage/"approvals", ["sign"])
+                save(stage/"sign.review", dict(request=dict(windowRun="17", phase="sign", digest="b"*64)))
+                save(stage/"migrate.complete", dict(migration="c"*64))
+                save(stage/"migrate.review", dict(request=dict(windowRun="17", phase="migrate", digest="c"*64)))
+                save(stage/"stage", dict(issue=dict(planSha256="b"*64)))
                 save(stage/"plan", plan)
                 save(stage/"result", result)
                 save(stage/"closed-forward", archive)
@@ -196,10 +202,16 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("Internet", row["change"])
             elif number == 20:
                 self.assertIn("--proof", commands[0])
-        self.assertEqual(len(reviews), 7)
+        self.assertEqual(len(reviews), 4)
+        self.assertEqual(reviews.count("review_sign"), 1)
+        self.assertNotIn("review_migrate", reviews)
         self.assertEqual(window.window(batch, state)["githubApprovals"], len(reviews))
         self.assertIn("review_apply", dispatch("module-install.yml", dict(module="udp")))
-        self.assertEqual(len(reviews), 8)
+        self.assertEqual(len(reviews), 5)
+        self.assertIn("review", dispatch(flow["transportWorkflow"], dict(source_run="1", source_artifact="2")))
+        for direction in ("forward", "return"):
+            jobs = dispatch("semantic-a2-cutover.yml", dict(direction=direction, queue="empty", release="next"))
+            self.assertTrue({"review_apply", "review_migrate", "review_sign"} <= set(jobs))
 
     def test_catalogue_cannot_wait_for_mcp_permissions(self):
         from test_site_authorization import Authorization
@@ -223,7 +235,7 @@ class Pipeline(unittest.TestCase):
         state.mkdir()
         plan = operations.plan(batch, state)
         self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
-        self.assertEqual(plan["github"], dict(before=12, after=7))
+        self.assertEqual(plan["github"], dict(before=7, after=4))
         for row in plan["steps"]:
             for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
                 self.assertTrue(row[key])
@@ -402,6 +414,9 @@ class Pipeline(unittest.TestCase):
             origin=save(root/"origin.json", site["origin"]), approved=contract.digest(batch),
             deadlines=save(root/"dates.json", report), expires=save(root/"expires.json", artifacts),
             until="2026-12-28T00:00:00Z", margin=3600, space=[(root,1)], a2_sha=operations.ontopia.file_hash(a2))
+        # The offline fixture stores ZIPs in its temporary source directory.
+        self.enterContext(patch.object(operations, "Path", side_effect=lambda value:
+            root if value == batch["transport"]["inbox"] else Path(value)))
         args.site_sha = operations.ontopia.file_hash(args.site)
         self.enterContext(patch.object(operations.ontopia, "snapshot"))
         self.enterContext(patch.object(operations.time, "time", return_value=expiry.instant(report["checkedAt"])))
@@ -410,6 +425,9 @@ class Pipeline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "access.codeRoot"):
             operations.preflight(args, batch)
         with patch.object(operations, "check_code_root") as check:
+            with patch.object(args, "inbox", folder), self.assertRaisesRegex(ValueError, "Trasporto"):
+                operations.preflight(args, batch)
+            check.reset_mock()
             preflight = operations.preflight(args, batch)
             self.assertEqual(preflight["status"], "VERIFIED")
             check.assert_called_once_with(site["access"]["codeRoot"])
@@ -417,7 +435,7 @@ class Pipeline(unittest.TestCase):
                        operations.receipt(batch, root, folder=folder),
                        operations.receipt(batch, root, folder=folder, lab=root)):
             self.assertEqual(result["thsPermissions"], 1)
-            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 11)
+            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 8)
             self.assertNotIn("logout", str(result.get("blockers")))
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
@@ -459,7 +477,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
         self.assertNotIn("worker_proof", window.window(final, state)["steps"][5]["inputs"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
-        self.assertEqual(window.window(draft, state)["githubApprovals"], 7)
+        self.assertEqual(window.window(draft, state)["githubApprovals"], 4)
         (f.root / "site.json").write_text(json.dumps(site))
         self.assertEqual(d213.main([str(f.root / "site.json"), str(f.root / "out"), "--database-state", str(state)]), 0)
         self.assertEqual(json.loads((f.root / "out/d213.json").read_bytes()), final)
@@ -619,6 +637,8 @@ class Pipeline(unittest.TestCase):
         self.enterContext(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
         state, cfg = github.state, github.cfg
         draft, final = f.build(), f.complete()
+        draft["access"] = dict(files={"gateway.json": "d"*64})
+        cfg["queue"] = dict(subjectTenants={"test": "test"})
         source = f.root / "batch"
         source.write_bytes(mandate.canonical(draft))
         cfg["d213"] = dict(path=str(source), sha256=mandate.digest(draft))
@@ -640,6 +660,8 @@ class Pipeline(unittest.TestCase):
             review = github.invoke(req)
             stamp = executor.execute(cfg, state, req, review)["digest"]
         self.assertEqual(store.read(state/"123/approvals"), ["apply"])
+        with patch.dict(draft["transport"], inbox="/other"), self.assertRaisesRegex(mandate.Held, "TRANSPORT"):
+            executor.verify_transport(draft)
         parent = dict(github.run, conclusion="success", actor=dict(id=7), updated_at="2026-01-01T10:00:00Z")
         del cfg["d213"]
         cfg["modules"] = copy.deepcopy(final["modules"])
@@ -694,9 +716,121 @@ class Pipeline(unittest.TestCase):
         store.save(state/"124/apply.result", dict(status="READY"))
         with self.assertRaisesRegex(mandate.Held, "WINDOW_ALREADY_USED"):
             invoke(req)
+        self.semantic_chain(f, github, final, parent)
         store.save(state/"d213-active", None, replace=True)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
             invoke(req)
+
+    def semantic_chain(self, f, github, final, parent):
+        import copy
+        import d213 as executor
+        import pipeline
+        from gateway_operation import GatewayRelease
+        from test_privileged_executor import store
+        from unittest.mock import Mock
+        state, cfg = github.state, github.cfg
+        r3 = final["inventories"]["semantic"]["artifact"]["r3"]
+        for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
+            cfg[key] = r3[key]
+        cfg["queue"] = dict(r3["queue"], subjectTenants=cfg["queue"]["subjectTenants"])
+        site = f.root / "site"
+        site.write_bytes(mandate.canonical(r3["site"]))
+        cfg["semanticT2Base"] = dict(releases={"51": dict(site=dict(path=str(site), sha256=mandate.digest(r3["site"])))})
+        cfg["d213Gateway"] = dict(sha256="d"*64)
+        req = dict(run="126", windowRun="123", attempt="1", direction="forward", queue="empty",
+                   release="next", commit=cfg["commit"], phase="plan")
+        req["digest"] = mandate.intent(req)
+        def authorize(approvals=(), attempt=1):
+            run = dict(github.run, path=mandate.WORKFLOW, id=126, actor=dict(id=7),
+                       created_at="2026-01-01T11:00:00Z", run_attempt=attempt)
+            job = dict(status="in_progress", runner_name="vps", name=req["phase"]+" "+req["digest"])
+            get = Mock(side_effect=[run, dict(jobs=[job]), dict(protected=True, commit=dict(sha=cfg["commit"])),
+                                    github.env, parent, approvals])
+            return mandate.authorize(req, cfg, get, state)
+        stamp = mandate.digest(store.read(state/"124/plan")["plan"])
+        journal = f.root/stamp
+        journal.mkdir()
+        self.enterContext(patch.object(executor, "Path", return_value=f.root))
+        ready = dict(status="READY", planSha256=stamp)
+        store.save(state/"124/apply.result", ready, replace=True)
+        store.save(journal/"receipt.json", ready)
+        store.save(state/"module-onboarding.installed", dict(run="124", phase="apply", planSha256=stamp))
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
+            authorize()
+        snapshot = dict(projectionSha256="d"*64, stage="AVVIO", onboarding=executor.gateway_onboarding(state, cfg))
+        head = dict(status="APPLIED", run="125", digest=GatewayRelease.return_stamp(snapshot))
+        (state/"125").mkdir()
+        for path, obj in (("gateway-head", head), ("125/gateway.snapshot", snapshot),
+                          ("125/gateway.apply.result", head), ("125/approvals", ["apply"])):
+            store.save(state/path, obj)
+        with patch.dict(cfg["queue"], database="other"), self.assertRaisesRegex(mandate.Held, "WINDOW_SEMANTIC"):
+            authorize()
+        with patch.dict(parent, actor=dict(id=8)), self.assertRaisesRegex(mandate.Held, "WINDOW_RUN"):
+            authorize()
+        plan = copy.deepcopy(fixtures.return_proof(final, f.root)["semantic"]["plan"])
+        plan.update(queue=[], head=51, request=dict(Env=[]), intent=mandate.intent(req), profileSha256=mandate.digest(cfg))
+        stage = dict(parent=mandate.digest(plan), issue=dict(planSha256="f"*64), cid="1"*64,
+                     generationReview=pipeline.database.full_inventory(final["inventories"]["semantic"]["history"]),
+                     profile=dict(image=plan["successorImage"]["ci"]["imageId"]))
+        cut = object.__new__(pipeline.Cutover)
+        cut.root, cut.cfg, cut.path, cut.req = state, cfg, state/"126", req
+        cut.window_guard, cut.forward, cut.next_release = None, True, True
+        cut.initial = Mock(return_value=plan)
+        cut.bind_return = cut.verify_migration_recovery = cut.migration_guard = Mock()
+        cut.prepare_stage = Mock(return_value=stage)
+        cut.queue = Mock()
+        cut.queue.snapshot.return_value = []
+        with patch.object(cut, "initial", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            cut.execute(authorize())
+        planned = cut.execute(authorize(attempt=2))
+        self.assertEqual(cut.execute(authorize(attempt=3)), planned)
+        cut.initial.assert_called_once()
+        req.update(phase="apply", digest=planned["digest"])
+        for obj, change in ((plan, dict(queue=[1])), (plan["successorImage"], dict(migrations=[])),
+                            (plan["successorImage"]["ci"], dict(imageId="wrong")),
+                            (plan["semanticGeneration"]["destination"], dict(databaseOid="99"))):
+            with patch.dict(obj, **change), self.assertRaisesRegex(mandate.Held, "WINDOW_SEMANTIC"):
+                executor.semantic_plan(plan, final, final["receipts"]["semantic"], r3["site"])
+        with patch.object(cut, "prepare_stage", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            cut.execute(authorize())
+        prepared = cut.execute(authorize(attempt=2))
+        self.assertEqual(cut.execute(authorize(attempt=3)), prepared)
+        cut.prepare_stage.assert_called_once()
+        req.update(phase="migrate", digest=prepared["digest"])
+        store.save(cut.path/"stage", dict(stage, generationReview={}), replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_SQL"):
+            authorize()
+        store.save(cut.path/"stage", stage, replace=True)
+        with patch.object(pipeline, "gated_drain_proof", return_value=dict(generationReview=stage["generationReview"])):
+            with patch.object(cut.queue, "snapshot", return_value=[1]), self.assertRaisesRegex(mandate.Held, "QUEUE"):
+                pipeline.verify_window_migration(cut, plan, stage)
+            with patch.object(cut, "migration_guard", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                cut.execute(authorize())
+            migrated = cut.execute(authorize(attempt=2))
+            self.assertEqual(cut.execute(authorize(attempt=3)), migrated)
+            req.update(phase="sign", digest=migrated["digest"])
+        self.assertEqual(store.read(cut.path/"approvals"), [])
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN"):
+            executor.derive(cfg, state, req, {}, None)
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN"):
+            authorize()
+        self.assertEqual(store.read(cut.path/"approvals"), [])
+        with patch.dict(req, digest="1"*64), self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
+            authorize(github.reviews)
+        authorize(github.reviews)
+        self.assertEqual(store.read(cut.path/"approvals"), ["sign"])
+        with self.assertRaises(mandate.Held):
+            authorize(github.reviews)
+        cut.finish = Mock(side_effect=KeyboardInterrupt)
+        cut.close_forward = Mock()
+        with self.assertRaises(KeyboardInterrupt):
+            cut.execute(authorize(github.reviews, attempt=2))
+        cut.finish.side_effect = None
+        cut.finish.return_value = dict(readiness="UP", worker="on", ingress="VERIFIED")
+        signed = cut.execute(authorize(github.reviews, attempt=3))
+        self.assertEqual(cut.execute(authorize(github.reviews, attempt=4)), signed)
+        cut.close_forward.assert_called_once()
+        self.assertEqual(store.read(cut.path/"approvals"), ["sign"])
 
     def test_window_profile_derivation(self):
         import d213 as executor
@@ -753,13 +887,39 @@ class Pipeline(unittest.TestCase):
         req["digest"] = mandate.intent(req)
         mandate.validate(req, dict(commit=req["commit"], d213={"path": "/x", "sha256": "a"*64}))
 
+    def test_semantic_window_scope(self):
+        cfg = dict(commit="a"*40, modules=dict(semantic=dict(generation=dict(mode="new"))))
+        req = dict(run="124", attempt="1", commit=cfg["commit"], direction="forward", release="next",
+                   queue="empty", windowRun="123", phase="plan")
+        mandate.validate(dict(req, digest=mandate.intent(req)), cfg)
+        for change in (dict(queue="inventory"), dict(direction="return"), dict(direction="compensate"),
+                       dict(release="a2"), dict(windowRun="124"), dict(commit="b"*40)):
+            other = dict(req, **change)
+            with self.assertRaises(mandate.Held):
+                mandate.validate(dict(other, digest=mandate.intent(other)), cfg)
+
+    def test_transport_collision(self):
+        import hashlib
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src = root / "source"
+        src.write_bytes(b"expected")
+        pin = hashlib.sha256(src.read_bytes()).hexdigest()
+        with self.assertRaises(contract.Held):
+            transport.publish_zip(src, root, "a"*64)
+        final = root / (pin + ".zip")
+        final.write_bytes(b"other")
+        with self.assertRaises(contract.Held):
+            transport.publish_zip(src, root, pin)
+        self.assertEqual(final.read_bytes(), b"other")
+
     def test_transport(self):
         f = fixtures.Generation()
         self.addCleanup(f.doCleanups)
         f.setUp()
         row = f.site["modules"]["mcp"]
         ci = row["ci"]
-        inbox = f.root / "transport"
+        inbox = f.root / "inbox"
+        f.site["root"] = str(f.root)
         inbox.mkdir()
         def api(path, out=None):
             if out is None:
@@ -773,6 +933,9 @@ class Pipeline(unittest.TestCase):
                 return dict(ci, zipSha256=row["evidenceSha256"], artifactId=10)
             return ci
         with patch.object(transport, "transport", side_effect=lambda spec, run, artifact, folder: spec["ci"]) as grouped:
+            with self.assertRaisesRegex(contract.Held, "INBOX"):
+                transport.site_transport(f.site, f.root)
+            grouped.assert_not_called()
             self.assertEqual(set(transport.site_transport(f.site, inbox)), set(d213.MODULES))
             self.assertEqual(grouped.call_count, 5)
             self.assertEqual(grouped.call_args.args[0]["evidenceSha256"], row["evidenceSha256"])

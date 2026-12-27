@@ -348,6 +348,11 @@ class SeparatePostgres(unittest.TestCase):
         pair = generation.plan_binding(p, rt, previous, request, {})
         plan = {"generation": pair}
         generation.verify_empty(p, rt, previous, plan, candidate)
+        self.assertEqual(pair["destination"]["bootstrapReceiptSha256"], digest(result))
+        for change in (dict(databaseOid="0"), dict(bootstrapReceiptSha256="0"*64)):
+            wrong = dict(pair, destination=dict(pair["destination"], **change))
+            with self.assertRaisesRegex(Held, "DESTINATION_CHANGED"):
+                generation.verify_empty(p, rt, previous, {"generation": wrong}, candidate)
         # At the gate this empty database is correct. The very same observation
         # after a claimed successful startup must be terminal, never a retry.
         with self.assertRaisesRegex(Held, "^FLYWAY_HISTORY_UNPROVEN$"):
@@ -384,6 +389,10 @@ public class Start {
                    "start", "jdbc:postgresql://" + target + "/fresh_sem?sslmode=verify-full&sslrootcert=/fixture/ca.crt",
                    data=(password + "\n").encode())
             generation.verify_ready(p, rt, previous, candidate, plan, proof)
+            with self.assertRaises(Held):
+                generation.verify_empty(p, rt, previous, plan, candidate)
+            with self.assertRaises(Held):
+                generation.verify_ready(p, rt, previous, candidate, plan, dict(proof, historySha256="0"*64))
             frame = semantic.active_frame(queue, pair["destination"]["databaseOid"])
             self.assertEqual((frame["generation"], frame["digest"], queue.snapshot()), (0, "a"*64, []))
             generation.verify_origin(p, rt, previous, plan)

@@ -575,9 +575,16 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
         if permissions:
             extra["authorizationSha256"] = digest(site["authorization"])
-    return dict(**extra, strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
+    return dict(**extra, transport=transport_inputs(site), strategy="D-213", status=status, origin=old, instance=pg, instancePlan=plan,
                 instanceReceipt=observed, receipts=receipts, databases=databases, modules=profiles,
                 inventories=inventories)
+
+
+def transport_inputs(site):
+    return dict(inbox=site["root"] + "/inbox", modules={
+        name: dict(ci=row["ci"], destination=row["container"],
+                   **({"evidenceSha256": row["evidenceSha256"]} if name == "mcp" else {}))
+        for name, row in site["modules"].items()})
 
 
 def database_result(state, draft):

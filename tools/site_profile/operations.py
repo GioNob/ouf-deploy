@@ -103,10 +103,10 @@ def plan(batch, state, routes=None, folder=None):
     add("responsabile", "Controllare la distinta e la revisione A2 prima del voto al passo 6", [CLI+"plan "+BASE+' --routes "$ROUTES"'],
         "Revisione protetta e piano verificati", "Revisione e digest", "Sospendere il rilascio", again)
     add("custode", "Consegnare ZIP, SQL, profili e mirror",
-        ["gh workflow run "+flow["transportWorkflow"],
+        ["gh workflow run "+flow["transportWorkflow"]+' -f site_sha256="${SITE_SHA:?}"',
          'python3 -B -m tools.site_profile.ontopia "$SNAPSHOT" --stage "$SITE" "$POLICY"', CHECK],
         "Manifest, SQL e mirror verificati", "Pin inbox e manifest", "Conservare il deposito isolato",
-        "Riconfrontare il deposito, mai sovrascrivere un pin.", "GitHub, profilo trasporto e inbox")
+        "Riconfrontare il deposito, mai sovrascrivere un pin.")
     iam_pins = [delta["approvalSha256"] for delta in (iam, auth and auth["iamAfterAccess"])
                 if delta and delta["additions"]]
     timers = sorted(k for k in files if re.fullmatch(r"ouf-[a-z0-9-]+-tokens-[a-z0-9-]+\.timer", k))
@@ -123,7 +123,7 @@ def plan(batch, state, routes=None, folder=None):
     add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0])],
         "READY, CID e sistema distinti", "apply.result", "Conservare istanza e volume isolati", retry,
         "GitHub, distinta per PostgreSQL separato, cinque banche vuote e installazioni di Onboarding, UDP, "
-        "Ingestion e MCP. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
+        "Ingestion e MCP, deposito e preparazione Semantic con verifica SQL a coda vuota. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
         "Istanza "+digest(batch["instancePlan"]))
     add("DBA", "Creare cinque banche vuote", [status, BUILD],
         "Cinque CREATED dello stesso run, rigenerare e installare A2", "bootstrap.result",
@@ -149,7 +149,7 @@ def plan(batch, state, routes=None, folder=None):
         "V55, frame, lease, sonda C e ingress verificati", "closed-forward e result",
         "Dopo firma usare direction=return con coppia successiva. "+isolate,
         "Verificare fase e claim. Difetto se occorre compensazione umana dopo guasto transitorio.",
-        "GitHub, piani apply, migrate e firma R3. Verifica automatica al 18")
+        "GitHub, sola firma e avvio R3 dopo verifica SQL. Verifica automatica al 18")
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
         [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
         "Due apply.result", isolate, retry)
@@ -185,7 +185,8 @@ def plan(batch, state, routes=None, folder=None):
         "Verbale sul digest del consuntivo")
     count = flow["githubApprovals"]
     # One initial publication, one CSV confirmation and one Internet decision.
-    known = count + auth["confirmations"] + 3 + len(iam_pins) if auth and iam else None
+    decisions = ("publish", "csv", "internet")
+    known = count + auth["confirmations"] + len(decisions) + len(iam_pins) if auth and iam else None
     blockers = []
     if "access" in batch:
         blockers.append("Verificare accesso riservato in AVVIO e isolamento degli ingressi")
@@ -203,7 +204,7 @@ def plan(batch, state, routes=None, folder=None):
     for row in rows:
         if row["number"] in (2,4,8,9,12,15,18,19,20):
             row["interactive"] = True
-    return dict(batchSha256=digest(batch), github=dict(before=12, after=count),
+    return dict(batchSha256=digest(batch), transportSha256=digest(batch["transport"]), github=dict(before=flow["previousApprovals"], after=count),
                 blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
                 iamApprovals=len(iam_pins) if iam and auth else None,
                 technicalMinimum=known,
@@ -277,6 +278,9 @@ def preflight(args, batch):
     check_sizes(site)
     check_code_root(site["access"]["codeRoot"])
     root = args.site.parent
+    require(batch["transport"] == d213.transport_inputs(site)
+            and args.inbox.resolve(strict=True) == args.inbox == Path(batch["transport"]["inbox"]),
+            "Trasporto discordante")
     d213.inputs(site, root, args.inbox, calculate_frame=True)
     require(load(args.origin) == batch["origin"] == site["origin"] and digest(site["access"]) == batch["access"]["inputSha256"]
             and digest(site["authorization"]) == batch["authorizationSha256"], "Sito discordante")
@@ -323,7 +327,7 @@ def preflight(args, batch):
         require(expiry.instant(grant["validFrom"]) <= now and expiry.instant(grant["validUntil"]) > end+args.margin,
                 "Validità permessi insufficiente")
     capacity(args.space)
-    return dict(status="VERIFIED", batchSha256=args.approved, originSha256=digest(batch["origin"]),
+    return dict(status="VERIFIED", transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),
                 openingAuthorized=False, **counts(plan(batch, args.state, folder=args.batch)))
 
 
@@ -415,6 +419,9 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
             sem = window.semantic_receipt(batch, state)
             if sem:
                 job_times(rows, jobs, sem.name, 13)
+                if runs:
+                    mark(13, "MIGRATION_VERIFIED", load(sem/"migrate.complete"))
+                    mark(13, "SIGNED", load(sem/"sign.review")["request"]["digest"])
                 mark(13, "C_PROBE_PASSED", load(sem/"result"))
             if flow["steps"][4]["done"]:
                 gateway = load(state/"gateway-head")
@@ -458,7 +465,8 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
     if proof is not None:
         release.separate_return(batch, review, proof)
         mark(20, "RETURN_VERIFIED_ONLY", review)
-    result = dict(batchSha256=digest(batch), originSha256=digest(batch["origin"]), versions=versions,
+    result = dict(batchSha256=digest(batch), transportSha256=schedule["transportSha256"],
+                  originSha256=digest(batch["origin"]), versions=versions,
                   steps=rows, returnAvailable=proof is not None, returnProofSha256=digest(proof) if proof else None,
                   simulation=lab is not None, openingAuthorized=False, **counts(schedule))
     return dict(result, receiptSha256=digest(result))

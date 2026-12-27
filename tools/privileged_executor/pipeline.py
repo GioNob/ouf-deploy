@@ -59,6 +59,10 @@ class Cutover:
         self.name = cfg["originalProfile"]["containerName"]
 
     def check_window(self):
+        if "windowRun" in self.req:
+            from d213 import active
+            parent = self.root / self.req["windowRun"]
+            active(self.root, parent, read(parent / "plan"))
         try:
             need(self.window is not None, "R3_WINDOW_UNPROVEN")
             return check_r3_window(self.window)
@@ -875,6 +879,8 @@ class Cutover:
                     generation_site(site, separate, need)
                     database.generation_receipt(separate, site, old)
                 admission = {"row_archive": baseline["rowModel"]["archiveSha256"]} if model is not None else {}
+                if "windowRun" in self.req:
+                    permit(self.queue.snapshot(), "empty", [])
                 image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get, **admission)
                 if model is not None:
                     need(image["ci"] == spec["ci"] and image["archiveSha256"] == admission["row_archive"]
@@ -1055,10 +1061,12 @@ class Cutover:
     def automatic_return(self, review):
         # A compensation belongs to this review. Never consume a second approval or
         # reuse the candidate's effect slots to run the retained application.
+        need("windowRun" not in self.req or self.req["phase"] == "sign", "RETURN_REVIEW_REQUIRED")
         parent = self.record(self.req["phase"] + ".review")
         need(self.forward and self.next_release and self.req["queue"] == "empty"
              and parent == {"request": self.req, "review": review}, "SEMANTIC_RETRY_DRIFT")
         req = dict(self.req, direction="return", run=self.req["run"] + "-return")
+        req.pop("windowRun", None)
         if not (self.path / "automatic-return").exists():
             save(self.path / "automatic-return", digest(parent))
         need(self.record("automatic-return") == digest(parent), "RETURN_STAGE_DRIFT")
@@ -1148,7 +1156,14 @@ class Cutover:
         rows = self.queue.snapshot()
         verify_before_drain(self, plan, rows)
         replace = plan["prior"] is not None
-        if replace:
+        if ("windowRun" in self.req and (self.root / direction).is_file()
+                and self.pointer(direction) == {"run": self.req["run"], "plan": digest(plan)}):
+            # A crash can split publication of the two pointers before the stop claim.
+            need(not (self.path / "stop.claim").exists()
+                 and (not (self.root / (direction + "-stage")).exists()
+                      or self.owner(direction + "-stage") in (self.req["run"], plan["prior"])), "STOP_CLAIM_DRIFT")
+            replace = True
+        elif replace:
             need(self.owner(direction) == plan["prior"] and (stop_no_effect(self.root / plan["prior"])
                  or self.stop_unattempted(plan["prior"])),
                  "STOP_CLAIM_DRIFT")
@@ -1290,6 +1305,8 @@ class Cutover:
             if self.next_release and self.forward:
                 self.bind_return(version + 2)
             # The existing issuer revalidates its frozen input bundle, mandate and head under lock.
+            if "windowRun" in self.req:
+                verify_window_migration(self, plan, stage)
             stamp = stage["issue"]["planSha256"]
             signed = self.log.effect("issue", {"plan": stamp, "parent": digest(stage)},
                                      lambda: self.books.call("issue", seq, stamp))
@@ -1573,7 +1590,15 @@ class Cutover:
         self.resuming = separate and retry.is_file()
         claim = {"request": self.req, "review": review}
         pending = {"status": "RETRY", "digest": self.req["digest"], "review": review}
-        if self.resuming:
+        window = "windowRun" in self.req
+        if window:
+            need(self.resuming and self.record(phase + ".review") == claim, "WINDOW_REVIEW_REQUIRED")
+            saved = read(retry)
+            if saved["status"] == "COMPLETE":
+                need(saved == dict(pending, status="COMPLETE", result=saved["result"]), "SEMANTIC_RETRY_DRIFT")
+                return saved["result"]
+            need(saved == dict(pending, status="RUNNING", attempt=saved["attempt"]), "SEMANTIC_RETRY_DRIFT")
+        elif self.resuming:
             from module_operation import same_review
             need(read(retry) == pending and same_review(self.path, phase, claim), "SEMANTIC_RETRY_DRIFT")
         try:
@@ -1585,7 +1610,7 @@ class Cutover:
                     raise
                 result = self.automatic_return(review)
             if self.resuming:
-                save(retry, dict(pending, status="COMPLETE"), replace=True)
+                save(retry, dict(pending, status="COMPLETE", **({"result": result} if window else {})), replace=True)
             return result
         except (Held, db_generation.op.Held, OSError, subprocess.SubprocessError) as error:
             if separate and transient_generation(error):
@@ -1619,13 +1644,22 @@ class Cutover:
         if self.req["direction"] in ("compensate", PROBE_RETRY):
             return retry_probe(self, review, accept) if self.req["direction"] == PROBE_RETRY else compensate(self, review)
         elif phase == "plan":
-            plan = self.prepare_cutover_plan(accept)
+            if "windowRun" in self.req and (self.path / "plan").is_file():
+                plan = self.record("plan")
+                need(plan["intent"] == intent(self.req) and plan["profileSha256"] == digest(self.cfg),
+                     "PARENT_MANDATE_DRIFT")
+            else:
+                plan = self.prepare_cutover_plan(accept)
             if "resume" in plan or not self.forward:
                 recovery = self.migration_recovery()
                 if recovery is not None:
                     self.check_window()
                     plan["migrationRecovery"] = recovery
-            save(self.path / "plan", plan)
+            if "windowRun" in self.req:
+                need("semanticGeneration" in plan and plan["queue"] == [] and "resume" not in plan,
+                     "WINDOW_SEMANTIC_DRIFT")
+            if not ("windowRun" in self.req and (self.path / "plan").is_file()):
+                save(self.path / "plan", plan)
             response = {"digest": digest(plan), "queueCount": len(plan["queue"]), "queueDigest": digest(plan["queue"]),
                         "queue": review_rows(plan["queue"])}
             if "migrationRecovery" in plan:
@@ -1658,7 +1692,10 @@ class Cutover:
             accept()
             if self.resuming and (self.path / "automatic-return").exists():
                 return self.automatic_return(review)
-            if self.resuming and "semanticGeneration" in plan and any(
+            if "windowRun" in self.req and (self.path / "stage").is_file():
+                stage = self.record("stage")
+                need(stage["parent"] == digest(plan), "APPROVED_PLAN_DRIFT")
+            elif self.resuming and "semanticGeneration" in plan and any(
                     (self.path / name).exists() for name in ("stop.claim", "start-gate.claim")):
                 stage = self.resume_generation_stage(plan)
                 if stage is None:
@@ -1675,7 +1712,8 @@ class Cutover:
                 if "rowModel" in plan:
                     need(proof["applied"] == len(rows), "SEMANTIC_ROW_MODEL_PENDING_SQL")
                 stage["databaseMigration"] = proof
-            save(self.path / "stage", stage)
+            if not ("windowRun" in self.req and (self.path / "stage").is_file()):
+                save(self.path / "stage", stage)
             migration = migration_review(plan, stage)
             if migration:
                 proof = stage.get("databaseMigration")
@@ -1692,12 +1730,21 @@ class Cutover:
              "APPROVED_ISSUANCE_DRIFT")
         signing = stage["issue"]["planSha256"] if stage["issue"] else digest(stage)
         migration = migration_review(plan, stage)
+        if "windowRun" in self.req:
+            need(migration and stage["issue"] and "generationReview" in stage and "databaseMigration" not in stage,
+                 "WINDOW_SEMANTIC_DRIFT")
         if phase == "migrate":
             need(migration and self.req["digest"] == migration, "APPROVED_MIGRATION_DRIFT")
-            # authorize() has consumed the approval, and check_window can journal this stage.
+            # The mandate is recorded before checking the live stage.
             if self.window_guard is not None:
                 self.check_window()
             accept()
+            if "windowRun" in self.req:
+                verify_window_migration(self, plan, stage)
+                if (self.path / "migrate.complete").exists():
+                    need(self.record("migrate.complete") == {"migration": migration}, "MIGRATION_EFFECT_UNPROVEN")
+                else:
+                    save(self.path / "migrate.complete", {"migration": migration})
             if "databaseMigration" in stage:
                 rows, scripts = self.staged_scripts(plan, stage)
                 database.apply(self.root, self.req["run"], database.Database(self.cfg), stage["databaseMigration"],
@@ -1711,6 +1758,8 @@ class Cutover:
             need((self.path / "migrate.review").is_file() and
                  self.record("migrate.review")["request"] == {**self.req, "phase": "migrate", "digest": migration},
                  "MIGRATION_REVIEW_REQUIRED")
+            if "windowRun" in self.req:
+                need(self.record("migrate.complete") == {"migration": migration}, "MIGRATION_EFFECT_UNPROVEN")
             if "databaseMigration" in stage:
                 need((self.path / "migrate.complete").is_file() and
                      self.record("migrate.complete") == {"migration": migration}, "MIGRATION_EFFECT_UNPROVEN")
@@ -3595,6 +3644,16 @@ def reconcile_generation_gate(self, version):
     self.engine.process(cid, target, "GATE_WAITING")
     save(directory / "start-gate.receipt", {"planSha256": digest(claim), "result": None,
                                              "observedBy": self.req["run"]})
+
+
+def verify_window_migration(self, plan, stage):
+    from d213 import active
+    parent = self.root / self.req["windowRun"]
+    self.migration_guard(plan, stage)
+    need(gated_drain_proof(self, plan, stage["cid"]) == {"generationReview": stage["generationReview"]},
+         "SEMANTIC_MIGRATION_INVENTORY_DRIFT")
+    permit(self.queue.snapshot(), "empty", [])
+    active(self.root, parent, read(parent / "plan"))
 
 
 def verify_started_generation(self, plan, stage):

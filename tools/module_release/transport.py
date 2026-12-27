@@ -90,6 +90,10 @@ def select(ci, run_id, artifact_id, api, *, artifact_prefix=None):
 
 
 def publish_zip(path, inbox, pin):
+    require(re.fullmatch("[0-9a-f]{64}", pin) and not path.is_symlink() and path.is_file(),
+            "TRANSPORT_PIN_CHANGED")
+    with path.open("rb") as stream:
+        require(checksum(stream) == pin, "TRANSPORT_PIN_CHANGED")
     final = inbox / (pin + ".zip")
     try:
         os.link(path, final)
@@ -158,6 +162,21 @@ def transport(profile, run_id, artifact_id, inbox):
 
 
 def site_transport(site, inbox):
+    require(inbox.is_absolute() and inbox.is_dir() and inbox.resolve(strict=True) == inbox
+            and inbox == Path(site["root"]) / "inbox", "TRANSPORT_INBOX_REQUIRED")
+    if sys.platform == "linux":
+        # Hold the directory across downloads. Never follow a replaced path on publication.
+        fd = os.open(inbox, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            depot = Path("/proc/self/fd") / str(fd)
+            require(depot.resolve(strict=True) == inbox, "TRANSPORT_INBOX_REQUIRED")
+            return _site_transport(site, depot)
+        finally:
+            os.close(fd)
+    return _site_transport(site, inbox)
+
+
+def _site_transport(site, inbox):
     from tools.site_profile.d213 import MODULES
     require(set(site["modules"]) == set(MODULES), "TRANSPORT_MODULES")
     receipts = {}
@@ -179,6 +198,7 @@ def site_transport(site, inbox):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--site-only", action="store_true")
     parser.add_argument("--profile-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--module", choices=PINNED_MODULES, metavar=LEGACY_MODULE_METAVAR)
     parser.add_argument("profile", type=Path)
@@ -187,11 +207,12 @@ def main(argv=None):
     parser.add_argument("inbox", type=Path)
     args = parser.parse_args(argv)
     try:
-        raw = args.profile.read_text(encoding="utf-8")
+        raw = args.profile.read_bytes()
         if args.profile_sha256 is not None:
-            require(hashlib.sha256(raw.encode()).hexdigest() == args.profile_sha256, "TRANSPORT_PROFILE_CHANGED")
+            require(hashlib.sha256(raw).hexdigest() == args.profile_sha256, "TRANSPORT_PROFILE_CHANGED")
         profile = json.loads(raw)
         batch = "modules" in profile and "mcp" in profile["modules"]
+        require(not args.site_only or batch, "TRANSPORT_SITE_INPUTS")
         if batch:
             require(args.run_id == args.artifact_id == 0 and args.module is None and args.profile_sha256,
                     "TRANSPORT_SITE_INPUTS")

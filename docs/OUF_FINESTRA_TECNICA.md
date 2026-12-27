@@ -30,6 +30,18 @@ Prima di ogni modifica sul VPS, il preflight controlla le dimensioni con `lstat`
 | `udp-private-value` | 32 byte casuali in base64 | 44 |
 | `semantic-proposal`, `mcp-fingerprint`, `cursors`, `onboarding-owner`, `udp-owner`, `ingestion-owner` | 32 byte casuali in esadecimale, senza a capo | 64 |
 
+## Deposito prima del voto
+
+La distinta si costruisce leggendo gli ZIP. Per questo il primo deposito precede il voto. Se manca il materiale, eseguire il comando del passo 3 prima di generare la distinta.
+
+```sh
+gh workflow run mcp-release-artifact-transport.yml -f site_sha256="$SITE_SHA"
+```
+
+Lasciare vuoti i due ID singoli. Configurare sul repository le variabili D213_SITE, MODULE_RELEASE_INBOX e D213_CODE_ROOT. Quest’ultima indica la copia installata della revisione qualificata, con tools e gli antenati sotto custodia root, senza scrittura per gruppo e altri. Il runner opera senza privilegi. Il job deposit non esegue checkout, installazioni o comandi dagli archivi. Usa solo il profilo fissato per impronta e il deposito canonico `root/inbox` del sito. Verifica provenienza, tentativo CI, ZIP e SQL in una cartella temporanea privata del deposito. Pubblica per impronta con link senza sostituzione. Un file esistente diverso blocca la consegna. A parità di dati si può ripetere il deposito. Senza site_sha256 resta il trasporto con review.
+
+Il piano, il preflight e il consuntivo riportano transportSha256. Confrontare la sezione transport della distinta con i materiali. Prima di procedere controllare i quattro voti GitHub e le quattro decisioni applicative in aggiunta alle eventuali conferme IAM.
+
 ## Esecuzione e conferme
 
 Seguire `steps` in ordine, usare `nextA2` per individuare il run e la fase dell'esecutore. Le righe interattive contengono comandi di consultazione e decisioni da dare nel sistema indicato. Non eseguire la lista come script. I passi 4 e 8 richiedono i controlli locali IAM e di isolamento del gestore. Manca un comando unico per applicarli su qualsiasi sito. Non arrestare i predecessori richiesti pronti da apply. Non permettere scritture sui due archivi.
@@ -38,10 +50,10 @@ Consultare anche `blockers` prima del cambio. Il preflight sui materiali non dim
 
 Al passo 6 usare `gh workflow run d213-databases.yml -f until="$END"` con la stessa scadenza del preflight. Leggere la scheda del job plan e confrontare il digest con quello di review apply. La revisione copre la distinta DRAFT completa, la destinazione A2, la sequenza, i vincoli sui valori ancora ignoti e la scadenza. Conservare il file DRAFT originale sotto custodia A2 al percorso iniziale. Il giornale registra solo `["apply"]`. Prima del primo bootstrap A2 ricostruisce tutti e cinque i piani dalla stessa istanza READY.
 
-Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro `window_run` delle quattro installazioni è l’ID del run PostgreSQL riuscito. Usare lo stesso account GitHub che ha avviato quel run. Il primo run ammesso per ciascun modulo resta vincolato alla distinta. A2 ricalcola il profilo con il CID e l’impronta di bootstrap, confronta rete, inventario, destinazione e piano nativo e verifica nuovamente il catalogo vivo prima di MCP. Il giornale di ogni modulo derivato ha `approvals=[]`. Un ritorno chiude la finestra. Per RETRY usare i job falliti dello stesso run entro la scadenza. Senza `window_run` la singola installazione conserva la propria review GitHub. Non usare questa modalità per proseguire una finestra rifiutata.
+Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro `window_run` delle quattro installazioni ordinarie e di Semantic è l’ID del run PostgreSQL riuscito. Usare lo stesso account GitHub che ha avviato quel run. Il primo run ammesso per ciascun modulo resta vincolato alla distinta. A2 ricalcola il profilo con il CID e l’impronta di bootstrap, confronta rete, inventario, destinazione e piano nativo e verifica nuovamente il catalogo vivo prima di MCP. Il giornale dei moduli ordinari derivati ha `approvals=[]`. Semantic registra soltanto `["sign"]`. Un ritorno chiude la finestra. Per RETRY usare i job falliti dello stesso run entro la scadenza. Senza `window_run` la singola installazione conserva la propria review GitHub. Non usare questa modalità per proseguire una finestra rifiutata.
 
 1. Dopo PostgreSQL separato e cinque bootstrap, generare CREATED in una directory distinta. Installare A2 BASE senza MCP. Conservare i file in quella directory anche dopo la generazione successiva. Il riferimento comune alla chiave di impronta appartiene alla radice A2 e deve coincidere con quello delle schede autonome.
-2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty`. Dopo migrazione e firma verificare `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
+2. Installare Onboarding, applicare il Gateway in AVVIO e pubblicare la policy iniziale. Il run Semantic del passo 13 usa `release=next direction=forward queue=empty window_run=$WINDOW_RUN`. A2 confronta la ricevuta di Onboarding nel piano AVVIO, il sito R3, la coda, l’immagine e la banca CREATED dello stesso run. A cancello chiuso ricontrolla coda vuota, banca vuota, inventario completo e candidato prima di proporre la firma e subito prima dell’emissione. Spring Flyway applica le migrazioni all’avvio. La verifica della storia effettiva e del frame precede la chiusura. Verificare `migrate.complete`, `sign.review`, `completed-forward`, `closed-forward` e `result`. Attendere la fine del run prima di installare UDP e Ingestion.
 3. Al passo 15 completare la scheda CSV come indicato sotto. Solo dopo `ALIGNED`, al passo 16 usare `--a2-base "$BATCH/a2.json" --semantic-service "$SEMANTIC_SERVICE"` sul BATCH BASE, con OUTPUT distinto. Le due letture della pubblicazione devono concordare. Il profilo ACKED conserva i percorsi BASE di Gateway e book e aggiunge solo MCP. Il modello MCP vincolato in BASE ammette la sola sostituzione del catalogo. Installare A2 ACKED, aggiornare BATCH, installare MCP e verificare maintenance. Controllare il catalogo.
 4. Al passo 18 avviare il solo workflow Gateway con `action=open-chatbot`. La distinta genera `ouf.semantic.discovery.selfcheck.{kind,intent,iri}` da `policy.search` e `tenant` dal sito. Semantic esegue il lavoro interno per generazione e frame. Il piano controlla la nuova banca, il catalogo ACKED, la richiesta del soggetto riservato, la chiave e le impronte, il candidato RDF del mirror e l’audit. Una prova assente o in corso lascia AVVIO e fa riprovare il job entro 35 minuti. Una prova fallita ferma il piano prima della revisione.
 5. Confermare una volta l’impronta del piano. Prima di scrivere, il gestore rilegge distinta, generazione, frame, prova e destinazioni. Una differenza ferma l’apertura. Una scrittura fallita attiva il ripristino di AVVIO tramite il giornale. Un guasto temporaneo mantiene la stessa approvazione durante la ripresa. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
@@ -123,6 +135,8 @@ Le opzioni sono facoltative e indipendenti salvo la coppia review/proof. Usare g
 
 La prova di ritorno usa `release.separate_return` e la revisione indipendente delle osservazioni. `returnAvailable` vale alla data della prova, non garantisce disponibilità in tempo reale. Bloccare ingressi, isolare i nuovi writer, mantenere revoche e ACK. Invertire solo il prefisso installato, rileggendo dopo ogni ritorno. Dopo la firma usare la coppia successiva R3. Ripristinare listener e binding ai vecchi archivi e verificare identità, SQL, permessi e prova applicativa prima di riaprire. Nessun downgrade o cancellazione.
 
+Riprendere i soli job falliti con `gh run rerun "$RUN" --failed`. Per Semantic la stessa richiesta recupera la risposta registrata o riprende la fase interrotta. WINDOW_EXPIRED e WINDOW_CLOSED fermano la derivazione. Non rinnovare il termine modificando il giornale. Se manca la ricevuta di un effetto già richiesto, conservare il claim e seguire il percorso R3 di riconciliazione. Ritorno, compensazione, compattazione e operazioni autonome conservano i rispettivi mandati.
+
 Ogni riga indica la ripresa. Codice 75 significa attesa e nuova lettura con gli stessi input. Codice 2 indica materiali assenti o incoerenti. Non ripetere dispatch o claim. Sono difetti aperti la mancata ripresa automatica del banco dopo interruzione di percorso e l'eventuale necessità di compensazione manuale dopo un guasto transitorio R3. Mancano ricevute uniformi per isolamento, decisioni esterne e pubblicazione reale. Verificarle prima del verbale.
 
 ## Prove riservate all'architetto
@@ -136,6 +150,15 @@ export OUF_SQL_DIRECTORIES
 python3 -B -m unittest -v test_postgres_generation.SeparatePostgres.test_executor_databases \
   test_postgres_generation.SeparatePostgres.test_real_migrations
 ```
+
+Per la prova del JAR Semantic impostare SEMANTIC_JAR e SEMANTIC_JDK_IMAGE con il JAR qualificato e l’immagine JDK locale. Per la lettura del worker indicare con OUF_D213_TEST_PGSERVICE un servizio PostgreSQL 17 separato, con TLS verificato e le migrazioni Semantic applicate.
+
+```sh
+python3 -B -m unittest -v test_postgres_generation.SeparatePostgres.test_round_trip
+python3 -B -m unittest -v test_d213_pipeline.Pipeline.test_worker_postgresql
+```
+
+La prova del JAR verifica la migrazione reale. La firma R3 richiede il percorso protetto separato.
 
 Eseguire il workflow `prova-generale.yml` sulla revisione qualificata. Dopo percorso e prima di spegni esegue in sola lettura l'equivalente di
 
