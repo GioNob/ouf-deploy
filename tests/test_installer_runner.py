@@ -143,8 +143,11 @@ class Routing(unittest.TestCase):
                 check = script(JOBS[phase]["steps"][0])
                 with patch.dict(os.environ, env, clear=True):
                     exec(check, {})
+                    # A failed-job rerun keeps the binding: only the executor may refuse it.
+                    with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+                        exec(check, {})
                     for drift in (dict(RUNNER_NAME="runner-core"), dict(GITHUB_RUN_ID="124"),
-                                  dict(GITHUB_SHA="c" * 40), dict(GITHUB_RUN_ATTEMPT="2")):
+                                  dict(GITHUB_SHA="c" * 40)):
                         with patch.dict(os.environ, drift), self.assertRaisesRegex(SystemExit, "RUNNER_MISMATCH"):
                             exec(check, {})
 
