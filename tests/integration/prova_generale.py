@@ -855,7 +855,7 @@ def semantic(root, site, out, label):
         instance.Docker(p).load(archive, facts)
     base = root/"new"
     env = generation.environment(p)
-    env["JDK_JAVA_OPTIONS"] = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+    env["JDK_JAVA_OPTIONS"] = access.java_truststore("/trust/cacerts")
     put(root/"semantic.env", "".join(k+"="+v+"\n" for k,v in env.items()).encode())
     mounts = dict(batch["ontopia"]["readOnly"])
     mounts.update({"ca.pem":"/home/ouf/.postgresql/root.crt","truststore":"/trust/cacerts"})

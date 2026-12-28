@@ -9,6 +9,40 @@ import prova_generale as lab
 
 
 class Rehearsal(unittest.TestCase):
+    def test_lab_truststore_for_semantic_and_ingestion(self):
+        expected = {"-Djavax.net.ssl.trustStore=/trust/cacerts",
+                    "-Djavax.net.ssl.trustStoreType=PKCS12",
+                    "-Djavax.net.ssl.trustStorePassword=changeit"}
+        site = dict(root="/new", iamHost="iam.lab.test", iamPort=8443, realm="lab",
+                    domain="lab.test", gatewayPort=443, audience="lab", tenant="lab",
+                    files={"ca.pem":"a"*64, "truststore":"b"*64},
+                    origin=dict(modules={"semantic":{"database":"old"}}, sourceCid="old", sourceSystem="old"))
+        with self.subTest("semantic"), patch.object(lab, "load", side_effect=[{}, {"status":"CREATED"}]), \
+                patch.object(lab.generation, "approved_target"), patch.object(lab.contract, "package"), \
+                patch.object(lab.instance, "Docker"), patch.object(lab.generation, "environment", return_value={}), \
+                patch.object(lab, "put", side_effect=StopIteration) as write:
+            with self.assertRaises(StopIteration):
+                lab.semantic(self.root, site, self.root, "lab")
+            options = write.call_args.args[1].decode().removeprefix("JDK_JAVA_OPTIONS=")
+            self.assertEqual(set(options.split()), expected)
+        ctx = dict(urls={"public":"https://lab.test"}, env={"ingestion":{}})
+        with self.subTest("ingestion"), patch("tools.site_profile.csv_config.properties", return_value={}):
+            binds = []
+            env = lab.d213.application(site, "ingestion", {"port":8443}, self.root, binds, ctx)
+            self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
+            self.assertEqual(set(env.get("JDK_JAVA_OPTIONS", "").split()), expected)
+
+    def test_truststore_diagnostic_never_exports_options(self):
+        import prova_ci as ci
+        prefix = "NOTE: Picked up JDK_JAVA_OPTIONS: "
+        path = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+        logs = ci.safe_logs(prefix + path + " -Dprivate=synthetic")
+        self.assertEqual(logs["labTruststore"], dict(path=True, pkcs12=False, password=False))
+        self.assertNotIn("synthetic", str(logs))
+        self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
+                         dict(path=True, pkcs12=True, password=True))
+        self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+
     def test_hosted(self):
         source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
         self.assertIn("runs-on: ubuntu-24.04", source)

@@ -305,6 +305,12 @@ def m8(site, urls):
             mandate.mcp(values, True))
 
 
+def java_truststore(path):
+    # The protected PKCS12 needs its import password to load the trusted certificates.
+    return (f"-Djavax.net.ssl.trustStore={path} "
+            "-Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit")
+
+
 def spaces(site, uids):
     from tools.storage import generation as storage
     cfg = site["access"]["storage"]
@@ -341,8 +347,7 @@ def spaces(site, uids):
             store = storage.component(client["truststore"])
             require("/storage/" + store not in env[role].values(), "S3 truststore conflict")
             require(len(client["credentialFiles"]) == len(expected) and env[role].keys() == expected and len(set(env[role].values())) == len(expected), "S3 credentials")
-            env[role]["JDK_JAVA_OPTIONS"] = ("-Djavax.net.ssl.trustStore=/storage/" + store +
-                " -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit")
+            env[role]["JDK_JAVA_OPTIONS"] = java_truststore("/storage/" + store)
     for key, target in dict(index="/stato/indice", exports="/tmp", journal="/stato/giornale",
                             authority="/stato/autorita").items():
         require(cfg["spaces"][key]["target"] == target, "Storage target")
