@@ -144,8 +144,8 @@ def previous_steps(state, parent, module, cfg):
 
 
 def active(state, parent, proposal):
-    check_deadline(proposal["request"])
     need((state / "d213-active").is_file() and read(state / "d213-active") == dict(run=parent.name, digest=digest(proposal)), "WINDOW_CLOSED")
+    check_deadline(proposal["request"])
 
 
 def verify_transport(batch):

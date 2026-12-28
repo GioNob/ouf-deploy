@@ -100,7 +100,14 @@ def gateway_scenario(trace, version, returning=False):
             f.assertEqual(f.admin.data, expected)
             return dict(f.return_req(result), releaseRun=run)
 
+        def plan_return(req):
+            preview = dict(req, phase="plan", receipt=req["digest"])
+            preview["digest"] = mandate.intent(preview)
+            f.assertEqual(phase(preview)["digest"], req["digest"])
+
         def restore(req):
+            if not (f.root / req["run"] / "gateway.plan.review").exists():
+                plan_return(req)
             f.assertEqual(phase(req)["status"], "RETURNED")
             f.assertEqual(f.admin.data, baseline)
             return "RETURNED"
@@ -129,6 +136,7 @@ def gateway_scenario(trace, version, returning=False):
         f.admin.write = checked_write
         if returning:
             req = apply(gateway.REQ["run"])
+            plan_return(req)
             def recover():
                 head = store.read(f.root / "gateway-head")
                 if head is None:

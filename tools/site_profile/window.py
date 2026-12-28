@@ -194,6 +194,13 @@ def window(batch, state, *, returning=False, routes=None):
     if applied:
         private = plan["parent"] if opened else gateway
         gateway_votes = len(load(run_path(state, private["run"]) / "approvals"))
+    elif gateway_pending and gateway_phase == "apply" and release:
+        attempt = state / gateway_pending
+        if (attempt / "gateway.apply.held").is_file() and (
+                {"windowSnapshot", "returnBaseline"} & load(attempt / "gateway.snapshot").keys()):
+            gateway_pending = None
+            gateway_votes = 1
+            inputs.pop("window_run")
     elif not gateway_pending and release and window_run and (slot := state / window_run / "gateway-AVVIO.run").is_file():
         attempt = run_path(state, load(slot)["run"])
         if any(attempt.glob("gateway.*.held")):
@@ -228,6 +235,8 @@ def window(batch, state, *, returning=False, routes=None):
         upcoming["run"] = resume
     if "run" in upcoming:
         upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
+        if gateway_pending and gateway_phase == "apply":
+            upcoming["resume"] += ". Se la finestra è scaduta, avviare release senza window_run con approvazione propria"
     votes = sum(row["approvals"] for row in steps)
     absorbed = ("transport", "semantic.apply", "semantic.migrate") + (() if gateway_votes else ("gateway.AVVIO",))
     return dict(steps=steps, next=upcoming, a2Approvals=votes, previousApprovals=votes + len(absorbed),

@@ -57,6 +57,9 @@ def valid_profile(profile):
 
 def valid_request(req, common):
     number = r"[1-9][0-9]{0,19}"
+    if req.get("phase") == "plan" and "releaseRun" in req:
+        return (set(req) == common | {"operation", "releaseRun", "receipt"}
+                and match(number, req["releaseRun"]) and match(r"[0-9a-f]{64}", req["receipt"]))
     if req.get("phase") == "return":
         return set(req) == common | {"operation", "releaseRun"} and match(number, req["releaseRun"])
     if "windowRun" in req:

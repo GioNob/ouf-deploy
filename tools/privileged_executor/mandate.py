@@ -224,14 +224,15 @@ def gateway_retry(directory, req, review, index):
         if not resumable and phase == "apply" and (directory / "gateway.snapshot").is_file():
             snapshot = read(directory / "gateway.snapshot")
             result = directory / "gateway.apply.result"
+            not_started = (current == snapshot["parent"] and not any(directory.glob("gateway.apply.*.intent"))
+                           and not (directory / "gateway.apply.held").exists() and not result.exists())
+            completed = (current is not None and current["status"] == "APPLIED" and current["run"] == req["run"]
+                         and result.is_file() and read(result) == current)
             resumable = ("returnBaseline" in snapshot and "beforeRaw" in snapshot
-                         and digest(snapshot) == req["digest"]
-                         and (current == snapshot["parent"] and not any(directory.glob("gateway.apply.*.intent"))
-                              or result.is_file() and read(result) == current and current["run"] == req["run"]))
+                         and digest(snapshot) == req["digest"] and (not_started or completed)
+                         and not (directory / "gateway.apply.failure").exists())
         need(read(record) == dict(request=req, review=review)
-             and read(directory / "approvals") == [phase] and index == 1
-             and resumable
-             and not any((directory / (prefix + suffix)).exists() for suffix in (".held", ".failure")),
+             and read(directory / "approvals") == [phase] and index == 1 and resumable,
              "GATEWAY_RETRY_DRIFT")
         return True
     if not pending.is_file():
@@ -662,6 +663,13 @@ def protected_ref(req, policy, get, branch):
 
 
 def consume_direct_approval(req, directory, index, consume):
+    if req.get("operation") == "gateway-release" and req["phase"] == "return":
+        from store import read
+        need(index == 1, "EXACT_HUMAN_REVIEW_REQUIRED")
+        planned = dict(req, phase="plan", receipt=req["digest"])
+        planned["digest"] = intent(planned)
+        record = directory / "gateway.plan.review"
+        need(record.is_file() and read(record)["request"] == planned, "GATEWAY_RETURN_RECEIPT")
     if req.get("operation") == "apisix-runtime-key" and req["phase"] == "apply":
         from store import read
         plan = directory / "apisix-key.plan"

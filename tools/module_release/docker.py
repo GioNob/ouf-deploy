@@ -134,12 +134,14 @@ class Docker:
         from .operation import before_effect
         path = "/images/" + quote(package["imageTag"], safe="") + "/json"
         image = self.api("GET", path, missing=True)
+        ci = self.p["ci"]
+        if image is None:
+            image = self.api("GET", "/images/" + quote(ci["imageId"], safe="") + "/json", missing=True)
         if image is None:
             (guard or before_effect)()
             self.api("POST", "/images/load?quiet=1", archive=archive)
             image = self.api("GET", path)
-        require(image["Id"] == self.p["ci"]["imageId"], "LOADED_IMAGE_CHANGED")
-        ci = self.p["ci"]
+        require(image["Id"] == ci["imageId"], "LOADED_IMAGE_CHANGED")
         verify_labels(image["Config"].get("Labels") or {}, ci["repository"], package["testedCommit"],
                       optional=ci.get("publisherFormat") == "acquisition-mcp")
 

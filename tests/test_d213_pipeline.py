@@ -41,8 +41,8 @@ class Pipeline(unittest.TestCase):
             self.assertLessEqual(args.keys(), inputs.keys())
             values = {"github.ref_protected": True, "github.run_attempt": "1",
                       "github.ref_name": "main", "github.event.repository.default_branch": "main",
-                      "needs.apply.outputs.migration": "true", "needs.intent.outputs.phase": "return" if args.get("action") == "return" else "plan",
-                      "needs.plan.outputs.phase": "apply"}
+                      "needs.apply.outputs.migration": "true", "needs.intent.outputs.phase": "plan",
+                      "needs.plan.outputs.phase": "return" if args.get("action") == "return" else "apply"}
             for key, spec in inputs.items():
                 value = args.get(key, spec.get("default", ""))
                 if spec.get("required"):
@@ -145,6 +145,14 @@ class Pipeline(unittest.TestCase):
                 pending = operations.plan(batch, state)["nextA2"]
                 self.assertEqual(pending["run"], "80")
                 self.assertIsNone(pending["inputs"])
+                save(state/"80/gateway.apply.held", dict(reason="GATEWAY_RECONCILIATION_REQUIRED"))
+                for field in ("windowSnapshot", "returnBaseline"):
+                    save(state/"80/gateway.snapshot", {field: "b"*64})
+                    recovery = window.window(batch, state)["next"]
+                    self.assertEqual(recovery["approvals"], 1)
+                    self.assertEqual(recovery["inputs"]["action"], "release")
+                    self.assertNotIn("window_run", recovery["inputs"])
+                (state/"80/gateway.apply.held").unlink()
                 save(state/"80/approvals", [])
                 private = dict(stage="AVVIO", projectionSha256="a"*64)
                 head = dict(status="APPLIED", run="80", digest=contract.digest(dict(

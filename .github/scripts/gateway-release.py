@@ -111,6 +111,22 @@ def changes_table(changes, counts):
     return "\n".join(lines), resources
 
 
+def return_lines(changes):
+    actions = {"create": "ricreare", "update": "ripristinare", "delete": "rimuovere"}
+    if not isinstance(changes, list):
+        raise ValueError
+    lines = ["Ritorno allo snapshot originale"]
+    seen = set()
+    for row in changes:
+        kind, ident = row["kind"], row["id"]
+        if (set(row) != {"kind", "id", "action"} or kind not in KINDS or not match(ID, ident)
+                or ident in (".", "..") or (kind, ident) in seen):
+            raise ValueError
+        seen.add((kind, ident))
+        lines.append(f"{kind}/{ident} da {actions[row['action']]}")
+    return lines if changes else ["Ritorno senza scritture sulle risorse"]
+
+
 def main():
     env = os.environ
     inputs = json.loads(env["DISPATCH_INPUTS"])
@@ -121,7 +137,10 @@ def main():
             raise ValueError
         req["windowRun"] = inputs["window_run"]
     if inputs["action"] == "return":
-        req.update(releaseRun=inputs["releaseRun"], phase="return", digest=inputs["receipt"])
+        req.update(releaseRun=inputs["releaseRun"], phase=env.get("PHASE", "plan"))
+        if req["phase"] == "plan":
+            req["receipt"] = inputs["receipt"]
+        req["digest"] = env.get("DIGEST") or intent(req)
     else:
         if inputs["action"] == "open-chatbot":
             req["opening"] = "chatbot"
@@ -133,12 +152,11 @@ def main():
     facts = []
     if sys.argv[1] == "intent":
         stamp, phase = req["digest"], req["phase"]
-        if phase == "plan":
+        if "releaseRun" in req:
+            summary.append("Preparazione del ritorno per il rilascio " + req["releaseRun"])
+        else:
             summary.append("Source PR {sourcePr}, commit `{sourceCommit}`, CI run {sourceRun}, artifact {artifact}."
                            .format(**req))
-        else:
-            facts.append("Ripristino dello snapshot del rilascio " + req["releaseRun"])
-            summary.append("Return of release run " + req["releaseRun"] + ".")
     else:
         wire = json.dumps({"request": req, "token": env.pop("REVIEW_TOKEN")}).encode()
         import time
@@ -164,7 +182,13 @@ def main():
             raise ValueError
         summary.append("Gateway " + status)
         phase = ""
-        if status == "PLANNED":
+        if status == "PLANNED" and "releaseRun" in req:
+            if stamp != req["receipt"]:
+                raise ValueError
+            facts.append("Rilascio " + req["releaseRun"])
+            facts.extend(return_lines(result["returnChanges"]))
+            phase = "return"
+        elif status == "PLANNED":
             facts.append("Gateway · stato PLANNED")
             if "stage" in result:
                 stage = result["stage"]
@@ -190,6 +214,7 @@ def main():
                 raise ValueError
             if "recoveringRun" in result:
                 facts.append(f"Le risorse corrispondono allo stato precedente o successivo del run sospeso {result['recoveringRun']}.")
+                facts.append("Le azioni qui sotto completano il recupero. Il ritorno è elencato a parte.")
                 summary.append(f"Live resources match the before or after state of pending run {result['recoveringRun']}.")
             counts = result["counts"]
             count_keys = list(RESOURCE_ACTIONS)
@@ -206,6 +231,8 @@ def main():
                 table, resources = changes_table(result["changes"], counts)
                 summary.append(table)
                 facts.extend(resources)
+            if "recoveringRun" in result:
+                facts.extend(return_lines(result["returnChanges"]))
             phase = "apply"
         if status == "APPLIED":
             summary.append(f"Return inputs: releaseRun `{req['run']}`, receipt `{stamp}`.")

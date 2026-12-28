@@ -83,9 +83,9 @@ jobs:
         run: /usr/bin/python3 -I -B .github/scripts/gateway-release.py invoke
 
   review_return:
-    needs: intent
-    if: needs.intent.outputs.phase == 'return'
-    name: review return ${{ needs.intent.outputs.digest }}
+    needs: plan
+    if: needs.plan.outputs.phase == 'return'
+    name: review return ${{ needs.plan.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions: {}
     environment: ouf-vps-privileged
@@ -93,15 +93,15 @@ jobs:
       - run: echo "Review recorded"
 
   return:
-    needs: [intent, review_return]
-    if: needs.intent.outputs.phase == 'return'
-    name: return ${{ needs.intent.outputs.digest }}
+    needs: [plan, review_return]
+    if: needs.plan.outputs.phase == 'return'
+    name: return ${{ needs.plan.outputs.digest }}
     runs-on: *vps
     permissions: *review
     timeout-minutes: 40
     env:
       PHASE: return
-      DIGEST: ${{ needs.intent.outputs.digest }}
+      DIGEST: ${{ needs.plan.outputs.digest }}
     steps:
       - *checkout
       - *restore-checkout

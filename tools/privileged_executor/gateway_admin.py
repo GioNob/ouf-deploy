@@ -224,12 +224,16 @@ class Admin:
     def __init__(self, host, port, base, key, guard):
         self.host, self.port, self.base = host, port, base
         self.key, self.guard = key, guard
+        self.before_write = None
 
     def _request(self, method, path, body=None):
         self.guard()
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
-            conn.request(method, path, None if body is None else canonical(body),
+            payload = None if body is None else canonical(body)
+            if method in ("PUT", "DELETE") and self.before_write:
+                self.before_write()
+            conn.request(method, path, payload,
                          {"X-API-KEY": self.key, "Content-Type": "application/json"})
             response = conn.getresponse()
             data = response.read(LIMIT + 1)
