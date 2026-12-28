@@ -49,6 +49,8 @@ class FakeDocker:
             row.update(running=False, status="exited", pid=0, exitCode=137 if row["name"] == self.forced else 0)
         elif action == "start":
             row.update(running=True, status="running", startedAt=str(len(self.events)), opened=False, pid=101)
+            for endpoint in row["networks"].values():
+                endpoint["live"] = endpoint["static"]
         self.event(action, row["name"])
 
     def command(self, verb, signal, cid, deadline):
@@ -93,7 +95,7 @@ class FakeProvider(power_r3.Provider):
 
     def invoke(self, action, output, digest=None):
         if self.refuse:
-            raise Held("R3 rifiuta")
+            raise Held("R3 ha rifiutato stop (R3_TEST_DENIED)")
         start = action == "start"
         claim = dict(schema="ouf.semantic-provider-r3-operate.v1", action=action, outputDirectory=str(output),
                      observation=self.observation(not start), **power_r3.COUNTERS)
@@ -128,6 +130,19 @@ class PowerTests(unittest.TestCase):
         self.logs = []
         self.docker = FakeDocker()
         self.provider = FakeProvider(self.docker)
+        self.runner = "actions.runner.example.service"
+        self.units = {
+            unit: dict(active="active", enabled="enabled") for unit in
+            (self.runner, "ouf-auth.timer", "ouf-live.service", "docker.service", "containerd.service")}
+        self.units["ouf-old.service"] = dict(active="failed", enabled="enabled")
+        system = patch.object(power, "SystemUnits", create=True)
+        self.system = system.start().return_value
+        self.addCleanup(system.stop)
+        self.system.snapshot.side_effect = lambda: copy.deepcopy(self.units)
+        self.system.busy.return_value = False
+        def change(action, unit):
+            self.units[unit]["active"] = "active" if action == "start" else "inactive"
+        self.system.change.side_effect = change
         self.boot = "boot1"
         for target, result in ((power_r3, "custody"), (power_engine.controller, "tcp_ready"),
                                (power_engine.controller, "application_ready"), (power_engine, "run_ready")):
@@ -147,8 +162,9 @@ class PowerTests(unittest.TestCase):
         self.now += seconds
 
     def run_cycle(self, action, **args):
-        return power.Cycle(self.directory, self.cfg, self.docker, self.provider, self.boot,
-                           self.logs.append, clock=lambda: self.now, sleep=self.sleep).run(action, **args)
+        self.cycle = power.Cycle(self.directory, self.cfg, self.docker, self.provider, self.boot,
+                                 self.logs.append, clock=lambda: self.now, sleep=self.sleep)
+        return self.cycle.run(action, **args)
 
     def test_roundtrip_retries_and_no_secrets(self):
         with patch.object(power_r3, "command") as fake_sudo_systemctl, patch.object(power, "command") as host:
@@ -186,8 +202,12 @@ class PowerTests(unittest.TestCase):
 
     def test_refusal_and_counter_before_stop(self):
         self.provider.refuse = True
-        with self.assertRaises(Held):
+        before = copy.deepcopy(self.docker.rows)
+        with self.assertRaisesRegex(Held, "R3_TEST_DENIED"):
             self.run_cycle("stop")
+        self.assertEqual(self.docker.rows, before)
+        self.assertFalse(self.docker.events)
+        self.assertEqual(self.units[self.runner]["active"], "active")
         self.provider.refuse = False
         self.provider.mutate = lambda data: data.update(dockerStartRequests=1)
         with self.assertRaises(Held):
@@ -200,6 +220,28 @@ class PowerTests(unittest.TestCase):
             with self.assertRaises(Held):
                 self.run_cycle("stop")
         self.assertEqual(self.docker.events, [("R3", "stop")])
+
+    def test_abort_before_r3_stop_keeps_running_pair(self):
+        self.provider.refuse = True
+        with self.assertRaisesRegex(Held, "R3_TEST_DENIED"):
+            self.run_cycle("stop")
+        for _ in range(2):
+            self.assertIn("R3 già acceso", self.run_cycle("start"))
+        self.assertFalse(self.docker.events)
+
+    def test_reverse_after_interrupted_r3_start(self):
+        self.run_cycle("stop")
+        def interrupt(event):
+            if event == ("R3", "start"):
+                raise KeyboardInterrupt
+        self.docker.after = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cycle("start", r3=True)
+        self.docker.after = lambda event: None
+        self.run_cycle("stop")
+        self.assertEqual(self.docker.events.count(("R3", "stop")), 2)
+        self.run_cycle("start", r3=True)
+        self.assertEqual(self.docker.events.count(("R3", "start")), 2)
 
     def test_missing_receipt_never_replay(self):
         invoke = self.provider.invoke
@@ -233,18 +275,196 @@ class PowerTests(unittest.TestCase):
 
     def test_forced_even_after_interruption(self):
         self.docker.forced = "demo-keycloak"
-        for _ in range(2):
-            with self.assertRaises(Held):
-                self.run_cycle("stop", machine=True)
-        self.assertTrue(self.docker.rows["demo-postgres"]["running"])
+        def interrupt(event):
+            if event == ("stop", "demo-keycloak"):
+                raise KeyboardInterrupt
+        self.docker.after = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cycle("stop")
+        with patch.object(power, "poweroff") as off:
+            self.assertIn("chiuso di forza: demo-keycloak", self.run_cycle("stop", machine=True))
+            off.assert_called_once()
+        self.assertFalse(self.docker.rows["demo-postgres"]["running"])
+        self.assertIn("demo-keycloak", power.read(self.directory / "stato.json")["forced"])
+        self.assertIn("demo-keycloak", self.run_cycle("start"))
+
+    def test_self_exit_after_plan(self):
+        def die(event):
+            if event == ("stop", "demo-chatbot"):
+                self.docker.rows["demo-postgres"].update(running=False, status="exited", pid=0, exitCode=17)
+        self.docker.after = die
+        self.assertIn("chiuso di forza: demo-postgres", self.run_cycle("stop"))
+        self.assertNotIn(("stop", "demo-postgres"), self.docker.events)
+        self.run_cycle("start")
+
+    def test_all_phases_actions_and_boot_changes(self):
+        for phase in ("empty", "on", "stopping", "off", "starting"):
+            for action in ("stop", "start"):
+                for reboot in (False, True):
+                    with self.subTest(phase=phase, action=action, reboot=reboot):
+                        with tempfile.TemporaryDirectory() as work:
+                            self.directory = Path(work)
+                            self.boot = "first"
+                            self.docker = FakeDocker()
+                            self.provider = FakeProvider(self.docker)
+                            self.units[self.runner]["active"] = "active"
+                            def interrupt(event):
+                                if event == ("stop", "demo-mcp") or event == ("start", "demo-udp"):
+                                    raise KeyboardInterrupt
+                            if phase == "stopping":
+                                self.docker.after = interrupt
+                                with self.assertRaises(KeyboardInterrupt):
+                                    self.run_cycle("stop")
+                            elif phase != "empty":
+                                self.run_cycle("stop")
+                                if phase == "starting":
+                                    self.docker.after = interrupt
+                                    with self.assertRaises(KeyboardInterrupt):
+                                        self.run_cycle("start")
+                                elif phase == "on":
+                                    self.run_cycle("start")
+                            self.docker.after = lambda event: None
+                            self.docker.events.clear()
+                            if reboot:
+                                self.boot = "second"
+                                if phase != "empty":
+                                    for row in self.docker.rows.values():
+                                        if row["running"]:
+                                            row.update(running=False, pid=0, status="exited", exitCode=255)
+                                    self.units[self.runner]["active"] = "active"
+                            if phase == "empty" and action == "start":
+                                with self.assertRaisesRegex(Held, "Fotografia assente"):
+                                    self.run_cycle(action)
+                                continue
+                            result = self.run_cycle(action)
+                            if reboot and phase == "on":
+                                self.assertIn("chiuso di forza", result)
+                            if not reboot and phase in ("on", "stopping") and action == "start":
+                                self.assertNotIn(("USR1", "demo-udp"), self.docker.events)
+                            if action == "stop":
+                                self.assertFalse(any(r["running"] for r in self.docker.rows.values()))
+                                self.run_cycle("start")
+                            self.assertEqual(sum(r["running"] for r in self.docker.rows.values()), 6)
+                            self.assertEqual(self.units[self.runner]["active"], "active")
+                            self.assertEqual(power.read(self.directory / "stato.json")["boot"], self.boot)
+
+    def test_busy_before_any_effect(self):
+        self.system.busy.return_value = True
+        with self.assertRaisesRegex(Held, "Runner.Worker"):
+            self.run_cycle("stop")
+        self.assertFalse(self.docker.events)
+        self.system.change.assert_not_called()
+        self.assertFalse(list(self.directory.iterdir()))
+
+    def test_worker_in_nested_cgroup_and_systemctl_projection(self):
+        from tools.platform_restart import power_units
+        group = self.directory / "system.slice" / self.runner / "sub"
+        group.mkdir(parents=True)
+        (group.parent / "cgroup.procs").write_text("")
+        (group / "cgroup.procs").write_text("123\n")
+        proc = self.directory / "123"
+        proc.mkdir()
+        (proc / "comm").write_text("Runner.Worker\n")
+        raw = (f"Id={self.runner}\nActiveState=active\nUnitFileState=enabled\n"
+               f"ControlGroup=/system.slice/{self.runner}\n\n"
+               "Id=ouf-one.timer\nActiveState=failed\nUnitFileState=disabled\n")
+        with patch.object(power_units, "command", return_value=SimpleNamespace(returncode=0, stdout=raw.encode())):
+            system = power_units.SystemUnits(cgroups=self.directory, proc=self.directory)
+            self.assertEqual(system.snapshot()["ouf-one.timer"], dict(active="failed", enabled="disabled"))
+            self.assertTrue(system.busy(self.runner))
+            (proc / "comm").write_text("Runner.Listener\n")
+            self.assertFalse(system.busy(self.runner))
+
+    def test_native_refusal_code(self):
+        self.provider.cfg.update(install="test", wrapper="test")
+        self.provider.pins = dict(P="x", DOCKER_SHA="x", NFT_SHA="x")
+        denied = SimpleNamespace(returncode=1, stdout=b'{"status":"HELD","reason":"R3_STOP_DENIED"}')
+        with patch.object(power_r3, "checked", return_value="x"), patch.object(power_r3, "command", return_value=denied), \
+                patch.object(self.provider, "invoke", power_r3.Provider.invoke.__get__(self.provider)):
+            with self.assertRaisesRegex(Held, "R3_STOP_DENIED"):
+                self.run_cycle("stop")
+        self.assertFalse(self.docker.events)
+
+    def test_native_denied_apply_before_claim_allows_reversal(self):
+        invoke = self.provider.invoke
+        self.provider.cfg.update(install="test", wrapper="test")
+        self.provider.pins = dict(P="x", DOCKER_SHA="x", NFT_SHA="x")
+        denied = SimpleNamespace(returncode=1, stdout=canonical(dict(
+            status="HELD", reason="R3_NOT_ALLOWED", doNotRerunApply=False, **power_r3.COUNTERS)))
+        def refuse_apply(action, output, digest=None):
+            if digest:
+                return power_r3.Provider.invoke(self.provider, action, output, digest)
+            return invoke(action, output)
+        with patch.object(power_r3, "checked", return_value="x"), patch.object(power_r3, "command", return_value=denied), \
+                patch.object(self.provider, "invoke", side_effect=refuse_apply):
+            with self.assertRaisesRegex(Held, "R3_NOT_ALLOWED"):
+                self.run_cycle("stop")
+        self.assertIn("R3 già acceso", self.run_cycle("start"))
+        self.assertFalse(self.docker.events)
+
+    def test_units_runner_timer_and_missing(self):
+        self.run_cycle("stop", dry=True)
+        self.system.change.assert_not_called()
+        self.run_cycle("stop")
+        self.system.change.assert_called_once_with("stop", self.runner)
+        photo = power.read(self.directory / (self.cycle.state["id"]+".json"))
+        self.assertEqual(photo["units"]["docker.service"], dict(active="active", enabled="enabled"))
+        self.units["ouf-auth.timer"]["active"] = "inactive"
+        del self.units["ouf-live.service"]
+        self.units["containerd.service"]["enabled"] = "disabled"
+        def refresh():
+            if self.now >= 5:
+                self.units["ouf-auth.timer"]["active"] = "active"
+            return copy.deepcopy(self.units)
+        self.system.snapshot.side_effect = refresh
+        self.assertIn("piattaforma accesa, mancano: containerd.service, ouf-live.service", self.run_cycle("start"))
+        self.assertGreaterEqual(self.now, 5)
+        self.assertTrue(self.cycle.missing)
+        self.assertEqual(self.cycle.state["phase"], "on")
+        self.assertEqual(self.system.change.call_count, 2)
+        self.system.change.assert_called_with("start", self.runner)
+        self.assertTrue(self.docker.rows["demo-chatbot"]["running"])
+
+    def test_runner_start_failure_is_degraded_and_retriable(self):
+        self.run_cycle("stop")
+        with patch.object(self.system, "change", side_effect=Held("start refused")):
+            self.assertIn("piattaforma accesa, mancano: " + self.runner, self.run_cycle("start"))
+        events = self.docker.events.copy()
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual(events, self.docker.events)
+
+    def test_open_gate_skips_volatile_start_precondition(self):
+        self.run_cycle("stop")
+        self.run_cycle("start")
+        self.run_ready.return_value = False
+        events = self.docker.events.copy()
+        self.run_cycle("start")
+        self.assertEqual(events, self.docker.events)
+
+    def test_timer_timeout_and_inactive_runner(self):
+        self.units[self.runner]["active"] = "inactive"
+        self.run_cycle("stop")
+        self.units["ouf-auth.timer"]["active"] = "failed"
+        self.assertIn("piattaforma accesa, mancano: ouf-auth.timer", self.run_cycle("start"))
+        self.assertLessEqual(self.now, self.cfg["runSeconds"])
+        self.system.change.assert_not_called()
+
+    def test_stable_network_only_and_oom(self):
+        self.run_cycle("stop")
+        row = self.docker.rows["demo-udp"]
+        row.update(aliases={"net": []}, oom=True, exitCode=0)
+        row["networks"]["net"]["live"] = None
+        with patch.dict(row["networks"]["net"], static="192.0.2.88"), self.assertRaises(Held):
+            self.run_cycle("start")
+        self.assertIn("chiuso di forza: demo-udp", self.run_cycle("start"))
 
     def test_external_gate_and_changed_generation(self):
         self.run_cycle("stop")
         row = self.docker.rows["demo-udp"]
         row.update(opened=False, status="running", running=True, pid=301, startedAt="alien")
-        with self.assertRaisesRegex(Held, "avvio non provato"):
-            self.run_cycle("start")
-        self.assertNotIn(("USR1", "demo-udp"), self.docker.events)
+        self.run_cycle("start")
+        self.assertEqual([e[0] for e in self.docker.events[7:] if e[1]=="demo-udp"], ["stop", "start", "USR1"])
+        self.assertNotEqual(row["startedAt"], "alien")
 
     def test_transient_failed_start(self):
         self.run_cycle("stop")
@@ -259,11 +479,14 @@ class PowerTests(unittest.TestCase):
     def test_signal_uncertain_is_not_replayed(self):
         self.run_cycle("stop")
         with patch.object(self.docker, "command", side_effect=Held("DOCKER_TIMEOUT")) as signal:
-            for _ in range(2):
-                with self.assertRaises(Held):
-                    self.run_cycle("start")
+            with self.assertRaises(Held):
+                self.run_cycle("start")
             self.assertEqual(signal.call_count, 1)
         self.assertFalse(self.docker.rows["demo-mcp"]["running"])
+        old = self.docker.rows["demo-udp"]["startedAt"]
+        self.run_cycle("start")
+        self.assertNotEqual(self.docker.rows["demo-udp"]["startedAt"], old)
+        self.assertEqual(self.docker.events.count(("USR1", "demo-udp")), 1)
 
     def test_full_inventory_roles(self):
         for i, label in enumerate(("demo-etcd", "demo-minio", "demo-seaweedfs-stage", "demo-caddy",
@@ -310,6 +533,32 @@ class PowerTests(unittest.TestCase):
             self.assertEqual(sudo("sudo", "-n", "ouf-spegni", "--prova"), 1)
             self.assertIn("altra operazione", out.getvalue())
             self.assertFalse(self.docker.events)
+
+    def test_cli_degraded_exit(self):
+        import sys
+        from contextlib import ExitStack, redirect_stdout
+        import io
+        from unittest.mock import Mock
+        self.run_cycle("stop")
+        del self.units["ouf-live.service"]
+        lock = Mock(LOCK_EX=2, LOCK_NB=4)
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"fcntl": lock}))
+            stack.enter_context(patch.object(sys, "argv", ["ouf-accendi"]))
+            stack.enter_context(patch.object(power.os, "geteuid", create=True, return_value=0))
+            stack.enter_context(patch.object(power.os, "umask"))
+            stack.enter_context(patch.object(power.os, "O_DIRECTORY", create=True, new=0))
+            stack.enter_context(patch.object(power.os, "open", return_value=7))
+            stack.enter_context(patch.object(power.os, "close"))
+            for key in ("custody", "private_dir", "checked", "daemon", "publish"):
+                stack.enter_context(patch.object(power, key))
+            stack.enter_context(patch.object(power, "STATE", self.directory))
+            stack.enter_context(patch.object(power, "InventoryDocker", return_value=self.docker))
+            stack.enter_context(patch.object(power, "Provider", return_value=self.provider))
+            stack.enter_context(patch.object(Path, "read_text", return_value="boot-id"))
+            out = stack.enter_context(redirect_stdout(io.StringIO()))
+            self.assertEqual(power.main("start"), 1)
+            self.assertIn("piattaforma accesa, mancano: ouf-live.service", out.getvalue().splitlines()[-1])
 
     def test_database_stuck(self):
         self.docker.stuck = "demo-postgres"

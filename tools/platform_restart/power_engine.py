@@ -18,8 +18,6 @@ DETAIL = (
     '{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Path}}]'
     '{{range .Mounts}}{{println}}["mount",{{json .Type}},{{json .Source}},'
     '{{json .Destination}},{{json .RW}}]{{end}}'
-    '{{range $n,$e := .NetworkSettings.Networks}}{{println}}'
-    '["net",{{json $n}},{{json (index $e "Aliases")}}]{{end}}'
 )
 
 
@@ -55,10 +53,9 @@ class InventoryDocker(Docker):
         found, label, since, status, pid, code, oom, remove, runtime, image, entry, cmd, path = header
         require((found, label, since, status) == (cid, "/" + row["name"], row["startedAt"], row["status"]),
                 "Stato cambiato durante la lettura")
-        aliases = {v[1]: sorted(v[2] or []) for v in items if v[0] == "net"}
         mounts = sorted(v[1:] for v in items if v[0] == "mount")
         row.update(pid=pid, exitCode=code, oom=oom, remove=remove, runtime=runtime, image=image,
-                   entry=entry, cmd=cmd, path=path, mounts=mounts, aliases=aliases)
+                   entry=entry, cmd=cmd, path=path, mounts=mounts)
         return row
 
 
@@ -114,7 +111,8 @@ def frame(row, cfg):
     for net, ips in row["networks"].items():
         if row["running"] and ips["static"]:
             require(ips["live"] == ips["static"], f"IP fisso diverso per {label}")
-        networks[net] = dict(ip=ips["static"], aliases=row["aliases"][net])
+        # IPAM survives stop. Live addresses and generated aliases do not.
+        networks[net] = dict(ip=ips["static"])
     # Arguments are used only in memory. Persist a digest even for shell commands.
     return dict(name=label, cid=row["cid"], image=row["image"], runtime=row["runtime"],
                 executable=Path(row["path"]).name, commandSha256=sha(canonical([row["entry"], row["cmd"]])),
@@ -122,9 +120,9 @@ def frame(row, cfg):
 
 
 def check_exit(row):
-    require(row["status"] == "exited" and row["pid"] == 0 and row["oom"] is False
-            and type(row["exitCode"]) is int and row["exitCode"] != 137,
-            f"Arresto forzato o incompleto per {row['name']} (uscita {row['exitCode']})")
+    require(row["status"] == "exited" and not row["running"] and row["pid"] == 0,
+            f"Arresto incompleto per {row['name']}")
+    return row["oom"] or row["exitCode"] != 0
 
 
 def run_ready(path):
@@ -176,6 +174,12 @@ class PowerController(controller.Controller):
     def observe(self, step, deadline):
         row = super().observe(step, deadline)
         self.cycle.verify(row)
+        previous = step["observation"]
+        if (self.cycle.state["phase"] == "stopping" and previous["running"] and not row["running"]
+                and previous["startedAt"] == row["startedAt"]):
+            # The same generation exited between barriers. verify() checked
+            # the stable frame and PID zero. Rebase only the local stop step.
+            step.update(observation=row, operation="skip")
         return row
 
     def ready(self, row, probe, deadline, stability):
@@ -233,15 +237,42 @@ class PowerController(controller.Controller):
         if operation == "skip":
             if status == "application":
                 return super().open_gate(step, member, operation, deadline, event)
-            require(record and record["boot"] == self.cycle.boot and record["before"] != generation[0]
-                    and record.get("generation") == list(generation), "Cancello già in attesa, avvio non provato")
-            if record.get("signal"):
-                # Lost acknowledgement. Only wait for exec, never issue a second USR1.
-                return generation
+            require(self.can_signal(record, generation), "Processo del cancello cambiato")
             step = dict(step, observation=dict(row, startedAt=record["before"]))
         else:
             require(record and record.get("generation") == list(generation), "Avvio non confermato")
         return super().open_gate(step, member, "start", deadline, event)
+
+    def can_signal(self, record, generation):
+        return (record and record["boot"] == self.cycle.boot and record["before"] != generation[0]
+                and record.get("generation") == list(generation) and not record.get("signal"))
+
+    def recover_gate(self, step):
+        row = step["observation"]
+        label = row["name"]
+        gate = self.gates[label]
+        deadline = self.clock() + self.cycle.cfg["stopSeconds"] + 45
+        generation, status = self.docker.gate_state(step, gate, deadline)
+        require(generation == (row["startedAt"], row["pid"]), "Processo del cancello cambiato")
+        record = self.cycle.state["starts"].get(row["cid"])
+        if status == "application" or self.can_signal(record, generation):
+            return status == "application"
+        # Give an already sent signal time to exec. Never signal an unknown
+        # generation or repeat an uncertain delivery on the same process.
+        self.sleep(1)
+        current = self.observe(step, deadline)
+        require((current["startedAt"], current["pid"]) == generation, "Processo del cancello cambiato")
+        observed, status = self.docker.gate_state(step, gate, deadline)
+        require(observed == generation, "Processo del cancello cambiato")
+        if status == "application":
+            return True
+        require(status in ("armed", "arming"), "Stato del cancello inatteso")
+        self.cycle.say(f"Cancello di {label} in attesa, riavvio controllato del solo modulo")
+        self.change_verified("stop", step, deadline)
+        stopped = self.observe(step, deadline)
+        require(not stopped["running"] and stopped["startedAt"] == generation[0], "STOP_UNCONFIRMED")
+        step.update(observation=stopped, operation="start", gateOperation="verify_and_signal")
+        return False
 
     def signal_gate(self, step, generation, deadline, event):
         record = self.cycle.state["starts"][step["observation"]["cid"]]
@@ -254,14 +285,16 @@ class PowerController(controller.Controller):
         super().signal_gate(step, generation, deadline, event)
 
     def level(self, action, steps, report, generations, gate_deadlines, started):
-        step, = steps
+        step = steps[0].copy()
         row = step["observation"]
         cycle, label = self.cycle, row["name"]
+        report["container"] = label
         start = self.clock()
         cycle.say(f"{'Avvio e verifica' if action == 'start' else 'Arresto e verifica'} {label}, "
                   f"limite {step['levelTimeoutSeconds']} s")
         if action == "start":
-            paths = volatile(row)
+            already_open = row["running"] and label in self.gates and self.recover_gate(step)
+            paths = [] if already_open else volatile(row)
             if paths:
                 limit = cycle.cfg["runSeconds"]
                 cycle.say(f"Attendo {len(paths)} pubblicazioni in /run per {label}, limite {limit} s")
@@ -272,7 +305,7 @@ class PowerController(controller.Controller):
             proof = cycle.state["java"].get(row["cid"])
             if proof:
                 started.add((row["cid"], proof))
-        super().level(action, steps, report, generations, gate_deadlines, started)
+        super().level(action, [step], report, generations, gate_deadlines, started)
         for cid, since in started:
             cycle.state["java"][cid] = since
         cycle.state["last"] = label

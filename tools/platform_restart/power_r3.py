@@ -18,8 +18,12 @@ COUNTERS = dict(dockerStartRequests=0, dockerStopRequests=0, dockerRestartReques
                 dockerUpdateRequests=0, signaturesIssued=0, privateKeysRead=0, volatileEntriesRemoved=0)
 
 
-class Unclaimed(Held):
+class RefusedBeforeClaim(Held):
     """The native apply explicitly denied the plan before creating any claim."""
+
+
+class Unclaimed(RefusedBeforeClaim):
+    """Only a changed plan permits an immediate replan."""
 
 
 def command(argv, timeout):
@@ -164,17 +168,23 @@ class Provider:
         if result.returncode or data["status"] == "HELD":
             reason = data.get("reason", "")
             code = reason if re.fullmatch("[A-Z0-9_]{1,96}", reason) else "HELD"
-            if (digest and code == "R3_PLAN_DIGEST_CHANGED" and data.get("doNotRerunApply") is False
-                    and not output.exists() and all(data.get(k) == v for k, v in COUNTERS.items())):
-                raise Unclaimed("Piano R3 cambiato prima del claim")
-            raise Held("R3 ha rifiutato " + action + " (" + code + ")")
+            message = f"R3 ha rifiutato {action} ({code})"
+            if (digest and data.get("status") == "HELD" and data.get("doNotRerunApply") is False
+                    and not data.get("outputCreated") and not os.path.lexists(output)
+                    and all(type(data.get(k)) is int and data[k] == v for k, v in COUNTERS.items())):
+                if code == "R3_PLAN_DIGEST_CHANGED":
+                    raise Unclaimed(message)
+                raise RefusedBeforeClaim(message)
+            raise Held(message)
         return data
 
     def operate(self, action, ids, directory, state, save, dry):
         # A first dry run has no state directory yet. The native planner requires
         # an existing trusted parent but never creates the output itself.
         parent = directory if directory.exists() else Path(self.cfg["install"]).parent
-        output = parent / (state["id"] + "-" + action)
+        operation_id = state.get("r3-id", state["id"])
+        require(re.fullmatch("[0-9a-f]{32}", operation_id), "Identificativo ciclo R3 non valido")
+        output = parent / (operation_id + "-" + action)
         key = "r3-" + action
         head = self.cfg["head"]
         if not output.exists():
@@ -183,10 +193,10 @@ class Provider:
                 try:
                     self.submit(action, ids, output, state, key, save, dry)
                     break
-                except Unclaimed:
+                except RefusedBeforeClaim as exc:
                     del state[key]
                     save()
-                    if attempt == 2:
+                    if not isinstance(exc, Unclaimed) or attempt == 2:
                         raise
                     time.sleep(1)
             if dry:

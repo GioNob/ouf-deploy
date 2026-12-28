@@ -29,7 +29,8 @@ def delivery():
     for path in ["scripts/ouf-spegni", "scripts/ouf-accendi", "ops/vps/ouf-power.json", "ops/vps/ouf-power.example.json",
                  "ops/vps/systemd/ouf-accendi.service", "docs/OUF_ACCENDI_SPEGNI.md",
                  *("tools/platform_restart/" + m + ".py" for m in
-                   ("__init__", "controller", "profile", "docker", "identity", "power", "power_engine", "power_r3")),
+                   ("__init__", "controller", "profile", "docker", "identity", "power", "power_engine",
+                    "power_units", "power_r3")),
                  *("tools/module_release/" + m + ".py" for m in
                    ("__init__", "frame", "contract", "public_output", "fingerprints"))]:
         yield path, (ROOT / path).read_bytes().replace(b"\r\n", b"\n")

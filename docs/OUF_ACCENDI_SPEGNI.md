@@ -29,7 +29,13 @@ Senza `--macchina` si ferma dopo aver verificato zero attivi. Con l'opzione atte
 sudo -n /opt/ouf-power/scripts/ouf-accendi
 ```
 
-Entrambi accettano `--prova`. Il codice 0 indica riuscita, 1 blocco, 2 sintassi errata, 130 interruzione. Rilanciare lo stesso comando dopo un'interruzione. Lo stato privato in `/var/lib/ouf-power` lega la fotografia JSON e la lista leggibile al ciclo. Gli argomenti restano in memoria, il file conserva eseguibile e impronta. Non eliminare stato, claim o ricevute. Una richiesta R3 consumata senza ricevuta valida, un PID senza prova di avvio o un segnale incerto richiedono riconciliazione se la verifica non si completa.
+Entrambi accettano `--prova`. Il codice 0 indica riuscita, 1 blocco o unità mancanti, 2 sintassi errata, 130 interruzione. Dopo un'interruzione si può riprendere o invertire il comando. Anche dopo una caduta della macchina, `ouf-accendi` usa l'ultima fotografia completa e verifica i processi già accesi. Se un cancello resta in attesa senza prova dell'avvio o dopo un segnale incerto, riavvia quel modulo e invia USR1 solo al nuovo processo verificato.
+
+Lo stato privato in `/var/lib/ouf-power` lega la fotografia JSON e la lista leggibile al ciclo. Gli argomenti restano in memoria, il file conserva eseguibile e impronta. Non eliminare stato, claim o ricevute. Un'uscita diversa da zero o per OOM viene registrata come «chiuso di forza» e consente di proseguire dopo la verifica di PID zero. Un container ancora acceso impedisce lo spegnimento della macchina.
+
+Il controllo del runner richiede cgroup v2. Un lavoro in corso blocca il comando prima delle modifiche. Lo spegnimento ferma il runner libero e usa il comando governato di R3 prima degli altri container. Se R3 rifiuta, il comando mostra il codice e tenta di ripristinare il runner. Una richiesta già consumata non viene ripetuta. Se lo stop si interrompe prima della richiesta, l'accensione lascia invariata la coppia R3 originale ancora accesa.
+
+Alla fine dell'avvio il comando ripristina i runner prima attivi e confronta stato e abilitazione delle unità fotografate. Attende i timer fino al limite di `runSeconds`. L'esito «piattaforma accesa, mancano» elenca le unità prima attive che mancano, sono inattive o hanno cambiato abilitazione. I container rimangono accesi. Si può rilanciare `ouf-accendi` per ripetere la verifica.
 
 Le attese predefinite sono 120 s per inventario, 30 s per comando Docker oltre alla grazia di 180 s per stop, 240 s per le pubblicazioni in /run e 240 s per la prontezza di ogni servizio. Fino a tre tentativi sulle letture transitorie. R3 ha 120 s per piano e 480 s per apply. Lo stato del guard viene letto prima del socket. In caso di diniego conservare lock, journal e protezioni.
 
@@ -40,7 +46,7 @@ Usare `--con-r3` solo per una richiesta esplicita con entrambi i ruoli fotografa
 ```bash
 python -B -m unittest discover -s tests -p test_accendi_spegni.py
 python -B scripts/build-ouf-power.py /tmp/ouf-power.tar.gz
-sudo -n bash tests/integration/accendi_spegni_docker.sh python:3.13-alpine
+bash tests/integration/accendi_spegni_docker.sh /usr/bin/docker /usr/bin/python3.13
 ```
 
-L'ultima prova richiede Linux, Docker già attivo e l'immagine locale indicata. Usa solo due CID temporanei senza rete, senza R3 e senza spegnimento host. La confezione usa gli oggetti Git locali fissati dal runbook.
+L'ultima prova si esegue dal checkout come root in un container Linux privilegiato con `--pid=host`, socket locale in `/run/docker.sock` e immagine già presente (`python:3.13-slim` o terzo argomento). Crea una rete interna, tre container e una cartella temporanea nel /run del nodo tramite /proc/1/root. Non usa R3 o systemd. La confezione usa gli oggetti Git locali fissati dal runbook.

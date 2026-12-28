@@ -1,32 +1,41 @@
 #!/usr/bin/env bash
-# Linux, root, local Python 3.13 image. No pull, no daemon-wide inventory.
+# Privileged Linux container, --pid=host, local engine socket. No pull.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-exec /usr/bin/python3.13 -I -B - "${1:-python:3.13-alpine}" <<'PY'
+exec "${2:-/usr/bin/python3.13}" -I -B - "${1:-/usr/bin/docker}" "${3:-python:3.13-slim}" <<'PY'
+from contextlib import ExitStack
 import http.client
 import json
 import os
-import socket
-import time
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 
 sys.path.insert(0, str(Path.cwd()))
-from tools.platform_restart.power import Cycle, CONFIG, read, checked, DOCKER
+from tools.platform_restart.power import Cycle, CONFIG, read, checked
 from tools.platform_restart.power_engine import InventoryDocker
 from tools.platform_restart.profile import GATE_LOOP, HEX, require
 
 require(os.geteuid() == 0, "Eseguire da root per procfs e setns")
+binary = str(Path(sys.argv[1]).resolve(strict=True))
+image = sys.argv[2]
 prefix = "test" + uuid.uuid4().hex[:16]
-image = sys.argv[1]
-require(not image.startswith("-"), "Immagine non valida")
+subnet = "198.18." + str(int(prefix[-2:], 16)) + "."
 owned = {}
+sock_path = "/run/docker.sock"
+begin = time.monotonic()
 
 
 class ScopedDocker(InventoryDocker):
+    interrupt = False
+    trigger_exit = False
+
     def command(self, *args, deadline=None):
         require(args[0] in ("inspect", "start", "stop", "kill") and args[-1] in owned,
                 "ID fuori dalla prova")
@@ -35,84 +44,151 @@ class ScopedDocker(InventoryDocker):
     def inventory(self, targets):
         return [self.inspect(cid) for cid in owned]
 
+    def change(self, action, cid, deadline):
+        super().change(action, cid, deadline)
+        if action == "stop" and self.interrupt:
+            self.interrupt = False
+            raise KeyboardInterrupt
+        if action == "stop" and self.trigger_exit:
+            # Drop the heartbeat after the plan. The first service exits on its
+            # own while Docker is waiting for the stubborn service's SIGTERM.
+            self.trigger_exit = False
+            marker.unlink()
 
-class NoProvider:
+
+class NoHost:
+    def snapshot(self):
+        return {}
+
     def closed(self, *, blocked):
         pass
 
 
 def docker(*args):
-    return subprocess.check_output([DOCKER, "--host", "unix:///run/docker.sock", *args],
-                                   timeout=60, text=True, env={"PATH": os.defpath}).strip()
+    return subprocess.check_output([binary, "--host", "unix://" + sock_path, *args],
+                                   timeout=8, text=True, env={"PATH": os.defpath, "DOCKER_CONFIG": work,
+                                                              "DOCKER_API_VERSION": "1.44"}).strip()
 
 
-with tempfile.TemporaryDirectory() as work:
-    directory = Path(work)
-    cfg = read(CONFIG)
-    cfg.update(stopSeconds=10, readySeconds=45, roles=[
-        ["archive", "healthy", 8080], ["application", "mcp", 8080, "/ready"]])
-    engine = ScopedDocker(dict(docker=dict(path=DOCKER, sha256=checked(DOCKER)), receipts=work,
-                                dockerSocket="/run/docker.sock", inventoryTimeoutSeconds=30, stopTimeoutSeconds=10))
-    def cycle(action, **kw):
-        return Cycle(directory, cfg, engine, NoProvider(), "test", print).run(action, **kw)
+def create(role, index, entry, cmd):
+    name = prefix + "-" + role
+    endpoint = dict(IPAMConfig=dict(IPv4Address=subnet + str(index)), Aliases=[role + "-alias"])
+    host = dict(NetworkMode=prefix, RestartPolicy=dict(Name="no"),
+                Mounts=[dict(Type="bind", Source=str(source), Target="/heartbeat", ReadOnly=True)])
+    body = dict(Image=image, Entrypoint=entry, Cmd=cmd, Labels={"test.ouf.owner":prefix},
+                HostConfig=host, NetworkingConfig=dict(EndpointsConfig={prefix:endpoint}))
+    conn = http.client.HTTPConnection("localhost", timeout=5)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(sock_path)
+        conn.sock = sock
+        conn.request("POST", "/v1.44/containers/create?name="+name, json.dumps(body),
+                     {"Content-Type":"application/json"})
+        response = conn.getresponse()
+        require(response.status == 201, f"Creazione {name} fallita ({response.status}), verificare immagine locale")
+        cid = json.load(response)["Id"]
+    require(HEX.fullmatch(cid), "ID non valido")
+    owned[cid] = name
+    stack.callback(docker, "rm", "-f", cid)
+    return cid
 
-    try:
-        # Seed the photo with running applications. The second PID 1 uses the
-        # exact gate, opened once for setup and once by the controller on restart.
-        for role in ("archive", "application"):
-            label = prefix + "-" + role
-            args = ["create", "--pull=never", "--network=none", "--restart=no",
-                    "--label", "test.ouf.owner="+prefix, "--name", label]
-            if role == "archive":
-                args += ["--health-cmd", "test -e /tmp/up", "--health-interval=1s", "--entrypoint",
-                         "python3", image, "-c",
-                         "import time,signal; signal.signal(15,lambda *_:exit()); open('/tmp/up','w').close(); time.sleep(600)"]
-            else:
-                code = """import signal,http.server
+
+def timeout(*_):
+    raise TimeoutError("Tempo della prova esaurito")
+
+
+service = """import signal,http.server,os,sys
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(204 if self.path == '/ready' else 404)
+        self.send_response(204 if sys.argv[1] == 'application' else 200)
         self.end_headers()
-signal.signal(15, lambda *_: exit())
-http.server.HTTPServer(('127.0.0.1',8080),Handler).serve_forever()
+role = sys.argv[1]
+signal.signal(signal.SIGTERM, signal.SIG_IGN if role == 'stubborn' else lambda *_:sys.exit(0))
+assert os.path.getsize('/heartbeat/up') > 0
+server = http.server.HTTPServer(('127.0.0.1',8080), Handler)
+server.timeout = 0.05
+while role != 'fall' or os.path.exists('/heartbeat/up'):
+    server.handle_request()
+sys.exit(23)
 """
-                # Preserve the entrypoint array without building or pulling images.
-                entry = ["/bin/sh", "-c", GATE_LOOP, "ouf-gated-application"]
-                body = dict(Image=image, Entrypoint=entry, Cmd=["/usr/local/bin/python3.13", "-c", code],
-                            Labels={"test.ouf.owner":prefix},
-                            HostConfig=dict(NetworkMode="none", RestartPolicy={"Name":"no"}))
-                conn = http.client.HTTPConnection("localhost", timeout=30)
-                with socket.socket(socket.AF_UNIX) as sock:
-                    sock.settimeout(30)
-                    sock.connect("/run/docker.sock")
-                    conn.sock = sock
-                    conn.request("POST", "/v1.44/containers/create?name="+label, json.dumps(body),
-                                 {"Content-Type":"application/json"})
-                    response = conn.getresponse()
-                    require(response.status == 201, "Creazione fixture fallita")
-                    cid = json.load(response)["Id"]
-            if role == "archive":
-                cid = docker(*args)
-            require(HEX.fullmatch(cid), "ID non valido")
-            owned[cid] = label
-            docker("start", cid)
-        step = dict(observation=dict(cid=cid), containerName=label)
+
+with ExitStack() as stack:
+    work = stack.enter_context(tempfile.TemporaryDirectory())
+    # Bind sources belong to the daemon host. Expose the very same subdirectory
+    # to the controller in this mount namespace, without a shared /run mount.
+    host_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/proc/1/root/run", prefix=prefix)))
+    local = Path("/run") / host_dir.name
+    if not local.exists():
+        local.symlink_to(host_dir, target_is_directory=True)
+        stack.callback(local.unlink)
+    require(local.samefile(host_dir), "Cartella temporanea diversa sul nodo")
+    source = local / "files"
+    source.mkdir()
+    marker = source / "up"
+    marker.write_text("ok")
+    cfg = read(CONFIG)
+    cfg.update(stopSeconds=1, readySeconds=6, runSeconds=8, roles=[
+        ["fall", "http", 8080, "/ready"], ["stubborn", "http", 8080, "/ready"],
+        ["application", "mcp", 8080, "/ready"]])
+    engine = ScopedDocker(dict(docker=dict(path=binary, sha256=checked(binary)), receipts=work,
+                                dockerSocket=sock_path, inventoryTimeoutSeconds=8, stopTimeoutSeconds=1))
+    boot = "first"
+    def cycle(action, **kw):
+        result = Cycle(Path(work), cfg, engine, NoHost(), boot, print, system=NoHost()).run(action, **kw)
+        print(result)
+        return result
+
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(50)
+    network = docker("network", "create", "--internal", "--subnet", subnet+"0/28", prefix)
+    require(HEX.fullmatch(network), "ID rete non valido")
+    stack.callback(docker, "network", "rm", network)
+    entry = ["/bin/sh", "-c", GATE_LOOP, "ouf-gated-application"]
+    for index, role in enumerate(("fall", "stubborn", "application"), 2):
+        cid = create(role, index, entry if role == "application" else [],
+                     ["/usr/local/bin/python3.13", "-c", service, role])
+        docker("start", cid)
         row = engine.inspect(cid)
-        gate = dict(entrypoint=entry, command=row["cmd"], imageId=row["image"])
-        deadline = time.monotonic()+15
-        while engine.gate_state(step, gate, deadline)[1] != "armed":
-            time.sleep(.1)
-        engine.command("kill", "--signal=USR1", cid)
-        while engine.gate_state(step, gate, deadline)[1] != "application":
-            time.sleep(.1)
-        cycle("stop", dry=True)
+        require(row["networks"][prefix]["static"] == subnet + str(index)
+                and ["bind", str(source), "/heartbeat", False] in row["mounts"], "IP o bind errato")
+        require(role+"-alias" in json.loads(docker("inspect", "-f",
+                '{{json (index .NetworkSettings.Networks "' + prefix + '").Aliases}}', cid)), "Alias assente")
+
+    step = dict(observation=dict(cid=cid), containerName=owned[cid])
+    gate = dict(entrypoint=entry, command=row["cmd"], imageId=row["image"])
+    deadline = time.monotonic()+5
+    for target in ("armed", "application"):
+        while engine.gate_state(step, gate, deadline)[1] != target:
+            time.sleep(.05)
+        if target == "armed":
+            engine.command("kill", "--signal=USR1", cid, deadline=deadline)
+    cycle("stop", dry=True)
+    engine.trigger_exit = True
+    result = cycle("stop")
+    forced = read(Path(work) / "stato.json")["forced"]
+    require(forced[prefix+"-fall"]["exitCode"] == 23 and forced[prefix+"-stubborn"]["exitCode"] == 137
+            and "chiuso di forza" in result, "Uscite forzate non registrate")
+    cycle("start", dry=True)
+    publish = threading.Timer(3, marker.write_text, args=("ok",))
+    publish.start()
+    stack.callback(publish.join)
+    stack.callback(publish.cancel)
+    cycle("start")
+    require(marker.exists(), "Manca la pubblicazione tardiva")
+    engine.interrupt = True
+    try:
         cycle("stop")
-        cycle("stop")
-        cycle("start", dry=True)
-        cycle("start")
-        cycle("start")
-        print("OK avvio, cancello e arresto isolati")
-    finally:
-        for cid in owned:
-            docker("rm", "-f", cid)
+    except KeyboardInterrupt:
+        require(not engine.interrupt and sum(r["running"] for r in engine.inventory(set())) == 2,
+                "Interruzione fuori sequenza")
+    else:
+        raise AssertionError("Manca l'interruzione")
+    cycle("start")
+    docker("kill", *owned)
+    boot = "second"
+    require("chiuso di forza" in cycle("start"), "Caduta non rilevata")
+    require(all(r["running"] for r in engine.inventory(set())), "Ripartenza incompleta")
+    signal.alarm(0)
+require(time.monotonic()-begin < 60, "Durata oltre un minuto")
+print(f"OK prova isolata in {time.monotonic()-begin:.1f} s")
 PY
