@@ -196,6 +196,8 @@ class Docker:
         obj = self.api("POST", "/containers/" + cid + "/exec", {"Cmd": command, "AttachStdout": False,
                                                                "AttachStderr": False, "Tty": False})
         path = "/exec/" + obj["Id"]
+        from .operation import before_effect
+        before_effect()
         self.api("POST", path + "/start", {"Detach": True, "Tty": False})
         for _ in range(self.p["readiness"]["attempts"]):
             status = self.api("GET", path + "/json")

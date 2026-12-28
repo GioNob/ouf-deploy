@@ -10,7 +10,7 @@ import tempfile
 
 from .contract import SHA, digest, matches, require
 from .docker import Docker
-from .operation import confirm, journal_history, named_effect, park, read, reason, reconcile, sync_dir
+from .operation import before_effect, confirm, journal_history, named_effect, park, read, reason, reconcile, sync_dir
 from .install_operation import check_aliases
 
 DATA = "/var/lib/postgresql/data"
@@ -230,6 +230,7 @@ def apply(profile, stamp, runtime=None):
 
         def create():
             guard()
+            before_effect()
             rt.api("POST", "/containers/create?name=" + name, req)
 
         cid = reconcile(root, "create", digest(req), created, create, proof="created.json")

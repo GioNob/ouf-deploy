@@ -669,8 +669,27 @@ class Pipeline(unittest.TestCase):
         for phase in ("plan", "apply", "bootstrap"):
             req.update(phase=phase, digest=stamp)
             review = github.invoke(req)
+            if phase == "bootstrap":
+                sql = Mock(side_effect=AssertionError("expired SQL dispatch"))
+                def late_ddl(db, pin):
+                    native = executor.bootstrap
+                    with patch.object(native, "inspect", return_value=dict(roleOid=None, databaseOid=None)), \
+                            patch.object(native, "check_source"), patch.object(native.instance, "password"), \
+                            patch.object(native, "confirm"), patch.object(native, "sync_dir"), \
+                            patch.object(native, "Path", return_value=f.root), \
+                            patch.object(native, "reconcile", side_effect=lambda *args: args[-1]()), \
+                            patch("time.time", return_value=5000000000):
+                        native.provision(db, pin, sql, final["instanceReceipt"])
+                with self.subTest("expired DDL"), patch.object(executor.bootstrap, "apply", side_effect=late_ddl), \
+                        self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+                    executor.execute(cfg, state, req, review)
+                with self.subTest("no DDL"):
+                    sql.assert_not_called()
             stamp = executor.execute(cfg, state, req, review)["digest"]
         self.assertEqual(store.read(state/"123/approvals"), ["apply"])
+        with self.subTest("bootstrap reply lost"), patch.dict(github.run, run_attempt=2), \
+                patch.object(executor.bootstrap, "apply", side_effect=AssertionError("replayed")):
+            self.assertEqual(executor.execute(cfg, state, req, github.invoke(req))["digest"], stamp)
         with patch.dict(draft["transport"], inbox="/other"), self.assertRaisesRegex(mandate.Held, "TRANSPORT"):
             executor.verify_transport(draft)
         parent = dict(github.run, conclusion="success", actor=dict(id=7), updated_at="2026-01-01T10:00:00Z")
@@ -708,7 +727,24 @@ class Pipeline(unittest.TestCase):
             invoke(req)
         with patch("time.time", return_value=5000000000), self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
             invoke(req)
-        result = invoke(req)
+        with patch.object(store, "begin_plan", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            invoke(req)
+        with self.subTest("slot only"), patch.object(store, "begin_plan", side_effect=InterruptedError), \
+                self.assertRaises(InterruptedError):
+            invoke(req, 2)
+        store.begin_plan(state/"124")
+        save = store.save
+        def lose_execution(path, value):
+            if path.name == "plan.execution":
+                raise InterruptedError
+            save(path, value)
+        with patch.object(store, "save", side_effect=lose_execution), self.assertRaises(InterruptedError):
+            invoke(req, 3)
+        self.assertTrue((state/"124/plan.host").is_file())
+        with patch.object(install, "plan", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            invoke(req, 4)
+        self.assertTrue((state/"124/plan.execution").is_file())
+        result = invoke(req, 5)
         other = dict(req, run="125")
         other["digest"] = mandate.intent(other)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
@@ -721,12 +757,53 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(InterruptedError):
             invoke(req)
         apply.side_effect = None
+        for effect in ("create", "start", "migration"):
+            def expired(p, stamp, rt):
+                with patch("time.time", return_value=5000000000), patch.object(install, "confirm"), \
+                        patch.object(install, "record"), patch.object(install, "read", return_value={}), \
+                        patch("module_release.generation.review", return_value=dict(mode="dedicated")), \
+                        patch("module_release.generation.complete_dedicated"):
+                    if effect == "create":
+                        install.dispatch_create(p, rt, {})
+                    elif effect == "start":
+                        install.start_once(rt, f.root, "cid")
+                    else:
+                        dedicated = dict(p, migration=dict(mode="dedicated", command=["migrate"]))
+                        install.prepare_signal(dedicated, rt, f.root, Mock(), dict(cid="cid", generation="g"))
+                return dict(status="RETRY", reason="WAIT")
+            with self.subTest(effect), patch.object(install, "apply", side_effect=expired), \
+                    self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+                invoke(req, 2)
+        for action in ("create", "start", "migrate"):
+            with self.subTest(action):
+                getattr(install.engine.return_value, action).assert_not_called()
         self.assertEqual(invoke(req, 2)["status"], "RETRY")
         self.assertEqual(invoke(req, 3)["status"], "RETRY")
         self.assertEqual(store.read(state/"124/approvals"), [])
         store.save(state/"124/apply.result", dict(status="READY"))
         with self.assertRaisesRegex(mandate.Held, "WINDOW_ALREADY_USED"):
             invoke(req)
+        with self.subTest("missing installed pointer"), patch("module_operation.Path", return_value=f.root), \
+                patch.object(install, "snapshot", return_value="b"*64):
+            ready = dict(status="READY", planSha256=req["digest"], cid="a"*64, frameSha256="b"*64)
+            store.save(state/"124/apply.result", ready, replace=True)
+            native = f.root / req["digest"]
+            native.mkdir()
+            store.save(native/"plan.json", body)
+            store.save(native/"receipt.json", ready)
+            install.engine.return_value.inspect.return_value = dict(Id="a"*64, State=dict(Running=True))
+            apply.return_value = ready
+            with patch.object(install.engine.return_value, "inspect", return_value=dict(Id="c"*64)), \
+                    self.assertRaisesRegex(mandate.Held, "INSTALL_POINTER_DRIFT"):
+                invoke(req, 4)
+            self.assertFalse((state/"module-onboarding.installed").exists())
+            with self.subTest("temporary inspection failure"), \
+                    patch.object(install.engine.return_value, "inspect", side_effect=TimeoutError):
+                self.assertEqual(invoke(req, 5)["status"], "RETRY")
+            self.assertEqual(invoke(req, 5)["receipt"], ready)
+            self.assertEqual(store.read(state/"module-onboarding.installed")["run"], "124")
+            with self.assertRaisesRegex(mandate.Held, "WINDOW_ALREADY_USED"):
+                invoke(req, 7)
         self.semantic_chain(f, github, final, parent)
         store.save(state/"d213-active", None, replace=True)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
@@ -761,12 +838,11 @@ class Pipeline(unittest.TestCase):
             return mandate.authorize(req, cfg, get, state)
         stamp = mandate.digest(store.read(state/"124/plan")["plan"])
         journal = f.root/stamp
-        journal.mkdir()
         self.enterContext(patch.object(executor, "Path", return_value=f.root))
-        ready = dict(status="READY", planSha256=stamp)
-        store.save(state/"124/apply.result", ready, replace=True)
-        store.save(journal/"receipt.json", ready)
-        store.save(state/"module-onboarding.installed", dict(run="124", phase="apply", planSha256=stamp))
+        ready = store.read(state/"124/apply.result")
+        self.assertEqual(ready, store.read(journal/"receipt.json"))
+        self.assertEqual(store.read(state/"module-onboarding.installed"),
+                         dict(run="124", phase="apply", planSha256=stamp))
         with self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
             authorize()
         gateway = dict(operation="gateway-release", run="125", windowRun="123", attempt="1",
@@ -795,6 +871,7 @@ class Pipeline(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
             grant(other)
         snapshot = dict(projectionSha256="d"*64, stage="AVVIO", onboarding=executor.gateway_onboarding(state, cfg),
+                        generation="same", profile="same", ci=dict(runId=1),
                         scope=gateway["digest"], windowSnapshot=mandate.digest(store.read(state/"123/plan")["gateway"]))
         store.save(state/"125/gateway.plan", snapshot)
         store.save(state/"125/gateway.plan.review", dict(request=gateway, review=review))
@@ -810,7 +887,7 @@ class Pipeline(unittest.TestCase):
         with patch.dict(parent, actor=dict(id=8)), self.assertRaisesRegex(mandate.Held, "WINDOW_RUN"):
             authorize()
         plan = copy.deepcopy(fixtures.return_proof(final, f.root)["semantic"]["plan"])
-        plan.update(queue=[], head=51, request=dict(Env=[]), intent=mandate.intent(req), profileSha256=mandate.digest(cfg))
+        plan.update(queue=[], head=51, sequence=52, request=dict(Env=[]), intent=mandate.intent(req), profileSha256=mandate.digest(cfg))
         stage = dict(parent=mandate.digest(plan), issue=dict(planSha256="f"*64), cid="1"*64,
                      generationReview=pipeline.database.full_inventory(final["inventories"]["semantic"]["history"]),
                      profile=dict(image=plan["successorImage"]["ci"]["imageId"]))
@@ -868,11 +945,44 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             cut.execute(authorize(github.reviews, attempt=2))
         cut.finish.side_effect = None
-        cut.finish.return_value = dict(readiness="UP", worker="on", ingress="VERIFIED")
+        cut.finish.return_value = dict(readiness="UP", worker="on", ingress="VERIFIED", probe="C_PROBE_PASSED")
         signed = cut.execute(authorize(github.reviews, attempt=3))
         self.assertEqual(cut.execute(authorize(github.reviews, attempt=4)), signed)
         cut.close_forward.assert_called_once()
         self.assertEqual(store.read(cut.path/"approvals"), ["sign"])
+        archive = dict(head=52, result=mandate.digest(store.read(cut.path/"result")),
+                       pointers=dict(forward=dict(run="126", plan=mandate.digest(plan))))
+        store.save(cut.path/"closed-forward", archive)
+        store.save(state/"completed-forward", dict(run="126", archive=mandate.digest(archive)))
+        udp = dict(operation="module-install", module="udp", windowRun="123", run="128",
+                   phase="plan", commit=cfg["commit"], attempt="1")
+        udp["digest"] = mandate.intent(udp)
+        def next_module():
+            return executor.derive(cfg, state, udp, dict(actor=dict(id=7), created_at="2026-01-02"), lambda _: parent)
+        (state/"127").mkdir()
+        store.save(state/"127/approvals", ["apply"])
+        followup = dict(gateway, run="127", phase="apply")
+        del followup["windowRun"]
+        second = dict(snapshot, parent=head, scope=mandate.intent(followup))
+        del second["windowSnapshot"]
+        for change in (dict(parent=None), dict(onboarding="other"), dict(generation="other"),
+                       dict(stage="APERTO"), dict(projectionSha256="a"*64), {}):
+            current = dict(second, **change)
+            followup["digest"] = mandate.digest(current)
+            store.save(state/"127/gateway.apply.review", dict(request=followup, review="b"*64), replace=True)
+            new = dict(status="APPLIED", run="127", digest=GatewayRelease.return_stamp(current))
+            for name, value in (("gateway-head", new), ("127/gateway.snapshot", current),
+                                ("127/gateway.apply.result", new)):
+                store.save(state/name, value, replace=True)
+            if change:
+                with self.assertRaises(mandate.Held):
+                    next_module()
+            else:
+                store.save(state/"127/approvals", [], replace=True)
+                with self.assertRaisesRegex(mandate.Held, "WINDOW_GATEWAY_DRIFT"):
+                    next_module()
+                store.save(state/"127/approvals", ["apply"], replace=True)
+                self.assertTrue(next_module())
 
     def test_window_profile_derivation(self):
         import d213 as executor

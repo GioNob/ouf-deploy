@@ -38,7 +38,7 @@ def installed_worker(root, cfg):
     return digest(read(path / "maintenance.proof"))
 
 
-def maintenance_proof(profile, rt, directory, receipt):
+def maintenance_proof(profile, rt, directory, receipt, guard=None):
     """Run one private cycle as the installed user. Never dispatch a second running exec."""
     from module_release import generation, install_operation as install
     cid = receipt["cid"]
@@ -61,6 +61,8 @@ def maintenance_proof(profile, rt, directory, receipt):
     key = f"maintenance-{index}.exec"
     if not (directory / key).exists():
         command = ["/usr/local/bin/ouf-mcp", "maintenance-worker", "--once"]
+        if guard:
+            guard()
         created = rt.api("POST", "/containers/" + cid + "/exec",
                          dict(Cmd=command, User="10005:10005", AttachStdout=False, AttachStderr=False, Tty=False))
         need(hex64(created["Id"]), "WORKER_EXEC_INVALID")
@@ -76,6 +78,8 @@ def maintenance_proof(profile, rt, directory, receipt):
             code = status["ExitCode"]
             if code is None and not attempt:
                 live()
+                if guard:
+                    guard()
                 rt.api("POST", path + "/start", dict(Detach=True, Tty=False))
             elif code == 0:
                 generation.confirm_available(profile, rt, live)
@@ -116,7 +120,8 @@ class ModuleInstall:
                     pending = dict(status="RETRY", reason="CATALOGUE_PENDING", digest=req["digest"], sameRun=True)
                     save(path / (phase + ".retry"), pending, replace=True)
                     return pending
-            active(path.parent, parent, read(parent / "plan"))
+            window = read(parent / "plan")
+            active(path.parent, parent, window)
         if phase == "plan":
             result = install.plan(profile, rt, resume=req.get("resumePlan"))
             if result["status"] == "RETRY":
@@ -140,11 +145,26 @@ class ModuleInstall:
             if "windowRun" in req:
                 need(read(parent / (req["module"] + ".plan")) == dict(run=req["run"], digest=stamp),
                      "WINDOW_PLAN_DRIFT")
-            result = install.apply(profile, stamp, rt)
+                if (path / "apply.result").exists():
+                    ready = read(path / "apply.result")
+                    journal = Path(profile["journal"]) / stamp
+                    need(ready.get("status") == "READY" and ready.get("planSha256") == stamp
+                         and read(journal / "receipt.json") == ready and read(journal / "plan.json") == proposal["plan"]
+                         and not any((journal / name).exists() for name in
+                                     ("park-intent.json", "parked.json", "failure.json", "install-return.json"))
+                         and (req["module"] != "mcp" or (path / "maintenance.proof").is_file()),
+                         "INSTALL_POINTER_DRIFT")
+                from d213 import guarded
+                result = guarded(window, install.apply, profile, stamp, rt)
+            else:
+                result = install.apply(profile, stamp, rt)
             if result["status"] == "READY" and "generation" in profile and req["module"] == "mcp":
                 from module_release.generation import transient
                 try:
-                    maintenance_proof(profile, rt, path, result)
+                    if "windowRun" in req:
+                        maintenance_proof(profile, rt, path, result, lambda: active(path.parent, parent, window))
+                    else:
+                        maintenance_proof(profile, rt, path, result)
                 except (OSError, ReleaseHeld) as error:
                     if not transient(error):
                         raise
@@ -163,10 +183,20 @@ class ModuleInstall:
             tip = path.parent / ("module-" + req["module"] + ".installed")
             pointer = {"run": req["run"], "phase": phase, "planSha256": stamp}
             if not tip.exists() or read(tip) != pointer:
-                current = rt.inspect(profile["container"], missing=True)
-                need(current and current["Id"] == result["cid"] and install.snapshot(current) == result["frameSha256"],
-                     "INSTALL_POINTER_DRIFT")
-                save(tip, pointer, replace=True)
+                try:
+                    current = rt.inspect(profile["container"], missing=True)
+                    need(current and current["Id"] == result["cid"]
+                         and install.snapshot(current) == result["frameSha256"], "INSTALL_POINTER_DRIFT")
+                    if "windowRun" in req:
+                        active(path.parent, parent, window)
+                    save(tip, pointer, replace=True)
+                except (OSError, ReleaseHeld) as error:
+                    from module_release.generation import transient
+                    if "windowRun" not in req or not transient(error):
+                        raise
+                    pending = dict(status="RETRY", digest=stamp, reason="INSTALL_POINTER_PENDING", sameRun=True)
+                    save(path / "apply.retry", pending, replace=True)
+                    return pending
         return {"status": result["status"], "digest": stamp, "receipt": result}
 
 

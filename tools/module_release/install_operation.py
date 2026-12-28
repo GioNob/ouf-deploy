@@ -330,7 +330,9 @@ def finish(p, rt, root, req, defaults, networks, cid):
             if transient(exc):
                 raise operation.SignalRetry(reason(exc)) from None
             raise
+        operation.before_effect()
         record(root, "signal.json", signal)
+        operation.before_effect()
         try:
             rt.signal(cid)
         except Exception as exc:
@@ -496,6 +498,7 @@ def apply(p, stamp, runtime=None):
             elif not pending:
                 # The same immutable image is used if CREATE needs another dispatch.
                 archive.seek(0)
+                operation.before_effect()
                 rt.load(archive, body["artifact"])
                 frame_spec.check_image_volumes(rt.image_defaults(req["Image"]).get("Volumes"), p)
                 current, _, _ = observe(p, rt, verified_package=(body["artifact"], defaults))
@@ -668,8 +671,10 @@ def prepare_signal(p, rt, root, live, signal):
                 proof = review(p, rt, None, live(), plan)
                 if proof["mode"] == "dedicated":
                     require(rt.process(live(), gated=True), "GATE_CHANGED")
+                operation.before_effect()
                 record(root, "install-migration.json", proof)
                 if proof["mode"] == "dedicated" and not atomic_mcp(p):
+                    operation.before_effect()
                     dispatch_once(rt.migrate, signal["cid"], p["migration"]["command"])
             proof = read(root, "install-migration.json")
             if p["migration"]["mode"] == "dedicated":
@@ -678,7 +683,7 @@ def prepare_signal(p, rt, root, live, signal):
                 require(review(p, rt, None, live(), plan) == proof, "MIGRATION_INVENTORY_CHANGED")
             require(rt.process(live(), gated=True), "GATE_CHANGED")
         except Exception as exc:
-            if transient(exc):
+            if isinstance(exc, operation.EffectDenied) or transient(exc):
                 raise
             raise GateFailure(reason(exc), signal["generation"]) from None
     else:
@@ -751,6 +756,7 @@ def ordinary_owner(p, rt, root, claim):
 
 
 def dispatch_create(p, rt, req):
+    operation.before_effect()
     try:
         return rt.create(p["container"], req)
     except Exception:
@@ -777,6 +783,7 @@ def create_install(p, rt, root, body, req, defaults, claim, *, returning=False):
 def start_once(rt, root, cid):
     require(not any((root / name).exists() for name in ("generation.json", "signal.json")), "GENERATION_CHANGED")
     confirm(root, "start-intent.json", {"cid": cid})
+    operation.before_effect()
     rt.start(cid)
 
 

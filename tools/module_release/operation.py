@@ -1,5 +1,6 @@
 """Typed module-release entry points. Caller authenticates phase and owns the installation lock."""
 
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,6 +13,19 @@ from .docker import Docker
 from .persistent_paths import check_persistent_paths
 from .frame import (baseline, check_body, check_created_networks, check_live_networks, endpoint, epoch, merge_image,
                     provenance_labels, request, snapshot)
+
+
+class EffectDenied(Held):
+    """The enclosing approval expired before dispatch."""
+
+
+effect_guard = ContextVar("effect_guard", default=None)
+
+
+def before_effect():
+    guard = effect_guard.get()
+    if guard is not None:
+        guard()
 
 
 def reason(exc):
@@ -781,9 +795,11 @@ def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False
         require(current is not None, "CREATE_UNCERTAIN")
     if not pending:
         require(current is None and not (root / proof).exists(), step.upper() + "_WITHOUT_INTENT")
+        before_effect()
         record(root, claim, intent)
     if current is None:
         require(restart or not (root / proof).exists(), step.upper() + "_CONFIRMED_EFFECT_MISSING")
+        before_effect()
         try:
             perform()
         except (OSError, Held):

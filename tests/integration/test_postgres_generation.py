@@ -444,6 +444,9 @@ public class Start {
                     time.sleep(2)
                 self.assertEqual(result["status"], expected)
                 parent = result["digest"]
+            with patch.dict(f.run, run_attempt=2), patch.object(executor.bootstrap, "apply") as replay:
+                self.assertEqual(executor.execute(f.cfg, f.state, req, f.invoke(req)), result)
+                replay.assert_not_called()
             records = store.read(f.state / "123/bootstrap.result")
             self.assertEqual(mandate.digest(records), parent)
             self.assertEqual(store.read(f.state / "123/approvals"), ["apply"])

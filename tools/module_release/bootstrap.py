@@ -9,7 +9,7 @@ from threading import Timer
 
 from . import instance
 from .contract import SHA, digest, matches, require
-from .operation import confirm, reason, reconcile, sync_dir
+from .operation import before_effect, confirm, reason, reconcile, sync_dir
 from .postgres import INVENTORY
 
 
@@ -210,6 +210,7 @@ REVOKE {owner} FROM :"role";
 SET LOCAL ROLE :"role";''')
         sql.append(f"INSERT INTO ouf_mcp.schema_migration(version,checksum) VALUES ({version},'{row['checksum']}');")
     sql.append("COMMIT;")
+    before_effect()
     return subprocess.run(args, input="\n".join(sql).encode(), stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, timeout=120).returncode == 0
 
@@ -256,6 +257,7 @@ def prepare_database(p, peer, facts, root, stamp):
                            system=peer["system"], marker="module-bootstrap/" + stamp).items():
         args.extend(["-v", key + "=" + value])
     query = PREPARE.replace("PASSWORD_VALUE", secret).replace("ADMIN_STEP", admin_sql(p))
+    before_effect()
     result = subprocess.run(args, input=query.encode(), stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=120)
     if result.returncode == 2:
@@ -331,6 +333,7 @@ def provision(profile, stamp, sql, peer):
         if step == "admin":
             prepare_database(profile, peer, facts, root, stamp)
         else:
+            before_effect()
             sql(query)
         facts = inspect(sql, peer)
 

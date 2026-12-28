@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 import time
 
-from mandate import digest, intent, need
-from module_release import bootstrap, instance
+from mandate import Held, digest, hex64, intent, need
+from module_release import bootstrap, instance, operation
 from module_release.operation import confirm
 from store import bound, read, save
 
@@ -40,6 +40,26 @@ def check_deadline(req):
     except (TypeError, ValueError):
         need(False, "WINDOW_DEADLINE_INVALID")
     need(time.time() < end.timestamp(), "WINDOW_EXPIRED")
+
+
+def guarded(proposal, action, *args):
+    # The executor lock protects the active pointer, but time advances during native checks.
+    def guard():
+        try:
+            check_deadline(proposal["request"])
+        except Held as error:
+            raise operation.EffectDenied(str(error)) from None
+
+    token = operation.effect_guard.set(guard)
+    try:
+        result = action(*args)
+        if result.get("reason") in ("WINDOW_EXPIRED", "WINDOW_DEADLINE_INVALID"):
+            raise Held(result["reason"])
+        return result
+    except operation.EffectDenied as error:
+        raise Held(str(error)) from None
+    finally:
+        operation.effect_guard.reset(token)
 
 
 def target(cfg):
@@ -144,6 +164,32 @@ def gateway_onboarding(state, cfg):
     active(state, parent, proposal)
     previous_steps(state, parent, "semantic", cfg)
     return digest([window, read(state / "module-onboarding.installed")])
+
+
+def gateway_descendant(state, cfg, head, original):
+    if head == original:
+        return
+    from gateway_operation import private_gateway
+    first = private_gateway(state, cfg, original)
+    binding = gateway_onboarding(state, cfg)
+    seen = set()
+    while head != original:
+        current = private_gateway(state, cfg, head)
+        run = head["run"]
+        directory = state / run
+        need(run not in seen and read(directory / "approvals") == ["apply"]
+             and current.get("onboarding") == first.get("onboarding") == binding
+             and all(current[k] == first[k] for k in ("generation", "profile", "ci")),
+             "WINDOW_GATEWAY_DRIFT")
+        review = read(directory / "gateway.apply.review")
+        request = review["request"]
+        need(hex64(review["review"]) and request["run"] == run and request["phase"] == "apply"
+             and request["commit"] == cfg["commit"] and request["operation"] == "gateway-release"
+             and "windowRun" not in request and "opening" not in request
+             and request["digest"] == digest(current) and current["scope"] == intent(request),
+             "WINDOW_GATEWAY_DRIFT")
+        seen.add(run)
+        head = current["parent"]
 
 
 def semantic_inputs(cfg, batch, receipt):
@@ -267,11 +313,13 @@ def window_parent(cfg, state, req, run, get):
     elif module != "onboarding":
         need((state / "gateway-head").is_file() and (state / "completed-forward").is_file(), "WINDOW_ORDER")
         from gateway_operation import semantic_parent
-        plan = semantic_parent(state, cfg, read(state / "gateway-head"))
+        head = read(state / "gateway-head")
+        plan = semantic_parent(state, cfg, head)
         need((parent / "semantic.run").is_file(), "WINDOW_ORDER")
         sem = read(parent / "semantic.run")
         directory = state / sem["run"]
-        need(sem["window"] == digest(proposal) and sem["gateway"] == read(state / "gateway-head")
+        gateway_descendant(state, cfg, head, sem["gateway"])
+        need(sem["window"] == digest(proposal)
              and read(state / "completed-forward")["run"] == sem["run"]
              and read(directory / "sign.retry")["status"] == "COMPLETE"
              and read(directory / "approvals") == ["sign"] and read(directory / "plan") == plan
@@ -349,7 +397,7 @@ def execute(cfg, state, req, review):
                 save(current, token, replace=True)
                 save(directory / "activated", token)
             active(state, directory, proposal)
-            peer = checked(instance.apply(pg, digest(plan)), "READY", plan)
+            peer = checked(guarded(proposal, instance.apply, pg, digest(plan)), "READY", plan)
             need(peer == dict(plan, status="READY", planSha256=digest(plan),
                               postgresCid=peer["postgresCid"], system=peer["system"])
                  and peer["system"] != plan["sourceSystem"] and peer["postgresCid"] != plan.get("sourceCid"),
@@ -364,11 +412,20 @@ def execute(cfg, state, req, review):
              and instance.approved(db["mcp"]) == group["instanceReceipt"], "DATABASE_GROUP_DRIFT")
         need(group["plans"] == {m: bootstrap.proposal(db[m], group["instanceReceipt"]) for m in MODULES},
              "DATABASE_GROUP_DRIFT")
-        receipts = {}
+        saved = directory / "bootstrap.result"
+        replay = saved.is_file()
+        receipts = read(saved)["bootstrapReceipts"] if replay else {}
+        need(not replay or set(receipts) == set(MODULES), "DATABASE_RECEIPT_DRIFT")
         for module in MODULES:
             body = group["plans"][module]
             active(state, directory, proposal)
-            receipts[module] = checked(bootstrap.apply(db[module], digest(body)), "CREATED", body)
+            if replay:
+                row = receipts[module]
+                need(row == dict(body, status="CREATED", planSha256=digest(body),
+                                 roleOid=row["roleOid"], databaseOid=row["databaseOid"]), "DATABASE_RECEIPT_DRIFT")
+            else:
+                receipts[module] = checked(guarded(proposal, bootstrap.apply, db[module], digest(body)),
+                                           "CREATED", body)
         for key in ("databaseOid", "roleOid"):
             values = {row[key] for row in receipts.values()}
             need(len(values) == len(MODULES) and all(re.fullmatch("[1-9][0-9]*", v) for v in values),

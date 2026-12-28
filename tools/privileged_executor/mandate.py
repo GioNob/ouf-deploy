@@ -339,6 +339,8 @@ def authorize(req, policy, get, state):
              or databases and (directory / "plan.review").is_file()
              or window_semantic and (state / req["windowRun"] / "semantic.run").is_file()
              or derived and (directory / "plan.execution").is_file()
+             or derived and installing and phase == "plan"
+             and (state / req["windowRun"] / (req["module"] + ".run")).is_file()
              or gateway and derived and (state / req["windowRun"] / "gateway-AVVIO.run").is_file()
              or gateway and (directory / f"gateway.{phase}.review").is_file()),
              "RUN_NOT_AUTHORIZED")
@@ -413,7 +415,12 @@ def authorize(req, policy, get, state):
         if databases or (installing and separate):
             from store import read
             if directory.exists():
-                if databases and not any(directory.iterdir()):
+                # derive has already matched the complete reservation, including run and intent.
+                initializing = installing and derived and attempt > 1 and not receipt.exists()
+                if initializing:
+                    need(all(p.name in ("approvals", "plan.host") for p in directory.iterdir()),
+                         "PLAN_RETRY_DRIFT")
+                if (databases or initializing) and not any(directory.iterdir()):
                     save(directory / "approvals", [])
                 need(read(directory / "approvals") == [] and not (directory / "plan").exists()
                      and (databases or derived or (directory / "plan.retry").is_file())
@@ -421,7 +428,11 @@ def authorize(req, policy, get, state):
                           read(directory / "plan.review") == {"request": req, "review": review}),
                      "PLAN_RETRY_DRIFT")
                 if installing:
+                    if initializing and not (directory / "plan.host").exists():
+                        save(directory / "plan.host", host)
                     need(read(directory / "plan.host") == host, "PLAN_RETRY_DRIFT")
+                    if initializing:
+                        save(receipt, install_execution(req, runner, job_id, review))
                     if derived:
                         original = read(receipt)
                         need(original == install_execution(req, runner, original["jobId"], review), "PLAN_RETRY_DRIFT")
@@ -459,7 +470,8 @@ def authorize(req, policy, get, state):
                  "DATABASE_REVIEW_DRIFT")
         need(index == 1 and digest(read(directory / parent)) == req["digest"]
              and read(directory / "plan")["request"] == dict(req, phase="plan", digest=intent(req))
-             and not (directory / (phase + ".result")).exists(), "DATABASE_REVIEW_DRIFT")
+             and (not (directory / (phase + ".result")).exists()
+                  or phase == "bootstrap" and attempt > 1 and record.is_file()), "DATABASE_REVIEW_DRIFT")
         if record.exists():
             need(read(record) == claim, "DATABASE_REVIEW_DRIFT")
         else:
@@ -487,8 +499,13 @@ def authorize(req, policy, get, state):
     if installing:
         from store import read
         if derived:
+            retry = directory / "apply.retry"
+            repair = (phase == "apply" and receipt.is_file()
+                      and (attempt > 1 or retry.is_file() and read(retry).get("reason") == "INSTALL_POINTER_PENDING")
+                      and (directory / "apply.review").is_file()
+                      and not (state / ("module-" + req["module"] + ".installed")).exists())
             need(index == 0 and read(directory / "approvals") == []
-                 and not (directory / "apply.result").exists() and not (directory / "apply.held").exists(),
+                 and (repair or not (directory / "apply.result").exists()) and not (directory / "apply.held").exists(),
                  "WINDOW_ALREADY_USED")
             review = proof
         execution = install_execution(req, runner, job_id, review)
@@ -496,7 +513,8 @@ def authorize(req, policy, get, state):
         retry = directory / (phase + ".retry")
         if attempt > 1 and receipt.is_file() and (derived or retry.is_file()):
             original = read(receipt)
-            need(not (directory / (phase + ".result")).exists() and not (directory / (phase + ".held")).exists()
+            need((derived and repair or not (directory / (phase + ".result")).exists())
+                 and not (directory / (phase + ".held")).exists()
                  and (not retry.is_file() or read(retry)["status"] == "RETRY")
                  and original == install_execution(req, runner, original["jobId"], review), "MODULE_INSTALL_REVIEW_DRIFT")
             execution = original
