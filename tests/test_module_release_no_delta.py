@@ -36,7 +36,7 @@ FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
 # Compare the original bytes, including whitespace, key order and trailing text.
 # Only diagnostics in messages and reason fields have a volatile source line.
 _LOCATION = re.compile(
-    rb'((?:"(?:reason|rollbackReason)"\s*:\s*"|^| cause=)'
+    rb'((?:"(?:reason|rollbackReason|releaseReason)"\s*:\s*"|^| cause=)'
     rb'(?:RELEASE_IO_OR_INPUT_ERROR/|A2_EVIDENCE_UNPROVEN/)[A-Za-z_]\w*@[\w.-]+:)[1-9]\d*(?=$|\s|")'
 )
 
@@ -47,7 +47,7 @@ def parity(value):
         raw = value.encode() if isinstance(value, str) else value
         return type(value), _LOCATION.split(raw)
     if isinstance(value, dict):
-        return {key: parity(item) if isinstance(key, Path) or key in ("reason", "rollbackReason") else item
+        return {key: parity(item) if isinstance(key, Path) or key in ("reason", "rollbackReason", "releaseReason") else item
                 for key, item in value.items()}
     if isinstance(value, (tuple, list)):
         return type(value)(map(parity, value))
@@ -733,6 +733,9 @@ class NoDeltaParity(ReleaseReferences):
             self.assertNotEqual(parity(row), parity(row.replace(old, new)))
         other = row.replace(b"reason", b"note")
         self.assertNotEqual(parity(other), parity(other.replace(b"411", b"432", 1)))
+        release = row.replace(b"reason", b"releaseReason")
+        self.assertEqual(parity(release), parity(release.replace(b':411"', b':432"')))
+        self.assertNotEqual(parity(release), parity(release.replace(b"OSError", b"KeyError")))
 
     def test_DEP_58LM_02_executor_preserves_malformed_request_errors(self):
         marker = "private-executor-delta"
@@ -836,7 +839,7 @@ class NoDeltaParity(ReleaseReferences):
                 fixture_case.call(retention.BATCH, run="4")
                 self.assertEqual(len(fixture_case.work), 2)
                 errors.append(outcomes)
-        self.assertEqual(errors[1], [f"{error} claim=release-signal.json" for error in errors[0]])
+        self.assertEqual(parity(errors[1]), parity([f"{error} claim=release-signal.json" for error in errors[0]]))
         print("I/O matrix: 4 injected reads (retention-catalog.json, admin and batch, both executors)", flush=True)
 
     def test_DEP_58QM_01_predecessor_receipt_uses_issuing_release(self):

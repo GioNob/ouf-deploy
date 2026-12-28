@@ -34,7 +34,8 @@ class Trace:
                 if module not in ("store", "module_release.operation", "tools.module_release.transport") or not path.is_relative_to(root):
                     return publish(src, dst, *args, **kwargs)
                 while ((frame.f_globals["__name__"], frame.f_code.co_name) in {
-                        ("store", "save_bytes"), ("store", "save"), ("module_release.operation", "record"),
+                        ("store", "save_bytes"), ("store", "save"), ("store", "_effect"),
+                        ("module_release.operation", "record"),
                         ("module_release.operation", "confirm")}):
                     frame = frame.f_back
                 writer = frame.f_globals["__name__"] + "." + frame.f_code.co_qualname

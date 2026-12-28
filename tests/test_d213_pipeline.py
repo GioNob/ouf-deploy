@@ -894,6 +894,18 @@ class Pipeline(unittest.TestCase):
         store.save(state/"125/gateway.plan", snapshot)
         store.save(state/"125/gateway.plan.review", dict(request=gateway, review=review))
         apply = dict(gateway, phase="apply", digest=mandate.digest(snapshot))
+        # A skipped Gateway review must still be backed by the exact D213 approval.
+        altered = store.read(state / "123/apply.review")
+        altered["request"]["digest"] = "0"*64
+        for name, invalid in (("approvals", []), ("apply.review", altered)):
+            path = state / "123" / name
+            original = store.read(path)
+            store.save(path, invalid, replace=True)
+            try:
+                with self.assertRaisesRegex(mandate.Held, "WINDOW_PARENT_DRIFT"):
+                    grant(apply)
+            finally:
+                store.save(path, original, replace=True)
         grant(apply)
         self.assertEqual(store.read(state/"125/approvals"), [])
         head = dict(status="APPLIED", run="125", digest=GatewayRelease.return_stamp(snapshot))

@@ -38,7 +38,7 @@ class SemanticArtifact(unittest.TestCase):
         self.get = {"/actions/runs/42": self.run, "/actions/artifacts/19": self.obj,
                     f"/pulls/{ci['pullRequest']}": pr, "/git/commits/" + TESTED: self.tree}.__getitem__
         self.loaded = False
-        self.enterContext(patch("store.trusted", side_effect=lambda path, **kw: path))
+        self.enterContext(patch("store.trusted", side_effect=lambda path, **kw: Path(path)))
         def engine(method, path, **kw):
             if kw.get("missing") and not self.loaded:
                 return None

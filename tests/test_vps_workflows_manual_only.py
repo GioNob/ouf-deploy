@@ -78,7 +78,7 @@ def needs_of(job):
 
 
 class ManualVpsWorkflows(unittest.TestCase):
-    def assert_review(self, jobs, phase):
+    def assert_review(self, jobs, phase, workflow):
         job, name = jobs[phase], "review_" + phase
         review = jobs[name]
         self.assertNotIn("environment", job, phase)
@@ -91,7 +91,16 @@ class ManualVpsWorkflows(unittest.TestCase):
         condition = str(job.get("if", ""))
         self.assertNotIn("always()", condition)
         self.assertNotIn("failure()", condition)
-        if "cancelled()" in condition:
+        if workflow == "gateway-release" and phase == "apply":
+            # D213 verifies the parent approval again at apply (test_window_one_review_and_same_run_retry).
+            self.assertEqual(review["needs"], "plan")
+            self.assertEqual(review["if"], "needs.plan.outputs.phase == 'apply' && inputs.window_run == ''")
+            self.assertEqual(condition, (
+                "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.phase == 'apply' && "
+                "(needs.review_apply.result == 'success' || (inputs.action == 'release' && "
+                "inputs.window_run != '' && needs.review_apply.result == 'skipped'))"
+            ))
+        elif "cancelled()" in condition:
             # A status function drops the implicit success(): the review must be explicit.
             self.assertIn(f"needs.{name}.result == 'success' &&", condition)
             self.assertNotIn("||", condition.split(f"needs.{name}.result == 'success' &&")[0])
@@ -112,7 +121,7 @@ class ManualVpsWorkflows(unittest.TestCase):
                 self.assertEqual({key for key in jobs if key.startswith("review_")}, {"review_" + p for p in phases})
                 self.assertNotIn("environment", jobs["plan"])
                 for phase in phases:
-                    self.assert_review(jobs, phase)
+                    self.assert_review(jobs, phase, name)
 
     def test_release_plan_runs_on_vps_and_only_mutations_use_environment(self):
         for name in ("onboarding-module-release", "mcp-module-release", "udp-module-release",
@@ -135,10 +144,12 @@ class ManualVpsWorkflows(unittest.TestCase):
                     self.assertEqual(rollback["env"]["PHASE"], "rollback")
                     self.assertEqual(rollback["runs-on"], jobs["plan"]["runs-on"])
                 if name == "gateway-release":
-                    self.assertEqual(jobs["return"]["needs"], ["intent", "review_return"])
+                    self.assertEqual(jobs["return"]["needs"], ["plan", "review_return"])
+                    self.assertEqual(jobs["review_return"]["needs"], "plan")
+                    self.assertEqual(jobs["review_return"]["if"], "needs.plan.outputs.phase == 'return'")
                     self.assertEqual(jobs["plan"]["needs"], "intent")
-                    for phase in ("plan", "return"):
-                        self.assertEqual(jobs[phase]["if"], f"needs.intent.outputs.phase == '{phase}'")
+                    for phase, parent in (("plan", "intent"), ("return", "plan")):
+                        self.assertEqual(jobs[phase]["if"], f"needs.{parent}.outputs.phase == '{phase}'")
                         self.assertEqual(jobs[phase]["env"]["PHASE"], phase)
                     self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
 
