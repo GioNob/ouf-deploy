@@ -147,11 +147,17 @@ def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_pat
     require(('--configuration-sha256 ' + v1_configuration_sha256 + '\n').encode() in unit_raw,
             'V1_UNIT_PINS_ITS_CONFIGURATION_REQUIRED')
     ctx = c1['verification']['context']
-    verifier = authenticator(c1['verification'], root / 'receipt-signatures')
     if dated:
         from .durable import verify_receipt
+        verifier = authenticator(c1['verification'], root / 'receipt-signatures')
         signed = verify_receipt(receipt_raw, receipt.get('attestedAt'), c1['verification'], root / 'receipt-signatures', verifier)
     else:
+        # Only the undated v1 predecessor retains its original current-key check.
+        # It has no signed instant from which to establish historical validity.
+        from .guard import observed_openssl
+        from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+        verifier = DetachedAuthenticator(c1['verification']['trustPolicy'], str(root / 'receipt-signatures'),
+                                         observed_openssl(c1['verification']), clock=time.time)
         signed = verifier(receipt_raw, 'CREATION_ATTESTATION', ctx['attestorRef'], ctx['installationRef'], ctx['entityRef'])
     require(signed is True, 'CURRENT_V1_RECEIPT_SIGNATURE_REQUIRED')
     fence = c1['fenceBinding']
@@ -418,6 +424,9 @@ def install(review, authority, attestor, runner=subprocess.run, sleep=time.sleep
                 authority.check()
                 with directory(root / 'receipt-signatures') as signatures:
                     new_file(signatures, digest(receipt) + '.CREATION_ATTESTATION.json', signature)
+                from .durable import verify_receipt
+                verify_receipt(encoded(receipt), attested, c['verification'], root / 'receipt-signatures', authority.verifier)
+                authority.check()
                 with directory(root) as files:
                     new_file(files, 'installed.json', encoded(receipt))
                 # Commit order: global fence names v2, then v1's own fence stops v1,
@@ -730,13 +739,13 @@ def preflight(review, review_path):
     """
     from .guard import authenticator
     from .installation import source_custody, key_isolation
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
+    from .authority import authority_metadata, ROLES
     from tools.semantic_provider_deployment_authentication import DER_PREFIX
     from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
     pred = rebind(review)
     source_custody(review)
     retained, able = retained_counter(pred['configuration'])
-    profile, policy = authority_metadata(review['authorityInputs'])
+    profile, policy = authority_metadata(review['authorityInputs'], review['verification'])
     key_isolation(review['configuration'], [v['path'] for v in profile['keyBindings'].values()])
     c, root = review['configuration'], Path(review_path).parent
     unused_attempt(review)
@@ -747,9 +756,8 @@ def preflight(review, review_path):
     require(not any(os.path.lexists(path) for path in used), 'UPGRADE_ATTEMPT_ALREADY_USED')
     verifier = authenticator(review['verification'], root)
     expiry = []
-    for owner, role, issuer in (('installer', 'DEPLOYMENT_INTENT', 'intentIssuerRef'),
-                                ('installer', 'FINAL_DEPLOYMENT_APPROVAL', 'approvalIssuerRef'),
-                                ('attestor', 'CREATION_ATTESTATION', 'attestorRef')):
+    require(verifier.read_policy() == encoded(policy), 'SIGNING_MANDATE_CHANGED')
+    for owner, role, issuer in ROLES:
         key = [k for k in policy['keys'] if k['keyRef'] == profile['keyRefs'][owner]][0]
         require(role in key['roles'] and key['issuerRef'] == ctx[issuer]
                 and key['expiresAt'] >= time.time() + 2 * review['maximumInstallationSeconds'], 'SIGNING_MANDATE_EXPIRES_TOO_SOON')
@@ -760,10 +768,13 @@ def preflight(review, review_path):
         require(signer.native(['pkey', '-in', signer.key['path'], '-pubout', '-outform', 'DER'], 52)
                 == DER_PREFIX + bytes.fromhex(key['publicKey']), 'SIGNING_KEY_PUBLIC_MANDATE_DRIFT')
         expiry.append(key['expiresAt'])
+    unit = unit_state(review, review['predecessor']['unit']['path'])
+    require(verifier.read_policy() == encoded(policy), 'SIGNING_MANDATE_CHANGED')
+    require(min(expiry) >= time.time() + 2 * review['maximumInstallationSeconds'], 'SIGNING_MANDATE_EXPIRES_TOO_SOON')
     return {'schema': 'ouf.registry-operational-upgrade-preflight.v1', 'status': 'UPGRADE_PREFLIGHT_PASSED',
             'reviewHash': digest(review), 'attempt': review['attempt'], 'signingMandateExpiresAt': min(expiry),
             'predecessorCumulativeAttempts': retained, 'predecessorAbleToRenew': able,
-            'predecessorUnit': unit_state(review, review['predecessor']['unit']['path']), 'runtimeEffectsDispatched': 0}
+            'predecessorUnit': unit, 'runtimeEffectsDispatched': 0}
 
 
 def issue(review, review_path):
@@ -772,12 +783,12 @@ def issue(review, review_path):
     from .guard import authenticator
     from .installation import (AUTHORITY_SCHEMA, HUMAN_SCHEMA, DECISION, SignedInstallation, directory, new_file,
                                review_scope)
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
+    from .authority import authority_metadata
     from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
     global effects_begun
     preflight(review, review_path)
     effects_begun = True
-    profile, _ = authority_metadata(review['authorityInputs'])
+    profile, _ = authority_metadata(review['authorityInputs'], review['verification'])
     now = int(time.time())
     ctx = review['verification']['context']
     value = {'schema': AUTHORITY_SCHEMA, 'scope': review_scope(review), 'issuedAt': now, 'expiresAt': now + 900,
@@ -798,6 +809,7 @@ def issue(review, review_path):
         new_file(files, 'authority.json', raw)
         new_file(files, 'human.json', encoded(human))
         verifier = authenticator(review['verification'], root / 'authority')
+        verifier.check_window(now, now + 900)
         for role, key in (('DEPLOYMENT_INTENT', 'intentIssuerRef'), ('FINAL_DEPLOYMENT_APPROVAL', 'approvalIssuerRef')):
             require(time.time() < now + 900, 'FINITE_UPGRADE_ISSUANCE_WINDOW_EXPIRED')
             signer = ExistingEd25519Signer(profile['keyBindings']['installer'], profile['keyRefs']['installer'], verifier,
@@ -819,7 +831,7 @@ def operator(delivery, argv, capsule_path):
     from .installation import (directory, new_file, read_object, load_installation_authority, key_isolation,
                                MANDATE_LEDGER_ROOT)
     from .guard import protected_file
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
+    from .authority import authority_metadata
     require(bool(argv) and argv[0] in ACTIONS, 'ONE_EXACT_UPGRADE_ACTION_REQUIRED')
     if argv[0] == 'upgrade-prepare':
         from tools.semantic_policy_token_owner.iam_governance_intake import executable
@@ -828,7 +840,6 @@ def operator(delivery, argv, capsule_path):
         binding = delivery['case']['inputs']
         inputs = read_object(binding['path'], expected=binding['sha256'])
         public = inputs['review']['authorityInputs']
-        profile, _ = authority_metadata(public)
         python = executable(str(Path(sys.executable).resolve(strict=True)))
         require(python['path'] == public['executables']['python']['path'], 'SAME_UPGRADE_PYTHON_PATH_REQUIRED')
         library = stdlib_binding()  # custody of every file; its hash is recorded, not compared
@@ -836,6 +847,9 @@ def operator(delivery, argv, capsule_path):
         parent = Path(binding['path']).parent.parent
         config_path, config_sha = installed_now(inputs['retainedFence']['path'])
         pred = predecessor(config_path, config_sha, inputs['retainedFence']['path'])
+        verification = dict(pred['configuration']['verification'])
+        verification.setdefault('mandateLedgerRoot', MANDATE_LEDGER_ROOT)
+        profile, _ = authority_metadata(public, verification)
         require(Path(config_path).parent.parent == parent
                 and pred['fence']['value']['logicalOwnerScopeHash'] == logical, 'SAME_LOGICAL_REGISTRY_OWNER_REQUIRED')
         capsule = protected_file(capsule_path, 2097152, modes=(0o400, 0o600))
@@ -881,9 +895,9 @@ def operator(delivery, argv, capsule_path):
 def signers(review, review_path):
     """The approved authority and the existing attestor, loaded only to install."""
     from .installation import load_installation_authority, key_isolation
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
+    from .authority import authority_metadata
     from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
-    profile, _ = authority_metadata(review['authorityInputs'])
+    profile, _ = authority_metadata(review['authorityInputs'], review['verification'])
     authority = load_installation_authority(review, review_path)
     key_isolation(review['configuration'], [v['path'] for v in profile['keyBindings'].values()])
     ctx = review['verification']['context']

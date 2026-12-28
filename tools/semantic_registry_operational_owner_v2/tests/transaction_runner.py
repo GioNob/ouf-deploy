@@ -15,12 +15,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools/semantic_cohort_admission/cohort-draft')]
-from tools.semantic_registry_operational_owner_v2 import core, installation, upgrade
+from tools.semantic_registry_operational_owner_v2 import authority, core, installation, upgrade
 
 settings = json.loads(Path(sys.argv[1]).read_text())
-metadata = type(sys)('postboot_authority')
-metadata.authority_metadata = lambda _: (settings['profile'], json.loads(Path(settings['trust']).read_text()))
-sys.modules['tools.semantic_registry_recovery_execution.postboot_authority'] = metadata
+authority.site_profile = lambda *_: (settings['profile'], lambda *_: None)
 installation.source_custody = lambda _: None
 upgrade.IN_SERVICE_SECONDS = settings['inServiceSeconds']
 changes, log = 0, Path(settings['directory']) / 'changes'

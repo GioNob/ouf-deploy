@@ -29,8 +29,8 @@ esac
 
 # Claude fills C and the input hashes after review and commit (D-001).
 # Every input is pinned; gzip output depends on zlib, so the capsule bytes are not.
-C=2676e98c9a0d6afd9699036f6fedf2ccc2d1b22f
-B=ee32ab6c56c04e378454ded1dec652320a632c5516dd9df92f9a7faa533a60ae
+C=0000000000000000000000000000000000000000
+B=512321c614a0988eab7de3b3448a6dfd46991e5759b7a6ebe5eb8142c944c933
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 S=/etc/ouf/deploy-snapshots
@@ -55,13 +55,14 @@ get 86e70b8cc043c6b5b44b186601d098e71c46130039fe9d35d3c1529adfc09a79 \
   tools/semantic_authority_mandates/mandates.py
 get 86e9abe1a31024ef39fbed3b10973fef15fef3ab663d796fa9c2a1821e79ca67 "$O/core.py"
 get ba60bec6b2ecca31b8a6078774d61f9da61bfdb1915b13ffed7a90c019eb7250 "$O/store.py"
-get ddd1a425decb0bf6ad2661831dc8160b0580c3d097f55e198cddcef0881cefb1 "$O/contract.py"
-get b2d5bf5a2da687d04e3fa4ec09592c938f1aefe97a82b2292eedc25763a0dd2e "$O/guard.py"
-get 5507e3e67bf8b6248cd2875217176bc887703fe051d8d42d875743b514f32cb7 "$O/durable.py"
+get 55477db4fe83ca309a682af14b53e9a1c6c31528120099a52726ea0c5ca455d6 "$O/contract.py"
+get f8ed8ff4763c16361665600eca2f35b3f31a2807a21091fd97d693df7db04683 "$O/authority.py"
+get 5718cf12c08e263f792d2e8db4853f0f501d52afea881956c3fa547f16810187 "$O/guard.py"
+get 18f8e1d279d56aeaa6c8dd3e617289133b078b6497d0e945838c8abe7035972e "$O/durable.py"
 get 7b14fdb76b834b800478e49c78b7925e879e37dceeb7ea5fbdb52556d7022990 "$O/adapter.py"
 get 9b4360b51aad4ad9518ca39985093862de97cfb211e1a43a4dcff73ecc0a02a1 "$O/service.py"
-get d8ea7d0fc3a7adf9709fc9d29d8260c32325e501a17087914ff815f67e4f2585 "$O/installation.py"
-get a5133e952e95ba2909d96674fdd32d37d5b75be653f7dc7efe56ccecfb81239a "$O/upgrade.py"
+get 2166e851f4256d1071a5387e993bda3d2733dbd1af3c434a6dcd065353a3ef28 "$O/installation.py"
+get c9d46a45ef653ccc753b3857eaea932eb96f3cec7ac1f09c02a115786d7a4e9e "$O/upgrade.py"
 get 99b0c647f7ca6182ce8287da095132c02084b8a527809d39a4a507a387377dc4 "$O/entry.py"
 
 # Deterministic payload; the capsule bootstrap re-verifies payload and sources.

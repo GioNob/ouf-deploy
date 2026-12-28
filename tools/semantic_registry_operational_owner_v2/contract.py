@@ -12,9 +12,10 @@ from .core import RenewalPolicy, digest, require
 SCHEMA='ouf.registry-operational-token-installation-proposal.v1'
 SCOPE='semanticRegistryOperationalTokenOwnerInstallation'
 INPUT_SCHEMA='ouf.semantic-registry-running-policy-repair-inputs.v1'
+MANDATE_LEDGER_ROOT='/var/lib/ouf-authority-mandates/base'
 MANDATES_SOURCE='tools.semantic_authority_mandates.mandates'
 SOURCE_NAMES=frozenset({MANDATES_SOURCE,*('tools.semantic_registry_operational_owner_v2.'+name for name in
-                       ('core','store','contract','guard','durable','adapter','service','installation','upgrade','entry'))})
+                       ('core','store','contract','authority','guard','durable','adapter','service','installation','upgrade','entry'))})
 
 
 def absolute(value):

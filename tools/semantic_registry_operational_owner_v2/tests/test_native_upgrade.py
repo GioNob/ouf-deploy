@@ -18,7 +18,7 @@ import test_native_transport as fixture_transport
 from tools.semantic_registry_operational_owner_v2 import core, guard, installation, upgrade
 from tools.semantic_registry_operational_owner_v2.store import file_identity
 from tools.semantic_registry_operational_owner import contract as v1_contract
-from tools.semantic_provider_deployment_authentication import DetachedAuthenticator, signing_bytes
+from tools.semantic_provider_deployment_authentication import signing_bytes
 from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
 
 LOGICAL = '7' * 64
@@ -155,7 +155,7 @@ class Upgrade(unittest.TestCase):
                  'authorityHash': hashlib.sha256(raw).hexdigest(), 'decision': installation.DECISION, 'state': 'ACTIVE',
                  'issuedAt': now, 'expiresAt': now + 900}
         human_path = f.write(directory / 'human.json', core.encoded(human))
-        verifier = DetachedAuthenticator(f.binding(f.trust), str(directory), f.config['verification']['openssl'])
+        verifier = guard.authenticator(review['verification'], directory)
         for role in ('DEPLOYMENT_INTENT', 'FINAL_DEPLOYMENT_APPROVAL'):
             self.sign(raw, directory, role, 'fixture-installer-key', f.ctx['intentIssuerRef'])
         authority = installation.SignedInstallation(review, raw, f.binding(human_path), core.digest(human), verifier)
@@ -273,10 +273,9 @@ class Upgrade(unittest.TestCase):
         profile = {'keyBindings': {'installer': key, 'attestor': key},
                    'keyRefs': {'installer': 'fixture-installer-key', 'attestor': 'fixture-attestor-key'}}
         # Importable only inside the sealed capsule; it names the site's own files.
-        metadata = type(sys)('postboot_authority')
-        metadata.authority_metadata = lambda _: (profile, json.loads(f.trust.read_bytes()))
+        from tools.semantic_registry_operational_owner_v2 import authority as installation_authority
         act = lambda action, sha: upgrade.operator(delivery, [action, str(path), sha], '/unused')
-        with mock.patch.dict(sys.modules, {'tools.semantic_registry_recovery_execution.postboot_authority': metadata}), \
+        with mock.patch.object(installation_authority, 'site_profile', return_value=(profile, mock.Mock())), \
                 mock.patch.object(installation, 'source_custody', lambda _: None), \
                 mock.patch.object(upgrade, 'unit_state', lambda *_: {'ActiveState': 'active'}):
             with self.assertRaisesRegex(core.Denied, 'APPROVED_HASH_IS_NOT_THE_PREPARED_REVIEW'):
@@ -297,6 +296,62 @@ class Upgrade(unittest.TestCase):
             self.assertTrue(authority.check())
             with self.assertRaisesRegex(core.Denied, 'UPGRADE_ATTEMPT_ALREADY_USED'):
                 act('upgrade-preflight', core.digest(review))
+
+    def test_renewed_upgrade_and_interrupted_transaction_after_expiry(self):
+        from unittest import mock
+        from tools.semantic_authority_mandates import mandates as M
+        from tools.semantic_registry_operational_owner_v2 import authority
+        f = self.f
+        first, _, _ = self.install()
+        self.c1_path, self.c1_sha = upgrade.installed_now(str(self.global_fence))
+        anchor = f.trust.read_bytes()
+        end = min(k['expiresAt'] for k in json.loads(anchor)['keys'])
+        now = max(1799020800, end + 86400)
+        key = f.binding(f.signing_key)
+        profile = {'keyBindings': dict(installer=key, attestor=key),
+                   'keyRefs': dict(installer='fixture-installer-key', attestor='fixture-attestor-key')}
+        verification = first['verification']
+
+        def renew(at, until):
+            M.write_generation(str(f.mandate_root), verification['trustPolicy'],
+                               f.ctx['installationRef'], f.ctx['entityRef'],
+                               [dict(keyRef=k, notBefore=at, expiresAt=until, state='ACTIVE')
+                                for k in profile['keyRefs'].values()],
+                               dict.fromkeys(M.PRECONDITION_FLAGS, True), 'renewal', '1'*64, clock=lambda: at)
+
+        with mock.patch.object(time, 'time', return_value=now) as clock, \
+                mock.patch.object(authority, 'site_profile', return_value=(profile, mock.Mock())), \
+                mock.patch.object(installation, 'source_custody'), \
+                mock.patch.object(upgrade, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(upgrade, 'effects_begun', False):
+            review = self.review(attempt=2)  # dated predecessor still valid
+            root = f.root / 'review-renewed'
+            root.mkdir(mode=0o700)
+            path = f.write(root / 'review.json', core.encoded(review))
+            renew(now-20, now+1799)
+            with self.assertRaisesRegex(core.Denied, 'SIGNING_MANDATE_EXPIRES_TOO_SOON'):
+                upgrade.issue(review, path)
+            self.assertFalse((root / 'authority').exists())
+            upgrade.unused_attempt(review)
+            renew(now-10, now+3600)
+            self.assertEqual(upgrade.preflight(review, path)['signingMandateExpiresAt'], now+3600)
+            self.assertTrue(upgrade.issue(review, path)['installationAuthorityIssued'])
+            result = upgrade.install(review, *upgrade.signers(review, path), runner=self.manager, sleep=lambda _: None)
+            self.assertTrue(result['complete'])
+            c = review['configuration']
+            installed = Path(c['destinations']['installationRoot'])
+            self.assertEqual(installation.read_object(installed / 'installed.json')['attestedAt'], now)
+            # Publication recorded, transaction interrupted before writing its outcome.
+            ledger = Path(c['destinations']['ledgerRoot'])
+            row = installation.read_object(ledger / 'state.json')
+            self.write_row(dict(row, attempts=1, cumulativeAttempts=331, publications=1), ledger)
+            clock.return_value = now + 7200
+            self.assertEqual(guard.InstalledGuard(installed / 'configuration.json', core.digest(c)).prior, 330)
+            signers = mock.Mock(side_effect=AssertionError('no new signatures'))
+            outcome = upgrade.transaction(review, path, signers, self.manager, lambda _: None)
+            self.assertEqual((outcome['status'], outcome['reason']), ('V2_ACTIVE_PUBLISHED', 'UPGRADE_INTERRUPTED'))
+            signers.assert_not_called()
+            self.assertEqual(f.trust.read_bytes(), anchor)
 
     def test_upgrade_of_an_already_upgraded_and_blocked_installation(self):
         first, _, _ = self.install()

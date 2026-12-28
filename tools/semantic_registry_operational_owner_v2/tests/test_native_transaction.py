@@ -75,7 +75,7 @@ class Transaction(unittest.TestCase):
             self.addCleanup(self.discard, unit)
         self.settings = self.directory / 'settings.json'
         key = f.binding(f.signing_key)
-        self.base = {'directory': str(self.directory), 'trust': str(f.trust), 'sourceManifest': self.c1['sourceManifest'],
+        self.base = {'directory': str(self.directory), 'sourceManifest': self.c1['sourceManifest'],
                      'profile': {'keyBindings': {'installer': key, 'attestor': key},
                                  'keyRefs': {'installer': 'fixture-installer-key', 'attestor': 'fixture-attestor-key'}},
                      'inServiceSeconds': 3, 'dropin': str(dropin / 'fixture.conf')}

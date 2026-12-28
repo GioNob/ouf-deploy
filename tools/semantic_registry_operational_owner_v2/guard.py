@@ -69,20 +69,24 @@ def system_program(path):
     return {'path':str(path),'sha256':hashlib.sha256(raw).hexdigest()}
 
 
-def authenticator(verification, signature_directory):
-    """The unchanged sealed verifier, bound to the OpenSSL observed now.
+def observed_openssl(verification):
+    """The sealed signature primitives, bound to the OpenSSL observed now.
 
     It still refuses a program that changes while in use: an update during the
     life of the process ends it, and the next start observes the new program.
     """
-    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
     program=system_program(verification['openssl']['path'])
     result=subprocess.run([program['path'],'version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,timeout=5,env={'PATH':'/usr/bin:/bin','LC_ALL':'C','OPENSSL_CONF':'/dev/null'})
     version=re.match(rb'OpenSSL ([0-9]+[.][0-9]+[.][0-9]+[a-z]?)\b',result.stdout)
     require(result.returncode==0 and version is not None,'SYSTEM_OPENSSL_VERSION_UNPROVEN')
-    return DetachedAuthenticator(verification['trustPolicy'],str(signature_directory),
-                                 dict(program,version=version.group(1).decode('ascii')))
+    return dict(program,version=version.group(1).decode('ascii'))
+
+
+def authenticator(verification, signature_directory):
+    from .authority import InstallationAuthenticator
+    require('mandateLedgerRoot' in verification,'BASE_MANDATE_LEDGER_REQUIRED')
+    return InstallationAuthenticator(verification,signature_directory,observed_openssl(verification))
 
 
 def lock_custody(info):

@@ -23,13 +23,15 @@ def public_code(error, fallback):
     return reason if re.fullmatch('[A-Z][A-Z0-9_]{0,127}', reason) else fallback
 
 
-def verify_receipt(raw, attested_at, verification, signature_directory, crypto, clock=time.time):
+def verify_receipt(raw, attested_at, verification, signature_directory, crypto, clock=None):
     """Return True only when the dated receipt is durably attested; never prints inputs."""
     from tools.semantic_authority_mandates import mandates as M
     from tools.semantic_provider_deployment_authentication import signing_bytes
     from .guard import protected_file
     ctx = verification['context']
     require(type(attested_at) is int and attested_at >= 0, 'DATED_INSTALLATION_RECEIPT_REQUIRED')
+    if clock is None:
+        clock = time.time
     now = clock()
     require(attested_at <= now + CLOCK_SKEW_SECONDS, 'RECEIPT_ATTESTED_IN_FUTURE')
     ledger = M.MandateLedger(verification['trustPolicy'], verification['mandateLedgerRoot'],

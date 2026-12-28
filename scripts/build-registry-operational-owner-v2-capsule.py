@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 ROOT=Path(__file__).resolve().parents[1]
-NAMES=('core','store','contract','guard','durable','adapter','service','installation','upgrade','entry')
+NAMES=('core','store','contract','authority','guard','durable','adapter','service','installation','upgrade','entry')
 MANDATES='tools.semantic_authority_mandates.mandates'
 DEPENDENCY_HASH='f7d5c566dc3bab63873970ed781682d65f18f10aa69b01b74c037c9e1780cb57'
 CASE_INPUTS={'path':'/etc/ouf/deploy-snapshots/semantic-registry-running-policy-inputs-47eb283d194f9a9b81f22852c278e1f9b24d0c72c63e60e968cf8ce67d876f89/inputs.json',
@@ -82,8 +82,8 @@ try:
  _,observed=namespace['load_entry'](declaration['sourceCommit'],sources,loader,hashlib.sha256(encoded(declaration)).hexdigest(),declaration['sourcePins'])
  require(observed==declaration,'OPERATIONAL_DEPENDENCY_DECLARATION_CHANGED')
  manifest=DELIVERY['sourceManifest'];new=payload['sources']
- leaves=('tools.semantic_authority_mandates.mandates',*('tools.semantic_registry_operational_owner_v2.'+leaf for leaf in ('core','store','contract','guard','durable','adapter','service','installation','upgrade','entry')))
- require(set(new)==set(manifest['sourceHashes'])==set(leaves) and len(new)==11,'COMPLETE_OPERATIONAL_SOURCE_SET_REQUIRED')
+ leaves=('tools.semantic_authority_mandates.mandates',*('tools.semantic_registry_operational_owner_v2.'+leaf for leaf in ('core','store','contract','authority','guard','durable','adapter','service','installation','upgrade','entry')))
+ require(set(new)==set(manifest['sourceHashes'])==set(leaves) and len(new)==12,'COMPLETE_OPERATIONAL_SOURCE_SET_REQUIRED')
  require(all(hashlib.sha256(v.encode()).hexdigest()==manifest['sourceHashes'][k]for k,v in new.items()),'OPERATIONAL_SOURCE_BYTES_CHANGED')
  package='tools.semantic_registry_operational_owner_v2'
  for name in ('tools','tools.semantic_authority_mandates',package):

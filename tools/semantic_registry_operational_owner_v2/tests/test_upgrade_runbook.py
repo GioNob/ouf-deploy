@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[3]
 RUNBOOK = ROOT / 'ops/vps/registry-owner-upgrade.sh'
 BUILDER = ROOT / 'scripts/build-registry-operational-owner-v2-capsule.py'
 PACKAGE = 'tools/semantic_registry_operational_owner_v2'
-MODULES = ('core', 'store', 'contract', 'guard', 'durable', 'adapter', 'service', 'installation', 'upgrade', 'entry')
+MODULES = ('core', 'store', 'contract', 'authority', 'guard', 'durable', 'adapter', 'service', 'installation', 'upgrade', 'entry')
 
 
 def deliveries(text):

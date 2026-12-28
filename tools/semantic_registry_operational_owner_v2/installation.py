@@ -15,7 +15,7 @@ import stat
 import ssl
 import time
 from .core import require, digest, encoded
-from .contract import SCHEMA, absolute
+from .contract import SCHEMA, absolute, MANDATE_LEDGER_ROOT
 
 
 def public_ca_bundle(profile, expected_trust_hash, context):
@@ -200,8 +200,9 @@ class SignedInstallation:
     it never reuses or extends the installation HUMAN execution window.
     """
     def __init__(self, review, authority_raw, human_binding, approved_human_hash, verifier):
-        from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
-        require(type(verifier) is DetachedAuthenticator,'ACTUAL_OPERATIONAL_ROLE_VERIFIER_REQUIRED')
+        from .authority import InstallationAuthenticator
+        require(type(verifier) is InstallationAuthenticator and verifier.verification==review['verification'],
+                'ACTUAL_OPERATIONAL_ROLE_VERIFIER_REQUIRED')
         self.review=copy.deepcopy(review);self.scope=review_scope(review);self.raw=authority_raw
         self.human=copy.deepcopy(human_binding);self.approved_human=approved_human_hash;self.verifier=verifier
         require(set(human_binding)=={'path','sha256'} and human_binding['sha256']==approved_human_hash,
@@ -222,24 +223,19 @@ class SignedInstallation:
             and human['authorityHash']==hashlib.sha256(self.raw).hexdigest()
             and human['decision']==DECISION and human['state']=='ACTIVE'
             and type(human['issuedAt']) is int and type(human['expiresAt']) is int
-            and human['expiresAt']-human['issuedAt']==self.review['maximumInstallationSeconds']
+            and type(authority['issuedAt']) is int and type(authority['expiresAt']) is int
+            and human['expiresAt']-human['issuedAt']==self.review['maximumInstallationSeconds']==900
             and human['issuedAt']<=time.time()<human['expiresAt'],
             'FRESH_EXACT_FINITE_OPERATIONAL_INSTALLATION_MANDATE_REQUIRED')
         ctx=self.review['verification']['context']
         require(self.verifier.policy_binding==self.review['verification']['trustPolicy']
                 and self.verifier.openssl_binding['path']==self.review['verification']['openssl']['path'],
                 'REVIEWED_OPERATIONAL_INSTALLATION_VERIFIER_REQUIRED')
+        self.verifier.check_window(human['issuedAt'],human['expiresAt'])
         for role,issuer in (('DEPLOYMENT_INTENT','intentIssuerRef'),('FINAL_DEPLOYMENT_APPROVAL','approvalIssuerRef')):
             require(self.verifier(self.raw,role,ctx[issuer],ctx['installationRef'],ctx['entityRef']) is True,
                     'CURRENT_DUAL_OPERATIONAL_INSTALLATION_SIGNATURES_REQUIRED')
-        from tools.semantic_provider_deployment_authentication import policy as public_policy
-        current=public_policy(self.verifier.read_policy(),ctx['installationRef'],ctx['entityRef'],time.time())
-        for role,issuer in (('DEPLOYMENT_INTENT','intentIssuerRef'),('FINAL_DEPLOYMENT_APPROVAL','approvalIssuerRef'),
-                           ('CREATION_ATTESTATION','attestorRef')):
-            keys=[k for k in current['keys'] if role in k['roles'] and k['issuerRef']==ctx[issuer]
-                  and k['state']=='ACTIVE' and k['notBefore']<=human['issuedAt']]
-            require(len(keys)==1 and keys[0]['expiresAt']>=human['expiresAt'],
-                    'WHOLE_INSTALLATION_WINDOW_WITHIN_CURRENT_SCOPED_KEY_AUTHORITY_REQUIRED')
+        self.verifier.check_window(human['issuedAt'],human['expiresAt'])
         return True
 
 
@@ -420,6 +416,8 @@ def install_files(review, authority, attestor):
                 authority.check();signature=attestor.sign(encoded(receipt));authority.check()
                 with directory(root/'receipt-signatures') as signatures:
                     new_file(signatures,digest(receipt)+'.CREATION_ATTESTATION.json',signature)
+                from .durable import verify_receipt
+                verify_receipt(encoded(receipt),attested,c['verification'],root/'receipt-signatures',authority.verifier)
                 new_file(files,'installed.json',encoded(receipt))
             predecessor_guard(inputs);authority.check()
             new_file(parent,'operational-install-'+review['logicalOwnerScopeHash']+'.get2.json',encoded({'attempt':2,'method':'GET'}))
@@ -455,9 +453,6 @@ def install_files(review, authority, attestor):
                 'automaticReplayAllowed':False,'budgetReset':False}
             with directory(root) as files:new_file(files,'installation-result.json',encoded(result))
             return result
-
-
-MANDATE_LEDGER_ROOT='/var/lib/ouf-authority-mandates/base'  # task-28 base ledger (D-031)
 
 
 def make_review(inputs, binding, manifest, capsule_source, ca_source, *, parent, unit_parent,
@@ -566,11 +561,10 @@ def load_installation_authority(review, review_path):
 
 def issue_installation(review, review_path):
     import termios
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
-    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+    from .authority import authority_metadata,InstallationAuthenticator
     from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
     inputs=rebuild_review(review);source_custody(review)
-    profile,_=authority_metadata(inputs['review']['authorityInputs'])
+    profile,_=authority_metadata(inputs['review']['authorityInputs'],review['verification'])
     prompt=('\nInstallazione rinnovo ordinario della credenziale Registry. Revisione privata: '+str(review_path)+
         '\nSHA256: '+digest(review)+'\nContatore precedente conservato: 321. Nuovi tentativi distinti: massimo '+
         str(review['configuration']['policy']['maximum_attempts_per_hour'])+'/ora; nessun replay dello stesso tentativo.'+
@@ -588,7 +582,7 @@ def issue_installation(review, review_path):
         require(bytes(answer)==('APPROVO '+digest(review)).encode(),'EXACT_OPERATIONAL_INSTALLATION_NOT_APPROVED')
     finally:os.close(fd)
     require(read_object(review_path,expected=digest(review))==review,'OPERATIONAL_REVIEW_CHANGED_DURING_APPROVAL')
-    source_custody(review);rebuild_review(review);authority_metadata(inputs['review']['authorityInputs'])
+    source_custody(review);rebuild_review(review);authority_metadata(inputs['review']['authorityInputs'],review['verification'])
     now=int(time.time());ctx=review['verification']['context']
     value={'schema':AUTHORITY_SCHEMA,'scope':review_scope(review),'issuedAt':now,'expiresAt':now+900,
         'installationRef':ctx['installationRef'],'entityRef':ctx['entityRef'],
@@ -606,7 +600,8 @@ def issue_installation(review, review_path):
     with directory(root) as files:os.mkdir('authority',0o700,dir_fd=files);os.fsync(files)
     with directory(root/'authority') as files:
         new_file(files,'authority.json',raw);new_file(files,'human.json',encoded(human))
-        verifier=DetachedAuthenticator(review['verification']['trustPolicy'],str(root/'authority'),review['verification']['openssl'])
+        verifier=InstallationAuthenticator(review['verification'],root/'authority',review['verification']['openssl'])
+        verifier.check_window(now,now+900)
         for role,key in(('DEPLOYMENT_INTENT','intentIssuerRef'),('FINAL_DEPLOYMENT_APPROVAL','approvalIssuerRef')):
             require(time.time()<now+900,'FINITE_OPERATIONAL_ISSUANCE_WINDOW_EXPIRED')
             signer=ExistingEd25519Signer(profile['keyBindings']['installer'],profile['keyRefs']['installer'],verifier,
@@ -626,7 +621,7 @@ def operator(delivery, argv, capsule_path):
     from .guard import protected_file
     from .core import RenewalPolicy,RECOVERY_DELAYS
     from .store import file_identity
-    from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
+    from .authority import authority_metadata
     from tools.semantic_policy_token_owner.iam_governance_intake import executable
     from tools.semantic_policy_token_owner.iam_owner_action import stdlib_binding
     from tools.semantic_policy_token_owner.iam_admission import IamProfile
@@ -687,7 +682,7 @@ def operator(delivery, argv, capsule_path):
     if argv[0]=='issue':return issue_installation(review,argv[1])
     if argv[0]=='install':
         from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
-        authority=load_installation_authority(review,argv[1]);profile,_=authority_metadata(inputs['review']['authorityInputs'])
+        authority=load_installation_authority(review,argv[1]);profile,_=authority_metadata(inputs['review']['authorityInputs'],review['verification'])
         key_isolation(review['configuration'],[value['path'] for value in profile['keyBindings'].values()])
         ctx=review['verification']['context']
         attestor=ExistingEd25519Signer(profile['keyBindings']['attestor'],profile['keyRefs']['attestor'],authority.verifier,
