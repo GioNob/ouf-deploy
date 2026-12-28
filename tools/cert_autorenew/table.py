@@ -37,8 +37,9 @@ def target(path, uid, mode="0600"):
 def compile_rows(site, ctx, inv, plan):
     a, root = site["access"], site["root"]
     ca = root + "/ca.pem"
-    rows = {"ca": row("ca", "watch", "ca", "PKI", "custode CA interna", [],
-                      [target(ca, 0, "0444")], "nessuna", "impronta CA", usage=["ca"], days=None, advance=None)}
+    rows = {"ca": row("ca", "authority", "ca", "issue.py", "custode CA interna", [],
+                      [target(ca, 0, "0444")], "fiducia progressiva", "tutti i client", usage=["ca"],
+                      days=365, advance=120, overlapDays=91)}
     required = set(a["pins"]) | {"iam", "public", "postgres"}
     missing = required - a["certificates"].keys()
     require(not missing, f"TLS coverage: aggiungere riga per {sorted(missing)}")
@@ -119,10 +120,11 @@ def compile_rows(site, ctx, inv, plan):
              cfg["caDays"], cfg["caThresholdDays"])):
         rows[role] = row(role, "storage", "storage-ca", "generation.py", "gestore deposito", [cfg["host"]],
                          files, "SeaweedFS e JVM", "JSSE e oggetti S3", days=days, advance=advance,
-                         usage=["ca" if role.endswith("-ca") else "server"])
-    rows["r3-ca"] = row("r3-ca", "watch", "r3-ca", "PKI R3", "custode CA R3", [],
-                        [target("/etc/ouf/r3-cert-renewal/ca.crt", 0, "0644")], "nessuna", "testa firmata",
-                        usage=["ca"], days=None, advance=None)
+                         usage=["ca" if role.endswith("-ca") else "server"],
+                         **({"overlapDays": cfg["leafDays"]+1} if role == "storage-ca" else {}))
+    rows["r3-ca"] = row("r3-ca", "r3", "r3-ca", "r3.py", "custode CA R3", [],
+                        [target("/etc/ouf/r3-cert-renewal/ca.crt", 0)], "book A2", "testa firmata",
+                        usage=["ca"], days=365, advance=120, overlapDays=91)
     for role, host, uid, files in (("r3-provider", "provider", 10006, ["server.crt", "server.key"]),
                                    ("r3-southbound", "southbound", 636, ["historical-apisix.yaml"])):
         rows[role] = row(role, "r3", "r3-ca", "/opt/ouf-a2/lib/r3_cert/r3.py", "gestore R3",
@@ -206,6 +208,8 @@ def generate(site, ctx, inv, staging, profiles, plan):
                                 readiness=profile["readiness"])
             if "install" in profile:
                 docker[role]["journal"] = profile["journal"]
+    inv["stores"] = {role: a["storage"]["root"]+"/"+a["storage"]["clientDirs"][role]+"/"+spec["truststore"]
+                     for role, spec in a["storage"]["renewal"]["clients"].items()}
     inv.update(docker=docker, network=site["postgres"]["network"], networkId=site["origin"]["networkId"],
                socket=site["dockerSocket"], realm=site["realm"])
     from .settings import resolve
@@ -246,7 +250,7 @@ def generate(site, ctx, inv, staging, profiles, plan):
                                   "AccuracySec=10s\n[Install]\nWantedBy=timers.target\n",
         "ouf-certificati.service": base + f"StateDirectory={state}\nStateDirectoryMode=0700\nSuccessExitStatus=75\n"
             f"ProtectSystem=strict\nReadWritePaths={' '.join('-'+p for p in writable)}\n"
-            f"InaccessiblePaths=-{issuer} -{store}/issuer -/etc/ouf/r3-cert-renewal/issuer.key -/run/docker.sock\n"
+            f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer -/etc/ouf/r3-cert-renewal/issuer.key -/run/docker.sock\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/manager.py {root}/tls.json {digest} controlla\n",
         "ouf-certificati@.service": base + "DynamicUser=yes\nPrivateNetwork=yes\nPrivateDevices=yes\n"
             "CapabilityBoundingSet=\nProtectProc=invisible\nStateDirectory=ouf-certificati@%i\nStateDirectoryMode=0700\n"
@@ -254,17 +258,24 @@ def generate(site, ctx, inv, staging, profiles, plan):
             f"LoadCredential=ca.pem:{root}/ca.pem\nLoadCredential=issuer.key:{issuer}\n"
             f"LoadCredential=job.json:/var/lib/{state}/%i.job\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/issue.py %i\n",
-        "ouf-certificati-storage.service": base + f"InaccessiblePaths=-{issuer} -/etc/ouf/r3-cert-renewal\n"
+        "ouf-certificati-storage.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} -/etc/ouf/r3-cert-renewal\n"
             f"LoadCredential=timing:/var/lib/{state}/ouf-certificati-storage.job\n"
             f"ExecStart={cmd}{code}/tools/storage/generation.py renew {store}\n",
-        "ouf-r3-cert-renewal.service": base + f"InaccessiblePaths=-{issuer} -{store}/issuer\n"
+        "ouf-r3-cert-renewal.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer\n"
             f"LoadCredential=timing:/var/lib/{state}/ouf-r3-cert-renewal.job\n"
             f"ExecStart={cmd}/opt/ouf-a2/lib/r3_cert/r3.py\n",
     }
     program = f"{cmd}{code}/tools/cert_autorenew/runtime.py {root}/tls.json {digest}"
     worker = (base + "ProtectSystem=strict\nPrivateDevices=yes\n"
-              "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN\n"
-              f"InaccessiblePaths=-{issuer} -{store}/issuer -/etc/ouf/r3-cert-renewal\n")
+              "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER\n"
+              f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer -/etc/ouf/r3-cert-renewal\n")
+    units["ouf-autorita.service"] = (base + "PrivateNetwork=yes\nPrivateDevices=yes\nProtectSystem=strict\n"
+        f"ReadWritePaths=/etc/ouf/{gen} /var/lib/{state}\n"
+        f"InaccessiblePaths=-{store}/issuer -/etc/ouf/r3-cert-renewal -/run/docker.sock\n"
+        f"ExecStart={cmd}{code}/tools/cert_autorenew/custody.py {issuer} /var/lib/{state}\n")
+    trust_dirs = sorted(set(writable + [root] + [str(PurePosixPath(p).parent) for p in inv["stores"].values()]))
+    units["ouf-fiducia.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in trust_dirs) +
+                                  f"\nExecStart={program} trust root\n")
     yaml_dirs = sorted({str(PurePosixPath(rows[k]["certificate"]).parent)
                         for k in ("gateway", "public") if k in docker})
     units["ouf-tls@.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in yaml_dirs) +

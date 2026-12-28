@@ -65,14 +65,20 @@
         "days": {
           "type": "integer",
           "minimum": 14,
-          "maximum": 90,
+          "maximum": 3650,
           "default": 90
         },
         "advance": {
           "type": "integer",
           "minimum": 7,
-          "maximum": 89,
+          "maximum": 3649,
           "default": 30
+        },
+        "overlapDays": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 3648,
+          "default": 91
         },
         "alerts": {
           "type": "array",

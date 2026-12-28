@@ -165,6 +165,25 @@ class RenewalTest(unittest.TestCase):
             main.restore.assert_not_called()
         self.assertEqual(self.result, previous)
 
+    def test_no_retirement_before_overlap_or_when_peer_fails(self):
+        selected = observation(20, 200)
+        marker = self.work/"overlap.json"
+        marker.touch()
+        overlap = dict(runId="rotation-abcd1234", containers={"seaweedfs":"id"},
+                       profileSha256="profile", until=NOW.timestamp()+1)
+        with patch.multiple(main, served=Mock(return_value=selected), retire=Mock(), preflight=Mock(),
+                            read_json=lambda path: overlap if path == marker else None):
+            self.run_cycle()
+            main.retire.assert_not_called()
+            overlap["until"] = NOW.timestamp()
+            main.preflight.side_effect = Held("UNAVAILABLE")
+            with self.assertRaises(Held):
+                self.run_cycle()
+            main.retire.assert_not_called()
+            main.preflight.side_effect = None
+            self.run_cycle()
+            main.retire.assert_called_once()
+
     def test_served_expiry_comes_from_peer_pem(self):
         ca, leaf = self.work / "ca.pem", self.work / "server.pem"
         issuer = b"-----BEGIN CERTIFICATE-----\nQ0E=\n-----END CERTIFICATE-----\n"

@@ -85,6 +85,28 @@ class Crash(BaseException):
 
 
 class Interruptions(unittest.TestCase):
+    def test_no_ca_mutation_with_a_legacy_observer(self):
+        self.owner.base = Path("fixture")
+        with patch.object(r3.tls, "read_file", return_value=b"old"), patch.object(r3, "read_json", return_value=None), \
+                patch.object(r3.certs, "create_authority") as create, self.assertRaisesRegex(r3.Held, "SIGNED_CA"):
+            r3.authority_window(self.owner, dict(pins=dict(ca=r3.tls.digest(b"old"))), self.old, self.now, {})
+        create.assert_not_called()
+
+    def test_ca_retirement_requires_fresh_live_proof(self):
+        self.owner.version, self.owner.sha = 1, "head"
+        tx = dict(phase="overlap", runId="rotation-abcd1234", scope=self.tx["scope"],
+                  leaf=self.tx, until=(self.now+timedelta(seconds=1)).isoformat())
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "publish_trust") as publish:
+            self.assertIsNone(r3.ca_step(tx, self.owner, self.now))
+            self.owner.verify.assert_not_called()
+            self.owner.verify.side_effect = OSError
+            with self.assertRaises(OSError):
+                r3.ca_step(tx, self.owner, self.now+timedelta(seconds=1))
+            self.owner.close.assert_not_called()
+            publish.assert_not_called()
+            self.assertEqual(tx["phase"], "overlap")
+
     def test_pending_scope_cannot_wait_on_a_different_head(self):
         with patch.object(r3, "run"), patch.object(r3, "PENDING", Mock()), patch.object(
                 r3, "read_json", return_value={"scope": {"version": 41}}):
@@ -264,6 +286,8 @@ class Observer(unittest.TestCase):
         extra = dict(source="fixed", sha256="f"*64)
 
         def read(path, *_):
+            if path.endswith("active-ca.json"):
+                raise FileNotFoundError
             if path.endswith("ca.crt"):
                 return ca
             if path.endswith("active.json"):

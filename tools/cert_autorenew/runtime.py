@@ -83,7 +83,7 @@ def connect(job):
     os.setgid(job["uid"])
     os.setuid(job["uid"])
     ca = os.read(job["ca"], 65537)
-    require(hashlib.sha256(ca).hexdigest() == job["caSha256"])
+    require(hashlib.sha256(ca).hexdigest() in job["caPins"])
     ctx = ssl.create_default_context(cadata=ca.decode("ascii"))
     def request(role):
         return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
@@ -122,7 +122,7 @@ def probe(table, role):
             "gateway": "/", "m8": "/health/ready", "mcp": "/",
             "authorization": "/internal/analysis-batch/v1/revoke"}.get(role, "/actuator/health/readiness")
     job = dict(role=role, peer=peer, host=rows[peer]["names"][0], ip=ip, port=service["port"],
-               uid=files[0]["uid"], caSha256=inv["caSha256"], path=path)
+               uid=files[0]["uid"], caPins=inv.get("caPins", [inv["caSha256"]]), path=path)
     # Pin the live mount before dropping privileges. No key bytes in argv, stdin or stdout.
     with ExitStack() as stack:
         net = stack.enter_context(open(f"/proc/{pid}/ns/net", "rb"))
@@ -173,6 +173,8 @@ def update_apisix(row, role):
     doc = yaml.safe_load(path.read_bytes())
     listener, = doc["ssls"]
     require(listener["id"] == role and listener["snis"] == row["names"])
+    if role == "gateway":
+        listener["client"]["ca"] = (leaf.parent/"ca.pem").read_text("ascii")
     listener.update(cert=leaf.read_text("ascii"), key=key.read_text("ascii"))
     atomic(path, (yaml.safe_dump(doc)+"#END\n").encode(), row["files"][0]["uid"])
 
@@ -228,7 +230,7 @@ def reload_service(table, role):
     if role == "postgres":
         docker(inv, "kill", "--signal=HUP", cid)
         return
-    if role == "onboarding":
+    if role in ("onboarding", "udp", "ingestion", "semantic"):
         try:
             ready(table, role, 10)
             return
@@ -242,6 +244,7 @@ def reload_service(table, role):
     else:
         docker(inv, "restart", "--time", "40", cid)
     if role == "gateway" and "public" in inv["docker"]:
+        ready(table, role)
         docker(inv, "restart", "--time", "40", inspect(table, "public")[0])
         ready(table, "public", 35)
     if role == "authorization":
@@ -254,6 +257,18 @@ def main(path, digest, op, *args):
     table = json.loads(data)
     inv = table["inventory"]
     state = Path("/var/lib")/("ouf-"+inv["generation"]+"-tls")
+    if (state/"giornale.json").exists():
+        from tools.cert_autorenew import authority
+        log = json.loads(read(state/"giornale.json"))
+        inv["caSha256"] = authority.active_pin(log, inv)
+        tx = log["items"].get("ca", {})
+        phase = tx.get("resume", tx.get("phase"))
+        if phase in (authority.TRUST, authority.UNDO, authority.REMOVE):
+            inv["caPins"] = [tx["dual"], tx["new" if phase == authority.REMOVE else "old"]]
+        if op == "trust":
+            from tools.cert_autorenew.trust import deploy
+            deploy(table, state, log["items"]["ca"], json.loads(read(state/"trust.job")))
+            return
     role = args[1] if op == "request" else args[0]
     row = table["rows"][role]
     require(row["adapter"] == "internal" and re.fullmatch("[a-z][a-z0-9-]*", role))

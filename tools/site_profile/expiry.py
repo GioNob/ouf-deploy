@@ -139,7 +139,8 @@ def observe(profile, now, outcomes):
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         authorities = [None]
     for i, end in enumerate(authorities):
-        add("ca" if not i else f"chain-0-{i}", IMPACT["ca"], "custode CA interna", False, lambda: end)
+        add("ca" if not i else f"chain-0-{i}", IMPACT["ca"], "custode CA interna",
+            profile.get("rows", {}).get("ca", {}).get("adapter") == "authority", lambda: end, outcomes.get("ca"))
     # A chain can contain multiple intermediates. Keep each deadline separately.
     chains = {}
     for name, spec in profile["certificates"].items():
@@ -184,7 +185,7 @@ def observe(profile, now, outcomes):
                     rows[key]["renewalAt"] = datetime.fromtimestamp(at, timezone.utc).isoformat()
                 except (ValueError, TypeError, OverflowError, OSError):
                     rows[key]["level"] = UNKNOWN
-    add("r3-ca", IMPACT["r3-ca"], "custode CA R3", False,
+    add("r3-ca", IMPACT["r3-ca"], "custode CA R3", profile.get("rows", {}).get("r3-ca", {}).get("adapter") == "r3",
         lambda: min(dates(Path("/etc/ouf/r3-cert-renewal/ca.crt"))))
     add("policy", IMPACT["policy"], "amministratore Authorization e gestore rotte", False,
         lambda: policy(cfg, now))

@@ -283,7 +283,7 @@ def certificates(root, site, pg_uid):
     if not pki.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/"pki"
-            work.mkdir()
+            work.mkdir(mode=0o700)
             ca = work/"ca.pem"
             run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
                 "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
@@ -510,10 +510,13 @@ def install_tls(root, draft):
     for name in files:
         if re.fullmatch("prova-tls-[a-z0-9-]+", name):
             put(lib/name, approved(name), mode=0o700)
-    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service"):
+    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
+                 "ouf-autorita.service", "ouf-fiducia.service"):
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
         data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
+        data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
+                            b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
         put(Path("/run/systemd/system")/name, data, mode=0o644)
     run("systemctl", "daemon-reload")
 
@@ -525,7 +528,7 @@ def transaction(root, role):
 
 def certificate_command(root, role, *options):
     result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
-                            timeout=600, capture_output=True)
+                            timeout=3600 if role == "ca" else 600, capture_output=True)
     # The global expiry view includes R3 and policy observations absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
     if result.returncode:
@@ -600,6 +603,42 @@ def rotate(root):
         change("postgres", True)
     require((root/"injected").is_dir(), "Guasto non esercitato")
     print("TLS ritorno verificato", flush=True)
+
+
+def rotate_authority(root):
+    """Accelerate only the waiting period in the isolated runner. Always verify real chains."""
+    from tools.cert_autorenew import authority, identity, manager, runtime
+    table = load(root/"new/tls.json")
+    state = Path("/var/lib")/("ouf-"+root.name+"-tls")
+    require(table["inventory"]["generation"] == root.name and
+            Path(table["inventory"]["root"]) == root/"new", "Generazione TLS inattesa")
+    tx = transaction(root, "ca")
+    if tx.get("phase") not in (authority.HOLD, manager.DONE):
+        tx = certificate_command(root, "ca")
+    if tx.get("phase") == authority.HOLD:
+        import fcntl
+        with (state/"lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Exercise the production deadline with a virtual tick. Keep the journal clock
+            # and the TLS engine on real time. No lab switch in the installed command.
+            journal = load(state/"giornale.json")
+            live = journal["items"]["ca"]
+            require(live == tx and tx["until"] > tx["latest"], "Sovrapposizione TLS")
+            config = manager.settings.resolve(table["rows"], journal["settings"])
+            authority.advance(table, state, journal, config,
+                              lambda: manager.save(state/"giornale.json", journal), tx["until"])
+            tx = transaction(root, "ca")
+    if tx.get("phase") != manager.DONE:
+        raise TimeoutError("Cambio autorità")
+    ca = root/"new/ca.pem"
+    require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == table["inventory"]["caSha256"]
+            and d213.sha(ca.read_bytes()) == tx["new"], "Autorità non sostituita")
+    table["inventory"]["caSha256"] = tx["new"]
+    for role, row in table["rows"].items():
+        if row["adapter"] == "internal":
+            observed = identity.validate(row, *(Path(f["path"]) for f in row["files"]))
+            require(runtime.ready(table, role, 10) == observed == tx["completed"][role]["new"], "Firma TLS")
+    print("Cambio autorità interna verificato", flush=True)
 
 
 def fail_once(root):
@@ -1137,12 +1176,23 @@ def separation(root, site, label):
                 not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
 
 
+def verified_authority(root, site):
+    from tools.cert_autorenew import manager
+    tx = transaction(root, "ca")
+    require(tx.get("phase") == manager.DONE and tx.get("result") == "RINNOVATO"
+            and tx["old"] == site["files"]["ca.pem"] != tx["new"]
+            and tx["new"] == d213.sha((root/"new/ca.pem").read_bytes()), "Passaggio CA non verificato")
+    return tx["new"]
+
+
 def check(root, site, cfg, label):
     from tools.site_profile import ontopia_check
     out = root/"live"
     def m8():
         from tools.cert_autorenew.runtime import ready
-        ready(load(root/"new/tls.json"), "m8", 5)
+        table = load(root/"new/tls.json")
+        table["inventory"]["caSha256"] = verified_authority(root, site)
+        ready(table, "m8", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -1163,7 +1213,8 @@ def check(root, site, cfg, label):
         doc = load(folder/profile["configDir"]/"s3.json")
         sea.g.verify(profile,doc,False)
 
-    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(site,root/"new"),
+    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
+                      site, root/"new", successor=verified_authority(root, site)),
                   tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
     missing = []
@@ -1272,10 +1323,12 @@ def main():
                 install(root,final,"mcp")
         elif args.step == "rinnova":
             rotate(root)
+            rotate_authority(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
         elif args.step == "percorso":
             import prova_percorso
+            verified_authority(root, site)
             lot = prova_percorso.run(root, site, reader, refresh, phase)
             print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
 

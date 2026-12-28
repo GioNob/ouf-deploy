@@ -19,6 +19,7 @@
           "adapter": {
             "enum": [
               "watch",
+              "authority",
               "internal",
               "storage",
               "r3"
@@ -54,6 +55,7 @@
             "minimum": 2,
             "maximum": 3650
           },
+          "overlapDays": {"type":"integer","minimum":15,"maximum":3648},
           "advance": {
             "type": [
               "integer",

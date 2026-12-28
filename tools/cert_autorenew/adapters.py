@@ -21,7 +21,7 @@ def sync(directory):
             os.close(fd)
 
 
-def atomic(path, data, uid=None, *, gid=None):
+def atomic(path, data, uid=None, *, gid=None, mode=None):
     if path.parent.resolve() != path.parent or path.is_symlink():
         raise ValueError("Percorso non canonico")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -34,6 +34,8 @@ def atomic(path, data, uid=None, *, gid=None):
                 os.fchmod(out.fileno(), 0o440)
             if uid is not None:
                 os.fchown(out.fileno(), uid, uid)
+            if mode is not None:
+                os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
         except BaseException:
             out.close()
@@ -100,8 +102,17 @@ class Internal:
                 raise ValueError("Copia precedente incoerente")
         elif any(p.exists() or p.is_symlink() for p in self.live):
             raise ValueError("Prima emissione su file esistenti")
-        job = dict(role=self.role, attempt=self.tx["attempt"], ca=self.inv["caSha256"],
+        current = self.stage(self.tx["attempt"], self.new)
+        if current == old:
+            raise ValueError("Certificato invariato")
+        self.tx.update(old=old, new=current, hashes=[[hashlib.sha256(p.read_bytes()).hexdigest()
+                                                    for p in paths] for paths in (self.old if old else [], self.new)])
+
+    def stage(self, attempt, paths):
+        job = dict(role=self.role, attempt=attempt, ca=self.inv["caSha256"],
                    days=self.tx["days"], names=self.row["names"], uri=self.row["uri"], usage=self.row["usage"])
+        if "signer" in self.tx:
+            job["signer"] = self.tx["signer"]
         save(self.state/(self.role+".job"), job)
         try:
             run("systemctl", "start", "ouf-certificati@"+self.role+".service")
@@ -109,11 +120,31 @@ class Internal:
             if closed_to_issuer():
                 print("La cartella del programma non è leggibile da chi emette i certificati", flush=True)
             raise
-        current = self.check(self.new)
-        if current == old:
-            raise ValueError("Certificato invariato")
-        self.tx.update(old=old, new=current, hashes=[[hashlib.sha256(p.read_bytes()).hexdigest()
-                                                    for p in paths] for paths in (self.old if old else [], self.new)])
+        current = self.check(paths)
+        if "signer" in self.tx:
+            ca = self.state/"successor.pem"
+            if hashlib.sha256(expiry.read(ca)).hexdigest() != self.tx["signer"]:
+                raise ValueError("Firmatario inatteso")
+            validate(dict(self.row, chain=str(ca)), *paths)
+        return current
+
+    def refresh_expired(self):
+        # A long outage can outlive a staged pair. Keep both pre-crash file
+        # hashes admissible until replacement of a torn pair has completed.
+        if not self.tx.get("new"):
+            return False
+        end, = expiry.dates(self.new[0], self.tx["new"])
+        if end > time.time():
+            return False
+        attempt = hashlib.sha256(("refresh-"+self.tx["attempt"]).encode()).hexdigest()
+        paths = [p.parent.parent/attempt/p.name for p in self.new]
+        current = self.stage(attempt, paths)
+        hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+        self.tx["hashes"].append(self.tx["hashes"][1])
+        self.tx["hashes"][1] = hashes
+        self.new = paths
+        self.tx.update(attempt=attempt, new=current)
+        return True
 
     def publish(self, returning=False):
         source = self.old if returning else self.new
@@ -177,13 +208,16 @@ class Delegate:
     def publish(self, returning=False):
         try:
             last = expiry.fresh(self.path, time.time())
-            if last.get("attempt") == self.tx["attempt"] and last.get("status") in ("RINNOVATO", "OK"):
+            if (last.get("attempt") == self.tx["attempt"] and last.get("status") in ("RINNOVATO", "OK")
+                    and (not self.tx.get("renewCA") or last.get("caRenewed"))):
                 return
         except (FileNotFoundError, ValueError):
             pass
         unit = "ouf-r3-cert-renewal" if self.r3 else "ouf-certificati-storage"
         job = {k: self.tx[k] for k in ("days", "advance", "attempt", "force")}
         job["renewCA"] = self.tx.get("renewCA", False)
+        if "authority" in self.tx:
+            job.update(authority=self.tx["authority"], sitePin=self.tx["sitePin"])
         save(self.state/(unit+".job"), job)
         run("systemctl", "start", unit+".service", timeout=7300)
 
@@ -192,6 +226,8 @@ class Delegate:
         if (receipt.get("attempt") != self.tx["attempt"] or receipt["status"] not in ("OK", "RINNOVATO")
                 or expiry.instant(receipt["completedAt"]) < self.tx["started"]):
             raise OSError("Verifica delegata da riprendere")
+        if self.tx.get("renewCA") and not receipt.get("caRenewed"):
+            raise OSError("Cambio autorità non confermato")
         self.tx["result"] = receipt["status"]
 
     def valid_old(self):

@@ -39,6 +39,20 @@ def check_key(public, private):
     need(cert_key and cert_key == key, "CERT_PRIVATE_KEY_MISMATCH")
 
 
+def create_authority(window, name, days):
+    issuer, ca, config = (window / n for n in ("issuer.key", "ca.pem", "openssl.cnf"))
+    config.touch(exist_ok=True)
+    ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+        "rsa_keygen_bits:3072", "-out", issuer)
+    ssl("CA_CREATION", "req", "-new", "-x509", "-key", issuer, "-passin", "pass:",
+        "-sha256", "-out", ca, "-days", str(days), "-subj", f"/CN={name}",
+        "-config", config, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+    lifetime(ca, days)
+    check_key(ca, issuer)
+    return issuer
+
+
 def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, aliases=()):
     issuer = profile.TARGETS["issuer.key"][0]
     ca = window / "ca.pem"
@@ -61,14 +75,7 @@ def prepare_pair(window, renew_ca, *, profile=site, client=False, server=True, a
                    f"extendedKeyUsage={eku}\nauthorityKeyIdentifier=keyid\n"
                    f"subjectAltName={san}\n", encoding="ascii")
     if renew_ca:
-        issuer = window / "issuer.key"
-        ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
-            "rsa_keygen_bits:2048", "-out", issuer)
-        ssl("CA_CREATION", "req", "-new", "-x509", "-key", issuer, "-passin", "pass:",
-            "-sha256", "-out", ca, "-days", str(profile.CA_DAYS), "-subj", f"/CN={profile.CA_NAME}",
-            "-config", config, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
-        lifetime(ca, profile.CA_DAYS)
+        issuer = create_authority(window, profile.CA_NAME, profile.CA_DAYS)
     else:
         ca.write_bytes(profile.TARGETS["ca.pem"][0].read_bytes())
     check_key(ca, issuer)
@@ -101,7 +108,7 @@ def verify_pair(window, days, hosts, client, server, uri=None):
         ssl("CLIENT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
             "-purpose", "sslclient", "-CAfile", ca, leaf)
     lifetime(leaf, days)
-    need(dates(leaf.read_bytes())[1] <= dates(ca.read_bytes())[1], "LEAF_OUTLIVES_CA")
+    need(dates(leaf.read_bytes())[1] < dates(ca.read_bytes())[1], "LEAF_OUTLIVES_CA")
     fields = ssl("LEAF_EXTENSIONS", "x509", "-in", leaf, "-noout", "-ext",
                  "subjectAltName,extendedKeyUsage").stdout.decode("ascii")
     lines = [line.strip() for line in fields.splitlines()]

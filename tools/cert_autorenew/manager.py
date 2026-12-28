@@ -10,7 +10,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.cert_autorenew import settings
+from tools.cert_autorenew import settings, authority
 from tools.cert_autorenew.adapters import Internal, Delegate, save
 from tools.cert_autorenew.identity import validate
 from tools.site_profile import expiry
@@ -35,6 +35,11 @@ def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
     while tx["phase"] != DONE:
         phase = tx["phase"]
         try:
+            if phase in (ISSUED, LIVE) and tx.get("new") and isinstance(adapter, Internal):
+                if adapter.refresh_expired():
+                    tx["phase"] = ISSUED
+                    checkpoint()
+                    continue
             if phase == DUE:
                 adapter.issue()
                 tx["phase"] = ISSUED
@@ -85,8 +90,8 @@ ADAPTERS = {"internal": Internal, "storage": Delegate, "r3": Delegate}
 
 
 def cycle(table, directory, request=None, returning=False, now=None, initial=False):
-    renew_ca = request == "storage-ca"
-    request = {"storage-ca": "storage", "r3-southbound": "r3-provider"}.get(request, request)
+    renew_ca = request in ("storage-ca", "r3-ca")
+    request = {"storage-ca": "storage", "r3-ca": "r3-provider", "r3-southbound": "r3-provider"}.get(request, request)
     now = time.time() if now is None else now
     path = directory/"giornale.json"
     try:
@@ -141,12 +146,50 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     def interrupted(role):
         return items.get(role, {}).get("phase", OK) not in (DONE, OK, WAIT)
 
+    ca = items.get("ca", {})
+    if rows.get("ca", {}).get("adapter") == "authority":
+        cfg = config["ca"]
+        active = ca.get("phase", OK) not in (DONE, OK)
+        busy = any(k != "ca" and v["phase"] not in (OK, DONE) and
+                   rows[k]["adapter"] in ("internal", "storage") for k,v in items.items())
+        if request == "ca" and returning and not active:
+            raise ValueError("Nessuna autorità in passaggio")
+        if not active and not busy and request in (None, "ca") and (
+                request or changed or ca.get("slot") != settings.slot(now, cfg) or ca.get("due")):
+            try:
+                start = authority.begin(table, directory, log, config, now, bool(request))
+            except Exception:
+                start = {"due": True}
+                outcomes["ca"] = expiry.UNKNOWN
+            dirty = True
+            if start and "phase" in start:
+                ca = items["ca"] = start
+                active = True
+                checkpoint()
+            else:
+                ca.update(slot=settings.slot(now, cfg), phase=ca.get("phase", OK), due=bool(start))
+                items["ca"] = ca
+        if active and not busy:
+            authority.advance(table, directory, log, config, checkpoint, now, returning and request == "ca")
+            dirty = True
+            if ca["phase"] == DONE:
+                outcomes["ca"] = ca["result"]
+        if request == "ca" and busy:
+            return 75
+        inv = dict(inv, caSha256=authority.active_pin(log, inv))
     for role in sorted(rows, key=lambda k: not interrupted(k)):
         row = rows[role]
         state = items.setdefault(role, dict(phase=OK))
         cfg = config[role]
         slot = settings.slot(now, cfg)
-        if role in ("r3-southbound", "storage-ca"):
+        if role in ("r3-southbound", "storage-ca", "r3-ca", "ca"):
+            continue
+        phase = ca.get("resume", ca.get("phase", OK))
+        available = phase in (OK, DONE, authority.HOLD) or (
+            phase == authority.ISSUE and role in ca["completed"])
+        if not available and row["adapter"] in ("internal", "storage") and state["phase"] in (OK, DONE):
+            if request == role:
+                return 75
             continue
         if request and request != role:
             if interrupted(role) and not (state.get("initial") and state["phase"] == LIVE):
@@ -205,6 +248,15 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                                            failures=state.get("failures", 0),
                                            binding=binding, renewCA=renew_ca,
                                            advance=cfg["advance"], attempt=os.urandom(32).hex(), force=bool(request))
+        if row["adapter"] == "internal" and "signer" in log:
+            if returning:
+                raise ValueError("Ritorno gestito dal passaggio CA")
+            state["signer"] = log["signer"]
+        if row["adapter"] in ("storage", "r3") and row.get("authority") in config:
+            parent = config[row["authority"]]
+            if "overlapDays" in parent:
+                state.setdefault("authority", {k: parent[k] for k in ("days", "advance", "overlapDays")})
+                state.setdefault("sitePin", inv.get("caSha256"))
         if state["phase"] == WAIT and now < state["retry"]:
             continue
         if (state.get("resume", state["phase"]) == DUE and not state.get("initial")
@@ -229,14 +281,15 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                 state.pop("failures", None)
             if state["result"] != "OK":
                 outcomes[role] = state["result"]
-    pending = status == WAIT or any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values())
+    pending = (status == WAIT or ca.get("phase", OK) not in (OK, DONE) or ca.get("due") or
+               any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values()))
     if not dirty:
         return 75 if pending else 0
     checkpoint()
-    profile = view(table, config)
+    profile = view(dict(table, inventory=inv), config)
     profile["phases"] = {k: WAIT if v.get("retry", 0) > now else DUE if v.get("due") else v["phase"]
                          for k, v in items.items()}
-    for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound")):
+    for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound"), ("r3-provider", "r3-ca")):
         if group in items:
             profile["phases"][member] = items[group]["phase"]
     if source:

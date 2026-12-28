@@ -14,10 +14,10 @@ from tempfile import NamedTemporaryFile, mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
-from change import change, restore
+from change import change, restore, publish_store
 from common import Held, file, need, private_dir, reason, sync_dir
 from probes import served
-from rotation import backups, metadata, preflight, prepare
+from rotation import backups, metadata, preflight, prepare, frame, opaque
 
 STATE = Path("/var/lib/ouf-seaweedfs-cert-renewal")
 CONFIG = Path("/etc/ouf/seaweedfs-cert-renewal/site.json")
@@ -95,15 +95,86 @@ def update_result(result, status, detail, observation=None):
     result.update(status=status, reason=detail, served=observation)
 
 
+def release_stores(window):
+    # The committed stores can now be updated independently by the site CA.
+    for row in site.CLIENTS:
+        (window/(row["label"]+".p12")).unlink(missing_ok=True)
+    sync_dir(window)
+
+
+def retire(ctx, marker, record, state, observation):
+    from stores import build
+    window = site.WORK / record["runId"]
+    private_dir(window)
+    ca = site.TARGETS["ca.pem"][0]
+    need(ca.read_bytes() == file(window/"ca.pem").read_bytes(), "STORAGE_CA_DRIFT")
+    leaf = observation[0]
+    for row in site.CLIENTS:
+        name = row["label"]+".p12"
+        path, uid = site.TARGETS[name]
+        # The old and new PKCS12 were verified by keytool before publication.
+        # Read back the live listener and both real clients before each removal.
+        need(served() == observation, "PEER_CHANGED")
+        if row["label"] in record["done"]:
+            need(frame(path, uid, 0o400) == record["done"][row["label"]], "STORE_DRIFT")
+            continue
+        if "prepared" not in record:
+            # A site CA rollover may have legitimately rebuilt the same store.
+            # Keep the actual dual store for return, including current site anchors.
+            work = Path(mkdtemp(prefix="retire-", dir=window))
+            expected = frame(path, uid, 0o400)
+            os.link(path, work/"dual.p12", follow_symlinks=False)
+            (work/"ca.pem").write_bytes(ca.read_bytes())
+            build(work, row, None)
+            candidate = work/name
+            os.chown(candidate, uid, uid)
+            candidate.chmod(0o400)
+            with candidate.open("rb") as stream:
+                os.fsync(stream.fileno())
+            sync_dir(work)
+            sync_dir(window)
+            record["prepared"] = [work.name, frame(candidate, uid, 0o400), expected]
+            atomic_json(marker, record, 0o600)
+        directory, prepared, expected = record["prepared"]
+        dual = window/directory/"dual.p12"
+        need(re.fullmatch(r"retire-[a-z0-9_]{8}", directory)
+             and frame(path, uid, 0o400) in (expected, prepared), "RETIRE_STORE_DRIFT")
+        try:
+            publish_store(ctx, row, window/directory/name, prepared, ca, leaf, opaque(state), window)
+        except Exception:
+            publish_store(ctx, row, dual, expected, ca, leaf, opaque(state), window)
+            raise
+        record["done"][row["label"]] = prepared
+        del record["prepared"]
+        atomic_json(marker, record, 0o600)
+    preflight(ctx, served())
+    # No return from this point. Delete the only remaining link to the previous issuer first.
+    (window/"backup"/"issuer.key").unlink(missing_ok=True)
+    sync_dir(window/"backup")
+    marker.unlink()
+    sync_dir(marker.parent)
+    shutil.rmtree(window)
+
+
 def run_cycle(ctx, result, profile, pending, last_result, check):
     profile_hash = site.configure(profile)
     timing = {}
     if os.environ.get("CREDENTIALS_DIRECTORY"):
         timing = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
+        if "authority" in timing:
+            cfg = timing["authority"]
+            site.CA_THRESHOLD, site.CA_DAYS = cfg["advance"], cfg["days"]
+            need(timing["days"] < cfg["overlapDays"] < site.CA_THRESHOLD < site.CA_DAYS <= 3650,
+                 "INVALID_CA_INTERVAL")
+            for row in site.CLIENTS:
+                if "siteCa" in row:
+                    row["siteCaSha256"] = timing["sitePin"]
         need(7 <= timing["advance"] < timing["days"] <= 90 and timing["days"] < site.CA_THRESHOLD,
              "INVALID_RENEWAL_INTERVAL")
         result["attempt"] = timing["attempt"]
         site.LEAF_THRESHOLD, site.LEAF_DAYS = timing["advance"], timing["days"]
+    marker = pending.with_name("overlap.json")
+    overlap = read_json(marker) if marker.exists() else None
     transaction = read_json(pending)
     if transaction is not None:
         need(not check, "RETURN_PENDING")
@@ -113,6 +184,16 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
         result["runId"] = run_id
         window = site.WORK / run_id
         private_dir(window)
+        if overlap and overlap["runId"] == run_id:
+            # Commit was durable before the terminal status was written.
+            site.bind_containers(transaction["containers"])
+            current = served()
+            need(current[0] == transaction["files"]["next"]["leafSha256"], "PEER_CHANGED")
+            preflight(ctx, current)
+            release_stores(window)
+            result["caRenewed"] = True
+            update_result(result, "RINNOVATO", None, metadata(*current))
+            return window
         # A terminal receipt can survive a kill between publication and removal of the marker.
         if (last_result or {}).get("runId") == run_id and last_result.get("status") in (
                 "RINNOVATO", "RITORNO"):
@@ -132,6 +213,14 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     rotate, renew_ca = due(observation, utc_now(), site.LEAF_THRESHOLD, site.CA_THRESHOLD)
     renew_ca = renew_ca or timing.get("renewCA", False)
     rotate = rotate or renew_ca or timing.get("force", False)
+    if overlap:
+        need(WINDOW_NAME.fullmatch(overlap["runId"]) and overlap["profileSha256"] == profile_hash
+             and containers == overlap["containers"], "CA_OVERLAP_DRIFT")
+        renew_ca = False
+        rotate = timing.get("force", False) or observation[1] <= utc_now()+timedelta(days=site.LEAF_THRESHOLD)
+        if not check and utc_now().timestamp() >= overlap["until"] and not rotate:
+            retire(ctx, marker, overlap, preflight(ctx, observation), observation)
+            result["caRetired"] = True
     if check or rotate:
         state = preflight(ctx, observation)
     if check or not rotate:
@@ -141,6 +230,8 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     window = Path(mkdtemp(prefix="rotation-", dir=site.WORK))
     result["runId"] = window.name
     prepare(ctx, window, state, renew_ca)
+    if renew_ca:
+        state["authority"] = True
     site.bind_containers(containers)
     ctx.phase = "backup"
     backup = backups(window, state)
@@ -148,6 +239,12 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
                              containers=containers, files=state), 0o600)
     outcome, detail = change(ctx, window, state, backup)
     if outcome == "CHANGED":
+        if renew_ca:
+            duration = timing.get("authority", {}).get("overlapDays", site.LEAF_DAYS+1)
+            until = max((utc_now()+timedelta(days=duration)).timestamp(), observation[1].timestamp()+1)
+            atomic_json(marker, dict(runId=window.name, until=until, containers=containers,
+                        profileSha256=profile_hash, done={}), 0o600)
+            release_stores(window)
         result["caRenewed"] = renew_ca
         update_result(result, "RINNOVATO", None, state["next"])
     elif outcome == "ROLLED_BACK":
@@ -209,7 +306,8 @@ def main():
                     pending.unlink()
                     sync_dir(STATE)
                     try:
-                        shutil.rmtree(window)
+                        if (read_json(pending.with_name("overlap.json")) or {}).get("runId") != window.name:
+                            shutil.rmtree(window)
                     except OSError:
                         ctx.event("private workspace retained", reason="WORKSPACE_CLEANUP_FAILED")
             journal("result", **result)

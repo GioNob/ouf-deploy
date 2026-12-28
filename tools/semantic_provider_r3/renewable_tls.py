@@ -84,10 +84,57 @@ def verify_leaf(ca, host, cert, key, executable="/usr/bin/openssl"):
           openssl(key, "pkey", "-passin", "pass:", "-pubout"))
 
 
+def continuity(anchor, data, executable="/usr/bin/openssl"):
+    """The signed observer accepts a successor only with proof from the pinned predecessor."""
+    import tempfile
+    expected = anchor
+    first = None
+    for link in data["links"]:
+        prior = link["prior"].encode("ascii")
+        check(digest(prior) == expected)
+        if first is None:
+            first = prior
+        expected = link["next"]
+        check(re.fullmatch("[0-9a-f]{64}", expected))
+        message = b"ouf.r3.ca.v1\n" + expected.encode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            key, signature = Path(tmp)/"pub", Path(tmp)/"signature"
+            signature.write_bytes(bytes.fromhex(link["signature"]))
+            args = dict(timeout=5, capture_output=True, env={"LC_ALL":"C", "PATH":"/usr/bin:/bin"})
+            check(subprocess.run([executable, "x509", "-pubkey", "-noout", "-out", key],
+                                 input=prior, **args).returncode == 0)
+            check(subprocess.run([executable, "dgst", "-sha256", "-verify", key,
+                                  "-signature", signature], input=message, **args).returncode == 0)
+    current = data["current"].encode("ascii")
+    check(first and digest(current) == expected)
+    previous = data["links"][-1]["prior"].encode("ascii")
+    check(data["phase"] in ("dual", "single"))
+    return first, previous, current
+
+
+def admitted_ca(policy, anchor, ca):
+    try:
+        data = json.loads(read_file("/var/lib/ouf-r3-cert-renewal/active-ca.json"))
+    except FileNotFoundError:
+        check(digest(read_file(ca)) == anchor["ca"])
+        return
+    first, prior, current = continuity(anchor["ca"], data)
+    active = read_file(ca)
+    dual = data["phase"] == "dual"
+    check(active == current or (dual and active == prior))
+    bundle, = [r for r in policy["sources"] if Path(r["source"]).name == "trust-bundle.pem"]
+    raw = read_file(bundle["source"], 0, 0o644, bundle["maxBytes"])
+    suffix = prior.rstrip()+b"\n"+current if dual else current
+    check(bundle["readOnly"] and raw.endswith(suffix))
+    # No external anchor, even whitespace in the original prefix, may be changed.
+    check(digest(raw[:-len(suffix)]+first) == bundle["sha256"])
+    bundle["sha256"] = digest(raw)
+
+
 def admitted(policy, anchor):
     # This function is embedded in the signed observer. No import from mutable site code.
     ca = "/etc/ouf/r3-cert-renewal/ca.crt"
-    check(digest(read_file(ca)) == anchor["ca"])
+    admitted_ca(policy, anchor, ca)
     rows = anchor["files"]
     raw = [read_file(row["source"], row["uid"], row["mode"], row["maxBytes"]) for row in rows]
     active = json.loads(read_file("/var/lib/ouf-r3-cert-renewal/active.json"))
@@ -137,22 +184,31 @@ def origin(policies, installed=None):
     if not original:
         # A previous TLS-only transition already installed the signed exception.
         check(installed is not None and b"def admitted(" in installed
-              and observer(installed, policies, pins) == installed)
+              and observer(installed, policies, pins, verify_only=True) == installed)
         check([digest(value) for value in raw] == json.loads(
             read_file("/var/lib/ouf-r3-cert-renewal/active.json")))
     return pins
 
 
-def observer(raw, policies, pins):
+def observer(raw, policies, pins, *, verify_only=False):
     check(set(pins) == {"ca", "routes"} and all(re.fullmatch("[0-9a-f]{64}", v) for v in pins.values()))
     anchor = dict(pins, files=select(policies))
     marker = b"        policy=decode(policy_raw)\n"
     check(raw.count(marker) == 1)
-    functions = (check, digest, routes, read_file, verify_leaf, admitted)
+    functions = (check, digest, routes, read_file, verify_leaf, continuity, admitted_ca, admitted)
     code = "import subprocess, re\n" + "\n".join(inspect.getsource(fn) for fn in functions)
     encoded = json.dumps(anchor, sort_keys=True)
     call = f"        admitted(policy, json.loads({encoded!r}))\n"
     if b"def admitted(" in raw:
-        check(raw.startswith(code.encode()) and raw.count(marker + call.encode()) == 1)
-        return raw
+        check(raw.count(marker + call.encode()) == 1)
+        if raw.startswith(code.encode()):
+            return raw
+        # A new signed successor may upgrade the exact leaf-only observer.
+        # Neither the installed file nor its signed digest is changed in place.
+        previous = "import subprocess, re\n" + "\n".join(inspect.getsource(fn) for fn in
+                   (check, digest, routes, read_file, verify_leaf, admitted))
+        previous = previous.replace("    admitted_ca(policy, anchor, ca)",
+                                    '    check(digest(read_file(ca)) == anchor["ca"])').encode()
+        check(raw.startswith(previous))
+        return raw if verify_only else code.encode() + raw[len(previous):]
     return code.encode() + raw.replace(marker, marker + call.encode())

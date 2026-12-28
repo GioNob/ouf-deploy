@@ -1,4 +1,4 @@
-"""R3 leaf renewal. Only the installed A2 books can change R3 lifecycle."""
+"""R3 authority and leaf renewal. Only the installed A2 books can change R3 lifecycle."""
 from functools import lru_cache
 import errno
 import json
@@ -28,18 +28,20 @@ ISSUER = CONFIG / "issuer.key"
 PENDING = WORK / "pending.json"
 MANAGED = WORK / "managed.json"
 ACTIVE = STATE / "active.json"
+CA_ACTIVE = STATE / "active-ca.json"
+CA_PENDING = WORK / "authority.json"
 STATUS = STATE / "status.json"
 HOSTS = ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2")
 TIMER = "ouf-certificati.timer"
 
 
-def atomic_bytes(path, raw, uid=0):
+def atomic_bytes(path, raw, uid=0, mode=0o600):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         tmp = Path(out.name)
         try:
             out.write(raw)
             out.flush()
-            os.fchmod(out.fileno(), 0o600)
+            os.fchmod(out.fileno(), mode)
             os.fchown(out.fileno(), uid, uid)
             os.fsync(out.fileno())
             os.replace(tmp, path)
@@ -77,6 +79,10 @@ def timing():
         return 90, 30, False, None
     data = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
     need(7 <= data["advance"] < data["days"] <= 90, "R3_RENEWAL_INTERVAL")
+    if "authority" in data:
+        cfg = data["authority"]
+        need(data["days"] < cfg["overlapDays"] < cfg["advance"] < cfg["days"] <= 3650, "R3_CA_INTERVAL")
+        return data["days"], data["advance"], data["force"], data["attempt"], cfg, data["renewCA"]
     return data["days"], data["advance"], data["force"], data["attempt"]
 
 
@@ -313,6 +319,7 @@ def cutover(cfg, action, version, now):
     """Called under the executor lock, once per generation, before and after the signed upgrade."""
     run("TIMER_REQUIRED", "/usr/bin/systemctl", "is-enabled", "--quiet", TIMER)
     run("TIMER_REQUIRED", "/usr/bin/systemctl", "is-active", "--quiet", TIMER)
+    need(not CA_PENDING.exists(), "R3_RENEWAL_PENDING")
     if PENDING.exists():
         pending = read_json(PENDING)
         expected = version - 1 if action == "stage" else version
@@ -392,19 +399,227 @@ def cutover(cfg, action, version, now):
     atomic_json(MANAGED, scope, 0o600)
 
 
+def authority_window(owner, scope, raw, now, options):
+    """Prepare under the executor lock. Never mutate a legacy, fixed-CA generation."""
+    old = tls.read_file(CA)
+    need(tls.digest(old) == scope["pins"]["ca"], "R3_CA_DRIFT")
+    previous = read_json(CA_ACTIVE)
+    anchor = tls.digest(previous["links"][0]["prior"].encode("ascii")) if previous else tls.digest(old)
+    observer = owner.base/"source/tools/semantic_frame_compiler/frame-observer-v2.py"
+    source = tls.read_file(observer)
+    need(b"def admitted_ca(" in source and
+         tls.observer(source, owner.policies, dict(scope["pins"], ca=anchor)) == source,
+         "R3_SIGNED_CA_OBSERVER_REQUIRED")
+    need(ISSUER.lstat().st_mode == 0o100600 and ISSUER.lstat().st_nlink == 1, "R3_ISSUER_CUSTODY")
+    certs.check_key(CA, ISSUER)
+    window = Path(tempfile.mkdtemp(prefix="rotation-", dir=WORK))
+    key = certs.create_authority(window, "OUF R3 "+window.name, options["days"])
+    new = (window/"ca.pem").read_bytes()
+    pin = tls.digest(new)
+    proof = run("R3_CA_CONTINUITY", "/usr/bin/openssl", "dgst", "-sha256", "-sign", ISSUER,
+                "-passin", "pass:", data=b"ouf.r3.ca.v1\n"+pin.encode("ascii")).stdout
+    links = previous["links"] if previous else []
+    chain = dict(phase="dual", current=new.decode("ascii"), links=links+[
+        dict(prior=old.decode("ascii"), next=pin, signature=proof.hex())])
+    first, _, _ = tls.continuity(anchor, chain)
+    bundles = {}
+    for policy in owner.policies.values():
+        entry, = [r for r in policy["sources"] if Path(r["source"]).name == "trust-bundle.pem"]
+        path = entry["source"]
+        value = tls.read_file(path, 0, 0o644, entry["maxBytes"])
+        prefix = value[:-len(old)]
+        need(value.endswith(old) and tls.digest(prefix+first) == entry["sha256"]
+             and len(value)+len(new)+1 <= entry["maxBytes"], "R3_TRUST_SCOPE")
+        bundles[path] = prefix.decode("ascii")
+    store = Path(json.loads(tls.read_file(CONFIG/"client.json"))["store"])
+    meta = store.lstat()
+    original = tls.read_file(store, meta.st_uid, meta.st_mode & 0o777)
+    atomic_bytes(window/"prior.pem", old)
+    from stores import reconcile
+    stores = {}
+    for mode in ("old", "dual", "new"):
+        content = original if mode == "old" else reconcile(store, window/"prior.pem", window/"ca.pem", mode)
+        atomic_bytes(window/mode, content)
+        stores[mode] = tls.digest(content)
+    for path in (key, window/"ca.pem"):
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+    sync_dir(window)
+    sync_dir(WORK)
+    latest = max(certs.dates(cert)[1] for cert, _ in pairs(raw))
+    return dict(phase="trust", runId=window.name, scope=scope, chain=chain, previous=previous,
+                files=hashes(raw), bundles=bundles, store=str(store), stores=stores, uid=meta.st_uid,
+                mode=meta.st_mode & 0o777, until=max(latest+timedelta(seconds=1),
+                now+timedelta(days=options["overlapDays"])).isoformat())
+
+
+def publish_trust(tx, window, mode):
+    prior, current = (tls.read_file(window/name) for name in ("prior.pem", "ca.pem"))
+    need(tls.digest(prior) == tx["scope"]["pins"]["ca"] and
+         current.decode("ascii") == tx["chain"]["current"], "R3_CA_DRIFT")
+    anchors = dict(old=prior, dual=prior.rstrip()+b"\n"+current, new=current)
+    for path, prefix in tx["bundles"].items():
+        value = tls.read_file(path, 0, 0o644)
+        need(value in [prefix.encode("ascii")+anchor for anchor in anchors.values()], "R3_TRUST_DRIFT")
+        atomic_bytes(Path(path), prefix.encode("ascii")+anchors[mode], mode=0o644)
+    store = Path(tx["store"])
+    content = tls.read_file(window/mode)
+    need(tls.digest(content) == tx["stores"][mode] and
+         tls.digest(tls.read_file(store, tx["uid"], tx["mode"])) in tx["stores"].values(), "R3_STORE_DRIFT")
+    atomic_bytes(store, content, tx["uid"], tx["mode"])
+    if mode == "old":
+        if tx["previous"]:
+            atomic_json(CA_ACTIVE, tx["previous"], 0o600)
+        else:
+            CA_ACTIVE.unlink(missing_ok=True)
+            sync_dir(STATE)
+    else:
+        atomic_json(CA_ACTIVE, dict(tx["chain"], phase="dual" if mode == "dual" else "single"), 0o600)
+
+
+def ca_step(tx, owner, now):
+    """Never start a partially installed triplet. Resume writes before consulting the observer."""
+    need(renewal.WINDOW_NAME.fullmatch(tx["runId"]), "R3_CA_WINDOW")
+    window = WORK/tx["runId"]
+    private_dir(window)
+    scope = tx["scope"]
+    need(scope_for(owner, scope["pins"]) == scope, "R3_CA_HEAD")
+    def step(phase):
+        tx["phase"] = phase
+        atomic_json(CA_PENDING, tx, 0o600)
+    def select(side):
+        cert = window/("ca.pem" if side == "new" else "prior.pem")
+        key = window/("issuer.key" if side == "new" else "prior.key")
+        if side == "new" and not (window/"prior.key").exists():
+            certs.check_key(window/"prior.pem", ISSUER)
+            atomic_bytes(window/"prior.key", tls.read_file(ISSUER))
+        if side == "old" and not key.exists():
+            certs.check_key(cert, ISSUER)
+            need(tls.digest(tls.read_file(CA)) == scope["pins"]["ca"], "R3_CA_DRIFT")
+            return scope
+        certs.check_key(cert, key)
+        atomic_bytes(CA, tls.read_file(cert))
+        atomic_bytes(ISSUER, tls.read_file(key))
+        return dict(scope, pins=dict(scope["pins"], ca=tls.digest(tls.read_file(cert))))
+    if tx["phase"] == "trust":
+        owner.close()
+        step("publish-dual")
+    if tx["phase"] == "publish-dual":
+        publish_trust(tx, window, "dual")
+        step("verify-dual")
+    if tx["phase"] == "verify-dual":
+        try:
+            owner.start()
+            owner.verify(tx["files"])
+            step("issue")
+        except Exception:
+            step("return")
+    if tx["phase"] == "issue":
+        owner.close()
+        step("switch")
+    if tx["phase"] == "switch":
+        successor = select("new")
+        if "leaf" not in tx or expiry(snapshot(tx["leaf"], "new")) <= now:
+            original = snapshot(tx["leaf"], "old") if "leaf" in tx else live(scope["files"])
+            need(hashes(original) == tx["files"], "R3_PAIR_CHANGED")
+            tx["leaf"] = prepare(successor, original, now)
+            step("switch")
+        install(tx["leaf"], "new")
+        step("verify")
+    if tx["phase"] == "verify":
+        try:
+            owner.start()
+            owner.verify(tx["leaf"]["new"])
+            atomic_json(MANAGED, tx["leaf"]["scope"], 0o600)
+            step("overlap")
+            return "RINNOVATO"
+        except Exception:
+            if expiry(snapshot(tx["leaf"], "old")) <= now:
+                raise
+            step("return")
+    if tx["phase"] in ("return", "restore") and "leaf" in tx and expiry(snapshot(tx["leaf"], "old")) <= now:
+        owner.close()
+        step("switch")
+        raise BlockingIOError
+    if tx["phase"] == "return":
+        owner.close()
+        step("restore")
+    if tx["phase"] == "restore":
+        select("old")
+        if "leaf" in tx:
+            install(dict(tx["leaf"], scope=scope), "old")
+        publish_trust(tx, window, "old")
+        step("verify-old")
+    if tx["phase"] == "verify-old":
+        owner.start()
+        owner.verify(tx["files"])
+        atomic_json(MANAGED, scope, 0o600)
+        step("returned")
+    if tx["phase"] == "overlap":
+        if now < datetime.fromisoformat(tx["until"]):
+            return None
+        raw = live(scope["files"])
+        validate(raw, tx["leaf"]["scope"]["pins"])
+        owner.verify(hashes(raw))
+        tx["current"] = hashes(raw)
+        step("remove")
+    if tx["phase"] == "remove":
+        owner.close()
+        step("publish-single")
+    if tx["phase"] == "publish-single":
+        publish_trust(tx, window, "new")
+        step("verify-single")
+    if tx["phase"] == "verify-single":
+        try:
+            owner.start()
+            owner.verify(tx["current"])
+            step("finished")
+        except Exception:
+            step("recover")
+    if tx["phase"] == "recover":
+        owner.close()
+        step("restore-dual")
+    if tx["phase"] == "restore-dual":
+        publish_trust(tx, window, "dual")
+        step("recheck")
+    if tx["phase"] == "recheck":
+        owner.start()
+        owner.verify(tx["current"])
+        step("overlap")
+        raise BlockingIOError
+    need(tx["phase"] in ("finished", "returned"), "R3_CA_PHASE")
+    for name in ("prior.key", "issuer.key"):
+        (window/name).unlink(missing_ok=True)
+    sync_dir(window)
+    CA_PENDING.unlink()
+    sync_dir(WORK)
+    return "RITORNO" if tx["phase"] == "returned" else "RINNOVATO"
+
+
 def tick(cfg, now):
     scope = read_json(MANAGED)
     need(scope is not None, "R3_WAITING_FOR_SIGNED_HEAD")
     owner = Owner(cfg, scope["version"])
     need(scope_for(owner, scope["pins"]) == scope, "R3_TLS_HEAD")
     tx = read_json(PENDING)
+    rollover = read_json(CA_PENDING)
+    if not tx and rollover:
+        status = ca_step(rollover, owner, now)
+        if status:
+            raw = live(scope["files"])
+            notify(status, observed=raw, sequence=owner.version, leafNotAfter=expiry(raw).isoformat(),
+                   caRenewed=rollover["phase"] == "overlap", caPhase=rollover["phase"])
+            return
     if tx is None:
         raw = live(scope["files"])
         need(hashes(raw) == read_json(ACTIVE), "R3_TLS_DRIFT")
         leaf_end, ca_end = expiry(raw), certs.dates(tls.read_file(CA))[1]
         need(all(certs.dates(cert)[0] <= now for cert, _ in pairs(raw)), "R3_CLOCK_REGRESSED")
         due, _ = renewal.due((None, leaf_end, ca_end), now, timing()[1], 0)
-        if not due and not timing()[2]:
+        options = timing()[4] if len(timing()) > 4 else dict(days=365, advance=120, overlapDays=91)
+        ca_due = not rollover and (ca_end <= now+timedelta(days=options["advance"])
+                                   or (len(timing()) > 5 and timing()[5]))
+        if not ca_due and not due and not timing()[2]:
             validate(raw, scope["pins"])
             owner.verify(hashes(raw), application=False)
             notify("OK", observed=raw, sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
@@ -418,6 +633,14 @@ def tick(cfg, now):
              "R3_PROVIDER_ABSENT")
         if leaf_end > now:
             owner.verify(hashes(raw), application=False)
+        if ca_due:
+            rollover = authority_window(owner, scope, raw, now, options)
+            atomic_json(CA_PENDING, rollover, 0o600)
+            status = ca_step(rollover, owner, now)
+            raw = live(scope["files"])
+            notify(status, observed=raw, sequence=owner.version, leafNotAfter=expiry(raw).isoformat(),
+                   caRenewed=rollover["phase"] == "overlap", caPhase=rollover["phase"])
+            return
         tx = prepare(scope, raw, now)
         checkpoint(tx, "switch")
     need(tx["scope"] == scope, "R3_PENDING_SCOPE")
@@ -442,7 +665,7 @@ def failure_kind(error):
              or isinstance(error, Held) and (
                  reason.endswith("_TIMEOUT") or reason.startswith(("JVM_CONFIG_EXIT_", "JAVA_PROCESS_EXIT_"))
                  or reason in {"RENEWAL_BUSY", "R3_RENEWAL_PENDING", "R3_CLOCK_REGRESSED",
-                               "R3_PROVIDER_ABSENT", "R3_START_INCOMPLETE", "TLS_CONNECTION_REFUSED",
+                               "R3_SIGNED_CA_OBSERVER_REQUIRED", "R3_PROVIDER_ABSENT", "R3_START_INCOMPLETE", "TLS_CONNECTION_REFUSED",
                                "JAVA_PROCESS_NOT_STARTED", "TIMER_REQUIRED_EXIT_3"}))
     return "RETRY" if retry else "REFUSED"
 

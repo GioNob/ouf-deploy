@@ -147,7 +147,7 @@ class Access(unittest.TestCase):
         rows = json.loads(props[prefix+"rows"])
         self.assertEqual(rows.keys(), table["rows"].keys())
         self.assertEqual(rows["altro"], "managed")
-        self.assertEqual(rows["ca"], "watch")
+        self.assertEqual(rows["ca"], "managed")
         self.assertEqual(rows["storage"], dict(days=30, advance=10))
         self.assertEqual(rows["storage-ca"]["advance"], a["storage"]["renewal"]["caThresholdDays"])
         self.assertEqual([rows["r3-provider"], rows["r3-southbound"]], ["managed"]*2)
@@ -267,6 +267,19 @@ class Access(unittest.TestCase):
         metadata["id"] = "elsewhere"
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)
+
+    def test_autorita_ouf(self):
+        self.build()
+        rows = load(self.stage/"tls.json")["rows"]
+        for role in ("ca", "storage-ca", "r3-ca"):
+            with self.subTest(role=role):
+                row = rows[role]
+                self.assertNotEqual(row["adapter"], "watch")
+                longest = max(r["days"] for r in rows.values() if role in r["depends"])
+                self.assertLess(longest, row["overlapDays"])
+                self.assertLess(row["overlapDays"], row["advance"])
+                self.assertLess(row["advance"], row["days"])
+        self.assertEqual(rows["iam"]["adapter"], "watch")
 
     def test_certificati(self):
         batch = self.build()

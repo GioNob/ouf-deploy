@@ -56,26 +56,45 @@ def resolve(rows, obj):
               "data con fuso orario")
         common, specific = options(obj["defaults"]), obj["rows"]
         check(isinstance(specific, dict) and specific.keys() <= rows.keys(), "riga sconosciuta")
+    check("overlapDays" not in common and common.get("days", 90) <= 90
+          and common.get("advance", 30) <= 89, "valori generali")
     result = {}
     for key, row in rows.items():
         local = options(specific.get(key, {}))
         values = DEFAULTS | common | local
-        if row["adapter"] == "watch" or key == "storage-ca":
-            check(not {"days", "advance"}.intersection(local), key+" durata fissata dal custode")
-            values.update(days=row["days"], advance=row["advance"])
-        elif row["adapter"] == "storage":
-            for k in ("days", "advance"):
-                values[k] = local.get(k, common.get(k, row[k]))
-            check(14 <= values["days"] <= 90 and values["days"] < rows["storage-ca"]["advance"], "durata rispetto alla CA deposito")
+        authority = "overlapDays" in row
+        if authority:
+            # Defaults for leaves never silently shorten a CA.
+            for field in ("days", "advance", "overlapDays"):
+                values[field] = local.get(field, row[field])
+            check(15 <= values["overlapDays"] < values["advance"] < values["days"] <= 3650
+                  and values["days"] > values["advance"] + values["overlapDays"],
+                  key+" sovrapposizione, anticipo e durata")
+        else:
+            check("overlapDays" not in local, key+" non è una CA gestita")
+            values.pop("overlapDays")
+            if row["adapter"] == "watch":
+                check(not {"days", "advance"}.intersection(local), key+" durata fissata dal custode")
+                values.update(days=row["days"], advance=row["advance"])
+            elif row["adapter"] == "storage" or key == "storage-ca":
+                for field in ("days", "advance"):
+                    values[field] = local.get(field, common.get(field, row[field]))
+            if values["days"] and key != "storage-ca":
+                check(14 <= values["days"] <= 90, key+" durata del certificato")
         if values["days"]:
             check(7 <= values["advance"] < values["days"], key+" anticipo inferiore alla durata e almeno 7 giorni")
         check(values["frequencyMinutes"] % 15 == 0, "frequenza multipla di 15 minuti")
         check(values["alerts"][-1] >= 7, "avvisi almeno 7 giorni prima")
         result[key] = values
-    for first, second in (("r3-provider", "r3-southbound"), ("storage", "storage-ca")):
-        if first in result:
+    for key, row in rows.items():
+        parent = row.get("authority")
+        if parent != key and parent in result and "overlapDays" in result[parent]:
+            check(result[key]["days"] < result[parent]["overlapDays"], parent+" sovrapposizione troppo breve")
+    for first, second in (("r3-provider", "r3-southbound"), ("storage", "storage-ca"),
+                          ("r3-provider", "r3-ca")):
+        if first in result and second in result:
             for field in ("hourUTC", "frequencyMinutes", "windowStartUTC", "windowHours", "retryMinutes",
-                          *(("days", "advance") if first.startswith("r3") else ())):
+                          *(("days", "advance") if second == "r3-southbound" else ())):
                 check(result[first][field] == result[second][field], first+" e "+second+" condividono "+field)
     return result
 

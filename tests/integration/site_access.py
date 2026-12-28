@@ -61,10 +61,10 @@ def bundle(site, folder, checkout):
         print(json.dumps(pins, sort_keys=True))
 
 
-def live(site, folder):
+def live(site, folder, *, successor=None):
     urls = access.origins(site)
     ca = folder / "ca.pem"
-    require(d213.sha(ca.read_bytes()) == site["files"]["ca.pem"], "CA digest")
+    require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
     context = ssl.create_default_context(cafile=str(ca))
 
     def request(url, method="GET", statuses=(200,)):
