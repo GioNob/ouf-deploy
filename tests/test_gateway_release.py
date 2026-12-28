@@ -165,6 +165,7 @@ class Contract(unittest.TestCase):
                 response.read.return_value = encoded({"key": "/apisix/" + kind + "/item", "value":
                     {"id": "item", "create_time": 1, "update_time": 2, **target["body"]}})
                 self.assertEqual(admin.get(target), target["body"])
+                self.assertEqual(admin.get_raw(target), dict(target["body"], id="item", create_time=1, update_time=2))
                 args = conn.request.call_args.args
                 self.assertEqual(args[:3], ("GET", "/fixture/" + kind + "/item", None))
                 self.assertEqual(args[3]["X-API-KEY"], SECRET)
@@ -494,6 +495,9 @@ class MemoryAdmin:
 
     def list_resources(self, kind):
         return {i: deepcopy(body) for (k, i), body in self.data.items() if k == kind}
+
+    def get_raw(self, resource):
+        return self.list_resources(resource["kind"]).get(resource["id"])
 
     def list_routes(self):
         return {ident: deepcopy(body) for (kind, ident), body in self.data.items() if kind == "routes"}
@@ -868,6 +872,14 @@ class Phases(unittest.TestCase):
         with self.assertRaises(mandate.Held):
             gateway.transition(self.admin, dict(rows=rows), "review", None, {})
         self.assertEqual(len(self.admin.writes), 1)
+        # The compensation was denied before dispatch. An external rollback
+        # must not subsequently be mistaken for our write.
+        self.admin.data["routes", "one"] = rows[0]["before"]
+        gateway.check_window = Mock()
+        self.admin.on_write = Mock()
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {}, resuming=True)
+        self.assertEqual(len(self.admin.writes), 1)
 
     def test_recovery_after_partial_compensation(self):
         self.admin.data.clear()
@@ -928,7 +940,7 @@ class Phases(unittest.TestCase):
         self.assertFalse((gateway.path / "gateway.apply.0.receipt").exists())
         self.assertEqual(len(self.admin.writes), 1)
 
-    def interrupted_window(self):
+    def planned_window(self):
         self.admin.data.clear()
         item = dict(kind="routes", id="public-mcp-endpoint", body=dict(uri="/old", status=1))
         projected = dict(resources=[dict(kind="services", id="first", body=dict(name="first")),
@@ -947,6 +959,10 @@ class Phases(unittest.TestCase):
         req = dict(REQ, windowRun="123")
         req["digest"] = mandate.intent(req)
         apply = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        return item, apply
+
+    def interrupted_window(self):
+        item, apply = self.planned_window()
         self.admin.on_write = Mock(side_effect=InterruptedError)
         self.assertEqual(self.phase(apply)["status"], "RETRY")
         self.admin.on_write.side_effect = None
@@ -1074,6 +1090,194 @@ class Phases(unittest.TestCase):
         self.assertTrue((self.root/"72/gateway.apply.1.receipt").exists())
         self.admin.on_write.side_effect = None
         self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+
+    def test_reapplied_receipt_rejects_external_restore(self):
+        item, _ = self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root/"72/approvals", ["apply"])
+        self.admin.on_write = Mock(side_effect=[None, TimeoutError()])
+        with patch.object(operation.GatewayRelease, "check_state", side_effect=mandate.Held("failed")):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        self.admin.on_write.side_effect = None
+        with patch.object(operation.GatewayRelease, "check_state", side_effect=TimeoutError()):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        self.assertEqual(len(self.admin.writes), 4)
+        self.admin.data["routes", item["id"]] = item["body"]
+        self.admin.writes.clear()
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(recovery)
+        self.assertFalse(self.admin.writes)
+
+    def timestamp_routes(self, item):
+        listing = self.admin.list_resources
+
+        def timestamped(kind):
+            entries = listing(kind)
+            if kind == "routes" and len(self.admin.writes) > 1:
+                entries[item["id"]]["update_time"] = len(self.admin.writes)
+            return entries
+        self.admin.list_resources = timestamped
+
+    def test_restored_parent_binds_new_update_time(self):
+        item, _ = self.interrupted_window()
+        self.timestamp_routes(item)
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        self.admin.on_write = Mock(side_effect=[mandate.Held("lost"), None])
+        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+            self.phase(recovery)
+        with patch.object(self.admin, "writes", self.admin.writes + [None]), self.assertRaisesRegex(
+                mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(self.new_plan_request("74"))
+        self.assertEqual(self.phase(self.new_plan_request("73"))["recoveringRun"], "70")
+
+    def test_attempt_state_table(self):
+        # Columns: initial, desired, foreign, initial with new time, desired with new time.
+        # B/A = observed before/after, '-' = refuse. Only a live write may produce a new time.
+        table = {
+            "initial":      "B----",
+            "applying":     "BA--A",
+            "applied":      "-A---",
+            "compensating": "BA-B-",
+            "restored":     "B----",
+            "reapplying":   "BA--A",
+            "reapplied":    "-A---",
+        }
+        before, after = dict(name="old"), dict(name="new")
+        row = dict(kind="services", id="one", before=before, after=after, action="update")
+        events = [before, after, dict(name="other"), dict(before, update_time=2), dict(after, update_time=2)]
+        for state, expected in table.items():
+            attempt = operation.RowAttempt(self.root, "apply", mandate.digest(row), 0, row, mandate.digest(before))
+            if state in ("applying", "reapplying"):
+                attempt.start("after", mandate.digest(before))
+            elif state == "compensating":
+                attempt.start("before", mandate.digest(after))
+            elif state != "initial":
+                side = "before" if state == "restored" else "after"
+                attempt.close(side, mandate.digest(row[side]))
+            for event, result in zip(events, expected, strict=True):
+                with self.subTest(state=state, event=event):
+                    args = operation.body_of(event), mandate.digest(event)
+                    if result == "-":
+                        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                            attempt.resolve(*args)
+                    else:
+                        self.assertEqual(attempt.resolve(*args), {"B": "before", "A": "after"}[result])
+
+    def test_window_and_recovery_cut_after_every_write(self):
+        # Replay each prefix with a real process-loss boundary (outside Exception).
+        for scenario in ("window", "restore", "reapply"):
+            cut = 0
+            complete = False
+            while not complete:
+                cut += 1
+                case = Phases()
+                try:
+                    case.setUp()
+                    complete = True
+                    with self.subTest(scenario=scenario, cut=cut):
+                        complete = case.recovery_cut(scenario, cut)
+                finally:
+                    case.doCleanups()
+
+    def recovery_cut(self, scenario, cut):
+        window, retry = scenario == "window", scenario == "reapply"
+        if window:
+            item, recovery = self.planned_window()
+        else:
+            item, _ = self.interrupted_window()
+            req = self.new_plan_request("72")
+            recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+            directory = self.root / "72"
+            store.save(directory / "approvals", ["apply"])
+        self.timestamp_routes(item)
+        trace, tokens = [], []
+        write = self.admin.write
+
+        def boundary(name):
+            trace.append(name)
+            if len(trace) == cut:
+                raise KeyboardInterrupt
+
+        def publish(path, value, **kw):
+            store.save(path, value, **kw)
+            boundary(path.name)
+
+        def checked_write(row, value):
+            head = store.read(self.root / "gateway-head")
+            run = self.root / head["run"]
+            snapshot = store.read(run / "gateway.snapshot")
+            index = snapshot["rows"].index(row)
+            claim = run / f"gateway.apply.{index}.intent"
+            receipt = claim.with_suffix(".receipt")
+            record = store.read(receipt if receipt.exists() else claim)
+            self.assertEqual(head, dict(status="PENDING", phase="apply", run=run.name))
+            self.assertEqual(record["snapshot"], mandate.digest(snapshot))
+            self.assertEqual((record["run"], record["index"], record["phase"]), (run.name, index, "apply"))
+            self.assertEqual(record["source"], mandate.digest(self.admin.get_raw(row)))
+            self.assertEqual(value, row[record["target"]])
+            self.assertNotIn(record["attempt"], tokens)
+            tokens.append(record["attempt"])
+            result = write(row, value)
+            boundary("admin")
+            if retry and len(tokens) == 2:
+                raise TimeoutError
+            return result
+
+        check_state = operation.GatewayRelease.check_state
+
+        def fail_final_check(gateway, admin, rows, side, *args):
+            if not window and side == "after" and len(tokens) == 1:
+                raise mandate.Held("failed")
+            return check_state(gateway, admin, rows, side, *args)
+
+        with patch.object(self.admin, "write", checked_write):
+            try:
+                with patch.object(operation, "save", publish), patch.object(
+                        operation.GatewayRelease, "check_state", fail_final_check):
+                    if retry or window:
+                        if retry:
+                            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+                        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                    else:
+                        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+                            self.phase(recovery)
+            except KeyboardInterrupt:
+                pass
+            else:
+                self.assertEqual(len(tokens), 3 if retry else 2)
+                self.assertEqual(cut, len(trace) + 1)
+                return True
+
+            parent = not window and store.read(self.root / "gateway-head")["run"] == "70"
+            before = list(self.admin.writes)
+            with patch.dict(self.admin.data["routes", item["id"]], foreign=True):
+                with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                    self.phase(self.new_plan_request("75") if parent else recovery)
+            self.assertEqual(self.admin.writes, before)
+
+            if window:
+                self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                self.assertEqual(len(self.admin.writes), 2)
+                return False
+
+            failed = (directory / "gateway.apply.failure").exists()
+            if not parent or (directory / "gateway.apply.review").exists() and not failed:
+                self.assertTrue(mandate.gateway_retry(directory, recovery, "fixture-review", 1))
+                if not failed:
+                    self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                    self.assertEqual(len(self.admin.writes), 2 if len(before) <= 2 else 4)
+                    return False
+                with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+                    self.phase(recovery)
+                self.assertEqual(self.admin.writes, before)
+            req = self.new_plan_request("73")
+            plan = self.phase(req)
+            self.assertEqual(plan["recoveringRun"], "70")
+            store.save(self.root/"73/approvals", ["apply"])
+            self.assertEqual(self.phase(dict(req, phase="apply", digest=plan["digest"]))["status"], "APPLIED")
+            return False
 
     def test_held_replacement_rejects_drift_then_replans(self):
         self.interrupted_window()

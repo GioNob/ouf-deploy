@@ -190,9 +190,14 @@ def inventory(admin):
     return {kind: admin.list_resources(kind) for kind in KINDS}
 
 
+def body_of(raw):
+    if raw is not None:
+        return {k: v for k, v in raw.items() if k not in ("id", "create_time", "update_time")}
+
+
 def bodies(live):
     # Same representation as Admin.get. The raw LIST digest also binds timestamps.
-    return {(kind, ident): {k: v for k, v in body.items() if k not in ("id", "create_time", "update_time")}
+    return {(kind, ident): body_of(body)
             for kind, entries in live.items() for ident, body in entries.items()}
 
 
@@ -301,6 +306,76 @@ def unavailable(exc, window=False):
             or isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
             or isinstance(exc, AdminRequestError) and (exc.status in (408, 429) or 500 <= exc.status < 600)
             or isinstance(exc, Held) and str(exc) in ("MCP_WORKER_PROOF_PENDING", "GATEWAY_UPSTREAM_UNRESOLVED"))
+
+
+class RowAttempt:
+    """The first intent starts the journal. Its atomic receipt supersedes it
+    and holds the latest attempt, including any outstanding reverse write.
+    Only an open record admits two outcomes. A closed record pins one.
+    """
+    def __init__(self, directory, phase, snapshot, index, row, initial):
+        self.claim = directory / f"gateway.{phase}.{index}.intent"
+        self.receipt = self.claim.with_suffix(".receipt")
+        self.key = dict(kind=row["kind"], id=row["id"], run=directory.name,
+                        phase=phase, snapshot=snapshot, index=index)
+        self.row = row
+        self.old = "before" if phase == "apply" else "after"
+        self.initial = initial
+        self.record = self.current()
+
+    @property
+    def pending(self):
+        return self.record is not None and "source" in self.record
+
+    @property
+    def source_side(self):
+        return "before" if self.record["target"] == "after" else "after"
+
+    def current(self):
+        path = self.receipt if self.receipt.exists() else self.claim
+        if not path.exists():
+            return None
+        record = read(path)
+        need(isinstance(record, dict) and all(record.get(k) == v for k, v in self.key.items())
+             and record.get("target") in ("before", "after") and record.get("attempt")
+             and (("source" in record) != ("observed" in record))
+             and re.fullmatch("[a-f0-9]{64}", str(record.get("source", record.get("observed")))), WINDOW_DRIFT)
+        return record
+
+    def resolve(self, body, stamp):
+        record = self.record
+        if record is None:
+            side, expected = self.old, self.initial
+        elif "observed" in record:
+            side, expected = record["target"], record["observed"]
+        elif stamp == record["source"]:
+            side, expected = self.source_side, record["source"]
+        else:
+            side, expected = record["target"], None
+        need((expected is None or expected == stamp)
+             and window_matches(self.row["kind"], body, self.row[side]), WINDOW_DRIFT)
+        return side
+
+    def start(self, side, stamp):
+        need(self.current() == self.record and not self.pending, WINDOW_DRIFT)
+        source = self.record["target"] if self.record else self.old
+        expected = self.record["observed"] if self.record else self.initial
+        need(side != source and (expected is None or expected == stamp), WINDOW_DRIFT)
+        record = dict(self.key, attempt=secrets.token_hex(16), target=side, source=stamp)
+        if self.record:
+            save(self.receipt, record, replace=True)
+        else:
+            save(self.claim, record)
+        self.record = record
+
+    def close(self, side, stamp):
+        if self.pending:
+            self.restore(side, stamp, self.record["attempt"])
+
+    def restore(self, side, stamp, attempt):
+        need(self.current() == self.record, WINDOW_DRIFT)
+        self.record = dict(self.key, attempt=attempt, target=side, observed=stamp)
+        save(self.receipt, self.record, replace=True)
 
 
 class GatewayRelease:
@@ -527,7 +602,8 @@ class GatewayRelease:
             last = max(intents, key=lambda f: int(f.name.split(".")[-2]), default=None)
             if last:
                 row = read(last)
-                effect = "read-back" if last.with_suffix(".receipt").exists() else "unconfirmed"
+                receipt = last.with_suffix(".receipt")
+                effect = "read-back" if receipt.exists() and "source" not in read(receipt) else "unconfirmed"
                 state += f"/{row['kind']}/{row['id']}={effect}"
         return state
 
@@ -547,30 +623,45 @@ class GatewayRelease:
         active(self.root, parent, proposal)
         return proposal["gateway"]
 
-    def check_window_state(self, admin, plan, *, recovering=False, directory=None):
+    def check_window_state(self, admin, plan, *, recovering=False, directory=None, restored=False):
         raw = inventory(admin)
         need(len(plan.get("beforeRaw", ())) == len(plan["rows"]), WINDOW_DRIFT)
         live = bodies(raw)
+        snapshot = digest(plan)
+        stamps = []
         for index, row in enumerate(plan["rows"]):
             body = live.pop((row["kind"], row["id"]), None)
-            claim = (directory or self.path) / f"gateway.apply.{index}.intent"
-            receipt = claim.with_suffix(".receipt")
-            if claim.exists():
-                entry = dict(kind=row["kind"], id=row["id"])
-                need(read(claim) == entry, WINDOW_DRIFT)
-                compensation = claim.with_suffix(".compensate")
-                if recovering and compensation.is_file() and canonical(body) == canonical(row["before"]):
-                    need(read(compensation) == dict(entry, snapshot=digest(plan)), WINDOW_DRIFT)
-                    continue
-                if receipt.exists():
-                    need(read(receipt) == dict(entry, observed=digest(body))
-                         and window_matches(row["kind"], body, row["after"]), WINDOW_DRIFT)
-                    continue
-                if window_matches(row["kind"], body, row["after"]):
-                    continue
-            need(canonical(body) == canonical(row["before"])
-                 and digest(raw[row["kind"]].get(row["id"])) == plan["beforeRaw"][index], WINDOW_DRIFT)
+            stamp = digest(raw[row["kind"]].get(row["id"]))
+            stamps.append(stamp)
+            attempt = RowAttempt(directory or self.path, "apply", snapshot, index, row, plan["beforeRaw"][index])
+            side = attempt.resolve(body, stamp)
+            if not recovering:
+                target = "before" if restored or row["action"] in ("unchanged", "absent") else "after"
+                need(side == target and not attempt.pending, WINDOW_DRIFT)
         need(not live, WINDOW_DRIFT)
+        return stamps
+
+    def finish_restoration(self, admin, plan, parent):
+        if self.req["phase"] == "apply" and "beforeRaw" in plan:
+            stamps = self.check_window_state(admin, plan, restored=True)
+            if "returnBaseline" in plan:
+                # Publish closed observations before switching the head. A crash
+                # here leaves the child in RESTORED and publication is repeatable.
+                prior = self.interrupted_snapshot(parent, plan["generation"])
+                snapshot = digest(prior)
+                for index, row in enumerate(prior["rows"]):
+                    child = plan["rows"][index]
+                    need((child["kind"], child["id"]) == (row["kind"], row["id"]), WINDOW_DRIFT)
+                    attempt = RowAttempt(self.root / parent["run"], "apply", snapshot, index, row,
+                                         prior["beforeRaw"][index])
+                    record = attempt.record
+                    if record and record["attempt"] == self.req["run"]:
+                        attempt.resolve(child["before"], stamps[index])
+                        continue
+                    side = attempt.resolve(child["before"], plan["beforeRaw"][index])
+                    if stamps[index] != plan["beforeRaw"][index] or attempt.pending:
+                        attempt.restore(side, stamps[index], self.req["run"])
+        save(self.head, parent, replace=True)
 
     def verify_recovery(self, admin, current, chain):
         from d213 import gateway_onboarding
@@ -593,7 +684,7 @@ class GatewayRelease:
         need(original["windowSnapshot"] == digest(proposal["gateway"])
              and read(self.root / "d213-active") == dict(run=parent.name, digest=digest(proposal))
              and original["onboarding"] == gateway_onboarding(self.root, self.cfg, recovery=True), WINDOW_DRIFT)
-        self.check_window_state(admin, chain[0], recovering=True, directory=self.root / current["run"])
+        return self.check_window_state(admin, chain[0], recovering=True, directory=self.root / current["run"])
 
     def resume_transition(self, review, current):
         req = self.req
@@ -611,7 +702,7 @@ class GatewayRelease:
             if current == plan["parent"] and not any(self.path.glob("gateway.apply.*.intent")):
                 with connect(self.profile) as (admin, identity):
                     need(identity == plan["generation"], WINDOW_DRIFT)
-                    self.check_window_state(admin, plan)
+                    self.check_window_state(admin, plan, restored=True)
                 save(self.head, pending, replace=True)
                 current = pending
             elif current == dict(status="APPLIED", run=req["run"], digest=self.return_stamp(plan)):
@@ -644,7 +735,7 @@ class GatewayRelease:
                 need(read(failure) == {"status": "RESTORED"} and not (self.path / (prefix + ".result")).exists(),
                      "GATEWAY_RETRY_DRIFT")
                 self.check_state(admin, plan["rows"], "before" if forward else "after")
-                save(self.head, parent, replace=True)
+                self.finish_restoration(admin, plan, parent)
                 raise Held("GATEWAY_WRITE_FAILED_RESTORED")
             self.check_destinations(plan, identity, "after" if forward else "before")
             self.transition(admin, plan, review, parent, successor, resuming=True)
@@ -721,7 +812,7 @@ class GatewayRelease:
                 chain = self.snapshot_chain(interrupted, identity)
                 original = chain[-1]
                 if self.projection:
-                    self.verify_recovery(admin, current, chain)
+                    prior_stamps = self.verify_recovery(admin, current, chain)
                 need(original["ci"] == ci, "GATEWAY_PENDING_PACKAGE_DRIFT")
             changes = [] if phase == "plan" else None
             deferred = [] if self.projection else None
@@ -741,6 +832,8 @@ class GatewayRelease:
             if photo or pending and self.projection:
                 raw = live if photo else inventory(admin)
                 plan["beforeRaw"] = [digest(raw[r["kind"]].get(r["id"])) for r in rows]
+                if pending:
+                    need(prior_stamps == plan["beforeRaw"], WINDOW_DRIFT)
             if photo:
                 plan["windowSnapshot"] = digest(photo)
             if self.projection:
@@ -798,7 +891,7 @@ class GatewayRelease:
                         if paths:
                             self.diagnose("approved-get", row, paths)
                 raise Held("GATEWAY_PLAN_DRIFT")
-            if photo and (self.path / "gateway.snapshot").exists():
+            if "beforeRaw" in plan and (self.path / "gateway.snapshot").exists():
                 need(read(self.path / "gateway.snapshot") == plan, WINDOW_DRIFT)
             else:
                 save(self.path / "gateway.snapshot", plan)
@@ -826,6 +919,30 @@ class GatewayRelease:
         resources = [dict(kind=r["kind"], id=r["id"], body=r[side]) for r in plan["rows"] if r[side] is not None]
         check_upstreams(self.profile, self.semantic_profile, identity, resources, deferred=[])
 
+    def row_observation(self, admin, stage, row, raw):
+        value = self.observe(stage, row, admin.get_raw if raw else admin.get)
+        return (body_of(value) if raw else value), digest(value)
+
+    def write_attempt(self, admin, stage, row, side, attempt, stamp):
+        if attempt:
+            attempt.start(side, stamp)
+            record = attempt.record
+
+            def guard():
+                need(attempt.current() == record, "GATEWAY_RETRY_DRIFT")
+                try:
+                    need(self.current() == dict(status="PENDING", phase=self.req["phase"], run=self.req["run"]),
+                         "GATEWAY_RETRY_DRIFT")
+                    if "windowRun" in self.req:
+                        self.check_window()
+                except Exception:
+                    # The HTTP request has not left the process.
+                    attempt.close(attempt.source_side, stamp)
+                    raise
+
+            admin.before_write = guard
+        return self.observe(stage, row, admin.write, row[side])
+
     def transition(self, admin, plan, review, parent, successor, *, resuming=False):
         req, rows = self.req, plan["rows"]
         phase = req["phase"]
@@ -834,87 +951,72 @@ class GatewayRelease:
             save(self.path / (prefix + ".review"), {"request": req, "review": review})
             save(self.head, {"status": "PENDING", "run": req["run"], "phase": phase}, replace=True)
         forward = phase == "apply"
-        admin.before_write = self.check_window if "windowRun" in req else None
+        raw = forward and "beforeRaw" in plan
+        snapshot = digest(plan)
+        admin.before_write = None
         old, new = ("before", "after") if forward else ("after", "before")
         attempted = []
         try:
             for index, row in self.writes(rows, forward):
                 exact = row["action"] == "delete"
-                live = self.observe("pre-write-get", row, admin.get)
+                live, stamp = self.row_observation(admin, "pre-write-get", row, raw)
                 claim = self.path / f"{prefix}.{index}.intent"
-                receipt = claim.with_suffix(".receipt")
                 entry = {"kind": row["kind"], "id": row["id"]}
-                window = forward and ("windowRun" in req or "beforeRaw" in plan)
-                if resuming and claim.exists():
-                    need(read(claim) == entry, "GATEWAY_RETRY_DRIFT")
-                    matched = (window_matches(row["kind"], live, row[new]) if self.strict
-                               else conforms(live, row[new], exact=exact or not forward))
-                    if matched:
-                        if window:
-                            entry["observed"] = digest(live)
-                        if receipt.exists():
-                            need(read(receipt) == entry, "GATEWAY_RETRY_DRIFT")
-                        else:
-                            save(receipt, entry)
-                        attempted.append((claim, row, live))
+                attempt = None
+                if self.strict:
+                    attempt = RowAttempt(self.path, phase, snapshot, index, row,
+                                         plan["beforeRaw"][index] if raw else None)
+                    side = attempt.resolve(live, stamp)
+                    attempt.close(side, stamp)
+                    if side == new:
+                        attempted.append((attempt, row, live))
                         continue
-                    if receipt.exists():
-                        compensation = claim.with_suffix(".compensate")
-                        need(compensation.is_file() and read(compensation) == dict(entry, snapshot=digest(plan)),
-                             "GATEWAY_RETRY_DRIFT")
                 else:
                     save(claim, entry)
-                self.verify("pre-write-get", row, live, row[old], "GATEWAY_LIVE_DRIFT",
-                            exact=exact or forward and bool(self.projection))
-                attempted.append((claim, row, row[new]))
-                ack = self.observe("write", row, admin.write, row[new])
-                attempted[-1] = (claim, row, ack)
+                    self.verify("pre-write-get", row, live, row[old], "GATEWAY_LIVE_DRIFT", exact=exact)
+                attempted.append((attempt, row, row[new]))
+                ack = self.write_attempt(admin, "write", row, new, attempt, stamp)
+                attempted[-1] = (attempt, row, ack)
                 self.verify("write-ack", row, ack, row[new], "GATEWAY_WRITE_READBACK")
-                live = self.observe("write-get", row, admin.get)
+                live, stamp = self.row_observation(admin, "write-get", row, raw)
                 self.verify("write-get", row, live, row[new], "GATEWAY_WRITE_READBACK", exact=exact)
-                if window:
-                    entry["observed"] = digest(live)
-                if receipt.exists():
-                    need(read(receipt) == entry, "GATEWAY_RETRY_DRIFT")
+                if attempt:
+                    attempt.close(new, stamp)
                 else:
-                    save(receipt, entry)
+                    save(claim.with_suffix(".receipt"), entry)
             self.check_state(admin, rows, new)
             if forward and "beforeRaw" in plan:
                 self.check_window_state(admin, plan)
         except Exception as exc:
-            if self.projection and unavailable(exc, True):
+            if (self.projection and unavailable(exc, True)) or (isinstance(exc, Held) and str(exc) == WINDOW_DRIFT):
                 raise
             if not isinstance(exc, Held):
                 self.error_location = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
             try:
-                for claim, row, ack in reversed(attempted):
+                for attempt, row, ack in reversed(attempted):
                     exact = row["action"] == "delete"
-                    live = self.observe("compensation-get", row, admin.get)
+                    live, stamp = self.row_observation(admin, "compensation-get", row, raw)
                     # GET and PUT may expose different defaults. Even if the old
                     # body is a subset of the new one, PUT it back to remove additions.
                     # A nonconforming ACK can identify only its exact observed body.
                     obsolete = exact and row["id"] in plan.get("obsolete", ())
-                    if self.strict:
-                        if not window_matches(row["kind"], live, row[new]):
-                            self.verify("compensation-drift", row, live, row[old], "GATEWAY_COMPENSATION_DRIFT")
+                    if attempt:
+                        side = attempt.resolve(live, stamp)
+                        attempt.close(side, stamp)
+                        if side == old:
                             continue
                     elif not conforms(live, row[new], exact=exact) and (obsolete or canonical(live) != canonical(ack)):
                         self.verify("compensation-drift", row, live, row[old], "GATEWAY_COMPENSATION_DRIFT", exact=exact)
                         continue
                     # A missing old body selects DELETE; GET must then prove absence.
-                    if self.strict:
-                        marker = claim.with_suffix(".compensate")
-                        evidence = dict(read(claim), snapshot=digest(plan))
-                        if marker.exists():
-                            need(read(marker) == evidence, "GATEWAY_RETRY_DRIFT")
-                        else:
-                            save(marker, evidence)
-                    self.observe("compensation-write", row, admin.write, row[old])
-                    live = self.observe("compensation-readback", row, admin.get)
+                    self.write_attempt(admin, "compensation-write", row, old, attempt, stamp)
+                    live, stamp = self.row_observation(admin, "compensation-readback", row, raw)
                     self.verify("compensation-readback", row, live, row[old], "GATEWAY_COMPENSATION_READBACK", exact=exact)
+                    if attempt:
+                        attempt.close(old, stamp)
                 self.check_state(admin, rows, old)
                 save(self.path / (prefix + ".failure"), {"status": "RESTORED"})
-                save(self.head, parent, replace=True)
+                self.finish_restoration(admin, plan, parent)
             except Exception as exc:
                 if self.projection and unavailable(exc, True):
                     raise

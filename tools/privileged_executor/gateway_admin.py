@@ -243,7 +243,7 @@ class Admin:
         finally:
             conn.close()
 
-    def request(self, method, row, body=None):
+    def request(self, method, row, body=None, *, raw=False):
         kind, ident = row["kind"], row["id"]
         need(kind in KINDS and matches(ID, ident) and ident not in (".", ".."), "GATEWAY_RESOURCE_PATH")
         status, data = self._request(method, f"{self.base}/{kind}/{ident}", body)
@@ -259,7 +259,10 @@ class Admin:
         doc = json.loads(data)
         need(doc["key"].endswith(f"/{kind}/{ident}") and type(doc["value"]) is dict, "GATEWAY_ADMIN_RESOURCE")
         value = doc["value"].copy()
-        need(str(value.pop("id", ident)) == ident, "GATEWAY_ADMIN_ID")
+        need(str(value.get("id", ident)) == ident, "GATEWAY_ADMIN_ID")
+        if raw:
+            return value
+        value.pop("id", None)
         for field in ("create_time", "update_time"):
             value.pop(field, None)
         return value
@@ -296,6 +299,9 @@ class Admin:
 
     def get(self, row):
         return self.request("GET", row)
+
+    def get_raw(self, row):
+        return self.request("GET", row, raw=True)
 
     def write(self, row, body):
         if body is None:
