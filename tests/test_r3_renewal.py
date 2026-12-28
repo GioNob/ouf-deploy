@@ -85,6 +85,126 @@ class Crash(BaseException):
 
 
 class Interruptions(unittest.TestCase):
+    def test_ca_roll_keeps_both_providers_in_service(self):
+        tx = dict(phase="trust", runId="rotation-abcd1234", scope=self.tx["scope"],
+                  files=self.tx["old"], semantic="a"*64)
+        self.owner.roll.side_effect = Crash()
+        self.owner.close.side_effect = AssertionError("both stopped")
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "publish_trust"), patch.object(r3, "publish_client"), self.assertRaises(Crash):
+            r3.ca_step(tx, self.owner, self.now)
+        self.assertEqual(self.saved[r3.CA_PENDING]["phase"], "verify-dual")
+
+    def test_ordinary_live_pair_uses_the_same_rolling_path(self):
+        self.tx["rolling"] = True
+        self.assertEqual(self.resume(), "RINNOVATO")
+        self.owner.close.assert_not_called()
+        self.owner.start.assert_not_called()
+        self.owner.roll.assert_called_once_with(self.saved[r3.PENDING], r3.PENDING, self.tx["new"])
+
+    def test_roll_resumes_one_role_at_a_time(self):
+        owner = object.__new__(r3.Owner)
+        owner.version = 45
+        owner.check = Mock()
+        owner.book = Mock()
+        owner.verify = Mock()
+        applied = []
+        epochs = dict(adapter=5, southbound=8)
+        def dispatch(op, version, approved=None, *, restart_role):
+            self.assertEqual(op, "start")
+            if approved:
+                epochs[restart_role] += 1
+                applied.append(restart_role)
+                if restart_role == "adapter":
+                    raise Crash
+            rows = {k:dict(epoch=dict(epoch=v), docker=dict(Pid=v+50)) for k,v in epochs.items()}
+            return dict(observation=dict(candidates=rows), lastObservation=dict(candidates=rows), planSha256="a"*64)
+        owner.book.return_value.call.side_effect = dispatch
+        tx = dict(phase="verify")
+        with self.assertRaises(Crash):
+            owner.roll(tx, r3.CA_PENDING, self.tx["new"])
+        owner.verify.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            owner.roll(self.saved[r3.CA_PENDING], r3.CA_PENDING, self.tx["new"])
+        self.assertEqual(applied, ["adapter"])
+        owner.verify.side_effect = None
+        owner.roll(self.saved[r3.CA_PENDING], r3.CA_PENDING, self.tx["new"])
+        self.assertEqual(applied, ["adapter", "southbound"])
+
+    def test_expired_ca_candidate_never_reenters_verify(self):
+        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], leaf=self.tx)
+        self.live = self.new
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "expiry", return_value=self.now), patch.object(r3, "prepare", side_effect=BlockingIOError):
+            with self.assertRaises(BlockingIOError):
+                r3.ca_step(tx, self.owner, self.now)
+            self.owner.verify.assert_not_called()
+
+    def test_expired_ca_candidate_recovers_after_interrupted_install(self):
+        self.live = self.new.copy()
+        fresh = [b"j", b"k", b"l"]
+        job = dict(self.tx, old=r3.hashes(self.new), new=r3.hashes(fresh))
+        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], leaf=self.tx)
+        def snapshot(tx, side):
+            return fresh if tx["new"] == job["new"] else self.new
+        def interrupted(tx, side):
+            self.live[0] = fresh[0]
+            raise Crash
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "snapshot", snapshot), patch.object(r3, "prepare", return_value=job) as prepare, \
+                patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=int(raw == fresh))):
+            with patch.object(r3, "install", interrupted), self.assertRaises(Crash):
+                r3.ca_step(tx, self.owner, self.now)
+            self.assertEqual(r3.ca_step(self.saved[r3.CA_PENDING], self.owner, self.now), "RINNOVATO")
+            prepare.assert_called_once()
+            self.owner.verify.assert_called_once_with(job["new"])
+            self.assertEqual(self.live, fresh)
+
+    def test_expired_overlap_delegates_before_retirement(self):
+        tx = dict(phase="overlap", runId="rotation-abcd1234", scope=self.tx["scope"],
+                  leaf=self.tx, until=self.now.isoformat())
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "expiry", return_value=self.now):
+            self.assertIsNone(r3.ca_step(tx, self.owner, self.now))
+        self.owner.verify.assert_not_called()
+        self.owner.close.assert_not_called()
+
+    def test_semantic_mount_resume_waits_for_the_same_application(self):
+        change = r3.change
+        owner = object.__new__(r3.Owner)
+        cid = "a"*64
+        tx = dict(semantic=cid, store=str(Path("/trusted")), stores=dict(dual=r3.tls.digest(b"store")))
+        profile = dict(trust="/client", store=tx["store"])
+        mount = dict(Source=tx["store"], Destination="/client", RW=False, Type="bind")
+        inspect = Mock(stdout=json.dumps([cid, True, 17, [mount]]))
+        with patch.object(r3, "read_store", return_value=b"store"), \
+                patch.object(r3.tls, "read_file", return_value=json.dumps(profile)), \
+                patch.object(r3, "docker", return_value=inspect) as docker, \
+                patch.object(r3.os.path, "samefile", side_effect=[False, True, True, True]), \
+                patch.object(change, "startup_frame", return_value=(True, 17, b"old")), \
+                patch.object(change, "wait_application", side_effect=[Crash(), None]) as wait:
+            with self.assertRaises(Crash):
+                owner.remount(tx, "dual")
+            owner.remount(self.saved[r3.CA_PENDING], "dual")
+            self.assertEqual(wait.call_count, 2)
+            self.assertEqual([c.args[1] for c in docker.call_args_list].count("restart"), 1)
+
+    def test_discovery_store_group_and_rebind(self):
+        tx = dict(phase="verify-dual", runId="rotation-abcd1234", scope=self.tx["scope"],
+                  files=self.tx["old"], store="/fixture", semantic="a"*64)
+        tx["stores"] = dict(old=r3.tls.digest(b"old"), dual=r3.tls.digest(b"dual"))
+        with patch.object(r3, "read_store", return_value=b"old"), \
+                patch.object(r3.tls, "read_file", return_value=b"dual"), patch.object(r3, "atomic_bytes") as write:
+            r3.publish_client(tx, Path("window"), "dual", self.owner)
+            write.assert_called_once_with(Path("/fixture"), b"dual", mode=0o440, gid=10001)
+            self.owner.remount.assert_called_once_with(tx, "dual")
+        self.owner.remount.side_effect = BlockingIOError
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "publish_trust"), self.assertRaises(BlockingIOError):
+            r3.ca_step(tx, self.owner, self.now)
+        self.owner.verify.assert_not_called()
+        self.assertEqual(tx["phase"], "verify-dual")
+
     def test_no_ca_mutation_with_a_legacy_observer(self):
         self.owner.base = Path("fixture")
         with patch.object(r3.tls, "read_file", return_value=b"old"), patch.object(r3, "read_json", return_value=None), \

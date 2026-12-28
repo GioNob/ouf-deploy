@@ -45,8 +45,8 @@ def inspect(table, role):
     return cid, pid, net["IPAddress"], binds
 
 
-def exchange(ctx, address, host, role, path):
-    with socket.create_connection(address, timeout=3) as raw:
+def exchange(ctx, address, host, role, path, application=None):
+    with socket.create_connection(address, timeout=15 if application else 3) as raw:
         if role == "postgres":
             raw.sendall(bytes.fromhex("0000000804d2162f"))
             require(raw.recv(1) == b"S")
@@ -59,6 +59,8 @@ def exchange(ctx, address, host, role, path):
             relay = role in ("authorization", "anonymous")
             method = "POST" if relay else "GET"
             length = "Content-Length: 0\r\n" if relay else ""
+            if application:
+                length += "OUF-TLS-Challenge: "+application["challenge"]+"\r\n"
             channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}Connection: close\r\n\r\n".encode("ascii"))
             with http.client.HTTPResponse(channel) as response:
                 response.begin()
@@ -70,6 +72,9 @@ def exchange(ctx, address, host, role, path):
                     require(response.status == 204)
                 elif path == "/actuator/health/readiness":
                     require(response.status == 200 and json.loads(response.read(65536))["status"] == "UP")
+                    if application:
+                        for name, value in application.items():
+                            require(response.headers.get_all("OUF-TLS-"+name) == [value])
                 elif role in ("public", "iam"):
                     require(response.status == 200)
                 else:
@@ -86,7 +91,7 @@ def connect(job):
     require(hashlib.sha256(ca).hexdigest() in job["caPins"])
     ctx = ssl.create_default_context(cadata=ca.decode("ascii"))
     def request(role):
-        return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
+        return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"], job.get("application"))
     if job["role"] == "authorization":
         require(request("anonymous") == job["receiver"])
     if "cert" in job:
@@ -101,7 +106,7 @@ def connect(job):
     return observed
 
 
-def probe(table, role):
+def probe(table, role, *, application=False):
     inv, rows = table["inventory"], table["rows"]
     client = rows[role]["verify"]
     peer = "m8" if role == "authorization" else role
@@ -123,6 +128,12 @@ def probe(table, role):
             "authorization": "/internal/analysis-batch/v1/revoke"}.get(role, "/actuator/health/readiness")
     job = dict(role=role, peer=peer, host=rows[peer]["names"][0], ip=ip, port=service["port"],
                uid=files[0]["uid"], caPins=inv.get("caPins", [inv["caSha256"]]), path=path)
+    if application:
+        require(role == "semantic" and client == "gateway")
+        # A readiness response alone says nothing about a cached Java client.
+        # The mTLS peer must bind fresh outbound calls to this challenge.
+        job["application"] = dict(challenge=os.urandom(16).hex(), **{
+            name: fingerprint(Path(rows[name]["certificate"])) for name in ("iam", "gateway")})
     # Pin the live mount before dropping privileges. No key bytes in argv, stdin or stdout.
     with ExitStack() as stack:
         net = stack.enter_context(open(f"/proc/{pid}/ns/net", "rb"))
@@ -146,7 +157,7 @@ def probe(table, role):
             return subprocess.run(["/usr/bin/nsenter", "--net=/proc/self/fd/"+str(net.fileno()),
                                    sys.executable, "-I", "-B", __file__, "connect"],
                                   input=json.dumps(job).encode(), pass_fds=(directory, net.fileno(), ca.fileno()),
-                                  check=True, timeout=12, capture_output=True).stdout.decode().strip()
+                                  check=True, timeout=25 if application else 12, capture_output=True).stdout.decode().strip()
         finally:
             os.close(directory)
 
@@ -230,7 +241,7 @@ def reload_service(table, role):
     if role == "postgres":
         docker(inv, "kill", "--signal=HUP", cid)
         return
-    if role in ("onboarding", "udp", "ingestion", "semantic"):
+    if role in ("onboarding", "udp", "ingestion", "semantic", "mcp"):
         try:
             ready(table, role, 10)
             return
@@ -244,9 +255,12 @@ def reload_service(table, role):
     else:
         docker(inv, "restart", "--time", "40", cid)
     if role == "gateway" and "public" in inv["docker"]:
-        ready(table, role)
-        docker(inv, "restart", "--time", "40", inspect(table, "public")[0])
-        ready(table, "public", 35)
+        public, _, _, binds = inspect(table, "public")
+        if "/upstream" in binds:
+            require(binds["/upstream"] == str(Path(table["rows"][role]["certificate"]).parent))
+            ready(table, role)
+            docker(inv, "kill", "--signal=HUP", public)
+            ready(table, "public", 35)
     if role == "authorization":
         ready(table, "onboarding", 90)
 
@@ -263,8 +277,8 @@ def main(path, digest, op, *args):
         inv["caSha256"] = authority.active_pin(log, inv)
         tx = log["items"].get("ca", {})
         phase = tx.get("resume", tx.get("phase"))
-        if phase in (authority.TRUST, authority.UNDO, authority.REMOVE):
-            inv["caPins"] = [tx["dual"], tx["new" if phase == authority.REMOVE else "old"]]
+        if phase in (authority.TRUST, authority.UNDO, authority.REMOVE, authority.REPAIR):
+            inv["caPins"] = [tx["dual"], tx["new" if phase in (authority.REMOVE, authority.REPAIR) else "old"]]
         if op == "trust":
             from tools.cert_autorenew.trust import deploy
             deploy(table, state, log["items"]["ca"], json.loads(read(state/"trust.job")))

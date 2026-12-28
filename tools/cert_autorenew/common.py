@@ -6,6 +6,11 @@ from pathlib import Path
 from time import monotonic
 
 
+def overlap_time(now):
+    """Time source for the three overlap deadlines, independent of TLS validity."""
+    return now
+
+
 class Held(Exception):
     pass
 

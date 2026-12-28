@@ -185,8 +185,13 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         if role in ("r3-southbound", "storage-ca", "r3-ca", "ca"):
             continue
         phase = ca.get("resume", ca.get("phase", OK))
-        available = phase in (OK, DONE, authority.HOLD) or (
-            phase == authority.ISSUE and role in ca["completed"])
+        before_switch = phase in (authority.CREATE, authority.TRUST, authority.SWITCH)
+        # A waiting child owns only its own destination. Other due rows can
+        # use the active issuer, without advancing the authority cursor.
+        available = (before_switch or phase in (OK, DONE, authority.HOLD)
+                     or phase == authority.ISSUE and role != ca.get("child", {}).get("role")
+                     or row["adapter"] == "internal" and phase in (
+                         authority.REPAIR, authority.REMOVE, authority.FINISH))
         if not available and row["adapter"] in ("internal", "storage") and state["phase"] in (OK, DONE):
             if request == role:
                 return 75
@@ -218,7 +223,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                     raise ValueError("Predecessore scaduto")
                 state["phase"] = RETURN
             else:
-                if not request and not changed and slot == state.get("slot") and not state.get("due"):
+                if (not request and not changed and slot == state.get("slot") and not state.get("due")
+                        and state.get("caPhase") != "overlap"):
                     continue
                 dirty = True
                 state.update(slot=slot)
@@ -244,14 +250,29 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                         print("Fuori finestra, in attesa")
                     continue
                 binding = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-                state = items[role] = dict(role=role, phase=DUE, slot=slot, days=cfg["days"], initial=initial,
+                days = cfg["days"]
+                if before_switch and row["adapter"] == "internal":
+                    # Never enqueue a job which the active key cannot sign.
+                    if "oldEnd" not in ca:
+                        ca["oldEnd"], = expiry.dates(directory/"previous.pem", file_pin=ca["old"])
+                    days = min(days, int((ca["oldEnd"]-now-1)//authority.DAY))
+                    if days < 14 or (not request and now + days*authority.DAY <= end):
+                        # Reconsider after the switch. Reissuing every tick with
+                        # less remaining validity would only shorten coverage.
+                        state.update(due=True)
+                        continue
+                state = items[role] = dict(role=role, phase=DUE, slot=slot, days=days, initial=initial,
                                            failures=state.get("failures", 0),
                                            binding=binding, renewCA=renew_ca,
                                            advance=cfg["advance"], attempt=os.urandom(32).hex(), force=bool(request))
-        if row["adapter"] == "internal" and "signer" in log:
+        if row["adapter"] == "internal" and before_switch and inv["caSha256"] == ca.get("dual"):
+            state.update(signer=ca["old"], priorSigner=True)
+        if row["adapter"] == "internal" and "signer" in log and inv["caSha256"] != log["signer"]:
             if returning:
                 raise ValueError("Ritorno gestito dal passaggio CA")
             state["signer"] = log["signer"]
+            if phase == authority.ISSUE and role not in ca["completed"]:
+                state["rollover"] = True
         if row["adapter"] in ("storage", "r3") and row.get("authority") in config:
             parent = config[row["authority"]]
             if "overlapDays" in parent:
@@ -265,7 +286,23 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         dirty = True
         checkpoint()
         adapter = ADAPTERS[row["adapter"]]
-        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"], publish_only=initial)
+        def record():
+            # A committed ordinary renewal and the admission of its new live
+            # hashes for CA rollback must survive (or fail) together.
+            if row["adapter"] == "internal" and state["phase"] == DONE and state["result"] == "RINNOVATO":
+                if before_switch:
+                    end, = expiry.dates(Path(row["certificate"]))
+                    ca["latest"] = max(ca["latest"], end)
+                elif phase == authority.ISSUE and role not in ca["completed"]:
+                    ca["completed"][role] = dict(state)
+                elif phase in (authority.HOLD, authority.ISSUE) and role in ca["completed"]:
+                    original = ca["completed"][role]
+                    original["hashes"][1] = state["hashes"][1]
+                    original["new"] = state["new"]
+            checkpoint()
+
+        transition(state, adapter(directory, role, row, inv, state), record, now, cfg["retryMinutes"],
+                   publish_only=initial)
         if initial and state["phase"] == LIVE:
             return 75
         if state["phase"] == WAIT:
@@ -282,7 +319,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             if state["result"] != "OK":
                 outcomes[role] = state["result"]
     pending = (status == WAIT or ca.get("phase", OK) not in (OK, DONE) or ca.get("due") or
-               any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values()))
+               any(t["phase"] == WAIT or t.get("retry", 0) > now or t.get("caPhase") == "overlap"
+                   for t in items.values()))
     if not dirty:
         return 75 if pending else 0
     checkpoint()

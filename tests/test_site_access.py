@@ -551,6 +551,16 @@ class Access(unittest.TestCase):
         self.assertNotIn("ReadWritePaths=/run/docker.sock", unit)
         self.assertNotIn("ouf-storage-new.timer", batch["access"]["files"])
         self.assertIn("InaccessiblePaths=", (self.stage/"ouf-certificati.service").read_text())
+        manager = (self.stage/"ouf-certificati.service").read_text().split("InaccessiblePaths=")[1].splitlines()[0]
+        self.assertNotIn("-/etc/ouf/r3-cert-renewal", manager.split())
+        self.assertIn("-/etc/ouf/r3-cert-renewal/issuer.key", manager.split())
+        for name in ("ouf-certificati", "ouf-certificati@", "ouf-autorita", "ouf-fiducia",
+                     "ouf-tls@", "ouf-prova-tls@", "ouf-r3-cert-renewal", "ouf-certificati-storage"):
+            unit = (self.stage/(name+".service")).read_text()
+            if name != "ouf-certificati-storage":
+                self.assertIn("-"+self.a["storage"]["root"]+"/work", unit)
+            if name != "ouf-r3-cert-renewal":
+                self.assertIn("-/var/lib/ouf-r3-cert-renewal/private", unit)
         self.assertIn(self.a["pins"]["gateway"], (self.stage/"rotte.json").read_text())
 
     def test_coverage(self):

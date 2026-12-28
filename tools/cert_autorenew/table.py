@@ -245,33 +245,36 @@ def generate(site, ctx, inv, staging, profiles, plan):
                     "Certificate directory must be dedicated")
         writable.append(report)
 
+    storage_private = f"-{store}/issuer -{store}/work"
+    r3_work = "-/var/lib/ouf-r3-cert-renewal/private"
+    r3_private = f"-/etc/ouf/r3-cert-renewal {r3_work}"
     units = {
         "ouf-certificati.timer": "[Timer]\nOnBootSec=1min\nOnCalendar=*:0/15\nPersistent=yes\n"
                                   "AccuracySec=10s\n[Install]\nWantedBy=timers.target\n",
         "ouf-certificati.service": base + f"StateDirectory={state}\nStateDirectoryMode=0700\nSuccessExitStatus=75\n"
             f"ProtectSystem=strict\nReadWritePaths={' '.join('-'+p for p in writable)}\n"
-            f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer -/etc/ouf/r3-cert-renewal/issuer.key -/run/docker.sock\n"
+            f"InaccessiblePaths=-/etc/ouf/{gen} {storage_private} -/etc/ouf/r3-cert-renewal/issuer.key {r3_work} -/run/docker.sock\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/manager.py {root}/tls.json {digest} controlla\n",
         "ouf-certificati@.service": base + "DynamicUser=yes\nPrivateNetwork=yes\nPrivateDevices=yes\n"
             "CapabilityBoundingSet=\nProtectProc=invisible\nStateDirectory=ouf-certificati@%i\nStateDirectoryMode=0700\n"
-            f"InaccessiblePaths=-{store}/issuer -/etc/ouf/r3-cert-renewal -/run/docker.sock\n"
+            f"InaccessiblePaths={storage_private} {r3_private} -/run/docker.sock\n"
             f"LoadCredential=ca.pem:{root}/ca.pem\nLoadCredential=issuer.key:{issuer}\n"
             f"LoadCredential=job.json:/var/lib/{state}/%i.job\n"
             f"ExecStart={cmd}{code}/tools/cert_autorenew/issue.py %i\n",
-        "ouf-certificati-storage.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} -/etc/ouf/r3-cert-renewal\n"
+        "ouf-certificati-storage.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} {r3_private}\n"
             f"LoadCredential=timing:/var/lib/{state}/ouf-certificati-storage.job\n"
             f"ExecStart={cmd}{code}/tools/storage/generation.py renew {store}\n",
-        "ouf-r3-cert-renewal.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer\n"
+        "ouf-r3-cert-renewal.service": base + f"InaccessiblePaths=-/etc/ouf/{gen} {storage_private}\n"
             f"LoadCredential=timing:/var/lib/{state}/ouf-r3-cert-renewal.job\n"
             f"ExecStart={cmd}/opt/ouf-a2/lib/r3_cert/r3.py\n",
     }
     program = f"{cmd}{code}/tools/cert_autorenew/runtime.py {root}/tls.json {digest}"
     worker = (base + "ProtectSystem=strict\nPrivateDevices=yes\n"
               "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER\n"
-              f"InaccessiblePaths=-/etc/ouf/{gen} -{store}/issuer -/etc/ouf/r3-cert-renewal\n")
+              f"InaccessiblePaths=-/etc/ouf/{gen} {storage_private} {r3_private}\n")
     units["ouf-autorita.service"] = (base + "PrivateNetwork=yes\nPrivateDevices=yes\nProtectSystem=strict\n"
         f"ReadWritePaths=/etc/ouf/{gen} /var/lib/{state}\n"
-        f"InaccessiblePaths=-{store}/issuer -/etc/ouf/r3-cert-renewal -/run/docker.sock\n"
+        f"InaccessiblePaths={storage_private} {r3_private} -/run/docker.sock\n"
         f"ExecStart={cmd}{code}/tools/cert_autorenew/custody.py {issuer} /var/lib/{state}\n")
     trust_dirs = sorted(set(writable + [root] + [str(PurePosixPath(p).parent) for p in inv["stores"].values()]))
     units["ouf-fiducia.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in trust_dirs) +

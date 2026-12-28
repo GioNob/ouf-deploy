@@ -5,7 +5,7 @@ import stat
 
 from . import runtime
 from .adapters import atomic
-from .authority import digest, TRUST, REMOVE, UNDO
+from .authority import digest, TRUST, REMOVE, UNDO, REPAIR, HOLD, FINISH
 from .runtime import require
 from tools.site_profile.expiry import read
 
@@ -30,14 +30,19 @@ def update_store(store, previous, successor, mode):
 def deploy(table, folder, tx, job):
     inv, rows = table["inventory"], table["rows"]
     role, mode = job["role"], job["mode"]
-    expected = {TRUST:"dual", REMOVE:"new", UNDO:"old"}[tx["phase"]]
+    if mode == "application":
+        require(tx["phase"] in (HOLD, FINISH) and role == "semantic")
+        require(runtime.probe(table, role, application=True)
+                == runtime.fingerprint(Path(rows[role]["certificate"])))
+        return
+    expected = {TRUST:"dual", REPAIR:"dual", REMOVE:"new", UNDO:"old"}[tx["phase"]]
     require(mode == tx.get("recover", expected)
             and role == tx["services"][tx["cursor"]])
     previous, successor = folder/"previous.pem", folder/"successor.pem"
     anchors = dict(old=read(previous), new=read(successor))
     anchors["dual"] = anchors["old"].rstrip()+b"\n"+anchors["new"]
     require(all(digest(raw) == tx[k] for k, raw in anchors.items()))
-    inv["caPins"] = [tx["dual"], tx["new" if tx["phase"] == REMOVE else "old"]]
+    inv["caPins"] = [tx["dual"], tx["new" if tx["phase"] in (REMOVE, REPAIR) else "old"]]
     root = Path(inv["root"])
     if role == "root":
         for service in tx["services"][1:]:
@@ -48,7 +53,7 @@ def deploy(table, folder, tx, job):
         replace(path, anchors[mode])
         return
     row, app = rows[role], inv["docker"][role]
-    cid, _, _, _ = runtime.inspect(table, role)
+    cid, pid, _, binds = runtime.inspect(table, role)
     path = Path(row["certificate"]).parent/"ca.pem"
     require(read(path) in anchors.values())
     store = inv["stores"].get(role)
@@ -57,10 +62,15 @@ def deploy(table, folder, tx, job):
     replace(path, anchors[mode])
     if role in ("gateway", "public"):
         runtime.update_apisix(row, role)
-    if "command" in app:
-        runtime.restart_module(inv, app, cid)
-    else:
-        runtime.docker(inv, "restart", "--time", "40", cid)
+    stale = any(not os.path.samefile(Path(f"/proc/{pid}/root")/target.lstrip("/"), source)
+                for target, source in binds.items() if source in (str(root/"ca.pem"), str(root/"truststore")))
+    # The Go batch client and listener rebuild TLS from their directory. The
+    # default SSL_CERT_FILE is a separate file bind. JVM and NGINX cache trust.
+    if stale or role not in ("mcp", "iam"):
+        if "command" in app:
+            runtime.restart_module(inv, app, cid)
+        else:
+            runtime.docker(inv, "restart", "--time", "40", cid)
     runtime.ready(table, role)
     observed, pid, _, binds = runtime.inspect(table, role)
     require(observed == cid)

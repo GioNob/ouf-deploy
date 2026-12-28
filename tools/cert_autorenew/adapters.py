@@ -79,7 +79,8 @@ class Internal:
         self.state, self.role, self.row, self.inv, self.tx = state, role, row, inventory, tx
         self.live = [Path(f["path"]) for f in row["files"]]
         self.uid = row["files"][0]["uid"]
-        self.old = [state/(role+"-previous"+ext) for ext in (".pem", ".key")]
+        suffix = "-ca-previous" if tx.get("rollover") else "-previous"
+        self.old = [state/(role+suffix+ext) for ext in (".pem", ".key")]
         folder = Path("/var/lib/private")/("ouf-certificati@"+role)/tx["attempt"]
         self.new = [folder/"server.pem", folder/"server.key"]
 
@@ -122,7 +123,7 @@ class Internal:
             raise
         current = self.check(paths)
         if "signer" in self.tx:
-            ca = self.state/"successor.pem"
+            ca = self.state/("previous.pem" if self.tx.get("priorSigner") else "successor.pem")
             if hashlib.sha256(expiry.read(ca)).hexdigest() != self.tx["signer"]:
                 raise ValueError("Firmatario inatteso")
             validate(dict(self.row, chain=str(ca)), *paths)
@@ -205,11 +206,15 @@ class Delegate:
     def issue(self):
         self.tx["started"] = time.time()
 
+    def confirmed(self, receipt):
+        return (not self.tx.get("renewCA") or receipt.get("caRenewed") is True
+                or receipt.get("caPhase") in ("overlap", "finished"))
+
     def publish(self, returning=False):
         try:
             last = expiry.fresh(self.path, time.time())
             if (last.get("attempt") == self.tx["attempt"] and last.get("status") in ("RINNOVATO", "OK")
-                    and (not self.tx.get("renewCA") or last.get("caRenewed"))):
+                    and self.confirmed(last)):
                 return
         except (FileNotFoundError, ValueError):
             pass
@@ -226,9 +231,11 @@ class Delegate:
         if (receipt.get("attempt") != self.tx["attempt"] or receipt["status"] not in ("OK", "RINNOVATO")
                 or expiry.instant(receipt["completedAt"]) < self.tx["started"]):
             raise OSError("Verifica delegata da riprendere")
-        if self.tx.get("renewCA") and not receipt.get("caRenewed"):
+        if not self.confirmed(receipt):
             raise OSError("Cambio autorità non confermato")
         self.tx["result"] = receipt["status"]
+        if "caPhase" in receipt:
+            self.tx["caPhase"] = receipt["caPhase"]
 
     def valid_old(self):
         return False  # Return is performed under the owner's lock.

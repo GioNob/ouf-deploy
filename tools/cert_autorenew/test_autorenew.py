@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -103,6 +104,44 @@ class RenewalTest(unittest.TestCase):
                                    (11, 60, (True, True)), (10, 60, (True, True))):
             with self.subTest(leaf=leaf, ca=ca):
                 self.assertEqual(main.due(observation(leaf, ca), NOW, 10, 60), expected)
+
+    def test_retirement_keeps_marker_until_all_issuer_links_are_gone(self):
+        marker = self.work/"overlap.json"
+        record = dict(runId="rotation-abcd1234", done={})
+        window = self.work/record["runId"]
+        (window/"backup").mkdir(parents=True)
+        for directory in (window, window/"backup"):
+            (directory/"issuer.key").write_bytes(b"fixture")
+        (window/"ca.pem").write_bytes(b"ca")
+        marker.write_text(json.dumps(record))
+        self.site.CLIENTS = []
+        self.site.TARGETS = {"ca.pem":(window/"ca.pem",0)}
+        with patch.multiple(main, preflight=Mock(), served=Mock(), private_dir=Mock(), sync_dir=Mock(),
+                            atomic_json=lambda path, data, mode:path.write_text(json.dumps(data))):
+            with patch.object(main.shutil, "rmtree", side_effect=OSError), self.assertRaises(OSError):
+                main.retire(self.report, marker, record, {}, observation(20, 200))
+            self.assertTrue(marker.exists())
+            self.assertTrue(json.loads(marker.read_bytes())["cleanup"])
+            self.site.bind_containers.return_value = {"seaweedfs":"id"}
+            record.update(profileSha256="profile", containers={"seaweedfs":"id"}, until=NOW.timestamp())
+            marker.write_text(json.dumps(record))
+            main.served.return_value = observation(20, 200)
+            self.run_cycle()
+            self.assertFalse(window.exists())
+            self.assertFalse(marker.exists())
+
+    def test_repeat_authority_runs_acceptance_not_issue(self):
+        marker = dict(runId="rotation-abcd1234", profileSha256="profile",
+                      containers={"seaweedfs": "id"}, until=NOW.timestamp()+100)
+        (self.work/"overlap.json").write_text(json.dumps(marker))
+        (self.work/"timing").write_text(json.dumps(dict(force=True, renewCA=True,
+             attempt="repeat", days=30, advance=10)))
+        with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.work)), \
+                patch.multiple(main, served=Mock(return_value=observation(20, 200)),
+                               preflight=Mock(), prepare=Mock(side_effect=AssertionError)):
+            self.assertIsNone(self.run_cycle())
+            main.preflight.assert_called_once()
+            self.assertEqual(self.result["caPhase"], "overlap")
 
     def test_above_threshold_only_reads_served_certificate(self):
         with patch.multiple(main, served=Mock(return_value=observation(11, 61)),

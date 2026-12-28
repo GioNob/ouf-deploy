@@ -503,6 +503,21 @@ def install_tls(root, draft):
         return data
 
     put(root/"new/tls.json", approved("tls.json"))
+    put(root/"clock.py", b"""import runpy, sys
+from pathlib import Path
+lab = Path(__file__).parent
+sys.argv.pop(0)
+program = Path(sys.argv[0])
+if (lab/"overlap-observed.json").exists():
+    if program.name == "manager.py":
+        sys.path.insert(0, str(program.parents[2]))
+        from tools.cert_autorenew import common
+    else:
+        sys.path.insert(0, str(program.parent if program.name == "r3.py" else program.parent.parent/"cert_autorenew"))
+        import common
+    common.overlap_time = lambda now: now + 92*86400
+runpy.run_path(str(program), run_name="__main__")
+""")
     put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
     lib = Path("/usr/libexec/ouf")
     lib.mkdir(exist_ok=True)
@@ -511,12 +526,21 @@ def install_tls(root, draft):
         if re.fullmatch("prova-tls-[a-z0-9-]+", name):
             put(lib/name, approved(name), mode=0o700)
     for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
-                 "ouf-autorita.service", "ouf-fiducia.service"):
+                 "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service",
+                 "ouf-certificati.timer", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
         data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
         data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
                             b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
+        data = data.replace(f"-/etc/ouf/{root.name} ".encode(), b"-"+os.fsencode(root/"pki")+b" ")
+        if name == "ouf-certificati.timer":
+            data = data.replace(b"OnBootSec=1min", b"OnActiveSec=1s\nOnUnitInactiveSec=15s")
+        elif name in ("ouf-certificati.service", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
+            # Only the disposable lab substitutes a clock. Keep all three real entry points.
+            prefix = b"ExecStart=/usr/bin/python3 -I -B "
+            require(data.count(prefix) == 1, "Comando timer")
+            data = data.replace(prefix, prefix+os.fsencode(root/"clock.py")+b" ")
         put(Path("/run/systemd/system")/name, data, mode=0o644)
     run("systemctl", "daemon-reload")
 
@@ -606,39 +630,64 @@ def rotate(root):
 
 
 def rotate_authority(root):
-    """Accelerate only the waiting period in the isolated runner. Always verify real chains."""
-    from tools.cert_autorenew import authority, identity, manager, runtime
+    """Only timer invocations of controlla may start, advance or finish these transactions."""
+    from tools.cert_autorenew import adapters, authority, identity, manager, runtime
     table = load(root/"new/tls.json")
-    state = Path("/var/lib")/("ouf-"+root.name+"-tls")
-    require(table["inventory"]["generation"] == root.name and
-            Path(table["inventory"]["root"]) == root/"new", "Generazione TLS inattesa")
+    inv, rows = table["inventory"], table["rows"]
+    require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
+    timer = "ouf-certificati.timer"
+    owners = {"storage": "storage-ca", "r3-provider": "r3-ca"}
+    paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
+    baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
+    if not baseline.exists():
+        # The mirror-only fixture alone cannot qualify external discovery.
+        for provider in ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2"):
+            require(docker("inspect", "-f", '{{index .Config.Labels "ouf.lab"}}', provider)
+                    == load(root/"owner"), "R3 del laboratorio richiesto")
+        adapters.save(baseline, {k:d213.sha(path.read_bytes()) for k,path in paths.items()})
+    config = dict(schema="ouf.certificate-settings.v1", author="prova generale",
+                  date="2026-01-01T00:00:00Z", defaults={"frequencyMinutes":15},
+                  rows={k:dict(days=3650, advance=3500, overlapDays=91) for k in ("ca", *owners.values())})
+    manager.settings.resolve(rows, config)
+    put(root/"new/certificate-settings.json", json.dumps(config).encode())
+    run("systemctl", "start", timer)
+    run("systemctl", "is-active", "--quiet", timer)
+    before = load(baseline)
     tx = transaction(root, "ca")
-    if tx.get("phase") not in (authority.HOLD, manager.DONE):
-        tx = certificate_command(root, "ca")
-    if tx.get("phase") == authority.HOLD:
-        import fcntl
-        with (state/"lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Exercise the production deadline with a virtual tick. Keep the journal clock
-            # and the TLS engine on real time. No lab switch in the installed command.
-            journal = load(state/"giornale.json")
-            live = journal["items"]["ca"]
-            require(live == tx and tx["until"] > tx["latest"], "Sovrapposizione TLS")
-            config = manager.settings.resolve(table["rows"], journal["settings"])
-            authority.advance(table, state, journal, config,
-                              lambda: manager.save(state/"giornale.json", journal), tx["until"])
-            tx = transaction(root, "ca")
-    if tx.get("phase") != manager.DONE:
-        raise TimeoutError("Cambio autorità")
-    ca = root/"new/ca.pem"
-    require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == table["inventory"]["caSha256"]
-            and d213.sha(ca.read_bytes()) == tx["new"], "Autorità non sostituita")
-    table["inventory"]["caSha256"] = tx["new"]
-    for role, row in table["rows"].items():
+    delegated = {k:transaction(root, k) for k in owners}
+    def complete(phase):
+        return all(t.get("phase") == manager.DONE and t.get("caPhase") == phase and
+                   t.get("force") is False and t.get("renewCA") is False for t in delegated.values())
+    if not observed.exists():
+        if tx.get("phase") != authority.HOLD or not complete("overlap"):
+            raise TimeoutError("Attesa della doppia fiducia")
+        require(tx["until"] > tx["latest"] and tx["old"] == inv["caSha256"], "Sovrapposizione TLS")
+        after = {k:d213.sha(path.read_bytes()) for k,path in paths.items()}
+        require(all(after[k] != before[k] for k in owners), "Autorità delegata invariata")
+        adapters.save(observed, after)
+        raise TimeoutError("Attesa del prossimo ciclo")
+    if tx.get("phase") != manager.DONE or not complete("finished"):
+        raise TimeoutError("Attesa del ritiro")
+    require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == inv["caSha256"]
+            and d213.sha((root/"new/ca.pem").read_bytes()) == tx["new"], "Autorità non sostituita")
+    inv["caSha256"] = tx["new"]
+    for role, row in rows.items():
         if row["adapter"] == "internal":
-            observed = identity.validate(row, *(Path(f["path"]) for f in row["files"]))
-            require(runtime.ready(table, role, 10) == observed == tx["completed"][role]["new"], "Firma TLS")
-    print("Cambio autorità interna verificato", flush=True)
+            actual = identity.validate(row, *(Path(f["path"]) for f in row["files"]))
+            require(runtime.ready(table, role, 10) == actual, "Firma TLS")
+    verified_delegates(root, table)
+    run("systemctl", "stop", timer)
+    print("Cambio delle tre autorità verificato", flush=True)
+
+
+def verified_delegates(root, table):
+    from tools.cert_autorenew import manager
+    after = load(root/"overlap-observed.json")
+    for role, issuer in (("storage", "storage-ca"), ("r3-provider", "r3-ca")):
+        tx = transaction(root, role)
+        ca = Path(table["rows"][issuer]["files"][0]["path"])
+        require(tx.get("phase") == manager.DONE and tx.get("caPhase") == "finished"
+                and d213.sha(ca.read_bytes()) == after[role], "Ritiro delegato non verificato")
 
 
 def fail_once(root):
@@ -1182,6 +1231,7 @@ def verified_authority(root, site):
     require(tx.get("phase") == manager.DONE and tx.get("result") == "RINNOVATO"
             and tx["old"] == site["files"]["ca.pem"] != tx["new"]
             and tx["new"] == d213.sha((root/"new/ca.pem").read_bytes()), "Passaggio CA non verificato")
+    verified_delegates(root, load(root/"new/tls.json"))
     return tx["new"]
 
 
@@ -1233,6 +1283,8 @@ def check(root, site, cfg, label):
 
 
 def stop(root, label):
+    if (root/"authority-start.json").exists():
+        run("systemctl", "stop", "ouf-certificati.timer")
     for name in ("mcp","ingestion","udp","onboarding"):
         path = root/(name+".approval")
         if path.exists():
@@ -1322,7 +1374,8 @@ def main():
                 refresh(final)
                 install(root,final,"mcp")
         elif args.step == "rinnova":
-            rotate(root)
+            if not (root/"authority-start.json").exists():
+                rotate(root)
             rotate_authority(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)

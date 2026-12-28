@@ -31,6 +31,13 @@ def setUpModule():
 
 
 class RotationTest(unittest.TestCase):
+    def test_leaf_backup_does_not_link_issuer(self):
+        with TemporaryDirectory() as temp, patch.object(rotation, "frame", return_value=[1]), \
+                patch.object(rotation, "sync_dir"), patch.object(rotation.os, "link") as link:
+            state = dict(old={name: [1] for name in site.TARGETS}, new={"server.pem": [1]})
+            rotation.backups(Path(temp), state)
+            self.assertNotIn("issuer.key", [c.args[0].name for c in link.call_args_list])
+
     def test_target_modes_and_ownership(self):
         for name, mode in (("server.key", 0o600), ("server.pem", 0o600),
                            ("ca.pem", 0o600), ("onboarding.p12", 0o400),

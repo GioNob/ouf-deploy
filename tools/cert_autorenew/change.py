@@ -167,6 +167,9 @@ def verify_backup(backup, state):
     private_dir(backup)
     for name, (path, uid) in site.TARGETS.items():
         mode = target_mode(name)
+        if name == "issuer.key" and name not in state["new"]:
+            need(frame(path, uid, mode) == state["old"][name], "ISSUER_DRIFT")
+            continue
         need(frame(backup / name, uid, mode) == state["old"][name],
              "BACKUP_FILE_DRIFT_" + name)
         live = frame(path, uid, mode)

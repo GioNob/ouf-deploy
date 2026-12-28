@@ -9,6 +9,45 @@ import prova_generale as lab
 
 
 class Rehearsal(unittest.TestCase):
+    def test_timer_waits_for_both_delegates_before_advancing_clock(self):
+        from tools.cert_autorenew import authority, manager
+        base = self.root/"new"
+        base.mkdir()
+        owners = {"storage":"storage-ca", "r3-provider":"r3-ca"}
+        rows = {k:dict(adapter="authority", days=365, advance=120, overlapDays=91,
+                       files=[dict(path=str(base/k))]) for k in ("ca", *owners.values())}
+        table = dict(inventory=dict(generation=self.root.name, root=str(base), caSha256="initial"), rows=rows)
+        (base/"tls.json").write_text(json.dumps(table))
+        for key in owners.values():
+            (base/key).write_bytes(b"old")
+        (self.root/"owner").write_text('"fixture"')
+        states = dict(ca=dict(phase=authority.HOLD, old="initial", latest=1, until=2))
+        for key in owners:
+            states[key] = dict(phase=manager.DONE, force=False, renewCA=False)
+        clock = self.root/"overlap-observed.json"
+        with patch.object(lab, "transaction", side_effect=lambda root, role:states[role]), \
+                patch.object(lab, "docker", return_value="fixture"), patch.object(lab, "run") as timer, \
+                patch.object(lab, "put"):
+            for key, issuer in owners.items():
+                with self.assertRaises(TimeoutError):
+                    lab.rotate_authority(self.root)
+                self.assertFalse(clock.exists())
+                states[key]["caPhase"] = "overlap"
+                (base/issuer).write_bytes(b"new")
+            with self.assertRaises(TimeoutError):
+                lab.rotate_authority(self.root)
+            self.assertTrue(clock.exists())
+            timer.assert_any_call("systemctl", "start", "ouf-certificati.timer")
+            (base/"ca.pem").write_bytes(b"new")
+            states["ca"].update(phase=manager.DONE, result="RINNOVATO", new=lab.d213.sha(b"new"))
+            for key in owners:
+                states[key]["caPhase"] = "finished"
+            lab.rotate_authority(self.root)
+            timer.assert_called_with("systemctl", "stop", "ouf-certificati.timer")
+            states["storage"]["caPhase"] = "overlap"
+            with self.assertRaises(ValueError):
+                lab.verified_delegates(self.root, table)
+
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
         minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])

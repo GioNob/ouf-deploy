@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile, mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
+import common
 from change import change, restore, publish_store
 from common import Held, file, need, private_dir, reason, sync_dir
 from probes import served
@@ -148,12 +149,21 @@ def retire(ctx, marker, record, state, observation):
         del record["prepared"]
         atomic_json(marker, record, 0o600)
     preflight(ctx, served())
-    # No return from this point. Delete the only remaining link to the previous issuer first.
-    (window/"backup"/"issuer.key").unlink(missing_ok=True)
-    sync_dir(window/"backup")
+    # No return after both clients have proved the single anchor.
+    record["cleanup"] = True
+    atomic_json(marker, record, 0o600)
+    finish_retirement(marker, window)
+
+
+def finish_retirement(marker, window):
+    # Both the previous issuer and a link to the current issuer may still
+    # exist. Keep the durable reference even across an interrupted rmtree.
+    if window.exists():
+        private_dir(window)
+        shutil.rmtree(window)
+    sync_dir(site.WORK)
     marker.unlink()
     sync_dir(marker.parent)
-    shutil.rmtree(window)
 
 
 def run_cycle(ctx, result, profile, pending, last_result, check):
@@ -183,7 +193,15 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
              "RETURN_PROFILE_OR_WINDOW_DRIFT")
         result["runId"] = run_id
         window = site.WORK / run_id
+        if "cleanup" in transaction:
+            result.update(transaction["cleanup"])
+            result["completedAt"] = utc_now().isoformat()
+            return window
         private_dir(window)
+        if transaction.get("preparing"):
+            # No live mutation was authorized. Discard even a partially linked backup.
+            update_result(result, "RITORNO", "INTERRUPTED_PREPARATION")
+            return window
         if overlap and overlap["runId"] == run_id:
             # Commit was durable before the terminal status was written.
             site.bind_containers(transaction["containers"])
@@ -191,7 +209,7 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
             need(current[0] == transaction["files"]["next"]["leafSha256"], "PEER_CHANGED")
             preflight(ctx, current)
             release_stores(window)
-            result["caRenewed"] = True
+            result.update(caRenewed=True, caPhase="overlap")
             update_result(result, "RINNOVATO", None, metadata(*current))
             return window
         # A terminal receipt can survive a kill between publication and removal of the marker.
@@ -216,19 +234,35 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     if overlap:
         need(WINDOW_NAME.fullmatch(overlap["runId"]) and overlap["profileSha256"] == profile_hash
              and containers == overlap["containers"], "CA_OVERLAP_DRIFT")
+        if overlap.get("cleanup") and not check:
+            preflight(ctx, observation)
+            finish_retirement(marker, site.WORK/overlap["runId"])
+            result.update(caRetired=True, caPhase="finished")
+            update_result(result, "OK", None, result["observedBefore"])
+            return None
         renew_ca = False
-        rotate = timing.get("force", False) or observation[1] <= utc_now()+timedelta(days=site.LEAF_THRESHOLD)
-        if not check and utc_now().timestamp() >= overlap["until"] and not rotate:
+        repeat = timing.get("renewCA", False)
+        rotate = ((timing.get("force", False) and not repeat)
+                  or observation[1] <= utc_now()+timedelta(days=site.LEAF_THRESHOLD))
+        result["caPhase"] = "overlap"
+        if repeat and not rotate and common.overlap_time(utc_now().timestamp()) < overlap["until"]:
+            preflight(ctx, observation)
+        if not check and common.overlap_time(utc_now().timestamp()) >= overlap["until"] and not rotate:
             retire(ctx, marker, overlap, preflight(ctx, observation), observation)
-            result["caRetired"] = True
+            result.update(caRetired=True, caPhase="finished")
     if check or rotate:
         state = preflight(ctx, observation)
     if check or not rotate:
         update_result(result, "OK", None, result["observedBefore"])
         return None
 
+    if renew_ca:
+        need(utc_now()+timedelta(days=site.CA_DAYS-site.CA_THRESHOLD)
+             > observation[1]+timedelta(seconds=1), "CA_OVERLAP_TOO_LONG")
     window = Path(mkdtemp(prefix="rotation-", dir=site.WORK))
     result["runId"] = window.name
+    if renew_ca:
+        atomic_json(pending, dict(runId=window.name, profileSha256=profile_hash, preparing=True), 0o600)
     prepare(ctx, window, state, renew_ca)
     if renew_ca:
         state["authority"] = True
@@ -240,6 +274,7 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     outcome, detail = change(ctx, window, state, backup)
     if outcome == "CHANGED":
         if renew_ca:
+            result["caPhase"] = "overlap"
             duration = timing.get("authority", {}).get("overlapDays", site.LEAF_DAYS+1)
             until = max((utc_now()+timedelta(days=duration)).timestamp(), observation[1].timestamp()+1)
             atomic_json(marker, dict(runId=window.name, until=until, containers=containers,
@@ -301,15 +336,18 @@ def main():
             result.setdefault("completedAt", utc_now().isoformat())
             if not args.check:
                 remember_renewal(status_file, result)
+                if window is not None:
+                    if (read_json(pending.with_name("overlap.json")) or {}).get("runId") != window.name:
+                        transaction = read_json(pending)
+                        atomic_json(pending, dict(transaction, cleanup=result), 0o600)
+                        if window.exists():
+                            private_dir(window)
+                            shutil.rmtree(window)
+                        sync_dir(site.WORK)
                 atomic_json(status_file, result, 0o644)
                 if window is not None:
                     pending.unlink()
                     sync_dir(STATE)
-                    try:
-                        if (read_json(pending.with_name("overlap.json")) or {}).get("runId") != window.name:
-                            shutil.rmtree(window)
-                    except OSError:
-                        ctx.event("private workspace retained", reason="WORKSPACE_CLEANUP_FAILED")
             journal("result", **result)
         return 2 if result["status"] in ("RITORNO", "ERRORE") else 0
     except (Exception, KeyboardInterrupt) as exc:

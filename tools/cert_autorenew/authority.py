@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 
-from . import adapters, settings
+from . import adapters, common, settings
 from .identity import validate
 from tools.site_profile import expiry
 
 CREATE, TRUST, SWITCH = "creazione", "doppia fiducia", "cambio firma"
 ISSUE, HOLD, REMOVE = "riemissione", "sovrapposizione", "ritiro"
 FINISH, REVERT, UNDO = "distruzione", "ripristino certificati", "ripristino fiducia"
+REPAIR, ACTIVATE = "ripristino doppia fiducia", "attivazione"
 DAY = 86400
 
 
@@ -68,11 +69,14 @@ def begin(table, folder, log, config, now, force):
                     key=lambda role: (role != "mcp", role))
     if not leaves:
         raise ValueError("Nessuna identità interna")
+    latest = max(next(expiry.dates(Path(rows[k]["certificate"]))) for k in leaves)
+    if deadline(now, cfg["overlapDays"], latest) >= now + (cfg["days"]-cfg["advance"])*DAY:
+        return {"due": True}
     adapters.atomic(folder/"previous.pem", expiry.read(ca))
     return dict(phase=CREATE, role="ca", days=cfg["days"], advance=cfg["advance"], old=pin,
                 overlapDays=cfg["overlapDays"], binding=binding(table), attempt=os.urandom(32).hex(),
                 leaves=leaves, services=["root", *[k for k in leaves if k not in ("authorization", "postgres")]],
-                completed={}, cursor=0, latest=0)
+                completed={}, cursor=0, latest=latest, oldEnd=end)
 
 
 def advance(table, folder, log, config, checkpoint, now, returning=False):
@@ -88,7 +92,7 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         tx.pop("retry")
         checkpoint()
     if returning:
-        if tx["phase"] in (REMOVE, FINISH) or tx.get("child"):
+        if tx["phase"] in (REMOVE, REPAIR, FINISH) or tx.get("child"):
             raise ValueError("Ritorno non disponibile durante questo passo")
         if tx["phase"] == CREATE:
             raise ValueError("Nessun cambio da annullare")
@@ -100,7 +104,11 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         tx.update(phase=REVERT, cursor=0)
         checkpoint()
     if tx["phase"] == REMOVE:
-        tx["recheck"] = True
+        # The root bind may already have changed, even at cursor zero. Reinstall
+        # dual trust before probing clients which still hold the previous inode.
+        tx.pop("recover", None)
+        tx.update(phase=REPAIR, cursor=0)
+        checkpoint()
     retry = config["ca"]["retryMinutes"]
     old, new = folder/"previous.pem", folder/"successor.pem"
     services = tx["services"]
@@ -117,17 +125,17 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                 custody(folder, tx, "create")
                 successor = digest(expiry.read(new))
                 end, = expiry.dates(new)
-                if successor == pin or end <= now + tx["advance"]*DAY:
+                if successor == pin:
                     raise ValueError
                 dual = expiry.read(old).rstrip()+b"\n"+expiry.read(new)
-                tx.update(new=successor, dual=digest(dual), phase=TRUST)
-            elif phase in (TRUST, REMOVE, UNDO):
-                mode = {TRUST:"dual", REMOVE:"new", UNDO:"old"}[phase]
-                if phase == REMOVE and tx.get("recheck"):
-                    # Re-attest the whole inventory even after power loss in the middle of removal.
-                    for role in tx["leaves"]:
-                        proof(folder, table, role, pin, new)
-                    tx.pop("recheck")
+                until = deadline(now, tx["overlapDays"], tx["latest"])
+                if until + tx["advance"]*DAY >= end:
+                    custody(folder, dict(tx, new=successor), "revert")
+                    tx.update(phase=m.DONE, result="RITORNO", due=True)
+                else:
+                    tx.update(new=successor, dual=digest(dual), phase=TRUST)
+            elif phase in (TRUST, REPAIR, REMOVE, UNDO):
+                mode = {TRUST:"dual", REPAIR:"dual", REMOVE:"new", UNDO:"old"}[phase]
                 if tx["cursor"] < len(services):
                     service = services[tx["cursor"]]
                     if tx.get("recover"):
@@ -140,6 +148,8 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                     tx["cursor"] += 1
                 elif phase == TRUST:
                     tx.update(phase=SWITCH, cursor=0)
+                elif phase == REPAIR:
+                    tx.update(phase=HOLD, cursor=0)
                 elif phase == REMOVE:
                     tx.update(phase=FINISH)
                 else:
@@ -151,11 +161,18 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                     leaf = Path(rows[role]["certificate"])
                     end, = expiry.dates(leaf)
                     tx["latest"] = max(tx["latest"], end)
-                    if end > now:
-                        proof(folder, table, role, pin, old)
+                    proof(folder, table, role, pin, old)
+                until = deadline(now, tx["overlapDays"], tx["latest"])
+                end, = expiry.dates(new)
+                if until + tx["advance"]*DAY >= end:
+                    # The pending issuer aged while a client was unavailable.
+                    tx.update(phase=UNDO, cursor=0)
+                else:
+                    tx.update(phase=ACTIVATE, until=until)
+            elif phase == ACTIVATE:
                 custody(folder, tx, "activate")
                 log["signer"] = tx["new"]
-                tx.update(phase=ISSUE, until=deadline(now, tx["overlapDays"], tx["latest"]))
+                tx.update(phase=ISSUE)
             elif phase == ISSUE:
                 remaining = [role for role in tx["leaves"] if role not in tx["completed"]]
                 if not remaining:
@@ -164,7 +181,7 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                     role = remaining[0]
                     if "child" not in tx:
                         tx["child"] = dict(role=role, phase=m.DUE, days=config[role]["days"],
-                                           initial=False, attempt=os.urandom(32).hex(), signer=tx["new"])
+                                           initial=False, rollover=True, attempt=os.urandom(32).hex(), signer=tx["new"])
                         checkpoint()
                     child = tx["child"]
                     adapter = adapters.Internal(folder, role, rows[role], inv, child)
@@ -191,21 +208,25 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                 else:
                     tx.update(phase=UNDO, cursor=0)
             elif phase == HOLD:
-                if now < tx["until"]:
+                if common.overlap_time(now) < tx["until"]:
                     return
                 for role in tx["leaves"]:
                     proof(folder, table, role, pin, new)
+                if "semantic" in services:
+                    trust(folder, "semantic", "application")
                 tx.update(phase=REMOVE, cursor=0)
             elif phase == FINISH:
                 for role in tx["leaves"]:
                     proof(folder, table, role, pin, new)
+                if "semantic" in services:
+                    trust(folder, "semantic", "application")
                 custody(folder, tx, "finish")
                 log.pop("signer", None)
                 tx.update(phase=m.DONE, result="RINNOVATO")
             else:
                 raise ValueError
         except Exception as error:
-            if phase in (TRUST, REMOVE) and not tx.get("recheck") and tx["cursor"] < len(services):
+            if phase in (TRUST, REMOVE) and tx["cursor"] < len(services):
                 tx["recover"] = "old" if phase == TRUST else "dual"
                 checkpoint()
                 try:
