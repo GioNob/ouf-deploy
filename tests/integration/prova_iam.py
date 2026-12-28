@@ -31,7 +31,7 @@ def realm(site, out, read):
         for item in delta["additions"]:
             require(item["path"] not in facts, "IAM duplicate")
             facts[item["path"]] = item["value"]
-    clients, users = [], []
+    clients, users, mappings = [], [], {}
     scopes = {step.BOOT}
     for role, name in plan["clients"].items():
         prefix = "client/"+name+"/"
@@ -39,6 +39,11 @@ def realm(site, out, read):
         human = entries["flow"] == "authorization_code"
         optional = sorted(k[9:] for k in entries if k.startswith("optional/"))
         require(set(optional) == set(plan["scopes"].get(role, [])), "IAM scope "+role)
+        if role == "identity":
+            require(not human and entries["fullScopeAllowed"] is False
+                    and entries["role/realm-management/view-users"] is True
+                    and entries["scope-mapping/realm-management/view-users"] is True, "IAM identity")
+            mappings["realm-management"] = [dict(client=name, roles=["view-users"])]
         if role == "human":
             optional.append(step.BOOT)
         scopes.update(optional)
@@ -57,6 +62,9 @@ def realm(site, out, read):
             elif v.startswith("attribute:"):
                 kind = "usermodel-attribute"
                 attrs["user.attribute"] = v[10:]
+            elif role == "identity" and v == "client-roles:realm-management":
+                kind = "usermodel-client-role"
+                attrs.update({"usermodel.clientRoleMapping.clientId":"realm-management", "multivalued":"true"})
             elif v == "realm-roles":
                 kind = "usermodel-realm-role"
                 attrs["multivalued"] = "true"
@@ -72,7 +80,7 @@ def realm(site, out, read):
             attributes={"pkce.code.challenge.method":"S256"} if human else {},
             redirectUris=redirects, defaultClientScopes=[], optionalClientScopes=optional, protocolMappers=maps))
         if not human:
-            grants = {"realm-management":["view-users"]} if entries.get("role/realm-management/view-users") else {}
+            grants = {"realm-management":["view-users"]} if role == "identity" else {}
             users.append(dict(username="service-account-"+name, enabled=True, serviceAccountClientId=name, clientRoles=grants))
     # Baseline confidential audience client for the gateway. No login or service account.
     clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
@@ -95,7 +103,7 @@ def realm(site, out, read):
         scope_rows.append(dict(name=name, protocol="openid-connect", protocolMappers=maps,
                           attributes={"include.in.token.scope":"true"}))
     return dict(realm=site["realm"], enabled=True, sslRequired="all", accessTokenLifespan=900,
-                clients=clients, clientScopes=scope_rows, users=users,
+                clients=clients, clientScopeMappings=mappings, clientScopes=scope_rows, users=users,
                 components={"org.keycloak.userprofile.UserProfileProvider":[profile]},
                 roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
 

@@ -9,6 +9,15 @@ import prova_generale as lab
 
 
 class Rehearsal(unittest.TestCase):
+    def test_permessi_window_and_refresh(self):
+        workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
+        minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn(f"[[ $step == permessi ]] && limit={minutes*60}", script)
+        main = Path(lab.__file__).read_text().split('elif args.step == "permessi":')[1]
+        self.assertLess(main.index('install(root,out,name)'), main.index('refresh(out)'))
+        self.assertLess(main.index('refresh(out)'), main.index('permissions(root,site,out,prepare_after'))
+
     def test_lab_truststore_for_semantic_and_ingestion(self):
         expected = {"-Djavax.net.ssl.trustStore=/trust/cacerts",
                     "-Djavax.net.ssl.trustStoreType=PKCS12",
@@ -295,6 +304,9 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(generated,lab.load(inbox/"sito.json"))
         # Synthetic routes are literal. Rebind the fixture to the generated listeners.
         a = generated["access"]
+        self.assertTrue(a["openData"]["includeTerritorial"])
+        example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
+        self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
         with zipfile.ZipFile(source/"gateway.zip") as z:
             routes = json.loads(z.read("bundle.json"))["resources"]
         for r in routes:
@@ -328,6 +340,13 @@ class Rehearsal(unittest.TestCase):
         for role in ("udp", "ingestion"):
             self.assertEqual(batch["modules"][role]["gate"]["command"],
                              ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+        for role in ("semantic", "ingestion", "udp"):
+            props = (out/(role+".properties")).read_text().splitlines()
+            base = "spring.ssl.bundle.pem.ingresso."
+            self.assertIn(base + f"keystore.certificate=file:/config/{role}.pem", props)
+            self.assertIn(base + f"keystore.private-key=file:/config/{role}.key", props)
+            self.assertIn(base + "reload-on-update=true", props)
+        self.assertIn("ouf.udp.open-data.catalog-territorial=true", (out/"udp.properties").read_text())
         self.assertEqual("DRAFT",batch["status"])
         rows = lab.load(out/"tls.json")["rows"]
         self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
@@ -424,6 +443,15 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
         self.assertFalse(any(c["directAccessGrantsEnabled"] for c in rows.values()))
         self.assertEqual(["service-account-users"],[u["username"] for u in result["users"] if u.get("clientRoles")])
+        self.assertFalse(rows["users"]["fullScopeAllowed"])
+        self.assertEqual(result["clientScopeMappings"], {
+            "realm-management":[dict(client="users", roles=["view-users"])]})
+        mappers = [(name,m["config"]) for name,c in rows.items() for m in c.get("protocolMappers",[])
+                   if m["protocolMapper"] == "oidc-usermodel-client-role-mapper"]
+        (name, config), = mappers
+        self.assertEqual((name, config["usermodel.clientRoleMapping.clientId"]), ("users", "realm-management"))
+        self.assertEqual(config["claim.name"], "resource_access.realm-management.roles")
+        self.assertEqual(config["access.token.claim"], "true")
 
     def test_retry_held_io_and_refuse_acl(self):
         with self.assertRaises(TimeoutError):

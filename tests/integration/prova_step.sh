@@ -14,12 +14,13 @@ if [[ $step == spegni ]] && ! sudo test -f /var/lib/ouf-lab-csv732/owner; then
   exit 0
 fi
 retry() {
-  local delay=5 rc attempt
-  for attempt in {1..10}; do
+  local delay=5 rc attempt limit=1200
+  [[ $step == permessi ]] && limit=2700
+  for ((attempt=1; ; attempt++)); do
     echo "$step tentativo $attempt"
     if "$@"; then return 0; else rc=$?; fi
-    # A wait that lasts this long is a fault: leave its diagnosis early.
-    if [[ $step == percorso ]] || (( rc != 75 || attempt == 10 || SECONDS > 1200 )); then return "$rc"; fi
+    if [[ $step == percorso ]] || (( rc != 75 || SECONDS + delay >= limit )); then return "$rc"; fi
+    if [[ $step != permessi ]] && (( attempt == 10 )); then return "$rc"; fi
     echo "Attesa ${delay}s"
     sleep "$delay"
     if (( delay < 80 )); then delay=$((delay*2)); fi

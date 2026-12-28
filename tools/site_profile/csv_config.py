@@ -56,6 +56,7 @@ def properties(site, ctx, role):
     # No alternate datasource, profile or config location. Supply only the two
     # individual private Spring values as configtree leaves with fixed names.
     root = {"spring.ssl.bundle.pem.ingresso": tls(role), "server.ssl.bundle": "ingresso",
+            "spring.ssl.bundle.pem.ingresso.reload-on-update": True,
             "server.ssl.client-auth": "want", "server.ssl.enabled": True}
     if role in ("onboarding", "udp"):
         root["spring.config.import"] = "configtree:/private-values/"
@@ -70,8 +71,7 @@ def properties(site, ctx, role):
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
-        for bundle in ("ingresso", "authorization"):
-            root[f"spring.ssl.bundle.pem.{bundle}.reload-on-update"] = True
+        root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,
                      csv_version_enabled=False, csv_row_number_enabled=True, csv_lot_bulk_enabled=True,

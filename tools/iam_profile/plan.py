@@ -149,6 +149,10 @@ def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, red
         add(root + "flow", "authorization_code" if human else "client_credentials", role)
         if role == "identity":
             add(root + "role/realm-management/view-users", True, "Rilettura IAM da Authorization")
+            add(root + "fullScopeAllowed", False, "Limita i ruoli del client identità")
+            add(root + "scope-mapping/realm-management/view-users", True, "Lettura utente e ruoli effettivi")
+            add(root + "claim/resource_access.realm-management.roles", "client-roles:realm-management",
+                "Ruoli di gestione nello scope del client identità")
             continue
         add(root + "audience/" + audience, True, "Verifica aud sui servizi")
         for claim, value in (("tenant_id", tenant), ("ouf_actor_type", "SERVICE")):

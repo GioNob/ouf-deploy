@@ -433,7 +433,14 @@ class Access(unittest.TestCase):
         diff = load(self.stage / "iam-additions.json")["additions"]
         self.assertEqual(len(diff), len({r["path"] for r in diff}))
         self.assertTrue(all(r["action"] == "create" and r["reason"] for r in diff))
-        self.assertEqual(sum(r["path"].endswith("/view-users") for r in diff), 1)
+        identity = "client/" + self.a["clients"]["identity"] + "/"
+        self.assertEqual({r["path"] for r in diff if r["path"].endswith("/view-users")}, {
+            identity + "role/realm-management/view-users",
+            identity + "scope-mapping/realm-management/view-users"})
+        facts = {r["path"]:r["value"] for r in diff}
+        self.assertIs(facts[identity + "fullScopeAllowed"], False)
+        self.assertEqual(facts[identity + "claim/resource_access.realm-management.roles"],
+                         "client-roles:realm-management")
         for role in access.CSV:
             job = load(self.stage / ("tokens-" + role + ".json"))
             for k, scope in job["files"].items():

@@ -429,7 +429,7 @@ def prepare(root, cfg, label):
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
     clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
-    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True)
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
     data["switches"] = dict.fromkeys(data["switches"], True)
     if not (root/"date").exists():
         save(root/"date", datetime.now(timezone.utc).isoformat())
@@ -1223,6 +1223,7 @@ def main():
                 for name in ("udp","ingestion"):
                     install(root,out,name)
             with phase(15):
+                refresh(out)
                 permissions(root,site,out,prepare_after=args.prepare_after)
             with phase(16):
                 start_m8(root,site,cfg,out,label)
