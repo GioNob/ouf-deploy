@@ -147,6 +147,7 @@ def request(body, root, labels):
                 Cmd=body["settings"], Healthcheck=dict(Test=["CMD", "gosu", "postgres", "pg_isready", "-U", "postgres"],
                                                       Interval=2_000_000_000, Timeout=2_000_000_000, Retries=30),
                 HostConfig=dict(NetworkMode=body["network"], Mounts=mounts, Memory=body["memoryMiB"] << 20,
+                                MemorySwap=body["memoryMiB"] << 20, RestartPolicy={"Name": "no"},
                                 PublishAllPorts=False, LogConfig={"Type": "none"}))
 
 
@@ -187,6 +188,7 @@ def owned(doc, req, names):
             and cfg["Entrypoint"] == req["Entrypoint"] and cfg["Cmd"] == req["Cmd"]
             and set(req["Env"]) <= set(cfg["Env"])
             and host["Memory"] == req["HostConfig"]["Memory"]
+            and host.get("MemorySwap") == host["Memory"] and host.get("RestartPolicy", {}).get("Name") == "no"
             and not host.get("PortBindings") and not host.get("PublishAllPorts")
             and any(m["Type"] == "volume" and m["Source"] == req["HostConfig"]["Mounts"][0]["Source"]
                     and m["Target"] == DATA for m in host["Mounts"]), "INSTANCE_CREATION_UNPROVEN")

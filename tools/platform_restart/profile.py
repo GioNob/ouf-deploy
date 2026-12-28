@@ -52,6 +52,15 @@ def custody(path, kind=stat.S_ISREG):
             require(info.st_nlink == 1, "ROOT_CUSTODY_REQUIRED")
 
 
+def safe_socket(value):
+    # The A2 policy may use the conventional /var/run -> /run alias.
+    if value == "/var/run/docker.sock" and Path("/var/run").is_symlink():
+        custody("/var", stat.S_ISDIR)
+        require(Path("/var/run").resolve(strict=True) == Path("/run"), "SOCKET_CUSTODY_REQUIRED")
+        return "/run/docker.sock"
+    return value
+
+
 def private_dir(path):
     custody(path, stat.S_ISDIR)
     require(not Path(path).stat().st_mode & 0o077, "PRIVATE_DIRECTORY_REQUIRED")
@@ -146,12 +155,18 @@ def validate_gate(gate, probe, level_timeout):
     require(probe["timeoutSeconds"] <= probe["budgetSeconds"] <= level_timeout, "INVALID_READINESS_BUDGET")
 
 
+ORDER = (("postgres",), ("storage",), ("etcd",), ("iam",), ("onboarding",), ("semantic",),
+         ("udp", "ingestion"), ("gateway",), ("mcp",), ("m8",), ("public",), ("caddy",))
+OPTIONAL = {"etcd", "public", "caddy"}
+GATED = ("onboarding", "semantic", "udp", "ingestion", "mcp")
+
+
 def validate_generation(cfg):
     """D-213 cold boot uses the installed identities and a disjoint parked set."""
     g = cfg["generation"]
     fields(g, "strategy roles active retained")
     roles, active, retained = g["roles"], g["active"], g["retained"]
-    fields(roles, "postgres storage iam onboarding semantic udp ingestion gateway mcp m8")
+    fields(roles, " ".join(role for group in ORDER for role in group if role not in OPTIONAL))
     require(g["strategy"] == "D-213" and type(active) is dict and type(retained) is dict
             and retained and set(retained) <= set(cfg["governedElsewhere"]), "GENERATION_SCOPE")
     levels = {m["containerName"]: i for i, level in enumerate(cfg["levels"]) for m in level["containers"]}
@@ -160,15 +175,16 @@ def validate_generation(cfg):
             and len(set(active.values()) | set(retained.values())) == len(active) + len(retained),
             "GENERATION_IDENTITY")
     last = -1
-    for group in (("postgres",), ("storage",), ("iam",), ("onboarding",), ("semantic",),
-                  ("udp", "ingestion"), ("gateway",), ("mcp",), ("m8",)):
+    for group in ORDER:
+        if group[0] in OPTIONAL:
+            continue
         require(all(isinstance(roles[r], str) and roles[r] in levels and levels[roles[r]] > last for r in group),
                 "GENERATION_ORDER")
         last = max(levels[roles[r]] for r in group)
     require(len(set(roles.values())) == len(roles), "GENERATION_ROLE_COLLISION")
     for level in cfg["levels"]:
         for item in level["containers"]:
-            for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
+            for module in GATED:
                 if item["containerName"] == roles[module]:
                     source = item.get("gate", {}).get("identity", {})
                     require(source.get("source") == ("semantic-a2" if module == "semantic" else "module-install")
@@ -182,7 +198,7 @@ def load_profile(raw, expected):
     except (ValueError, RecursionError):
         raise Held("INVALID_JSON") from None
     fields(cfg, "schema levels governedElsewhere docker dockerSocket inventoryTimeoutSeconds stopTimeoutSeconds receipts incidents bootRetryDelaysSeconds"
-           + (" generation" if "generation" in cfg else ""))
+           + (" generation" if "generation" in cfg else "") + (" recovery" if "recovery" in cfg else ""))
     require(cfg["schema"] == SCHEMA, "INVALID_SCHEMA")
     fields(cfg["docker"], "path sha256")
     require(isinstance(cfg["docker"]["sha256"], str) and HEX.fullmatch(cfg["docker"]["sha256"]), "INVALID_HASH")
@@ -236,6 +252,16 @@ def load_profile(raw, expected):
                 require(kind == "healthy", "INVALID_PROBE")
     if "generation" in cfg:
         validate_generation(cfg)
+    if "recovery" in cfg:
+        limits = cfg["recovery"]
+        fields(limits, "reserveMiB memoryBytes")
+        integer(limits["reserveMiB"], 1 << 30)
+        require("generation" in cfg and isinstance(limits["memoryBytes"], dict)
+                and limits["memoryBytes"].keys() == cfg["generation"]["active"].keys()
+                and all(type(n) is int and 32 << 20 <= n <= 1 << 50 for n in limits["memoryBytes"].values()),
+                "INVALID_MEMORY_LIMITS")
+        require(all(supervised_gate.is_supervised(m["gate"]["entrypoint"]) and "identity" in m["gate"]
+                    for level in levels for m in level["containers"] if "gate" in m), "INVALID_GATE")
     return cfg
 
 

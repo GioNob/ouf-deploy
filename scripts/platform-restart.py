@@ -15,13 +15,13 @@ from platform_restart.profile import Held, canonical, custody, load_profile, pri
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["plan", "apply", "boot"])
+    parser.add_argument("mode", choices=["plan", "apply", "boot", "watch", "status", "auto"])
     parser.add_argument("--action", choices=["start", "stop"])
     parser.add_argument("--plan-sha256")
     for field in ("profile", "profile-sha256", "receipts", "incidents"):
         parser.add_argument("--" + field, required=True)
     args = parser.parse_args()
-    if ((args.mode == "boot") != (args.action is None)
+    if ((args.mode in ("boot", "watch", "status")) != (args.action is None)
             or (args.mode == "apply") != (args.plan_sha256 is not None)):
         parser.error("plan/apply require --action; only apply requires --plan-sha256")
     action = args.action or "start"
@@ -38,7 +38,8 @@ def main():
                             profileSha256=args.profile_sha256)
             boot_id = None
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if args.mode != "status":
+                    fcntl.flock(fd, fcntl.LOCK_EX if args.mode == "auto" else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.mode == "boot":
                     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 custody(args.profile)
@@ -58,8 +59,25 @@ def main():
                     incident(args.incidents, fallback)
                 result = {**fallback, "receipt": receipt(args.receipts, fallback)}
             else:
-                result = Controller(cfg, args.profile_sha256, Docker(cfg), source_hash=source_hash).run(
-                    args.mode, action, args.plan_sha256, boot_id)
+                ctl = Controller(cfg, args.profile_sha256, Docker(cfg), source_hash=source_hash)
+                if "recovery" in cfg:
+                    from platform_restart.recovery import monitor
+                    current = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    if args.mode in ("watch", "status"):
+                        return monitor(ctl, args.mode, current)
+                else:
+                    require(args.mode not in ("watch", "status", "auto"), "RECOVERY_NOT_INSTALLED")
+                if args.mode == "auto":
+                    result = ctl.run("plan", action)
+                    if result["status"] != "PLAN_READY":
+                        print("FERMO", result["reason"])
+                        return 1
+                    args.mode, args.plan_sha256 = "apply", result["planSha256"]
+                if "recovery" in cfg and args.mode == "apply" and action == "stop":
+                    monitor(ctl, "stop", current)
+                result = ctl.run(args.mode, action, args.plan_sha256, boot_id)
+                if "recovery" in cfg and action == "start" and result["status"] == "SUCCEEDED":
+                    monitor(ctl, "start", current)
         finally:
             os.close(fd)
     except (OSError, ImportError, Held):

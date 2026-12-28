@@ -37,6 +37,23 @@ class Frame(unittest.TestCase):
         engine.inspect = Mock(return_value=created)
         self.assertIs(engine.stopped_gate("d" * 64, "app", request, profile["image"]), created)
 
+    def test_first_generation_projects_memory_and_gate_before_signing(self):
+        from module_release import generation
+        old = executor.frame()
+        image = "sha256:" + "d"*64
+        p = dict(ci=dict(imageId=image), generation=dict(bootstrapSha256="a"*64),
+                 resilience=dict(restart=True, memory=dict(limitBytes=1536<<20, maxRamPercentage=75)))
+        with patch.object(generation, "project", side_effect=lambda _, doc:doc):
+            request, projected = semantic.prepare(old, target(old), image, {}, generation_profile=p)
+        self.assertIn(OPTIONS, request["Env"])
+        self.assertEqual(request["Entrypoint"], gate.ENTRY)
+        self.assertEqual(request["HostConfig"]["Memory"], 1536<<20)
+        self.assertEqual(request["HostConfig"]["MemorySwap"], 1536<<20)
+        self.assertEqual(old["Config"]["Entrypoint"], semantic.ENTRY)
+        plan = dict(request=request, template=semantic.profile_template(old), old=old["Id"],
+                    target=projected, semanticGeneration={})
+        self.assertEqual(semantic.allocated_profile(plan, "e"*64)["image"], image)
+
     def test_another_gate_is_still_refused(self):
         old = supervised_frame()
         old["Config"]["Entrypoint"][2] += " "

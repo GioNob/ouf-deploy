@@ -118,6 +118,21 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         need(row_model is None and successor_image == generation_profile["ci"]["imageId"],
              "SEMANTIC_GENERATION_PROFILE")
         cfg = generation.project(generation_profile, {"Config": cfg})["Config"]
+        if "resilience" in generation_profile:
+            from module_release import resilience
+            resilience.launch(generation_profile, cfg, host)
+            # Only R3 can prove an inherited @file is a read-only bind of -D properties.
+            # Keep its reference intact in CREATE and in the signed configuration.
+            checked = []
+            for item in cfg["Env"]:
+                if item.startswith("JDK_JAVA_OPTIONS=@"):
+                    from semantic_t2_install_books import check_row_channel
+                    check_row_channel("JDK_JAVA_OPTIONS", item.partition("=")[2], old["Mounts"], need)
+                else:
+                    checked.append(item)
+            resilience.check_launch(generation_profile, dict(cfg, Env=checked), image_config)
+            expected["HostConfig"] = copy.deepcopy(host)
+            expected["Path"], *expected["Args"] = cfg["Entrypoint"] + cfg["Cmd"]
         cfg["Labels"] = {**(cfg.get("Labels") or {}),
                          "ouf.semantic.bootstrap": generation_profile["generation"]["bootstrapSha256"]}
         # The retained process may have used governed SQL. Only the new
@@ -189,6 +204,9 @@ def allocated_profile(plan, cid):
     need(expected["Id"] == plan["old"], "TEMPLATE_CID_DRIFT")
     expected["Id"] = cid
     cfg = expected["Config"] = configuration(plan["request"])
+    if "semanticGeneration" in plan or cfg["Entrypoint"] == supervised_gate.ENTRY:
+        expected["HostConfig"] = plan["request"]["HostConfig"]
+        expected["Path"], *expected["Args"] = cfg["Entrypoint"] + cfg["Cmd"]
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == "":
         cfg["Hostname"] = cid[:12]

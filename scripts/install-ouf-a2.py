@@ -510,20 +510,66 @@ def installation_lock(*, nonblocking=False):
         os.close(fd)
 
 
+def finish_recovery(profile):
+    """Last D-213 step. Stage the reviewed source only, never import from the batch."""
+    safe(profile)
+    safe(ROOT / "profile.json")
+    policy = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
+    commit = policy["commit"]
+    check(re.fullmatch("[0-9a-f]{40}", commit) and policy == json.loads(profile.read_bytes(), object_pairs_hook=unique_keys)
+          and "d213Gateway" in policy, "INSTALL_PROFILE_DRIFT")
+    safe(REPO)
+    safe(REPO / ".git")
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "--no-replace-objects", "-C", str(REPO), *args],
+            env={"PATH": "/usr/bin:/bin", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""})
+    check(git("rev-parse", "HEAD").strip() == commit.encode()
+          and git("cat-file", "blob", commit + ":scripts/install-ouf-a2.py") == Path(__file__).read_bytes(),
+          "BOOTSTRAP_DRIFT")
+    with tempfile.TemporaryDirectory() as work:
+        paths = ["scripts/platform-restart.py", "ops/vps/systemd/ouf-platform-start.service",
+                 "config/site-profile/profile.schema.json", "tools/row_model_profiles/__init__.py"]
+        for package, modules in {
+            "site_profile": "__init__ schema recovery window",
+            "module_release": "__init__ contract frame public_output fingerprints supervised_gate",
+            "platform_restart": "__init__ profile controller docker identity recovery install",
+        }.items():
+            paths.extend(f"tools/{package}/{module}.py" for module in modules.split())
+        for name in paths:
+            target = Path(work) / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git("cat-file", "blob", commit + ":" + name))
+        sys.path.insert(0, work)
+        try:
+            from tools.site_profile import recovery
+            try:
+                recovery.finish(profile.parent)
+            except (recovery.profile.Held, recovery.install.Held) as error:
+                raise ValueError(str(error)) from None
+        finally:
+            sys.path.remove(work)
+    print("OUF_RECOVERY_ENABLED")
+
+
 def main(argv=None) -> None:
     class Arguments(argparse.ArgumentParser):
         def error(self, message): raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
     cli = Arguments(description=__doc__, allow_abbrev=False)
-    cli.add_argument("mode", choices=("bootstrap", "plan", "apply"))
+    cli.add_argument("mode", choices=("bootstrap", "plan", "apply", "finish"))
     cli.add_argument("profile", type=Path)
     cli.add_argument("--profile-kind", choices=("initial", "promotion", "complete"), default="complete")
     cli.add_argument("--operation")
     cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
     args = cli.parse_args(argv)
-    check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
+    check(args.mode in ("plan", "finish") or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
+    if args.mode == "finish":
+        check(args.profile_kind == "complete" and args.profile.name == "a2.json" and not
+              (args.operation or args.target_id or args.plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
+        finish_recovery(args.profile)
+        return
     if args.profile_kind == "promotion":
         check(args.mode in ("plan", "apply") and args.operation and args.target_id,
               "INSTALL_ARGUMENTS_REQUIRED")

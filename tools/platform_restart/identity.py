@@ -263,6 +263,30 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     return approved["Entrypoint"], approved["Cmd"]
 
 
+def install_approval(state, run, req, plan, stamp, review):
+    phases = read(run / "approvals")
+    if "windowRun" not in req:
+        return "apply" in phases
+    require(phases == [] and RUN.fullmatch(req["windowRun"]), "MODULE_APPROVAL_DRIFT")
+    parent = state / req["windowRun"]
+    module = plan["module"]
+    proposal = read(parent / "plan")
+    request = proposal["request"]
+    records = read(parent / "bootstrap.result")
+    claim = read(parent / (module + ".run"))
+    return (claim == dict(run=run.name, window=digest(proposal), databases=digest(records),
+                          intent=digest({k: v for k, v in req.items() if k not in ("phase", "digest")}))
+            and read(state / "d213-active") == dict(run=parent.name, digest=digest(proposal))
+            and review == digest(dict(claim=claim, request=req))
+            and request["operation"] == "d213-databases" and request["run"] == parent.name
+            and request["commit"] == req["commit"] and read(parent / "approvals") == ["apply"]
+            and read(parent / "apply.review")["request"] == dict(request, phase="apply", digest=digest(proposal))
+            and records["batchSha256"] == proposal["batchSha256"]
+            and read(parent / (module + ".plan")) == dict(run=run.name, digest=stamp)
+            and plan["generation"]["destination"]["bootstrapReceiptSha256"]
+            == digest(records["bootstrapReceipts"][module]))
+
+
 def install_gate(identity, state, profile, name, live, docker, context):
     """ModuleInstall publishes .installed after READY. Parking never republishes it."""
     module = identity["module"]
@@ -286,6 +310,11 @@ def install_gate(identity, state, profile, name, live, docker, context):
                 continue
             review = attempt / (phase + ".review")
             if not review.exists():
+                gateway = attempt / ("gateway." + phase + ".review")
+                if gateway.exists() and read(gateway)["request"].get("operation") == "gateway-release":
+                    if not (attempt / ("gateway." + phase + ".result")).exists():
+                        raise OpenTransaction("gateway." + phase)
+                    continue
                 origin = attempt / "plan.review"
                 if not origin.exists() or read(origin)["request"].get("module") == module:
                     raise OpenTransaction(phase + ".approval")
@@ -313,7 +342,7 @@ def install_gate(identity, state, profile, name, live, docker, context):
             and req["module"] == plan["module"] == module and req["run"] == run.name
             and req["operation"] == plan["operation"] == "module-install"
             and req["phase"] == "apply" and HEX.fullmatch(review["review"])
-            and "apply" in read(run / "approvals"), "MODULE_APPROVAL_DRIFT")
+            and install_approval(state, run, req, plan, stamp, review["review"]), "MODULE_APPROVAL_DRIFT")
     receipt = read(root / "receipt.json")
     cid = live["Id"]
     require(receipt == read(run / "apply.result") and receipt["status"] == "READY"
@@ -405,6 +434,10 @@ def resolve(gate, name, row, docker, context):
     state = root / "state"
     try:
         custody(state, stat.S_ISDIR)
+        if "recovery" in docker.cfg:
+            gateway = read_head(state / "gateway-head")
+            if not gateway or gateway.get("status") != "APPLIED":
+                raise OpenTransaction("gateway-head")
         module = identity["source"] in ("module-release", "module-install")
         installing = identity["source"] == "module-install"
         if module and not installing:

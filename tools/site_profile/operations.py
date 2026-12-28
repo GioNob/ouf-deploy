@@ -180,7 +180,8 @@ def plan(batch, state, routes=None, folder=None):
         "Chiudere Internet, copie già scaricate non revocabili", "Rileggere stato e commandId prima di decidere.",
         "THS /trusted-human/published-data/, cardHash della pubblicazione")
     add("responsabile", "Accettare mantenendo la vecchia generazione",
-        [status+' --proof "$RETURN_PROOF" --review "$RETURN_REVIEW"'],
+        [status+' --proof "$RETURN_PROOF" --review "$RETURN_REVIEW"',
+         'python3.13 -I -B scripts/install-ouf-a2.py finish "$BATCH/a2.json"', 'ouf-stato'],
         "Ricevute complete e ritorno verificato", "Consuntivo e accettazione", isolate, again,
         "Verbale sul digest del consuntivo")
     count = flow["githubApprovals"]
@@ -275,6 +276,10 @@ def preflight(args, batch):
     check_file(args.site, args.site_sha)
     check_file(args.batch/"a2.json", args.a2_sha)
     site = load(args.site)
+    from .recovery import check_memory, limits
+    memory = limits(batch["recovery"])
+    if sys.platform == "linux":
+        check_memory(memory)
     check_sizes(site)
     check_code_root(site["access"]["codeRoot"])
     root = args.site.parent
@@ -327,7 +332,8 @@ def preflight(args, batch):
         require(expiry.instant(grant["validFrom"]) <= now and expiry.instant(grant["validUntil"]) > end+args.margin,
                 "Validità permessi insufficiente")
     capacity(args.space)
-    return dict(status="VERIFIED", transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),
+    return dict(status="VERIFIED", recovery=memory, hostMemoryChecked=sys.platform == "linux",
+                transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),
                 openingAuthorized=False, **counts(plan(batch, args.state, folder=args.batch)))
 
 
@@ -537,7 +543,7 @@ def main(argv=None):
                              permissions=[args.batch/"authorization.json", *args.permissions] if args.permissions else None,
                              proof=load(args.proof) if args.proof else None,
                              review=load(args.review) if args.review else None)
-    except (CodeRootError, SizeError) as error:
+    except (CodeRootError, SizeError, window.restart.Held) as error:
         print(str(error), file=sys.stderr)
         return 2
     except FileNotFoundError:

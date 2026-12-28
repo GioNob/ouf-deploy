@@ -202,6 +202,11 @@ class Controller:
             g = self.cfg["generation"]
             for name, cid in {**g["active"], **g["retained"]}.items():
                 row = selected.get(name)
+                if row and name in g["active"] and "recovery" in self.cfg:
+                    if row["restartPolicy"]["name"] != "no" or row["status"] not in ("running", "exited"):
+                        reasons.append(["UNSAFE_RESTART_TARGET", name])
+                    if row.get("memory") != self.cfg["recovery"]["memoryBytes"][name]:
+                        reasons.append(["MEMORY_LIMIT_DRIFT", name])
                 if row and row["cid"] != cid:
                     reasons.append(["GENERATION_CID_DRIFT", name])
                 if row and name in g["retained"] and (row["running"] or row["restarting"]
@@ -379,7 +384,9 @@ class Controller:
                                 continue
                             peer = self.docker.inspect(excluded["cid"], deadline)
                             require(peer["name"] == excluded["name"], "GOVERNED_CONTAINER_CHANGED")
-                            require(not peer["running"], "GOVERNED_CONTAINER_RUNNING")
+                            require(not peer["running"] and not peer["restarting"], "GOVERNED_CONTAINER_RUNNING")
+                            if "generation" in self.cfg:
+                                require(peer["restartPolicy"]["name"] == "no", "RETAINED_WRITER_ENABLED")
                     self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
@@ -418,6 +425,8 @@ class Controller:
                         require(self.clock() < limit, "READINESS_NOT_UP")
                 else:
                     row = self.observe(step, deadline)
+                    if report.get("recovery") and row["status"] == "exited":
+                        raise Held("APPLICATION_EXITED")
                     ready = self.ready(row, member["readiness"], deadline, stability)
                 if not ready:
                     waiting.append(name)
@@ -506,6 +515,9 @@ class Controller:
                 report.update(owners=sorted({s.get("module", s["source"]) for s in sources}),
                               residual=error.residue)
                 raise
+            if action == "start" and "recovery" in self.cfg:
+                from .recovery import check_memory
+                check_memory(self.cfg["recovery"])
             plan = self.plan(action)
             report["plan"] = plan
             digest = sha(canonical(plan))

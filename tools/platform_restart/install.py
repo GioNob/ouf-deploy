@@ -13,20 +13,24 @@ import tempfile
 import zipfile
 
 SOURCE = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(SOURCE / "tools"))
-from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require, safe_path, sha
-from platform_restart.controller import receipt, stamp
+if not __package__:
+    sys.path.insert(0, str(SOURCE / "tools"))
+    __package__ = "platform_restart"
+from .profile import Held, canonical, custody, load_profile, private_dir, require, safe_path, safe_socket, sha
+from .controller import receipt, stamp
 
 UNIT = "ouf-platform-start.service"
 TEMPLATE = SOURCE / "ops/vps/systemd" / UNIT
 MODULES = ("__init__", "profile", "docker", "identity", "controller")
 
 
-def archive():
+def archive(*, recovery=False):
     result = io.BytesIO()
     with zipfile.ZipFile(result, "w") as delivery:
         files = {"__main__.py": SOURCE / "scripts/platform-restart.py"}
         files.update({f"platform_restart/{m}.py": SOURCE / f"tools/platform_restart/{m}.py" for m in MODULES})
+        if recovery:
+            files["platform_restart/recovery.py"] = SOURCE / "tools/platform_restart/recovery.py"
         for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
         for member, path in files.items():
@@ -125,11 +129,13 @@ def install_files(args, dest, commit, profile, cfg):
         require(not (dest.is_relative_to(directory) or Path(directory).is_relative_to(dest)
                      or unit_dir.is_relative_to(directory)), "OUTPUT_OVERLAPS_INSTALLATION")
     require(filehash(cfg["docker"]["path"]) == cfg["docker"]["sha256"], "DOCKER_HASH_CHANGED")
-    custody(cfg["dockerSocket"], stat.S_ISSOCK)
-    pyz = archive()
+    custody(safe_socket(cfg["dockerSocket"]), stat.S_ISSOCK)
+    pyz = archive(recovery="recovery" in cfg)
     meta = dict(commit=commit, unit=str(unit_path), systemctl=binary, systemctlSha256=filehash(binary),
                 python=python, pythonSha256=filehash(python), checksum=checksum, checksumSha256=filehash(checksum),
                 receipts=cfg["receipts"], incidents=cfg["incidents"], profileSha256=sha(profile), sourceSha256=sha(pyz))
+    if "recovery" in cfg:
+        meta["recovery"] = True
     unit = TEMPLATE.read_text(encoding="utf8")
     delays = cfg["bootRetryDelaysSeconds"]
     inventory = cfg["inventoryTimeoutSeconds"]
@@ -185,13 +191,15 @@ def administer(args, dest, commit):
         systemctl(meta["systemctl"], "disable", UNIT)
         require(systemctl(meta["systemctl"], "is-enabled", UNIT, check=False) == "disabled", "DISABLE_UNCONFIRMED")
         return dict(status="DISABLED")
-    for path, expected in [(dest / "platform.pyz", sha(archive())), (dest / "boot.sha256", meta["bootBindingsSha256"]),
+    for path, expected in [(dest / "platform.pyz", sha(archive(recovery=meta.get("recovery", False)))), (dest / "boot.sha256", meta["bootBindingsSha256"]),
                            (meta["unit"], meta["unitSha256"]),
                            (meta["python"], meta["pythonSha256"]), (meta["checksum"], meta["checksumSha256"])]:
         require(filehash(path) == expected, "INSTALLED_FILE_CHANGED")
     profile = dest / "profile.json"
-    if args.mode == "enable":
+    if args.mode in ("enable", "verify"):
         require(filehash(profile) == meta["profileSha256"], "PROFILE_HASH_CHANGED")
+        if args.mode == "verify":
+            return dict(status="VERIFIED")
         require(args.receipt and re.fullmatch(r"apply-[0-9a-f]{32}\.json", args.receipt), "START_RECEIPT_REQUIRED")
         private_dir(meta["receipts"])
         proof = Path(meta["receipts"]) / args.receipt

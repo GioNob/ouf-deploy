@@ -56,7 +56,7 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
          "postgres.", "DBA")
     need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
-                                              "approved", "returnProof", "semanticR3", "access", "authorization"}, "Campi della distinta non ammessi")
+                                              "approved", "returnProof", "semanticR3", "access", "authorization", "recovery"}, "Campi della distinta non ammessi")
     need(site.get("semanticR3"), "originalCid networks queueRole targetSha256 predecessorMigrations rowRoles".split()
          + ([] if calculate_frame else ["semanticFrameSha256"]),
          "semanticR3.", "gestore R3 e DBA")
@@ -572,6 +572,8 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     if ctx:
         access.check(site, ctx, profiles, staging)
         access.jobs(site, staging, ctx, permissions, profiles, plan)
+        from .recovery import inventory
+        extra["recovery"] = inventory(site, profiles, load(staging / "tls.json")["inventory"])
         extra["access"] = dict(inputSha256=digest(original_access), gatewayCI=original_access["gateway"]["ci"],
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
         if permissions:

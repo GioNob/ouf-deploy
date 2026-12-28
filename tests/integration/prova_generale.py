@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 from tools.module_release import bootstrap, contract, generation, instance, install_operation
 from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia, renew
+from tools.site_profile.recovery import DEFAULTS, check_memory, limits
 from tools.analysis_mandate_deploy import fresh
 import seaweed_generation as sea
 import site_access
@@ -213,7 +214,7 @@ def collect(root, source, cfg):
     rows = cfg["modules"]
     require(rows.keys() == MODULES.keys(), "Servono cinque moduli")
     require(all(type(row["memoryMiB"]) is int and row["memoryMiB"] > 64 for row in rows.values()), "Memoria")
-    print("Limiti contenitori MiB", 6144+sum(row["memoryMiB"] for row in rows.values()))
+    cfg["recovery"] = DEFAULTS | cfg.get("recovery", {})
     for name, row in {**rows, "gateway": cfg["gateway"]}.items():
         ci = row["ci"]
         pin = ci["zipSha256"]
@@ -320,7 +321,8 @@ def network(name, subnet, label):
 def container(label, name, args, start=True):
     ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/"+name+"$", "--filter", "label="+label)
     if not ids:
-        ids = docker("create", "--pull=never", "--label", label, "--name", name, *args)
+        swap = ["--memory-swap", args[args.index("--memory")+1]] if "--memory" in args else []
+        ids = docker("create", "--pull=never", "--restart=no", *swap, "--label", label, "--name", name, *args)
     require(contract.matches(contract.SHA, ids), "Identità " + name)
     if start and docker("inspect", "-f", "{{.State.Running}}", ids) != "true":
         docker("start", ids)
@@ -383,7 +385,7 @@ def prepare(root, cfg, label):
             f"(SELECT FROM pg_database WHERE datname='old_{role}') \\gexec\n").encode())
     origin = dict(sourceCid=cid, sourceSystem=instance.system_id(dict(dockerSocket=SOCKET), cid),
                   image=pg, volume=volume, networkId=net, paths=[str(old)], modules={})
-    site = dict(root=str(base), dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
+    site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
                 observer="lab_reader", attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
                 domain="api."+prefix+".test", realm="lab", tenant="lab", audience="ouf-api", gatewayPort=443,
                 iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
@@ -491,6 +493,9 @@ def generate(root, cfg, phase, **extra):
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
+    memory = limits(load(out/"d213.json")["recovery"])
+    print("Limiti contenitori MiB", sum(memory["memoryBytes"].values()) >> 20)
+    check_memory(memory)
     return out
 
 
@@ -712,7 +717,7 @@ def start_iam(root, site, cfg, out, label):
     env = root/"iam.env"
     put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
     hostname = site["iamHost"]
-    container(label, root.name+"-iam", ["--memory","1536m","--network",root.name,"--ip",addresses(site)[hostname],
+    container(label, root.name+"-iam", ["--memory",str(site.get("recovery", DEFAULTS)["iam"])+"m","--network",root.name,"--ip",addresses(site)[hostname],
         "--network-alias",hostname,"--group-add","1000","--env-file",str(env),*mount(folder,"/lab"),
         *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
         cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
@@ -819,7 +824,7 @@ def gateway(root, site, cfg, out, label):
                 http_server_location_configuration_snippet=snippet))
         put(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
         put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
-        container(label, root.name+"-"+role, ["--network",root.name,"--memory","384m","--ip",addresses(site)[names[0]],
+        container(label, root.name+"-"+role, ["--network",root.name,"--memory",str(site["recovery"][role])+"m","--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
@@ -835,7 +840,7 @@ def start_m8(root, site, cfg, out, label):
     init = load(out/"m8-init.json")
     uid = init["uid"]
     a = site["access"]
-    container(label, root.name+"-m8", ["--network",root.name,"--memory","256m","--ip",a["m8Ip"],
+    container(label, root.name+"-m8", ["--network",root.name,"--memory",str(site["recovery"]["m8"])+"m","--ip",a["m8Ip"],
         "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
         *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
         "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",cfg["m8"],"analysis-batch"])
@@ -854,7 +859,9 @@ def semantic(root, site, out, label):
         archive.seek(0)
         instance.Docker(p).load(archive, facts)
     base = root/"new"
+    from tools.module_release import resilience, supervised_gate
     env = generation.environment(p)
+    env.update(resilience.environment(p["resilience"], p["gate"]["command"]))
     env["JDK_JAVA_OPTIONS"] = "-Djavax.net.ssl.trustStore=/trust/cacerts"
     put(root/"semantic.env", "".join(k+"="+v+"\n" for k,v in env.items()).encode())
     mounts = dict(batch["ontopia"]["readOnly"])
@@ -870,11 +877,21 @@ def semantic(root, site, out, label):
     if docker("inspect","-f","{{.Name}}",old) == "/"+p["container"]:
         docker("rename",old,p["retainedName"])
     command = p["gate"]["command"]
-    container(label, p["container"], ["--network",root.name,"--ip",p["networks"][root.name]["ipv4"],
+    cid = container(label, p["container"], ["--network",root.name,"--ip",p["networks"][root.name]["ipv4"],
         "--read-only","--cap-drop=ALL","--tmpfs","/tmp:rw,noexec,nosuid,size=64m,mode=1777","--memory",
         str(p["resilience"]["memory"]["limitBytes"]),"--env-file",str(root/"semantic.env"),
         *(arg for name,target in mounts.items() for arg in mount(base/name,target)),
-        "--entrypoint",command[0],p["ci"]["imageId"],*command[1:]])
+        "--entrypoint",supervised_gate.ENTRY[0],p["ci"]["imageId"],*supervised_gate.ENTRY[1:],*command])
+    rt = instance.Docker(p)
+    for _ in range(site["attempts"]):
+        doc = rt.inspect(cid)
+        if rt.process(doc, gated=False):
+            return
+        if rt.process(doc, gated=True):
+            rt.signal(cid)
+            return
+        rt.pause()
+    raise TimeoutError
 
 
 def install(root, out, name):

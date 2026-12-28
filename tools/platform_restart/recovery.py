@@ -1,0 +1,192 @@
+"""D-229. One sample under the platform lock. Never start the whole stack from a timer."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from . import identity
+from .profile import Held, canonical, require, supervised_gate
+
+WINDOW = 300
+ALARM = 3
+
+
+def check_memory(limits):
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    require(sum(limits["memoryBytes"].values()) + (limits["reserveMiB"] << 20) <= total,
+            "HOST_MEMORY_INSUFFICIENT")
+
+
+def save(path, state):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(canonical(state))
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def transition(row, sample, now):
+    """Count changes of the application process, not Docker's RestartCount."""
+    previous = row.get("process")
+    process = sample["process"]
+    if process and previous and process != previous:
+        row["count"] += 1
+        row["last"] = now
+        row["recent"].append(now)
+    if process:
+        row["process"] = process
+    row["recent"] = [t for t in row["recent"] if now - t < WINDOW]
+    row["status"] = sample["status"]
+    if sample.get("waiting"):
+        row.setdefault("waiting", now)
+    else:
+        row.pop("waiting", None)
+    if sample.get("oom"):
+        row["oom"] = now
+
+
+def describe(state):
+    yield "Sorveglianza " + ("attiva" if state["enabled"] else "sospesa")
+    for name, row in sorted(state["services"].items()):
+        failures = sum(state["at"] - t < WINDOW for t in row.get("failures", []))
+        alarm = "ALLARME ripartenze continue  " if max(len(row["recent"]), failures) >= ALARM else ""
+        if "waiting" in row and state["at"] - row["waiting"] >= 15:
+            alarm = "ALLARME programma ancora in ripartenza  "
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["last"])) if row["count"] else "-"
+        cause = "  memoria esaurita" if row.get("oom") else ""
+        yield (f"{alarm}{name}  {row['status']}  ripartenze {row['count']}  ultima {when}{cause}")
+
+
+def observations(controller, names):
+    # Two local CLI calls per ordinary sample, no Env and no third-party argv.
+    rows = {}
+    for gated in (False, True):
+        ids = [controller.cfg["generation"]["active"][name] for name in names
+               if ("gate" in controller.members[name]) == gated]
+        if ids:
+            fields = "Id Name State.Status State.StartedAt State.Pid State.ExitCode State.OOMKilled " \
+                     "State.FinishedAt HostConfig.RestartPolicy.Name"
+            if gated:
+                fields += " Config.Entrypoint Config.Cmd"
+            fmt = "[" + ",".join("{{json ." + field + "}}" for field in fields.split()) + "]"
+            raw = controller.docker.command("inspect", "--type", "container", "--format", fmt, *ids)
+            batch = [json.loads(line) for line in raw.splitlines()]
+            require([row[0] for row in batch] == ids, "INVENTORY_CHANGED")
+            rows.update(zip(ids, batch))
+    return rows
+
+
+def sample(controller, name, rows=None):
+    cid = controller.cfg["generation"]["active"][name]
+    if rows is None:
+        rows = observations(controller, [name])
+    found, label, status, since, pid, code, oom, end, policy, *launch = rows[cid]
+    require((found, label, policy) == (cid, "/" + name, "no"), "GENERATION_CID_DRIFT")
+    if status != "running":
+        return dict(status="fermo", process=None, oom=oom, end=end,
+                    failed=status == "exited" and (oom or code != 0))
+    key = since
+    if "gate" in controller.members[name]:
+        entry, command = launch
+        proc = Path("/proc") / str(pid)
+        require(entry == controller.members[name]["gate"]["entrypoint"]
+                and supervised_gate.is_supervised(entry), "INVALID_GATE")
+        child = supervised_gate.application(proc, command)
+        if not child:
+            waiting = supervised_gate.shell_state(proc, entry, command) == "admitted"
+            return dict(status="in ripartenza" if waiting else "al cancello", process=None, waiting=waiting)
+        key += ":" + child.name + ":" + (child / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    return dict(status="in esecuzione", process=key)
+
+
+def crash(docker, cid, end, now):
+    # A docker stop can also produce exit 137/143. Wait for its terminal event.
+    # An incomplete/expired event history never authorizes a restart.
+    from datetime import datetime
+    epoch = int(datetime.fromisoformat(end).timestamp())
+    if now < epoch + 3:
+        return False
+    events = docker._command(("events", "--since", str(epoch - 1), "--until", str(now),
+                              "--filter", "type=container", "--filter", "container=" + cid,
+                              "--format", "{{.Action}}"), None, stderr=subprocess.DEVNULL).splitlines()
+    return "die" in events and "stop" not in events and "destroy" not in events
+
+
+def recover(controller, name, end, now):
+    sources = [m["gate"]["identity"] for m in controller.members.values() if "gate" in m]
+    with identity.release_locks(sources):
+        plan = controller.plan("start")
+        if plan["reasons"]:
+            raise Held(plan["reasons"][0][0])
+        step = next(s for s in plan["steps"] if s["containerName"] == name)
+        row = step["observation"]
+        require(step["operation"] == "start" and row["status"] == "exited", "TARGET_CHANGED")
+        current = sample(controller, name)
+        if current.get("failed") and current["end"] == end and crash(controller.docker, row["cid"], end, now):
+            report = dict(plan=plan, events=[], recovery=True)
+            controller.level("start", [step], report, {}, {}, set())
+            return True
+    return False
+
+
+def tick(controller, state, now, *, observe_only=False):
+    try:
+        rows = observations(controller, controller.members)
+    except (Held, OSError, ValueError, IndexError, TypeError):
+        rows = None  # Report individual discrepancies if one member is missing.
+    for name in controller.members:
+        row = state["services"].setdefault(name, dict(count=0, recent=[]))
+        try:
+            current = sample(controller, name, rows)
+            transition(row, current, now)
+            if (not observe_only and current.get("failed") and (current.get("oom") or "gate" not in controller.members[name])
+                    and now >= row.get("retry", 0)):
+                if current["end"] != row.get("failedAt"):
+                    row["failedAt"] = current["end"]
+                    row["failures"] = [t for t in row.get("failures", []) if now-t < WINDOW] + [now]
+                row["retry"] = now + min(60, 2 ** min(6, len(row["failures"])))
+                if recover(controller, name, current["end"], now):
+                    transition(row, sample(controller, name), int(time.time()))
+        except (Held, OSError, ValueError, IndexError, KeyError, TypeError):
+            row["status"] = "verifica sospesa"
+    state["at"] = now
+
+
+def monitor(controller, mode, boot):
+    path = Path(controller.cfg["receipts"]) / "guardian.json"
+    state = json.loads(path.read_bytes()) if path.exists() else dict(services={}, enabled=False)
+    now = int(time.time())
+    if state.get("boot") != boot or state.get("profile") != controller.profile_hash:
+        state = dict(boot=boot, profile=controller.profile_hash, enabled=False, services={})
+    if mode == "status":
+        print(*describe(state), sep="\n")
+        if not state["enabled"]:
+            print("Avvio non confermato o arresto richiesto")
+            return 1
+        if now - state.get("at", 0) > 60:
+            print("ALLARME sorveglianza senza aggiornamenti")
+            return 1
+        return 0
+    if mode == "watch":
+        if not state["enabled"]:
+            return 0
+        tick(controller, state, now)
+    else:
+        if mode == "start" and not state["enabled"]:
+            for row in state["services"].values():
+                row.pop("process", None)
+        state["enabled"] = mode == "start"
+        if state["enabled"]:
+            tick(controller, state, now, observe_only=True)
+        else:
+            for row in state["services"].values():
+                row.update(status="arresto richiesto")
+    save(path, state)
+    return 0

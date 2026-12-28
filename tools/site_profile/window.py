@@ -8,9 +8,10 @@ import re
 import sys
 
 from tools.module_release.contract import digest, matches, SHA, ENTRY
+from tools.module_release import supervised_gate
 from tools.platform_restart import profile as restart
 from tools.row_model_profiles import load, require
-from .d213 import MODULES
+from tools.platform_restart.profile import GATED as MODULES
 
 
 def run_path(state, name):
@@ -260,20 +261,22 @@ def boot_profile(batch, state, template):
         name = roles[module] = p["container"]
         member = levels[name]
         old = batch["origin"]["modules"][module]["container"]
-        identity = dict(executorRoot=str(state.parent))
+        identity = dict(executorRoot=state.parent.as_posix())
         if module == "semantic":
             run = semantic_receipt(batch, state)
             require(run and window(batch, state)["steps"][-3]["done"], "Sonda R3 mancante")
             active[name] = load(run / "stage")["cid"]
-            old = p["retainedName"]
+            old = load(run / "plan").get("retainedName", p["retainedName"])
             identity.update(source="semantic-a2")
-            entry = member["gate"]["entrypoint"]
+            entry = load(run / "plan")["request"]["Entrypoint"]
         else:
             row = install_receipt(batch, state, module)
             require(row, "Ricevuta modulo mancante")
             active[name] = row["cid"]
             identity.update(source="module-install", module=module, journalRoot=p["journal"])
-            entry = ENTRY
+            entry = supervised_gate.ENTRY if p.get("resilience", {}).get("restart") else ENTRY
+        if p.get("resilience", {}).get("restart"):
+            require(entry == supervised_gate.ENTRY, "Guardiano assente")
         require(old in g["retained"], "Predecessore non recintato")
         member["gate"] = dict(identity=identity, entrypoint=entry)
         ready = p["readiness"]

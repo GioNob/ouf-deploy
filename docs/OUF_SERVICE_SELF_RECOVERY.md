@@ -1,6 +1,35 @@
 # Ripartenza automatica e memoria dei servizi
 
-Un servizio che si chiude per errore o per memoria esaurita riparte da solo. Il riavvio governato della piattaforma resta l'unico a decidere quando un contenitore entra in esercizio. La funzione è **spenta** finché il profilo privato del modulo non la richiede: senza la sezione `resilience` la richiesta di creazione resta identica a prima.
+## Prima installazione D-213
+
+La distinta con accesso abilita il guardiano per Onboarding, Semantic, UDP, Ingestion e MCP. I profili di rilascio preesistenti conservano la semantica di `resilience`. Per Semantic la proiezione firmata R3 comprende cancello, opzioni Java, limiti e comando. Ricalcolare il digest del target prima della firma. La coppia provider e southbound resta al proprio [avviatore R3](OUF_SEMANTIC_PROVIDER_R3_AUTOSTART.md), che può verificare `platformReceipts=/var/lib/ouf-platform/receipts`. Il controller rifiuta lo spegnimento se la coppia è ancora attiva.
+
+Il passo finale della [finestra](OUF_FINESTRA_TECNICA.md) usa Python 3.13 sul nodo Linux, nella copia root della revisione installata. `BATCH` indica la directory assoluta della distinta ACKED. Eseguire dopo l'apertura verificata, con le versioni precedenti già ferme e il vecchio PostgreSQL recintato.
+
+```bash
+sudo python3.13 -I -B scripts/install-ouf-a2.py finish "$BATCH/a2.json"
+sudo ouf-stato
+```
+
+`finish` verifica il piano approvato, le ricevute e i CID, prepara l'archivio e l'unità disabilitata, poi esegue `ouf-accendi`. Solo una ricevuta di avvio riuscito per quegli stessi byte permette di abilitare `ouf-platform-start.service` e `ouf-guardian.timer`. Se il passo si interrompe, riprenderlo con gli stessi input. Un CID diverso, un ritorno o una sostituzione aperta richiedono la riconciliazione del rilascio. Il profilo resta vincolato alla generazione installata.
+
+Su A2 i comandi `ouf-accendi` e `ouf-spegni` in `/usr/local/sbin` e il boot leggono tutti `/opt/ouf-platform/profile.json`. Il piano parte da `d213.json`, dalla tabella TLS, dal profilo storage e dalle ricevute A2. `--prova` calcola solo il piano. I comandi A2 coprono la piattaforma. Le opzioni del percorso VPS per spegnere la macchina o avviare R3 restano separate. La fotografia dei container accesi sul VPS non alimenta il boot A2. L'installazione rifiuta di sovrascrivere comandi diversi.
+
+| Programmi | Chi interviene |
+|---|---|
+| Cinque moduli con cancello | Il processo 1 riavvia il figlio ammesso. Se Docker segnala OOM dell'intero container, interviene il controller |
+| PostgreSQL, SeaweedFS, IAM, APISIX privato e pubblico, M8 | Il timer richiama il controller per il solo CID terminato per errore |
+| etcd e Caddy, se presenti | Stesso timer. Dichiararli in `recovery` solo nei siti che li usano |
+
+Docker deve avere `RestartPolicy=no` sui servizi e sulle copie conservate. Il timer controlla ogni cinque secondi dopo la fine del controllo precedente. Per riaccendere esige un evento di uscita verificabile, assenza di stop, identità e ricevute ancora valide. Una cronologia Docker incompleta può lasciare il servizio fermo. Lo spegnimento ordinato sospende prima il controllo. Una nuova accensione lo riabilita. `ouf-stato` mostra stato, numero di ripartenze osservate e ora dell'ultima. Segnala tre ricadute in cinque minuti, un modulo ancora in pausa dopo 15 secondi e l'assenza di aggiornamenti da oltre un minuto. Il campionamento può accorpare più cadute brevi. Il contatore vale per il boot corrente, comprende anche i riavvii esterni osservati e non certifica la prontezza HTTP.
+
+Nel sito i limiti dei moduli e di PostgreSQL sono in `memoryMiB`, quello di SeaweedFS in `access.storage.memoryBytes`. Il blocco facoltativo seguente mostra i valori predefiniti in MiB per le altre voci.
+
+```json
+"recovery": {"reserveMiB": 2048, "iam": 1536, "gateway": 384, "public": 384, "m8": 256}
+```
+
+Se presenti, aggiungere `etcd` e/o `caddy` nello stesso blocco, ciascuno con `name`, `network`, `port`, `memoryMiB`. Il provisioning esterno deve applicare i limiti dichiarati. Il preflight Linux e il boot confrontano la somma dei limiti e della riserva con la RAM fisica. Dimensionare la riserva anche per sistema, R3 e servizi fuori distinta. Verificare i consumi sotto carico.
 
 ## Come funziona
 
@@ -43,7 +72,7 @@ docker stop prova && docker start prova   # torna al cancello
 docker rm -f prova
 ```
 
-## Prima di attivare il primo modulo
+## Aggiornamento di installazioni preesistenti
 
 Installare in quest'ordine, dalla stessa revisione approvata, tutti i programmi che riconoscono il cancello. Una versione precedente rifiuta quello nuovo.
 
@@ -51,7 +80,7 @@ Installare in quest'ordine, dalla stessa revisione approvata, tutti i programmi 
 2. **Riavvio governato** della piattaforma.
 3. **Rinnovo automatico dei certificati** SeaweedFS, che riavvia Onboarding e UDP. **Finché non è reinstallato è vietato attivare la sezione su questi due moduli**: il rinnovo si fermerebbe con `CLIENT_GATE_ENTRYPOINT_UNPROVEN`, anche nel ritorno, e il certificato arriverebbe a scadenza. Il book non sostituisce da solo un codice già installato: seguire la [finestra governata](../tools/cert_autorenew/README.md#consegna-al-sito), con il timer sospeso, poi verificare che il timer sia attivo.
 
-Per Semantic i cambi di interruttore della pipeline riconoscono il nuovo cancello con l'esecutore del punto 1. Il comando richiede `maxRamPercentage` uguale a 75. Se `JDK_JAVA_OPTIONS` indica un file `@opzioni`, come con il modello delle righe attivo, il rilascio rifiuta la sezione: per ora non è attivabile.
+Per Semantic i cambi di interruttore della pipeline riconoscono il nuovo cancello con l'esecutore del punto 1. Il comando richiede `maxRamPercentage` uguale a 75. Il rilascio ordinario rifiuta i file `@opzioni`. Nella nuova generazione Semantic il percorso R3 verifica il mount in sola lettura e ammette solo le proprietà `-D` validate dal lettore esistente.
 
 ## Attivazione
 
