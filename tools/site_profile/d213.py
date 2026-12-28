@@ -477,6 +477,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
         from . import ontopia
+        require("semanticFrameSha256" not in site.get("semanticR3", {}), "Omettere i digest derivati")
         site = ontopia.initial(site, ontopia_policy)
     inputs(site, folder, inbox, calculate_frame=bool(ontopia_policy))
     if original_access and "certificateSettings" in site["access"]:

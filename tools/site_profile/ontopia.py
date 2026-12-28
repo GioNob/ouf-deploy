@@ -14,7 +14,7 @@ import zipfile
 
 from tools.module_release import contract
 from tools.row_model_profiles import H as hash_json, fields, load, require
-from . import d213
+from . import catalogues, d213
 from .csv_config import flatten
 from .generate import Invalid, _publish, _write
 
@@ -30,9 +30,10 @@ def base(tenant, pin):
 
 
 def initial(site, policy):
-    fields(policy, "decisionRef commit manifestSha256 licenseSha256 labelsSha256 namespaces terms schemes search")
-    require("access" in site and "catalogHash" not in site["access"]
-            and "semanticFrameSha256" not in site["semanticR3"], "Omettere i digest derivati, fornire access")
+    fields(policy, "decisionRef commit manifestSha256 licenseSha256 labelsSha256 namespaces terms schemes search"
+           + (" liveCatalogues" if "liveCatalogues" in policy else ""))
+    catalogues.validate(policy)
+    require("access" in site and "catalogHash" not in site["access"], "Omettere i digest derivati, fornire access")
     require(re.fullmatch("[0-9a-f]{40}", policy["commit"])
             and all(contract.matches(contract.SHA, policy[k]) for k in ("manifestSha256", "licenseSha256", "labelsSha256"))
             and re.fullmatch(r"[A-Za-z0-9:._/-]{1,200}", policy["decisionRef"]), "Perimetro D-180 non valido")
@@ -51,8 +52,7 @@ def initial(site, policy):
             and probe["intent"] == probe["intent"].strip() and "://" not in probe["intent"]
             and re.fullmatch(r"[^@\x00-\x1f\x7f-\x9f]{1,256}", probe["intent"]), "Ricerca locale")
     _, release = base(site["tenant"], policy["manifestSha256"])
-    return dict(site, access=dict(site["access"], catalogHash=release["catalogHash"]),
-                semanticR3=dict(site["semanticR3"]))
+    return dict(site, access=dict(site["access"], catalogHash=release["catalogHash"]))
 
 
 def file_hash(path):

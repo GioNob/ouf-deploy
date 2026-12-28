@@ -150,7 +150,9 @@ class Access(unittest.TestCase):
         self.assertEqual(rows["ca"], "watch")
         self.assertEqual(rows["storage"], dict(days=30, advance=10))
         self.assertEqual(rows["storage-ca"]["advance"], a["storage"]["renewal"]["caThresholdDays"])
+        self.assertEqual(rows["semantic"], "managed")
         self.assertEqual([rows["r3-provider"], rows["r3-southbound"]], ["managed"]*2)
+        self.assertTrue((self.stage/"ouf-r3-cert-renewal.service").is_file())
         self.assertEqual(props[prefix+"enabled"], "true")
         inv = table["inventory"]["certificateSettings"]
         binds = batch["modules"]["onboarding"]["install"]["binds"]
@@ -267,6 +269,21 @@ class Access(unittest.TestCase):
         metadata["id"] = "elsewhere"
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)
+
+    def test_ordinary_tls_inventory(self):
+        from tools.cert_autorenew.table import generate
+        site = self.site
+        del site["semanticR3"]
+        mounts, _ = access.spaces(site, {k: v[0] for k, v in d213.MODULES.items()})
+        profiles = {k: dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
+                            ci=row["ci"], readiness=dict(port=row["port"])) for k, row in site["modules"].items()}
+        generate(site, dict(mounts=mounts), access.inventory(site), self.stage, profiles,
+                 dict(certFile=site["root"]+"/postgres-tls/server.crt"))
+        table = load(self.stage/"tls.json")
+        self.assertFalse(any(key.startswith("r3-") for key in table["rows"]))
+        self.assertFalse(list(self.stage.glob("*r3*.service")))
+        self.assertEqual(table["rows"]["semantic"]["adapter"], "internal")
+        self.assertEqual(table["inventory"]["docker"]["semantic"]["journal"], profiles["semantic"]["journal"])
 
     def test_certificati(self):
         batch = self.build()

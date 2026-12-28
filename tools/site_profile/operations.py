@@ -217,10 +217,10 @@ def check_file(path, pin):
     require(matches(SHA, pin) and ontopia.file_hash(path) == pin, "Materiale assente o discordante")
 
 
-def deadlines(report, artifacts, pins, now, end, margin):
+def deadlines(report, artifacts, pins, now, end, margin, rows=()):
     require(end > now and margin > 0, "Finestra non valida")
     checked = expiry.instant(report["checkedAt"])
-    require(0 <= now-checked <= 36*3600 and expiry.IMPACT.keys() <= report["items"].keys(),
+    require(0 <= now-checked <= 36*3600 and expiry.required(rows) <= report["items"].keys(),
             "Scadenze incomplete o obsolete")
     for row in report["items"].values():
         if row.get("phase") == "in attesa" or row["level"] == expiry.UNKNOWN:
@@ -326,7 +326,7 @@ def preflight(args, batch):
     metadata = load(args.expires)
     if "artifacts" in metadata:
         metadata = {row["digest"]:row for row in metadata["artifacts"]}
-    deadlines(load(args.deadlines), metadata, pins, now, end, args.margin)
+    deadlines(load(args.deadlines), metadata, pins, now, end, args.margin, load(args.batch/"tls.json")["rows"])
     auth = load(args.batch/"authorization.json")
     for grant in auth["bundle"]["grants"] + [m for p in auth["proposals"] for m in p["members"]]:
         require(expiry.instant(grant["validFrom"]) <= now and expiry.instant(grant["validUntil"]) > end+args.margin,

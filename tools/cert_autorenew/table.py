@@ -120,14 +120,16 @@ def compile_rows(site, ctx, inv, plan):
         rows[role] = row(role, "storage", "storage-ca", "generation.py", "gestore deposito", [cfg["host"]],
                          files, "SeaweedFS e JVM", "JSSE e oggetti S3", days=days, advance=advance,
                          usage=["ca" if role.endswith("-ca") else "server"])
-    rows["r3-ca"] = row("r3-ca", "watch", "r3-ca", "PKI R3", "custode CA R3", [],
-                        [target("/etc/ouf/r3-cert-renewal/ca.crt", 0, "0644")], "nessuna", "testa firmata",
-                        usage=["ca"], days=None, advance=None)
-    for role, host, uid, files in (("r3-provider", "provider", 10006, ["server.crt", "server.key"]),
-                                   ("r3-southbound", "southbound", 636, ["historical-apisix.yaml"])):
-        rows[role] = row(role, "r3", "r3-ca", "/opt/ouf-a2/lib/r3_cert/r3.py", "gestore R3",
-                         ["ouf-semantic-"+host+"-v2"], [target("signed:"+f, uid) for f in files],
-                         "book A2", "sonda C e osservatore firmato")
+    # Keep supervision until the installation actually stops provisioning these roles.
+    if "semanticR3" in site:
+        rows["r3-ca"] = row("r3-ca", "watch", "r3-ca", "PKI R3", "custode CA R3", [],
+                            [target("/etc/ouf/r3-cert-renewal/ca.crt", 0, "0644")], "nessuna", "testa firmata",
+                            usage=["ca"], days=None, advance=None)
+        for role, host, uid, files in (("r3-provider", "provider", 10006, ["server.crt", "server.key"]),
+                                       ("r3-southbound", "southbound", 636, ["historical-apisix.yaml"])):
+            rows[role] = row(role, "r3", "r3-ca", "/opt/ouf-a2/lib/r3_cert/r3.py", "gestore R3",
+                             ["ouf-semantic-"+host+"-v2"], [target("signed:"+f, uid) for f in files],
+                             "book A2", "sonda C e osservatore firmato")
     paths = [f["path"] for r in rows.values() for f in r["files"]]
     require(len(paths) == len(set(paths)), "Destinazione TLS condivisa")
     return rows
@@ -257,10 +259,12 @@ def generate(site, ctx, inv, staging, profiles, plan):
         "ouf-certificati-storage.service": base + f"InaccessiblePaths=-{issuer} -/etc/ouf/r3-cert-renewal\n"
             f"LoadCredential=timing:/var/lib/{state}/ouf-certificati-storage.job\n"
             f"ExecStart={cmd}{code}/tools/storage/generation.py renew {store}\n",
-        "ouf-r3-cert-renewal.service": base + f"InaccessiblePaths=-{issuer} -{store}/issuer\n"
-            f"LoadCredential=timing:/var/lib/{state}/ouf-r3-cert-renewal.job\n"
-            f"ExecStart={cmd}/opt/ouf-a2/lib/r3_cert/r3.py\n",
     }
+    if "r3-provider" in rows:
+        units["ouf-r3-cert-renewal.service"] = (
+            base + f"InaccessiblePaths=-{issuer} -{store}/issuer\n"
+            f"LoadCredential=timing:/var/lib/{state}/ouf-r3-cert-renewal.job\n"
+            f"ExecStart={cmd}/opt/ouf-a2/lib/r3_cert/r3.py\n")
     program = f"{cmd}{code}/tools/cert_autorenew/runtime.py {root}/tls.json {digest}"
     worker = (base + "ProtectSystem=strict\nPrivateDevices=yes\n"
               "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN\n"

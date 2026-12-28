@@ -32,6 +32,11 @@ IMPACT = {
     "r3-ca": "si interrompe la ricerca esterna di vocabolari",
     "policy": "scadono i permessi e si fermano i controlli delle pratiche CSV",
 }
+R3_ROLES = {"r3-provider", "r3-southbound", "r3-ca"}
+
+
+def required(rows):
+    return IMPACT.keys() - R3_ROLES if R3_ROLES.isdisjoint(rows) else IMPACT.keys()
 
 
 def threshold(seconds, alerts=(7, 14, 30, 60)):
@@ -154,8 +159,12 @@ def observe(profile, now, outcomes):
         for j, end in enumerate(ends):
             add(key+"-"+str(j), impact, "gestore della catena TLS", False, lambda: end)
 
-    for path, keys in ((storage/"state/status.json", ("storage", "storage-ca")),
-                       (R3, ("r3-provider", "r3-southbound"))):
+    sources = [(storage/"state/status.json", ("storage", "storage-ca"))]
+    if not R3_ROLES.isdisjoint(profile.get("rows", {})):
+        sources.append((R3, ("r3-provider", "r3-southbound")))
+        add("r3-ca", IMPACT["r3-ca"], "custode CA R3", False,
+            lambda: min(dates(Path("/etc/ouf/r3-cert-renewal/ca.crt"))))
+    for path, keys in sources:
         try:
             status = fresh(path, now)
             if status["status"] not in ("OK", "RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
@@ -184,8 +193,6 @@ def observe(profile, now, outcomes):
                     rows[key]["renewalAt"] = datetime.fromtimestamp(at, timezone.utc).isoformat()
                 except (ValueError, TypeError, OverflowError, OSError):
                     rows[key]["level"] = UNKNOWN
-    add("r3-ca", IMPACT["r3-ca"], "custode CA R3", False,
-        lambda: min(dates(Path("/etc/ouf/r3-cert-renewal/ca.crt"))))
     add("policy", IMPACT["policy"], "amministratore Authorization e gestore rotte", False,
         lambda: policy(cfg, now))
     if rows["policy"]["level"] == UNKNOWN:
@@ -251,13 +258,13 @@ def monitor(profile, directory, outcomes):
     return 75 if pending else 0
 
 
-def summary(path, now):
+def summary(path, now, rows=()):
     """Fixed status reader for an operator or a scheduled, read-only job."""
     try:
         data = json.loads(read(path))
         items = data["items"]
         if (not 0 <= now - instant(data["checkedAt"]) <= 36*3600
-                or not IMPACT.keys() <= items.keys()):
+                or not required(rows) <= items.keys()):
             raise ValueError
         pending = warning = False
         for key, row in items.items():

@@ -84,18 +84,39 @@ class Expiry(unittest.TestCase):
                 return map(expiry.instant, ends)
             return iter([expiry.instant(ends[int(path.name == "ca.pem")])])
         storage = dict(status="OK", served=dict(leafNotAfter=ends[0], caNotAfter=ends[1]))
+        with patch.object(expiry, "dates", side_effect=dates), patch.object(
+                expiry, "fresh", side_effect=[storage]) as fresh, patch.object(expiry, "policy", return_value=now):
+            rows = expiry.observe(profile, now, {})
+        self.assertEqual(len(rows), len(expiry.required({}))+2)
+        self.assertFalse(any(row["level"] == expiry.UNKNOWN for row in rows.values()))
+        fresh.assert_called_once_with(Path(cfg["storageRoot"])/"state/status.json", now)
+        self.assertIn("semantic", rows)
+        self.assertFalse(any(k.startswith("r3-") for k in rows))
+        self.assertEqual(rows["policy"]["level"], 0)
+        self.assertTrue(rows["storage-ca"]["automatic"])
+        self.assertEqual(rows["storage"]["level"], 7)
+        self.assertEqual(rows["storage-ca"]["level"], 60)
+
+        profile["rows"] = {key: {} for key in ("r3-provider", "r3-southbound", "r3-ca")}
         r3 = dict(status="OK", leafDates=ends, lastRenewal="RITORNO", renewalAt="2025-12-31T00:00:00Z")
         with patch.object(expiry, "dates", side_effect=dates), patch.object(
                 expiry, "fresh", side_effect=[storage, r3]), patch.object(expiry, "policy", return_value=now):
             rows = expiry.observe(profile, now, {})
-        self.assertEqual(len(rows), len(expiry.IMPACT)+2)
-        self.assertFalse(any(row["level"] == expiry.UNKNOWN for row in rows.values()))
         self.assertEqual(rows["r3-provider"]["level"], 7)
         self.assertEqual(rows["r3-southbound"]["level"], 60)
         self.assertEqual(rows["r3-provider"]["lastRenewal"], "RITORNO")
-        self.assertEqual(rows["policy"]["level"], 0)
-        self.assertTrue(rows["storage-ca"]["automatic"])
         self.assertFalse(rows["r3-ca"]["automatic"])
+
+    def test_summary_requires_all_local_roles(self):
+        now = expiry.instant("2026-01-01T00:00:00Z")
+        items = {k: dict(level=None, until="2026-05-01T00:00:00Z")
+                 for k in expiry.IMPACT if not k.startswith("r3-")}
+        with patch("sys.stdout", new_callable=io.StringIO), patch.object(expiry, "read", side_effect=lambda _: json.dumps(
+                dict(checkedAt="2026-01-01T00:00:00Z", items=items))):
+            self.assertEqual(expiry.summary(None, now), 0)
+            self.assertEqual(expiry.summary(None, now, {"r3-ca": {}}), 75)
+            del items["semantic"]
+            self.assertEqual(expiry.summary(None, now), 75)
 
     def test_read_failure_and_recovery(self):
         cfg = dict(root="/site", storageRoot="/storage", storageTls="config/tls",
@@ -104,7 +125,7 @@ class Expiry(unittest.TestCase):
                        for k in "mcp iam postgres public gateway authorization m8 udp ingestion semantic onboarding".split()})
         with patch.object(expiry, "read", side_effect=OSError("private")):
             items = expiry.observe(profile, 0, {})
-        self.assertTrue(expiry.IMPACT.keys() <= items.keys())
+        self.assertTrue(expiry.required({}) <= items.keys())
         self.assertTrue(all(i["level"] == expiry.UNKNOWN for i in items.values()))
         self.assertNotIn("private", json.dumps(items))
         with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=io.StringIO) as log:

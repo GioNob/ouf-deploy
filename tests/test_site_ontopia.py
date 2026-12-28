@@ -57,6 +57,58 @@ class Delivery(unittest.TestCase):
                 ontopia.snapshot(self.root, self.policy)
             path.write_bytes(original)
 
+    def test_local_policy_without_provider_materials(self):
+        site = dict(tenant="tenant", audience="services",
+                    access=dict(clients={k: k for k in ("onboarding", "semantic", "mcp", "ingestion", "udp")}))
+        ctx = dict(urls={k: "https://gateway.example" for k in ("private", "exchange", "issuer")},
+                   exchange={"PIN_CSV": {"from": "S", "to": "O", "method": "GET",
+                              "path": "/api/internal/v2/onboarding/row-model/pin"}})
+        first = dict(id="a", displayName="Primo", baseUrl="https://first.example", queryPath="/query",
+                     requestProfile="sparql", namespaces=["https://terms.example/"],
+                     caFile="/trust/a.pem", limits=dict(timeoutMs=800, maxBytes=4096, maxResults=12),
+                     quota=dict(requests=4, windowSeconds=60), authority=8, order=2)
+        second = dict(first, id="b", displayName="Secondo", baseUrl="https://catalogo.example",
+                      caFile="/trust/b.pem", credentialFile="/private/b", authority=1, order=1,
+                      quota=dict(requests=1, windowSeconds=30))
+        local, decisions = None, set()
+        for i, sources in enumerate((None, [], [first], [first, second])):
+            policy = dict(self.policy)
+            if sources is not None:
+                policy["liveCatalogues"] = sources
+            config = self.root / "policy.json"
+            config.write_text(json.dumps(policy), encoding="utf-8")
+            policy = load(config)
+            prepared = ontopia.initial(dict(site, root=str(self.root)), policy)
+            out = self.root / str(i)
+            out.mkdir()
+            path = out / "semantic.properties"
+            path.write_bytes(b"")
+            with patch.object(ontopia, "calculate", return_value="1"*64):
+                result = ontopia.prepare(prepared, policy, ctx, out, b"jar", None)
+            self.assertIn(b"source-policy=MIRROR_ONLY", path.read_bytes())
+            self.assertEqual(result["policy"].get("liveCatalogues", []), sources or [])
+            decisions.add(digest(result["policy"]))
+            if local is None:
+                local = result["propertiesSha256"], result["catalogHash"]
+            self.assertEqual(local, (result["propertiesSha256"], result["catalogHash"]))
+        self.assertEqual(len(decisions), 4)
+        self.assertNotIn(b"catalogo.example", path.read_bytes())
+        self.assertNotIn(b"/private/b", path.read_bytes())
+        for change in (dict(id="a"), dict(order=2), dict(credential="inline"),
+                       dict(credentialFile="relative"), dict(credentialFile="/private/../b"),
+                       dict(baseUrl="http://catalogo.example"), dict(baseUrl="https://user@catalogo.example"),
+                       dict(queryPath="//other.example"), dict(queryPath="/query?x=1"),
+                       dict(namespaces=[]), dict(namespaces=["https://user@catalogo.example/"]),
+                       dict(namespaces=["https://catalogo.example/?token=x"]), dict(authority=True), dict(limits={}),
+                       dict(quota=dict(requests=0, windowSeconds=1))):
+            with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
+                ontopia.initial(site, dict(self.policy, liveCatalogues=[first, dict(second, **change)]))
+
+    def test_no_site_literal_in_catalogue_code(self):
+        from tools.site_profile import catalogues
+        source = Path(catalogues.__file__).read_text("utf-8")
+        self.assertNotRegex(source, r"(?i)https?://[a-z0-9]|\b[a-z0-9-]+\.(?:it|org|com|net|eu)\b")
+
     def test_calculator_reads_the_build_identity(self):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as jar:

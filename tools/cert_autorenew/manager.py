@@ -282,7 +282,7 @@ def main(argv=None):
             raise ValueError("Prima emissione gestita dal custode")
     if args.action == "stato":
         print(expiry.read(root/"scadenze.json").decode())
-        return expiry.summary(root/"scadenze.json", time.time())
+        return expiry.summary(root/"scadenze.json", time.time(), table["rows"])
     import fcntl
     root.mkdir(mode=0o700, exist_ok=True)
     if root.resolve() != root or root.stat().st_uid or root.stat().st_mode & 0o077:
