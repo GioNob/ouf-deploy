@@ -184,6 +184,9 @@ def update_set(addresses):
 def install_rules(config, addresses):
     batch = rules(config, addresses, bool(owned_table()))
     run("nft", "-f", "-", data=batch)
+    # nft prints rules its own way (dnat becomes 0x20). Remember its text, never predict it.
+    record = dict(source=rules(config, {}, False), listed=owned_table())
+    (HOME / "table.json").write_text(json.dumps(record), encoding="utf-8")
 
 
 def refresh(config):
@@ -360,11 +363,6 @@ def apply(config):
     return refresh(config)
 
 
-def policy(text):
-    return [line.strip() for line in text.splitlines()
-            if line.strip().endswith((" accept", " drop")) or line.strip() in ("accept", "drop")]
-
-
 def verify(config):
     if not inspect_owned(config):
         raise RuntimeError("container stopped")
@@ -373,10 +371,10 @@ def verify(config):
     if config["control"] == "site":
         run(SITE, "check", data=json.dumps(plan(config)))
     else:
+        path = HOME / "table.json"
+        record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         text = owned_table()
-        if (policy(text) != policy(rules(config, {}, False)) or "flags timeout" not in text
-                or text.count("hook input") != 1 or text.count("hook forward") != 1
-                or text.count("policy accept;") != 2 or text.count("chain ") != 2):
+        if not text or record != dict(source=rules(config, {}, False), listed=text):
             raise RuntimeError("incomplete fence")
     result = plan(config)
     if config["control"] == "local":
@@ -420,7 +418,7 @@ def remove():
         path.unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
     if HOME.exists():
-        for name in ("hosts", "catalogs.json", "config.json", DNS.name, "fence.py"):
+        for name in ("hosts", "table.json", "catalogs.json", "config.json", DNS.name, "fence.py"):
             (HOME / name).unlink(missing_ok=True)
         HOME.rmdir()
     return {"removed": True}

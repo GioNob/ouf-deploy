@@ -15,6 +15,12 @@ fi
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 cd /src
+# Nested cgroup v2: memory limits need the shell outside the root group, as in docker:dind.
+if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
+    mkdir -p /sys/fs/cgroup/init
+    for task in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$task" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done
+    sed -e 's/ / +/g' -e 's/^/+/' /sys/fs/cgroup/cgroup.controllers >/sys/fs/cgroup/cgroup.subtree_control
+fi
 mkdir -p /etc/ouf-catalog-egress/tls /var/lib/ouf-catalog-egress /etc/systemd/system /run/fixture/bin
 # PID 1 is bash. Run the exact oneshot command manually.
 printf '#!/bin/sh\nexit 0\n' >/run/fixture/bin/systemctl

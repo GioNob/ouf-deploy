@@ -246,14 +246,23 @@ class Fence(unittest.TestCase):
                     self.assertEqual(f.active_sources(sources),
                                      {"public": False, "extra": bool(remaining)})
 
-    def test_readback_rejects_unscoped_verdict(self):
-        text = f.rules(self.config, {}, False)
-        with patch.object(f, "inspect_owned", return_value=True), patch.object(f, "run"), \
-                patch.object(f, "owned_table", return_value=text.replace(
-                    "chain outbound {", "chain outbound {\naccept")), \
-                patch.object(f, "active_sources", return_value={}):
-            with self.assertRaises(RuntimeError):
+    def test_readback_compares_with_the_kernel_text_recorded_at_install(self):
+        printed = "table as nft prints it, ct status 0x20 drop"  # never equal to our source
+        with tempfile.TemporaryDirectory() as temp, patch.object(f, "HOME", Path(temp)), \
+                patch.object(f, "inspect_owned", return_value=True), patch.object(f, "run"), \
+                patch.object(f, "active_sources", return_value={}), \
+                patch.object(f, "owned_table", return_value=printed) as table:
+            with self.assertRaises(RuntimeError):  # never installed by us
                 f.verify(self.config)
+            f.install_rules(self.config, {})
+            f.verify(self.config)
+            for text in (printed + "\naccept", ""):
+                table.return_value = text
+                with self.assertRaises(RuntimeError):
+                    f.verify(self.config)
+            table.return_value = printed
+            with self.assertRaises(RuntimeError):
+                f.verify(dict(self.config, uplink="other0"))
 
     def test_duplicate_keys_do_not_survive_import(self):
         with tempfile.TemporaryDirectory() as temp:
