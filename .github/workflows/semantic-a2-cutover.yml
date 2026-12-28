@@ -7,10 +7,6 @@ on:
         type: choice
         options: [a2, next]
         default: a2
-      worker_proof:
-        description: "Attendere la prova chatbot dopo il cutover forward"
-        type: boolean
-        default: false
       direction:
         type: choice
         options: [forward, return, compensate, retry-probe]
@@ -36,7 +32,6 @@ env:
   RELEASE: ${{ inputs.release }}
   DIRECTION: ${{ inputs.direction }}
   QUEUE: ${{ inputs.queue }}
-  WORKER_PROOF: ${{ inputs.worker_proof }}
   FAILURE_RUN: ${{ inputs.failure_run }}
   FAILURE_CLAIM_SHA256: ${{ inputs.failure_claim_sha256 }}
 
@@ -61,7 +56,7 @@ jobs:
           failure_run = e.get("FAILURE_RUN", "")
           claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
           if scope["direction"] in ("compensate", "retry-probe"):
-              if (scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
+              if (scope["queue"] != "empty"
                       or not re.fullmatch("[1-9][0-9]{0,19}", failure_run) or failure_run == scope["run"]
                       or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
                   raise SystemExit("Mandato di recupero non valido")
@@ -119,8 +114,6 @@ jobs:
           next_phase = {"plan": "apply", "apply": "migrate" if migration else "sign", "migrate": "sign"}.get(req["phase"])
           if req["direction"] in ("compensate", "retry-probe") and req["phase"] == "apply":
               next_phase = None
-          if req["phase"] == "sign" and req["direction"] == "forward" and e["WORKER_PROOF"] == "true":
-              next_phase = "proof"
           review = runpy.run_path(".github/scripts/semantic_review.py")
           context = json.loads(e.get("PLAN_REVIEW") or "{}")
           with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
@@ -214,30 +207,6 @@ jobs:
       DIGEST: ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
     outputs:
       digest: ${{ steps.call.outputs.digest }}
-    steps:
-      - *client
-      - *invoke
-
-  review_proof:
-    if: ${{ !cancelled() && needs.sign.result == 'success' && inputs.worker_proof && inputs.direction == 'forward' }}
-    name: review proof ${{ needs.sign.outputs.digest }}
-    needs: sign
-    runs-on: ubuntu-latest
-    permissions: {}
-    environment: ouf-vps-privileged
-    steps:
-      - run: echo "Review recorded"
-
-  proof:
-    if: ${{ !cancelled() && needs.review_proof.result == 'success' && needs.sign.result == 'success' && inputs.worker_proof && inputs.direction == 'forward' }}
-    name: proof ${{ needs.sign.outputs.digest }}
-    needs: [sign, review_proof]
-    runs-on: *vps
-    permissions: {contents: read, actions: read, deployments: read}
-    timeout-minutes: 75
-    env:
-      PHASE: proof
-      DIGEST: ${{ needs.sign.outputs.digest }}
     steps:
       - *client
       - *invoke

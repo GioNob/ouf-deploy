@@ -1,4 +1,5 @@
 """R3 leaf renewal. Only the installed A2 books can change R3 lifecycle."""
+from functools import lru_cache
 import errno
 import json
 import os
@@ -29,7 +30,7 @@ MANAGED = WORK / "managed.json"
 ACTIVE = STATE / "active.json"
 STATUS = STATE / "status.json"
 HOSTS = ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2")
-TIMER = "ouf-r3-cert-renewal.timer"
+TIMER = "ouf-certificati.timer"
 
 
 def atomic_bytes(path, raw, uid=0):
@@ -70,19 +71,28 @@ def expiry(raw):
     return min(certs.dates(cert)[1] for cert, _ in pairs(raw))
 
 
+@lru_cache(maxsize=1)
+def timing():
+    if not os.environ.get("CREDENTIALS_DIRECTORY"):
+        return 90, 30, False, None
+    data = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
+    need(7 <= data["advance"] < data["days"] <= 90, "R3_RENEWAL_INTERVAL")
+    return data["days"], data["advance"], data["force"], data["attempt"]
+
+
 def prepare(scope, old, now):
     private_dir(CONFIG)
     need(tls.digest(tls.read_file(CA)) == scope["pins"]["ca"], "R3_CA_DRIFT")
     info = ISSUER.lstat()
     need(info.st_uid == info.st_gid == 0 and info.st_mode == 0o100600 and info.st_nlink == 1,
          "R3_ISSUER_CUSTODY")
-    need(certs.dates(CA.read_bytes())[1] > now + timedelta(days=90), "R3_CA_ROLLOVER_REQUIRED")
+    need(certs.dates(CA.read_bytes())[1] > now + timedelta(days=timing()[0]), "R3_CA_ROLLOVER_REQUIRED")
     window = Path(tempfile.mkdtemp(prefix="rotation-", dir=WORK))
     issued = []
     for host in HOSTS:
         directory = window / host
         directory.mkdir(mode=0o700)
-        profile = SimpleNamespace(HOST=host, P256=True, LEAF_DAYS=90,
+        profile = SimpleNamespace(HOST=host, P256=True, LEAF_DAYS=timing()[0],
                                   TARGETS={"ca.pem": (CA,), "issuer.key": (ISSUER,)})
         certs.prepare_pair(directory, False, profile=profile)
         issued.append(tuple((directory / name).read_bytes() for name in ("server.pem", "server.key")))
@@ -288,6 +298,8 @@ def notify(status, *, observed=None, **data):
         data["leafDates"] = [certs.dates(cert)[1].isoformat() for cert, _ in pairs(observed)]
     result = dict(schema="ouf.r3.cert-renewal.status.v1", status=status,
                   completedAt=utc_now().isoformat(), **data)
+    if timing()[3]:
+        result["attempt"] = timing()[3]
     renewal.remember_renewal(STATUS, result)
     atomic_json(STATUS, result, 0o644)
     journal("result", **result)
@@ -391,8 +403,8 @@ def tick(cfg, now):
         need(hashes(raw) == read_json(ACTIVE), "R3_TLS_DRIFT")
         leaf_end, ca_end = expiry(raw), certs.dates(tls.read_file(CA))[1]
         need(all(certs.dates(cert)[0] <= now for cert, _ in pairs(raw)), "R3_CLOCK_REGRESSED")
-        due, _ = renewal.due((None, leaf_end, ca_end), now, 30, 0)
-        if not due:
+        due, _ = renewal.due((None, leaf_end, ca_end), now, timing()[1], 0)
+        if not due and not timing()[2]:
             validate(raw, scope["pins"])
             owner.verify(hashes(raw), application=False)
             notify("OK", observed=raw, sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
@@ -457,6 +469,7 @@ def main():
     installation = os.open(ROOT.parent, os.O_DIRECTORY)
     fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
     from pipeline import complete_policy, prepare_entry_environment
+    timing()  # Read the systemd credential before A2 clears the environment.
     prepare_entry_environment()
     with (ROOT / "lock").open("rb") as lock:
         if len(sys.argv) == 1 or sys.argv[1] in ("prepare", "attach"):

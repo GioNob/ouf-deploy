@@ -97,6 +97,13 @@ def update_result(result, status, detail, observation=None):
 
 def run_cycle(ctx, result, profile, pending, last_result, check):
     profile_hash = site.configure(profile)
+    timing = {}
+    if os.environ.get("CREDENTIALS_DIRECTORY"):
+        timing = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
+        need(7 <= timing["advance"] < timing["days"] <= 90 and timing["days"] < site.CA_THRESHOLD,
+             "INVALID_RENEWAL_INTERVAL")
+        result["attempt"] = timing["attempt"]
+        site.LEAF_THRESHOLD, site.LEAF_DAYS = timing["advance"], timing["days"]
     transaction = read_json(pending)
     if transaction is not None:
         need(not check, "RETURN_PENDING")
@@ -123,6 +130,8 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     observation = served()
     result["observedBefore"] = metadata(*observation)
     rotate, renew_ca = due(observation, utc_now(), site.LEAF_THRESHOLD, site.CA_THRESHOLD)
+    renew_ca = renew_ca or timing.get("renewCA", False)
+    rotate = rotate or renew_ca or timing.get("force", False)
     if check or rotate:
         state = preflight(ctx, observation)
     if check or not rotate:

@@ -1,0 +1,26 @@
+{
+  "runs": {
+    "gateway": ["ouf-api-gateway", "4ab925b45149949647c336aeec89c04b8d0605c4", 52275571521, "gateway-authority-image"],
+    "udp": ["ouf-udp-object-resolution", "7e84d41884d6d7e966b680981a829140a77f3b06", 52258551000, "udp-governed-image"],
+    "ingestion": ["ouf-ingestion-runtime", "2c10c1fe40a18a6f44e604685f2cc7421f254e92", 52275568290, "ingestion-governed-image"],
+    "mcp": ["ouf-mcp-server", "638104d02459dcec4fb15cf0e1c585ff5482f10d", 52295406061, "acquisition-mcp-image", "mcp-release-evidence"],
+    "onboarding": ["ouf-source-onboarding", "64a3c5f0a2aed0ab979f69682a1297efd2f23814", 52298955408, "source-onboarding-governed-image"],
+    "semantic": ["ouf-semantic-registry", "48753d10c6d49b755d41191fa6db5199ff53f6fc", 52261761560, "semantic-registry-governed-image"]
+  },
+  "sha256": {
+    "gateway": null, "m8": "5dcb19328f54c7bd3075f1ea6aa2d6edb63bd7b9f366c3334a48b779ac8e1bdf", "udp": "dc5b8ecc263f18b04881e2f5e2a549dd01fee964854e255bbdd8a9ad36bf2575", "ingestion": "03569f528fc690906aa2ac1b64a068bbd6dc3deff253fc44a3bfb090247c7685", "mcp": "e6cd28590b2ead23aeeb69fa678f754770e2e082ea4411f30de6ba2f24f571cd",
+    "evidence": "997415c161c8a7d28bd66b20ab1b26d52d7f62a5703496e27c5f899f7e5b34a5", "onboarding": "1b93f3f0910d3a90aa4886185754b3de300c500a1abee5b4326fc9146087ed79", "semantic": "63fba57dc14e8ef1c2461419cdbdb30829f08767e7bcd5d51ea79e21d23f786e", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+  },
+  "images": {
+    "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
+    "keycloak": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c"
+  },
+  "seaweed": "releases/seaweedfs-452-generation33-candidate-lock-20261104.json",
+  "ontopia": ["italia/daf-ontologie-vocabolari-controllati", "696a5b505bb03ae7518e5586350ba0f5713359a8"],
+  "gatewayOptions": [
+    "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+    "--include-row-model", "--include-row-model-v2", "--open-data", "--publishedData",
+    "--codelist-doubts", "--csv-local-key", "--include-row-model-exchange", "--lot-bulk",
+    "--codelist-v2", "--column-meaning", "--csv-meaning-review", "--csv-reader-proofs", "--codelist-v3"
+  ]
+}

@@ -1380,14 +1380,9 @@ class Cutover:
             sent = recovering and (log.path / "signal.claim").exists()
             if sent:
                 need(read(log.path / "signal.claim") == generation, "SIGNAL_GENERATION_DRIFT")
-                time_floor = read(log.path / "proof-since")
             else:
                 recheck_dns()
                 permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))
-                # PostgreSQL on the local Engine shares the host realtime clock.
-                time_floor = time.time_ns() // 1000
-                if self.next_release or netns.dispatch_lock_options():
-                    save(log.path / "proof-since", time_floor, replace=True)
                 # JAR hashing and the TLS probe can outlast the kernel tick.
                 # Run them immediately before taking the ingress lock.
                 if "semanticGeneration" in plan:
@@ -1436,8 +1431,7 @@ class Cutover:
                 cleanup_log.effect(cleanup_name, fenced_stop_claim(log.path, cleanup, cleanup_name), lambda: stop(
                     cleanup_books, seq, cleanup, lambda i, p: save(log.path / f"{cleanup_name}-retry-{i}", p)))
                 self.closed(sup)
-        return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off",
-                "proofSince": time_floor, **dns}
+        return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off", **dns}
 
     @staticmethod
     def check_verified(sup, profile, cid, seq):
@@ -1652,26 +1646,10 @@ class Cutover:
         plan = self.record("plan")
         need(plan["intent"] == intent(self.req) and plan["profileSha256"] == digest(self.cfg)
              and self.record("plan.review")["request"]["digest"] == intent(self.req), "PARENT_MANDATE_DRIFT")
-        if self.window_guard is not None and phase != "proof":
+        if self.window_guard is not None:
             self.window = plan.get("r3Window")
             if phase != "migrate":
                 self.check_window()
-        if phase == "proof":
-            result = self.record("result")
-            need(self.forward and result["worker"] == "on" and self.req["digest"] == digest(result)
-                 and self.owner("forward-stage") == self.req["run"] and not (self.root / "return").exists(),
-                 "WORKER_PROOF_SCOPE")
-            need("proof" in self.cfg["queue"], "WORKER_PROOF_PROFILE_REQUIRED")
-            accept()
-            queue = self.queue
-            if "semanticGeneration" in plan:
-                queue = database.generation_queue(self.cfg, plan["semanticGeneration"])
-            if "semanticGeneration" in plan and "d213Gateway" in self.cfg:
-                from module_operation import installed_worker
-                installed_worker(self.root, self.cfg)
-            proof = queue.worker(result["proofSince"])
-            save(self.path / "worker-proof", proof)
-            return {"digest": digest(proof), "proof": proof["state"]}
         if phase == "apply":
             if self.next_release and self.forward:
                 self.bind_return(plan["head"] + 2)
@@ -2751,7 +2729,7 @@ def retry_probe(self, review, accept):
     direction = plan["direction"]
     result = {"ingress": "VERIFIED", "readiness": "UP", "probe": SUCCESS["probe"],
               "worker": "on" if direction == "forward" or self.next_release else "off",
-              "proofSince": plan["proofSince"], "probeRetry": receipt,
+              "probeRetry": receipt,
               **self.dns_after_start(read(origin / "plan"), stage["cid"], stage["profile"])}
     save(origin / "result", result)
     close = self.close_forward if direction == "forward" else self.close_return
@@ -2880,7 +2858,7 @@ def probe_retry_plan(self, origin):
     return {"intent": intent(self.req), "r3Window": self.window, "profileSha256": digest(self.cfg),
             "authority": self.authority(), "head": head, "origin": origin.name, "parentStage": active,
             "direction": direction, "transactionOwner": self.pointer(direction), "checkpoint": checkpoint,
-            "stopReconciliation": reconciliation, "effect": effect, "proofSince": read(origin / "proof-since"),
+            "stopReconciliation": reconciliation, "effect": effect,
             "observedProbe": digest(result) if result is not None else None,
             "bookSha256": self.cfg["runbooks"][f"probe-{head}"]["sha256"]}, result
 

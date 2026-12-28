@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from test_site_access import synthetic, script
 from tools.module_release.contract import digest
@@ -55,6 +57,20 @@ class Delivery(unittest.TestCase):
                 ontopia.snapshot(self.root, self.policy)
             path.write_bytes(original)
 
+    def test_calculator_reads_the_build_identity(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as jar:
+            jar.writestr("BOOT-INF/classes/application.yml", "a: b")
+            jar.writestr("BOOT-INF/lib/x.jar", b"x")
+            jar.writestr("META-INF/build-info.properties", b"build.version=1")
+
+        def run(cmd, cwd, **_):
+            self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
+            return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
+        with patch.object(ontopia.shutil, "which", side_effect=lambda name: "/"+name), \
+                patch.object(ontopia.subprocess, "run", side_effect=run):
+            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"]), "1"*64)
+
     def test_stage_replay(self):
         root = self.root / "next"
         root.mkdir()
@@ -66,6 +82,10 @@ class Delivery(unittest.TestCase):
             ontopia.stage(self.mirror, root, self.policy)
         with self.assertRaises(ValueError):
             ontopia.same_output(self.mirror, target)
+
+    def test_selfcheck_java_properties(self):
+        key = "ouf.semantic.discovery.selfcheck.intent"
+        self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
 
     def test_generation(self):
         self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", hashlib.sha256(
@@ -82,7 +102,7 @@ class Delivery(unittest.TestCase):
             ontopia.initial(site, self.policy)
         del site["access"]["catalogHash"], site["semanticR3"]["semanticFrameSha256"]
         self.enterContext(patch.object(ontopia, "snapshot", return_value=self.mirror))
-        self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
+        calculate = self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
         original = d213.application
 
         def application(site, module, row, staging, binds, ctx=None):
@@ -99,11 +119,14 @@ class Delivery(unittest.TestCase):
         for i, service in enumerate((None, "pg", "pg")):
             out = self.root / str(i)
             out.mkdir()
-            batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service)
+            batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service,
+                               baseline=batches[0]["ontopia"] if i else None)
             properties = (out / "semantic.properties").read_text()
             self.assertIn("server.ssl.bundle=ingresso\n", properties)
             self.assertIn("ouf.authorization.registry-token-file=/tokens/semantic/policy\n", properties)
             self.assertNotIn("/private/policy", properties)
+            for key, value in dict(self.policy["search"], tenant=site["tenant"]).items():
+                self.assertIn(f"ouf.semantic.discovery.selfcheck.{key}={value}\n", properties)
             self.assertEqual("1"*64, batch["modules"]["semantic"]["semanticFrameSha256"])
             self.assertEqual(H(load(out/"catalogo.json")), load(out/"rilascio.json")["catalogHash"])
             raw = (out/"semantic.properties").read_text()
@@ -111,6 +134,11 @@ class Delivery(unittest.TestCase):
                          "ontopia-publication.policy-ref=D-180", "codelist-v3-enabled=true"):
                 self.assertIn(item, raw)
             batches.append(batch)
+        calculate.assert_called_once()
+        changed = dict(batches[0]["ontopia"], jarSha256="0"*64)
+        (self.root/"changed").mkdir()
+        with self.assertRaisesRegex(ValueError, "D-144"):
+            d213.build(site, self.root, self.root/"changed", sources, ontopia_policy=self.policy, baseline=changed)
         self.assertEqual(batches[1], batches[2])
         self.assertEqual(batches[0]["modules"]["semantic"], batches[1]["modules"]["semantic"])
         env = {e["name"]: e["value"] for e in batches[1]["modules"]["mcp"]["install"]["env"]}

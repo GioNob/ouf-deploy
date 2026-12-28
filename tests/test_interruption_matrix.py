@@ -704,12 +704,14 @@ def wait_scenario(trace):
 def gateway_wait_scenario(trace):
     with fixture(gateway.Phases) as f:
         f.cfg["d213Gateway"] = {"sha256": "a"*64}
-        req = gateway.REQ
+        req = dict(gateway.REQ, opening="chatbot")
+        req["digest"] = mandate.intent(req)
         review = authorize(req, f.cfg, f.root, 0)
-        f.package.side_effect = TimeoutError()
+        f.package.side_effect = mandate.Held("MCP_WORKER_PROOF_PENDING")
         def run():
             result = gateway.operation.GatewayRelease(f.cfg, f.root, req).execute(review, gateway.SECRET)
             assert result["status"] == "RETRY" and not f.admin.writes
+            assert store.read(f.root / req["run"] / "approvals") == []
             assert authorize(req, f.cfg, f.root, 0) == review
             with f.assertRaises(mandate.Held):
                 mandate.gateway_retry(f.root / req["run"], dict(req, digest="c"*64), review, 0)

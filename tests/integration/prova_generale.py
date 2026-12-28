@@ -1,15 +1,17 @@
 """D-213 rehearsal on a dedicated, offline Linux Docker Engine (never Desktop's shared daemon)."""
 import argparse
 import base64
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import io
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import ssl
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,17 +21,30 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
-from tools.module_release import bootstrap, contract, generation, instance, install_operation
+from tools.module_release import bootstrap, contract, generation, instance, install_operation, supervised_gate
 from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia, renew
 from tools.analysis_mandate_deploy import fresh
 import seaweed_generation as sea
 import site_access
+import prova_postgres
 
 SOCKET = "/var/run/docker.sock"
 WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
 MODULES = d213.MODULES
-STEPS = "raccogli prepara distinta accendi permessi controlla spegni".split()
+STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso spegni".split()
+
+
+@contextmanager
+def phase(number):
+    """Tempo trascorso escluso il backoff esplicito, anche sui tentativi interrotti."""
+    started = time.monotonic_ns()
+    waits = [0]
+    try:
+        yield waits
+    finally:
+        elapsed = time.monotonic_ns() - started
+        print("Misura", number, (elapsed-waits[0])//1_000_000, waits[0]//1_000_000, flush=True)
 
 def gateway_defaults(names):
     refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
@@ -39,6 +54,8 @@ def gateway_defaults(names):
                 ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
     values = {"gateway."+name:value for name,value in refs.items()}
     values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
+                   "services.bindings.ouf-source-api-adapter":"non-configurato.invalid",
+                   "services.ports.ouf-source-api-adapter":8443,
                    "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
                    "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
     for name in names:
@@ -89,6 +106,24 @@ def lab_root(name):
     return Path("/var/lib") / ("ouf-lab-" + name)
 
 
+def code_root(root):
+    return Path("/opt")/(root.name+"-code")
+
+
+def install_code(target, source=REPO):
+    """The issuer runs without privileges: a checkout under a private home is out of its reach."""
+    if target.exists():
+        return
+    work = target.with_name(target.name+".new")
+    if work.exists():
+        shutil.rmtree(work)
+    shutil.copytree(source, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    for path in (work, *work.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+    os.replace(work, target)
+
+
 def put(path, data, gid=0, mode=None):
     if path.exists():
         require(not path.is_symlink() and path.read_bytes() == data, "Materiale cambiato " + path.name)
@@ -119,13 +154,19 @@ def copy_pin(source, dest, pin):
         target.rename(dest)
 
 
-def run(*args, data=None, timeout=180, env=None):
-    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env)
+def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
+    proof = len(args) > 2 and args[2] == HERE/"test_postgres_generation.py"
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if proof:
+            raise ValueError("Prova PostgreSQL " + type(exc).__name__) from None
+        raise
     if result.returncode:
-        if Path(args[0]).name in ("git","openssl","keytool","mount"):
+        if proof:
+            raise prova_postgres.failure(result.stderr)
+        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
             raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
-        if len(args)>2 and args[2] == HERE/"test_postgres_generation.py" and b"AssertionError" in result.stderr:
-            raise ValueError("Prova PostgreSQL, asserzione fallita")
         print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
         raise TimeoutError
     return result.stdout.decode().strip()
@@ -135,10 +176,20 @@ def docker(*args, **kw):
     return run("/usr/bin/docker", "--host", "unix://" + SOCKET, *args, **kw)
 
 
+def weed_image():
+    lock = load(REPO/"releases/seaweedfs-452-generation33-candidate-lock-20261104.json")
+    # Docker classic, OCI and the historical daemon can show different IDs for this archive.
+    images = set(docker("image", "ls", "-aq", "--no-trunc").splitlines())
+    for ident in (WEED, lock["image"]["configDigest"], lock["image"]["manifestDigest"]):
+        if ident in images:
+            return ident
+    raise ValueError("SeaweedFS ID")
+
+
 def expect(result, status):
     if result["status"] == "RETRY" or (result["status"] == "HELD" and
             generation.transient(contract.Held(result.get("reason", "")))):
-        raise TimeoutError
+        raise TimeoutError(str(result.get("reason", "")))
     require(result["status"] == status, str(result.get("reason", result["status"])))
     return result
 
@@ -220,10 +271,22 @@ def key(path, gid=0, binary=False):
     return path.read_bytes()
 
 
+def certificate_inputs(site, pg_uid):
+    from tools.cert_autorenew.identity import pin
+    a = site["access"]
+    roles = (*MODULES, "authorization", "gateway", "m8")
+    a["pins"] = {role: pin(f"spiffe://{a['installationId']}/ouf/{role}") for role in roles}
+    specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
+                                 for role in (*roles, "iam", "public", "postgres")}
+    specs["postgres"]["uid"] = pg_uid
+    for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):
+        specs[role].update(uid=uid, certificate=f"{site['root']}/{role}/{role}.pem")
+
+
 def certificates(root, site, pg_uid):
     base = root/"new"
     pki = root/"pki"
-    roles = (*access.CSV, "semantic", "gateway", "m8", "mcp", "postgres")
+    certificate_inputs(site, pg_uid)
     if not pki.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/"pki"
@@ -232,35 +295,14 @@ def certificates(root, site, pg_uid):
             run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
                 "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
                 "-keyout", work/"ca.key", "-out", ca)
-            names = {role: renew.names(site, role) for role in roles}
-            names.update(iam=[site["iamHost"]], public=[site["domain"]])
-            for role, hosts in names.items():
-                priv = work/(role+".key")
-                run("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048", "-keyout", priv,
-                    "-subj", "/CN="+hosts[0], "-out", work/"req")
-                (work/"ext").write_text("basicConstraints=critical,CA:FALSE\nsubjectAltName="+
-                                        ",".join("DNS:"+h for h in hosts)+"\n")
-                run("openssl", "x509", "-req", "-in", work/"req", "-CA", ca, "-CAkey", work/"ca.key",
-                    "-CAcreateserial", "-days", str(renew.initial_days(site["access"])), "-extfile", work/"ext",
-                    "-out", work/(role+".pem"))
             run("keytool", "-importcert", "-noprompt", "-alias", "lab", "-file", ca, "-storepass", "changeit",
                 "-storetype", "PKCS12", "-keystore", work/"truststore")
             work.rename(pki)
-    certs = {}
-    for role in (*roles, "iam", "public"):
-        path = pki/(role+".pem")
-        pin = d213.sha(ssl.PEM_cert_to_DER_cert(path.read_text()))
-        certs[role] = dict(certificate=str(path), chain=str(pki/"ca.pem"), sha256=pin,
-                           renewalUnit=root.name+"-"+role+".service")
-    site["access"].update(certificates=certs, pins={k: certs[k]["sha256"] for k in roles[:-1]})
-    for name in d213.PUBLIC:
-        data = (pki/("postgres.pem" if name == "postgres.crt" else name)).read_bytes()
+    for name in ("ca.pem", "truststore"):
+        data = (pki/name).read_bytes()
         put(base/name, data, mode=0o444)
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
-    put(base/"postgres.key", (pki/"postgres.key").read_bytes(), pg_uid)
-    os.chown(base/"postgres.key", pg_uid, pg_uid)
-    (base/"postgres.key").chmod(0o600)
     key(base/"fingerprint", binary=True)
     (base/"clients").mkdir(exist_ok=True)
     for role in site["access"]["clients"]:
@@ -317,7 +359,10 @@ def prepare(root, cfg, label):
     require(subnet.is_private and subnet.prefixlen == 24, "Rete privata /24")
     ip = lambda i: str(subnet[i])
     pg = cfg["postgres"]
-    for image in (pg, WEED, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
+    weed = cfg.get("weed", WEED)
+    if "weed" in cfg:
+        require(weed == weed_image(), "SeaweedFS")
+    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
         require(contract.matches(contract.IMAGE, image) and
                 docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
     proof = schema_proof(root, cfg)
@@ -351,8 +396,8 @@ def prepare(root, cfg, label):
                 iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=prefix, subnet=str(subnet), volume=prefix+"-data",
                               memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
-    before = sea.fixture(old, "previous", ip(60), WEED, {}, {})
-    storage = sea.fixture(base, prefix, ip(61), WEED, {}, sea.inventory(before))
+    before = sea.fixture(old, "previous", ip(60), weed, {}, {})
+    storage = sea.fixture(base, prefix, ip(61), weed, {}, sea.inventory(before))
     storage["previous"]["paths"] = [str(old)]
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
     renewal = storage["renewal"]
@@ -391,7 +436,7 @@ def prepare(root, cfg, label):
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
     clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
-    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True)
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
     data["switches"] = dict.fromkeys(data["switches"], True)
     if not (root/"date").exists():
         save(root/"date", datetime.now(timezone.utc).isoformat())
@@ -403,9 +448,9 @@ def prepare(root, cfg, label):
         m8Host="batch."+prefix+".test", statePort=8444, timeoutSeconds=3, installationId=prefix,
         eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice="data",
-        operatorRole="operator", owner="office", renewSeconds=45, warningDays=30, iamKind="keycloak-ouf",
+        operatorRole="operator", owner="office", renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
-        codeRoot=str(REPO), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+        codeRoot=code_root(root).as_posix(), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
     site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
                                 amministratore="admin-lab", lettore="lettore", scadenza="scadenza"))
     urls = access.origins(site)
@@ -440,24 +485,198 @@ def generate(root, cfg, phase, **extra):
         path = inbox/("sito-"+phase+".json")
         save(path, site)
     out = root/phase
-    cmd = [sys.executable, "-B", "-m", "tools.site_profile.d213", "--require-access", "--ontopia", root/"policy.json",
+    cmd = ["--require-access", "--ontopia", root/"policy.json",
            "--authorization-sources", *(cfg["sources"][k] for k in ("onboarding", "mcp", "gateway"))]
     if phase == "live":
         cmd.extend(["--semantic-service", "lab_semantic"])
-    result = subprocess.run([*cmd, path, out], cwd=REPO, stdout=subprocess.DEVNULL)
-    if result.returncode == 75:
+    baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
+    for line in said.getvalue().splitlines()[-3:]:
+        reason(line)
+    if result == 75:
         raise TimeoutError
-    require(result.returncode == 0, "Generazione "+phase)
+    require(result == 0, "Generazione "+phase)
     return out
+
+
+def install_tls(root, draft):
+    """Only for the disposable runner. Leave any unrelated installation untouched."""
+    files = load(draft/"d213.json")["access"]["files"]
+    def approved(name):
+        data = (draft/name).read_bytes()
+        require(d213.sha(data) == files[name], "File TLS diverso dalla distinta")
+        return data
+
+    put(root/"new/tls.json", approved("tls.json"))
+    put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
+    lib = Path("/usr/libexec/ouf")
+    lib.mkdir(exist_ok=True)
+    require(lib.resolve() == lib and not lib.stat().st_uid and not lib.stat().st_mode & 0o022, "Directory sonde")
+    for name in files:
+        if re.fullmatch("prova-tls-[a-z0-9-]+", name):
+            put(lib/name, approved(name), mode=0o700)
+    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service"):
+        require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
+                "Unità già installata")
+        data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
+        put(Path("/run/systemd/system")/name, data, mode=0o644)
+    run("systemctl", "daemon-reload")
+
+
+def transaction(root, role):
+    path = Path("/var/lib")/("ouf-"+root.name+"-tls")/"giornale.json"
+    return json.loads(path.read_bytes())["items"].get(role, {}) if path.exists() else {}
+
+
+def certificate_command(root, role, *options):
+    result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
+                            timeout=600, capture_output=True)
+    # The global expiry view includes R3 and policy observations absent from this lab.
+    # Only the named transaction and its freshly verified DER can attest success.
+    if result.returncode:
+        for line in result.stdout.decode("utf-8", "replace").splitlines()[-4:]:
+            reason(line)
+    require(result.returncode in (0, 75), "Comando certificati")
+    return transaction(root, role)
+
+
+def initial(root, role, directory):
+    from tools.cert_autorenew import identity, manager
+    row = load(root/"new/tls.json")["rows"][role]
+    leaf, keyfile = (Path(f["path"]) for f in row["files"])
+    require(leaf.parent == directory, "Destinazione TLS")
+    tx = transaction(root, role)
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        tx = certificate_command(root, role, "--iniziale")
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        raise TimeoutError("Prima emissione "+role)
+    require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
+
+
+def rotate(root):
+    from tools.cert_autorenew import adapters, identity, manager, runtime
+    table = load(root/"new/tls.json")
+    rows = {k:v for k,v in table["rows"].items() if v["adapter"] == "internal"}
+    progress = root/"rinnova.json"
+    log = json.loads(progress.read_bytes()) if progress.exists() else {}
+    for role, row in rows.items():
+        tx = transaction(root, role)
+        if tx.get("initial") and tx["phase"] != manager.DONE:
+            tx = certificate_command(root, role)
+        if tx.get("phase") != manager.DONE and role not in log:
+            raise TimeoutError
+        if role not in log:
+            require(tx["initial"] and tx["result"] == "RINNOVATO", "Verifica iniziale")
+    print("TLS iniziali verificati", flush=True)
+
+    def change(role, rollback=False):
+        name = "ritorno" if rollback else role
+        row = rows[role]
+        leaf = Path(row["certificate"])
+        if name not in log:
+            log[name] = dict(before=identity.fingerprint(leaf), done=False, seconds=0)
+            adapters.save(progress, log)
+        entry = log[name]
+        if entry["done"]:
+            return
+        tx = transaction(root, role)
+        def completed():
+            return (tx.get("phase") == manager.DONE and tx.get("old") == entry["before"]
+                    and tx["result"] == ("RITORNO" if rollback else "RINNOVATO"))
+        if not completed():
+            print("TLS avvio", name, flush=True)
+            with measure(table, role, entry):
+                tx = certificate_command(root, role)
+            adapters.save(progress, log)
+        if not completed():
+            raise TimeoutError
+        expected = tx["old" if rollback else "new"]
+        require(tx["new"] != tx["old"] and identity.fingerprint(leaf) == expected
+                and runtime.ready(table, role, 10) == expected, "Foglia TLS inattesa")
+        entry["done"] = True
+        adapters.save(progress, log)
+        print("TLS verificato", name, flush=True)
+
+    for role in rows:
+        change(role)
+    # Fail one actual invocation, only in this command's private mount namespace.
+    if not log.get("ritorno", {}).get("done"):
+        fail_once(root)
+        change("postgres", True)
+    require((root/"injected").is_dir(), "Guasto non esercitato")
+    print("TLS ritorno verificato", flush=True)
+
+
+def fail_once(root):
+    target = Path("/usr/libexec/ouf/prova-tls-onboarding")
+    wrapper, original = root/"fail-once", root/"real"/target.name
+    original.parent.mkdir(exist_ok=True)
+    put(original, target.read_bytes(), mode=0o700)
+    # First prove the successor was actually served. Suppress only that reply.
+    put(wrapper, f"""#!/bin/sh
+set -eu
+if [ "$1" = postgres ] && [ ! -d {root}/injected ]; then
+    {original} "$@" >/dev/null
+    mkdir {root}/injected
+    exit 75
+fi
+exec {original} "$@"
+""".encode(), mode=0o700)
+    run("mount", "--bind", wrapper, target)
+
+
+@contextmanager
+def measure(table, role, entry):
+    """Sample availability independently of the expected new fingerprint."""
+    from threading import Event, Thread
+    from tools.cert_autorenew.runtime import probe
+    service = "onboarding" if role == "authorization" else role
+    stop = Event()
+    def sample():
+        down = None
+        while not stop.is_set():
+            start = time.monotonic()
+            try:
+                probe(table, service)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                if down is None:
+                    down = start
+            else:
+                if down is not None:
+                    entry["seconds"] += start-down
+                    down = None
+            stop.wait(0.25)
+        if down is not None:
+            entry["seconds"] += time.monotonic()-down
+    watcher = Thread(target=sample)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join()
+        entry["seconds"] = round(entry["seconds"], 3)
 
 
 def databases(root, cfg):
     draft = root/"draft"
-    peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
-    planned = generate(root, cfg, "planned", instanceReceipt=peer)
-    receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
-                for name in MODULES}
-    return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
+    install_code(code_root(root))
+    install_tls(root, draft)
+    directory = root/"new/postgres-tls"
+    directory.mkdir(exist_ok=True)
+    uid = load(root/"new/tls.json")["rows"]["postgres"]["files"][0]["uid"]
+    os.chown(directory, 0, uid)
+    directory.chmod(0o750)
+    initial(root, "postgres", directory)
+    with phase(6):
+        peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
+    with phase(7):
+        planned = generate(root, cfg, "planned", instanceReceipt=peer)
+        receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
+                    for name in MODULES}
+        return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
 
 
 def mount(path, target):
@@ -482,13 +701,14 @@ def hostnames(root, site):
 
 
 def tls(root, directory, gid, *roles):
-    for name in ["ca.pem", *(role+ext for role in roles for ext in (".key",".pem"))]:
-        put(directory/name, (root/"pki"/name).read_bytes(), gid)
+    put(directory/"ca.pem", (root/"new/ca.pem").read_bytes(), gid)
+    for role in roles:
+        initial(root, role, directory)
 
 
 def start_iam(root, site, cfg, out, label):
     from prova_iam import realm, Lab
-    folder = root/"iam"
+    folder = root/"new/iam"
     folder.mkdir(exist_ok=True)
     base = root/"new/clients"
     doc = realm(site, out, lambda role:key(base/role).decode())
@@ -500,7 +720,7 @@ def start_iam(root, site, cfg, out, label):
     put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
     hostname = site["iamHost"]
     container(label, root.name+"-iam", ["--memory","1536m","--network",root.name,"--ip",addresses(site)[hostname],
-        "--network-alias",hostname,"--env-file",str(env),*mount(folder,"/lab"),
+        "--network-alias",hostname,"--group-add","1000","--env-file",str(env),*mount(folder,"/lab"),
         *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
         cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
         "--https-certificate-file=/lab/iam.pem","--https-certificate-key-file=/lab/iam.key","--http-enabled=false"])
@@ -549,7 +769,7 @@ def provision(root, site, cfg, out):
                 put(dest/name, (folder/name).read_bytes(), uid)
             for name in ("catalogo.json","rilascio.json"):
                 put(base/name, (out/name).read_bytes(), uid)
-            key(base/"csv-semantic", uid)
+            key(base/"csv-semantic", uid, binary=True)
             key(base/"semantic-proposal", uid)
             put(base/"client-semantic", (base/"clients/semantic").read_bytes(), uid)
     (base/"sql").mkdir(exist_ok=True)
@@ -576,22 +796,26 @@ def gateway(root, site, cfg, out, label):
     env = root/"gateway.env"
     put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
     routes = load(out/"gateway.json")["resources"]
-    for role, names in (("public",[site["domain"]]), ("gateway",[a["privateHost"],a["exchangeHost"]])):
+    for role, names in (("gateway",[a["privateHost"],a["exchangeHost"]]), ("public",[site["domain"]])):
         private = role == "gateway"
         rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"
                 and r["body"].get("host",site["domain"]) in names]
         require(rows, "Rotte "+role)
-        folder = root/role
+        folder = base/role
         folder.mkdir(exist_ok=True)
-        tls(root, folder, 0, "gateway")
-        cert = dict(id=role, snis=names, cert=(root/"pki"/(role+".pem")).read_text(),
-                    key=(root/"pki"/(role+".key")).read_text())
+        # APISIX runs unprivileged. Give just this container access to its own files.
+        os.chown(folder, 0, 636)
+        folder.chmod(0o750)
+        tls(root, folder, 636, role)
+        cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
+                    key=(folder/(role+".key")).read_text())
         if private:
             cert["client"] = dict(ca=(folder/"ca.pem").read_text(), depth=2)
+        upstream = "/lab" if private else "/upstream"
         snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
                    "proxy_ssl_name $upstream_host;\nproxy_ssl_server_name on;\n"
-                   "proxy_ssl_certificate /lab/gateway.pem;\nproxy_ssl_certificate_key /lab/gateway.key;\n"
-                   "lua_check_client_abort on;")
+                   f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
+                   "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
         config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
             ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                      listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
@@ -600,11 +824,12 @@ def gateway(root, site, cfg, out, label):
             nginx_config=dict(worker_processes=1, envs=list(keys),
                 http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
                 http_server_location_configuration_snippet=snippet))
-        put(folder/"config.yaml", yaml.safe_dump(config).encode())
-        put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode())
+        put(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
+        put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
         container(label, root.name+"-"+role, ["--network",root.name,"--memory","384m","--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
-            "--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
+            *([] if private else mount(base/"gateway","/upstream")),
+            "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec","cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"])
 
 
@@ -637,7 +862,7 @@ def semantic(root, site, out, label):
         instance.Docker(p).load(archive, facts)
     base = root/"new"
     env = generation.environment(p)
-    env["JDK_JAVA_OPTIONS"] = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+    env["JDK_JAVA_OPTIONS"] = access.java_truststore("/trust/cacerts")
     put(root/"semantic.env", "".join(k+"="+v+"\n" for k,v in env.items()).encode())
     mounts = dict(batch["ontopia"]["readOnly"])
     mounts.update({"ca.pem":"/home/ouf/.postgresql/root.crt","truststore":"/trust/cacerts"})
@@ -666,11 +891,14 @@ def install(root, out, name):
 
 
 def revoke(out, role):
+    user = "read_"+role
+    if role == "csv":
+        role = "onboarding"
     peer = load(out/"d213.json")["instanceReceipt"]
-    require(role in ("semantic", "onboarding") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
+    require(role in ("semantic", "onboarding", "udp", "ingestion") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
             "Destinazione lettore")
-    sql = f"""SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM read_{role}'
-        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='read_{role}') \\gexec
+    sql = f"""SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM {user}'
+        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') \\gexec
     """
     run(*instance.local(peer,peer["postgresCid"]), "-d","postgres",data=sql.encode())
 
@@ -684,9 +912,17 @@ def reader(root, out, role):
             "PG receipt")
     cid = peer["postgresCid"]
     require(instance.system_id(peer, cid) == peer["system"], "PG identity")
-    receipt = batch["receipts"][role]
+    target = "onboarding" if role == "csv" else role
+    receipt = batch["receipts"][target]
     db = receipt["database"]
-    if role == "semantic":
+    if role in ("udp", "ingestion", "csv"):
+        import prova_percorso as pilot
+        schema = "ouf_"+target
+        query = dict(udp=ontopia_check.UDP+pilot.GENERATION, ingestion=ontopia_check.INGESTION,
+                     csv=pilot.EXECUTION)[role]
+        tables = sorted(set(re.findall(schema+r"\.([a-z0-9_]+)", query)))
+        require(tables, "Tabelle osservatore")
+    elif role == "semantic":
         schema = "ouf_sem"
         tables = sorted(set(re.findall(r"ouf_sem\.([a-z0-9_]+)", ontopia_check.HEAD)))
     else:
@@ -694,7 +930,7 @@ def reader(root, out, role):
         tables = "bootstrap_latch superadmin_binding capability_descriptor_registry policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal".split()
     user = "read_"+role
     password = key(root/user).decode()
-    require(db == "new_"+role and role in ("semantic","onboarding"), "Banca osservatore")
+    require(db == "new_"+target and target in ("semantic","onboarding","udp","ingestion"), "Banca osservatore")
     sql = rf"""BEGIN;
     SELECT 'CREATE ROLE {user} LOGIN PASSWORD ''{password}''' WHERE NOT EXISTS
       (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
@@ -715,31 +951,37 @@ def reader(root, out, role):
         revoke(out,role)
 
 
-def permissions(root, site, out, initial=False, check=False):
+def permissions(root, site, out, initial=False, check=False, prepare_after=None):
     from prova_iam import Lab
     from tools.site_profile import authorization_step as step
     lab = Lab(root, site)
     plan = load(out/"authorization.json")
     require(ontopia.file_hash(out/"authorization.json") == load(out/"d213.json")["access"]["files"]["authorization.json"],
             "Piano Authorization")
-    for _ in range(2*plan["confirmations"]+9):
+
+    def snapshot():
         with reader(root, out, "onboarding"):
-            db = json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
-                                "-f",HERE/"site_authorization.sql"))
-        iam = lab.iam_state(plan)
-        active = None
-        if db["active"] and not iam["bootstrap"]:
-            active = lab.send(lab.public+step.API+"/policies/active",
-                              headers=lab.bearer(["authorization.policy.admin"])).json()
-        action = step.next_action(plan, db, iam, active)
-        op = action["action"]
-        print("Authorization", op, action.get("policyRef",""), flush=True)
-        if op == "ALIGNED" or initial and op in ("PROPOSE","HUMAN_THS"):
-            return
-        if check:
-            raise TimeoutError
-        lab.execute(action, plan)
-    raise TimeoutError
+            return json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
+                                  "-f",HERE/"site_authorization.sql"))
+
+    def request(action):
+        return step.administrative(action, lab.public, lab.bearer, lab.send)
+
+    with step.wait_budget(root/"authorization.wait"):
+        for _ in range(2*plan["confirmations"]+9):
+            action = step.advance(plan, snapshot, lab.iam_state(plan), request,
+                                  check=check or initial, prepare_after=prepare_after)
+            op = action["action"]
+            print("Authorization", op, flush=True)
+            if op == "ALIGNED" or initial and op in ("PREPARE", "HUMAN_THS", "CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
+                return
+            if check:
+                raise TimeoutError
+            if op in ("CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
+                print(json.dumps(action), flush=True)
+                raise TimeoutError
+            lab.execute(action, plan)
+        raise TimeoutError
 
 
 def live(root, cfg, out):
@@ -763,6 +1005,127 @@ def health(out, name):
             raise TimeoutError
 
 
+def command_difference(command, raw):
+    """First differing argv index (zero-based). Never decode or return child data."""
+    expected = supervised_gate.command_line(command)[:-1].split(b"\0")
+    actual = raw.removesuffix(b"\0").split(b"\0") if raw else []
+    i = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
+             min(len(expected), len(actual)))
+    before = expected[i] if i < len(expected) else b""
+    after = actual[i] if i < len(actual) else b""
+    delta = len(actual) - len(expected)
+    if not i and after.rsplit(b"/", 1)[-1] in (b"sh", b"ash", b"dash", b"bash"):
+        category = "SHELL"
+    elif delta > 0 and actual[i+delta:] == expected[i:]:
+        category = "EXTRA_OPTION" if after.startswith(b"-") else "EXTRA_ARGUMENT"
+        keys = [arg.partition(b"=")[0] for arg in actual[i:i+delta]]
+        if keys == [b"-Djavax.net.ssl.trustStore" + suffix for suffix in (b"", b"Type", b"Password")]:
+            return dict(argument=i, category=category, optionGroup="TRUSTSTORE")
+    elif delta < 0 and expected[i-delta:] == actual[i:]:
+        category = "MISSING_OPTION" if before.startswith(b"-") else "MISSING_ARGUMENT"
+    elif actual == expected:
+        category = "TERMINATOR"
+    elif before.startswith(b"-") or after.startswith(b"-"):
+        category = "OPTION"
+    elif not i or b"/" in before or b"/" in after:
+        category = "PATH"
+    else:
+        category = "ARGUMENT"
+    return dict(argument=i, category=category)
+
+
+def process_failure(doc, command, row):
+    """Second observation for diagnostics only. Never return procfs contents."""
+    if not doc["State"]["Running"] or doc["State"]["Pid"] <= 0:
+        return "STOPPED"
+    entry = doc["Config"]["Entrypoint"]
+    if not supervised_gate.is_supervised(entry):
+        return "PROCESS"
+    parent = Path("/proc", str(doc["State"]["Pid"]))
+    try:
+        state = supervised_gate.shell_state(parent, entry, command)
+        if state != "admitted":
+            return {None:"SUPERVISOR_COMMAND", "armed":"ARMED", "arming":"ARMING"}[state]
+        child = supervised_gate.application(parent, command)
+        if child is None:
+            children = (parent/"task"/parent.name/"children").read_text().split()
+            if not children:
+                return "NO_CHILD"
+            if len(children) != 1:
+                return "MULTIPLE_CHILDREN"
+            raw = (parent.parent/children[0]/"cmdline").read_bytes()
+            if raw == supervised_gate.command_line(command):
+                return "PROCESS_CHANGED"
+            row["processDifference"] = command_difference(command, raw)
+            launchers = ("java", "/opt/java/openjdk/bin/java")
+            if command[0] in launchers and any(raw == supervised_gate.command_line([exe, *command[1:]])
+                                               for exe in launchers if exe != command[0]):
+                return "JAVA_LAUNCHER_PATH"
+            return "CHILD_COMMAND"
+        exe = os.readlink(child/"exe")
+        if (exe if "/" in command[0] else Path(exe).name) != command[0]:
+            return "EXECUTABLE"
+        return "PROCESS_CHANGED"
+    except OSError:
+        return "PROCESS_UNAVAILABLE"
+
+
+CODE = re.compile(
+    r'"(status|DATABASE|IAM|catalog|selfcheck|selfcheckCause|AGENT_REQUESTS|CURRENT_RIGHTS|'
+    r'FILE_STORAGE|PREVIEW_PAGES|ROW_CHANNEL)"\s*:\s*"(UP|DOWN|UNKNOWN|OUT_OF_SERVICE|READY|'
+    r'WAITING|INVALID|PASSED|FAILED|VERIFIED|STARTUP|OFF|DISABLED|FAILING|CONFIG_INVALID|DATABASE|'
+    r'SNAPSHOT|FRAME|IDENTITY_CONFLICT|DATABASE_ERROR|EVIDENCE_INVALID|CONFIG_DRIFT|RETRY_WAIT|PENDING)"')
+COMPONENTS = {"db", "readinessState", "startup", "discoveryFrame", "ingestionReadiness", "acquisitionAuthorization"}
+INGESTION_FAILURES = {"INGESTION_IAM_UNAVAILABLE":"IAM", "ING_DB_READINESS_FAILED":"DATABASE",
+                      "ING_SCHEMA_COMPATIBILITY_FAILED":"SCHEMA"}
+
+
+def health_diagnostic(code, raw):
+    result = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return result
+    components = body.get("components", body) if isinstance(body, dict) else None
+    if isinstance(components, dict):
+        failed = {name for name, part in components.items() if name in COMPONENTS
+                  and isinstance(part, dict) and part.get("status") in ("DOWN", "OUT_OF_SERVICE", "UNKNOWN")}
+        if "ingestionReadiness" in failed:
+            details = components["ingestionReadiness"].get("details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if isinstance(reason, str) and reason in INGESTION_FAILURES:
+                failed.add(INGESTION_FAILURES[reason])
+        if failed:
+            result["notReady"] = sorted(failed)
+    return result
+
+
+def readiness(root, out):
+    """What each running module answers: process, HTTP status and fixed codes only."""
+    rows = []
+    for name in MODULES:
+        installed = root / ("live" if name == "mcp" else "created")
+        path = next((p for p in (installed/(name+".json"), out/(name+".json")) if p.exists()), None)
+        if path is None:
+            continue
+        row = dict(module=name)
+        try:
+            p = load(path)
+            rt = instance.Docker(p)
+            doc = rt.inspect(p["container"])
+            row["process"] = rt.process(doc, gated=False)
+            if not row["process"]:
+                row["processFailure"] = process_failure(doc, p["gate"]["command"], row)
+            for key in ("path", "functionsPath"):
+                if p["readiness"].get(key):
+                    code, raw = rt.probe(doc, p["readiness"][key])
+                    row[key] = health_diagnostic(code, raw)
+        except Exception as exc:
+            row["error"] = type(exc).__name__
+        rows.append(row)
+    return rows
+
+
 def separation(root, site, label):
     origin = site["origin"]
     require(instance.system_id(site, origin["sourceCid"]) == origin["sourceSystem"], "Origine cambiata")
@@ -782,16 +1145,11 @@ def separation(root, site, label):
 
 
 def check(root, site, cfg, label):
-    import socket
     from tools.site_profile import ontopia_check
     out = root/"live"
     def m8():
-        a = site["access"]
-        ctx = ssl.create_default_context(cafile=str(root/"new/ca.pem"))
-        ctx.load_cert_chain(root/"pki/mcp.pem", root/"pki/mcp.key")
-        with socket.create_connection((a["m8Host"],a["m8Port"]),timeout=6) as sock:
-            with ctx.wrap_socket(sock,server_hostname=a["m8Host"]) as tls_socket:
-                require(d213.sha(tls_socket.getpeercert(binary_form=True)) == a["pins"]["m8"], "M8 pin")
+        from tools.cert_autorenew.runtime import ready
+        ready(load(root/"new/tls.json"), "m8", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -851,6 +1209,7 @@ def main():
     parser.add_argument("step", choices=STEPS)
     parser.add_argument("--name", required=True)
     parser.add_argument("--input", type=Path)
+    parser.add_argument("--prepare-after", help="ID della scheda conclusa da sostituire")
     args = parser.parse_args()
     import fcntl
     root = lab_root(args.name)
@@ -864,7 +1223,8 @@ def main():
     with (root/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.step == "raccogli":
-            collect(root,args.input,load(args.input/"ci.json"))
+            with phase(3):
+                collect(root,args.input,load(args.input/"ci.json"))
             return
         cfg = load(root/"lock.json")
         require("ouf.rehearsal="+args.name in (json.loads(docker("info","-f","{{json .Labels}}")) or []),
@@ -880,45 +1240,91 @@ def main():
             return
         site = load(root/"new/inbox/sito.json")
         if args.step == "distinta":
-            generate(root,cfg,"draft")
+            with phase(1):
+                generate(root,cfg,"draft")
             return
         hostnames(root,site)
         if (root/"created").is_dir():
-            for role in ("onboarding","semantic"):
-                revoke(root/"created",role)
+            for role in ("onboarding","semantic","udp","ingestion","csv"):
+                if role in ("onboarding","semantic") or (root/("read_"+role)).exists():
+                    revoke(root/"created",role)
         if args.step == "accendi":
             out = databases(root,cfg)
-            start_iam(root,site,cfg,out,label)
-            provision(root,site,cfg,out)
-            gateway(root,site,cfg,out,label)
-            install(root,out,"onboarding")
-            permissions(root,site,out,initial=True)
-            semantic(root,site,out,label)
-            for name in ("udp","ingestion"):
-                install(root,out,name)
-            start_m8(root,site,cfg,out,label)
-            final = live(root,cfg,out)
-            refresh(final)
-            install(root,final,"mcp")
+            with phase(4):
+                start_iam(root,site,cfg,out,label)
+            with phase(5):
+                provision(root,site,cfg,out)
+            with phase(11):
+                gateway(root,site,cfg,out,label)
+            with phase(10):
+                install(root,out,"onboarding")
         elif args.step == "permessi":
-            refresh(root/"live")
-            permissions(root,site,root/"live")
+            out = root/"created"
+            with phase(12):
+                permissions(root,site,out,initial=True)
+            with phase(13):
+                semantic(root,site,out,label)
+            with phase(14):
+                for name in ("udp","ingestion"):
+                    install(root,out,name)
+            with phase(15):
+                refresh(out)
+                permissions(root,site,out,prepare_after=args.prepare_after)
+            with phase(16):
+                start_m8(root,site,cfg,out,label)
+            with phase(17):
+                final = live(root,cfg,out)
+            with phase(16):
+                refresh(final)
+                install(root,final,"mcp")
+        elif args.step == "rinnova":
+            rotate(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
+        elif args.step == "percorso":
+            import prova_percorso
+            lot = prova_percorso.run(root, site, reader, refresh, phase)
+            print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
+
+
+def reason(text):
+    print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",
+          lambda m: m[0] if re.fullmatch("[A-Za-z_]+",m[0]) else "[omesso]",text))[:200],flush=True)
+
+
+def position(exc):
+    """Where it stopped: our own frames and a reason without values."""
+    import traceback
+    stage = "avvio"
+    for frame in traceback.extract_tb(exc.__traceback__):
+        path = Path(frame.filename)
+        if path.is_relative_to(Path(__file__).resolve().parents[2]):
+            if path.name == "prova_percorso.py" and frame.name.isidentifier():
+                stage = frame.name
+            print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    if sys.argv[1:2] == ["percorso"]:
+        reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
+        return
+    if isinstance(exc, TimeoutError) and prova_postgres.RECORD.fullmatch(str(exc)):
+        reason(str(exc))
+        return
+    # Our own TimeoutError carries a code. Every other OSError may quote a path.
+    code = str(exc) if isinstance(exc, TimeoutError) and re.fullmatch("[A-Z_]{1,60}", str(exc)) else ""
+    reason(code if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
 
 
 if __name__ == "__main__":
     started = time.monotonic()
     try:
         main()
-    except (OSError,subprocess.TimeoutExpired,generation.Retry) as exc:
+    except (OSError,subprocess.TimeoutExpired,generation.Retry,contract.Held) as exc:
+        position(exc)
+        if isinstance(exc,contract.Held) and not generation.transient(exc):
+            sys.exit(2)
         print("Attesa, ripetere lo stesso passo",type(exc).__name__,getattr(exc,"filename",None))
         sys.exit(75)
     except Exception as exc:
-        import traceback
-        frame = traceback.extract_tb(exc.__traceback__)[-1]
-        print("Verificare",Path(frame.filename).name,frame.lineno,type(exc).__name__,
-              str(exc) if type(exc) in (ValueError,contract.Held) else "")
+        position(exc)
         sys.exit(2)
     finally:
         if sys.argv[1:2] and sys.argv[1] in STEPS:

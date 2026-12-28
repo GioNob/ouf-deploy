@@ -103,11 +103,11 @@ def window(batch, state, *, returning=False, routes=None):
     for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
         if module == "mcp" and "ontopia" in batch:
             add("Leggere il catalogo vivo, rigenerare e reinstallare A2", "gestore",
-                "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] != "BASE")
+                "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] == "ACKED")
         if module == "semantic":
             semantic = "semantic-a2-cutover.yml"
             add("Semantic R3, migrazione e firma", "custode R3", semantic, 3, sem is not None,
-                dict(release="next", direction="forward", queue="empty", worker_proof=True))
+                dict(release="next", direction="forward", queue="empty"))
             if sem:
                 back("Ritorno Semantic R3", "custode R3", semantic, dict(release="next", direction="return", queue="empty"))
         else:
@@ -123,40 +123,57 @@ def window(batch, state, *, returning=False, routes=None):
                      dict(module=logical, return_plan=row["planSha256"]))
     head = state / "gateway-head"
     applied = opened = False
+    gateway_pending = None
     if ready and head.is_file() and "gateway.json" in batch.get("access", {}).get("files", {}):
         gateway = load(head)
-        if gateway and gateway["status"] == "APPLIED":
+        if gateway and gateway["status"] == "PENDING":
+            gateway_pending = run_path(state, gateway["run"]).name
+        elif gateway and gateway["status"] == "APPLIED":
             run = run_path(state, gateway["run"])
             plan = load(run / "gateway.plan")
             applied = (load(run / "gateway.apply.result") == gateway and
                        gateway["digest"] == digest(dict(phase="return", snapshot=digest(plan))) and
                        plan.get("projectionSha256") == batch["access"]["files"]["gateway.json"])
-            opened = applied and bool(plan.get("opening"))
+            require(applied and plan.get("stage") in ("AVVIO", "APERTO")
+                    and (plan["stage"] == "APERTO") == bool(plan.get("opening"))
+                    and load(run / "gateway.snapshot") == plan, "Stato Gateway D-213 discordante")
+            opened = plan["stage"] == "APERTO"
     ci = batch.get("access", {}).get("gatewayCI")
     release = dict(sourceRun=str(ci["runId"]), sourcePr=str(ci["pullRequest"]),
                    sourceCommit=ci["sourceCommit"], artifact=str(ci["artifactId"])) if ci else None
     if applied:
-        back("Chiudere chatbot e THS" if opened else "Ripristinare Gateway", "gestore Gateway",
+        back("Tornare ad AVVIO con THS permessi" if opened else "Ripristinare Gateway", "gestore Gateway",
              "gateway-release.yml", dict(action="return", releaseRun=gateway["run"], receipt=gateway["digest"]))
-    add("Gateway privato", "gestore Gateway", "gateway-release.yml", 1, applied,
-        dict(release, action="release") if release else None)
-    proof = sem and (sem / "worker-proof").is_file() and load(sem / "worker-proof")["state"] == "SUCCEEDED"
-    add("Sonda discovery via chatbot", "gestore R3", "semantic-a2-cutover.yml", 1, bool(proof))
-    add("Verificare M8, policy, catalogo e ritorno. Aprire chatbot e THS", "responsabile HUMAN",
-        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release else None)
-    add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
-    upcoming = next(row for row in steps if not row["done"])
-    if upcoming["workflow"] == db and resume:
-        upcoming["run"] = resume
-    if upcoming["step"].startswith("Sonda") and sem:
-        upcoming["run"] = sem.name
-    if "run" in upcoming:
-        upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
     if returning:
         require(not any((state / k).exists() for k in ("return", "return-stage", "forward", "forward-stage"))
                 and (not head.exists() or (load(head) or {}).get("status") != "PENDING"), "Transazione aperta")
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
+    add("Gateway AVVIO", "gestore Gateway", "gateway-release.yml", 1, applied,
+        dict(release, action="release") if release and not gateway_pending else None)
+    if gateway_pending:
+        steps[-1]["run"] = gateway_pending
+    steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
+    ready_to_open = sem and all(row["done"] for row in steps)
+    if opened:
+        maintenance = run_path(state, load(state / "module-mcp.installed")["run"])
+        proof = plan["opening"]
+        require(ready_to_open and proof["semantic"] == load(state / "completed-forward")
+                and proof["maintenance"] == digest(load(maintenance / "maintenance.proof"))
+                and proof["frame"]["digest"] == batch["modules"]["semantic"]["semanticFrameSha256"]
+                and type(proof["frame"]["generation"]) is int and proof["frame"]["generation"] >= 0
+                and matches(SHA, proof["profileSha256"]) and matches(SHA, proof["discoverySha256"])
+                and load(run / "approvals") == ["apply"], "Prova interna Semantic discordante")
+    add("Verificare M8, policy, catalogo e ritorno. Aprire chatbot e THS", "responsabile HUMAN",
+        "gateway-release.yml", 1, applied and opened, dict(release, action="open-chatbot") if release and ready_to_open and not opened else None)
+    add("Collaudo CSV e decisione separata Internet", "responsabile HUMAN", None, 0, False)
+    upcoming = next(row for row in steps if not row["done"])
+    if gateway_pending:
+        upcoming = dict(steps[4], step="Riprendere transazione Gateway", phase=gateway["phase"])
+    if upcoming["workflow"] == db and resume:
+        upcoming["run"] = resume
+    if "run" in upcoming:
+        upcoming["resume"] = "Re-run failed jobs se RETRY. Conservare il run e le approvazioni"
     return dict(steps=steps, next=upcoming, a2Approvals=sum(row["approvals"] for row in steps),
                 transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=1, githubApprovals=1 + sum(row["approvals"] for row in steps),
                 openingAuthorized=False)
@@ -181,7 +198,7 @@ def boot_profile(batch, state, template):
         identity = dict(executorRoot=str(state.parent))
         if module == "semantic":
             run = semantic_receipt(batch, state)
-            require(run and load(run / "worker-proof")["state"] == "SUCCEEDED", "Sonda R3 mancante")
+            require(run and window(batch, state)["steps"][-3]["done"], "Sonda R3 mancante")
             active[name] = load(run / "stage")["cid"]
             old = p["retainedName"]
             identity.update(source="semantic-a2")

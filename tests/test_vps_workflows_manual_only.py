@@ -28,7 +28,7 @@ SPARSE_JOBS = {
     "mcp-module-release": "plan apply migrate mcp-retention-admin-032 analysis-retention-once rollback",
     "module-install": "plan apply rollback",
     "onboarding-module-release": "plan apply migrate rollback",
-    "semantic-a2-cutover": "plan apply migrate sign proof",
+    "semantic-a2-cutover": "plan apply migrate sign",
     "semantic-database-migration": "plan",
     "source-api-quota": "plan",
     "udp-module-release": "plan apply migrate rollback",

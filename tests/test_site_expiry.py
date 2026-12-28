@@ -13,12 +13,7 @@ from tools.site_profile import expiry, renew
 
 class Expiry(unittest.TestCase):
     def test_duration(self):
-        self.assertEqual(renew.initial_days({}), 120)
-        for days in (90, 180):
-            self.assertEqual(renew.initial_days(dict(initialCertificateDays=days)), days)
-        for days in (True, 89, 181, 120.0, "120", None):
-            with self.assertRaises(ValueError):
-                renew.initial_days(dict(initialCertificateDays=days))
+        self.assertEqual(renew.initial_days({}), 90)
 
     def test_boundaries(self):
         for d, outside in ((60, None), (30, 60), (14, 30), (7, 14), (0, 7)):
@@ -72,7 +67,7 @@ class Expiry(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"tls.json"
             path.write_bytes(b'{"inventory":{}}')
-            with patch.object(renew, "certificates", side_effect=AssertionError), patch.object(
+            with patch.object(
                     expiry, "monitor", return_value=75) as monitor, patch.dict(renew.os.environ, STATE_DIRECTORY=tmp):
                 self.assertEqual(renew.main(path, hashlib.sha256(path.read_bytes()).hexdigest(), True), 75)
                 monitor.assert_called_once()

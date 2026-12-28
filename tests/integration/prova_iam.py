@@ -7,9 +7,8 @@ import re
 import secrets
 import time
 from urllib.parse import urlsplit, parse_qs, urlencode, urljoin
-from uuid import uuid4
 
-from tools.row_model_profiles import load, require
+from tools.row_model_profiles import load, require, uuid
 from tools.site_profile import access, authorization_step as step
 from site_authorization_iam import project
 
@@ -32,7 +31,7 @@ def realm(site, out, read):
         for item in delta["additions"]:
             require(item["path"] not in facts, "IAM duplicate")
             facts[item["path"]] = item["value"]
-    clients, users = [], []
+    clients, users, mappings = [], [], {}
     scopes = {step.BOOT}
     for role, name in plan["clients"].items():
         prefix = "client/"+name+"/"
@@ -40,6 +39,11 @@ def realm(site, out, read):
         human = entries["flow"] == "authorization_code"
         optional = sorted(k[9:] for k in entries if k.startswith("optional/"))
         require(set(optional) == set(plan["scopes"].get(role, [])), "IAM scope "+role)
+        if role == "identity":
+            require(not human and entries["fullScopeAllowed"] is False
+                    and entries["role/realm-management/view-users"] is True
+                    and entries["scope-mapping/realm-management/view-users"] is True, "IAM identity")
+            mappings["realm-management"] = [dict(client=name, roles=["view-users"])]
         if role == "human":
             optional.append(step.BOOT)
         scopes.update(optional)
@@ -50,6 +54,7 @@ def realm(site, out, read):
                 maps.append(audience(claim))
             if field != "claim":
                 continue
+            require(claim.split(".")[0] != "cnf", "Mapper token vincolato")
             attrs = {"claim.name":claim, "jsonType.label":"String"}
             if v.startswith("constant:"):
                 kind = "hardcoded-claim"
@@ -57,6 +62,9 @@ def realm(site, out, read):
             elif v.startswith("attribute:"):
                 kind = "usermodel-attribute"
                 attrs["user.attribute"] = v[10:]
+            elif role == "identity" and v == "client-roles:realm-management":
+                kind = "usermodel-client-role"
+                attrs.update({"usermodel.clientRoleMapping.clientId":"realm-management", "multivalued":"true"})
             elif v == "realm-roles":
                 kind = "usermodel-realm-role"
                 attrs["multivalued"] = "true"
@@ -72,7 +80,7 @@ def realm(site, out, read):
             attributes={"pkce.code.challenge.method":"S256"} if human else {},
             redirectUris=redirects, defaultClientScopes=[], optionalClientScopes=optional, protocolMappers=maps))
         if not human:
-            grants = {"realm-management":["view-users"]} if entries.get("role/realm-management/view-users") else {}
+            grants = {"realm-management":["view-users"]} if role == "identity" else {}
             users.append(dict(username="service-account-"+name, enabled=True, serviceAccountClientId=name, clientRoles=grants))
     # Baseline confidential audience client for the gateway. No login or service account.
     clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
@@ -95,7 +103,7 @@ def realm(site, out, read):
         scope_rows.append(dict(name=name, protocol="openid-connect", protocolMappers=maps,
                           attributes={"include.in.token.scope":"true"}))
     return dict(realm=site["realm"], enabled=True, sslRequired="all", accessTokenLifespan=900,
-                clients=clients, clientScopes=scope_rows, users=users,
+                clients=clients, clientScopeMappings=mappings, clientScopes=scope_rows, users=users,
                 components={"org.keycloak.userprofile.UserProfileProvider":[profile]},
                 roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
 
@@ -125,7 +133,10 @@ class Lab:
             raise ValueError("TLS laboratorio") from None
         except requests.RequestException:
             raise TimeoutError from None
-        if r.status_code >= 500 or r.status_code in (408,409,412,429):
+        step.http_result(r.status_code, r.headers.get("Retry-After"))
+        if r.status_code == 409 and url.startswith(self.public+step.CARDS):
+            return r
+        if r.status_code in (409,412) or (url.startswith(self.iam+"/") and r.status_code in (401,404)):
             raise TimeoutError
         require(r.status_code < 400, f"HTTP {r.status_code} {urlsplit(url).path}")
         return r
@@ -158,7 +169,7 @@ class Lab:
         user, = self.admin("users?exact=true&username=amministratore").json()
         self.admin("users/"+user["id"]+"/logout", "POST")
 
-    def login(self, url, callback):
+    def login(self, url, callback, user="amministratore"):
         self.http.cookies.clear()
         data = None
         for _ in range(14):
@@ -173,10 +184,10 @@ class Lab:
             require(form and "password" in response.text, "Login laboratorio")
             url = html.unescape(form[1])
             require(url.startswith(self.issuer+"/"), "Form esterno")
-            data = dict(username="amministratore", password=self.read("user-amministratore"))
+            data = dict(username=user, password=self.read("user-"+user))
         raise TimeoutError
 
-    def bearer(self, scopes):
+    def bearer(self, scopes, user="amministratore"):
         state = secrets.token_hex(16)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -184,7 +195,7 @@ class Lab:
         client = self.clients["human"]
         args = dict(client_id=client, response_type="code", redirect_uri=RETURN, state=state,
                     scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
-        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), RETURN)).query)
+        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), RETURN, user)).query)
         require(reply.get("state") == [state] and "code" in reply, "OAuth")
         token = self.send(base+"token", "POST", data=dict(grant_type="authorization_code", client_id=client,
                           code=reply["code"][0], client_secret=self.read("human"), redirect_uri=RETURN,
@@ -195,29 +206,20 @@ class Lab:
         op = action["action"]
         if op == "REMOVE_TEMPORARY_SCOPE":
             self.remove_scope()
-        elif op == "PROPOSE":
-            tool = action["tool"]
-            version = "2026-07-28"
-            meta = {"io.modelcontextprotocol/"+k:v for k,v in dict(protocolVersion=version, clientCapabilities={},
-                    clientInfo=dict(name="lab", version="1")).items()}
-            scope, = [c["requiredScope"] for c in plan["bundle"]["capabilities"] if c["capabilityId"] == tool]
-            require(scope in plan["scopes"]["human"], "Scope proposta")
-            headers = self.bearer(sorted({"mcp.connect",scope}))
-            headers.update({"Mcp-Method":"tools/call", "Mcp-Name":tool, "Mcp-Protocol-Version":version,
-                            "Accept":"application/json, text/event-stream"})
-            body = dict(jsonrpc="2.0", id=str(uuid4()), method="tools/call",
-                        params=dict(name=tool, arguments=action["arguments"], _meta=meta))
-            r = self.send(self.public+"/mcp", "POST", json=body, headers=headers)
-            raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
-            result = json.loads(raw)
-            require("result" in result and not result["result"].get("isError"), "Proposta MCP")
         elif op == "HUMAN_THS":
+            # The administrator of the disposable laboratory decides on the real page's API.
+            # send() refuses every address outside it: on a site only a person can confirm.
+            step_, = plan["proposals"]
             callback = self.public+"/login/oauth2/code/ouf-ths"
             self.send(self.login(self.public+"/oauth2/authorization/ouf-ths", callback))
-            url = self.public+"/trusted-human/authorization/api/proposals/"+action["path"].split("=")[1]
+            ident = uuid(action["approvalPath"].split("proposal=")[1])
+            url = self.public+"/trusted-human/authorization/api/proposals/"+ident
             view = self.send(url, headers={"Accept":"application/json"}).json()
-            require(all(view["card"][k] == action[k] for k in ("revision","proposedHash")), "THS cambiata")
-            self.send(url+"/confirm", "POST", json={"expectedHash":action["proposedHash"]},
+            card = view["card"]
+            require(card["revision"] == action["revision"] and card["proposedHash"] == action["proposedHash"]
+                    and len(card["entries"]) == len(step_["arguments"]["entries"]), "THS cambiata")
+            self.send(url+"/confirm", "POST",
+                      json={"expectedHash":action["proposedHash"], "shownEntries":len(card["entries"])},
                       headers={"Origin":self.public, "If-Match":'"'+str(action["revision"])+'"',
                                view["csrfHeader"]:view["csrfToken"]})
         else:

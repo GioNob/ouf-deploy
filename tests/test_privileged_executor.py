@@ -369,7 +369,9 @@ class Review(unittest.TestCase):
         self.cfg["modules"] = {"semantic": {"generation": {}}}
         req = dict(self.req, release="next")
         req["digest"] = mandate.intent(req)
-        for phase in ("plan", "apply", "migrate", "sign", "proof"):
+        with self.assertRaises(mandate.Held):
+            self.invoke(dict(req, phase="proof"))
+        for phase in ("plan", "apply", "migrate", "sign"):
             if phase != "plan":
                 req = dict(req, phase=phase, digest="1"*64)
             review = self.invoke(req)
@@ -1613,19 +1615,28 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(mandate.Held, "PROJECTION"):
                 reader.snapshot()
 
+    def test_worker_query_timeout_is_retryable(self):
+        reader = queue.Queue(dict(container="pg", socket="/pg", role="reader", database="semantic"), "", peer=True)
+        for code, expected in ((b"57014", TimeoutError), (b"42501", subprocess.CalledProcessError)):
+            failure = subprocess.CalledProcessError(3, ["psql"], stderr=b"ERROR: "+code+b": fixture")
+            with patch.object(queue.subprocess, "run", side_effect=failure), self.assertRaises(expected):
+                reader.query("SELECT 1")
+            self.assertIsNone(failure.stderr)
+
     def test_worker_proof_is_private_and_only_reads(self):
         cfg = dict(container="pg", socket="/pg", role="reader", database="semantic",
-                   proof=dict(subject="private-'subject", provider="provider", uri="private-uri",
-                              keyHash="a"*64, fingerprint="b"*64), proofWaitSeconds=2)
+                   subjectTenants={})
         reader = queue.Queue(cfg, "/run/docker.sock")
         with patch.object(queue.subprocess, "run") as run:
-            run.return_value.stdout = b'"request-1"'
-            self.assertEqual(reader.worker(123), {"requestId":"request-1", "state":"SUCCEEDED"})
+            run.return_value.stdout = json.dumps(["SUCCEEDED", "request-1", 1, 1, True, "a"*64, True]).encode()
+            pin = dict(tenant="private-tenant", mirror="b"*64,
+                       search=dict(kind="CLASS", intent="private-intent", iri="private-uri"))
+            self.assertEqual(len(reader.worker(pin, dict(generation=0, digest="c"*64, oid="42"))), 64)
             self.assertNotIn("private-", str(run.call_args.args))
             sql = run.call_args.kwargs["input"]
             self.assertIn(b"READ ONLY", sql)
             self.assertNotIn(b"private-", sql)
-            self.assertIn(b"SELECT to_json(r.request_id)", sql)
+            self.assertIn(b"DISCOVERY_COMPLETED", sql)
 
     def test_release_rejects_image_pid_and_handler_before_signal(self):
         old = frame()
@@ -1747,10 +1758,9 @@ class Protocol(unittest.TestCase):
         import yaml
         wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text(encoding="utf-8"))
         jobs = wf["jobs"]
-        self.assertIs(wf[True]["workflow_dispatch"]["inputs"]["worker_proof"]["default"], False)
-        self.assertEqual(jobs["proof"]["needs"], ["sign", "review_proof"])
-        self.assertEqual(jobs["review_proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
-                         "inputs.worker_proof && inputs.direction == 'forward' }}")
+        self.assertNotIn("worker_proof", wf[True]["workflow_dispatch"]["inputs"])
+        self.assertNotIn("proof", jobs)
+        self.assertNotIn("review_proof", jobs)
         self.assertEqual(jobs["migrate"]["needs"], ["apply", "review_migrate"])
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
         self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
@@ -1786,7 +1796,7 @@ class Protocol(unittest.TestCase):
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
             self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
             comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
-                    "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}
+                    "FAILURE_CLAIM_SHA256": "a" * 64}
             for run in ("78000001234", "78000001235", "78000001236"):
                 with patch.dict(os.environ, {**comp, "FAILURE_RUN": run}):
                     exec(compile(code, "intent", "exec"), {})
@@ -1976,9 +1986,6 @@ class RoundTrip(unittest.TestCase):
 
     def test_return_on_27_without_signature(self):
         self.round_trip(signed=False)
-
-    def test_optional_proof_after_forward_completion(self):
-        self.round_trip(signed=True, prove=True)
 
     def test_image_and_flyway_review_on_resumed_generation(self):
         self.round_trip(signed=True, migrations=["V13__adoption.sql"])
@@ -3374,7 +3381,7 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
-    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
+    def round_trip(self, signed, migrations=None, interrupted=False, restart=False, next_mode=None,
                    exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27, separate=False):
         from contextlib import ExitStack
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
@@ -3420,8 +3427,6 @@ class RoundTrip(unittest.TestCase):
                 patches.enter_context(patch.object(semantic, "connect", return_value=nullcontext((admin, {}))))
             else:
                 clock = None
-            if prove:
-                cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
                 new_image = original["image"] if source_sequence == 46 else "sha256:" + "f"*64
@@ -3560,7 +3565,6 @@ class RoundTrip(unittest.TestCase):
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
-                c.queue.worker.return_value = {"state":"SUCCEEDED"}
                 stored = {}
                 def call(op, version, approved=None):
                     if approved:
@@ -3899,15 +3903,6 @@ class RoundTrip(unittest.TestCase):
                 expected = mandate.Held if (c.path / "sign.retry").exists() else FileExistsError
                 with self.assertRaises(expected):
                     c.execute("review-sign")
-                if direction == "forward":
-                    req.update(phase="proof", digest=done["digest"])
-                    if "proof" in cfg["queue"]:
-                        self.assertEqual(c.execute("review-proof")["proof"], "SUCCEEDED")
-                        c.queue.worker.assert_called_once_with(c.record("result")["proofSince"])
-                    else:
-                        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_PROFILE_REQUIRED"):
-                            c.execute("review-proof")
-                        c.queue.worker.assert_not_called()
                 self.assertEqual(head.version, seq)
             def configure_next():
                 nonlocal new_id, migrations, new_image

@@ -92,7 +92,7 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
-def catalogue(onboarding, mcp, gateway):
+def catalogue(onboarding, mcp, gateway, certificates=False):
     entries = {}
 
     def add(owner, cap, operation, actor, scope=None):
@@ -100,7 +100,8 @@ def catalogue(onboarding, mcp, gateway):
         entry = dict(ownerRef=owner, descriptor=descriptor)
         require(entries.setdefault(cap, entry) == entry, "Collisione capability " + cap)
 
-    for name in ("chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
+    extra = ("certificate-settings-capabilities",) if certificates else ()
+    for name in (*extra, "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
                  "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
                  "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search"):
@@ -156,9 +157,19 @@ def prepare(site, onboarding, mcp, gateway):
                 for role in roles.values()) and len(set(roles.values())) == 5
             and roles["openData"] == roles["titolare"] and site["access"]["operatorRole"] not in roles.values(),
             "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
-    entries = catalogue(onboarding, mcp, gateway)
+    certificates = "certificateSettings" in site["access"]
+    entries = catalogue(onboarding, mcp, gateway, certificates)
+    humans = human_ids()
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
-    for cap in sorted(services | human_ids()):
+    if certificates:
+        humans.add(access.MANAGE)
+        services.add(access.READ)
+        for cap, operation in ((access.MANAGE, "COMMAND"), (access.READ, "READ")):
+            require(cap in entries, "Capability mancante " + cap)
+            entry = entries[cap]
+            require(entry["ownerRef"] == "onboarding" and entry["descriptor"]["requiredScope"] == cap
+                    and entry["descriptor"]["operation"] == operation, "Certificate capability")
+    for cap in sorted(services | humans):
         require(cap in entries, "Capability mancante " + cap)
         desc = entries[cap]["descriptor"]
         service = cap in services
@@ -182,7 +193,8 @@ def prepare(site, onboarding, mcp, gateway):
     for rule in rules:
         props = rule["properties"]
         row = {k: props[k]["const"] for k in keys}
-        if row["operation"] != "CUSTODY":
+        # Optional features, off in the installer until qualified (see access.controls).
+        if row["operation"] not in ("CUSTODY", "CSV_VERSION"):
             contract.append(dict(row, path=props["url"]["pattern"].removesuffix("$")))
     generated = access.controls(site, access.origins(site))["routes"]
     projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
@@ -192,7 +204,7 @@ def prepare(site, onboarding, mcp, gateway):
                  (("admin-issuer", issuer), ("admin-tenant", site["tenant"]),
                   ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
     return site, dict(bootstrap=bootstrap, issuer=issuer, tenant=site["tenant"], clients=a["clients"],
-                      registrations=[entries[k] for k in sorted(services | human_ids())], operations=contract,
+                      registrations=[entries[k] for k in sorted(services | humans)], operations=contract,
                       temporaryScope=BOOT, iamKind=a["iamKind"], roles=roles)
 
 
@@ -221,21 +233,27 @@ def compile_policy(site, plan):
         return grant("d213-" + client + "-" + cap, cap, client, **constraints)
 
     grants = [service(row) for row in BASE]
-    # Needed before REPLACE_ROLES can be proposed via MCP. Admin authority itself is the protected binding.
+    if "certificateSettings" in a:
+        grants.append(service(("certificates", access.READ, None, None)))
+    # Preserve the initial grants. Admin authority comes from the protected binding.
     grants.extend(grant("d213-" + cap, cap, externalRoleRef=roles["amministratore"]) for cap in FIRST)
     plan["bundle"] = dict(bundleId=bundle_id, version=1, publishedAt=dates["validFrom"],
                           capabilities=[v["descriptor"] for v in plan["registrations"]], grants=grants)
     plan["bundleSha256"] = digest(plan["bundle"])
-    steps = plan["proposals"] = []
+    entries, grants = [], []
 
     def step(reason, members, **change):
         change["reason"] = reason
-        steps.append(dict(order=len(steps)+1, arguments=change, sha256=digest(change), members=members))
+        entries.append(change)
+        grants.extend(members)
 
     catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
     table = plan["table"] = []
     members = []
     for key, (title, action, why, caps) in ROLES.items():
+        if key == "amministratore" and "certificateSettings" in a:
+            caps += " " + access.MANAGE
+            action += " e modifica i tempi dei certificati"
         table.append(dict(ruolo=title, keycloak=roles[key], azione=action, motivo=why))
         catalogue["roles"].append(dict(roleId=key, displayName=title,
                                        permissions=[dict(capabilityId=c) for c in caps.split()]))
@@ -266,7 +284,10 @@ def compile_policy(site, plan):
         step(reason, members, operation="UPSERT", grantId=name, grant=dict(members[0], grantId=name))
     for row in STABLE[3:]:
         stable(row)
-    plan["confirmations"] = len(steps)
+    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV.", entries=entries)
+    plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
+    plan["confirmations"] = 1
+    plan["publicOrigin"] = access.origins(site)["public"]
 
 
 def finish(site, ctx, staging, plan):
@@ -325,10 +346,10 @@ def check_exchange(exchange, scopes, descriptors):
 
 def check_routes(plan, routes):
     actual = [(r["clientId"], r["scope"]) for r in routes]
-    execution, = [s for s in plan["proposals"] if s["arguments"].get("grantId") == "csv-execution-v2"]
+    card, = plan["proposals"]
     callers = {plan["clients"][k] for k in OUTBOUND}
-    expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in execution["members"]
-                if g["servicePrincipalId"] in callers]
+    expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in card["members"]
+                if g["grantId"].startswith("csv-execution-v2:") and g["servicePrincipalId"] in callers]
     require(len(actual) == len(set(actual)) and sorted(actual) == sorted(expected), "Rotte e permessi CSV discordanti")
     for r in routes:
         require(r["tenant"] == plan["tenant"] and r["sourceId"] == "$CSV"

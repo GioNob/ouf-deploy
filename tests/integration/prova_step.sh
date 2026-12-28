@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+step=$1
+SECONDS=0
+metrics() {
+  echo "$step durata ${SECONDS}s"
+  free -m
+  df -h /
+}
+trap metrics EXIT
+test "$GITHUB_ACTIONS" = true
+if [[ $step == spegni ]] && ! sudo test -f /var/lib/ouf-lab-csv732/owner; then
+  echo 'Nessun laboratorio avviato'
+  exit 0
+fi
+retry() {
+  local delay=5 rc attempt limit=1200
+  [[ $step == permessi ]] && limit=2700
+  for ((attempt=1; ; attempt++)); do
+    echo "$step tentativo $attempt"
+    if "$@"; then return 0; else rc=$?; fi
+    if [[ $step == percorso ]] || (( rc != 75 || SECONDS + delay >= limit )); then return "$rc"; fi
+    if [[ $step != permessi ]] && (( attempt == 10 )); then return "$rc"; fi
+    echo "Attesa ${delay}s"
+    sleep "$delay"
+    if (( delay < 80 )); then delay=$((delay*2)); fi
+  done
+}
+args=()
+if [[ $step == raccogli ]]; then
+  retry sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect
+  unset GH_TOKEN
+  args=(--input /lab/ci)
+fi
+# Only fixed milestones and source locations may leave the private process.
+retry sudo unshare --mount --propagation private bash -ec '
+  mount --bind /usr/lib/postgresql/17/bin/psql "$(readlink -f /usr/bin/psql)"
+  exec /usr/bin/python3 -B -u "$@"
+' lab \
+  tests/integration/prova_generale.py "$step" --name csv732 "${args[@]}" 2>&1 |
+  awk -v output="$RUNNER_TEMP/prova.log" '
+    /^Misura [0-9]+ [0-9]+ [0-9]+$/ {print >> output; next}
+    /^Fine [0-9a-f]+ [0-9a-f]+$/ && length($2)==64 && length($3)==64 {print >> output; next}
+    {print; fflush()}' |
+  grep --line-buffered -E '^(TLS (iniziali verificati|ritorno verificato|(avvio|verificato) (authorization|gateway|iam|ingestion|m8|mcp|onboarding|postgres|public|semantic|udp|ritorno))|Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Percorso [a-z]+ [0-9.]+ s|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'

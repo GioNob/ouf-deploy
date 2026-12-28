@@ -1,6 +1,9 @@
 """CSV properties. Only references to separately provisioned credentials."""
 
 
+import json
+
+
 def flatten(values, prefix=""):
     result = {}
     for key, value in values.items():
@@ -53,6 +56,7 @@ def properties(site, ctx, role):
     # No alternate datasource, profile or config location. Supply only the two
     # individual private Spring values as configtree leaves with fixed names.
     root = {"spring.ssl.bundle.pem.ingresso": tls(role), "server.ssl.bundle": "ingresso",
+            "spring.ssl.bundle.pem.ingresso.reload-on-update": True,
             "server.ssl.client-auth": "want", "server.ssl.enabled": True}
     if role in ("onboarding", "udp"):
         root["spring.config.import"] = "configtree:/private-values/"
@@ -67,6 +71,7 @@ def properties(site, ctx, role):
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
+        root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,
                      csv_version_enabled=False, csv_row_number_enabled=True, csv_lot_bulk_enabled=True,
@@ -117,6 +122,11 @@ def properties(site, ctx, role):
             row_control=dict(enabled=True, periodic_enabled=False, issuer=issuer, audience=aud,
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
                              csv_gateway_cert_sha256=pins["gateway"]))
+        if "tlsRows" in ctx:
+            rows = {k: dict(days=v["days"], advance=v["advance"]) if v["adapter"] == "storage"
+                    else "watch" if v["adapter"] == "watch" else "managed" for k, v in ctx["tlsRows"].items()}
+            root["ouf.onboarding"]["certificate_settings"] = dict(enabled=True, rows=json.dumps(rows, sort_keys=True),
+                                                                 report="/certificate-report/scadenze.json")
     elif role == "udp":
         root["ouf.udp"] = dict(**model, mapping_reader=c["udp"], onboarding_workload=c["onboarding"],
             authorization_workload=c["authorization"], ingestion_workload=c["ingestion"],

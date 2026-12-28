@@ -48,7 +48,8 @@ def initial(site, policy):
     probe = policy["search"]
     fields(probe, "kind intent iri")
     require(probe["kind"] in ("CLASS", "PROPERTY") and probe["iri"] in policy["terms"]
-            and re.fullmatch(r"[^\x00-\x1f]{1,256}", probe["intent"]), "Ricerca locale")
+            and probe["intent"] == probe["intent"].strip() and "://" not in probe["intent"]
+            and re.fullmatch(r"[^@\x00-\x1f\x7f-\x9f]{1,256}", probe["intent"]), "Ricerca locale")
     _, release = base(site["tenant"], policy["manifestSha256"])
     return dict(site, access=dict(site["access"], catalogHash=release["catalogHash"]),
                 semanticR3=dict(site["semanticR3"]))
@@ -135,7 +136,8 @@ def properties(site, ctx, directory, policy):
                      ontopia_mirror=dict(enabled=True, snapshot_directory=str(directory), manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
     workload = clients["mcp"]
-    return flatten(dict(providers=providers, row_model=row, column_meaning_enabled=True,
+    return flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
+                        providers=providers, row_model=row, column_meaning_enabled=True,
                         delegation=dict(key_file="/config/semanticReadKey", workload=workload),
                         discovery_delegation=dict(key_file="/config/semanticDiscoveryKey", workload=workload),
                         proposal_receipt=dict(key_file="/private/semantic-proposal", workload=workload,
@@ -154,6 +156,10 @@ def calculate(content, raw, probe):
             for name in jar.namelist():
                 if name.startswith(("BOOT-INF/classes/", "BOOT-INF/lib/")):
                     jar.extract(name, work)
+            # The launcher serves the root of the JAR too, and D-144 binds the build it reads there.
+            build = work / "BOOT-INF/classes/META-INF/build-info.properties"
+            build.parent.mkdir(parents=True, exist_ok=True)
+            build.write_bytes(jar.read("META-INF/build-info.properties"))
         cp = "BOOT-INF/classes:BOOT-INF/lib/*"
 
         def run(*cmd):
@@ -179,7 +185,7 @@ def calculate(content, raw, probe):
         return matches[0].decode()
 
 
-def prepare(site, policy, ctx, staging, content, service):
+def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
     directory = snapshot(site["root"], policy)
     catalog, release = base(site["tenant"], directory.name)
     _write(staging / "catalogo.json", catalog)
@@ -189,10 +195,17 @@ def prepare(site, policy, ctx, staging, content, service):
     settings = properties(site, ctx, directory, policy)
     raw = basic + d213.properties_bytes(settings)
     path.write_bytes(raw)
-    frame = calculate(content, raw, policy["search"])
+    inputs = dict(tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content),
+                  propertiesSha256=d213.sha(raw), snapshot=str(directory))
+    if baseline is None:
+        frame = calculate(content, raw, policy["search"])
+    else:
+        # Only the in-process rehearsal supplies its own earlier D-144 result.
+        require(all(baseline[k] == v for k, v in inputs.items()) and baseline["phase"] == "BASE"
+                and contract.matches(contract.SHA, baseline["frame"]), "Input D-144 cambiati")
+        frame = baseline["frame"]
     require(snapshot(site["root"], policy) == directory, "Mirror cambiato")
-    result = dict(frame=frame, tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content), propertiesSha256=d213.sha(raw),
-                  snapshot=str(directory), catalogHash=release["catalogHash"], phase="BASE")
+    result = dict(inputs, frame=frame, catalogHash=release["catalogHash"], phase="BASE")
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}
     # RowModelRemoteConfiguration.rowModelOutbox binds the ACK to this destination.

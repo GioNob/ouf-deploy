@@ -15,7 +15,7 @@ PINS = {
     "open-data": "sha256:45869aeb15c8f0a10316111693a0c29bc137b66d836653664f00ef9f2c9ecde3",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
     "visibility": "sha256:8dab22411314e924ef3422b085ee0c389a59b624fcb8c688e6c6c087d240325a",
-    "row-control-routes.schema": "sha256:f1eb51ba6b8306b56e92780b6274a848b050bd2e7090a57fd827950b6fd9a2b8",
+    "row-control-routes.schema": "sha256:791ab1b0d37479a48b4af7987694351ee433efebce2c6529b259218a4d4bd114",
 }
 # Independent pins from 32, contracts/row-qualification/pins.json
 UNITS_HASH = "sha256:72582ed8c8e44c943dfe689e9de75963e08672b21061c1e9df1e673226139a89"

@@ -209,21 +209,22 @@ class IssuanceTest(unittest.TestCase):
                 state.mkdir()
                 args = (state, root, pin, "a"*64, role, *renew.names(cfg, role))
                 first = (state, root, pin, "initial", role, *renew.names(cfg, role))
-                issue.stage(*first, initial_days=120)
-                certs.lifetime(state / "initial/server.pem", 120)
+                uri = "spiffe://test/ouf/" + role
+                issue.stage(*first, uri=uri)
+                certs.lifetime(state / "initial/server.pem", 90)
                 with self.assertRaises(Held):
-                    issue.stage(*args, initial_days=120)
+                    issue.stage(*args, uri=uri, days=120)
                 target = state / ("a"*64)
                 for cut in (1, 2):
                     with patch.object(issue, "sync_dir", side_effect=[None]*(cut-1)+[InterruptedError()]), \
                             self.assertRaises(InterruptedError):
-                        issue.stage(*args)
+                        issue.stage(*args, uri=uri)
                     self.assertEqual(target.exists(), cut == 2)
                 with patch.object(certs, "prepare_pair", side_effect=AssertionError):
                     certs.lifetime(target / "server.pem", 90)
-                    self.assertEqual(issue.stage(*args), renew.candidate_pin(cfg, root, role, target / "server.pem"))
+                    self.assertEqual(issue.stage(*args, uri=uri), certs.fingerprint((target / "server.pem").read_bytes()))
                     with self.assertRaises(Held):
-                        issue.stage(*args[:5], "other.example")
+                        issue.stage(*args[:5], "other.example", uri=uri)
 
     def test_reuses_ca_for_leaf_only_and_rolls_ca_with_a_new_key(self):
         with TemporaryDirectory() as temp:
