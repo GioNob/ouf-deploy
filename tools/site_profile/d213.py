@@ -247,8 +247,8 @@ def application(site, module, row, staging, binds, ctx=None):
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
         env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
     if module == "ingestion":
-        from .access import java_truststore
-        env["JDK_JAVA_OPTIONS"] = java_truststore("/trust/cacerts")
+        from .access import truststore_environment
+        env.update(truststore_environment(module, "/trust/cacerts"))
         props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
         props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
         props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"

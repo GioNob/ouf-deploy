@@ -39,7 +39,8 @@ class Rehearsal(unittest.TestCase):
             binds = []
             env = lab.d213.application(site, "ingestion", {"port":8443}, self.root, binds, ctx)
             self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
-            self.assertEqual(set(env.get("JDK_JAVA_OPTIONS", "").split()), expected)
+            self.assertEqual(env["JDK_JAVA_OPTIONS"], "")
+            self.assertEqual(set(env["_JAVA_OPTIONS"].split()), expected)
 
     def test_truststore_diagnostic_never_exports_options(self):
         import prova_ci as ci
@@ -54,6 +55,8 @@ class Rehearsal(unittest.TestCase):
         storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
         self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
         self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])
+        vm = prefix + "\nPicked up _JAVA_OPTIONS: " + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertEqual(ci.safe_logs(vm, "udp")["labTruststore"], dict(path=True, pkcs12=True, password=True))
 
     def test_hosted(self):
         source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
@@ -121,11 +124,58 @@ class Rehearsal(unittest.TestCase):
             probe.assert_not_called()
             row, = lab.readiness(self.root, self.root)
             self.assertEqual(row["processFailure"], "JAVA_LAUNCHER_PATH")
+            self.assertEqual(row["processDifference"], dict(argument=0, category="PATH"))
+            for args, index, category in (
+                (["java", "-Dprivate=PRIVATE", "-Dmore=PRIVATE", *command[1:]], 1, "EXTRA_OPTION"),
+                (["java", command[2]], 1, "MISSING_OPTION"),
+                (["java", "-jar", "/PRIVATE"], 2, "PATH"),
+                (["java", "-PRIVATE", command[2]], 1, "OPTION"),
+                (["/bin/sh", "-c", "PRIVATE"], 0, "SHELL"),
+                (command + ["PRIVATE"], 3, "EXTRA_ARGUMENT"),
+            ):
+                with self.subTest(category=category):
+                    (child/"cmdline").write_bytes(gate.command_line(args))
+                    row, = lab.readiness(self.root, self.root)
+                    self.assertFalse(row["process"])
+                    self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                    self.assertEqual(row["processDifference"], dict(argument=index, category=category))
+                    self.assertNotIn("PRIVATE", str(row))
             p["gate"]["command"] = actual
             (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + actual))
+            (self.root/"udp.json").write_text(json.dumps(p))
+            options = lab.access.java_truststore("/storage/PRIVATE").split()
+            (child/"cmdline").write_bytes(gate.command_line([actual[0], *options, *actual[1:]]))
+            for _ in range(2):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+                row, = lab.readiness(self.root, self.root)
+                self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                self.assertEqual(row["processDifference"], dict(argument=1, category="EXTRA_OPTION",
+                                                                 optionGroup="TRUSTSTORE"))
+                self.assertNotIn("PRIVATE", str(row))
+            (child/"cmdline").write_bytes(gate.command_line(actual))
             self.assertEqual(operation.ready_status(rt, doc, p["readiness"]), 200)
+            with patch.object(docker.os, "readlink", return_value="/other/java"):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
             (child/"cmdline").write_bytes(gate.command_line(actual + ["extra"]))
             self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+
+    def test_chatbot_diagnostic_uses_installed_live_profile(self):
+        for folder in ("created", "live"):
+            (self.root/folder).mkdir()
+            (self.root/folder/"mcp.json").write_text(json.dumps(dict(container=folder, readiness={})))
+        runtime = Mock(**{"process.return_value": True})
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            self.assertEqual(lab.readiness(self.root, self.root/"created"), [dict(module="mcp", process=True)])
+        runtime.inspect.assert_called_once_with("live")
+
+    def test_m8_direct_launch(self):
+        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"))
+        with patch.object(lab, "load", return_value=dict(uid=11234, root="/m8")), \
+                patch.object(lab, "container") as start:
+            lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
+        args = start.call_args.args[2]
+        self.assertEqual(args[-2:], ["image", "analysis-batch"])
+        self.assertNotIn("--entrypoint", args)
 
     def test_measurement_excludes_wait(self):
         with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:

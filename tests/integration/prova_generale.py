@@ -998,7 +998,36 @@ def health(out, name):
             raise TimeoutError
 
 
-def process_failure(doc, command):
+def command_difference(command, raw):
+    """First differing argv index (zero-based). Never decode or return child data."""
+    expected = supervised_gate.command_line(command)[:-1].split(b"\0")
+    actual = raw.removesuffix(b"\0").split(b"\0") if raw else []
+    i = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
+             min(len(expected), len(actual)))
+    before = expected[i] if i < len(expected) else b""
+    after = actual[i] if i < len(actual) else b""
+    delta = len(actual) - len(expected)
+    if not i and after.rsplit(b"/", 1)[-1] in (b"sh", b"ash", b"dash", b"bash"):
+        category = "SHELL"
+    elif delta > 0 and actual[i+delta:] == expected[i:]:
+        category = "EXTRA_OPTION" if after.startswith(b"-") else "EXTRA_ARGUMENT"
+        keys = [arg.partition(b"=")[0] for arg in actual[i:i+delta]]
+        if keys == [b"-Djavax.net.ssl.trustStore" + suffix for suffix in (b"", b"Type", b"Password")]:
+            return dict(argument=i, category=category, optionGroup="TRUSTSTORE")
+    elif delta < 0 and expected[i-delta:] == actual[i:]:
+        category = "MISSING_OPTION" if before.startswith(b"-") else "MISSING_ARGUMENT"
+    elif actual == expected:
+        category = "TERMINATOR"
+    elif before.startswith(b"-") or after.startswith(b"-"):
+        category = "OPTION"
+    elif not i or b"/" in before or b"/" in after:
+        category = "PATH"
+    else:
+        category = "ARGUMENT"
+    return dict(argument=i, category=category)
+
+
+def process_failure(doc, command, row):
     """Second observation for diagnostics only. Never return procfs contents."""
     if not doc["State"]["Running"] or doc["State"]["Pid"] <= 0:
         return "STOPPED"
@@ -1012,12 +1041,20 @@ def process_failure(doc, command):
             return {None:"SUPERVISOR_COMMAND", "armed":"ARMED", "arming":"ARMING"}[state]
         child = supervised_gate.application(parent, command)
         if child is None:
-            # Only diagnose the alternate spelling. Never admit it.
+            children = (parent/"task"/parent.name/"children").read_text().split()
+            if not children:
+                return "NO_CHILD"
+            if len(children) != 1:
+                return "MULTIPLE_CHILDREN"
+            raw = (parent.parent/children[0]/"cmdline").read_bytes()
+            if raw == supervised_gate.command_line(command):
+                return "PROCESS_CHANGED"
+            row["processDifference"] = command_difference(command, raw)
             launchers = ("java", "/opt/java/openjdk/bin/java")
-            if command[0] in launchers and any(supervised_gate.application(parent, [exe, *command[1:]])
+            if command[0] in launchers and any(raw == supervised_gate.command_line([exe, *command[1:]])
                                                for exe in launchers if exe != command[0]):
                 return "JAVA_LAUNCHER_PATH"
-            return "CHILD_COMMAND" if (parent/"task"/parent.name/"children").read_text().split() else "NO_CHILD"
+            return "CHILD_COMMAND"
         exe = os.readlink(child/"exe")
         if (exe if "/" in command[0] else Path(exe).name) != command[0]:
             return "EXECUTABLE"
@@ -1060,7 +1097,8 @@ def readiness(root, out):
     """What each running module answers: process, HTTP status and fixed codes only."""
     rows = []
     for name in MODULES:
-        path = next((p for p in (root/"created"/(name+".json"), out/(name+".json")) if p.exists()), None)
+        installed = root / ("live" if name == "mcp" else "created")
+        path = next((p for p in (installed/(name+".json"), out/(name+".json")) if p.exists()), None)
         if path is None:
             continue
         row = dict(module=name)
@@ -1070,7 +1108,7 @@ def readiness(root, out):
             doc = rt.inspect(p["container"])
             row["process"] = rt.process(doc, gated=False)
             if not row["process"]:
-                row["processFailure"] = process_failure(doc, p["gate"]["command"])
+                row["processFailure"] = process_failure(doc, p["gate"]["command"], row)
             for key in ("path", "functionsPath"):
                 if p["readiness"].get(key):
                     code, raw = rt.probe(doc, p["readiness"][key])

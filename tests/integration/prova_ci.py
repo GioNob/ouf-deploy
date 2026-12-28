@@ -255,8 +255,8 @@ def safe_logs(lines, role=None):
     events = []
     trust = None
     for line in lines.splitlines():
-        if "NOTE: Picked up JDK_JAVA_OPTIONS:" in line:
-            # Only the last launcher notice. Never publish option values.
+        if "NOTE: Picked up JDK_JAVA_OPTIONS:" in line or "Picked up _JAVA_OPTIONS:" in line:
+            # Only the last launcher/VM notice. Never publish option values.
             options = line.split()
             store = "/storage/truststore.p12" if role in lab.sea.g.ROLES else "/trust/cacerts"
             trust = dict(path=f"-Djavax.net.ssl.trustStore={store}" in options,

@@ -455,9 +455,59 @@ class Access(unittest.TestCase):
             p = batch["modules"][role]
             client = cfg["renewal"]["clients"][role]
             self.assertEqual(client["siteCa"]["sha256"], self.site["files"]["ca.pem"])
-            opts = next(r["value"] for r in p["install"]["env"] if r["name"] == "JDK_JAVA_OPTIONS")
-            self.assertIn("trustStore=/storage/" + client["truststore"], opts)
+            env = {r["name"]: r["value"] for r in p["install"]["env"]}
+            opts = env["_JAVA_OPTIONS" if role == "udp" else "JDK_JAVA_OPTIONS"]
+            self.assertEqual(opts, access.java_truststore("/storage/" + client["truststore"]))
             self.assertEqual(p["gate"]["command"][1], "-jar")
+
+    def test_supervised_launcher_after_reexec(self):
+        from tools.module_release import docker, frame, resilience, supervised_gate as gate
+        image = dict(Env=["JAVA_HOME=/opt/java/openjdk", "JDK_JAVA_OPTIONS=" + resilience.EXIT])
+        package = d213.contract.package
+
+        def temurin(p, archive=None, **kw):
+            facts = package(p, archive, **kw)
+            if "image_defaults" in kw and p["ci"]["imageName"] in ("ouf-udp", "ouf-ingestion"):
+                kw["image_defaults"].update(image)
+            return facts
+
+        with patch.object(d213.contract, "package", temurin):
+            modules = self.build()["modules"]
+        parent, child = self.root/"42", self.root/"57"
+        (parent/"task/42").mkdir(parents=True)
+        (parent/"task/42/children").write_text("57")
+        (parent/"status").write_text(f"SigCgt: {gate.TERM:x}\n")
+        child.mkdir()
+        doc = dict(State=dict(Pid=42, Running=True), Config=dict(Entrypoint=gate.ENTRY))
+
+        def proc(*args):
+            return parent if args == ("/proc", "42") else Path(*args)
+
+        self.enterContext(patch.object(docker, "Path", side_effect=proc))
+        for role in ("udp", "ingestion", "onboarding", "mcp"):
+            with self.subTest(role=role):
+                p = modules[role]
+                cmd = p["gate"]["command"]
+                alpine = role in ("udp", "ingestion")
+                cfg = dict(Cmd=cmd, Env=[r["name"]+"="+r["value"] for r in p["install"]["env"]])
+                resilience.launch(p, cfg, {})
+                frame.merge_image(cfg, image if alpine else {})
+                env = dict(s.split("=", 1) for s in cfg["Env"])
+                # Model musl re-exec after JLI expanded the launcher options, before HotSpot.
+                prefix = env["JDK_JAVA_OPTIONS"].split() if alpine else []
+                if alpine:
+                    self.assertEqual(cmd, ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+                    self.assertIn(resilience.EXIT, env["JAVA_TOOL_OPTIONS"])
+                if role == "mcp":
+                    self.assertEqual(cmd, ["/usr/local/bin/ouf-mcp", "server"])
+                    self.assertNotIn("JAVA_TOOL_OPTIONS", env)
+                (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + cmd))
+                (child/"cmdline").write_bytes(gate.command_line([cmd[0], *prefix, *cmd[1:]]))
+                rt = docker.Docker(p)
+                with patch.object(os, "readlink", return_value=cmd[0]):
+                    self.assertTrue(rt.process(doc, gated=False))
+                    (child/"cmdline").write_bytes(gate.command_line([cmd[0], "-Dextra", *cmd[1:]]))
+                    self.assertFalse(rt.process(doc, gated=False))
 
     def test_renewal_claims(self):
         import base64
