@@ -318,6 +318,14 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
             if "JDK_JAVA_OPTIONS" in env:
                 command = ["java", "-jar", "/app/" + jar]
+            if ctx and module in ("udp", "ingestion"):
+                # Pin argv[0] across a musl launcher re-exec. The supervisor
+                # checks both the exact child command and its executable.
+                homes = [v.removeprefix("JAVA_HOME=") for v in defaults.get("Env") or []
+                         if v.startswith("JAVA_HOME=")]
+                if homes:
+                    home, = homes
+                    command[0] = str(frame_spec.path(home) / "bin/java")
             if module == "semantic":
                 # The inherited gate is fixed by semantic.prepare.
                 command = ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/application.jar"]

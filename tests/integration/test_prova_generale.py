@@ -42,6 +42,9 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
                          dict(path=True, pkcs12=True, password=True))
         self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+        storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
+        self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])
 
     def test_hosted(self):
         source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
@@ -70,6 +73,50 @@ class Rehearsal(unittest.TestCase):
         with patch.object(lab.instance, "Docker", return_value=runtime):
             self.assertEqual(lab.readiness(self.root, self.root),
                 [dict(module="udp", process=True, path=dict(http=503, codes=["IAM=WAITING", "status=OUT_OF_SERVICE"]))])
+
+    def test_readiness_names_failed_component_only(self):
+        raw = b'{"status":"DOWN","components":{"db":{"status":"DOWN","details":{"secret":"PRIVATE"}},"readinessState":{"status":"UP"},"privateName":{"status":"DOWN"}}}'
+        runtime = Mock(**{"inspect.return_value":{}, "process.return_value":True, "probe.return_value":(503, raw)})
+        (self.root/"udp.json").write_text(json.dumps(dict(container="new-udp", readiness=dict(path="/r"))))
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            row, = lab.readiness(self.root, self.root)
+        self.assertEqual(row["path"]["notReady"], ["db"])
+        self.assertNotIn("private", str(row).lower())
+        for component in ("startup", "discoveryFrame", "ingestionReadiness", "readinessState"):
+            part = dict(status="OUT_OF_SERVICE", details=dict(reason="PRIVATE"))
+            raw = json.dumps(dict(components={component:part})).encode()
+            self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], [component])
+        raw = b'{"components":{"ingestionReadiness":{"status":"DOWN","details":{"reason":"INGESTION_IAM_UNAVAILABLE"}}}}'
+        self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], ["IAM", "ingestionReadiness"])
+
+    def test_process_diagnostic_and_exact_java_command(self):
+        from tools.module_release import docker, supervised_gate as gate, operation
+        parent, child = self.root/"42", self.root/"57"
+        (parent/"task/42").mkdir(parents=True)
+        child.mkdir()
+        (parent/"status").write_text(f"SigCgt: {gate.TERM:x}\n")
+        (parent/"task/42/children").write_text("57")
+        command = ["java", "-jar", "/app/app.jar"]
+        actual = ["/opt/java/openjdk/bin/java", *command[1:]]
+        doc = dict(Id="test", State=dict(Pid=42, Running=True), Config=dict(Entrypoint=gate.ENTRY))
+        p = dict(gate=dict(command=command), container="test", readiness=dict(path="/r", acceptStatus=[200], jsonStatus="UP"))
+        rt = docker.Docker(p)
+        (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + command))
+        (child/"cmdline").write_bytes(gate.command_line(actual))
+        (self.root/"udp.json").write_text(json.dumps(p))
+        with patch.object(lab.instance, "Docker", return_value=rt), patch.object(rt, "inspect", return_value=doc), \
+                patch.object(rt, "probe", return_value=(200, b'{"status":"UP"}')) as probe, \
+                patch.object(docker, "Path", return_value=parent), patch.object(lab, "Path", return_value=parent), \
+                patch.object(docker.os, "readlink", return_value=actual[0]), patch.object(operation, "snapshot", return_value="same"):
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+            probe.assert_not_called()
+            row, = lab.readiness(self.root, self.root)
+            self.assertEqual(row["processFailure"], "JAVA_LAUNCHER_PATH")
+            p["gate"]["command"] = actual
+            (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + actual))
+            self.assertEqual(operation.ready_status(rt, doc, p["readiness"]), 200)
+            (child/"cmdline").write_bytes(gate.command_line(actual + ["extra"]))
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
 
     def test_measurement_excludes_wait(self):
         with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:
@@ -270,7 +317,17 @@ class Rehearsal(unittest.TestCase):
             generated=json.loads(json.dumps(generated).replace(
                 json.dumps(str(root))[1:-1],"/var/lib/"+root.name).replace(
                 json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
-        batch=lab.d213.build(generated,inbox,out)
+        package_image = lab.contract.package
+        def temurin(*args, **kwargs):
+            result = package_image(*args, **kwargs)
+            if "image_defaults" in kwargs:
+                kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
+            return result
+        with patch.object(lab.contract, "package", side_effect=temurin):
+            batch=lab.d213.build(generated,inbox,out)
+        for role in ("udp", "ingestion"):
+            self.assertEqual(batch["modules"][role]["gate"]["command"],
+                             ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
         self.assertEqual("DRAFT",batch["status"])
         rows = lab.load(out/"tls.json")["rows"]
         self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))

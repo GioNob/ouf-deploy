@@ -21,7 +21,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
-from tools.module_release import bootstrap, contract, generation, instance, install_operation
+from tools.module_release import bootstrap, contract, generation, instance, install_operation, supervised_gate
 from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia, renew
 from tools.analysis_mandate_deploy import fresh
@@ -998,7 +998,62 @@ def health(out, name):
             raise TimeoutError
 
 
-CODE = re.compile(r'"([A-Za-z_]{1,40})"\s*:\s*"([A-Z][A-Z_]{1,39})"')
+def process_failure(doc, command):
+    """Second observation for diagnostics only. Never return procfs contents."""
+    if not doc["State"]["Running"] or doc["State"]["Pid"] <= 0:
+        return "STOPPED"
+    entry = doc["Config"]["Entrypoint"]
+    if not supervised_gate.is_supervised(entry):
+        return "PROCESS"
+    parent = Path("/proc", str(doc["State"]["Pid"]))
+    try:
+        state = supervised_gate.shell_state(parent, entry, command)
+        if state != "admitted":
+            return {None:"SUPERVISOR_COMMAND", "armed":"ARMED", "arming":"ARMING"}[state]
+        child = supervised_gate.application(parent, command)
+        if child is None:
+            # Only diagnose the alternate spelling. Never admit it.
+            launchers = ("java", "/opt/java/openjdk/bin/java")
+            if command[0] in launchers and any(supervised_gate.application(parent, [exe, *command[1:]])
+                                               for exe in launchers if exe != command[0]):
+                return "JAVA_LAUNCHER_PATH"
+            return "CHILD_COMMAND" if (parent/"task"/parent.name/"children").read_text().split() else "NO_CHILD"
+        exe = os.readlink(child/"exe")
+        if (exe if "/" in command[0] else Path(exe).name) != command[0]:
+            return "EXECUTABLE"
+        return "PROCESS_CHANGED"
+    except OSError:
+        return "PROCESS_UNAVAILABLE"
+
+
+CODE = re.compile(
+    r'"(status|DATABASE|IAM|catalog|selfcheck|selfcheckCause|AGENT_REQUESTS|CURRENT_RIGHTS|'
+    r'FILE_STORAGE|PREVIEW_PAGES|ROW_CHANNEL)"\s*:\s*"(UP|DOWN|UNKNOWN|OUT_OF_SERVICE|READY|'
+    r'WAITING|INVALID|PASSED|FAILED|VERIFIED|STARTUP|OFF|DISABLED|FAILING|CONFIG_INVALID|DATABASE|'
+    r'SNAPSHOT|FRAME|IDENTITY_CONFLICT|DATABASE_ERROR|EVIDENCE_INVALID|CONFIG_DRIFT|RETRY_WAIT|PENDING)"')
+COMPONENTS = {"db", "readinessState", "startup", "discoveryFrame", "ingestionReadiness", "acquisitionAuthorization"}
+INGESTION_FAILURES = {"INGESTION_IAM_UNAVAILABLE":"IAM", "ING_DB_READINESS_FAILED":"DATABASE",
+                      "ING_SCHEMA_COMPATIBILITY_FAILED":"SCHEMA"}
+
+
+def health_diagnostic(code, raw):
+    result = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return result
+    components = body.get("components", body) if isinstance(body, dict) else None
+    if isinstance(components, dict):
+        failed = {name for name, part in components.items() if name in COMPONENTS
+                  and isinstance(part, dict) and part.get("status") in ("DOWN", "OUT_OF_SERVICE", "UNKNOWN")}
+        if "ingestionReadiness" in failed:
+            details = components["ingestionReadiness"].get("details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if isinstance(reason, str) and reason in INGESTION_FAILURES:
+                failed.add(INGESTION_FAILURES[reason])
+        if failed:
+            result["notReady"] = sorted(failed)
+    return result
 
 
 def readiness(root, out):
@@ -1014,10 +1069,12 @@ def readiness(root, out):
             rt = instance.Docker(p)
             doc = rt.inspect(p["container"])
             row["process"] = rt.process(doc, gated=False)
+            if not row["process"]:
+                row["processFailure"] = process_failure(doc, p["gate"]["command"])
             for key in ("path", "functionsPath"):
                 if p["readiness"].get(key):
                     code, raw = rt.probe(doc, p["readiness"][key])
-                    row[key] = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+                    row[key] = health_diagnostic(code, raw)
         except Exception as exc:
             row["error"] = type(exc).__name__
         rows.append(row)
