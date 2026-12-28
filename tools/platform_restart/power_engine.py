@@ -122,7 +122,8 @@ def frame(row, cfg):
 def check_exit(row):
     require(row["status"] == "exited" and not row["running"] and row["pid"] == 0,
             f"Arresto incompleto per {row['name']}")
-    return row["oom"] or row["exitCode"] != 0
+    # 143 is the ordinary answer to SIGTERM, not a forced stop.
+    return row["oom"] or row["exitCode"] not in (0, 143)
 
 
 PRODUCERS = {
@@ -216,7 +217,9 @@ class PowerController(controller.Controller):
             needs[label] = []
             for dependency in cfg.get("dependencies", {}).get(role_name, []):
                 matches = [name for name, key in roles.items() if key == dependency]
-                needs[label].extend(matches or [dependency])
+                # Absent from the photograph means provided elsewhere, for example the IAM of the
+                # organization. The publications and the readiness probe still decide.
+                needs[label].extend(matches)
         # Preserve the configured sequence among independent services.
         ordered = {}
         while needs:

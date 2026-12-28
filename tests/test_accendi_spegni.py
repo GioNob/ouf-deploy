@@ -624,6 +624,35 @@ class PowerTests(unittest.TestCase):
             self.run_cycle("start")
         self.assertFalse(any(e[0] == "start" for e in self.docker.events))
 
+    def test_token_consumers_wait_for_the_public_entrance(self):
+        """28/12/2026, VPS. Token jobs reach Keycloak through Caddy, consumers started before it waited in vain."""
+        cfg = power.read(power.CONFIG)
+        order = [r[0] for r in cfg["roles"]]
+        for consumer in ("(?:udp|ingestion)-evidence-read", "gateway-operational-owner", "onboarding", "udp", "ingestion"):
+            for producer in ("keycloak", "caddy"):
+                self.assertIn(producer, cfg["dependencies"][consumer])
+                self.assertLess(order.index(producer), order.index(consumer))
+        for label, needs in cfg["dependencies"].items():
+            for need in needs:
+                self.assertLess(order.index(need), order.index(label), f"{label} prima di {need}")
+
+    def test_updated_order_accepts_the_photograph_of_the_old_one(self):
+        """28/12/2026. The corrected order must not refuse the photograph left on the server."""
+        for phase in ("on", "off"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.run_cycle("stop")
+                if phase == "on":
+                    self.run_cycle("start")
+                roles = self.cfg["roles"]
+                roles.insert(0, roles.pop([r[0] for r in roles].index("caddy")))
+                self.assertIn("OK", self.run_cycle("stop" if phase == "on" else "start"))
+
+    def test_ordinary_termination_is_not_forced(self):
+        row = dict(name="x", status="exited", running=False, pid=0, oom=False)
+        self.assertFalse(power_engine.check_exit(dict(row, exitCode=143)))
+        self.assertTrue(power_engine.check_exit(dict(row, exitCode=137)))
+
     def test_guard_state_after_a_real_reboot(self):
         """28/12/2026, VPS. After the boot the supervisor left the lease in QUIESCING."""
         from contextlib import nullcontext

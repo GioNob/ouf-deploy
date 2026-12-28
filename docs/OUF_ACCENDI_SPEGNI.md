@@ -50,3 +50,18 @@ bash tests/integration/accendi_spegni_docker.sh /usr/bin/docker /usr/bin/python3
 ```
 
 L'ultima prova si esegue dal checkout come root in un container Linux privilegiato con `--pid=host`, socket locale in `/run/docker.sock` e immagine già presente (`python:3.13-slim` o terzo argomento). Crea una rete interna, tre container e una cartella temporanea nel /run del nodo tramite /proc/1/root. Non usa R3 o systemd. La confezione usa gli oggetti Git locali fissati dal runbook.
+
+## Imparato dal primo uso reale (28 dicembre 2026)
+
+Spegnimento in 75 secondi, accensione in 593. Ogni inciampo ha la sua prova automatica.
+
+| Che cosa è successo | Correzione |
+|---|---|
+| Dopo il riavvio la guardia di R3 restava in `QUIESCING` e l'accensione si fermava subito | Stato ammesso per la piattaforma ordinaria, con autorizzazioni negate ed elenchi vuoti |
+| Il rifiuto della guardia non diceva il motivo | Il messaggio riporta lo stato o il codice |
+| I produttori di token raggiungono Keycloak passando da Caddy, che partiva dopo: due attese da 240 secondi | Gateway e Caddy prima di chi usa i token, dipendenze dichiarate |
+| Un servizio assente dall'installazione (per esempio Keycloak dell'ente) avrebbe bloccato chi lo aspetta | Chi manca dalla fotografia è considerato esterno |
+| Una configurazione aggiornata rifiutava la fotografia precedente | L'ordine si ricalcola sulla stessa fotografia |
+| L'uscita 143 era chiamata chiusura forzata | È la risposta normale a SIGTERM |
+
+Con la guardia g2 in `QUIESCING` un altro riavvio della macchina può impedire l'avvio di Docker: prima va chiuso il ciclo di R3.

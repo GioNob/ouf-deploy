@@ -11,7 +11,7 @@ import time
 import uuid
 
 from .docker import GateHeld
-from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile
+from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile, role
 from .power_r3 import DOCKER, ROOT, SYSTEMCTL, Provider, checked, command, daemon
 from .power_units import SystemUnits, runner
 from .profile import Held, canonical, custody, integer, private_dir, require, sha, unique
@@ -77,7 +77,14 @@ class Cycle:
                         endpoint.pop("aliases", None)
             else:
                 self.photo, self.units = snapshot["containers"], snapshot["units"]
-            require(self.photo and self.state["config"] == sha(canonical(self.cfg)), "Configurazione cambiata")
+            require(self.photo, "Fotografia vuota")
+            if self.state["config"] != sha(canonical(self.cfg)):
+                # An update may reorder roles. Identities stay those of the photograph.
+                for item in self.photo:
+                    item["order"] = role(item, self.cfg)[0]
+                self.photo.sort(key=lambda s: (s["order"], s["name"]))
+                self.state["config"] = sha(canonical(self.cfg))
+                self.say("Configurazione aggiornata, ordine ricalcolato sulla stessa fotografia")
 
     def capture(self, rows, units):
         require(rows, "Nessun container acceso, non sostituisco la fotografia")
@@ -152,7 +159,8 @@ class Cycle:
         self.missing = []
         outcome = self._run(action, **options)
         forced = sorted(self.state.get("forced", {}))
-        return outcome + (", chiuso di forza: " + ", ".join(forced) if forced else "")
+        note = "; nota sulla chiusura precedente, chiuso di forza: " if action == "start" else ", chiuso di forza: "
+        return outcome + (note + ", ".join(forced) if forced else "")
 
     def next_r3_cycle(self, peers):
         # A reversal after a successful governed start needs a new stop plan.
