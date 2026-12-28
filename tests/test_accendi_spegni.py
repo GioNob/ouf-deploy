@@ -624,6 +624,42 @@ class PowerTests(unittest.TestCase):
             self.run_cycle("start")
         self.assertFalse(any(e[0] == "start" for e in self.docker.events))
 
+    def test_guard_state_after_a_real_reboot(self):
+        """28/12/2026, VPS. After the boot the supervisor left the lease in QUIESCING."""
+        from contextlib import nullcontext
+        from tools.platform_restart import power_r3
+        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+        digest = "a" * 64
+        journal = dict(bind=1, leaseAuthorized=False, startAuthorized=False, state="QUIESCING")
+        owner = dict(commonLockFile="lock", journalFile="journal", kernel=dict(tableName="t"), binding=dict(bind=1),
+                     nftPath="nft", nftSha256=digest)
+        documents = dict(profile=dict(coordinatedConfiguration="owner", coordinatedConfigurationHash=digest,
+                                      bootConfiguration="conf", bootConfigurationHash=digest),
+                         owner=owner, journal=journal,
+                         conf=dict(kernel=owner["kernel"], lockFile="lock", expectedFootprint="same"))
+        provider = power_r3.Provider.__new__(power_r3.Provider)
+        provider.cfg, provider.say = dict(pointer="pointer"), lambda _: None
+        provider.pins = dict(files={"tools/semantic_lease_kernel_migration/boot_dispatcher.py": digest})
+        sealed = (dict(observerHash=digest), dict(generation=2, bootProfile=dict(path="profile", sha256=digest)))
+        fakes = dict(sealed_receipt=lambda _: sealed, private=lambda path, *_: path, lock=lambda _: nullcontext(),
+                     document=lambda path: dict(documents[path]), tables=lambda *_: {}, empty=lambda _: None,
+                     stable=lambda x: x, digest=lambda _: "same", observe=lambda _: None)
+        with patch.multiple(boot, **fakes):
+            for state in ("QUIESCED", "BLOCKED", "QUIESCING"):
+                journal["state"] = state
+                provider.closed(blocked=True)
+            for state in ("BLOCKED", "QUIESCING"):  # right after our own stop only QUIESCED is a proof
+                journal["state"] = state
+                with self.assertRaisesRegex(Held, state):
+                    provider.closed()
+            for state in ("LEASE_READY", "LEASE_UPDATING"):
+                journal["state"] = state
+                with self.assertRaisesRegex(Held, state):
+                    provider.closed(blocked=True)
+            journal.update(state="QUIESCING", leaseAuthorized=True)
+            with self.assertRaisesRegex(Held, "autorizzazioni"):
+                provider.closed(blocked=True)
+
     def test_guard_docker_down_no_activation(self):
         def show(args, timeout):
             self.assertEqual(args[:2], [power.SYSTEMCTL, "show"])

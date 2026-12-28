@@ -130,9 +130,12 @@ class Provider:
                     require(boot.sealed_receipt(pointer) == (ptr, receipt)
                             and owner["kernel"] == conf["kernel"] and owner["commonLockFile"] == conf["lockFile"]
                             and all(journal.get(k) == v for k, v in owner["binding"].items())
-                            and journal["leaseAuthorized"] is False and journal["startAuthorized"] is False
-                            and (journal["state"] == "QUIESCED" or blocked and journal["state"] == "BLOCKED"),
-                            "Lease g2 non fermo o autorizzazioni ancora presenti")
+                            and journal["leaseAuthorized"] is False and journal["startAuthorized"] is False,
+                            "Lease g2 con autorizzazioni ancora presenti o legami diversi")
+                    # After a boot the supervisor turns BLOCKED into QUIESCING and may stay there.
+                    # Both roles are stopped and denied, so the ordinary platform may start.
+                    require(journal["state"] == "QUIESCED" or blocked and journal["state"] in ("BLOCKED", "QUIESCING"),
+                            f"Lease g2 in stato {str(journal['state'])[:32]}, non fermo")
                     nft = {"path": owner["nftPath"], "sha256": owner["nftSha256"]}
                     current = boot.tables(nft, conf["kernel"]["tableName"])
                     boot.empty(current)
@@ -144,8 +147,9 @@ class Provider:
             except BlockingIOError:
                 if attempt < 2:
                     time.sleep(1)
-            except (ValueError, OSError, subprocess.SubprocessError):
-                raise Held("Verifica del guard g2 fallita. Controllare puntatore, lock e regole nft") from None
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                code = str(exc) if re.fullmatch("[A-Z0-9_]{1,64}", str(exc)) else type(exc).__name__
+                raise Held(f"Verifica del guard g2 fallita ({code}). Controllare puntatore, lock e regole nft") from None
         raise Held("Lock del guard occupato")
 
     def invoke(self, action, output, digest=None):
