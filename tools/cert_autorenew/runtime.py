@@ -278,7 +278,7 @@ def main(path, digest, op, *args):
         tx = log["items"].get("ca", {})
         phase = tx.get("resume", tx.get("phase"))
         if phase in (authority.TRUST, authority.UNDO, authority.REMOVE, authority.DUAL):
-            inv["caPins"] = [tx["dual"], tx["new" if phase in (authority.REMOVE, authority.REPAIR) else "old"]]
+            inv["caPins"] = [tx["dual"], tx["new" if phase == authority.REMOVE else "old"]]
         if op == "trust":
             from tools.cert_autorenew.trust import deploy
             deploy(table, state, log["items"]["ca"], json.loads(read(state/"trust.job")))

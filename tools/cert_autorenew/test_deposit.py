@@ -26,6 +26,7 @@ class Deposit(unittest.TestCase):
         def openssl(label, *args, data=b""):
             return subprocess.run([shutil.which("openssl"), *args], input=data, capture_output=True, check=True)
         self.enterContext(patch.object(d.certs, "ssl", openssl))
+        self.quorum = self.enterContext(patch.object(d.ack, "quorum"))
         self.enterContext(patch.multiple(d, sync_dir=Mock(), private_dir=Mock(),
                           atomic_json=lambda path,obj,mode:path.write_text(json.dumps(obj))))
         self.enterContext(patch.multiple(d.rotation, sync_dir=Mock(),
@@ -45,6 +46,54 @@ class Deposit(unittest.TestCase):
         result = {}
         d.cycle(Mock(), result, "profile", self.pending, self.timing)
         return result
+
+    def test_ordinary_interrupted_before_first_issue_promotes_expired_ca(self):
+        from datetime import timedelta
+        self.timing.update(renewCA=False)
+        with patch.object(d, "prepare", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.advance()
+        self.assertNotIn("issuer", d.read_json(self.pending))
+        end = d.observed()[2]
+        with patch.object(d, "utc_now", return_value=end+timedelta(seconds=1)), \
+                patch.object(d, "prepare", side_effect=KeyboardInterrupt) as prepare, \
+                self.assertRaises(KeyboardInterrupt):
+            self.advance()
+        self.assertTrue(prepare.call_args.args[1])
+        self.assertTrue(d.read_json(self.pending)["authority"])
+
+    def test_power_loss_after_seal_then_refresh_needs_live_ack(self):
+        from datetime import timedelta
+        with patch.object(d.ack, "confirm"):
+            self.advance()
+        with patch.object(d.common, "overlap_time", return_value=float("inf")), \
+                patch.object(d.ack, "confirm"), patch.object(d.stores, "reconcile", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.advance()
+        self.assertEqual(d.read_json(self.pending)["phase"], d.m.REMOVE)
+        def probe(role, *args, **kw):
+            if role == "storage":
+                raise d.flow.MissingAck
+        with patch.object(d, "utc_now", return_value=d.utc_now()+timedelta(days=31)), \
+                patch.object(d.ack, "confirm", side_effect=probe), self.assertRaises(d.flow.MissingAck):
+            self.advance()
+        self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
+
+    def test_stopped_client_does_not_block_server_renewal(self):
+        old = d.observed()[0]
+        from datetime import timedelta
+        self.enterContext(patch.object(d, "utc_now", return_value=d.utc_now()+timedelta(days=21)))
+        def probe(role, *args, **kw):
+            if role == "udp":
+                raise d.flow.MissingAck
+        with patch.object(d.ack, "confirm", side_effect=probe), self.assertRaises(d.flow.MissingAck):
+            self.advance()
+        tx = d.read_json(self.pending)
+        self.assertEqual(tx["phase"], d.m.DUAL)
+        self.assertTrue(tx["interim"]["done"])
+        self.assertNotEqual(d.observed()[0], old)
+        self.assertNotEqual(d.observed()[0], tx["next"])
+        d.certs.verify(self.home/"ca.pem", self.home/"server.pem")
+        self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
 
     def test_delivery_offline_no_retirement_without_all_acks(self):
         before = d.observed()[0]

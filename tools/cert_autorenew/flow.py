@@ -16,13 +16,16 @@ class NegativeAck(ValueError):
 def move(tx, phase):
     tx.update(phase=phase, passed=[], waiting={})
     tx.pop("roll", None)
-    if phase in (m.CREATE, m.UNDO):
-        tx.pop("trusted", None)
+    if phase not in (m.PRODUCE, m.DELIVER):
+        tx.pop("refreshing", None)
 
 
 def each(tx, roles, effect, save, now, delays):
     """Persist each success. A failed destination never breaks the sweep."""
     passed = tx.setdefault("passed", [])
+    if tx.get("phase") in (m.DUAL, m.ACK, m.PROVE, m.SINGLE, m.BACK, m.OLD):
+        # A journal records file effects, never live votes from a previous sweep.
+        passed.clear()
     waiting = tx.setdefault("waiting", {})
     failure = None
     for role in roles:
@@ -51,6 +54,11 @@ def each(tx, roles, effect, save, now, delays):
 
 def drive(tx, effects, save, *, authority=True, can_return=lambda: False, elapsed=lambda: False, publish_only=False):
     """One writer. Never catch a failed journal commit as a failed external effect."""
+    if authority:
+        resume = m.resume(tx["phase"], tx.get("refreshing") and not tx.get("sealed"))
+        if resume != tx["phase"]:
+            move(tx, resume)
+            save()
     while tx["phase"] not in m.TERMINAL:
         phase = tx["phase"]
         if phase == m.ACK and publish_only:
@@ -63,14 +71,18 @@ def drive(tx, effects, save, *, authority=True, can_return=lambda: False, elapse
                 effects[phase]()
             except NegativeAck:
                 dest = m.failure(phase, "reject", can_return())
+                if phase == m.PROVE and dest == phase:
+                    # No valid return path. Reinstall trust and reload from the
+                    # committed generation on the next sweep, never spin here.
+                    move(tx, m.TRUST)
+                    save()
+                    raise MissingAck
                 if dest == phase:
                     raise
                 move(tx, dest)
                 save()
                 continue
-        dest = m.success(phase, authority, tx.get("sealed", False), tx.get("trusted", False))
-        if phase == m.DUAL:
-            tx["trusted"] = True
+        dest = m.success(phase, authority, tx.get("sealed", False), tx.get("refreshing"))
         if phase == m.PROVE:
             tx["sealed"] = True
         move(tx, dest)

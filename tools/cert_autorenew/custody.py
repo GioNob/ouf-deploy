@@ -31,7 +31,8 @@ def execute(key, state, job):
     home = key.parent / ("rotation-" + token)
     candidate, previous = home/"issuer.key", home/"old.key"
     links = key.stat().st_nlink
-    need(links == 1 or (links == 2 and previous.exists() and file(previous).samefile(key)), "CA_KEY_LINK")
+    need(links == 1 or (links == 2 and any(p.exists() and file(p).samefile(key)
+                                          for p in (candidate, previous))), "CA_KEY_LINK")
     old, new = state/"previous.pem", state/"successor.pem"
     action = job["action"]
     if action == "create":
@@ -59,6 +60,21 @@ def execute(key, state, job):
         sync_dir(state)
         return
     need(sha(file(old)) == job["old"] and sha(file(new)) == job["new"], "CA_CHANGED")
+    if action == "pause":
+        private_dir(home)
+        if previous.exists():
+            certs.check_key(old, file(previous))
+            certs.check_key(new, file(key))
+            if not candidate.exists():
+                os.link(key, candidate)
+                sync_dir(home)
+            need(file(candidate).samefile(key), "CA_KEY_LINK")
+            os.replace(previous, key)
+            sync_dir(key.parent)
+            sync_dir(home)
+        certs.check_key(new, file(candidate))
+        certs.check_key(old, file(key))
+        return
     if action == "activate":
         private_dir(home)
         if not previous.exists():
@@ -68,7 +84,10 @@ def execute(key, state, job):
         certs.check_key(old, file(previous))
         if candidate.exists():
             certs.check_key(new, file(candidate))
-            os.replace(candidate, key)
+            if candidate.samefile(key):  # interrupted pause before the swap
+                candidate.unlink()
+            else:
+                os.replace(candidate, key)
             sync_dir(key.parent)
             sync_dir(home)
         certs.check_key(new, file(key))

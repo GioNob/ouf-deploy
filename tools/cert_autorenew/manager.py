@@ -44,14 +44,8 @@ def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
         adapter.publish()
 
     def confirm():
-        try:
-            adapter.verify()
-        except (flow.MissingAck, FileNotFoundError, TimeoutError):
-            raise
-        except (OSError, ValueError) as error:
-            if internal:
-                raise flow.NegativeAck from error
-            raise
+        # Only the authenticated, explicit NegativeAck can authorize rollback.
+        adapter.verify()
 
     def valid():
         return internal and adapter.valid_old()
@@ -98,9 +92,27 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         log = json.loads(expiry.read(path))
     except FileNotFoundError:
         log = dict(last=0, items={})
-    if now < log["last"]:
-        print("Orologio arretrato, in attesa", flush=True)
-        return 75
+    corrected = now < log["last"]
+    clock = directory/"orologio.json"
+    if corrected:
+        # Keep the original journal intact until a second advancing local
+        # sample confirms the correction. No network time source is assumed.
+        try:
+            sample = json.loads(expiry.read(clock))
+        except FileNotFoundError:
+            sample = {}
+        if sample.get("last") != log["last"] or sample["now"] >= now:
+            save(clock, dict(last=log["last"], now=now))
+            print("Orologio arretrato, attendo una seconda lettura", flush=True)
+            return 75
+        for item in log["items"].values():
+            model.rebase(item, now)
+            item.pop("slot", None)
+        ca = log["items"].get("ca", {})
+        if "until" in ca and "overlapDays" in ca:
+            ca["until"] = authority.deadline(now, ca["overlapDays"], ca["latest"])
+        print("Ora corretta, attese ricalcolate", flush=True)
+    clock.unlink(missing_ok=True)
     rows, inv = table["rows"], table["inventory"]
     source = inv.get("certificateSettings")
     status = None
@@ -131,7 +143,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             raise ValueError("Ritiro durante un rinnovo incompleto")
         del items[removed]
     outcomes = {}
-    dirty = changed or not (directory/"scadenze.json").exists()
+    dirty = corrected or changed or not (directory/"scadenze.json").exists()
     if source:
         try:
             dirty |= (log.get("download") != status or
@@ -183,7 +195,10 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         phase = ca.get("phase", OK)
         if returning and role == request and state.get("rollover"):
             raise ValueError("Ritorno gestito dal passaggio CA")
-        if row["adapter"] == "internal" and phase not in (OK, DONE, authority.HOLD):
+        previous = (row["adapter"] == "internal" and not ca.get("forwardOnly")
+                    and model.ordinary_days(phase, now, ca.get("oldEnd", 0), cfg["days"],
+                                            switched=ca.get("switched"), sealed=ca.get("sealed")))
+        if row["adapter"] == "internal" and phase not in (OK, DONE, authority.HOLD) and not previous:
             continue
         if request and request != role:
             continue
@@ -241,7 +256,10 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                                            failures=state.get("failures", 0),
                                            binding=binding, renewCA=renew_ca,
                                            advance=cfg["advance"], attempt=os.urandom(32).hex(), force=bool(request))
-        if row["adapter"] == "internal" and phase == authority.HOLD:
+        if previous:
+            state.update(signer=ca["old"], previousSigner=True,
+                         days=min(state["days"], previous))
+        elif row["adapter"] == "internal" and phase == authority.HOLD:
             state["signer"] = ca["new"]
         if row["adapter"] in ("storage", "r3") and row.get("authority") in config:
             parent = config[row["authority"]]
@@ -257,6 +275,14 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         dirty = True
         checkpoint()
         adapter = ADAPTERS[row["adapter"]]
+        if previous and not ca.get("paused"):
+            # Only the custodian handles private keys. Journal intent before
+            # switching the systemd issuer credential, including lost replies.
+            ca["paused"] = True
+            checkpoint()
+            authority.custody(directory, ca, "pause")
+            log["signer"] = ca["old"]
+            checkpoint()
         def record():
             if row["adapter"] == "internal" and phase == authority.HOLD and state.get("new"):
                 original = ca["completed"][role]

@@ -51,6 +51,7 @@ def atomic_json(path, data, mode):
             out.flush()
             os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
+            out.close()
             os.replace(staged, path)
             sync_dir(path.parent)
         finally:

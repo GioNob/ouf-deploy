@@ -16,6 +16,43 @@ class PowerLoss(BaseException):
 
 
 class Authority(unittest.TestCase):
+    def test_waiting_dual_renews_other_leaf_with_previous_issuer(self):
+        self.simulate()
+        def trust(folder, role, mode):
+            if role == "mcp" and mode == "stage":
+                raise ca.flow.MissingAck
+        self.trust.side_effect = trust
+        self.cycle()
+        self.assertEqual(self.state()["phase"], ca.DUAL)
+        with patch.object(manager, "transition", side_effect=self.renew) as renewal:
+            manager.cycle(self.table, self.home, "udp", now=1)
+            renewal.assert_called_once()
+            self.assertEqual(renewal.call_args.args[0]["signer"], self.pin)
+        self.assertEqual(self.state()["phase"], ca.DUAL)
+
+    def test_clock_correction_releases_real_wait(self):
+        self.simulate()
+        self.trust.side_effect = OSError
+        self.cycle(50*ca.DAY)
+        self.trust.side_effect = None
+        self.cycle(1)
+        self.cycle(2)
+        self.assertEqual(self.state()["phase"], ca.HOLD)
+        self.assertLess(self.state()["until"], 101*ca.DAY)
+
+    def test_dual_replies_cannot_be_collected_across_reboots(self):
+        self.simulate()
+        absent = "udp"
+        def trust(folder, role, mode):
+            if mode == "stage" and role == absent:
+                raise ca.flow.MissingAck
+        self.trust.side_effect = trust
+        self.cycle()
+        absent = "mcp"
+        self.cycle(self.state()["retry"])
+        self.assertEqual(self.state()["phase"], ca.DUAL)
+        self.target.publish.assert_not_called()
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.pin = ca.digest(b"old")
@@ -27,6 +64,22 @@ class Authority(unittest.TestCase):
         self.actions = []
         self.end = 100*ca.DAY
         (self.home/"ca.pem").write_bytes(b"old")
+
+    def test_peer_already_switched_can_renew_while_other_ack_is_missing(self):
+        self.simulate()
+        self.target.verify.side_effect = [ca.flow.MissingAck(), None]
+        self.cycle()
+        self.assertEqual(self.state()["phase"], ca.ACK)
+        log = json.loads((self.home/"giornale.json").read_bytes())
+        log["items"]["ca"]["completed"]["udp"]["new"] = "due"
+        adapters.save(self.home/"giornale.json", log)
+        self.target.publish.reset_mock()
+        self.target.refresh_expired.side_effect = [True]
+        self.target.verify.side_effect = [ca.flow.MissingAck(), None]
+        self.cycle(self.state()["retry"])
+        self.assertEqual(self.state()["phase"], ca.ACK)
+        self.target.publish.assert_called_once_with(False)
+        self.assertEqual(self.state()["passed"], ["udp"])
 
     def test_intervals(self):
         obj = dict(schema="ouf.certificate-settings.v1", author="test", date="2026-01-01T00:00:00Z",
@@ -54,6 +107,20 @@ class Authority(unittest.TestCase):
         self.assertNotIn("finish", self.actions)
         self.proof.side_effect = None
         self.assertEqual(self.cycle(self.state()["retry"]), 0)
+
+    def test_individual_proofs_do_not_authorize_retirement_without_snapshot(self):
+        self.simulate()
+        self.cycle()
+        def missing(folder, role, mode):
+            if mode == "quorum":
+                raise ca.flow.MissingAck
+            self.actions.append((role, mode))
+        self.trust.side_effect = missing
+        self.cycle(self.state()["until"])
+        self.assertEqual(self.proof.call_count, 2)
+        self.assertEqual(self.state()["phase"], ca.PROVE)
+        self.assertNotIn(("root", "new"), self.actions)
+        self.assertNotIn("finish", self.actions)
 
     def test_long_outage_does_not_read_old_leaves_before_creation(self):
         self.simulate()
@@ -188,6 +255,7 @@ class Authority(unittest.TestCase):
             checkpoint()
         self.renew = leaf
         self.enterContext(patch.object(ca.expiry, "dates", dates))
+        self.enterContext(patch.object(ca, "future", return_value=False))
         self.enterContext(patch.object(manager.expiry, "monitor", return_value=0))
         self.enterContext(patch.object(ca, "custody", side_effect=key))
         self.trust = self.enterContext(patch.object(ca, "trust", side_effect=trust))
@@ -206,6 +274,7 @@ class Authority(unittest.TestCase):
             obj.refresh_expired = self.target.refresh_expired
             return obj
         adapters.Internal.side_effect = factory
+        self.enterContext(patch.dict(manager.ADAPTERS, internal=adapters.Internal))
 
     def cycle(self, now=0):
         return manager.cycle(self.table, self.home, "ca", now=now)
@@ -221,13 +290,14 @@ class Authority(unittest.TestCase):
         self.assertEqual(self.cycle(899), 75)
         self.assertEqual(self.trust.call_count, 3)
         self.trust.side_effect = lambda _, role, mode: self.actions.append((role, mode))
-        self.target.verify.side_effect = [OSError(), None, None]
+        self.target.verify.side_effect = [OSError(), None, None, None]
         self.assertEqual(self.cycle(900), 75)
         self.assertEqual(self.state()["phase"], ca.ACK)
         self.assertEqual(self.state()["passed"], ["udp"])
         self.assertEqual(self.cycle(2700), 75)
         tx = self.state()
-        self.assertEqual(tx["phase"], ca.HOLD)
+        self.assertEqual(tx["phase"], ca.HOLD, (tx.get("reason"), tx.get("waiting")))
+        self.assertEqual(self.target.verify.call_count, 4)
         self.assertEqual(self.cycle(tx["until"]-1), 75)
         self.proof.side_effect = [None, OSError()]
         self.assertEqual(self.cycle(tx["until"]), 75)
@@ -241,7 +311,10 @@ class Authority(unittest.TestCase):
         self.simulate()
         self.cycle()
         tx = self.state()
-        self.trust.side_effect = OSError()
+        def fail_removal(folder, role, mode):
+            if mode == "new":
+                raise OSError
+        self.trust.side_effect = fail_removal
         self.assertEqual(self.cycle(tx["until"]), 75)
         self.assertEqual(self.state()["phase"], ca.REMOVE)
         self.assertNotIn("finish", self.actions)
@@ -401,7 +474,7 @@ class Authority(unittest.TestCase):
                             "mcp", "mcp.example", uri=uri)
             elif cmd[-1] == "ouf-fiducia.service":
                 job = json.loads((self.home/"trust.job").read_bytes())
-                if job["role"] == "root":
+                if job["role"] == "root" and job["mode"] != "quorum":
                     new = (self.home/"successor.pem").read_bytes()
                     old = (self.home/"previous.pem").read_bytes()
                     chain.write_bytes(dict(dual=old.rstrip()+b"\n"+new, new=new, old=old)[job["mode"]])

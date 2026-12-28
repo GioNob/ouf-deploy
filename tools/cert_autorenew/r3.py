@@ -113,20 +113,21 @@ def timing():
     return data["days"], data["advance"], data["force"], data["attempt"]
 
 
-def prepare(scope, old, now, signing=None):
+def prepare(scope, old, now, signing=None, *, days=None):
+    days = days or timing()[0]
     ca, issuer = (signing/'ca.pem', signing/'issuer.key') if signing else (CA, ISSUER)
     private_dir(CONFIG)
     need(tls.digest(tls.read_file(ca)) == scope["pins"]["ca"], "R3_CA_DRIFT")
     info = issuer.lstat()
     need(info.st_uid == info.st_gid == 0 and info.st_mode == 0o100600 and info.st_nlink == 1,
          "R3_ISSUER_CUSTODY")
-    need(certs.dates(ca.read_bytes())[1] > now + timedelta(days=timing()[0]), "R3_CA_ROLLOVER_REQUIRED")
+    need(certs.dates(ca.read_bytes())[1] > now + timedelta(days=days), "R3_CA_ROLLOVER_REQUIRED")
     window = Path(tempfile.mkdtemp(prefix="rotation-", dir=WORK))
     issued = []
     for host in HOSTS:
         directory = window / host
         directory.mkdir(mode=0o700)
-        profile = SimpleNamespace(HOST=host, P256=True, LEAF_DAYS=timing()[0],
+        profile = SimpleNamespace(HOST=host, P256=True, LEAF_DAYS=days,
                                   TARGETS={"ca.pem": (ca,), "issuer.key": (issuer,)})
         certs.prepare_pair(directory, False, profile=profile)
         issued.append(tuple((directory / name).read_bytes() for name in ("server.pem", "server.key")))
@@ -156,7 +157,7 @@ def install(tx, side):
     validate(raw, scope["pins"])
     files = scope["files"]
     current = hashes(live(files))
-    need(all(h in (old, new) for h, old, new in zip(current, tx["old"], tx["new"])), "R3_TLS_DRIFT")
+    need(all(h in (old, new) for h, old, new in zip(current, tx.get("baseline", tx["old"]), tx["new"])), "R3_TLS_DRIFT")
     for i, row in enumerate(files):
         if current[i] != tx[side][i]:
             atomic_bytes(Path(row["source"]), raw[i], row["uid"])
@@ -172,7 +173,8 @@ def checkpoint(tx, phase):
 
 def refresh_expired(tx, now):
     """Replace an expired, unfinished window without trusting a torn pair for return."""
-    if tx["phase"] in m.TERMINAL or expiry(snapshot(tx, "new")) > now:
+    if tx["phase"] in m.TERMINAL or (now >= datetime.fromisoformat(tx["started"])
+                                     and expiry(snapshot(tx, "new")) > now):
         return tx
     fresh = replacement(tx, now)
     checkpoint(fresh, "switch")
@@ -210,15 +212,14 @@ def resume(tx, owner, now):
                 owner.start()
             owner.confirm(tx[side])
             owner.verify(tx[side])
-        except (flow.MissingAck, BlockingIOError):
+        except flow.NegativeAck as error:
+            if side == "new":
+                tx["failure"] = failure_kind(error)
             raise
         except Exception as error:
             if tx.get("rolling") and failure_kind(error) == "RETRY":
                 raise flow.MissingAck from error
-            if not valid() or side == "old":
-                raise
-            tx["failure"] = failure_kind(error)
-            raise flow.NegativeAck from error
+            raise
 
     if tx["phase"] in (m.RETURN, m.BACK) and not valid():
         flow.move(tx, m.maintenance(tx["phase"], previous_expired=True))
@@ -374,16 +375,36 @@ class Owner:
                  "R3_RESTART_EPOCH")
             if role == "adapter":
                 # Southbound is still serving the previous pair under dual trust.
-                self.verify(expected, adapter_only=True)
+                if tx["phase"] == m.DUAL:
+                    ack.confirm("r3-provider", "r3-ca", None, None,
+                                ca_anchors(WORK/tx["runId"], "dual"), staging=True, trust_only=True)
+                else:
+                    self.verify(expected, adapter_only=True)
             progress.update(index=progress["index"]+1, before=current)
             atomic_json(journal_path, tx, 0o600)
 
     def confirm(self, expected, anchors=None, staging=False):
+        if staging:
+            # Even a torn installation or expired disk leaf must not force a
+            # TLS handshake. Only the local process can attest its trust set.
+            for role in ("r3-provider", "r3-southbound"):
+                ack.confirm(role, "r3-ca", None, None, anchors, staging=True, trust_only=True)
+            return
         raw = live(tls.select(self.policies))
         need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
         issuer = certs.fingerprint(tls.read_file(CA))
         for role, (cert, _) in zip(("r3-provider", "r3-southbound"), pairs(raw)):
             ack.confirm(role, "r3-ca", certs.fingerprint(cert), issuer, anchors or [issuer], staging=staging)
+
+    def quorum(self, expected, anchors, client_anchors):
+        raw = live(tls.select(self.policies))
+        need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
+        issuer = certs.fingerprint(tls.read_file(CA))
+        need(issuer == anchors[1], "R3_CA_DRIFT")
+        cohort = {role: ack.observation(certs.fingerprint(cert), issuer, anchors)
+                  for role, (cert, _) in zip(("r3-provider", "r3-southbound"), pairs(raw))}
+        cohort["semantic"] = ack.observation(None, None, client_anchors)
+        ack.quorum("r3-ca", cohort)
 
     def verify(self, expected, *, application=True, adapter_only=False):
         import probes
@@ -561,6 +582,7 @@ def authority_window(owner, scope, raw, now, options):
     sync_dir(WORK)
     return dict(phase=m.success(m.CREATE), runId=window.name, scope=scope, chain=chain, previous=previous,
                 files=hashes(raw), bundles=bundles, since=now.timestamp(), options=options,
+                oldEnd=certs.dates(old)[1].timestamp(),
                 end=certs.dates(new)[1].isoformat(),
                 until=max(latest+timedelta(seconds=1),
                           now+timedelta(days=options["overlapDays"])).isoformat())
@@ -594,7 +616,8 @@ def replace_spent(tx, window, now):
     sync_dir(fresh)
     sync_dir(WORK)
     tx.setdefault("expired", []).append(window.name)
-    tx.update(runId=fresh.name, forwardOnly=True, trusted=False, sealed=False, end=certs.dates(new)[1].isoformat(),
+    tx.pop("refreshing", None)
+    tx.update(runId=fresh.name, forwardOnly=True, sealed=False, end=certs.dates(new)[1].isoformat(),
               until=(now+timedelta(days=options["overlapDays"])).isoformat())
     if "stores" in tx:
         tx["admittedStores"] = list(tx.pop("stores").values())
@@ -692,7 +715,7 @@ def ca_step(tx, owner, now):
         raw = live(scope["files"])
         if "leaf" in tx:
             leaf = tx["leaf"]
-            need(all(a in (b, c) for a,b,c in zip(hashes(raw), leaf["old"], leaf["new"])), "R3_TLS_DRIFT")
+            need(all(a in (b, c) for a,b,c in zip(hashes(raw), leaf.get("baseline", leaf["old"]), leaf["new"])), "R3_TLS_DRIFT")
             tx["forwardOnly"] = True
         else:
             need(hashes(raw) == tx["files"], "R3_PAIR_CHANGED")
@@ -712,12 +735,15 @@ def ca_step(tx, owner, now):
     def anchors(mode):
         return ca_anchors(window, mode)
 
+    def client_anchors(mode):
+        pins = list(anchors(mode))
+        if mode == "dual":
+            pins.extend(certs.fingerprint(tls.read_file(WORK/name/"ca.pem")) for name in tx.get("expired", []))
+        return pins
+
     def client(mode, staging=False):
         def confirm():
-            pins = anchors(mode)
-            if mode == "dual":
-                pins.extend(certs.fingerprint(tls.read_file(WORK/name/"ca.pem")) for name in tx.get("expired", []))
-            ack.confirm("semantic", "r3-ca", None, None, pins, staging=staging)
+            ack.confirm("semantic", "r3-ca", None, None, client_anchors(mode), staging=staging)
         try:
             confirm()
         except flow.NegativeAck:
@@ -729,14 +755,51 @@ def ca_step(tx, owner, now):
             owner.remount(tx, mode)
             confirm()
 
+    def ordinary():
+        days, advance = timing()[:2]
+        days = m.ordinary_days(tx["phase"], now.timestamp(), tx.get("oldEnd", 0), days,
+                               switched=tx.get("switched"), sealed=tx.get("sealed"))
+        if not days:
+            return
+        job = tx.get("interim")
+        if not job or job.get("done") or expiry(snapshot(job, "new")) <= now:
+            raw = list(live(scope["files"]))
+            if not job or job.get("done"):
+                need(hashes(raw) == tx["files"], "R3_PAIR_CHANGED")
+                if expiry(raw) > now+timedelta(days=min(advance, days//2)):
+                    return
+            else:
+                need(all(a in (b, c) for a,b,c in zip(hashes(raw), job["old"], job["new"])),
+                     "R3_TLS_DRIFT")
+            job = tx["interim"] = prepare(scope, raw, now, days=days)
+            tx["forwardOnly"] = True
+            end = expiry(snapshot(job, "new")) + timedelta(seconds=1)
+            tx["until"] = max(datetime.fromisoformat(tx["until"]), end).isoformat()
+            save()
+        install(job, "new")
+        # Replace the baseline only after an exact triplet readback. The
+        # successor is still staged and rollback to its old snapshot is barred.
+        tx["files"] = job["new"]
+        tx["leaf"]["baseline"] = job["new"]
+        save()
+        roll(job["new"])
+        owner.confirm(job["new"], anchors("dual"))
+        job["done"] = True
+        save()
+
     def stage():
-        if not tx.get("forwardOnly") and ("leaf" not in tx or expiry(snapshot(tx["leaf"], "old")) > now):
+        try:
             client("dual", True)
+            expected = tx.get("current", tx.get("files"))
             try:
-                owner.confirm(tx["files"], anchors("dual"), staging=True)
+                owner.confirm(expected, anchors("dual"), staging=True)
             except flow.NegativeAck:
-                roll(tx["files"])
-                owner.confirm(tx["files"], anchors("dual"), staging=True)
+                roll(expected)
+                owner.confirm(expected, anchors("dual"), staging=True)
+        except (flow.MissingAck, TimeoutError, BlockingIOError):
+            ordinary()
+            raise
+        tx["switched"] = True
 
     def valid():
         return (not tx.get("sealed") and not tx.get("forwardOnly") and "leaf" in tx
@@ -751,25 +814,22 @@ def ca_step(tx, owner, now):
     def roll(expected):
         try:
             owner.roll(tx, CA_PENDING, expected)
-        except (flow.MissingAck, TimeoutError, BlockingIOError):
+        except (flow.NegativeAck, flow.MissingAck):
             raise
         except Exception as error:
-            if failure_kind(error) == "RETRY":
+            if isinstance(error, OSError) or failure_kind(error) == "RETRY":
                 raise flow.MissingAck from error
-            if not valid():
-                raise
-            raise flow.NegativeAck from error
+            raise
 
     def prove(mode="dual", restart=True):
         expected = tx["current"]
-        if tx.get("sealed") and tx["phase"] == m.ACK:
-            publish("new")
-            mode = "new"
         if restart:
             roll(expected)
         owner.confirm(expected, anchors(mode))
         client(mode)
         owner.verify(expected)
+        if tx["phase"] == m.PROVE:
+            owner.quorum(expected, anchors(mode), client_anchors(mode))
         atomic_json(MANAGED, scope if tx["phase"] in m.BACKWARD else tx["leaf"]["scope"], 0o600)
 
     def cleanup():
@@ -779,23 +839,35 @@ def ca_step(tx, owner, now):
             sync_dir(directory)
 
     phase = tx["phase"]
-    if ("end" in tx and datetime.fromisoformat(tx["end"]) <= now
+    corrected = now.timestamp() < tx.get("clock", tx.get("since", 0))
+    if corrected:
+        m.rebase(tx, now.timestamp())
+        tx["until"] = max(now+timedelta(days=tx["options"]["overlapDays"]),
+                          expiry(live(scope["files"]))+timedelta(seconds=1)).isoformat()
+    tx["clock"] = now.timestamp()
+    if ("end" in tx and (datetime.fromisoformat(tx["end"]) <= now + timedelta(days=timing()[0])
+                         or corrected and certs.dates(tls.read_file(window/"ca.pem"))[0] > now)
             and phase not in (*m.TERMINAL, m.DISCARD, m.FINISH)):
         window = replace_spent(tx, window, now)
         phase = tx["phase"]
     if phase in (m.RETURN, m.BACK, m.UNDO, m.OLD) and not valid():
         flow.move(tx, m.maintenance(phase, previous_expired=True))
         save()
+    if phase == m.DUAL and "interim" in tx and not tx["interim"].get("done"):
+        ordinary()
     if "leaf" in tx and phase not in (*m.BACKWARD, *m.TERMINAL, m.FINISH, m.PRODUCE):
         job = timing()
         forced = (phase == m.HOLD and len(job) > 5 and job[2] and not job[5]
                   and job[3] != tx.get("refreshAttempt"))
-        if forced or expiry(snapshot(tx["leaf"], "new")) <= now + timedelta(days=job[1]):
+        if (forced or now < datetime.fromisoformat(tx["leaf"]["started"])
+                or expiry(snapshot(tx["leaf"], "new")) <= now + timedelta(days=job[1])):
             if forced:
                 tx["refreshAttempt"] = job[3]
             if phase in (m.TRUST, m.DUAL):
                 issue()
             else:
+                if tx.get("switched") and m.ordinary_refresh(phase, tx.get("sealed")):
+                    tx["refreshing"] = True
                 flow.move(tx, m.maintenance(phase, expired=True))
             save()
     effects = {
@@ -852,12 +924,13 @@ def tick(cfg, now):
         raw = live(scope["files"])
         need(hashes(raw) == read_json(ACTIVE), "R3_TLS_DRIFT")
         leaf_end, ca_end = expiry(raw), certs.dates(tls.read_file(CA))[1]
-        need(all(certs.dates(cert)[0] <= now for cert, _ in pairs(raw)), "R3_CLOCK_REGRESSED")
+        future = any(certs.dates(cert)[0] > now for cert, _ in pairs(raw))
         due, _ = renewal.due((None, leaf_end, ca_end), now, timing()[1], 0)
         options = timing()[4] if len(timing()) > 4 else dict(days=365, advance=120, overlapDays=91)
         ca_due = not rollover and (ca_end <= now+timedelta(days=options["advance"])
                                    or (len(timing()) > 5 and timing()[5]))
-        if not ca_due and not due and not timing()[2]:
+        ca_due |= certs.dates(tls.read_file(CA))[0] > now
+        if not ca_due and not due and not future and not timing()[2]:
             validate(raw, scope["pins"])
             notify("OK", observed=raw, sequence=owner.version, leafNotAfter=leaf_end.isoformat(),
                    caNotAfter=ca_end.isoformat(), caWarning=ca_end - now <= timedelta(days=180))

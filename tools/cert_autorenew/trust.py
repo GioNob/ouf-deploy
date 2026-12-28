@@ -6,7 +6,8 @@ import stat
 from . import runtime
 from .adapters import atomic
 from .authority import digest, TRUST, REMOVE, UNDO, DUAL, SINGLE, OLD, retained, bundle
-from .ack import confirm, NegativeAck
+from .ack import confirm, NegativeAck, quorum, observation
+from .model import PROVE
 from .identity import fingerprint
 from .runtime import require
 from tools.site_profile.expiry import read
@@ -37,6 +38,13 @@ def deploy(table, folder, tx, job):
     extra = retained(folder, tx)
     anchors["dual"] = bundle(folder, tx)
     require(all(digest(raw) == tx[k] for k, raw in anchors.items()))
+    if mode == "quorum":
+        require(role == "root" and tx["phase"] == PROVE and inv["caSha256"] == tx["dual"])
+        signer = fingerprint(successor)
+        pins = [fingerprint(previous), signer, *map(fingerprint, extra)]
+        quorum("ca", {name: observation(tx["completed"][name]["new"], signer, pins)
+                      for name in tx["leaves"]})
+        return
     if mode in ("stage", "loaded"):
         require(role in tx["leaves"] and (tx["phase"] == DUAL if mode == "stage" else tx["phase"] in (SINGLE, OLD)))
         old, new = fingerprint(previous), fingerprint(successor)

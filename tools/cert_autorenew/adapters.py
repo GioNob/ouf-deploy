@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from .identity import validate
+from .identity import future, validate
 from .flow import MissingAck, NegativeAck
 from tools.site_profile import expiry
 
@@ -95,7 +95,8 @@ class Internal:
     def issue(self):
         # No probe, destination read or predecessor validation before signing.
         # A crash can leave an expired successful job before its first receipt.
-        if self.new[0].exists() and next(expiry.dates(self.new[0])) <= time.time():
+        if self.new[0].exists() and (next(expiry.dates(self.new[0])) <= time.time()
+                                     or future(self.new[0], time.time())):
             self.tx["attempt"] = os.urandom(32).hex()
             self.new = [p.parent.parent/self.tx["attempt"]/p.name for p in self.new]
         current = self.stage(self.tx["attempt"], self.new)
@@ -124,7 +125,8 @@ class Internal:
                    days=self.tx["days"], names=self.row["names"], uri=self.row["uri"], usage=self.row["usage"])
         if "signer" in self.tx:
             job["signer"] = self.tx["signer"]
-            job["signingPem"] = expiry.read(self.state/"successor.pem").decode("ascii")
+            ca = self.state/("previous.pem" if self.tx.get("previousSigner") else "successor.pem")
+            job["signingPem"] = expiry.read(ca).decode("ascii")
         save(self.state/(self.role+".job"), job)
         try:
             run("systemctl", "start", "ouf-certificati@"+self.role+".service")
@@ -134,7 +136,6 @@ class Internal:
             raise
         if "signer" not in self.tx:
             return self.check(paths)
-        ca = self.state/"successor.pem"
         if hashlib.sha256(expiry.read(ca)).hexdigest() != self.tx["signer"]:
             raise ValueError("Firmatario inatteso")
         for path in paths:
@@ -147,7 +148,7 @@ class Internal:
         if not self.tx.get("new"):
             return False
         end, = expiry.dates(self.new[0], self.tx["new"])
-        if end > (time.time() if before is None else before):
+        if end > (time.time() if before is None else before) and not future(self.new[0], time.time()):
             return False
         attempt = os.urandom(32).hex()
         paths = [p.parent.parent/attempt/p.name for p in self.new]
@@ -181,7 +182,8 @@ class Internal:
         if not self.tx.get("old"):
             return False
         end, = expiry.dates(self.old[0], self.tx["old"])
-        return end > time.time() and self.check(self.old) == self.tx["old"]
+        return (end > time.time() and not future(self.old[0], time.time())
+                and self.check(self.old) == self.tx["old"])
 
     def probe_path(self):
         path = Path("/usr/libexec/ouf")/("prova-tls-"+self.row["verify"])

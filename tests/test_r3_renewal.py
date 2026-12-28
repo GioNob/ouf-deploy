@@ -85,6 +85,57 @@ class Crash(BaseException):
 
 
 class Interruptions(unittest.TestCase):
+    def test_dual_is_required_even_forward_only_or_expired(self):
+        for forward in (False, True):
+            tx = dict(phase=r3.m.DUAL, runId="rotation-abcd1234", scope=self.tx["scope"],
+                      files=self.tx["old"], leaf=self.tx, forwardOnly=forward)
+            self.confirm.side_effect = r3.flow.MissingAck
+            with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                    patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=70*(raw == self.new))), \
+                    patch.object(r3, "install") as install, self.assertRaises(r3.flow.MissingAck):
+                r3.ca_step(tx, self.owner, self.now)
+            self.assertEqual(tx["phase"], r3.m.DUAL)
+            install.assert_not_called()
+
+    def test_providers_renew_with_semantic_absent(self):
+        leaf = dict(self.tx)
+        tx = dict(phase=r3.m.DUAL, runId="rotation-abcd1234", scope=self.tx["scope"],
+                  files=self.tx["old"], leaf=leaf, oldEnd=self.now.timestamp()+100*86400,
+                  until=self.now.isoformat())
+        self.confirm.side_effect = r3.flow.MissingAck
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=75*(raw == self.new))), \
+                patch.object(r3, "prepare", return_value=dict(self.tx)) as issue, self.assertRaises(r3.flow.MissingAck):
+            r3.ca_step(tx, self.owner, self.now)
+        issue.assert_called_once_with(tx["scope"], self.old, self.now, days=90)
+        self.assertEqual(tx["phase"], r3.m.DUAL)
+        self.assertEqual(self.live, self.new)
+        self.assertTrue(tx["interim"]["done"])
+        self.owner.confirm.assert_called_once_with(self.tx["new"], ["old","new"])
+
+    def test_stopped_provider_cannot_block_install_of_ordinary_triplet(self):
+        tx = dict(phase=r3.m.DUAL, runId="rotation-abcd1234", scope=self.tx["scope"],
+                  files=self.tx["old"], leaf=dict(self.tx), oldEnd=self.now.timestamp()+100*86400,
+                  until=self.now.isoformat())
+        self.owner.confirm.side_effect = r3.flow.MissingAck
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=75*(raw == self.new))), \
+                patch.object(r3, "prepare", return_value=dict(self.tx)), self.assertRaises(r3.flow.MissingAck):
+            r3.ca_step(tx, self.owner, self.now)
+        self.assertEqual(self.live, self.new)
+        self.assertNotIn("done", tx["interim"])
+        self.assertEqual(tx["phase"], r3.m.DUAL)
+
+    def test_seal_cannot_retire_before_replacement_ack(self):
+        tx = dict(phase=r3.m.ACK, runId="rotation-abcd1234", scope=self.tx["scope"],
+                  leaf=self.tx, current=self.tx["new"], sealed=True)
+        self.owner.confirm.side_effect = r3.flow.MissingAck
+        with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                patch.object(r3, "publish_trust") as publish, patch.object(r3, "publish_client"), \
+                self.assertRaises(r3.flow.MissingAck):
+            r3.ca_step(tx, self.owner, self.now)
+        publish.assert_not_called()
+
     def test_ca_roll_keeps_both_providers_in_service(self):
         tx = dict(phase="trust", runId="rotation-abcd1234", scope=self.tx["scope"],
                   files=self.tx["old"], semantic="a"*64, leaf=self.tx)
@@ -97,7 +148,8 @@ class Interruptions(unittest.TestCase):
         self.assertEqual(self.saved[r3.CA_PENDING]["phase"], "verify-dual")
 
     def test_roll_failure_can_return_and_missing_ack_waits(self):
-        for error, phase in [(OSError(), r3.m.RETURN), (r3.flow.MissingAck(), r3.m.ACK)]:
+        for error, phase in [(r3.flow.NegativeAck(), r3.m.RETURN), (PermissionError(), r3.m.ACK),
+                             (r3.flow.MissingAck(), r3.m.ACK)]:
             tx = dict(phase=r3.m.ACK, runId="rotation-abcd1234", scope=self.tx["scope"],
                       leaf=self.tx, current=self.tx["new"])
             self.owner.roll.side_effect = error
@@ -339,7 +391,7 @@ class Interruptions(unittest.TestCase):
             self.assertEqual(self.saved[r3.ACTIVE], self.tx["new"])
 
     def test_probe_return_and_reboot(self):
-        self.owner.verify.side_effect = [OSError(), Crash(), None]
+        self.owner.verify.side_effect = [r3.flow.NegativeAck(), Crash(), None]
         with self.assertRaises(Crash):
             self.resume()
         self.assertEqual(self.live, self.old)
@@ -348,22 +400,28 @@ class Interruptions(unittest.TestCase):
         self.assertEqual(self.owner.verify.call_count, 3)
 
     def test_return_preserves_failure_across_every_checkpoint(self):
-        for error, family in ((TimeoutError(), "RETRY"), (r3.Held("R3_PAIR_CHANGED"), "REFUSED")):
-            for phase in ("verify", "return", "verify-return", "returned"):
-                with self.subTest(family=family, phase=phase):
-                    self.saved.clear()
-                    self.live = self.old.copy()
-                    self.owner.verify.side_effect = [error, None]
-                    save = r3.atomic_json
-                    def interrupt(path, data, mode):
-                        save(path, data, mode)
-                        if path == r3.PENDING and data["phase"] == phase:
-                            raise Crash
-                    with patch.object(r3, "atomic_json", interrupt), self.assertRaises(Crash):
-                        self.resume()
-                    self.assertEqual(self.resume(), "RITORNO")
-                    self.assertEqual(self.saved[r3.PENDING]["failure"], family)
-                    self.assertEqual(self.live, self.old)
+        for phase in ("verify", "return", "verify-return", "returned"):
+            with self.subTest(phase=phase):
+                self.saved.clear()
+                self.live = self.old.copy()
+                self.owner.verify.side_effect = [r3.flow.NegativeAck(), None]
+                save = r3.atomic_json
+                def interrupt(path, data, mode):
+                    save(path, data, mode)
+                    if path == r3.PENDING and data["phase"] == phase:
+                        raise Crash
+                with patch.object(r3, "atomic_json", interrupt), self.assertRaises(Crash):
+                    self.resume()
+                self.assertEqual(self.resume(), "RITORNO")
+                self.assertEqual(self.saved[r3.PENDING]["failure"], "REFUSED")
+                self.assertEqual(self.live, self.old)
+    def test_local_errors_cannot_trigger_return(self):
+        for error in (TimeoutError(), PermissionError(), ValueError(), r3.Held("R3_PAIR_CHANGED")):
+            self.owner.verify.side_effect = error
+            with self.assertRaises(type(error)):
+                self.resume()
+            self.assertEqual(self.saved[r3.PENDING]["phase"], r3.m.ACK)
+            self.assertEqual(self.live, self.new)
 
     def test_provider_and_clock_wait(self):
         self.owner.close.side_effect = [OSError(), None]
@@ -397,6 +455,13 @@ class Interruptions(unittest.TestCase):
         issue.assert_called_once_with(self.tx["scope"], self.live, self.now)
         self.assertTrue(fresh["forwardOnly"])
         self.assertEqual(self.saved[r3.PENDING]["previousRun"], self.tx["runId"])
+
+    def test_corrected_time_replaces_future_window_before_resume(self):
+        corrected = self.now - timedelta(days=120)
+        fresh = dict(self.tx, started=corrected.isoformat(), runId="rotation-next0000")
+        with patch.object(r3, "replacement", return_value=fresh):
+            self.assertEqual(r3.refresh_expired(self.tx, corrected), fresh)
+        self.assertEqual(self.saved[r3.PENDING]["started"], corrected.isoformat())
 
     def test_expired_after_return_started(self):
         tx = dict(self.tx, phase="return")

@@ -2,10 +2,11 @@
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 from . import adapters, common, settings
-from .identity import validate
+from .identity import future, validate
 from tools.site_profile import expiry
 from . import flow, model
 from .model import (CREATE, PRODUCE, TRUST, DUAL, DELIVER, ACK, HOLD, PROVE,
@@ -58,7 +59,7 @@ def begin(table, folder, log, config, now, force):
     ca = Path(inv["root"])/"ca.pem"
     end, = expiry.dates(ca, file_pin=pin)
     cfg = config["ca"]
-    if not force and end-now > cfg["advance"]*DAY:
+    if not force and end-now > cfg["advance"]*DAY and not future(ca, time.time()):
         return None
     if not settings.allowed(now, cfg):
         return {"due": True}
@@ -69,7 +70,7 @@ def begin(table, folder, log, config, now, force):
     return dict(phase=CREATE, role="ca", days=cfg["days"], advance=cfg["advance"], old=pin,
                 overlapDays=cfg["overlapDays"], binding=binding(table), attempt=os.urandom(32).hex(),
                 leaves=leaves, services=["root", *[k for k in leaves if k not in ("authorization", "postgres")]],
-                completed={}, latest=now, oldEnd=end, since=now)
+                completed={}, latest=0, oldEnd=end, since=now)
 
 
 def retained(folder, tx):
@@ -107,7 +108,7 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
             raise ValueError("Ritorno non disponibile durante questo passo")
         flow.move(tx, RETURN)
         checkpoint()
-    if not returning and now < tx.get("retry", 0):
+    if not returning and now < tx.get("retry", 0) and not tx.get("paused"):
         return
 
     def batch(roles, effect):
@@ -175,6 +176,10 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
 
     def confirm(role, back=False):
         child = tx["completed"][role]
+        if child.get("refresh") and not back:
+            publish(role)
+            del child["refresh"]
+            checkpoint()
         adapter(role).verify(back)
         child.update(phase=m.DONE, result="RITORNO" if back else "RINNOVATO")
         items[role] = dict(child, binding=binding(rows[role]), slot=settings.slot(now, config[role]))
@@ -197,9 +202,12 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                 trust(folder, role, "loaded")
             proof(folder, table, role, active_pin(log, table["inventory"]),
                   old if tx["phase"] == OLD else new)
+        if tx["phase"] == PROVE:
+            trust(folder, "root", "quorum")
 
     def stage():
         batch(leaves, lambda role: trust(folder, role, "stage"))
+        tx["switched"] = True
 
     effects = {
         CREATE: create, PRODUCE: lambda: batch(leaves, produce),
@@ -216,10 +224,17 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         if digest(expiry.read(old)) != tx["old"]:
             raise ValueError("Predecessore inatteso")
         phase = tx["phase"]
+        if tx.get("paused"):
+            custody(folder, tx, "activate")
+            log["signer"] = tx["new"]
+            del tx["paused"]
+            checkpoint()
+        if not returning and now < tx.get("retry", 0):
+            return
         if phase != CREATE and digest(expiry.read(new)) != tx["new"]:
             raise ValueError("Successore inatteso")
-        if ("new" in tx and tx["end"] <= now and
-                phase not in (FINISH, DISCARD, *model.TERMINAL)):
+        if ("new" in tx and phase not in (FINISH, DISCARD, *model.TERMINAL)
+                and (tx["end"] <= now or future(new, time.time()))):
             # An expired, unfinished successor cannot sign. Keep all public
             # anchors through the next barrier, retire only its unusable key.
             adapters.atomic(folder/(tx["new"]+".pem"), expiry.read(new))
@@ -243,7 +258,10 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
             for role, child in tx["completed"].items():
                 if child.get("new") and adapter(role).refresh_expired(now + config[role]["advance"]*DAY):
                     child.update(phase=m.ISSUED)
-                    if phase not in (TRUST, DUAL):
+                    if model.ordinary_refresh(phase, tx.get("sealed")):
+                        child["refresh"] = True
+                        flow.move(tx, ACK)
+                    elif phase not in (TRUST, DUAL):
                         flow.move(tx, model.maintenance(phase, expired=True))
                     checkpoint()
         flow.drive(tx, effects, checkpoint, can_return=valid,

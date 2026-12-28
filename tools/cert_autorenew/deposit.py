@@ -24,11 +24,11 @@ def observed():
     return certs.fingerprint(leaf), certs.dates(leaf)[1], certs.dates(ca)[1]
 
 
-def prepare(window, authority, signing=None):
+def prepare(window, authority, signing=None, days=None):
     target = site.TARGETS if signing is None else {
         name: (signing/name,) for name in ("ca.pem", "issuer.key")}
     profile = SimpleNamespace(HOST=site.HOST, CA_NAME=site.CA_NAME, TARGETS=target,
-                              CA_DAYS=site.CA_DAYS, LEAF_DAYS=site.LEAF_DAYS)
+                              CA_DAYS=site.CA_DAYS, LEAF_DAYS=days or site.LEAF_DAYS)
     certs.prepare_pair(window, authority, profile=profile)
     frames = {}
     for name in ("server.pem", "server.key", "ca.pem", "issuer.key"):
@@ -70,6 +70,11 @@ def cycle(ctx, result, profile_hash, pending, timing):
     need(WINDOW_NAME.fullmatch(tx["runId"]) and tx["profileSha256"] == profile_hash, "STORAGE_SCOPE")
     window = site.WORK/tx["runId"]
     authority = tx["authority"]
+    if epoch < tx.get("clock", tx["since"]):
+        m.rebase(tx, epoch)
+        tx["until"] = max(epoch+timing["authority"]["overlapDays"]*86400,
+                          datetime.fromisoformat(tx["previous"]["leafNotAfter"]).timestamp()+1)
+    tx["clock"] = epoch
     result["runId"] = window.name
     if tx["phase"] not in m.TERMINAL:
         private_dir(window)
@@ -138,20 +143,21 @@ def cycle(ctx, result, profile_hash, pending, timing):
                 all(datetime.fromisoformat(tx["previous"][k]) > utc_now()
                     for k in ("leafNotAfter", "caNotAfter")))
 
-    def deliver(back=False):
-        source = window/"backup" if back else window/tx["pair"]
+    def deliver(back=False, interim=None):
+        source = window/"backup" if back else window/(interim or tx["pair"])
         certs.verify(source/"ca.pem" if authority or not back else site.TARGETS["ca.pem"][0], source/"server.pem")
         certs.check_key(source/"server.pem", source/"server.key")
-        if not authority:
+        if not authority or interim:
             for name in ("ca.pem", "issuer.key"):
                 path, uid = site.TARGETS[name]
                 need(rotation.frame(path, uid, 0o600) == tx["old"][name], "ISSUER_DRIFT")
-        for name in tx["frames"]:
-            if not authority and name == "ca.pem":
+        frames = tx["interim"]["frames"] if interim else tx["frames"]
+        for name in frames:
+            if (not authority or interim) and name == "ca.pem":
                 continue
             path, uid = site.TARGETS[name]
             origin = source if back or name.startswith("server.") else window/tx["issuer"]
-            expected = tx["old" if back else "frames"][name]
+            expected = (tx["old"] if back else frames)[name]
             need(rotation.frame(origin/name, uid, 0o600) == expected, "PREPARED_FILE_DRIFT")
             current = rotation.frame(path, uid, 0o600)
             need(current == tx["old"][name] or any(current == group.get(name)
@@ -159,11 +165,11 @@ def cycle(ctx, result, profile_hash, pending, timing):
             rotation.replace(origin/name, path, window)
             need(rotation.frame(path, uid, 0o600) == expected, "STORE_READBACK")
 
-    def confirm(row, mode, staging=False):
+    def confirm(row, mode, staging=False, expected=None):
         server = row is site.SERVER
         leaf = observed()[0] if server else None
         if server:
-            expected = tx["previous"]["leafSha256"] if tx["phase"] in m.BACKWARD else tx["next"]
+            expected = expected or (tx["previous"]["leafSha256"] if tx["phase"] in m.BACKWARD else tx["next"])
             need(leaf == expected, "LEAF_DRIFT")
         issuer = certs.fingerprint(file(site.TARGETS["ca.pem"][0]).read_bytes()) if server else None
         def probe():
@@ -177,22 +183,60 @@ def cycle(ctx, result, profile_hash, pending, timing):
             need(not change.restart_container(ctx, row, evidence), "RELOAD_FAILED")
             probe()
 
+    def ordinary():
+        # A stopped client cannot prevent refreshing the still-trusted server.
+        # Keep the CA candidate and the interim receipt in the same journal.
+        previous = tx["previous"]
+        end = datetime.fromisoformat(previous["caNotAfter"]).timestamp()
+        days = m.ordinary_days(tx["phase"], epoch, end, site.LEAF_DAYS,
+                               switched=tx.get("switched"), sealed=tx.get("sealed"))
+        if not days:
+            return
+        job = tx.get("interim")
+        if not job or job["end"] <= epoch or job.get("done"):
+            due = (job["end"] if job else datetime.fromisoformat(previous["leafNotAfter"]).timestamp())
+            if due-epoch > min(site.LEAF_THRESHOLD, days//2)*86400:
+                return
+            directory = Path(tempfile.mkdtemp(dir=window))
+            frames = prepare(directory, False, days=days)
+            leaf = file(directory/"server.pem").read_bytes()
+            job = tx["interim"] = dict(pair=directory.name, frames=frames,
+                                       end=certs.dates(leaf)[1].timestamp(), leaf=certs.fingerprint(leaf))
+            tx.setdefault("torn", []).append(frames)
+            tx["until"] = max(tx["until"], job["end"]+1)
+            save()
+        deliver(interim=job["pair"])
+        confirm(site.SERVER, "old", expected=job["leaf"])
+        job["done"] = True
+        save()
+
+    def stage():
+        try:
+            batch(lambda k: confirm(clients[k], "dual", True))
+        except Exception:
+            ordinary()
+            raise
+        tx["switched"] = True
+
     def prove(mode="dual"):
-        if tx.get("sealed") and tx["phase"] == m.ACK:
-            trust("new")
-            mode = "new"
         confirm(site.SERVER, mode)
         if authority:
             for row in clients.values():
                 confirm(row, mode)
+            if tx["phase"] == m.PROVE:
+                signer, = anchors("new")
+                expected = {role: ack.observation(None, None, anchors("dual")) for role in clients}
+                expected["storage"] = ack.observation(tx["next"], signer, [signer])
+                ack.quorum("storage-ca", expected)
 
     phase = tx["phase"]
-    if phase not in (*m.TERMINAL, m.DISCARD, m.FINISH) and "issuer" in tx:
-        end = certs.dates(file(window/tx["issuer"]/"ca.pem").read_bytes())[1]
-        if end <= now:
+    if phase not in (*m.TERMINAL, m.DISCARD, m.FINISH) and ("issuer" in tx or not authority):
+        signer = window/tx["issuer"]/"ca.pem" if "issuer" in tx else site.TARGETS["ca.pem"][0]
+        start, end = certs.dates(file(signer).read_bytes())
+        if start > now or end.timestamp() <= epoch + site.LEAF_DAYS*86400:
             if authority:
                 tx.setdefault("expired", []).append(tx["issuer"])
-            else:
+            elif "old" in tx:
                 for name in ("ca.pem", "issuer.key"):
                     path, uid = site.TARGETS[name]
                     need(rotation.frame(path, uid, 0o600) == tx["old"][name], "ISSUER_DRIFT")
@@ -202,7 +246,7 @@ def cycle(ctx, result, profile_hash, pending, timing):
                     need(rotation.frame(dest, uid, 0o600) == tx["old"][name], "BACKUP_DRIFT")
                 sync_dir(window/"backup")
             authority = True
-            tx.pop("issuer")
+            tx.pop("issuer", None)
             tx.update(authority=True, forwardOnly=True, sealed=False,
                       until=epoch+timing["authority"]["overlapDays"]*86400)
             phase = m.maintenance(phase, signer_expired=True, previous_expired=True)
@@ -212,20 +256,22 @@ def cycle(ctx, result, profile_hash, pending, timing):
         flow.move(tx, m.maintenance(phase, previous_expired=True))
         save()
     if "issuer" in tx and phase not in (*m.BACKWARD, *m.TERMINAL, m.FINISH, m.PRODUCE):
-        end = certs.dates(file(window/tx["pair"]/"server.pem").read_bytes())[1]
+        start, end = certs.dates(file(window/tx["pair"]/"server.pem").read_bytes())
         force = (phase == m.HOLD and timing["force"] and not timing["renewCA"]
                  and timing.get("attempt") != tx.get("refreshAttempt"))
-        if force or end.timestamp()-epoch <= site.LEAF_THRESHOLD*86400:
+        if force or start > now or end.timestamp()-epoch <= site.LEAF_THRESHOLD*86400:
             if force:
                 tx["refreshAttempt"] = timing["attempt"]
             if phase in (m.TRUST, m.DUAL):
                 produce()
             else:
+                if tx.get("switched") and m.ordinary_refresh(phase, tx.get("sealed")):
+                    tx["refreshing"] = True
                 flow.move(tx, m.maintenance(phase, expired=True))
             save()
     effects = {
         m.CREATE: lambda: None, m.PRODUCE: produce,
-        m.TRUST: lambda: trust("dual"), m.DUAL: lambda: batch(lambda k: confirm(clients[k], "dual", True)),
+        m.TRUST: lambda: trust("dual"), m.DUAL: stage,
         m.DELIVER: deliver, m.ACK: prove, m.PROVE: prove,
         m.REMOVE: lambda: trust("new"), m.SINGLE: lambda: prove("new"),
         m.RETURN: lambda: deliver(True), m.BACK: prove, m.UNDO: lambda: trust("old"),

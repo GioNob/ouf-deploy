@@ -27,6 +27,10 @@ def fingerprint(path):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(path.read_text("ascii"))).hexdigest()
 
 
+def future(path, now):
+    return ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(str(path))["notBefore"]) > now
+
+
 def validate(row, leaf, key=None, expired=False):
     """Check independent authority, every name and EKU before comparing the identity."""
     ca = row["chain"]
@@ -36,9 +40,10 @@ def validate(row, leaf, key=None, expired=False):
 
     verify = ["verify", "-no-CApath", "-no-CAstore", "-CAfile", ca]
     if expired:
-        # Only for identifying an expired predecessor offline. It cannot be restored.
+        # Identify a predecessor offline even after a clock correction.
+        # Publication and rollback always require validity at the current time.
         end = ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(str(leaf))["notAfter"])
-        if end <= time.time():
+        if end <= time.time() or future(leaf, time.time()):
             verify.extend(["-attime", str(int(end)-1)])
     if "server" in row["usage"]:
         for host in row["names"]:
