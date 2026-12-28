@@ -834,6 +834,92 @@ class Phases(unittest.TestCase):
         self.enterContext(patch("d213.gateway_onboarding", return_value="onboarding"))
         return files
 
+    def test_window_exact(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, windowRun="123"))
+        item = dict(kind="routes", id="one", body=dict(uri="/old"))
+        self.admin.data["routes", "one"]["vars"] = [["x", "==", "y"]]
+        rows = gateway.plan_rows(self.admin, [item], [], None)
+        self.assertEqual(rows[0]["action"], "update")
+
+    def test_window_readback_extra_selector(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        rows = gateway.plan_rows(self.admin, [dict(kind="routes", id="one", body=dict(uri="/new"))], [], None)
+        gateway.check_window = Mock()
+        self.admin.on_write = lambda key, body: self.admin.data[key].update(vars=[["x", "==", "y"]])
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {})
+        self.assertFalse((gateway.path / "gateway.apply.0.receipt").exists())
+
+    def test_compensation_expiry(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        rows = gateway.plan_rows(self.admin, [dict(kind="routes", id="one", body=dict(uri="/new"))], [], None)
+        gateway.check_window = Mock(side_effect=[{}, mandate.Held("WINDOW_EXPIRED")])
+        self.admin.on_write = Mock(side_effect=mandate.Held("failed"))
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {})
+        self.assertEqual(len(self.admin.writes), 1)
+
+    def test_recovery_after_partial_compensation(self):
+        self.admin.data.clear()
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        resources = [dict(kind="services", id=name, body=dict(name=name)) for name in ("first", "second")]
+        rows = gateway.plan_rows(self.admin, resources, [], None)
+        plan = dict(rows=rows, beforeRaw=[mandate.digest(None)] * 2)
+        gateway.check_window = Mock(side_effect=[{}, {}, {}, mandate.Held("WINDOW_EXPIRED")])
+        gateway.check_state = Mock(side_effect=mandate.Held("failure"))
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, plan, "review", None, {})
+        self.assertEqual(len(self.admin.writes), 3)
+        with self.assertRaises(mandate.Held):
+            gateway.check_window_state(self.admin, plan)
+        gateway.check_window_state(self.admin, plan, recovering=True)
+        self.admin.data["services", "first"]["name"] = "foreign"
+        with self.assertRaises(mandate.Held):
+            gateway.check_window_state(self.admin, plan, recovering=True)
+
+    def test_pending_window_recovery(self):
+        self.admin.data.clear()
+        item = dict(kind="routes", id="public-mcp-endpoint", body=dict(uri="/old", status=1))
+        projected = dict(resources=[dict(kind="services", id="first", body=dict(name="first")),
+                                    dict(item, body=dict(uri="/old", status=0))])
+        path = self.root / "gateway.json"
+        path.write_bytes(mandate.canonical(projected))
+        ci = self.package.return_value[0]
+        self.package.return_value = ci, projected
+        self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(projected),
+                                      sourceSha256=mandate.digest(projected), zipSha256=ci["zipSha256"])
+        self.enterContext(patch.object(operation, "chatbot_routes"))
+        self.enterContext(patch.object(operation, "check_upstreams", return_value=set()))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
+        self.admin.data["routes", item["id"]] = deepcopy(item["body"])
+        self.window_photo([item])
+        req = dict(REQ, windowRun="123")
+        req["digest"] = mandate.intent(req)
+        apply = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        self.admin.on_write = Mock(side_effect=InterruptedError)
+        self.assertEqual(self.phase(apply)["status"], "RETRY")
+        self.admin.on_write.side_effect = None
+        with self.subTest("timestamps"), patch.dict(self.admin.data["routes", item["id"]], update_time=7):
+            gateway = operation.GatewayRelease(self.cfg, self.root, apply)
+            with self.assertRaises(mandate.Held):
+                gateway.check_window_state(self.admin, store.read(self.root/"70/gateway.snapshot"))
+        with patch("time.time", return_value=5000000000):
+            req = self.new_plan_request("72")
+            plan = self.phase(req)
+            self.assertEqual(plan["recoveringRun"], "70")
+            recovery = dict(req, phase="apply", digest=plan["digest"])
+            self.admin.on_write.side_effect = TimeoutError
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+            self.admin.on_write.side_effect = None
+            result = self.phase(recovery)
+            self.assertEqual(result["status"], "APPLIED")
+            store.save(self.root/"72/approvals", ["apply"])
+            with self.subTest("lost recovery response"):
+                self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+                self.assertEqual(self.phase(recovery), result)
+            self.assertEqual(self.phase(dict(self.return_req(result), releaseRun="72"))["status"], "RETURNED")
+        self.assertEqual(self.admin.data, {("routes", item["id"]): item["body"]})
+
     def test_window_gateway(self):
         path = self.projection()
         item = next(r for r in json.loads(path.read_bytes())["resources"] if r["id"] == "public-mcp-endpoint")

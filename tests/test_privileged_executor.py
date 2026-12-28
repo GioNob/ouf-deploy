@@ -1941,7 +1941,7 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(first.record("load-image.claim"), admitted)
                 admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
                 self.assertEqual(first.record("load-image.receipt"), admission_receipt)
-                self.assertEqual(image.engine.call_count, 2)
+                self.assertEqual(image.engine.call_count, 3)
 
                 if outcome == "unattempted":
                     with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \
@@ -3202,6 +3202,10 @@ class RoundTrip(unittest.TestCase):
                 self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
                                 separate=True, next_mode=mode)
 
+    def test_separate_return_after_create_claim(self):
+        self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
+                        separate=True, next_mode="claim-return")
+
     def test_separate_semantic_round_trip(self):
         for mode in (None, "created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal",
                      "return-signed", "return-signal", "stopped-return", "gated-return", "created-return"):
@@ -3488,6 +3492,12 @@ class RoundTrip(unittest.TestCase):
                 dns_engine.api.side_effect = lambda *_: list(containers.values())
             engine.call.return_value = {"Id": new_image, "Config": {
                 "Labels": {"org.opencontainers.image.source": "fixture"}, "Env": ["ADDED=yes"]}}
+            def engine_read(method, resource, **kwargs):
+                if resource.startswith("containers/json?all=1&filters="):
+                    self.assertIn("ouf.semantic.bootstrap", resource)
+                    return []
+                return engine.call.return_value
+            engine.call.side_effect = engine_read
             def create(name, request, image):
                 config = copy.deepcopy(semantic.configuration(request))
                 config["Hostname"] = new_id[:12]
@@ -3674,6 +3684,11 @@ class RoundTrip(unittest.TestCase):
                             self.assertRaisesRegex(mandate.Held, "SUCCESSOR_PLAN_DRIFT"):
                         c.prepare_stage(c.record("plan"))
                     self.assertFalse((root / "forward").exists())
+                if separate and run == "104" and next_mode == "claim-return":
+                    with patch.object(engine, "create", side_effect=TimeoutError()):
+                        self.assertEqual(c.execute("review-apply")["status"], "RETRY")
+                    self.assertTrue((c.path / "create.claim").is_file())
+                    return
                 if (run == "201" or separate and run == "104") and next_mode in ("detached", "stopped-return"):
                     effect = c.log.effect
                     def interrupt(name, claim, action):
@@ -3767,7 +3782,7 @@ class RoundTrip(unittest.TestCase):
                         return True
                     if not separate or next_mode not in ("tls-" + action, "wait-" + action):
                         return False
-                    def interrupt(step, version):
+                    def interrupt(step, version, *, guard=None):
                         if step == action and version == seq:
                             raise mandate.Held("R3_RENEWAL_RETRY" if next_mode.startswith("wait-")
                                                else "R3_RENEWAL_REFUSED")
@@ -4103,7 +4118,7 @@ class RoundTrip(unittest.TestCase):
                         return exercise(SimpleNamespace(root=root, counts=counts, head=head, db=db, admission=admission,
                             old=old_id, new=new_id, make_cutover=make_cutover, scenario=scenario,
                             cfg=cfg, model=model, metadata=metadata, book=book))
-                if separate and next_mode in ("stopped-return", "gated-return", "created-return"):
+                if separate and next_mode in ("stopped-return", "gated-return", "created-return", "claim-return"):
                     scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=True)
                     scenario("106", "return", source_sequence, old_id, release_next=True)
                     self.assertEqual(containers[old_id]["Config"], old["Config"])

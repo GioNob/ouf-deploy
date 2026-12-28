@@ -366,7 +366,9 @@ class GatewayRelease:
                     raise Held("GATEWAY_PENDING_PACKAGE_DRIFT")
                 after = previous["after"]
             before = self.observe("plan-get", resource, admin.get)
-            diff = field_differences(before, after)
+            strict = "windowRun" in self.req or bool(self.projection) and interrupted is not None
+            diff = ([] if strict and window_matches(resource["kind"], before, after)
+                    else field_differences(before, after, exact=strict))
             if interrupted is not None and diff and canonical(before) != canonical(previous["before"]):
                 self.diagnose("pending-after", resource, diff)
                 self.verify("pending-before", resource, before, previous["before"], "GATEWAY_PENDING_LIVE_DRIFT", exact=True)
@@ -537,8 +539,10 @@ class GatewayRelease:
         active(self.root, parent, proposal)
         return proposal["gateway"]
 
-    def check_window_state(self, admin, plan):
-        live = bodies(inventory(admin))
+    def check_window_state(self, admin, plan, *, recovering=False):
+        raw = inventory(admin)
+        need(len(plan.get("beforeRaw", ())) == len(plan["rows"]), WINDOW_DRIFT)
+        live = bodies(raw)
         for index, row in enumerate(plan["rows"]):
             body = live.pop((row["kind"], row["id"]), None)
             claim = self.path / f"gateway.apply.{index}.intent"
@@ -546,14 +550,33 @@ class GatewayRelease:
             if claim.exists():
                 entry = dict(kind=row["kind"], id=row["id"])
                 need(read(claim) == entry, WINDOW_DRIFT)
+                compensation = claim.with_suffix(".compensate")
+                if recovering and compensation.is_file() and canonical(body) == canonical(row["before"]):
+                    need(read(compensation) == dict(entry, snapshot=digest(plan)), WINDOW_DRIFT)
+                    continue
                 if receipt.exists():
                     need(read(receipt) == dict(entry, observed=digest(body))
-                         and conforms(body, row["after"]), WINDOW_DRIFT)
+                         and window_matches(row["kind"], body, row["after"]), WINDOW_DRIFT)
                     continue
                 if window_matches(row["kind"], body, row["after"]):
                     continue
-            need(canonical(body) == canonical(row["before"]), WINDOW_DRIFT)
+            need(canonical(body) == canonical(row["before"])
+                 and digest(raw[row["kind"]].get(row["id"])) == plan["beforeRaw"][index], WINDOW_DRIFT)
         need(not live, WINDOW_DRIFT)
+
+    def verify_recovery(self, admin, current, snapshot):
+        from d213 import gateway_onboarding
+        directory = self.root / current["run"]
+        request = read(directory / "gateway.apply.review")["request"]
+        need("windowRun" in request and snapshot == read(directory / "gateway.plan")
+             and snapshot["stage"] == "AVVIO" and snapshot["projectionSha256"] == self.projection["sha256"]
+             and snapshot["scope"] == intent(request), "GATEWAY_RESUME_PENDING_RUN")
+        parent = self.root / request["windowRun"]
+        proposal = read(parent / "plan")
+        need(snapshot["windowSnapshot"] == digest(proposal["gateway"])
+             and read(self.root / "d213-active") == dict(run=parent.name, digest=digest(proposal))
+             and snapshot["onboarding"] == gateway_onboarding(self.root, self.cfg, recovery=True), WINDOW_DRIFT)
+        GatewayRelease(self.cfg, self.root, request).check_window_state(admin, snapshot, recovering=True)
 
     def resume_transition(self, review, current):
         req = self.req
@@ -561,15 +584,17 @@ class GatewayRelease:
         prefix = "gateway." + phase
         need(read(self.path / (prefix + ".review")) == dict(request=req, review=review), "GATEWAY_RETRY_DRIFT")
         pending = dict(status="PENDING", phase=phase, run=req["run"])
-        if "windowRun" in req:
-            plan = read(self.path / "gateway.snapshot")
+        plan = read(self.path / "gateway.snapshot") if phase == "apply" else {}
+        if "windowRun" in req or "beforeRaw" in plan:
             need(plan == read(self.path / "gateway.plan") and digest(plan) == req["digest"]
-                 and plan["windowSnapshot"] == digest(self.check_window()),
+                 and plan["profile"] == digest(self.profile) and plan["projectionSha256"] == self.projection["sha256"],
                  WINDOW_DRIFT)
+            if "windowRun" in req:
+                need(plan["windowSnapshot"] == digest(self.check_window()), WINDOW_DRIFT)
             if current == plan["parent"] and not any(self.path.glob("gateway.apply.*.intent")):
                 with connect(self.profile) as (admin, identity):
-                    need(identity == plan["generation"] and digest(inventory(admin)) == self.check_window()["before"],
-                         WINDOW_DRIFT)
+                    need(identity == plan["generation"], WINDOW_DRIFT)
+                    self.check_window_state(admin, plan)
                 save(self.head, pending, replace=True)
                 current = pending
             elif current == dict(status="APPLIED", run=req["run"], digest=self.return_stamp(plan)):
@@ -582,7 +607,7 @@ class GatewayRelease:
         with connect(self.profile) as (admin, identity):
             plan = self.interrupted_snapshot(current, identity)
             need(plan.get("projectionSha256") == self.projection["sha256"], "GATEWAY_RETRY_DRIFT")
-            if "windowRun" in req:
+            if phase == "apply" and ("beforeRaw" in plan or "windowRun" in req):
                 self.check_window_state(admin, plan)
             forward = phase == "apply"
             applied = dict(status="APPLIED", digest=self.return_stamp(plan),
@@ -606,7 +631,10 @@ class GatewayRelease:
         if self.projection:
             if phase != "plan" and (self.path / f"gateway.{phase}.review").is_file():
                 return self.resume_transition(review, current)
-            need(not current or current["status"] == "APPLIED", "GATEWAY_RESUME_PENDING_RUN")
+            if current and current["status"] == "PENDING":
+                need(current["phase"] == "apply" and phase in ("plan", "apply")
+                     and "windowRun" not in req and "opening" not in req and current["run"] != req["run"],
+                     "GATEWAY_RESUME_PENDING_RUN")
         if phase == "return":
             parent = self.root / req["releaseRun"]
             need(current == {"status": "APPLIED", "run": req["releaseRun"], "digest": req["digest"]},
@@ -660,7 +688,10 @@ class GatewayRelease:
                 live = inventory(admin)
                 need(digest(live) == photo["before"], WINDOW_DRIFT)
             pending = current is not None and current["status"] == "PENDING"
-            original = self.original_snapshot(self.interrupted_snapshot(current, identity), identity) if pending else None
+            interrupted = self.interrupted_snapshot(current, identity) if pending else None
+            original = self.original_snapshot(interrupted, identity) if pending else None
+            if pending and self.projection:
+                self.verify_recovery(admin, current, interrupted)
             if pending:
                 need(original["ci"] == ci, "GATEWAY_PENDING_PACKAGE_DRIFT")
             changes = [] if phase == "plan" else None
@@ -678,11 +709,14 @@ class GatewayRelease:
             self.check_route_conflicts(admin, rows)
             plan = dict(scope=intent(req), profile=digest(self.profile), generation=identity, ci=ci,
                         rows=rows, parent=current, nonce=nonce)
+            if photo or pending and self.projection:
+                raw = live if photo else inventory(admin)
+                plan["beforeRaw"] = [digest(raw[r["kind"]].get(r["id"])) for r in rows]
             if photo:
                 plan["windowSnapshot"] = digest(photo)
             if self.projection:
                 prior = current
-                if prior:
+                if prior and not pending:
                     previous = read(self.root / prior["run"] / "gateway.snapshot")
                     need(prior["digest"] == self.return_stamp(previous)
                          and previous.get("stage") == "AVVIO" and "opening" not in previous
@@ -695,6 +729,8 @@ class GatewayRelease:
                             deferredUpstreams=sorted(deferred) if phase == "plan" else prepared["deferredUpstreams"])
                 if "opening" in req:
                     plan["opening"] = self.proof(prior)
+                elif pending:
+                    plan["onboarding"] = original["onboarding"]
                 elif (self.root / "d213-active").is_file() and read(self.root / "d213-active"):
                     from d213 import gateway_onboarding
                     plan["onboarding"] = gateway_onboarding(self.root, self.cfg)
@@ -767,10 +803,10 @@ class GatewayRelease:
                 claim = self.path / f"{prefix}.{index}.intent"
                 receipt = claim.with_suffix(".receipt")
                 entry = {"kind": row["kind"], "id": row["id"]}
-                window = "windowRun" in req
+                window = forward and ("windowRun" in req or "beforeRaw" in plan)
                 if resuming and claim.exists():
                     need(read(claim) == entry, "GATEWAY_RETRY_DRIFT")
-                    matched = (window_matches(row["kind"], live, row[new]) if window and not receipt.exists()
+                    matched = (window_matches(row["kind"], live, row[new]) if window
                                else conforms(live, row[new], exact=exact or not forward))
                     if matched:
                         if window:
@@ -779,24 +815,26 @@ class GatewayRelease:
                             need(read(receipt) == entry, "GATEWAY_RETRY_DRIFT")
                         else:
                             save(receipt, entry)
-                        attempted.append((row, live))
+                        attempted.append((claim, row, live))
                         continue
                     need(not receipt.exists(), "GATEWAY_RETRY_DRIFT")
                 else:
                     save(claim, entry)
                 self.verify("pre-write-get", row, live, row[old], "GATEWAY_LIVE_DRIFT",
                             exact=exact or forward and bool(self.projection))
-                if window:
+                if "windowRun" in req:
                     self.check_window()
-                attempted.append((row, row[new]))
+                attempted.append((claim, row, row[new]))
                 ack = self.observe("write", row, admin.write, row[new])
-                attempted[-1] = (row, ack)
+                attempted[-1] = (claim, row, ack)
                 self.verify("write-ack", row, ack, row[new], "GATEWAY_WRITE_READBACK")
                 live = self.observe("write-get", row, admin.get)
                 self.verify("write-get", row, live, row[new], "GATEWAY_WRITE_READBACK", exact=exact)
+                if window:
+                    need(window_matches(row["kind"], live, row[new]), "GATEWAY_WRITE_READBACK")
                 save(receipt, dict(entry, observed=digest(live)) if window else entry)
             self.check_state(admin, rows, new)
-            if "windowRun" in req:
+            if forward and "beforeRaw" in plan:
                 self.check_window_state(admin, plan)
         except Exception as exc:
             if self.projection and unavailable(exc, "windowRun" in self.req):
@@ -804,7 +842,7 @@ class GatewayRelease:
             if not isinstance(exc, Held):
                 self.error_location = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
             try:
-                for row, ack in reversed(attempted):
+                for claim, row, ack in reversed(attempted):
                     exact = row["action"] == "delete"
                     live = self.observe("compensation-get", row, admin.get)
                     # GET and PUT may expose different defaults. Even if the old
@@ -815,6 +853,9 @@ class GatewayRelease:
                         self.verify("compensation-drift", row, live, row[old], "GATEWAY_COMPENSATION_DRIFT", exact=exact)
                         continue
                     # A missing old body selects DELETE; GET must then prove absence.
+                    if "windowRun" in req:
+                        save(claim.with_suffix(".compensate"), dict(read(claim), snapshot=digest(plan)))
+                        self.check_window()
                     self.observe("compensation-write", row, admin.write, row[old])
                     live = self.observe("compensation-readback", row, admin.get)
                     self.verify("compensation-readback", row, live, row[old], "GATEWAY_COMPENSATION_READBACK", exact=exact)

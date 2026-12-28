@@ -42,7 +42,8 @@ def admit(cfg, journal, source_get, *, row_archive=None):
             approved = {"ci": ci, **facts, "newMigrations": added}
             archive.seek(0)
             runtime = Docker({"dockerSocket": cfg["socket"], "ci": ci})
-            journal.effect("load-image", approved, lambda: runtime.load(archive, facts))
+            effect = journal.resume_verified if (journal.path / "load-image.claim").exists() else journal.effect
+            effect("load-image", approved, lambda: runtime.load(archive, facts, guard=journal.guard))
             return approved
     except ReleaseHeld as exc:
         raise Held(str(exc)) from None

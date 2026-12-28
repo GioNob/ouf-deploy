@@ -96,6 +96,7 @@ def maintenance_proof(profile, rt, directory, receipt, guard=None):
 
 class ModuleInstall:
     def __init__(self, cfg, root, req):
+        self.cfg = cfg
         self.profile = cfg["modules"][req["module"]]
         self.path = root / req["run"]
         self.req = req
@@ -123,7 +124,14 @@ class ModuleInstall:
             window = read(parent / "plan")
             active(path.parent, parent, window)
         if phase == "plan":
-            result = install.plan(profile, rt, resume=req.get("resumePlan"))
+            replay = "windowRun" in req and (path / "plan").is_file()
+            if replay:
+                result = read(path / "plan")
+                need(result["status"] == "PLANNED" and result["planSha256"] == digest(result["plan"])
+                     and read(parent / (req["module"] + ".plan")) == dict(run=req["run"], digest=result["planSha256"]),
+                     "WINDOW_PLAN_DRIFT")
+            else:
+                result = install.plan(profile, rt, resume=req.get("resumePlan"))
             if result["status"] == "RETRY":
                 save(path / "plan.retry", result, replace=True)
                 return dict(result, digest=req["digest"], sameRun=True)
@@ -132,7 +140,8 @@ class ModuleInstall:
                 from d213 import verify_install
                 verify_install(parent, profile, body)
                 operation.confirm(parent, req["module"] + ".plan", dict(run=req["run"], digest=digest(body)))
-            save(path / "plan", result)
+            if not replay:
+                save(path / "plan", result)
             need(result["status"] == "PLANNED", result.get("reason", "MODULE_INSTALL_PLAN_HELD"))
             return dict(status="PLANNED", digest=result["planSha256"], installReview=install.public_review(result["plan"]))
         stamp = req["digest"]

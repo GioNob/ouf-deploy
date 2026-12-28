@@ -329,6 +329,8 @@ class Cutover:
         if parked:
             self.retained(first)
             need(self.engine.inspect(self.name, True) is None, "CREATE_NAME_IN_USE")
+            if (origin / "create.claim").exists():
+                require_absent_candidate(self)
         else:
             need(self.engine.inspect(self.retained_name, True) is None, "RETAINED_NAME_IN_USE")
         claim = {"parent": digest(first), "cid": cid}
@@ -351,10 +353,11 @@ class Cutover:
             return True
         # A missing CREATE result only authorizes restoration of the retained CID.
         return (not self.forward and "semanticGeneration" in first
-                and self.req["run"] == origin.name + "-return"
+                and (self.req["run"] == origin.name + "-return" and (origin / "automatic-return").is_file()
+                     or self.req["run"].isdigit() and self.req["direction"] == "return" and "windowRun" not in self.req)
                 and not (origin / "create.receipt").exists()
                 and read(origin / "create.claim") == {"parent": digest(first), "request": digest(first["request"])}
-                and (origin / "automatic-return").is_file())
+                and not (origin / "start-gate.claim").exists())
 
     def stage_before_create(self, plan, sup):
         origin = self.root / plan["beforeCreate"]
@@ -1265,7 +1268,7 @@ class Cutover:
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
             if "semanticGeneration" in plan and self.forward:
-                generation_tls("stage", seq)
+                generation_tls("stage", seq, guard=self.window_guard)
             issue = self.books.call("issue", seq)
             need(issue["previousHead"]["sequence"] == version and issue["payload"]["sequence"] == seq
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
@@ -1373,7 +1376,7 @@ class Cutover:
                 self.closed(self.supervisor(plan["head"]))
             applied("upgrade", issuing_books, upgrade_scope)
             if "semanticGeneration" in plan:
-                generation_tls("activate" if self.forward else "carry", seq)
+                generation_tls("activate" if self.forward else "carry", seq, guard=self.window_guard)
         sup = self.supervisor(seq)
         need(sup["semanticIngress"]["profile"] == profile, "START_PROFILE_DRIFT")
         if recovering or stage["issue"]:
@@ -3595,8 +3598,10 @@ def checked_queue_direction(self):
     return self.req["direction"]
 
 
-def generation_tls(action, version):
+def generation_tls(action, version, *, guard=None):
     program = trusted(Path("/opt/ouf-a2/lib/r3_cert/r3.py"), private=True)
+    if guard:
+        guard()
     result = subprocess.run(["/usr/bin/python3", "-I", "-B", str(program), action, str(version)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=300)
@@ -3619,6 +3624,12 @@ def transient_generation(error):
     return isinstance(error, (ConnectionError, TimeoutError, BlockingIOError, subprocess.TimeoutExpired)) or (
         isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
         and isinstance(error.cmd, list) and "psql" in error.cmd)
+
+
+def require_absent_candidate(self):
+    label = "ouf.semantic.bootstrap=" + self.cfg["modules"]["semantic"]["generation"]["bootstrapSha256"]
+    filters = quote(json.dumps({"label": [label]}), safe="")
+    need(self.engine.call("GET", "containers/json?all=1&filters=" + filters) == [], "CREATE_NAME_IN_USE")
 
 
 def reconcile_generation_gate(self, version):
@@ -3647,6 +3658,7 @@ def reconcile_generation_gate(self, version):
             self.retained(first)
             doc = self.engine.inspect(self.name, True)
             if doc is None:
+                require_absent_candidate(self)
                 return False
             cid = doc["Id"]
             need(hex64(cid) and cid != first["old"] and never_started(doc["State"])

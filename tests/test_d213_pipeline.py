@@ -686,6 +686,10 @@ class Pipeline(unittest.TestCase):
                 with self.subTest("no DDL"):
                     sql.assert_not_called()
             stamp = executor.execute(cfg, state, req, review)["digest"]
+            if phase == "apply":
+                with self.subTest("apply reply lost"), patch.dict(github.run, run_attempt=2), \
+                        patch.object(executor.instance, "apply", side_effect=AssertionError("replayed")):
+                    self.assertEqual(executor.execute(cfg, state, req, github.invoke(req))["digest"], stamp)
         self.assertEqual(store.read(state/"123/approvals"), ["apply"])
         with self.subTest("bootstrap reply lost"), patch.dict(github.run, run_attempt=2), \
                 patch.object(executor.bootstrap, "apply", side_effect=AssertionError("replayed")):
@@ -745,6 +749,8 @@ class Pipeline(unittest.TestCase):
             invoke(req, 4)
         self.assertTrue((state/"124/plan.execution").is_file())
         result = invoke(req, 5)
+        with self.subTest("plan reply lost"), patch.object(install, "plan", side_effect=AssertionError("replanned")):
+            self.assertEqual(invoke(req, 6), result)
         other = dict(req, run="125")
         other["digest"] = mandate.intent(other)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_RUN_DRIFT"):
@@ -753,6 +759,10 @@ class Pipeline(unittest.TestCase):
         with patch.dict(profile["ci"], imageId="changed"), self.assertRaisesRegex(mandate.Held, "WINDOW_PROFILE"):
             invoke(req)
         apply.assert_not_called()
+        with patch("module_operation.operation.confirm", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            invoke(req)
+        with self.subTest("execution without review"):
+            self.assertEqual(invoke(req, 2)["status"], "RETRY")
         apply.side_effect = InterruptedError
         with self.assertRaises(InterruptedError):
             invoke(req)
@@ -802,8 +812,8 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(invoke(req, 5)["status"], "RETRY")
             self.assertEqual(invoke(req, 5)["receipt"], ready)
             self.assertEqual(store.read(state/"module-onboarding.installed")["run"], "124")
-            with self.assertRaisesRegex(mandate.Held, "WINDOW_ALREADY_USED"):
-                invoke(req, 7)
+            with self.subTest("ready reply lost"):
+                self.assertEqual(invoke(req, 7)["receipt"], ready)
         self.semantic_chain(f, github, final, parent)
         store.save(state/"d213-active", None, replace=True)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
@@ -1075,10 +1085,37 @@ class Pipeline(unittest.TestCase):
                             break
                         store.save(cut.path/(name+".receipt"), dict(planSha256=mandate.digest(claim),
                                    result={"detach":"old", "create":cid, "start-gate":None}[name]))
+                    if effect == "create" and not after:
+                        cut.engine.call.return_value = [dict(Id=cid)]
+                        with self.subTest("renamed"), self.assertRaises(mandate.Held):
+                            pipeline.reconcile_generation_gate(cut, 1)
+                        cut.engine.call.return_value = []
+                        with self.subTest("separate return"), patch.object(cut, "forward", False), \
+                                patch.object(cut, "req", dict(run="3", direction="return", phase="plan")):
+                            self.assertTrue(pipeline.Cutover.before_creation_allowed(cut, cut.path, plan))
                     with patch.object(pipeline, "allocated_profile", return_value={}):
                         self.assertEqual(pipeline.Cutover.resume_generation_stage(cut, plan), "stage")
                     self.assertTrue((cut.path/(effect+".receipt")).exists())
                     self.assertEqual(getattr(cut.engine, effect.replace("-", "_")).call_count, int(not after))
+
+    def test_expired_effects(self):
+        from unittest.mock import Mock
+        import pipeline
+        from module_release import operation
+        deny = Mock(side_effect=mandate.Held("WINDOW_EXPIRED"))
+        with patch.object(pipeline, "trusted"), patch.object(pipeline.subprocess, "run") as run:
+            with self.subTest("TLS"), self.assertRaises(mandate.Held):
+                pipeline.generation_tls("stage", 1, guard=deny)
+            run.assert_not_called()
+        for running, connected in ((True, True), (False, True), (False, False)):
+            rt = Mock()
+            rt.inspect.return_value = dict(Id="x", Name="/old", State=dict(Running=running, Pid=0),
+                HostConfig={}, NetworkSettings=dict(Networks={"n": dict(NetworkID="id")} if connected else {}))
+            with self.subTest(running=running, connected=connected), patch.object(operation, "before_effect", deny):
+                with self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+                    operation.park(rt, "x", "failed", {"n": dict(NetworkID="id")})
+                for action in (rt.stop, rt.disconnect, rt.rename):
+                    action.assert_not_called()
 
     def test_window_expiry_and_order(self):
         import d213 as executor

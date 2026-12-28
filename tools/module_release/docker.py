@@ -130,9 +130,14 @@ class Docker:
     def inspect(self, identity, *, missing=False):
         return self.api("GET", "/containers/" + quote(identity, safe="") + "/json", missing=missing)
 
-    def load(self, archive, package):
-        self.api("POST", "/images/load?quiet=1", archive=archive)
-        image = self.api("GET", "/images/" + quote(package["imageTag"], safe="") + "/json")
+    def load(self, archive, package, *, guard=None):
+        from .operation import before_effect
+        path = "/images/" + quote(package["imageTag"], safe="") + "/json"
+        image = self.api("GET", path, missing=True)
+        if image is None:
+            (guard or before_effect)()
+            self.api("POST", "/images/load?quiet=1", archive=archive)
+            image = self.api("GET", path)
         require(image["Id"] == self.p["ci"]["imageId"], "LOADED_IMAGE_CHANGED")
         ci = self.p["ci"]
         verify_labels(image["Config"].get("Labels") or {}, ci["repository"], package["testedCommit"],

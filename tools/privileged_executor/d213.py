@@ -157,11 +157,12 @@ def verify_transport(batch):
              and all(row["ci"].get(k) == v for k, v in profile["ci"].items()), "WINDOW_TRANSPORT_DRIFT")
 
 
-def gateway_onboarding(state, cfg):
+def gateway_onboarding(state, cfg, *, recovery=False):
     window = read(state / "d213-active")
     parent = state / window["run"]
     proposal = read(parent / "plan")
-    active(state, parent, proposal)
+    if not recovery:
+        active(state, parent, proposal)
     previous_steps(state, parent, "semantic", cfg)
     return digest([window, read(state / "module-onboarding.installed")])
 
@@ -397,13 +398,17 @@ def execute(cfg, state, req, review):
                 save(current, token, replace=True)
                 save(directory / "activated", token)
             active(state, directory, proposal)
-            peer = checked(guarded(proposal, instance.apply, pg, digest(plan)), "READY", plan)
+            replay = (directory / "apply.result").is_file()
+            peer = checked(instance.approved(db["mcp"]) if replay else
+                           guarded(proposal, instance.apply, pg, digest(plan)), "READY", plan)
             need(peer == dict(plan, status="READY", planSha256=digest(plan),
                               postgresCid=peer["postgresCid"], system=peer["system"])
                  and peer["system"] != plan["sourceSystem"] and peer["postgresCid"] != plan.get("sourceCid"),
                  "DATABASE_RECEIPT_DRIFT")
-            plans = {m: checked(bootstrap.plan(db[m]), "PLANNED", bootstrap.proposal(db[m], peer))["plan"]
-                     for m in MODULES}
+            plans = {m: bootstrap.proposal(db[m], peer) for m in MODULES}
+            if not replay:
+                for m in MODULES:
+                    checked(bootstrap.plan(db[m]), "PLANNED", plans[m])
             group = dict(parent=digest(proposal), instanceReceipt=peer, plans=plans)
             confirm(directory, "apply.result", group)
             return dict(status="READY", digest=digest(group), plans={m: digest(p) for m, p in plans.items()})

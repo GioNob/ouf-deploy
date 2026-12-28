@@ -187,6 +187,7 @@ def park(rt, cid, name, networks, *, verify=None):
     doc = verify(rt.inspect(cid)) if verify else rt.inspect(cid)
     require(doc["Id"] == cid, "CONTAINER_ID_CHANGED")
     if doc["State"]["Running"]:
+        before_effect()
         rt.stop(cid)
     doc = verify(rt.inspect(cid)) if verify else rt.inspect(cid)
     require(not doc["State"]["Running"] and doc["State"]["Pid"] == 0, "STOP_UNCONFIRMED")
@@ -194,8 +195,10 @@ def park(rt, cid, name, networks, *, verify=None):
     for net in sorted(doc["NetworkSettings"]["Networks"], key=lambda n: n == primary):
         require(net in networks and doc["NetworkSettings"]["Networks"][net].get("NetworkID")
                 in ("", networks[net]["NetworkID"]), "UNEXPECTED_NETWORK")
+        before_effect()
         rt.disconnect(cid, networks[net]["NetworkID"])
     if doc["Name"] != "/" + name:
+        before_effect()
         rt.rename(cid, name)
     doc = rt.inspect(cid)
     require(doc["Name"] == "/" + name and not doc["State"]["Running"]

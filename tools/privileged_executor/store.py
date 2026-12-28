@@ -91,8 +91,8 @@ class Journal:
         sync_dir(directory.parent)
 
     def resume_verified(self, name, plan, action):
-        """Only for the window after Cutover inspected the exact container state."""
-        need(name in ("detach", "create", "start-gate") and (self.path / (name + ".claim")).is_file(),
+        """Reconcile a claimed effect against the live container or image before dispatch."""
+        need(name in ("detach", "create", "start-gate", "load-image") and (self.path / (name + ".claim")).is_file(),
              "EFFECT_OUTCOME_REQUIRES_RECONCILIATION")
         return self._effect(name, plan, action, resume_verified=True)
 
