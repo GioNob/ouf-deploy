@@ -1,11 +1,81 @@
 """Offline only. No engine, network, PKI or credentials."""
 from pathlib import Path
+import contextlib
+import io
 import json
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import prova_generale as lab
+
+
+class PostgresProof(unittest.TestCase):
+    def test_inventory_accepts_v124_and_rejects_drift(self):
+        import test_postgres_generation as pg
+        with tempfile.TemporaryDirectory() as folder:
+            for version in range(4, 125):
+                (Path(folder) / f"V{version}__example.sql").write_bytes(b"SELECT 1;")
+            _, rows, _ = pg.java_sql("onboarding", [folder])
+            self.assertEqual((len(rows), rows[-1]["version"]), (121, "124"))
+            (Path(folder) / "V125__extra.sql").write_bytes(b"SELECT 1;")
+            with self.assertRaises(ValueError) as error:
+                pg.java_sql("onboarding", [folder])
+            self.assertIn("onboarding V125", lab.prova_postgres.diagnostic("onboarding", error.exception))
+
+    def check_failure(self, stderr, expected):
+        result = subprocess.CompletedProcess([], 1, b"PRIVATE", stderr)
+        output = io.StringIO()
+        with patch.object(lab.subprocess, "run", return_value=result) as invoke, contextlib.redirect_stdout(output):
+            with self.assertRaises(expected) as caught:
+                lab.run(lab.sys.executable, "-B", lab.HERE/"test_postgres_generation.py",
+                        "SeparatePostgres.test_real_migrations")
+            lab.position(caught.exception)
+        invoke.assert_called_once()
+        self.assertNotIn("PRIVATE", output.getvalue() + str(caught.exception))
+        return output.getvalue()
+
+    def test_statement_error_stops_and_exports_only_location_and_code(self):
+        exc = subprocess.CalledProcessError(3, ["PRIVATE"], stderr=(
+            b"psql:<stdin>:17: ERROR:  23505: PRIVATE\nDETAIL: PRIVATE\n"
+            b"psql: error: connection to PRIVATE failed: Connection refused\n"))
+        exc.migration_version = "124"
+        record = lab.prova_postgres.diagnostic("onboarding", exc)
+        self.assertEqual(record, "PostgreSQL onboarding V124 SQL 17 CalledProcessError SQLSTATE 23505 STOP")
+        output = self.check_failure(record.encode() + b"\nPRIVATE", ValueError)
+        self.assertIn("Motivo " + record, output)
+
+    def test_mcp_transaction_locates_script_even_before_ledger_insert(self):
+        scripts = ["SELECT 1;\n", "SELECT\n PRIVATE;\n"]
+        prefix = ("BEGIN;\n" + scripts[0] + "\nINSERT INTO ledger DEFAULT VALUES;\n" + scripts[1]).encode()
+        stderr = b"psql:<stdin>:6: ERROR:  42703: PRIVATE"
+        for sql in (prefix, prefix + b"\nCOMMIT;"):
+            self.assertEqual(lab.prova_postgres.mcp_version(stderr, sql, scripts), 2)
+        self.assertIsNone(lab.prova_postgres.mcp_version(stderr.replace(b":6:", b":4:"), prefix, scripts))
+
+    def test_failed_launch_does_not_retry_or_print_arguments(self):
+        for error in (PermissionError("PRIVATE"), subprocess.TimeoutExpired(["PRIVATE"], 1200)):
+            with patch.object(lab.subprocess, "run", side_effect=error), self.assertRaises(ValueError) as caught:
+                lab.run(lab.sys.executable, "-B", lab.HERE/"test_postgres_generation.py")
+            self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_wait_only_for_recognised_startup_and_connection_failures(self):
+        for error in (b"psql: error: connection to PRIVATE failed: Connection refused",
+                      b"psql: error: connection to PRIVATE failed: FATAL:  the database system is starting up",
+                      b"psql:<stdin>:2: FATAL:  57P03: PRIVATE",
+                      b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"):
+            exc = subprocess.CalledProcessError(2, ["PRIVATE"], stderr=error)
+            record = lab.prova_postgres.diagnostic("mcp", exc)
+            self.assertIn("Motivo " + record, self.check_failure(record.encode(), TimeoutError))
+
+    def test_unknown_and_malformed_fail_closed(self):
+        for exc in (AssertionError("PRIVATE"), ValueError("PRIVATE"), PermissionError("PRIVATE"),
+                    subprocess.CalledProcessError(1, ["PRIVATE"], stderr=b"FATAL:  28P01: PRIVATE")):
+            record = lab.prova_postgres.diagnostic("mcp", exc)
+            self.assertIn(type(exc).__name__, self.check_failure(record.encode(), ValueError))
+        for raw in (b"PRIVATE", b"PostgreSQL PRIVATE SQL 2 ValueError SQLSTATE 08001 RETRY", b""):
+            self.check_failure(raw, ValueError)
 
 
 class Rehearsal(unittest.TestCase):
