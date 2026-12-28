@@ -276,6 +276,10 @@ class Controller:
             raise GateHeld("UNEXPECTED_GATE_RELEASE")
         if self.clock() >= deadline:
             raise GateHeld("GATE_VERIFICATION_TIMEOUT")
+        self.signal_gate(step, generation, deadline, event)
+        return generation
+
+    def signal_gate(self, step, generation, deadline, event):
         cid = step["observation"]["cid"]
         event["gate"] = "signal_unconfirmed"
         try:
@@ -283,7 +287,6 @@ class Controller:
         except Held:
             raise GateHeld("SIGNAL_UNCONFIRMED") from None
         event["gate"] = "signal_issued"
-        return generation
 
     def gated_ready(self, step, member, generation, deadline, *, check_started=False):
         require(self.clock() < deadline, "READINESS_NOT_UP")
@@ -324,6 +327,9 @@ class Controller:
                 report["container"] = name
                 raise Held("READINESS_NOT_UP")
 
+    def change(self, action, step, deadline):
+        self.docker.change(action, step["observation"]["cid"], deadline)
+
     def level(self, action, steps, report, generations, gate_deadlines, started):
         number = steps[0]["level"]
         deadline = self.clock() + self.cfg["levels"][number - 1]["timeoutSeconds"]
@@ -356,7 +362,7 @@ class Controller:
                             peer = self.docker.inspect(excluded["cid"], deadline)
                             require(peer["name"] == excluded["name"], "GOVERNED_CONTAINER_CHANGED")
                             require(not peer["running"], "GOVERNED_CONTAINER_RUNNING")
-                    self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
+                    self.change(action, step, gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
                     raise

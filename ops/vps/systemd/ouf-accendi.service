@@ -1,0 +1,13 @@
+[Unit]
+Description=Avvio ordinato della piattaforma OUF senza R3
+After=docker.service ouf-semantic-boot-guard.service network-online.target
+ConditionPathExists=/var/lib/ouf-power/stato.json
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ouf-power/scripts/ouf-accendi
+TimeoutStartSec=3h
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
