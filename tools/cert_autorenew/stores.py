@@ -85,7 +85,7 @@ def assemble(window, row, old_ca=None):
     return len(expected)
 
 
-def reconcile(store, previous, successor, mode):
+def reconcile(store, previous, successor, mode, extra=()):
     # Work on an offline copy. No module is given the CA key or a writable mount.
     import tempfile
     from pathlib import Path
@@ -102,8 +102,10 @@ def reconcile(store, previous, successor, mode):
                        "-keystore", candidate, "-storetype", "PKCS12", "-storepass", "changeit", timeout=60).stdout
         entries = listed(tool("-list", "-rfc"))
         expected = dict(entries)
-        require(old in entries.values() or new in entries.values())
-        for der, source in ((old, previous), (new, successor)):
+        known = [(old, previous), (new, successor)]
+        known.extend((fingerprint(file(source).read_bytes()), source) for source in extra)
+        require(any(der in entries.values() for der, _ in known))
+        for der, source in known:
             wanted = mode == "dual" or der == (old if mode == "old" else new)
             matches = [alias for alias, value in entries.items() if value == der]
             if wanted and not matches:

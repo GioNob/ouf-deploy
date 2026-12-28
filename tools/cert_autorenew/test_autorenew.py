@@ -95,9 +95,8 @@ class RenewalTest(unittest.TestCase):
         self.result = {}
         self.enterContext(patch.multiple(main, site=self.site, utc_now=lambda: NOW))
 
-    def run_cycle(self, check=False, previous=None):
-        return main.run_cycle(self.report, self.result, Path("site.json"), self.pending,
-                              previous, check)
+    def run_cycle(self, check=False):
+        return main.run_cycle(self.report, self.result, Path("site.json"), self.pending, check)
 
     def test_thresholds_use_served_leaf_and_independently_trigger_ca_rotation(self):
         for leaf, ca, expected in ((11, 61, (False, False)), (10, 61, (True, False)),
@@ -105,123 +104,31 @@ class RenewalTest(unittest.TestCase):
             with self.subTest(leaf=leaf, ca=ca):
                 self.assertEqual(main.due(observation(leaf, ca), NOW, 10, 60), expected)
 
-    def test_retirement_keeps_marker_until_all_issuer_links_are_gone(self):
-        marker = self.work/"overlap.json"
-        record = dict(runId="rotation-abcd1234", done={})
-        window = self.work/record["runId"]
-        (window/"backup").mkdir(parents=True)
-        for directory in (window, window/"backup"):
-            (directory/"issuer.key").write_bytes(b"fixture")
-        (window/"ca.pem").write_bytes(b"ca")
-        marker.write_text(json.dumps(record))
-        self.site.CLIENTS = []
-        self.site.TARGETS = {"ca.pem":(window/"ca.pem",0)}
-        with patch.multiple(main, preflight=Mock(), served=Mock(), private_dir=Mock(), sync_dir=Mock(),
-                            atomic_json=lambda path, data, mode:path.write_text(json.dumps(data))):
-            with patch.object(main.shutil, "rmtree", side_effect=OSError), self.assertRaises(OSError):
-                main.retire(self.report, marker, record, {}, observation(20, 200))
-            self.assertTrue(marker.exists())
-            self.assertTrue(json.loads(marker.read_bytes())["cleanup"])
-            self.site.bind_containers.return_value = {"seaweedfs":"id"}
-            record.update(profileSha256="profile", containers={"seaweedfs":"id"}, until=NOW.timestamp())
-            marker.write_text(json.dumps(record))
-            main.served.return_value = observation(20, 200)
-            self.run_cycle()
-            self.assertFalse(window.exists())
-            self.assertFalse(marker.exists())
-
-    def test_repeat_authority_runs_acceptance_not_issue(self):
-        marker = dict(runId="rotation-abcd1234", profileSha256="profile",
-                      containers={"seaweedfs": "id"}, until=NOW.timestamp()+100)
-        (self.work/"overlap.json").write_text(json.dumps(marker))
-        (self.work/"timing").write_text(json.dumps(dict(force=True, renewCA=True,
-             attempt="repeat", days=30, advance=10)))
-        with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.work)), \
-                patch.multiple(main, served=Mock(return_value=observation(20, 200)),
-                               preflight=Mock(), prepare=Mock(side_effect=AssertionError)):
-            self.assertIsNone(self.run_cycle())
-            main.preflight.assert_called_once()
-            self.assertEqual(self.result["caPhase"], "overlap")
-
-    def test_above_threshold_only_reads_served_certificate(self):
-        with patch.multiple(main, served=Mock(return_value=observation(11, 61)),
-                            preflight=Mock(), change=Mock(), prepare=Mock()):
-            self.assertIsNone(self.run_cycle())
-            main.preflight.assert_not_called()
-            main.prepare.assert_not_called()
-            main.change.assert_not_called()
-        self.assertEqual(self.result["status"], "OK")
-
-    def test_check_runs_client_acceptance_without_rotating_under_threshold(self):
-        with patch.multiple(main, served=Mock(return_value=observation(1, 30)),
-                            preflight=Mock(), prepare=Mock(), change=Mock()):
+    def test_check_runs_client_acceptance_without_rotating(self):
+        with patch.multiple(main, served=Mock(return_value=observation(1, 30)), preflight=Mock()):
             self.assertIsNone(self.run_cycle(check=True))
             main.preflight.assert_called_once()
-            main.prepare.assert_not_called()
-            main.change.assert_not_called()
         self.assertFalse(self.pending.exists())
 
-    def test_pending_marker_precedes_mutation_and_is_left_on_failed_return(self):
-        selected = observation(10, 61)
-        state = {"previous": main.metadata(*selected), "next": {"leafSha256": "other"}}
-        marker = Mock()
+    def test_check_does_not_consume_a_pending_delivery(self):
+        self.pending.write_bytes(b"{}")
+        with patch.object(main, "served", side_effect=AssertionError), self.assertRaises(Held):
+            self.run_cycle(check=True)
+        self.assertEqual(self.pending.read_bytes(), b"{}")
 
-        def mutate(_ctx, window, files, backup):
-            self.assertEqual(files, state)
-            self.assertEqual(backup, window / "backup")
-            self.assertEqual(marker.call_args.args,
-                             (self.pending, dict(runId=window.name, profileSha256="profile",
-                                                 containers={"seaweedfs": "id"}, files=state), 0o600))
-            return "ROLLBACK_FAILED", "RESTORE_PROBE_FAILED"
-
-        with patch.multiple(main, served=Mock(return_value=selected), preflight=Mock(return_value=state),
-                            prepare=Mock(), backups=lambda window, _files: window / "backup",
-                            atomic_json=marker, change=mutate):
-            self.assertIsNone(self.run_cycle())
-            self.assertIs(main.prepare.call_args.args[-1], False)
-        self.assertEqual((self.result["status"], self.result["served"]), ("ERRORE", None))
-
-    def test_pending_return_runs_before_served_lookup_and_uses_recorded_identity(self):
-        state = {"previous": main.metadata(*observation(10, 61))}
-        tx = dict(runId="rotation-abcd1234", profileSha256="profile",
-                  containers={"seaweedfs": "recorded"}, files=state)
-        window = self.work / tx["runId"]
-        with patch.multiple(main, read_json=Mock(return_value=tx), private_dir=Mock(),
-                            served=Mock(), restore=Mock(return_value=None)):
-            self.assertEqual(self.run_cycle(), window)
-            main.served.assert_not_called()
-            main.restore.assert_called_once_with(self.report, window, state, window / "backup")
-            self.site.bind_containers.assert_called_once_with(tx["containers"])
-        self.assertEqual((self.result["status"], self.result["served"]), ("RITORNO", state["previous"]))
-
-    def test_terminal_receipt_finishes_marker_cleanup_without_second_rotation(self):
-        tx = dict(runId="rotation-abcd1234", profileSha256="profile")
-        previous = dict(runId=tx["runId"], status="RINNOVATO")
-        with patch.multiple(main, read_json=Mock(return_value=tx), private_dir=Mock(),
-                            served=Mock(), restore=Mock()):
-            self.assertEqual(self.run_cycle(previous=previous), self.work / tx["runId"])
-            main.served.assert_not_called()
-            main.restore.assert_not_called()
-        self.assertEqual(self.result, previous)
-
-    def test_no_retirement_before_overlap_or_when_peer_fails(self):
-        selected = observation(20, 200)
-        marker = self.work/"overlap.json"
-        marker.touch()
-        overlap = dict(runId="rotation-abcd1234", containers={"seaweedfs":"id"},
-                       profileSha256="profile", until=NOW.timestamp()+1)
-        with patch.multiple(main, served=Mock(return_value=selected), retire=Mock(), preflight=Mock(),
-                            read_json=lambda path: overlap if path == marker else None):
-            self.run_cycle()
-            main.retire.assert_not_called()
-            overlap["until"] = NOW.timestamp()
-            main.preflight.side_effect = Held("UNAVAILABLE")
-            with self.assertRaises(Held):
+    def test_manager_and_standalone_share_the_same_driver(self):
+        import deposit
+        self.site.CLIENTS = []
+        self.site.LEAF_DAYS = 30
+        job = dict(force=True, renewCA=True, attempt="repeat", days=30, advance=10,
+                   authority=dict(days=365, advance=90, overlapDays=31))
+        (self.work/"timing").write_text(json.dumps(job))
+        for managed in (True, False):
+            with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.work) if managed else ""), \
+                    patch.object(main, "served", side_effect=AssertionError), patch.object(deposit, "cycle") as run:
                 self.run_cycle()
-            main.retire.assert_not_called()
-            main.preflight.side_effect = None
-            self.run_cycle()
-            main.retire.assert_called_once()
+                self.assertEqual(run.call_args.args[4]["renewCA"], managed)
+                self.assertEqual(run.call_args.args[3], self.pending)
 
     def test_served_expiry_comes_from_peer_pem(self):
         ca, leaf = self.work / "ca.pem", self.work / "server.pem"

@@ -40,28 +40,27 @@ class Authority(unittest.TestCase):
         self.assertEqual(actual["ca"], self.config["ca"] | data)
         self.assertGreater(ca.deadline(0, 91, self.end), self.end)
 
-    def test_semantic_application_must_confirm_before_retirement(self):
+    def test_semantic_local_ack_must_confirm_before_retirement(self):
         self.table["rows"]["semantic"] = dict(adapter="internal", authority="ca", certificate="semantic")
         self.simulate()
         self.cycle()
         until = self.state()["until"]
-        def deploy(folder, role, mode):
-            if mode == "application":
+        def prove(folder, table, role, *args):
+            if role == "semantic":
                 raise TimeoutError
-            self.actions.append((role, mode))
-        self.trust.side_effect = deploy
+        self.proof.side_effect = prove
         self.assertEqual(self.cycle(until), 75)
         self.assertNotIn(("root", "new"), self.actions)
         self.assertNotIn("finish", self.actions)
-        self.trust.side_effect = None
+        self.proof.side_effect = None
         self.assertEqual(self.cycle(self.state()["retry"]), 0)
 
-    def test_short_ca_cannot_cover_existing_leaves(self):
+    def test_long_outage_does_not_read_old_leaves_before_creation(self):
         self.simulate()
-        self.config["ca"].update(days=32, advance=16, overlapDays=15)
-        self.end = 90*ca.DAY
-        self.assertEqual(ca.begin(self.table, self.home, {}, self.config, 0, True), {"due": True})
-        self.assertFalse((self.home/"previous.pem").exists())
+        self.end = -ca.DAY
+        self.assertEqual(self.cycle(), 75)
+        self.assertEqual(self.state()["phase"], ca.HOLD)
+        self.assertFalse(self.proof.called)
 
     def test_resume_removal_with_stale_file_bind(self):
         self.simulate()
@@ -87,62 +86,37 @@ class Authority(unittest.TestCase):
         self.assertFalse(stale)
         self.assertIn("finish", self.actions)
 
-    def test_waiting_for_trust_keeps_old_signer_available(self):
+    def test_waiting_for_trust_keeps_all_candidates_staged(self):
         self.simulate()
-        self.end = 20*ca.DAY
-        def dates(path, **kw):
-            days = {"ca.pem":115, "successor.pem":365}.get(path.name, 90 if (path.name,"leaf") in self.actions else 20)
-            return iter([days*ca.DAY])
-        self.enterContext(patch.object(ca.expiry, "dates", dates))
-        self.trust.side_effect = [None, None, OSError(), None]
-        with patch.object(manager, "validate"), patch.dict(manager.ADAPTERS, internal=adapters.Internal):
-            self.assertEqual(manager.cycle(self.table, self.home, now=0), 75)
-        self.assertEqual(self.state()["resume"], ca.TRUST)
-        self.assertIn(("mcp", "leaf"), self.actions)
-        self.assertEqual(self.state()["latest"], 90*ca.DAY)
-        state = json.loads((self.home/"giornale.json").read_bytes())["items"]["mcp"]
-        self.assertEqual(state["signer"], self.pin)
-        self.assertNotIn("activate", self.actions)
-
-    def test_waiting_cannot_shorten_a_still_valid_leaf_on_each_tick(self):
-        self.simulate()
-        self.end = 19*ca.DAY
-        self.trust.side_effect = OSError
-        with patch.object(manager, "validate"), patch.dict(manager.ADAPTERS, internal=adapters.Internal):
-            self.assertEqual(manager.cycle(self.table, self.home, now=0), 75)
-        self.assertNotIn(("mcp", "leaf"), self.actions)
+        self.trust.side_effect = [None, OSError(), None]
+        self.assertEqual(self.cycle(), 75)
+        state = self.state()
+        self.assertEqual(state["phase"], ca.TRUST)
+        self.assertEqual(state["passed"], ["root", "udp"])
+        self.assertIn("mcp", state["waiting"])
+        for role in ("mcp", "udp"):
+            self.assertIn((role, "leaf"), self.actions)
+            self.assertEqual(state["completed"][role]["signer"], state["new"])
 
     def test_blocked_trust_does_not_starve_storage(self):
+        self.table["inventory"]["storageRoot"] = str(self.home)
         self.table["rows"].update(storage=dict(adapter="storage", days=90, advance=30))
         self.simulate()
         self.trust.side_effect = OSError
-        with patch.object(manager, "validate"), patch.dict(manager.ADAPTERS, storage=adapters.Internal):
+        with patch.object(manager, "transition", side_effect=self.renew):
             self.assertEqual(manager.cycle(self.table, self.home, now=0), 75)
         self.assertIn(("storage", "leaf"), self.actions)
-        self.assertEqual(self.state()["resume"], ca.TRUST)
+        self.assertEqual(self.state()["phase"], ca.TRUST)
 
     def test_waiting_issuer_does_not_block_another_due_leaf(self):
         self.simulate()
-        self.cycle()
-        log = json.loads((self.home/"giornale.json").read_bytes())
-        tx = log["items"]["ca"]
-        tx.update(phase=ca.ISSUE, completed={}, child=dict(role="mcp", phase=manager.WAIT, retry=900))
-        log["items"].pop("udp")
-        adapters.save(self.home/"giornale.json", log)
-        self.actions.clear()
-        self.end = 20*ca.DAY
-        def maintain(state, adapter, checkpoint, *args, **kwargs):
-            if state["role"] == "udp":
-                self.assertEqual(state["signer"], tx["new"])
-                self.assertTrue(state["rollover"])
-                state.update(phase=manager.DONE, result="RINNOVATO")
-                checkpoint()
-        with patch.object(manager, "validate"), patch.dict(manager.ADAPTERS, internal=adapters.Internal), \
-                patch.object(manager, "transition", side_effect=maintain):
-            self.assertEqual(manager.cycle(self.table, self.home, now=1), 75)
-        self.assertIn("udp", self.state()["completed"])
-        self.assertEqual(self.state()["child"]["role"], "mcp")
-        self.assertEqual(self.state()["phase"], ca.ISSUE)
+        self.target.issue.side_effect = [OSError(), None, None]
+        self.assertEqual(self.cycle(), 75)
+        self.assertEqual(self.state()["passed"], ["udp"])
+        self.assertEqual(self.state()["phase"], ca.PRODUCE)
+        self.assertEqual(self.cycle(900), 75)
+        self.assertEqual(self.state()["phase"], ca.HOLD)
+        self.assertEqual(self.target.issue.call_count, 3)
 
     def test_ordinary_issue_does_not_replace_ca_rollback(self):
         row = dict(files=[dict(path=name, uid=1) for name in ("server.pem", "server.key")])
@@ -212,13 +186,26 @@ class Authority(unittest.TestCase):
             self.actions.append((tx["role"], "leaf"))
             tx.update(phase=manager.DONE, result="RINNOVATO")
             checkpoint()
+        self.renew = leaf
         self.enterContext(patch.object(ca.expiry, "dates", dates))
         self.enterContext(patch.object(manager.expiry, "monitor", return_value=0))
         self.enterContext(patch.object(ca, "custody", side_effect=key))
         self.trust = self.enterContext(patch.object(ca, "trust", side_effect=trust))
         self.proof = self.enterContext(patch.object(ca, "proof"))
-        self.enterContext(patch.object(manager, "transition", side_effect=leaf))
+        from unittest.mock import Mock
+        self.target = Mock()
         self.enterContext(patch.object(adapters, "Internal"))
+        self.target.refresh_expired.return_value = False
+        def factory(folder, role, row, inv, child):
+            from unittest.mock import Mock
+            obj = Mock(wraps=self.target)
+            def issue():
+                self.actions.append((role,"leaf"))
+                self.target.issue()
+            obj.issue = issue
+            obj.refresh_expired = self.target.refresh_expired
+            return obj
+        adapters.Internal.side_effect = factory
 
     def cycle(self, now=0):
         return manager.cycle(self.table, self.home, "ca", now=now)
@@ -228,20 +215,19 @@ class Authority(unittest.TestCase):
 
     def test_stopped_then_stale_then_restarted(self):
         self.simulate()
-        self.trust.side_effect = [None, OSError()]
+        self.trust.side_effect = [None, OSError(), None]
         self.assertEqual(self.cycle(), 75)
-        self.assertEqual(self.state()["cursor"], 1)
+        self.assertEqual(self.state()["waiting"]["mcp"]["since"], 0)
         self.assertEqual(self.cycle(899), 75)
         self.assertEqual(self.trust.call_count, 3)
         self.trust.side_effect = lambda _, role, mode: self.actions.append((role, mode))
-        self.proof.side_effect = ValueError()
+        self.target.verify.side_effect = [OSError(), None, None]
         self.assertEqual(self.cycle(900), 75)
-        self.assertNotIn("activate", self.actions)
-        self.proof.side_effect = None
+        self.assertEqual(self.state()["phase"], ca.ACK)
+        self.assertEqual(self.state()["passed"], ["udp"])
         self.assertEqual(self.cycle(2700), 75)
         tx = self.state()
         self.assertEqual(tx["phase"], ca.HOLD)
-        self.assertEqual(self.actions[-3:], ["activate", ("mcp","leaf"), ("udp","leaf")])
         self.assertEqual(self.cycle(tx["until"]-1), 75)
         self.proof.side_effect = [None, OSError()]
         self.assertEqual(self.cycle(tx["until"]), 75)
@@ -257,11 +243,31 @@ class Authority(unittest.TestCase):
         tx = self.state()
         self.trust.side_effect = OSError()
         self.assertEqual(self.cycle(tx["until"]), 75)
-        self.assertEqual(self.state()["resume"], ca.REMOVE)
+        self.assertEqual(self.state()["phase"], ca.REMOVE)
         self.assertNotIn("finish", self.actions)
         with self.assertRaises(ValueError):
             manager.cycle(self.table, self.home, "ca", returning=True, now=tx["until"])
         self.assertNotIn("revert", self.actions)
+
+    def test_spent_successor_is_replaced_before_any_retirement(self):
+        self.simulate()
+        self.cycle()
+        tx = self.state()
+        future = tx["end"]+1
+        def issue(folder, state, action):
+            self.actions.append(action)
+            if action == "create":
+                (folder/"successor.pem").write_bytes(b"fresh")
+        with patch.object(ca, "custody", issue), patch.object(ca.expiry, "dates",
+                  side_effect=lambda *a, **k: iter([future+365*ca.DAY])):
+            self.assertEqual(self.cycle(future), 75)
+        resumed = self.state()
+        self.assertEqual(resumed["phase"], ca.HOLD)
+        self.assertEqual(resumed["expired"], [tx["new"]])
+        self.assertTrue(resumed["forwardOnly"])
+        self.assertNotEqual(resumed["new"], tx["new"])
+        self.assertNotIn("finish", self.actions)
+        self.assertIn(b"new", ca.bundle(self.home, resumed))
 
     def test_return_during_overlap(self):
         self.simulate()
@@ -278,7 +284,7 @@ class Authority(unittest.TestCase):
         def checkpoint(path, log):
             save(path, log)
             tx = log["items"]["ca"]
-            key = tx["phase"], tx["cursor"], len(tx["completed"])
+            key = tx["phase"], tuple(tx.get("passed", ())), len(tx["completed"])
             if key not in cut and tx["phase"] != manager.DONE:
                 cut.add(key)
                 raise PowerLoss
@@ -294,7 +300,7 @@ class Authority(unittest.TestCase):
         self.assertEqual(self.actions.count("create"), 1)
         self.assertEqual(self.actions.count("finish"), 1)
         self.assertEqual(self.actions.count(("mcp", "leaf")), 1)
-        self.assertLess(self.actions.index(("udp", "dual")), self.actions.index("activate"))
+        self.assertLess(self.actions.index(("udp", "leaf")), self.actions.index(("udp", "dual")))
 
     def local_issuer(self):
         import sys
@@ -408,7 +414,7 @@ class Authority(unittest.TestCase):
         now = time.time()
         self.assertEqual(manager.cycle(self.table, self.home, now=now), 75)
         tx = self.state()
-        self.assertEqual(tx["phase"], ca.HOLD)
+        self.assertEqual(tx["phase"], ca.HOLD, tx.get("waiting"))
         self.assertEqual(ca.digest(chain.read_bytes()), tx["dual"])
         self.assertEqual(identity.validate(dict(row, chain=self.home/"successor.pem"), *paths),
                          tx["completed"]["mcp"]["new"])
@@ -428,7 +434,8 @@ class Authority(unittest.TestCase):
             self.assertEqual(ca.digest(chain.read_bytes()), pin)
             self.assertEqual(identity.validate(row, *paths), tx["completed"]["mcp"]["old"])
             return
-        self.assertEqual(self.cycle(tx["until"]), 0)
+        with patch.object(ca.common, "overlap_time", return_value=tx["until"]):
+            self.assertEqual(self.cycle(now+2), 0)
         self.assertEqual(ca.digest(chain.read_bytes()), tx["new"])
-        self.assertEqual(manager.cycle(self.table, self.home, "mcp", now=tx["until"]+1), 0)
+        self.assertEqual(manager.cycle(self.table, self.home, "mcp", now=now+3), 0)
         self.assertNotEqual(identity.validate(row, *paths), tx["completed"]["mcp"]["new"])

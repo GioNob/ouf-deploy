@@ -87,7 +87,8 @@ class Crash(BaseException):
 class Interruptions(unittest.TestCase):
     def test_ca_roll_keeps_both_providers_in_service(self):
         tx = dict(phase="trust", runId="rotation-abcd1234", scope=self.tx["scope"],
-                  files=self.tx["old"], semantic="a"*64)
+                  files=self.tx["old"], semantic="a"*64, leaf=self.tx)
+        self.owner.confirm.side_effect = r3.flow.NegativeAck
         self.owner.roll.side_effect = Crash()
         self.owner.close.side_effect = AssertionError("both stopped")
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
@@ -95,12 +96,32 @@ class Interruptions(unittest.TestCase):
             r3.ca_step(tx, self.owner, self.now)
         self.assertEqual(self.saved[r3.CA_PENDING]["phase"], "verify-dual")
 
+    def test_roll_failure_can_return_and_missing_ack_waits(self):
+        for error, phase in [(OSError(), r3.m.RETURN), (r3.flow.MissingAck(), r3.m.ACK)]:
+            tx = dict(phase=r3.m.ACK, runId="rotation-abcd1234", scope=self.tx["scope"],
+                      leaf=self.tx, current=self.tx["new"])
+            self.owner.roll.side_effect = error
+            with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
+                    patch.object(r3, "install", side_effect=Crash), self.assertRaises((Crash, r3.flow.MissingAck)):
+                r3.ca_step(tx, self.owner, self.now)
+            self.assertEqual(tx["phase"], phase)
+
     def test_ordinary_live_pair_uses_the_same_rolling_path(self):
         self.tx["rolling"] = True
         self.assertEqual(self.resume(), "RINNOVATO")
         self.owner.close.assert_not_called()
         self.owner.start.assert_not_called()
         self.owner.roll.assert_called_once_with(self.saved[r3.PENDING], r3.PENDING, self.tx["new"])
+
+    def test_stopped_rolling_recipient_keeps_delivered_files(self):
+        self.tx["rolling"] = True
+        self.owner.roll.side_effect = r3.Held("R3_PROVIDER_ABSENT")
+        with self.assertRaises(r3.flow.MissingAck):
+            self.resume()
+        self.assertEqual(self.saved[r3.PENDING]["phase"], r3.m.ACK)
+        self.assertEqual(self.live, self.new)
+        self.owner.roll.side_effect = None
+        self.assertEqual(self.resume(), "RINNOVATO")
 
     def test_roll_resumes_one_role_at_a_time(self):
         owner = object.__new__(r3.Owner)
@@ -132,7 +153,7 @@ class Interruptions(unittest.TestCase):
         self.assertEqual(applied, ["adapter", "southbound"])
 
     def test_expired_ca_candidate_never_reenters_verify(self):
-        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], leaf=self.tx)
+        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], chain=dict(current="new"), leaf=self.tx)
         self.live = self.new
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
                 patch.object(r3, "expiry", return_value=self.now), patch.object(r3, "prepare", side_effect=BlockingIOError):
@@ -142,9 +163,11 @@ class Interruptions(unittest.TestCase):
 
     def test_expired_ca_candidate_recovers_after_interrupted_install(self):
         self.live = self.new.copy()
+        self.enterContext(patch.object(r3, "publish_trust"))
+        self.enterContext(patch.object(r3, "publish_client"))
         fresh = [b"j", b"k", b"l"]
         job = dict(self.tx, old=r3.hashes(self.new), new=r3.hashes(fresh))
-        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], leaf=self.tx)
+        tx = dict(phase="verify", runId="rotation-abcd1234", scope=self.tx["scope"], chain=dict(current="new"), leaf=self.tx)
         def snapshot(tx, side):
             return fresh if tx["new"] == job["new"] else self.new
         def interrupted(tx, side):
@@ -152,7 +175,7 @@ class Interruptions(unittest.TestCase):
             raise Crash
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
                 patch.object(r3, "snapshot", snapshot), patch.object(r3, "prepare", return_value=job) as prepare, \
-                patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=int(raw == fresh))):
+                patch.object(r3, "expiry", side_effect=lambda raw: self.now+timedelta(days=80*int(raw == fresh))):
             with patch.object(r3, "install", interrupted), self.assertRaises(Crash):
                 r3.ca_step(tx, self.owner, self.now)
             self.assertEqual(r3.ca_step(self.saved[r3.CA_PENDING], self.owner, self.now), "RINNOVATO")
@@ -160,12 +183,14 @@ class Interruptions(unittest.TestCase):
             self.owner.verify.assert_called_once_with(job["new"])
             self.assertEqual(self.live, fresh)
 
-    def test_expired_overlap_delegates_before_retirement(self):
+    def test_expired_overlap_reissues_before_retirement(self):
         tx = dict(phase="overlap", runId="rotation-abcd1234", scope=self.tx["scope"],
-                  leaf=self.tx, until=self.now.isoformat())
+                  leaf=self.tx, chain=dict(current="new"), until=self.now.isoformat())
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
-                patch.object(r3, "expiry", return_value=self.now):
-            self.assertIsNone(r3.ca_step(tx, self.owner, self.now))
+                patch.object(r3, "expiry", return_value=self.now), patch.object(r3, "prepare", side_effect=BlockingIOError):
+            with self.assertRaises(BlockingIOError):
+                r3.ca_step(tx, self.owner, self.now)
+            self.assertEqual(tx["phase"], r3.m.PRODUCE)
         self.owner.verify.assert_not_called()
         self.owner.close.assert_not_called()
 
@@ -181,12 +206,13 @@ class Interruptions(unittest.TestCase):
                 patch.object(r3.tls, "read_file", return_value=json.dumps(profile)), \
                 patch.object(r3, "docker", return_value=inspect) as docker, \
                 patch.object(r3.os.path, "samefile", side_effect=[False, True, True, True]), \
-                patch.object(change, "startup_frame", return_value=(True, 17, b"old")), \
+                patch.object(change, "docker", return_value=Mock(stdout=json.dumps([change.GATED_ENTRYPOINT, True, 17, "2026-12-27T00:00:00Z"]).encode())), \
                 patch.object(change, "wait_application", side_effect=[Crash(), None]) as wait:
             with self.assertRaises(Crash):
                 owner.remount(tx, "dual")
             owner.remount(self.saved[r3.CA_PENDING], "dual")
             self.assertEqual(wait.call_count, 2)
+            self.assertEqual(wait.call_args.args[2], "2026-12-27T00:00:00Z")
             self.assertEqual([c.args[1] for c in docker.call_args_list].count("restart"), 1)
 
     def test_discovery_store_group_and_rebind(self):
@@ -198,6 +224,7 @@ class Interruptions(unittest.TestCase):
             r3.publish_client(tx, Path("window"), "dual", self.owner)
             write.assert_called_once_with(Path("/fixture"), b"dual", mode=0o440, gid=10001)
             self.owner.remount.assert_called_once_with(tx, "dual")
+        self.confirm.side_effect = r3.flow.NegativeAck
         self.owner.remount.side_effect = BlockingIOError
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
                 patch.object(r3, "publish_trust"), self.assertRaises(BlockingIOError):
@@ -215,7 +242,7 @@ class Interruptions(unittest.TestCase):
     def test_ca_retirement_requires_fresh_live_proof(self):
         self.owner.version, self.owner.sha = 1, "head"
         tx = dict(phase="overlap", runId="rotation-abcd1234", scope=self.tx["scope"],
-                  leaf=self.tx, until=(self.now+timedelta(seconds=1)).isoformat())
+                  leaf=self.tx, current=self.tx["new"], until=(self.now+timedelta(seconds=1)).isoformat())
         with patch.object(r3, "private_dir"), patch.object(r3, "scope_for", return_value=tx["scope"]), \
                 patch.object(r3, "publish_trust") as publish:
             self.assertIsNone(r3.ca_step(tx, self.owner, self.now))
@@ -225,7 +252,7 @@ class Interruptions(unittest.TestCase):
                 r3.ca_step(tx, self.owner, self.now+timedelta(seconds=1))
             self.owner.close.assert_not_called()
             publish.assert_not_called()
-            self.assertEqual(tx["phase"], "overlap")
+            self.assertEqual(tx["phase"], r3.m.PROVE)
 
     def test_pending_scope_cannot_wait_on_a_different_head(self):
         with patch.object(r3, "run"), patch.object(r3, "PENDING", Mock()), patch.object(
@@ -275,6 +302,9 @@ class Interruptions(unittest.TestCase):
                        scope=dict(files=[dict(source=str(i), uid=0) for i in range(3)], pins={}),
                        started=self.now.isoformat(), phase="switch")
         self.saved = {}
+        self.enterContext(patch.object(r3, "select_issuer", return_value=self.tx["scope"]))
+        self.enterContext(patch.object(r3, "ca_anchors", return_value=["old", "new"]))
+        self.confirm = self.enterContext(patch.object(r3.ack, "confirm"))
 
         def save(path, data, mode):
             self.assertEqual(mode, 0o600)
@@ -282,7 +312,7 @@ class Interruptions(unittest.TestCase):
 
         self.enterContext(patch.multiple(r3, snapshot=lambda tx, side: getattr(self, side),
             live=lambda files: self.live, atomic_json=save, validate=Mock(),
-            atomic_bytes=self.write, expiry=lambda raw: self.now + timedelta(days=2)))
+            atomic_bytes=self.write, expiry=lambda raw: self.now + timedelta(days=60)))
 
     def write(self, path, value, uid):
         self.live[int(path.name)] = value

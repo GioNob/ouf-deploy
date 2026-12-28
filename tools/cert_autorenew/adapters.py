@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from .identity import validate
+from .flow import MissingAck, NegativeAck
 from tools.site_profile import expiry
 
 
@@ -92,10 +93,20 @@ class Internal:
         return validate(self.row, *paths, expired=expired)
 
     def issue(self):
+        # No probe, destination read or predecessor validation before signing.
+        # A crash can leave an expired successful job before its first receipt.
+        if self.new[0].exists() and next(expiry.dates(self.new[0])) <= time.time():
+            self.tx["attempt"] = os.urandom(32).hex()
+            self.new = [p.parent.parent/self.tx["attempt"]/p.name for p in self.new]
+        current = self.stage(self.tx["attempt"], self.new)
+        self.tx.update(new=current, hashes=[[], [hashlib.sha256(p.read_bytes()).hexdigest()
+                                                 for p in self.new]])
+
+    def capture(self):
+        if "old" in self.tx:
+            return
         old = None
         if not self.tx.get("initial"):
-            # Never disturb a running service if its client cannot even be invoked.
-            self.probe_path()
             old = self.check(self.live, expired=True)
             for src, dst in zip(self.live, self.old):
                 atomic(dst, src.read_bytes())
@@ -103,17 +114,17 @@ class Internal:
                 raise ValueError("Copia precedente incoerente")
         elif any(p.exists() or p.is_symlink() for p in self.live):
             raise ValueError("Prima emissione su file esistenti")
-        current = self.stage(self.tx["attempt"], self.new)
-        if current == old:
+        if self.tx["new"] == old:
             raise ValueError("Certificato invariato")
-        self.tx.update(old=old, new=current, hashes=[[hashlib.sha256(p.read_bytes()).hexdigest()
-                                                    for p in paths] for paths in (self.old if old else [], self.new)])
+        self.tx["old"] = old
+        self.tx["hashes"][0] = [hashlib.sha256(p.read_bytes()).hexdigest() for p in self.old] if old else []
 
     def stage(self, attempt, paths):
         job = dict(role=self.role, attempt=attempt, ca=self.inv["caSha256"],
                    days=self.tx["days"], names=self.row["names"], uri=self.row["uri"], usage=self.row["usage"])
         if "signer" in self.tx:
             job["signer"] = self.tx["signer"]
+            job["signingPem"] = expiry.read(self.state/"successor.pem").decode("ascii")
         save(self.state/(self.role+".job"), job)
         try:
             run("systemctl", "start", "ouf-certificati@"+self.role+".service")
@@ -121,23 +132,24 @@ class Internal:
             if closed_to_issuer():
                 print("La cartella del programma non è leggibile da chi emette i certificati", flush=True)
             raise
-        current = self.check(paths)
-        if "signer" in self.tx:
-            ca = self.state/("previous.pem" if self.tx.get("priorSigner") else "successor.pem")
-            if hashlib.sha256(expiry.read(ca)).hexdigest() != self.tx["signer"]:
-                raise ValueError("Firmatario inatteso")
-            validate(dict(self.row, chain=str(ca)), *paths)
-        return current
+        if "signer" not in self.tx:
+            return self.check(paths)
+        ca = self.state/"successor.pem"
+        if hashlib.sha256(expiry.read(ca)).hexdigest() != self.tx["signer"]:
+            raise ValueError("Firmatario inatteso")
+        for path in paths:
+            guard(path)
+        return validate(dict(self.row, chain=str(ca)), *paths)
 
-    def refresh_expired(self):
+    def refresh_expired(self, before=None):
         # A long outage can outlive a staged pair. Keep both pre-crash file
         # hashes admissible until replacement of a torn pair has completed.
         if not self.tx.get("new"):
             return False
         end, = expiry.dates(self.new[0], self.tx["new"])
-        if end > time.time():
+        if end > (time.time() if before is None else before):
             return False
-        attempt = hashlib.sha256(("refresh-"+self.tx["attempt"]).encode()).hexdigest()
+        attempt = os.urandom(32).hex()
         paths = [p.parent.parent/attempt/p.name for p in self.new]
         current = self.stage(attempt, paths)
         hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
@@ -187,11 +199,15 @@ class Internal:
             raise ValueError("Certificato inatteso")
         if not self.tx.get("initial"):
             unit = self.row["reload"]
-            run("systemctl", "start" if unit.startswith("ouf-tls@") else "reload-or-restart", unit)
-        # Fresh challenge. The installed client must use its own trust and a new connection.
+            run("systemctl", "start" if unit.startswith("ouf-tls@") else "try-reload-or-restart", unit)
+        # The installed worker authenticates the local probe, independently of TLS.
         challenge = os.urandom(16).hex()
         client = self.row["verify"]
         proof = json.loads(run(self.probe_path(), self.role, challenge))
+        if proof == dict(challenge=challenge, status="waiting"):
+            raise MissingAck
+        if proof == dict(challenge=challenge, status="rejected"):
+            raise NegativeAck
         if proof.get("ok") is not True or proof != dict(challenge=challenge, client=client, role=self.role, leafSha256=expected, ok=True):
             raise ValueError("Verifica dal client fallita")
 
@@ -220,6 +236,7 @@ class Delegate:
             pass
         unit = "ouf-r3-cert-renewal" if self.r3 else "ouf-certificati-storage"
         job = {k: self.tx[k] for k in ("days", "advance", "attempt", "force")}
+        job["retryMinutes"] = self.tx.get("retryMinutes", [15, 30, 60])
         job["renewCA"] = self.tx.get("renewCA", False)
         if "authority" in self.tx:
             job.update(authority=self.tx["authority"], sitePin=self.tx["sitePin"])

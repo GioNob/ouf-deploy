@@ -640,7 +640,9 @@ def rotate_authority(root):
     paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
     baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
     if not baseline.exists():
-        # The mirror-only fixture alone cannot qualify external discovery.
+        print("Copertura limitata: il laboratorio prepara soltanto lo specchio. "
+              "Non prepara i due provider R3 né la sonda locale dei moduli. "
+              "Il cambio delle tre autorità richiede queste componenti esterne.", flush=True)
         for provider in ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2"):
             require(docker("inspect", "-f", '{{index .Config.Labels "ouf.lab"}}', provider)
                     == load(root/"owner"), "R3 del laboratorio richiesto")
@@ -695,13 +697,14 @@ def fail_once(root):
     wrapper, original = root/"fail-once", root/"real"/target.name
     original.parent.mkdir(exist_ok=True)
     put(original, target.read_bytes(), mode=0o700)
-    # First prove the successor was actually served. Suppress only that reply.
+    # Exercise an explicit rejection. A lost reply must instead leave delivery pending.
     put(wrapper, f"""#!/bin/sh
 set -eu
 if [ "$1" = postgres ] && [ ! -d {root}/injected ]; then
     {original} "$@" >/dev/null
     mkdir {root}/injected
-    exit 75
+    printf '{{"challenge":"%s","status":"rejected"}}\\n' "$2"
+    exit 0
 fi
 exec {original} "$@"
 """.encode(), mode=0o700)

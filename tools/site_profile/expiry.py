@@ -213,6 +213,8 @@ def monitor(profile, directory, outcomes):
         old = previous.get(key, {})
         if key in profile.get("phases", {}):
             row["phase"] = profile["phases"][key]
+        if key in profile.get("pending", {}):
+            row["pending"] = profile["pending"][key]
         level = row["level"]
         if "lastRenewal" in row:
             row.setdefault("renewalAt", now.isoformat())

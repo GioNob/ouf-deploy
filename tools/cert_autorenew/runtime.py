@@ -261,8 +261,7 @@ def reload_service(table, role):
             ready(table, role)
             docker(inv, "kill", "--signal=HUP", public)
             ready(table, "public", 35)
-    if role == "authorization":
-        ready(table, "onboarding", 90)
+
 
 
 def main(path, digest, op, *args):
@@ -271,13 +270,14 @@ def main(path, digest, op, *args):
     table = json.loads(data)
     inv = table["inventory"]
     state = Path("/var/lib")/("ouf-"+inv["generation"]+"-tls")
+    tx = {}
     if (state/"giornale.json").exists():
         from tools.cert_autorenew import authority
         log = json.loads(read(state/"giornale.json"))
         inv["caSha256"] = authority.active_pin(log, inv)
         tx = log["items"].get("ca", {})
         phase = tx.get("resume", tx.get("phase"))
-        if phase in (authority.TRUST, authority.UNDO, authority.REMOVE, authority.REPAIR):
+        if phase in (authority.TRUST, authority.UNDO, authority.REMOVE, authority.DUAL):
             inv["caPins"] = [tx["dual"], tx["new" if phase in (authority.REMOVE, authority.REPAIR) else "old"]]
         if op == "trust":
             from tools.cert_autorenew.trust import deploy
@@ -297,8 +297,32 @@ def main(path, digest, op, *args):
         print(json.dumps(proof))
     elif op == "verify":
         challenge = json.loads(read(job))
+        from tools.cert_autorenew.ack import confirm, MissingAck, NegativeAck
+        from tools.cert_autorenew.identity import validate
+        leaf = Path(row["certificate"])
+        actual = validate(row, leaf)
+        chain = Path(row["chain"])
+        require(hashlib.sha256(read(chain)).hexdigest() == inv["caSha256"])
+        anchors = [fingerprint(state/"previous.pem" if inv["caSha256"] == tx.get("dual") else chain)]
+        signer = anchors[0]
+        if inv["caSha256"] == tx.get("dual"):
+            old, new = state/"previous.pem", state/"successor.pem"
+            require(all(hashlib.sha256(read(path)).hexdigest() == tx[k]
+                        for path, k in ((old, "old"), (new, "new"))))
+            anchors = [fingerprint(old), fingerprint(new), *map(fingerprint, authority.retained(state, tx))]
+            try:
+                validate(dict(row, chain=str(new)), leaf)
+                signer = anchors[1]
+            except subprocess.CalledProcessError:
+                validate(dict(row, chain=str(old)), leaf)
+        try:
+            confirm(role, "ca", actual, signer, anchors, challenge=challenge)
+        except (MissingAck, NegativeAck) as error:
+            status = "waiting" if isinstance(error, MissingAck) else "rejected"
+            save(result, dict(challenge=challenge, status=status))
+            return
         save(result, dict(role=role, client=row["verify"], challenge=challenge,
-                          leafSha256=ready(table, role), ok=True))
+                          leafSha256=actual, ok=True))
     else:
         require(op == "reload")
         reload_service(table, role)

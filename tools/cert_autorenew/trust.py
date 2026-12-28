@@ -5,7 +5,9 @@ import stat
 
 from . import runtime
 from .adapters import atomic
-from .authority import digest, TRUST, REMOVE, UNDO, REPAIR, HOLD, FINISH
+from .authority import digest, TRUST, REMOVE, UNDO, DUAL, SINGLE, OLD, retained, bundle
+from .ack import confirm, NegativeAck
+from .identity import fingerprint
 from .runtime import require
 from tools.site_profile.expiry import read
 
@@ -20,64 +22,56 @@ def replace(path, raw):
            gid=info.st_gid if not info.st_uid else None, mode=stat.S_IMODE(info.st_mode))
 
 
-def update_store(store, previous, successor, mode):
+def update_store(store, previous, successor, mode, extra):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from stores import reconcile
-    replace(store, reconcile(store, previous, successor, mode))
+    replace(store, reconcile(store, previous, successor, mode, extra))
 
 
 def deploy(table, folder, tx, job):
     inv, rows = table["inventory"], table["rows"]
     role, mode = job["role"], job["mode"]
-    if mode == "application":
-        require(tx["phase"] in (HOLD, FINISH) and role == "semantic")
-        require(runtime.probe(table, role, application=True)
-                == runtime.fingerprint(Path(rows[role]["certificate"])))
-        return
-    expected = {TRUST:"dual", REPAIR:"dual", REMOVE:"new", UNDO:"old"}[tx["phase"]]
-    require(mode == tx.get("recover", expected)
-            and role == tx["services"][tx["cursor"]])
     previous, successor = folder/"previous.pem", folder/"successor.pem"
     anchors = dict(old=read(previous), new=read(successor))
-    anchors["dual"] = anchors["old"].rstrip()+b"\n"+anchors["new"]
+    extra = retained(folder, tx)
+    anchors["dual"] = bundle(folder, tx)
     require(all(digest(raw) == tx[k] for k, raw in anchors.items()))
-    inv["caPins"] = [tx["dual"], tx["new" if tx["phase"] in (REMOVE, REPAIR) else "old"]]
+    if mode in ("stage", "loaded"):
+        require(role in tx["leaves"] and (tx["phase"] == DUAL if mode == "stage" else tx["phase"] in (SINGLE, OLD)))
+        old, new = fingerprint(previous), fingerprint(successor)
+        leaf = fingerprint(Path(rows[role]["certificate"]))
+        def check():
+            staging = mode == "stage"
+            issuer = new if tx["phase"] == SINGLE or leaf == tx["completed"][role].get("new") else old
+            confirm(role, "ca", leaf, issuer, [old, new, *map(fingerprint, extra)] if staging else [issuer],
+                    staging=staging)
+        try:
+            check()
+        except NegativeAck:
+            service = "onboarding" if role == "authorization" else role
+            cid = runtime.inspect(table, service)[0]
+            app = inv["docker"][service]
+            if "command" in app:
+                runtime.restart_module(inv, app, cid)
+            else:
+                runtime.docker(inv, "restart", "--time", "40", cid)
+            check()
+        return
+    require(role in tx["services"] and mode == {TRUST:"dual", REMOVE:"new", UNDO:"old"}[tx["phase"]])
     root = Path(inv["root"])
     if role == "root":
-        for service in tx["services"][1:]:
-            runtime.inspect(table, service)
         path = root/"ca.pem"
-        require(read(path) in anchors.values())
-        update_store(root/"truststore", previous, successor, mode)
+        require(read(path) in anchors.values() or digest(read(path)) in tx.get("priorPins", []) + tx.get("expired", []))
+        update_store(root/"truststore", previous, successor, mode, extra)
         replace(path, anchors[mode])
         return
-    row, app = rows[role], inv["docker"][role]
-    cid, pid, _, binds = runtime.inspect(table, role)
+    row = rows[role]
     path = Path(row["certificate"]).parent/"ca.pem"
-    require(read(path) in anchors.values())
+    require(read(path) in anchors.values() or digest(read(path)) in tx.get("priorPins", []) + tx.get("expired", []))
     store = inv["stores"].get(role)
     if store:
-        update_store(Path(store), previous, successor, mode)
+        update_store(Path(store), previous, successor, mode, extra)
     replace(path, anchors[mode])
     if role in ("gateway", "public"):
         runtime.update_apisix(row, role)
-    stale = any(not os.path.samefile(Path(f"/proc/{pid}/root")/target.lstrip("/"), source)
-                for target, source in binds.items() if source in (str(root/"ca.pem"), str(root/"truststore")))
-    # The Go batch client and listener rebuild TLS from their directory. The
-    # default SSL_CERT_FILE is a separate file bind. JVM and NGINX cache trust.
-    if stale or role not in ("mcp", "iam"):
-        if "command" in app:
-            runtime.restart_module(inv, app, cid)
-        else:
-            runtime.docker(inv, "restart", "--time", "40", cid)
-    runtime.ready(table, role)
-    observed, pid, _, binds = runtime.inspect(table, role)
-    require(observed == cid)
-    for target, source in binds.items():
-        if source in (str(root/"ca.pem"), str(root/"truststore")):
-            require(os.path.samefile(Path(f"/proc/{pid}/root")/target.lstrip("/"), source))
-    if store:
-        require(os.path.samefile(Path(f"/proc/{pid}/root/storage")/Path(store).name, store))
-    require(read(path) == anchors[mode] and
-            os.path.samefile(Path(f"/proc/{pid}/root")/app["mount"].lstrip("/")/"ca.pem", path))

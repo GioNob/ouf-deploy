@@ -253,13 +253,13 @@ def inspect(profile, *, initial=False):
     for directory, names in (
             ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
             ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
-            ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
+            ("tools/cert_autorenew", ("main.py", "deposit.py", "flow.py", "model.py", "ack.py", "change.py", "rotation.py", "common.py", "certs.py",
                                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
                                      "TlsProbe.class"))):
         files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
     if "semanticT2Base" in cfg:
         tls = ROOT / "lib" / "r3_cert"
-        for name in ("r3.py", "main.py", "change.py", "rotation.py", "common.py", "certs.py",
+        for name in ("r3.py", "model.py", "flow.py", "ack.py", "main.py", "change.py", "rotation.py", "common.py", "certs.py",
                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py", "TlsProbe.class"):
             files[tls / name] = (blob("tools/cert_autorenew/" + name), 0o600)
         files[tls / "renewable_tls.py"] = (blob("tools/semantic_provider_r3/renewable_tls.py"), 0o600)

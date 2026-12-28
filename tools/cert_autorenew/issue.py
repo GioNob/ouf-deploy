@@ -57,10 +57,9 @@ if __name__ == "__main__":
         if "signer" in job:
             ca = credentials/"ca.pem"
             need(sha(ca) == job["ca"], "ISSUANCE_CA")
-            blocks = list(certs.PEM.finditer(ca.read_bytes()))
-            need(len(blocks) == 2, "ISSUANCE_CA")
-            choices = [block[0]+b"\n" for block in blocks]
-            raw, = [pem for pem in choices if hashlib.sha256(pem).hexdigest() == job["signer"]]
+            raw = job["signingPem"].encode("ascii")
+            need(len(certs.PEM.findall(raw)) == 1 and hashlib.sha256(raw).hexdigest() == job["signer"],
+                 "ISSUANCE_CA")
             with tempfile.TemporaryDirectory() as tmp:
                 selected = Path(tmp)
                 (selected/"ca.pem").write_bytes(raw)
