@@ -104,10 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 role = sys.argv[1]
 signal.signal(signal.SIGTERM, signal.SIG_IGN if role == 'stubborn' else lambda *_:sys.exit(0))
-assert os.path.getsize('/heartbeat/up') > 0
+assert os.path.getsize('/heartbeat/token') > 0
 server = http.server.HTTPServer(('127.0.0.1',8080), Handler)
 server.timeout = 0.05
-while role != 'fall' or os.path.exists('/heartbeat/up'):
+while role != 'fall' or os.path.exists('/heartbeat/token'):
     server.handle_request()
 sys.exit(23)
 """
@@ -124,7 +124,7 @@ with ExitStack() as stack:
     require(local.samefile(host_dir), "Cartella temporanea diversa sul nodo")
     source = local / "files"
     source.mkdir()
-    marker = source / "up"
+    marker = source / "token"
     marker.write_text("ok")
     cfg = read(CONFIG)
     cfg.update(stopSeconds=1, readySeconds=6, runSeconds=8, roles=[

@@ -281,11 +281,17 @@ class Cycle:
             self.save()
         plan = ctl.plan(action)
         report = dict(plan=plan, events=[])
+        failures = {}
         try:
-            ctl.execute(plan, report, False)
+            if stop:
+                ctl.execute(plan, report, False)
+            else:
+                failures = ctl.start(plan, report)
         except Held as exc:
             code = exc.detail if isinstance(exc, GateHeld) else str(exc)
             raise Held(f"{report.get('container', 'Piattaforma')} non verificato ({code})") from None
+        if failures and not (peers & active):
+            r3 = False  # no new R3 start on a partial platform
         if not stop and r3 and not keep_pair:
             self.provider.operate("start", peers, self.directory, self.state, self.save, False)
         elif not keep_pair:
@@ -294,10 +300,16 @@ class Cycle:
                 "Fotografia cambiata durante l’operazione")
         final = self.inventory()
         for row in final.values():
+            if not stop and row["cid"] not in peers:
+                if row["name"] not in failures:
+                    ctl.check_process(row)
+                else:
+                    continue
             expected = not stop and (r3 or keep_pair or row["cid"] not in peers)
             require(row["running"] == expected and (not expected or row["health"] in (None, "healthy")),
                     f"Stato finale inatteso per {row['name']}")
-        self.state["phase"] = "off" if stop else "on"
+        if not failures:
+            self.state["phase"] = "off" if stop else "on"
         self.save()
         if machine:
             if self.state.get("poweroff") == self.boot:
@@ -310,6 +322,11 @@ class Cycle:
         if stop:
             return "OK zero attivi, R3 fermo, macchina pronta per lo spegnimento"
         self.compare_units()
+        if failures:
+            causes = [f"{label} ({reason})" for label, reason in failures.items()]
+            causes.extend(self.missing)
+            self.missing.extend(failures)
+            return "piattaforma accesa in parte, mancano: " + ", ".join(causes)
         if self.missing:
             return "piattaforma accesa, mancano: " + ", ".join(self.missing)
         return "OK piattaforma pronta, R3 " + ("già acceso, invariato" if keep_pair else

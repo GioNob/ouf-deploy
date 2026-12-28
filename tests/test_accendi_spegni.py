@@ -1,5 +1,6 @@
 """No daemon, sudo, host state or wall-clock sleeps."""
 import copy
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,29 @@ from tools.platform_restart import power, power_engine, power_r3
 from tools.platform_restart.profile import GATE_LOOP, Held, canonical, sha
 
 
+class PublicationTests(unittest.TestCase):
+    def test_only_final_publication_newer_than_boot_by_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "ouf-udp-auth"
+            path.mkdir()
+            for name in (".token", "token.tmp", "token.part", "token~", "other"):
+                (path / name).write_bytes(b"x")
+            token = path / "token"
+            with patch.object(power_engine, "boot_time", return_value=0, create=True):
+                self.assertFalse(power_engine.run_ready(path))
+            token.write_bytes(b"x")
+            boot = token.stat().st_mtime - 60
+            os.utime(token, (boot - 5, boot - 5))
+            with patch.object(power_engine, "boot_time", return_value=boot, create=True), \
+                    patch.object(Path, "open", side_effect=AssertionError("lettura del contenuto")):
+                self.assertFalse(power_engine.run_ready(path))
+                self.assertFalse(power_engine.run_ready(token))
+                self.assertFalse(power_engine.run_ready(path / "token.tmp"))
+                os.utime(token)
+                self.assertTrue(power_engine.run_ready(token))
+                self.assertTrue(power_engine.run_ready(path))
+
+
 class FakeDocker:
     def __init__(self):
         self.rows = {}
@@ -17,7 +41,7 @@ class FakeDocker:
         self.after = lambda event: None
         self.forced = self.stuck = None
         for i, label in enumerate(("demo-postgres", "demo-keycloak", "demo-apisix", "demo-udp",
-                                   "demo-mcp", "demo-chatbot", "side-a", "side-b", "demo-prev"), 1):
+                                   "demo-mcp", "demo-chatbot", "side-a", "side-b", "demo-prev", "demo-etcd"), 1):
             gate = i in (4, 5)
             self.rows[label] = dict(name=label, cid=f"{i:064x}", image="sha256:" + "f"*64,
                 path="service", entry=["/bin/sh", "-c", GATE_LOOP, "ouf-gated-application"] if gate else [],
@@ -177,7 +201,7 @@ class PowerTests(unittest.TestCase):
             self.assertEqual(host.call_args_list[-1].args[0], [power.SYSTEMCTL, "--no-ask-password", "poweroff"])
             fake_sudo_systemctl.assert_not_called()
         self.assertEqual(self.docker.events, [("R3", "stop")] + [("stop", "demo-"+name) for name in
-                         ("chatbot", "mcp", "udp", "apisix", "keycloak", "postgres")])
+                         ("chatbot", "mcp", "udp", "apisix", "keycloak", "etcd", "postgres")])
         self.boot = "boot2"
         before = (self.directory / "stato.json").read_bytes()
         self.run_cycle("start", dry=True)
@@ -189,7 +213,7 @@ class PowerTests(unittest.TestCase):
         self.run_cycle("start")
         self.assertEqual(self.docker.events, events)
         self.assertGreaterEqual(self.now, 64)
-        self.assertEqual(events[7:], [("start", "demo-postgres"), ("start", "demo-keycloak"),
+        self.assertEqual(events[8:], [("start", "demo-postgres"), ("start", "demo-etcd"), ("start", "demo-keycloak"),
             ("start", "demo-apisix"), ("start", "demo-udp"), ("USR1", "demo-udp"),
             ("start", "demo-mcp"), ("USR1", "demo-mcp"), ("start", "demo-chatbot")])
         self.assertFalse(self.docker.rows["demo-prev"]["running"])
@@ -344,7 +368,7 @@ class PowerTests(unittest.TestCase):
                             if action == "stop":
                                 self.assertFalse(any(r["running"] for r in self.docker.rows.values()))
                                 self.run_cycle("start")
-                            self.assertEqual(sum(r["running"] for r in self.docker.rows.values()), 6)
+                            self.assertEqual(sum(r["running"] for r in self.docker.rows.values()), 7)
                             self.assertEqual(self.units[self.runner]["active"], "active")
                             self.assertEqual(power.read(self.directory / "stato.json")["boot"], self.boot)
 
@@ -463,7 +487,7 @@ class PowerTests(unittest.TestCase):
         row = self.docker.rows["demo-udp"]
         row.update(opened=False, status="running", running=True, pid=301, startedAt="alien")
         self.run_cycle("start")
-        self.assertEqual([e[0] for e in self.docker.events[7:] if e[1]=="demo-udp"], ["stop", "start", "USR1"])
+        self.assertEqual([e[0] for e in self.docker.events[8:] if e[1]=="demo-udp"], ["stop", "start", "USR1"])
         self.assertNotEqual(row["startedAt"], "alien")
 
     def test_transient_failed_start(self):
@@ -489,10 +513,10 @@ class PowerTests(unittest.TestCase):
         self.assertEqual(self.docker.events.count(("USR1", "demo-udp")), 1)
 
     def test_full_inventory_roles(self):
-        for i, label in enumerate(("demo-etcd", "demo-minio", "demo-seaweedfs-stage", "demo-caddy",
+        for i, label in enumerate(("demo-minio", "demo-seaweedfs-stage", "demo-caddy",
                                    "demo-ingestion-evidence-read", "demo-udp-evidence-read",
                                    "demo-gateway-operational-owner", "demo-ingestion", "demo-onboarding",
-                                   "demo-semantic-cutover-xyz"), 11):
+                                   "demo-semantic-cutover-xyz"), 12):
             base = "demo-udp" if i >= 18 else "demo-apisix"
             self.docker.rows[label] = dict(self.docker.rows[base], cid=f"{i:064x}", name=label)
         self.run_cycle("stop")
@@ -559,6 +583,15 @@ class PowerTests(unittest.TestCase):
             out = stack.enter_context(redirect_stdout(io.StringIO()))
             self.assertEqual(power.main("start"), 1)
             self.assertIn("piattaforma accesa, mancano: ouf-live.service", out.getvalue().splitlines()[-1])
+            self.docker.rows["demo-etcd"].update(status="exited", pid=0, running=False)
+            self.docker.rows["demo-apisix"].update(status="exited", pid=0, running=False)
+            with patch.object(self.docker, "change", side_effect=Held("DOCKER_COMMAND_FAILED")) as start:
+                self.assertEqual(power.main("start"), 1)
+                self.assertEqual(start.call_count, 2)
+            last = out.getvalue().splitlines()[-1]
+            self.assertIn("piattaforma accesa in parte, mancano:", last)
+            self.assertIn("demo-apisix (non avviato perché aspetta demo-etcd)", last)
+            self.assertIn("ouf-live.service", last)
 
     def test_database_stuck(self):
         self.docker.stuck = "demo-postgres"
@@ -614,19 +647,129 @@ class PowerTests(unittest.TestCase):
             else:
                 self.fail("ripresa senza progresso")
         self.assertEqual(len(set(self.docker.events)), len(self.docker.events))
-        self.assertEqual(len(self.docker.events), 15)
+        self.assertEqual(len(self.docker.events), 17)
 
-    def test_missing_run_and_readiness_block_next_level(self):
+    def test_missing_run_and_readiness_isolate_only_consumer(self):
+        self.cfg.update(runSeconds=3, readySeconds=2)
+        self.docker.rows["demo-udp"]["mounts"] = [["bind", "/run/ouf-udp-auth", "/auth", False]]
         self.run_cycle("stop")
         self.run_ready.return_value = False
-        with self.assertRaises(Held):
-            self.run_cycle("start")
+        self.assertIn("ouf-policy-token@udp.service", self.run_cycle("start"))
         self.assertFalse(self.docker.rows["demo-udp"]["running"])
+        self.assertTrue(self.docker.rows["demo-mcp"]["running"])
         self.run_ready.return_value = True
         self.application_ready.side_effect = lambda pid, probe, limit: "realms" in probe["path"]
+        result = self.run_cycle("start")
+        for name in ("demo-mcp", "demo-udp"):
+            self.assertIn(name, result)
+        self.application_ready.side_effect = None
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual(self.docker.events.count(("USR1", "demo-udp")), 1)
+
+    def test_failed_database_only_blocks_consumers_and_is_relaunchable(self):
+        self.run_cycle("stop")
+        change = self.docker.change
+        def fail(action, cid, deadline):
+            if self.docker.find(cid)["name"] == "demo-postgres":
+                self.docker.event("failed", "demo-postgres")
+                raise Held("DOCKER_COMMAND_FAILED")
+            change(action, cid, deadline)
+        with patch.object(self.docker, "change", fail):
+            result = self.run_cycle("start", r3=True)
+        self.assertIn("piattaforma accesa in parte, mancano:", result)
+        self.assertIn("DOCKER_COMMAND_FAILED", result)
+        self.assertIn("non avviato perché aspetta demo-postgres", result)
+        self.assertEqual(self.cycle.state["phase"], "starting")
+        self.assertTrue(self.cycle.missing)
+        self.assertEqual(self.docker.events[8:], [("failed", "demo-postgres"), ("start", "demo-etcd"),
+                         ("start", "demo-apisix"),
+                         ("start", "demo-chatbot"), ("failed", "demo-postgres")])
+        for label in ("demo-keycloak", "demo-udp", "demo-mcp"):
+            self.assertIn(label, result)
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual(self.docker.events.count(("start", "demo-chatbot")), 1)
+
+    def test_second_pass_recovers_only_failed_branch(self):
+        self.run_cycle("stop")
+        def exit_once(event):
+            if event == ("start", "demo-postgres"):
+                self.docker.rows["demo-postgres"].update(running=False, pid=0, status="exited", exitCode=17)
+                self.docker.after = lambda _: None
+        self.docker.after = exit_once
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual([name for op, name in self.docker.events if op == "start"],
+                         ["demo-postgres", "demo-etcd", "demo-apisix", "demo-chatbot", "demo-postgres",
+                          "demo-keycloak", "demo-udp", "demo-mcp"])
+
+    def test_final_http_failure_without_docker_health(self):
+        self.cfg.update(readySeconds=2)
+        self.run_cycle("stop")
+        self.application_ready.side_effect = lambda pid, probe, limit: (
+            probe["path"] != "/health/ready" or not self.docker.rows["demo-chatbot"]["running"])
+        result = self.run_cycle("start")
+        self.assertIn("demo-mcp", result)
+        self.assertTrue(self.cycle.missing)
+        self.assertEqual(self.docker.events.count(("USR1", "demo-mcp")), 1)
+        self.assertEqual(self.docker.events.count(("start", "demo-chatbot")), 1)
+
+    def test_final_exit_restarts_only_fallen_service(self):
+        self.run_cycle("stop")
+        def fall(event):
+            if event == ("start", "demo-chatbot"):
+                self.docker.rows["demo-udp"].update(running=False, pid=0, status="exited", exitCode=1)
+        self.docker.after = fall
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual(self.docker.events.count(("USR1", "demo-udp")), 2)
+        self.assertEqual(self.docker.events.count(("start", "demo-mcp")), 1)
+
+    def test_exit_during_final_probes_also_gets_one_retry(self):
+        self.run_cycle("stop")
+        def late_exit(pid, probe, limit):
+            if probe["path"] == "/health/ready" and self.docker.rows["demo-chatbot"]["running"]:
+                self.docker.rows["demo-postgres"].update(running=False, pid=0, status="exited", exitCode=17)
+                self.application_ready.side_effect = None
+            return True
+        self.application_ready.side_effect = late_exit
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertEqual(self.docker.events.count(("start", "demo-postgres")), 2)
+        self.assertEqual(self.docker.events.count(("start", "demo-keycloak")), 1)
+
+    def test_permanent_tcp_failure_uses_only_two_readiness_budgets(self):
+        self.cfg["readySeconds"] = 2
+        self.run_cycle("stop")
+        self.tcp_ready.side_effect = lambda ip, port, limit: port != 2379
+        result = self.run_cycle("start")
+        self.assertIn("READINESS_TIMEOUT", result)
+        self.assertNotIn(("start", "demo-apisix"), self.docker.events)
+        self.assertTrue(self.docker.rows["demo-mcp"]["running"])
+        self.assertLessEqual(self.now, 4)
+
+    def test_final_process_substitution_is_not_silently_accepted(self):
+        self.run_cycle("stop")
+        def replace(event):
+            if event == ("start", "demo-chatbot"):
+                self.docker.rows["demo-apisix"]["pid"] += 1
+        self.docker.after = replace
+        with self.assertRaisesRegex(Held, "demo-apisix"):
+            self.run_cycle("start")
+
+    def test_no_retry_after_r3_drift(self):
+        self.cfg["runSeconds"] = 1
+        self.run_cycle("stop")
+        self.run_ready.return_value = False
+        def unexpected_start(event):
+            if event == ("start", "demo-chatbot"):
+                self.docker.rows["side-a"].update(running=True, status="running", pid=42, startedAt="alien")
+        self.docker.after = unexpected_start
         with self.assertRaises(Held):
             self.run_cycle("start")
-        self.assertFalse(self.docker.rows["demo-mcp"]["running"])
-        self.application_ready.side_effect = None
+        self.assertFalse(any("Secondo e ultimo" in line for line in self.logs))
+
+    def test_live_non_gated_probe_suffices_without_publication(self):
+        self.docker.rows["demo-apisix"]["mounts"] = [["bind", "/run/example2", "/auth", False]]
+        self.run_cycle("stop")
         self.run_cycle("start")
-        self.assertEqual(self.docker.events.count(("USR1", "demo-udp")), 1)
+        self.run_ready.reset_mock()
+        self.run_ready.return_value = False
+        self.assertIn("OK", self.run_cycle("start"))
+        self.run_ready.assert_not_called()

@@ -16,6 +16,16 @@
     ["mcp", "mcp", 8080, "/health/ready"],
     ["chatbot", "tcp", 8080]
   ],
+  "dependencies": {
+    "keycloak": ["postgres"],
+    "(?:udp|ingestion)-evidence-read": ["postgres"],
+    "apisix": ["etcd"],
+    "onboarding": ["postgres"],
+    "udp": ["postgres"],
+    "ingestion": ["postgres"],
+    "semantic(?:-cutover-[a-zA-Z0-9_.-]+)?": ["postgres"],
+    "mcp": ["postgres"]
+  },
   "prefix": "(?:[a-zA-Z0-9_]+-)?",
   "stopSeconds": 180,
   "runSeconds": 240,

@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from . import controller
-from .docker import Docker
+from .docker import Docker, GateHeld
 from .profile import HEX, Held, canonical, name, require, safe_path, sha, validate_gate
 
 # Deliberately omit Env, labels, mount options, health logs and MAC addresses.
@@ -125,20 +125,46 @@ def check_exit(row):
     return row["oom"] or row["exitCode"] != 0
 
 
+PRODUCERS = {
+    "ouf-gateway-auth": "ouf-gateway-policy-token.service",
+    "ouf-ingestion-auth": "ouf-ingestion-policy-token.service",
+    "ouf-onboarding-auth": "ouf-policy-token@onboarding.service",
+    "ouf-onboarding-identity": "ouf-onboarding-identity-token.service",
+    "ouf-udp-auth": "ouf-policy-token@udp.service",
+}
+
+
+class Unavailable(Held):
+    """Local to one ordinary service. Identity and custody failures remain fatal."""
+
+
+def boot_time():
+    return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 def run_ready(path):
+    # The renewable directories publish exactly "token" by atomic rename.
+    # A single-file bind instead names its publication directly.
     try:
         info = path.lstat()
         if stat.S_ISDIR(info.st_mode):
-            return any(stat.S_ISREG(s.st_mode) and s.st_size > 0
-                       for s in (entry.lstat() for entry in path.iterdir()))
-        return stat.S_ISREG(info.st_mode) and info.st_size > 0
-    except FileNotFoundError:
+            path = path / "token"
+            info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_size > 0 and info.st_mtime > boot_time()
+                and not re.search(r"^\.|~$|(?:^|[._-])(?:tmp|temp|part|partial|new|bak|swp)(?:[._-]|$)",
+                                  path.name, re.I))
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
 def volatile(row):
-    return [Path(src) for kind, src, _, _ in row["mounts"]
-            if kind == "bind" and src.startswith(("/run/", "/var/run/"))]
+    paths = {}
+    for kind, src, dst, _ in row["mounts"]:
+        if kind == "bind" and src.startswith(("/run/", "/var/run/")):
+            path = Path(src)
+            unit = next((PRODUCERS[p] for p in (*path.parts, *Path(dst).parts) if p in PRODUCERS), None)
+            paths[path] = unit
+    return paths
 
 
 class PowerController(controller.Controller):
@@ -146,6 +172,7 @@ class PowerController(controller.Controller):
 
     def __init__(self, cycle, rows):
         self.cycle = cycle
+        self.processes = {}
         cfg = cycle.cfg
         levels, peers = [], []
         for snap in cycle.photo:
@@ -157,10 +184,14 @@ class PowerController(controller.Controller):
             target = member(row, rule, cfg["readySeconds"])
             # One barrier per service also gives exact reverse order and full stop grace.
             levels.append(dict(containers=[target], timeoutSeconds=max(cfg["readySeconds"], cfg["stopSeconds"] + 45)))
+        self.peers = {name: (rows[name]["startedAt"], rows[name]["pid"]) for name in peers}
         profile = dict(levels=levels, governedElsewhere=peers, receipts=str(cycle.directory))
         super().__init__(profile, cycle.state["hash"], cycle.docker, clock=cycle.clock, sleep=cycle.sleep)
 
     def plan(self, action):
+        if action == "start":
+            for level in self.cfg["levels"]:
+                level["timeoutSeconds"] = self.cycle.cfg["readySeconds"]
         plan = super().plan(action)
         if plan["reasons"]:
             code, label, *_ = plan["reasons"][0]
@@ -169,7 +200,123 @@ class PowerController(controller.Controller):
             self.cycle.verify(step["observation"])
         for peer in plan["governedElsewhere"].values():
             self.cycle.verify(peer)
+        if action == "start":
+            self.check_peers(plan["governedElsewhere"])
         return plan
+
+    def check_peers(self, rows):
+        for name, process in self.peers.items():
+            require((rows[name]["startedAt"], rows[name]["pid"]) == process, f"R3 cambiato per {name}")
+
+    def dependencies(self):
+        cfg = self.cycle.cfg
+        roles = {name: cfg["roles"][self.cycle.expected[name]["order"]][0] for name in self.members}
+        needs = {}
+        for label, role_name in roles.items():
+            needs[label] = []
+            for dependency in cfg.get("dependencies", {}).get(role_name, []):
+                matches = [name for name, key in roles.items() if key == dependency]
+                needs[label].extend(matches or [dependency])
+        # Preserve the configured sequence among independent services.
+        ordered = {}
+        while needs:
+            label = next((name for name, parents in needs.items() if needs.keys().isdisjoint(parents)), None)
+            require(label, "Ciclo nelle dipendenze di avvio")
+            ordered[label] = needs.pop(label)
+        return ordered
+
+    def start(self, plan, report):
+        needs = self.dependencies()
+        failures = {}
+
+        def failed(label, reason):
+            failures[label] = reason
+            self.cycle.say(f"{label} ({reason})")
+
+        for attempt in (1, 2):
+            if attempt == 2:
+                self.cycle.say("Secondo e ultimo tentativo per " + ", ".join(failures))
+                plan = self.plan("start")
+            steps = {s["containerName"]: s for s in plan["steps"]}
+            for label, parents in needs.items():
+                if attempt == 2 and label not in failures:
+                    continue
+                waiting = [p for p in parents if p in failures or p not in steps]
+                if waiting:
+                    failed(label, "non avviato perché aspetta " + ", ".join(waiting))
+                    continue
+                step = steps[label]
+                row = step["observation"]
+                if row["running"]:
+                    self.check_process(row)
+                try:
+                    super().execute(dict(plan, steps=[step]), report, False)
+                except Held as exc:
+                    failed(label, self.local_failure(step, exc))
+                else:
+                    failures.pop(label, None)
+
+            for label, reason in self.recheck(steps, failures, report).items():
+                failed(label, reason)
+            if not failures:
+                break
+        return failures
+
+    def local_failure(self, step, exc):
+        reason = exc.detail if isinstance(exc, GateHeld) else str(exc)
+        if not isinstance(exc, Unavailable) and reason not in {
+                "DOCKER_COMMAND_FAILED", "DOCKER_TIMEOUT", "LEVEL_TIMEOUT", "READINESS_TIMEOUT",
+                "READINESS_NOT_UP", "RUNNING_GENERATION_UNVERIFIED", "HANDLER_NOT_ARMED"}:
+            raise exc
+        # A lost reply never authorizes a blind retry.
+        current = self.observe(step, self.clock() + 30)
+        label = step["containerName"]
+        if current["running"]:
+            self.check_process(current)
+            if label in self.gates:
+                generation, _ = self.docker.gate_state(step, self.gates[label], self.clock() + 30)
+                require(generation == (current["startedAt"], current["pid"]), "Processo del cancello cambiato")
+        else:
+            self.processes.pop(label, None)
+        return reason
+
+    def recheck(self, steps, failures, report):
+        self.cycle.say("Ripeto le sonde e verifico i processi")
+        fallen = {}
+        for label, step in steps.items():
+            if label in failures:
+                continue
+            report["container"] = label
+            deadline = self.clock() + 30
+            row = self.observe(step, deadline)
+            if not row["running"]:
+                fallen[label] = f"processo terminato (uscita {row['exitCode']})"
+                continue
+            self.check_process(row)
+            try:
+                if label in self.gates:
+                    up = self.gated_ready(step, self.members[label], self.processes[label], deadline)
+                else:
+                    up = self.probe(row, step["readiness"], deadline, {})
+                if not up:
+                    raise Unavailable("sonda finale negativa")
+            except Held as exc:
+                fallen[label] = self.local_failure(step, exc)
+
+        # A service can exit while the remaining probes are in progress.
+        rows = self.cycle.inventory()
+        self.check_peers(rows)
+        for label, row in rows.items():
+            if label not in steps or label in failures:
+                continue
+            if not row["running"]:
+                self.processes.pop(label, None)
+                fallen[label] = f"processo terminato (uscita {row['exitCode']})"
+            else:
+                self.check_process(row)
+                if row["health"] not in (None, "healthy"):
+                    fallen[label] = "healthcheck Docker non pronto"
+        return fallen
 
     def observe(self, step, deadline):
         row = super().observe(step, deadline)
@@ -183,6 +330,20 @@ class PowerController(controller.Controller):
         return row
 
     def ready(self, row, probe, deadline, stability):
+        if not row["running"]:
+            raise Unavailable(f"processo terminato (uscita {row['exitCode']})")
+        self.check_process(row)
+        if not self.probe(row, probe, deadline, stability):
+            return False
+        self.processes[row["name"]] = (row["startedAt"], row["pid"])
+        return True
+
+    def check_process(self, row):
+        label = row["name"]
+        require(row["pid"] > 1 and (label not in self.processes or
+                self.processes[label] == (row["startedAt"], row["pid"])), f"Processo cambiato per {label}")
+
+    def probe(self, row, probe, deadline, stability):
         if probe["type"] == "postgres":
             return row["running"] and self.docker.postgres_ready(row["cid"], probe["port"], deadline)
         if probe["type"] == "actuator":
@@ -213,7 +374,8 @@ class PowerController(controller.Controller):
                 self.cycle.save()
 
     def change_verified(self, action, step, deadline):
-        for delay in (1, 2, None):
+        # A failed start gets its one retry after all independent branches.
+        for delay in ((None,) if action == "start" else (1, 2, None)):
             try:
                 return super().change(action, step, deadline)
             except Held as exc:
@@ -232,6 +394,8 @@ class PowerController(controller.Controller):
     def open_gate(self, step, member, operation, deadline, event):
         row = step["observation"]
         gate = self.gates[row["name"]]
+        if operation == "start" and "generation" not in self.cycle.state["starts"][row["cid"]]:
+            raise Unavailable("processo terminato prima del cancello")
         generation, status = self.docker.gate_state(step, gate, deadline)
         record = self.cycle.state["starts"].get(row["cid"])
         if operation == "skip":
@@ -293,19 +457,21 @@ class PowerController(controller.Controller):
         cycle.say(f"{'Avvio e verifica' if action == 'start' else 'Arresto e verifica'} {label}, "
                   f"limite {step['levelTimeoutSeconds']} s")
         if action == "start":
-            already_open = row["running"] and label in self.gates and self.recover_gate(step)
-            paths = [] if already_open else volatile(row)
+            already_open = row["running"] and (label not in self.gates or self.recover_gate(step))
+            paths = {} if already_open else volatile(row)
             if paths:
                 limit = cycle.cfg["runSeconds"]
                 cycle.say(f"Attendo {len(paths)} pubblicazioni in /run per {label}, limite {limit} s")
-                while not all(run_ready(p) for p in paths):
+                while missing := [unit or "produttore sconosciuto" for p, unit in paths.items() if not run_ready(p)]:
                     left = start + limit - self.clock()
-                    require(left > 0, f"Pubblicazioni in /run mancanti per {label}, verificare i timer")
+                    if left <= 0:
+                        raise Unavailable("pubblicazioni in /run mancanti, verificare " + ", ".join(missing))
                     self.sleep(min(2, left))
             proof = cycle.state["java"].get(row["cid"])
             if proof:
                 started.add((row["cid"], proof))
         super().level(action, [step], report, generations, gate_deadlines, started)
+        self.processes.update(generations)
         for cid, since in started:
             cycle.state["java"][cid] = since
         cycle.state["last"] = label
