@@ -17,13 +17,34 @@ Leggere il piano senza effetti. Per questa finestra attendersi 17 attivi, due CI
 
 `ops/vps/ouf-power.json` ordina i ruoli per espressioni regolari sul nome completo con prefisso opzionale. Per un altro sito vedere `ouf-power.example.json`. Adattare prima della fotografia, conservare configurazione e archivio per il ritorno. Il runtime ammesso identifica R3 e il piano nativo ne conferma i CID. Un ruolo sconosciuto o ambiguo blocca tutto.
 
-## Due comandi
+## Prima di riavviare con R3 fermo
+
+Se il sorvegliante ripete `quiesce()` dopo un boot g2, il journal può restare in `QUIESCING`. In quello stato la guardia nega il prossimo avvio di Docker. Con Docker ancora disponibile e i due ruoli R3 fermi, usare la consegna aggiornata anche senza una fotografia.
+
+```bash
+sudo -n /opt/ouf-power/scripts/ouf-r3-metti-al-sicuro --prova
+sudo -n /opt/ouf-power/scripts/ouf-r3-metti-al-sicuro
+```
+
+La prova legge soltanto. Prima di riavviare attendere **«Un riavvio troverà Docker pronto a partire»** dal secondo comando. La conferma riguarda la guardia g2. Se Docker è già fermo, il comando si arresta prima di accedere al socket.
+
+Il comando verifica consegna, ricevuta e legami g2, entrambi i CID del runtime installato, entrambe le autorizzazioni negate, elenchi nft vuoti e impronta stabile. Ferma e disabilita il sorvegliante, poi ripete i controlli sotto il lucchetto comune. Solo da `QUIESCING` pubblica `BLOCKED` con la CAS del dispatcher. Lascia intatti `BLOCKED` e `QUIESCED`. Rilegge il journal e verifica anche che l'unità sia inattiva e disabilitata.
+
+In `/var/lib/ouf-power` (0700) conserva la copia originale `r3-prima-<sha256>.json` prima della modifica e la ricevuta `r3-boot.json` (file 0600). Dopo un'interruzione rilanciare lo stesso comando. Con `verified=false`, errore o lucchetto occupato non riavviare. Non ripristinare la copia a mano.
+
+**Solo nella procedura governata di ripartenza di R3**, dopo la riconciliazione della lease, usare il comando di ritorno riportato anche in `restore` nella ricevuta.
+
+```bash
+sudo systemctl enable --now ouf-semantic-lease-supervisor-v2.service
+```
+
+## Spegnimento e accensione
 
 ```bash
 sudo -n /opt/ouf-power/scripts/ouf-spegni --macchina
 ```
 
-Senza `--macchina` si ferma dopo aver verificato zero attivi. Con l'opzione attende anche sync e chiede poweroff a systemd. Verificare dal pannello lo stato spento. Dopo l'intervento accendere dal pannello, autenticarsi con `sudo -v` ed eseguire
+Senza `--macchina` verifica zero attivi e mette in sicurezza R3 se trova `QUIESCING` o `BLOCKED`. Con l'opzione attende anche sync, mette in sicurezza R3 anche con journal già chiuso e chiede poweroff a systemd sotto il lucchetto comune solo dopo la verifica finale. Verificare dal pannello lo stato spento. Dopo l'intervento accendere dal pannello, autenticarsi con `sudo -v` ed eseguire
 
 ```bash
 sudo -n /opt/ouf-power/scripts/ouf-accendi
@@ -39,12 +60,14 @@ Alla fine dell'avvio il comando ripristina i runner prima attivi e confronta sta
 
 Le attese predefinite sono 120 s per inventario, 30 s per comando Docker oltre alla grazia di 180 s per stop, 240 s per le pubblicazioni in /run e 240 s per la prontezza di ogni servizio. Fino a tre tentativi sulle letture transitorie. R3 ha 120 s per piano e 480 s per apply. Lo stato del guard viene letto prima del socket. In caso di diniego conservare lock, journal e protezioni.
 
-Usare `--con-r3` solo per una richiesta esplicita con entrambi i ruoli fotografati e autorizzazione ancora valida. Dopo il boot g2 può essere BLOCKED e richiedere recupero governato. L'avvio ordinario lascia la discovery esterna ferma. L'unità facoltativa `ops/vps/systemd/ouf-accendi.service` resta fuori dalle directory systemd e disabilitata.
+Usare `--con-r3` solo per una richiesta esplicita con entrambi i ruoli fotografati e autorizzazione ancora valida. Dopo il boot g2 può essere BLOCKED e richiedere recupero governato. L'avvio ordinario lascia la discovery esterna ferma. L'unità `ops/vps/systemd/ouf-accendi.service`, se installata e abilitata, lancia `ouf-accendi --avvio` a ogni accensione della macchina. Se qualcosa manca ritenta dopo 5 minuti, al massimo 12 volte al giorno. Non riaccende dopo un `ouf-spegni` chiesto nello stesso avvio.
+
+Alla fine dell'accensione ordinaria, se trova R3 in `QUIESCING` o `BLOCKED`, il comando controlla il sorvegliante e segnala in una riga l'eventuale intervento. L'unità disabilitata di proposito è esclusa dai «mancano» dopo la verifica della ricevuta per la stessa generazione e lo stesso runtime. L'accensione ordinaria non la riabilita.
 
 ## Prove e confezionamento locali
 
 ```bash
-python -B -m unittest discover -s tests -p test_accendi_spegni.py
+python -B -m unittest discover -s tests -p 'test_accendi_spegni*.py'
 python -B scripts/build-ouf-power.py /tmp/ouf-power.tar.gz
 bash tests/integration/accendi_spegni_docker.sh /usr/bin/docker /usr/bin/python3.13
 ```
@@ -63,5 +86,3 @@ Spegnimento in 75 secondi, accensione in 593. Ogni inciampo ha la sua prova auto
 | Un servizio assente dall'installazione (per esempio Keycloak dell'ente) avrebbe bloccato chi lo aspetta | Chi manca dalla fotografia è considerato esterno |
 | Una configurazione aggiornata rifiutava la fotografia precedente | L'ordine si ricalcola sulla stessa fotografia |
 | L'uscita 143 era chiamata chiusura forzata | È la risposta normale a SIGTERM |
-
-Con la guardia g2 in `QUIESCING` un altro riavvio della macchina può impedire l'avvio di Docker: prima va chiuso il ciclo di R3.

@@ -5,12 +5,11 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
-import tempfile
 import time
 import uuid
 
 from .docker import GateHeld
+from .power_boot import RECEIPT, SUPERVISOR, publish, secure_next_boot, supervisor_off
 from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile, role
 from .power_r3 import DOCKER, ROOT, SYSTEMCTL, Provider, checked, command, daemon
 from .power_units import SystemUnits, runner
@@ -20,29 +19,18 @@ STATE = Path("/var/lib/ouf-power")
 CONFIG = ROOT / "ops/vps/ouf-power.json"
 
 
-def publish(path, raw):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(stream.name, path)
-    if sys.platform == "linux":
-        fd = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 def read(path):
     return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
-def poweroff(docker):
+def poweroff(docker, provider, directory):
     require(command(["/usr/bin/sync"], 120).returncode == 0, "Sincronizzazione del disco fallita")
-    require(not docker.inventory(set()), "Container acceso durante la sincronizzazione")
-    require(command([SYSTEMCTL, "--no-ask-password", "poweroff"], 30).returncode == 0,
-            "systemd ha rifiutato lo spegnimento")
+
+    def request():
+        require(command([SYSTEMCTL, "--no-ask-password", "poweroff"], 30).returncode == 0,
+                "systemd ha rifiutato lo spegnimento")
+
+    secure_next_boot(provider, docker, directory, poweroff=request)
 
 
 class Cycle:
@@ -242,7 +230,9 @@ class Cycle:
                         require(not any(r["running"] for r in rows.values() if r["cid"] in peers),
                                 "R3 ancora acceso")
                 if not dry or not operate:
-                    self.provider.closed(blocked=not operate or reboot)
+                    lease = self.provider.closed(blocked=not operate or reboot)
+                    if dry and (machine or lease in ("QUIESCING", "BLOCKED")):
+                        self.say(secure_next_boot(self.provider, self.docker, self.directory, dry=True))
             except Held:
                 if not dry and runners:
                     try:
@@ -263,7 +253,11 @@ class Cycle:
                 if not keep_pair:
                     r3 = True  # validate the existing receipt, no new start
             else:
-                self.provider.closed(blocked=True)
+                lease = self.provider.closed(blocked=True)
+                if dry and lease in ("QUIESCING", "BLOCKED"):
+                    plan = secure_next_boot(self.provider, self.docker, self.directory, dry=True, automatic=True)
+                    if plan:
+                        self.say(plan)
                 if r3 and "r3-start" in self.state:
                     self.next_r3_cycle(peers)
             self.state["r3-kept"] = keep_pair
@@ -282,7 +276,8 @@ class Cycle:
                 self.say(f"Prova, {operation} {label}" + (", cancello verificato" if stop and "gate" in item
                                                         else "" if stop else extra))
             if machine:
-                self.say("Prova, dopo zero attivi richiederei lo spegnimento della macchina")
+                self.say("Prova, dopo zero attivi verificherei g2 e disabiliterei il sorvegliante R3 "
+                         "prima di chiedere lo spegnimento della macchina")
             return "PROVA completata, nessuna modifica"
         if not stop:
             self.state.update(phase="starting", boot=self.boot)
@@ -302,8 +297,10 @@ class Cycle:
             r3 = False  # no new R3 start on a partial platform
         if not stop and r3 and not keep_pair:
             self.provider.operate("start", peers, self.directory, self.state, self.save, False)
-        elif not keep_pair:
-            self.provider.closed(blocked=not stop or not operate or reboot)
+        elif stop:
+            lease = self.provider.closed(blocked=not operate or reboot)
+            if not machine and lease in ("QUIESCING", "BLOCKED"):
+                secure_next_boot(self.provider, self.docker, self.directory)
         require(sha((self.directory / (self.state["id"]+".json")).read_bytes()) == self.state["hash"],
                 "Fotografia cambiata durante l’operazione")
         final = self.inventory()
@@ -323,13 +320,20 @@ class Cycle:
             if self.state.get("poweroff") == self.boot:
                 return "OK spegnimento già richiesto in questo boot, R3 fermo"
             self.say("Zero attivi, sincronizzo il disco (120 s), ricontrollo e chiedo lo spegnimento (30 s)")
-            poweroff(self.docker)
+            poweroff(self.docker, self.provider, self.directory)
             self.state["poweroff"] = self.boot
             self.save()
             return "OK spegnimento macchina richiesto, R3 fermo"
         if stop:
             return "OK zero attivi, R3 fermo, macchina pronta per lo spegnimento"
         self.compare_units()
+        if not (r3 or keep_pair):
+            lease = self.provider.closed(blocked=True)
+            resume = (SUPERVISOR in self.missing and (self.directory / RECEIPT).exists() and supervisor_off())
+            if lease in ("QUIESCING", "BLOCKED") or resume:
+                secured = secure_next_boot(self.provider, self.docker, self.directory, automatic=True)
+                if secured and SUPERVISOR in self.missing:
+                    self.missing.remove(SUPERVISOR)
         if failures:
             causes = [f"{label} ({reason})" for label, reason in failures.items()]
             causes.extend(self.missing)
@@ -341,10 +345,20 @@ class Cycle:
                                               "attivo" if r3 else "fermo")
 
 
+def stopped_on_purpose(directory, boot):
+    """An automatic retry must never undo a stop requested in this same boot."""
+    path = directory / "stato.json"
+    state = read(path) if path.exists() else {}
+    return state.get("boot") == boot and state.get("phase") in ("stopping", "off")
+
+
 def main(action):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--prova", action="store_true")
-    parser.add_argument("--macchina" if action == "stop" else "--con-r3", action="store_true")
+    if action != "secure":
+        parser.add_argument("--macchina" if action == "stop" else "--con-r3", action="store_true")
+    if action == "start":
+        parser.add_argument("--avvio", action="store_true", help="solo per systemd")
     args = parser.parse_args()
     import fcntl
     start = time.monotonic()
@@ -365,16 +379,23 @@ def main(action):
             cfg = read(CONFIG)
             for key in ("runSeconds", "stopSeconds", "readySeconds"):
                 integer(cfg[key], 3600)
-            if not args.prova:
+            if not args.prova and action != "secure":
                 STATE.mkdir(mode=0o700, exist_ok=True)
             if STATE.exists():
                 private_dir(STATE)
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            if getattr(args, "avvio", False) and stopped_on_purpose(STATE, boot):
+                say("OK spegnimento chiesto in questo avvio, non riaccendo")
+                return 0
             docker = InventoryDocker(dict(docker=dict(path=DOCKER, sha256=checked(DOCKER)),
                                           dockerSocket="/run/docker.sock", receipts=str(STATE),
                                           stopTimeoutSeconds=cfg["stopSeconds"], inventoryTimeoutSeconds=120))
             say("Leggo inventario e identità, limite 120 s per inventario")
-            cycle = Cycle(STATE, cfg, docker, Provider(cfg["r3"], say), boot, say)
+            provider = Provider(cfg["r3"], say)
+            if action == "secure":
+                say(secure_next_boot(provider, docker, STATE, dry=args.prova))
+                return 0
+            cycle = Cycle(STATE, cfg, docker, provider, boot, say)
             outcome = cycle.run(action, dry=args.prova, machine=getattr(args, "macchina", False),
                                 r3=getattr(args, "con_r3", False))
             say(outcome)

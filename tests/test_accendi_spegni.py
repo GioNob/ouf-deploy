@@ -197,7 +197,9 @@ class PowerTests(unittest.TestCase):
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertFalse(self.docker.events)
             self.run_cycle("stop")
-            self.run_cycle("stop", machine=True)
+            with patch.object(power, "secure_next_boot", side_effect=lambda *a, poweroff: poweroff()) as secure:
+                self.run_cycle("stop", machine=True)
+                secure.assert_called_once()
             self.assertEqual(host.call_args_list[-1].args[0], [power.SYSTEMCTL, "--no-ask-password", "poweroff"])
             fake_sudo_systemctl.assert_not_called()
         self.assertEqual(self.docker.events, [("R3", "stop")] + [("stop", "demo-"+name) for name in
@@ -223,6 +225,33 @@ class PowerTests(unittest.TestCase):
         self.run_cycle("start", r3=True)
         self.run_cycle("start", r3=True)
         self.assertEqual(self.docker.events.count(("R3", "start")), 1)
+
+    def test_quiescing_on_start_and_stop_and_intentional_absence_only(self):
+        supervisor = power.SUPERVISOR
+        self.units[supervisor] = dict(active="active", enabled="enabled")
+        self.run_cycle("stop")
+        self.boot = "boot2"
+        self.units[supervisor].update(active="activating")
+        del self.units["ouf-live.service"]
+        with patch.object(self.provider, "closed", return_value="QUIESCING") as closed, \
+                patch.object(power, "secure_next_boot", return_value="OK") as secure:
+            self.run_cycle("start")
+            secure.assert_called_once_with(self.provider, self.docker, self.directory, automatic=True)
+            self.assertEqual(self.cycle.missing, ["ouf-live.service"])
+            closed.return_value = "BLOCKED"
+            secure.return_value = None
+            self.run_cycle("start")
+            self.assertIn(supervisor, self.cycle.missing)
+            closed.return_value = "QUIESCING"
+            secure.side_effect = Held("lock occupato")
+            with patch.object(power, "command", return_value=SimpleNamespace(returncode=0)) as host:
+                with self.assertRaisesRegex(Held, "lock occupato"):
+                    self.run_cycle("stop", machine=True)
+                self.assertEqual([c.args[0] for c in host.call_args_list], [["/usr/bin/sync"]])
+            secure.reset_mock()
+            secure.side_effect = None
+            self.run_cycle("stop")
+            secure.assert_called_once_with(self.provider, self.docker, self.directory)
 
     def test_refusal_and_counter_before_stop(self):
         self.provider.refuse = True
@@ -665,11 +694,14 @@ class PowerTests(unittest.TestCase):
         documents = dict(profile=dict(coordinatedConfiguration="owner", coordinatedConfigurationHash=digest,
                                       bootConfiguration="conf", bootConfigurationHash=digest),
                          owner=owner, journal=journal,
-                         conf=dict(kernel=owner["kernel"], lockFile="lock", expectedFootprint="same"))
+                         conf=dict(kernel=owner["kernel"], lockFile="lock", nftPath="nft", expectedFootprint="same"))
         provider = power_r3.Provider.__new__(power_r3.Provider)
         provider.cfg, provider.say = dict(pointer="pointer"), lambda _: None
-        provider.pins = dict(files={"tools/semantic_lease_kernel_migration/boot_dispatcher.py": digest})
+        provider.pins = dict(files={"tools/semantic_lease_kernel_migration/" + file: digest
+                                    for file in ("boot_dispatcher.py", "boot_runner_v2.py")})
         sealed = (dict(observerHash=digest), dict(generation=2, bootProfile=dict(path="profile", sha256=digest)))
+        sealed[1].update(configurationHash=digest, schema="ouf.semantic-lease-kernel-generation.v1", directory="g2",
+                         closure={"runner": digest}, runner="runner")
         fakes = dict(sealed_receipt=lambda _: sealed, private=lambda path, *_: path, lock=lambda _: nullcontext(),
                      document=lambda path: dict(documents[path]), tables=lambda *_: {}, empty=lambda _: None,
                      stable=lambda x: x, digest=lambda _: "same", observe=lambda _: None)

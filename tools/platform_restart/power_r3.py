@@ -113,44 +113,18 @@ class Provider:
             require(checked(ROOT / path) == digest, "Consegna R3 modificata")
 
     def closed(self, *, blocked=False):
-        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+        from .power_boot import locked_guard
         self.say("Controllo il guard g2 in lettura, massimo 3 tentativi e 30 s per lettura nft")
-        pointer = self.cfg["pointer"]
-        for attempt in range(3):
+        with locked_guard(self) as (boot, scope, _, journal):
+            state = journal["state"]
+            require(blocked or state == "QUIESCED", f"Lease g2 in stato {state}, non fermo")
+        if state == "QUIESCED":
             try:
-                ptr, receipt = boot.sealed_receipt(pointer)
-                require(receipt["generation"] == 2 and ptr["observerHash"] ==
-                        self.pins["files"]["tools/semantic_lease_kernel_migration/boot_dispatcher.py"],
-                        "Guard diverso dalla consegna g2")
-                profile = boot.document(boot.private(receipt["bootProfile"]["path"], receipt["bootProfile"]["sha256"]))
-                owner = boot.document(boot.private(profile["coordinatedConfiguration"], profile["coordinatedConfigurationHash"]))
-                conf = boot.document(boot.private(profile["bootConfiguration"], profile["bootConfigurationHash"]))
-                with boot.lock(owner["commonLockFile"]):
-                    journal = boot.document(boot.private(owner["journalFile"]))
-                    require(boot.sealed_receipt(pointer) == (ptr, receipt)
-                            and owner["kernel"] == conf["kernel"] and owner["commonLockFile"] == conf["lockFile"]
-                            and all(journal.get(k) == v for k, v in owner["binding"].items())
-                            and journal["leaseAuthorized"] is False and journal["startAuthorized"] is False,
-                            "Lease g2 con autorizzazioni ancora presenti o legami diversi")
-                    # After a boot the supervisor turns BLOCKED into QUIESCING and may stay there.
-                    # Both roles are stopped and denied, so the ordinary platform may start.
-                    require(journal["state"] == "QUIESCED" or blocked and journal["state"] in ("BLOCKED", "QUIESCING"),
-                            f"Lease g2 in stato {str(journal['state'])[:32]}, non fermo")
-                    nft = {"path": owner["nftPath"], "sha256": owner["nftSha256"]}
-                    current = boot.tables(nft, conf["kernel"]["tableName"])
-                    boot.empty(current)
-                    require(boot.digest(boot.stable(current)) == conf["expectedFootprint"], "Regole g2 diverse")
-                if journal["state"] == "QUIESCED":
-                    boot.observe(receipt)
-                self.say(f"Lease g2 {journal['state']}, entrambe le autorizzazioni negate")
-                return
-            except BlockingIOError:
-                if attempt < 2:
-                    time.sleep(1)
-            except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                code = str(exc) if re.fullmatch("[A-Z0-9_]{1,64}", str(exc)) else type(exc).__name__
-                raise Held(f"Verifica del guard g2 fallita ({code}). Controllare puntatore, lock e regole nft") from None
-        raise Held("Lock del guard occupato")
+                boot.observe(scope.receipt)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                raise Held("Osservazione della lease QUIESCED fallita") from None
+        self.say(f"Lease g2 {state}, entrambe le autorizzazioni negate")
+        return state
 
     def invoke(self, action, output, digest=None):
         cfg = self.cfg
