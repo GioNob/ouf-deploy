@@ -143,6 +143,9 @@ def caddyfile(t, ips, realm, *, active=True):
         if role == "iam":
             lines += [f"    @privato not path /realms/{realm}/* /resources/* /.well-known/*",
                       "    respond @privato 404"]
+        else:
+            # Solo raggiungibilità del bordo HTTPS. Nessun accesso al riepilogo privato.
+            lines += ["    header /salute Cache-Control no-store", "    respond /salute 204"]
         lines += [f"    reverse_proxy https://{ipaddress.IPv4Address(ips[role])}:443 {{",
                   f"        header_up Host {name}", "        header_up X-Real-IP {remote_host}",
                   "        header_down -Strict-Transport-Security",
