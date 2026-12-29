@@ -2,6 +2,7 @@
 from typing import NamedTuple
 
 from tools.row_model_profiles import require
+from . import first_features
 
 
 class Page(NamedTuple):
@@ -75,9 +76,17 @@ PAGES = {
                        ("resolution.issue.read",), ("resolution.match.approve",), ("trusted-human-resolution-review",),
                        ("ths-resolution-package-read", "ths-resolution-package-confirm"),
                        ("onboarding:ouf.resolution.ths.gateway-base-url", "udp:ouf.udp.execution.enabled")),
-    "onboarding/certificate-settings": Page("amministratore", "Anteprima e modifica dei tempi dei certificati",
-                                            (MANAGE,), (MANAGE,), (REVIEW,), (), ("onboarding:ouf.onboarding.certificate-settings.enabled",)),
 }
+if first_features.enabled("certificates"):
+    PAGES["onboarding/certificate-settings"] = Page(
+        "amministratore", "Anteprima e modifica dei tempi dei certificati", (MANAGE,), (MANAGE,), (REVIEW,),
+        flags=("onboarding:ouf.onboarding.certificate-settings.enabled",))
+if first_features.enabled("tableReview"):
+    PAGES["table-review"] = Page("titolare", "Revisione di una tabella della propria pratica",
+        ("ouf.source.analysis.table-review.read",),
+        tuple("ouf.source.analysis.table-review."+op for op in ("patch", "submit", "confirm")),
+        (REVIEW,), flags=(WORKFLOW, "onboarding:ouf.workflow.table-review.mcp-url"))
+
 INTERNAL = {
     "quarantena": Page("operatore", "Voce in quarantena dell’ente, nuovo tentativo sulla versione letta",
                        ("ingestion.quarantine.read",), ("ouf.ingestion.quarantine.retry",), (),

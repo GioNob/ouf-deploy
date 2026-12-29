@@ -231,6 +231,42 @@ def install_units(files):
                     and prop("NeedDaemonReload") == "no", "Controllare unità e override di "+path.name)
 
 
+def bootstrap_state(host, plan):
+    """Check the THS client independently of the HUMAN vote."""
+    from tools.row_model_profiles import uuid
+    from tools.site_profile.authorization import BOOT, BOOT_CLIENT
+    if host.c["iamKind"] == "keycloak-ouf":
+        from tools.collaudo.people import Session
+        session = Session(host.root, host.site, admin=host.cfg["iam"]["admin"])
+        require(session.issuer == plan["issuer"], "Issuer del bootstrap diverso")
+
+        def get(path, fields, query=None):
+            return session.admin(path+("?"+query if query else "")).json()
+    else:
+        # Same read-only operator session as site_authorization_iam.py.
+        from urllib.parse import urlsplit
+        issuer = urlsplit(plan["issuer"])
+        require(issuer.scheme == "https" and issuer.path == "/realms/"+host.site["realm"], "Issuer IAM")
+
+        def get(path, fields, query=None):
+            return json.loads(run("kcadm.sh", "get", path, "--server", "https://"+issuer.netloc,
+                                  "-r", host.site["realm"], "--fields", fields,
+                                  *(["-q", query] if query else []), wait=True))
+
+    name = plan["clients"][BOOT_CLIENT]
+    client, = get("clients", "clientId,id", "clientId="+name)
+    require(client["clientId"] == name, "Client THS diverso")
+    prefix = "clients/"+uuid(client["id"])+"/"
+    for group in ("default", "optional"):
+        scopes = get(prefix+group+"-client-scopes", "name")
+        require(isinstance(scopes, list), "Scope THS non verificabili")
+        if any(s["name"] == BOOT for s in scopes):
+            return True, False
+    sessions = get(prefix+"user-sessions", "id", "max=1")
+    require(isinstance(sessions, list), "Sessioni THS non verificabili")
+    return False, not sessions
+
+
 class Host:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -717,13 +753,27 @@ class Host:
         # The operator attests the actual publication, not just receipt of a job.
         name = "active" if final else "bootstrap"
         path = self.created/"authorization.json"
-        pin = contract.digest(dict(stage=name, installation=self.plan, authorization=load(path)))
+        plan = load(path)
+        pin = contract.digest(dict(stage=name, installation=self.plan, authorization=plan))
         approval = self.work/("human-"+name+".sha256")
         if not approval.exists():
             print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
             raise TimeoutError
         m.checked_file(approval, mode=0o600)
         require(approval.read_text().strip() == pin, "Riesaminare autorizzazione HUMAN "+name)
+        temporary, closed = bootstrap_state(self, plan)
+        if temporary:
+            print("Rimuovere lo scope di bootstrap dal client THS")
+            raise TimeoutError
+        stamp = contract.digest([self.plan, plan]).encode()
+        base.put(self.work/"bootstrap-scope.verified", stamp)
+        # Later THS approvals open new sessions. Require one verified closure
+        # after scope removal, before allowing those approvals.
+        receipt = self.work/"bootstrap-session.verified"
+        if not receipt.exists() and not closed:
+            print("Chiudere la sessione THS del bootstrap e riprendere")
+            raise TimeoutError
+        base.put(receipt, stamp)
 
     def local_steps(self, batch, *, opening):
         for _ in range(len(d213.MODULES)+3):
@@ -813,6 +863,11 @@ class Host:
                     "Verificare le cinque ricevute di bootstrap")
             base.database_files(batch)
             service.postgres(batch["instanceReceipt"]["postgresCid"])
+            if self.local and pending in ("moduli", "catalogo"):
+                # Power may have failed before the reader's finally block.
+                # Close it as soon as PostgreSQL is back, even if IAM must wait.
+                from scripts.a5 import lettura
+                lettura.revoke(batch, "onboarding" if pending == "moduli" else "semantic")
             if "catalogo" not in done and not (pending == "catalogo" and (self.live/"a2.json").exists()):
                 install_executor(self.created, self.work)
             return contract.digest(batch)

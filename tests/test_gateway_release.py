@@ -530,7 +530,7 @@ from tools.gateway_release_bundle import generate
 generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
          include_analysis_batch_start=True, include_row_model=True, include_row_model_v2=True,
          include_row_model_exchange=True, publishedData=True, open_data=True, codelist_doubts=True,
-         lot_bulk=True, csv_meaning_review=True, column_meaning=True,
+         lot_bulk=True, csv_meaning_review=True, column_meaning=True, table_review=True, certificate_settings=True,
          analysis_batch_contract="ouf.analysis.batch.installation.v3", codelist_v2=True,
          codelist_v3=True, csv_local_key=True, csv_reader_proofs=True)
 """, directory], cwd=gateway, check=True)
@@ -592,6 +592,17 @@ class PublishedGateway(unittest.TestCase):
         chat, = [c for c in realm["clients"] if c["clientId"] == "chat"]
         self.assertEqual(chat["optionalClientScopes"], sorted(scopes))
         self.assertFalse(chat["consentRequired"])
+
+    def test_table_review_paths(self):
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in self.resources["resources"]}
+        page = routes[human.REVIEW]
+        self.assertEqual(page["uris"], ["/trusted-human/onboarding/*", "/trusted-human/table-review/*"])
+        for name in ("table-review", "onboarding/certificate-settings"):
+            for verb, actions in zip(("GET","POST"), surfaces.ACTIONS[name]):
+                for action in ([""] if verb == "GET" else [])+actions.split():
+                    self.assertTrue(surfaces.covers(page, verb, "/trusted-human/"+name+"/"+action), action)
+        self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/table-review/api/x/delete"))
 
     def test_selectors(self):
         for state in ("AVVIO", "APERTO"):
@@ -825,7 +836,7 @@ class Phases(unittest.TestCase):
                     access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], installationId="ouf", m8Ip="192.0.2.41",
                                 control=dict(container="ouf-control", port=8080, image="sha256:"+"c"*64, ip="192.0.2.42",
                                              uid=11235, sources={}, nativeMode="disabled"), pins=dict(control={}),
-                                clients=self.clients(verified, evidence),
+                                clients=self.clients(verified, evidence), certificateSettings=dict(enabled=True),
                                 privateHost="private", privatePort=443, m8Host="batch", m8Port=443),
                     modules={k: dict(container=k, port=8080, ip=f"192.0.2.{n}", ci=dict(imageId="sha256:"+"d"*64))
                              for n, k in enumerate(("onboarding", "udp", "ingestion", "semantic", "mcp"), 10)})

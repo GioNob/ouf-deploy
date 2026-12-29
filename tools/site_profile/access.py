@@ -303,9 +303,15 @@ def transport(site, bundle):
         if owner in (*evidence.PROFILES, "control", "onboarding", "udp", "ingestion", "semantic"):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
+    if managed:
+        from . import first_features
+        page, = [r["body"] for r in projected["resources"] if r["id"] == "trusted-human-onboarding-review"]
+        require(page.get("uris", [page.get("uri")]) == first_features.review_paths(),
+                "Gateway table-review discordante")
+        require(("certificateSettings" in site["access"]) == first_features.enabled("certificates"),
+                "Gateway certificate-settings discordante")
     if "certificateSettings" in site["access"]:
         if managed:
-            page, = [r["body"] for r in projected["resources"] if r["id"] == "trusted-human-onboarding-review"]
             selector = page.get("vars", [])
             lua = "\n".join(page["plugins"].get("serverless-pre-function", {}).get("functions", []))
             prefix = "onboarding/certificate-settings/"
@@ -314,7 +320,7 @@ def transport(site, bundle):
                             and (prefix+suffix).replace("-", "%-").replace(".", "%.")+"$" in lua
                             for suffix in ("", "settings.js", "settings.css", "api/settings", "api/preview")),
                     "Gateway senza certificate-settings, rigenerare il bundle")
-        require(any(r["kind"] == "routes" and body.get("uri") == "/trusted-human/onboarding/*"
+        require(any(r["kind"] == "routes" and "/trusted-human/onboarding/*" in body.get("uris", [body.get("uri")])
                     and body.get("host", site["domain"]) == site["domain"] and body.get("status", 1) == 1
                     and set(body.get("methods", [])) == {"GET", "POST"}
                     and body["upstream"]["nodes"][0]["host"] == site["modules"]["onboarding"]["container"]

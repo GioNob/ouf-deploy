@@ -1,18 +1,60 @@
 """Inventario offline delle annotazioni Spring MVC nel JAR già verificato.
 
-Legge solo il constant pool e le annotazioni runtime della classe e dei metodi.
+Per LotReferenceFeed verifica anche la guardia nel bytecode del modulo.
 Una stringa in un filtro, in un log o nel corpo del metodo non prova una rotta.
 """
 from io import BytesIO
 from zipfile import ZipFile
 from tools.row_model_profiles import require
 from .evidence import PROFILES
-from .first_features import check_reference_condition
+from .first_features import check_reference_condition, switches
 
 MVC = "Lorg/springframework/web/bind/annotation/"
 
 
-def annotations(raw):
+def reference_guard(pool, refs, owner, code):
+    """Recognize javac's positive Boolean getProperty conjunct and early return."""
+    if not {"<init>", "tick"} <= code.keys():
+        return False
+    key, = switches("references")
+
+    def symbol(i):
+        tag, *parts = refs[i]
+        if tag in (7, 8):
+            return pool[parts[0]]
+        if tag == 12:
+            return tuple(pool[n] for n in parts)
+        return symbol(parts[0]), *symbol(parts[1])
+
+    def operand(tag, value):
+        index, = [i for i, row in refs.items() if row[0] == tag and symbol(i) == value]
+        return index.to_bytes(2, "big")
+
+    def ldc(tag, value):
+        index = operand(tag, value)
+        return b"\x12"+index[1:] if index[0] == 0 else b"\x13"+index
+
+    boolean = "java/lang/Boolean"
+    try:
+        field = operand(9, (symbol(owner), "enabled", "Z"))
+        get = operand(11, ("org/springframework/core/env/Environment", "getProperty",
+                           "(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;"))
+        box = operand(10, (boolean, "valueOf", "(Z)Ljava/lang/Boolean;"))
+        unbox = operand(10, (boolean, "booleanValue", "()Z"))
+        args = ldc(8, key)+ldc(7, boolean)
+        # Boolean.valueOf(default), Environment.getProperty, checkcast, booleanValue.
+        read = b"\xb8"+box+b"\xb9"+get+b"\x04\x00\xc0"+operand(7, boolean)+b"\xb6"+unbox
+    except (KeyError, ValueError):
+        return False
+
+    # ifeq false; iconst_1; goto store; false: iconst_0; store: putfield enabled
+    store = bytes.fromhex("99000704a7000403b5")+field
+    # aload_0; getfield enabled; ifne body; return
+    return (any(args+default+read+store in code["<init>"] for default in (b"\x03", b"\x04"))
+            and code["tick"].startswith(b"\x2a\xb4"+field+bytes.fromhex("9a0004b1")))
+
+
+def annotations(raw, *, feed=False):
     stream = BytesIO(raw)
 
     def number(n=2):
@@ -41,7 +83,7 @@ def annotations(raw):
         kind = index()
         return kind, {index(): value() for _ in range(number())}
 
-    def attributes():
+    def attributes(method=None):
         result = {}
         for _ in range(number()):
             name, size = index(), number(4)
@@ -49,12 +91,17 @@ def annotations(raw):
             if name == "RuntimeVisibleAnnotations":
                 result.update(annotation() for _ in range(number()))
                 require(stream.tell() == end, "Annotazioni JVM discordanti")
+            elif feed and name == "Code" and method in ("<init>", "tick"):
+                number(4)
+                size = number(4)
+                require(stream.tell()+size <= end and method not in code, "LotReferenceFeed: metodo ambiguo")
+                code[method] = stream.read(size)
             stream.seek(end)
         return result
 
     require(number(4) == 0xcafebabe, "Classe JVM non valida")
     number(4)
-    pool = {}
+    pool, refs, code = {}, {}, {}
     widths = {3:4, 4:4, 5:8, 6:8, 7:2, 8:2, 9:4, 10:4, 11:4, 12:4, 15:3, 16:2, 17:4, 18:4, 19:2, 20:2}
     count = number()
     n = 1
@@ -63,18 +110,28 @@ def annotations(raw):
         if tag == 1:
             pool[n] = stream.read(number()).decode("utf-8", "replace")
         else:
-            stream.seek(widths[tag], 1)
+            if feed and tag in (7, 8, 9, 10, 11, 12):
+                refs[n] = (tag, *(number() for _ in range(widths[tag]//2)))
+            else:
+                stream.seek(widths[tag], 1)
         n += 2 if tag in (5, 6) else 1
-    number(6)
+    number()
+    owner = number()
+    number()
     stream.seek(2*number(), 1)
     for _ in range(number()):
         number(6)
         attributes()
     methods = []
     for _ in range(number()):
-        number(6)
-        methods.append(attributes())
-    return attributes(), methods
+        number()
+        method = number()
+        number()
+        methods.append(attributes(pool.get(method)))
+    cls = attributes()
+    if feed:
+        check_reference_condition(cls, reference_guard(pool, refs, owner, code))
+    return cls, methods
 
 
 def paths(mapping):
@@ -96,8 +153,7 @@ def inventory(module, content, mains):
                 feeds = [s for s in jar.namelist()
                          if s.startswith(root) and s.endswith("/LotReferenceFeed.class")]
                 require(len(feeds) == 1, "Distinta UDP: LotReferenceFeed assente o ambiguo")
-                condition, _ = annotations(jar.read(feeds[0]))
-                check_reference_condition(condition)
+                annotations(jar.read(feeds[0]), feed=True)
             if module == "ingestion":
                 lots = [s for s in jar.namelist()
                         if s.startswith(root) and s.endswith("/AcquisitionLotEvidence.class")]

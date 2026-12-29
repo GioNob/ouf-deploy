@@ -247,7 +247,9 @@ class Lab(unittest.TestCase):
              patch.object(lettura.instance,"Docker") as rt, patch.dict(os.environ, PGSERVICEFILE="before"), \
              patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr=b"")) as run:
             rt.return_value.inspect.return_value=doc
-            with self.assertRaises(TimeoutError), lettura.service(self.work,batch,"semantic","catalog"):
+            with patch.object(lettura, "VOLATILE", self.work), self.assertRaises(TimeoutError), \
+                    lettura.service(self.work,batch,"semantic","catalog"):
+                self.assertNotEqual(Path(os.environ["PGSERVICEFILE"]).parent, self.work)
                 self.assertNotEqual(os.environ["PGSERVICEFILE"], "before")
                 if os.name == "posix":
                     text = Path(os.environ["PGSERVICEFILE"]).read_text()
@@ -255,7 +257,8 @@ class Lab(unittest.TestCase):
                     self.assertIn("default_transaction_read_only=on",text)
                 raise TimeoutError
             self.assertEqual(os.environ["PGSERVICEFILE"],"before")
-            grant, revoke = [c.kwargs["input"] for c in run.call_args_list]
+            before, grant, revoke = [c.kwargs["input"] for c in run.call_args_list]
+            self.assertEqual(before, revoke)
             self.assertIn(b"GRANT SELECT ON ouf_sem.", grant)
             self.assertNotIn(b"GRANT ALL",grant)
             self.assertIn(b"NOLOGIN PASSWORD NULL",revoke)
@@ -326,6 +329,9 @@ class Lab(unittest.TestCase):
 
     def test_two_distinct_human_decisions(self):
         host = SimpleNamespace(created=self.work, work=self.work, plan=PIN)
+        observe = patch.object(services, "bootstrap_state", return_value=(False, True))
+        probe = observe.start()
+        self.addCleanup(observe.stop)
         path = self.work/"authorization.json"
         path.write_text('{"bundle":{}}')
         votes = []
@@ -337,7 +343,19 @@ class Lab(unittest.TestCase):
             target = self.work/("human-active.sha256" if final else "human-bootstrap.sha256")
             target.write_text(vote)
             with patch.object(machine,"checked_file"):
+                if not final:
+                    # The synthetic custodian has already used the same work
+                    # directory to record the laboratory observation.
+                    (self.work/"bootstrap-scope.removed").write_bytes(services.contract.digest({"bundle":{}}).encode())
+                    for seen in [(True, False), (False, False)]:
+                        probe.return_value = seen
+                        with self.assertRaises(TimeoutError):
+                            services.Host.authorization(host, final)
+                    self.assertTrue((self.work/"bootstrap-scope.verified").exists())
+                    self.assertFalse((self.work/"bootstrap-session.verified").exists())
+                probe.return_value = (False, not final)
                 services.Host.authorization(host,final)
+                self.assertTrue((self.work/"bootstrap-session.verified").exists())
             votes.append(vote)
         self.assertNotEqual(*votes)
         path.write_text('{"bundle":{"version":3}}')

@@ -39,9 +39,6 @@ def inspect(src, report, plan, active):
             if name in human.PAGES:
                 card["path"] = "/trusted-human/"+name+"/"
             report.compare(1, name, card == doc["pages"].get(name), "scheda diversa dai permessi pubblicati")
-    report.compare(1, "table-review senza permessi",
-                   not any(g["capabilityId"].startswith("ouf.source.analysis.table-review.") for g in active["grants"]),
-                   "permesso per una funzione spenta")
     off = set(surfaces.OUTSIDE)
     if src.site["access"]["control"]["nativeMode"] == "disabled":
         off.update(access.NATIVE)
@@ -55,8 +52,12 @@ def healthy(state, result, last, now):
 
 
 def maintenance(report):
-    cfg = json.loads(read(recovery.DEST/"profile.json"))["generation"]
-    units = recovery.maintenance_units(cfg["active"][cfg["roles"]["mcp"]])
+    from hashlib import sha256
+    from pathlib import Path
+    meta = json.loads(read(recovery.DEST/"installation.json"))
+    source = Path(recovery.__file__).with_name("mcp_maintenance.py")
+    expect(read(recovery.STATE/source.name) == source.read_bytes(), "Manutenzione MCP diversa dalla consegna")
+    units = recovery.maintenance_units(meta["python"], sha256(source.read_bytes()).hexdigest())
 
     def prop(unit, key):
         return subprocess.check_output(["systemctl", "show", "ouf-mcp-maintenance."+unit,

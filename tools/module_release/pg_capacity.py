@@ -63,10 +63,12 @@ def validate(profile):
             and profile["maxConnections"] <= min(500, profile["memoryMiB"] // 4), "POSTGRES_MEMORY_BUDGET")
 
 
-def preview(pins):
+def preview(pins, *, floor=512):
     """Minimum viable projection for offline JAR validation, never probe the build host."""
     if not isinstance(pins, dict) or not all(type(v) is int and v > 0 for v in pins.values()):
         raise ValueError("Profilo PostgreSQL non valido")
-    minimum = max(512, pins.get("memoryMiB", 0), 4 * pins.get("sharedBuffersMiB", 0),
+    if pins.get("memoryMiB", floor) < floor:
+        raise ValueError("PostgreSQL: memoria inferiore al minimo del profilo")
+    minimum = max(floor, pins.get("memoryMiB", 0), 4 * pins.get("sharedBuffersMiB", 0),
                   4 * pins.get("maxConnections", 0))
     return plan(4 * minimum, 1, pins=pins)["values"]

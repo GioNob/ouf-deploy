@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import ipaddress
 import os
+from pathlib import Path
 import re
 import secrets
 import subprocess
@@ -10,6 +11,9 @@ import tempfile
 from scripts.a5.machine import require, seed
 from tools.module_release import contract, instance
 from tools.site_profile import ontopia, ontopia_check
+
+
+VOLATILE = Path("/run")
 
 
 def projection(module):
@@ -34,7 +38,7 @@ def grants(batch, module, password):
             and re.fullmatch(contract.SHA, receipt["planSha256"])
             and all(re.fullmatch("[1-9][0-9]*", str(receipt[k])) for k in ("databaseOid", "roleOid"))
             and re.fullmatch("[a-z_][a-z0-9_]{0,62}", db)
-            and re.fullmatch("[a-f0-9]{64}", password), "Destinazione lettore non valida")
+            and (password is None or re.fullmatch("[a-f0-9]{64}", password)), "Destinazione lettore non valida")
     marker = contract.digest([module, receipt])
     user = reader_name(module, receipt)
     schema, tables = projection(module)
@@ -43,7 +47,18 @@ def grants(batch, module, password):
 SELECT 1 / count(*) FROM pg_database WHERE datname=current_database() AND datname='{db}'
  AND oid={receipt["databaseOid"]} AND datdba={receipt["roleOid"]}
  AND shobj_description(datdba,'pg_authid')='module-bootstrap/{receipt["planSha256"]}';
-SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}') AS fresh \gset
+"""
+    if password is None:
+        return db, user, sql+rf"""SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}'
+ AND shobj_description(oid,'pg_authid')='{marker}') AS ours \gset
+\if :ours
+ALTER ROLE {user} NOLOGIN PASSWORD NULL;
+REVOKE CONNECT ON DATABASE {db} FROM {user};
+REVOKE SELECT ON {','.join(schema+'.'+t for t in tables)} FROM {user};
+REVOKE USAGE ON SCHEMA {schema} FROM {user};
+\endif
+COMMIT;"""
+    sql += rf"""SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}') AS fresh \gset
 \if :fresh
 CREATE ROLE {user} NOLOGIN NOINHERIT;
 COMMENT ON ROLE {user} IS '{marker}';
@@ -61,13 +76,29 @@ COMMIT;"""
     return db, user, sql
 
 
-@contextmanager
-def service(root, batch, module, name, *, scratch=None):
+def execute(peer, module, db, statement):
+    result = subprocess.run([*instance.local(peer, peer["postgresCid"]), "-d", db], input=statement.encode(),
+                            capture_output=True, timeout=60, env=seed.ENV)
+    if result.returncode == 2 or b"starting up" in result.stderr:
+        raise TimeoutError
+    require(not result.returncode, "Verificare i permessi del lettore "+module)
+
+
+def revoke(batch, module):
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
-            and instance.system_id(peer, cid) == peer["system"]
-            and re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Istanza lettore diversa")
+            and instance.system_id(peer, cid) == peer["system"], "Istanza lettore diversa")
+    db, _, sql = grants(batch, module, None)
+    execute(peer, module, db, sql)
+
+
+@contextmanager
+def service(root, batch, module, name, *, scratch=None):
+    require(re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Nome lettore non valido")
+    peer = batch["instanceReceipt"]
+    cid = peer["postgresCid"]
+    revoke(batch, module)
     ca = root/"ca.pem"
     require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
     network = instance.Docker(peer).inspect(cid)
@@ -79,21 +110,15 @@ def service(root, batch, module, name, *, scratch=None):
     password = secrets.token_hex(32)
     db, user, sql = grants(batch, module, password)
 
-    def execute(statement):
-        result = subprocess.run([*instance.local(peer, cid), "-d", db], input=statement.encode(),
-                                capture_output=True, timeout=60, env=seed.ENV)
-        if result.returncode == 2 or b"starting up" in result.stderr:
-            raise TimeoutError
-        require(not result.returncode, "Verificare i permessi del lettore "+module)
-
-    with tempfile.NamedTemporaryFile(dir=scratch or root, mode="w") as cfg:
+    with tempfile.TemporaryDirectory(dir=scratch or VOLATILE) as directory, \
+            tempfile.NamedTemporaryFile(dir=directory, mode="w") as cfg:
         cfg.write(f"[{name}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
                   f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
                   "connect_timeout=5\noptions=-c default_transaction_read_only=on\n")
         cfg.flush()
         previous = os.environ.get("PGSERVICEFILE")
         try:
-            execute(sql)
+            execute(peer, module, db, sql)
             os.environ["PGSERVICEFILE"] = cfg.name
             yield
         finally:
@@ -101,17 +126,4 @@ def service(root, batch, module, name, *, scratch=None):
                 os.environ.pop("PGSERVICEFILE", None)
             else:
                 os.environ["PGSERVICEFILE"] = previous
-            # A lost COMMIT response must not leave the reader enabled. Only
-            # revoke a role owned by this exact bootstrap, even on failure.
-            marker = contract.digest([module, batch["receipts"][module]])
-            schema, tables = projection(module)
-            execute(rf"""BEGIN;
-SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}'
- AND shobj_description(oid,'pg_authid')='{marker}') AS ours \gset
-\if :ours
-ALTER ROLE {user} NOLOGIN PASSWORD NULL;
-REVOKE CONNECT ON DATABASE {db} FROM {user};
-REVOKE SELECT ON {','.join(schema+'.'+t for t in tables)} FROM {user};
-REVOKE USAGE ON SCHEMA {schema} FROM {user};
-\endif
-COMMIT;""")
+            revoke(batch, module)

@@ -12,7 +12,7 @@ import zipfile
 
 from tools.module_release import contract, provenance
 from tools.row_model_profiles import load, require
-from tools.site_profile import d213, endpoints, evidence, ontopia
+from tools.site_profile import d213, endpoints, evidence, first_features, ontopia
 from tools.site_profile.d213 import MODULES
 from tools.site_profile.first_site import sql_directories, SOCKET
 from tools.site_profile.foundation import put
@@ -342,7 +342,7 @@ def bundle(cfg):
     with tempfile.TemporaryDirectory() as work:
         run(sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", work,
                 "--workflow-path", ".github/workflows/ci.yml", "--run-id", str(ci["runId"]),
-                *LOCK["gatewayOptions"], cwd=src)
+                *first_features.gateway_options(LOCK["gatewayOptions"]), cwd=src)
         path = CI/"gateway.zip"
         with zipfile.ZipFile(path, "w") as archive:
             for name in ("SHA256SUMS", "bundle.json", "manifest.json"):

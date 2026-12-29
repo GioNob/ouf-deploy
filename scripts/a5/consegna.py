@@ -17,9 +17,9 @@ if __name__ == "__main__":
 
 from scripts.a5 import machine as m, services, tls_pubblico as tls
 from scripts.a5.machine import require, Stop
-from tools.module_release import contract, pg_capacity
+from tools.module_release import contract
 from tools.privileged_executor.gateway_policy import valid_profile
-from tools.site_profile import access, authorization, d213, first_features, first_site, ontopia, recovery, runner
+from tools.site_profile import access, authorization, d213, first_features, first_site, ontopia, postgres, recovery, runner
 
 LOCK = REPO/"tests/integration/prova-generale.json"
 RAW = "raccolta.json"
@@ -27,7 +27,8 @@ PARAM = "ingressi/parametri.json"
 SUMS = "SHA256SUMS"
 IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8", "control")
 SOURCES = {
-    "onboarding": ["catalogue/certificate-settings-capabilities.json", "contracts/row-control-routes.schema.json",
+    "onboarding": [*(["catalogue/certificate-settings-capabilities.json"] if first_features.enabled("certificates") else []),
+                   "contracts/row-control-routes.schema.json",
                    *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
     "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
                 "tools/gateway_operational_collector.py",
@@ -129,7 +130,7 @@ def validate(p):
     access.native_registry(p["nativeMode"], p["nativeSources"])
     tls.options(p)
     try:
-        pg_capacity.preview(p.get("postgres", {}))
+        postgres.preview(p.get("postgres", {}))
     except ValueError as exc:
         raise Stop(str(exc)) from None
     if p["runner"]:

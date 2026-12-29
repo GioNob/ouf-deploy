@@ -19,6 +19,7 @@ from tools.site_profile import access, d213
 
 
 def bundle(site, folder, checkout):
+    from tools.site_profile import first_features
     a = site["access"]
     ci = a["gateway"]["ci"]
     checkout = checkout.resolve()
@@ -32,7 +33,7 @@ def bundle(site, folder, checkout):
         out = Path(work)
         args = [sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", str(out),
                 "--workflow-path", ".github/workflows/"+ci["workflow"], "--run-id", str(ci["runId"]),
-                "--certificate-settings", "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+                *first_features.gateway_options(), "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
                 "--include-row-model", "--include-row-model-v2", "--include-row-model-exchange", "--lot-bulk",
                 "--csv-local-key", "--csv-reader-proofs", "--codelist-v2", "--codelist-v3", "--codelist-doubts",
                 "--column-meaning", "--csv-meaning-review", "--publishedData", "--open-data",

@@ -3,13 +3,15 @@ import re
 
 from tools.privileged_executor.gateway_policy import ROUTES, DISCOVERY_ROUTES
 from tools.row_model_profiles import require
-from . import access, human as h
+from . import access, csv_config, first_features, human as h
 from .generate import _write
 
 
 # A new tool must have its possible handoffs reviewed, including a deliberate empty list.
 PRACTICE = ("onboarding", "published-data", "ingestion-run-recovery", "resolution")
 ANALYSIS = ("managed-files/recovery", "onboarding", "semantic", "codelist-doubts")
+if first_features.enabled("tableReview"):
+    ANALYSIS += ("table-review",)
 TOOLS = {
     **dict.fromkeys("""
         urban.object.related_search urban.object.search ouf.system.status ouf.ingestion.status ouf.ingestion.history
@@ -32,6 +34,8 @@ TOOLS = {
 
 # Relative to the page. A wildcard route alone does not establish a working controller.
 ACTIONS = {
+    "table-review": ("review.js review.css api/x api/x/semantic",
+                     "api/x/patch api/x/submit api/x/confirm api/x/semantic/decision"),
     "managed-files": ("session", "upload rejection"),
     "managed-files/expiry": ("expiry.js expiry.css api/term api/preview", "api/term"),
     "managed-files/recovery": ("recovery.js recovery.css api/x/y api/x/y/ownership",
@@ -108,8 +112,7 @@ def page_routes(name, routes, handlers):
                     and endpoint(handlers, "onboarding", verb, path), name+" — percorso mancante "+verb+" "+path)
 
 
-OUTSIDE = {"table-review": "Revisione tabellare estesa senza mediazione degli owner",
-           "source-api": "Acquisizioni da gestionali e variazioni di schema",
+OUTSIDE = {"source-api": "Acquisizioni da gestionali e variazioni di schema",
            "csv-version": "Sostituzione di un elenco pubblicato"}
 
 
@@ -121,12 +124,12 @@ def disabled(site, routes, props):
         require(routes[rid].get("status", 1) == int(bool(sources)), "Stato sorgente nativa "+rid)
         if not sources:
             off[rid] = "Sito senza sorgenti native"
-    require(not any("table-review" in path or "/csv-version/" in path for b in routes.values()
+    require(not any("/csv-version/" in path for b in routes.values()
                     for path in b.get("uris", [b.get("uri", "")]) if b.get("status", 1))
             and not any(covers(routes[h.REVIEW], "GET", "/trusted-human/onboarding/source-api/"+suffix)
                         for suffix in ("credential", "notices", "time-zero/x", "review/x"))
             and props["onboarding"].get("ouf.onboarding.source-api.conversation-enabled", "false") == "false"
-            and not any(k.startswith(("ouf.workflow.table-review.", "ouf.onboarding.source-api.gateway-base-url"))
+            and not any(k.startswith("ouf.onboarding.source-api.gateway-base-url")
                         for k in props["onboarding"])
             and props["onboarding"]["ouf.onboarding.row-model.csv-version-enabled"] == "false"
             and props["ingestion"]["ouf.ingestion.mapping-bundle.csv-version-enabled"] == "false"
@@ -145,9 +148,8 @@ def tool_pages(result):
 
 def check(site, staging, plan, routes, handlers, service, result):
     tool_pages(result)
-    require(not any(g["capabilityId"].startswith("ouf.source.analysis.table-review.")
-                    for g in plan["bundle"]["grants"]+plan["proposals"][0]["members"]),
-            "table-review — permesso attivo fuori perimetro")
+    if first_features.enabled("tableReview"):
+        service("mcp")
     props = {k:dict(l.split("=", 1) for l in (staging/(k+".properties")).read_text("ascii").splitlines())
              for k in ("onboarding", "semantic", "udp", "ingestion")}
     urls = access.origins(site)
@@ -155,7 +157,8 @@ def check(site, staging, plan, routes, handlers, service, result):
     client = "spring.security.oauth2.client.registration.ouf-ths."
     require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
             and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")
-    expected = {"ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
+    expected = {"ouf.workflow.table-review.mcp-url":csv_config.table_review_url(site),
+                "ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
                 "ouf.managed-file-picker.gateway-upload-url":urls["public"]+"/api/managed-sources/v1/files",
                 "ouf.semantic.discovery-recovery.operator-role":plan["roles"]["operatore"],
                 "ouf.semantic.discovery-recovery.operations-tenant":plan["tenant"]}
@@ -173,13 +176,14 @@ def check(site, staging, plan, routes, handlers, service, result):
                 require(props[role].get(key) == expected.get(key, "true"), "servizio spento "+key)
             for rid in (*page.routes, *page.owners, "authorization-ths-login"):
                 body, spec = routes[rid], specs[rid]
+                paths = first_features.review_paths() if rid == h.REVIEW else list(spec.paths)
                 target = access.SERVICES[spec.service]
                 service(target)
                 upstream = body["upstream"]
                 node, = upstream["nodes"]
                 module = site["modules"][target]
                 require(body.get("status", 1) == 1 and body["methods"] == spec.methods.split()
-                        and body.get("uris", [body.get("uri")]) == list(spec.paths)
+                        and body.get("uris", [body.get("uri")]) == paths
                         and body.get("host") == values.get(spec.host) and upstream.get("scheme") == "https"
                         and node["host"] == module["container"] and node["port"] == module["port"], "rotta "+rid)
                 if rid not in page.owners:

@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 import zipfile
 
-from tools.module_release import contract, pg_capacity
+from tools.module_release import contract
 from tools.row_model_profiles import load, require
-from tools.site_profile import access, d213, first_features, foundation
+from tools.site_profile import access, d213, first_features, foundation, postgres
 from tools.site_profile.d213 import MODULES
 
 REPO = Path(__file__).resolve().parents[2]
@@ -143,7 +143,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                 iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
                 iamPort=443 if "caddy" in cfg["recovery"] else 8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
-                              **pg_capacity.preview(settings.get("postgres", {}))))
+                              **postgres.preview(settings.get("postgres", {}))))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
     site["reprocessing"] = settings.get("reprocessing", {"enabled": first_features.enabled("reprocessing")})
     deposit = ipaddress.IPv4Network(cfg["storageSubnet"])
@@ -164,7 +164,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
             renewal["clients"][name].update(jdk[name], name=m["container"], uid=MODULES[name][0],
                 application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
-    clients.update(certificates="ouf-certificati", control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    clients.update(control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     from .evidence import PROFILES
     clients.update({role: "ouf-"+role for role in PROFILES})
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
@@ -181,11 +181,13 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         eligibleFrom=None, schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081, ip=ip(42), uid=11235,
                      image=cfg["control"], nativeMode=settings["nativeMode"], sources=settings["nativeSources"]),
-        certificateSettings=dict(enabled=True, client=clients["certificates"], gid=19001),
         openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
         m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+    if first_features.enabled("certificates"):
+        clients["certificates"] = "ouf-certificati"
+        a["certificateSettings"] = dict(enabled=True, client=clients["certificates"], gid=19001)
     site["authorization"] = dict(roles=dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv", openData="csv", vocabolari="esperto",
                                 amministratore=settings["adminRole"], lettore="lettore", scadenza="scadenza"))
     urls = access.origins(site)
@@ -199,8 +201,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)
     if not cfg.get("offlineDelivery"):
-        from .postgres import target
-        site["postgres"].update(target(site, settings.get("postgres", {}))["values"])
+        site["postgres"].update(postgres.target(site, settings.get("postgres", {}))["values"])
     bundle = access.verified(inbox, a["gateway"], computed)
     a["humanScopes"] = access.published(bundle["resources"])
     return site

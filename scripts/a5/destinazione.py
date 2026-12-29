@@ -108,16 +108,27 @@ def issue_site(site, path, now):
     foundation.put(path, kit.encode(kit.first_site.issue(site, now)))
 
 
+def postgres_plan(site, path, pins):
+    from tools.module_release.pg_capacity import FIELDS
+    from tools.site_profile import postgres
+    if os.path.lexists(path):
+        m.checked_file(path, mode=0o600)
+        installed = kit.read(path)["postgres"]
+        values = {key: installed.get(key) for key in FIELDS}
+        require(pins.items() <= values.items(), "Piano PostgreSQL diverso dalla consegna")
+        pins = values
+    try:
+        return postgres.target(site, pins)
+    except ValueError as exc:
+        raise m.Stop(str(exc)) from None
+
+
 def install(folder, *, plan_only=False):
     kit.build(folder)
     c = kit.read(folder/"macchina.json")
     cfg = kit.read(folder/"servizi.json")
     site = kit.read(folder/"ingressi/sito.json")
-    from tools.site_profile import postgres
-    try:
-        plan = postgres.target(site, kit.read(folder/kit.PARAM).get("postgres", {}))
-    except ValueError as exc:
-        raise m.Stop(str(exc)) from None
+    plan = postgres_plan(site, Path(cfg["site"]), kit.read(folder/kit.PARAM).get("postgres", {}))
     print("Piano PostgreSQL", json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
     if plan_only:
         return 0
