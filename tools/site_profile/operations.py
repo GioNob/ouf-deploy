@@ -11,7 +11,7 @@ import time
 
 from tools.module_release.contract import digest, matches, SHA
 from tools.row_model_profiles import load, release, require
-from . import authorization_step, d213, expiry, ontopia, window
+from . import authorization_step, d213, expiry, ontopia, permission, window
 
 MODULES = d213.MODULES
 CLI = 'python3 -B -m tools.site_profile.operations '
@@ -339,7 +339,7 @@ def preflight(args, batch):
     deadlines(load(args.deadlines), metadata, pins, now, end, args.margin, load(args.batch/"tls.json")["rows"])
     auth = load(args.batch/"authorization.json")
     start = authorization_step.validity(auth)
-    require(start == site["access"]["eligibleFrom"] and expiry.instant(start) <= now, "Decorrenza permessi diversa")
+    require(permission.effective(start, site["access"]["eligibleFrom"]), "Decorrenza permessi diversa")
     capacity(args.space)
     return dict(status="VERIFIED", recovery=memory, hostMemoryChecked=sys.platform == "linux",
                 transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),

@@ -28,6 +28,11 @@ class FlywayLocations(unittest.TestCase):
                                 "SPRING_FLYWAY_LOCATIONS=" + LOCATIONS],
                            Cmd=["java", "-jar", "/app/app.jar"])
 
+    def test_java_sql_checksum(self):
+        # java.util.zip.CRC32 after Flyway removes initial BOM and line endings.
+        sql = b"\xef\xbb\xbfSELECT 1;\r\nSELECT 2;\n"
+        self.assertEqual(flyway.flyway_checksum(sql), -1665099012)
+
     def test_row_model_candidate(self):
         self.assertEqual(MATRIX["bindings"]["udp"]["spring.flyway.locations"], "SPRING_FLYWAY_LOCATIONS")
         self.assertEqual(DELTA["migration"]["flyway"]["locations"], LOCATIONS)

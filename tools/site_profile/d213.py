@@ -188,7 +188,7 @@ def evidence_sql(row, facts, folder, staging):
                     require(matches(r"[0-9]{3}_[A-Za-z0-9_.-]+\.sql", name)
                             and member.file_size <= 16 << 20 and not (sql / name).exists(), "SQL MCP non valido")
                     private_bytes(sql / name, evidence.read(member))
-    rows = [dict(version=i, checksum=sha(file.read_bytes().replace(b"\r\n", b"\n")))
+    rows = [dict(version=i, checksum=sha(file.read_bytes()))
             for i, file in enumerate(sorted(sql.glob("*.sql")), 1)]
     bootstrap.mcp_scripts(dict(sqlDirectory=str(sql.resolve()), migrations=rows))
     return rows

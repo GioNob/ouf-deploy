@@ -13,9 +13,9 @@ if __name__ == "__main__":
 
 from tools.cert_autorenew.adapters import save
 from tools.module_release import contract, instance
-from tools.row_model_profiles import H, require
-from tools.site_profile.authorization import UNTIL_REVOKED, role_grant_id
-from tools.site_profile import access, authorization_step as step, expiry, foundation
+from tools.row_model_profiles import require
+from tools.site_profile.authorization import role_grant_id
+from tools.site_profile import access, authorization_step as step, expiry, foundation, permission
 
 
 class Difference(ValueError):
@@ -36,8 +36,7 @@ def check_roles(tenant, catalogue, grants):
         if grant["grantId"].startswith("ouf-role:"):
             check(grant["grantId"] in allowed, "Permesso rimasto dopo la revoca del ruolo")
             assignment, cap = allowed[grant["grantId"]]
-            check(grant["capabilityId"] == cap and grant["validUntil"] == assignment["validUntil"]
-                  and grant["validFrom"] == assignment["validFrom"]
+            check(grant["capabilityId"] == cap and permission.window(grant) == permission.window(assignment)
                   and (grant.get("constraints") or {}).get("externalRoleRef") == assignment.get("externalRoleRef"),
                   "Permesso diverso dalla sua assegnazione")
 
@@ -51,7 +50,7 @@ def observe(plan, snapshot, routes, now):
     check(active and snapshot["closed"] is True and type(version) is int and version >= expected["version"]
           and active["version"] == version == snapshot["latest"]
           and active["bundleId"] == snapshot["bundle"] == expected["bundle"], "Politica attiva assente o diversa")
-    check(H(active) == "sha256:" + snapshot["contentHash"].removeprefix("sha256:"),
+    check(permission.policy_hash(active) == snapshot["contentHash"].removeprefix("sha256:"),
           "Impronta della politica attiva diversa")
     check(contract.digest(routes) == plan["routesSha256"], "Rotte CSV diverse")
     check(len(snapshot["bindings"]) == len(snapshot["roles"]) == 1, "Designazione o catalogo dei ruoli mancanti")
@@ -80,20 +79,17 @@ def observe(plan, snapshot, routes, now):
     if version == expected["version"]:
         step.check_policy(plan, active, version)
         original, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
-        check(step.compact(catalogue) == original, "Assegnazioni iniziali diverse")
+        check(step.compact(catalogue) == step.compact(original), "Assegnazioni iniziali diverse")
     # Read temporary terms only from the active publication, never from a previous grant.
     assignments = catalogue["assignments"]
     temporary = set()
     for item in grants + assignments:
-        start, end = expiry.instant(item["validFrom"]), item.get("validUntil")
-        if end != UNTIL_REVOKED:
-            check(isinstance(end, str) and re.fullmatch(
-                  r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", end)
-                  and start < expiry.instant(end), "Termine del permesso non valido")
-            temporary.add(end)
+        _, end = permission.window(item)
+        if end is not None:
+            temporary.add(permission.stamp(item["validUntil"]))
     return dict(target=expected["target"], bundle=expected["bundle"], version=version,
                 grants=len(grants), assignments=len(assignments), completedAt=snapshot["completedAt"],
-                temporary=sorted(temporary, key=expiry.instant))
+                temporary=sorted(temporary, key=permission.instant))
 
 
 def read(source):

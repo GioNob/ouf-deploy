@@ -1,5 +1,4 @@
 """Linux, local Docker and a preloaded PostGIS 17 image. No pull, no published ports."""
-import hashlib
 import io
 from itertools import zip_longest
 import json
@@ -269,8 +268,10 @@ class SeparatePostgres(unittest.TestCase):
         stamp = proposal["planSha256"]
         target = bootstrap.apply(db, stamp)
         self.assertEqual(target["status"], "CREATED", target)
-        rows = [dict(version=i, checksum=hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest())
-                for i, path in enumerate(sorted(Path(directory).glob("*.sql")), 1)]
+        # MCP 1387737 internal/adapter/postgres/migrate_test.go, wantChecksums
+        # through 038, the inventory admitted by D-129.
+        pins = Path(__file__).resolve().parents[1] / "fixtures/mcp-migrations-001-038.json"
+        rows = [dict(version=i, checksum=pin) for i, pin in enumerate(json.loads(pins.read_bytes()), 1)]
         migration = dict(mode="dedicated", database=dict(urlEnv="MCP_DATABASE_URL"),
                          sqlDirectory=directory, migrations=rows)
         p = dict(dockerSocket=SOCKET, generation=dict(bootstrapSha256=stamp), migration=migration)

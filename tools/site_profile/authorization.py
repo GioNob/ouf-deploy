@@ -9,8 +9,8 @@ from tools.module_release.contract import digest
 from tools.row_model_profiles import fields, load, require
 from . import access, evidence
 from .generate import _json, _write
+from .permission import UNTIL_REVOKED, instant, window
 
-UNTIL_REVOKED = "UNTIL_REVOKED"
 ADMIN = "authorization.policy.admin"
 BOOT = "authorization.bootstrap"
 # Aggregate, workload and producer checks all use the same tenant decision.
@@ -261,7 +261,8 @@ def validity(plan, observed=()):
         else:
             items.append(entry["grant"])
     start = bundle["publishedAt"]
-    require(start and all(g.get("validFrom") == start and g.get("validUntil") == UNTIL_REVOKED for g in items),
+    expected = instant(start), None
+    require(all(window(g) == expected for g in items),
             "Permesso diverso dalla concessione fino a revoca")
     return start
 
@@ -270,6 +271,7 @@ def compile_policy(site, plan):
     a, tenant, roles = site["access"], site["tenant"], plan["roles"]
     require(a["eligibleFrom"], "Concedere i permessi sulla destinazione")
     dates = dict(validFrom=a["eligibleFrom"], validUntil=UNTIL_REVOKED)
+    window(dates)
     bundle_id = "d213-" + digest([a["installationId"], tenant, plan["issuer"]])[:24]
 
     def grant(key, cap, client=None, **constraints):

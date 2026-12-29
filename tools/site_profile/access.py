@@ -1,6 +1,5 @@
 """D-213 offline access projection. Inputs are public contracts and references only."""
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path, PurePosixPath
 import copy
 import hashlib
@@ -15,7 +14,7 @@ from tools.iam_profile import plan
 from tools.module_release import contract, frame_spec
 from tools.row_model_profiles import channels, load, require, fields
 from .generate import _publisher, _write
-from . import evidence
+from . import evidence, permission
 from .schema import open_data_settings
 from .projections import _open_data_projection
 
@@ -517,7 +516,7 @@ def prepare(site, folder, staging, uids):
             and len(set(pins.values())) == len(pins) and contract.matches("sha256:" + contract.SHA, a["catalogHash"]),
             "Certificate or catalog pin")
     require(type(a["renewSeconds"]) is int and 1 <= a["renewSeconds"] <= 60, "Renewal interval")
-    datetime.strptime(a["eligibleFrom"], "%Y-%m-%dT%H:%M:%SZ")
+    permission.window(dict(validFrom=a["eligibleFrom"], validUntil=permission.UNTIL_REVOKED))
     data = _open_data_projection(open_data_settings(a["openData"]))
     require(data["publicOrigin"] == urls["public"] and data["tenant"] == site["tenant"]
             and all(data["switches"].values()) and a["reviewOffice"] in data["offices"], "Open data binding")

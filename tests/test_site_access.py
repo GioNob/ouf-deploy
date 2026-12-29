@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from test_site_generation import example, script
+from test_site_generation import SQL_INVENTORY, example
 from tools.site_profile import access, d213
 from tools.module_release.contract import digest
 from tools.iam_profile import plan
@@ -120,8 +120,7 @@ class Access(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", hashlib.sha256(
-            b"".join(hashlib.sha256(script(i)).digest() for i in range(1, 39))).hexdigest()))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
         self.site = synthetic(self.root)
         self.a = self.site["access"]
         self.stage = self.root / "stage"

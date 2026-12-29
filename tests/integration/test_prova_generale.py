@@ -574,7 +574,7 @@ class Rehearsal(unittest.TestCase):
         try:
             from test_site_access import synthetic
             from test_a5_consegna import publisher
-            from test_site_generation import script
+            from test_site_generation import SQL_INVENTORY
         finally:
             sys.path.pop(0)
         source = self.root/"input"
@@ -600,8 +600,7 @@ class Rehearsal(unittest.TestCase):
         matrix.parent.mkdir(parents=True)
         shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
         lab.save(source/"policy.json",{})
-        self.enterContext(patch.object(lab.bootstrap,"MCP_INVENTORY",hashlib.sha256(
-            b"".join(hashlib.sha256(script(i)).digest() for i in range(1,39))).hexdigest()))
+        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))

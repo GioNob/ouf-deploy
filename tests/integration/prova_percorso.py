@@ -717,9 +717,13 @@ select json_agg(json_build_object('hash',g.visible_hash,'seq',g.seq,'held',g.hel
 
 def reconcile(receipt, execution, generations):
     _, _, lot, seq, visible, count = receipt
-    require(execution["install"] and execution["publish"] and execution["outcome"]
-            and ontopia.hash_json(["visible",execution["outcome"]]) == visible, "Ricevute esecuzione")
-    require(generations == [dict(hash=visible, seq=seq, held=2, lot=lot, outcome=execution["outcome"],
+    require(execution["install"] and execution["publish"] and execution["outcome"], "Ricevute esecuzione")
+    # ouf.csv-version.v1 ?6. The pilot creates a new source and checks its
+    # first promotion before any visibility edits (readNumber 1, implicit state).
+    head = ontopia.hash_json(["visible", execution["outcome"]])
+    read_hash = "sha256:" + hashlib.sha256(f"ouf.read.v1|{head}|1|".encode()).hexdigest()
+    require(seq == 1 and visible == read_hash, "Impronta della prima lettura UDP diversa")
+    require(generations == [dict(hash=head, seq=seq, held=2, lot=lot, outcome=execution["outcome"],
                                  rows=count+2, represented=count, excluded=[dict(reason="!KEY_REPEATED",count=2)])],
             "Esito UDP discordante o duplicato")
 

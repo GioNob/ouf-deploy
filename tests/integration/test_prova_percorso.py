@@ -136,13 +136,19 @@ class PathTest(unittest.TestCase):
             p.public()
 
     def test_outcome_promotion_and_duplicate(self):
-        execution = dict(install=True, publish=True, outcome="sha256:"+"a"*64)
-        visible = pilot.ontopia.hash_json(["visible",execution["outcome"]])
+        # Onboarding a55c7f25 contracts/ouf.csv-version.v1: 01-new.json
+        # outcome and receipt, then the same generation as base in 02-corrected.json.
+        outcome = "sha256:15a6f8f0c2b0c21eb7ad7f8e74ef66e82f199c5310f2e45ac701ebb9f6654fb0"
+        head = "sha256:537624e8ce88e05dccfab4d361e4e29dfd048792ccdac46fe63f9ecbd3c96669"
+        visible = "sha256:5ce26a60fe6b54521c483ac5173ab5f79d32bc67637422d6d10f781f7faebb41"
+        execution = dict(install=True, publish=True, outcome=outcome)
         receipt = ("source","bundle","lot",1,visible,24)
-        row = dict(hash=visible,seq=1,held=2,lot="lot",outcome=execution["outcome"],rows=26,
+        row = dict(hash=head,seq=1,held=2,lot="lot",outcome=execution["outcome"],rows=26,
                    represented=24,excluded=[dict(reason="!KEY_REPEATED",count=2)])
         pilot.reconcile(receipt,execution,[row])
-        for bad in ([row,row],[dict(row,held=1)],[dict(row,outcome="other")]):
+        with self.assertRaises(ValueError):
+            pilot.reconcile(("source","bundle","lot",1,head,24), execution, [row])
+        for bad in ([row,row],[dict(row,held=1)],[dict(row,outcome="other")],[dict(row,hash=visible)]):
             with self.assertRaises(ValueError):
                 pilot.reconcile(receipt,execution,bad)
         with self.assertRaises(ValueError):

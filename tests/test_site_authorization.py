@@ -9,15 +9,48 @@ import unittest
 from uuid import uuid4
 
 import test_site_access as fixtures
-from tools.row_model_profiles import H, load
+from tools.row_model_profiles import load
+from tools.site_profile import permission
 from tools.site_profile import authorization as auth
 from tools.site_profile.authorization_step import check_policy, next_action
+
+# Synthetic D-213 publications, independently pinned with Java MessageDigest
+# over compact JSON in record order extracted from AuthorizationPolicy.java
+# (Onboarding a55c7f25). The shared SDK vectors below cover the wire contract.
+INSTALLED = "289b01f074571b3595ac7aa1e79251bd957c721bf158ec6882fe34d9fbe94cf1"
+REVOKED = "314e5043bd3a03d11ae1f244cf908c93135560528bc56178f6e7d1b452ab2137"
+REMOVED = "1318319009a77a90a391f9505a4c367fd3a0b71435dac99428a440ffb8f7aced"
+TEMPORARY = "211d5d5ab8ede890403816bbcba3cd8497201be629764fda50361d706599036c"
 
 ROLES = dict(titolare="csv", vocabolari="esperto", openData="csv",
              scadenza="archivio", amministratore="custode", lettore="lettura")
 
 
 class Authorization(unittest.TestCase):
+    def test_onboarding_policy_after_jsonb(self):
+        # Onboarding a55c7f25 authorization-sdk/src/test/resources/permission-validity-v1.json
+        # Identical to MCP 1387737 internal/authorization/testdata/permission-validity-v1.json.
+        from scripts.a5 import policy
+        vectors = load(Path(__file__).parent / "fixtures/permission-validity-v1.json")
+        for vector in vectors:
+            with self.subTest(vector=vector["name"]):
+                # jsonb does not retain record property order.
+                active = json.loads(json.dumps(json.loads(vector["canonical"]), sort_keys=True))
+                plan = dict(self.plan, tenant="tenant-a", bundle=dict(active, version=1),
+                            proposals=[dict(members=[])], routesSha256=policy.contract.digest([]))
+                catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
+                row = dict(target=plan["target"], bundle="conformance", version=7, latest=7,
+                           active=active, contentHash="sha256:" + vector["sha256"], closed=True,
+                           completedAt=active["publishedAt"], roles=[dict(tenant="tenant-a", payload=catalogue)],
+                           bindings=[dict(tenant="tenant-a", issuer=plan["issuer"], role="custode", revision=0)])
+                now = policy.expiry.instant(row["completedAt"])
+                result = policy.observe(plan, row, [], now)
+                self.assertEqual(result["temporary"], [] if vector["name"] == "until-revoked"
+                                 else ["2026-09-17T00:00:00Z"])
+                active["grants"][0]["subjectId"] = "changed"
+                with self.assertRaisesRegex(policy.Difference, "Impronta"):
+                    policy.observe(plan, row, [], now)
+
     def setUp(self):
         fixtures.Access.setUp(self)
         self.site["authorization"] = dict(roles=ROLES.copy())
@@ -65,17 +98,89 @@ class Authorization(unittest.TestCase):
         self.plan["routesSha256"] = digest(self.routes)
         card, = self.plan["proposals"]
         ids = sorted({g["capabilityId"] for g in self.plan["bundle"]["grants"] + card["members"]})
-        self.plan["registrations"] = [dict(descriptor=dict(capabilityId=key)) for key in ids]
+        self.plan["registrations"] = [
+            dict(descriptor=dict(capabilityId=key, operation="READ", requiredScope=key,
+                                 allowedActors=["HUMAN", "SERVICE"])) for key in ids]
         auth.compile_policy(self.site, self.plan)
         self.published(1)
+        # PostgreSQL contains the published records, including null selectors
+        # and empty collections absent from the draft sent to Onboarding.
+        for grant in self.db["active"]["grants"]:
+            for key in ("subjectId", "servicePrincipalId", "organizationId"):
+                grant.setdefault(key, None)
+            if "constraints" in grant:
+                grant["constraints"] = dict(dict(externalRoleRef=None, resourceType=None, resourceId=None,
+                    resourceAttributes={}, allowedDataLabels=[], allowedDetailLevels=[], requiredAcr=None,
+                    requiredAmr=[], maxAuthenticationAgeSeconds=None), **grant["constraints"])
+
         def snapshot(day):
             now = start + timedelta(days=day)
             row = dict(auth.access.installed_policy(self.plan), closed=True, latest=2,
-                       contentHash=H(self.db["active"]),
+                       contentHash=INSTALLED,
                        completedAt=now.isoformat(), active=self.db["active"], roles=self.db["roles"],
                        bindings=self.db["bindings"])
             return now.timestamp(), copy.deepcopy(row)
         return snapshot
+
+    def test_utc_permissions(self):
+        from scripts.a5 import policy
+        now, state = self.installed()(0)
+        assignment = state["roles"][0]["payload"]["assignments"][0]
+        assignment["validFrom"] = "2032-01-01t13:00:00+01:00"
+        state["active"]["grants"][0]["validFrom"] = "2032-01-01T11:00:00.000000000-01:00"
+        self.assertEqual(policy.observe(self.plan, state, self.routes, now)["temporary"], [])
+        assignment["validFrom"] = "2032-01-01T13:00:00.000000001+01:00"
+        with self.assertRaisesRegex(policy.Difference, "assegnazione"):
+            policy.observe(self.plan, state, self.routes, now)
+
+    def test_reserved_instant(self):
+        # MCP 1387737 internal/authorization/validity_test.go, plus both
+        # sides of the same UTC boundary with positive and negative offsets.
+        last = "2099-01-01T00:59:59.999999999+01:00"
+        window = permission.window
+        self.assertEqual(window(dict(validFrom="2026-01-01t00:00:00z", validUntil=last))[1],
+                         4_070_908_799_999_999_999)
+        window(dict(validFrom="2098-12-31T23:59:59.999999998Z", validUntil=last))
+        window(dict(validFrom=last, validUntil="UNTIL_REVOKED"))
+        for bad in ("2099-01-01T00:00:00Z", "2098-12-31T23:00:00-01:00",
+                    "2099-01-01T01:00:00.000000001+01:00", "2026-01-01T00:00:00+18:01",
+                    "2026-01-01T00:00:00.1234567890Z", "2026-01-01T00:00:00"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                window(dict(validFrom=bad, validUntil="UNTIL_REVOKED"))
+            with self.assertRaises(ValueError):
+                window(dict(validFrom="2025-01-01T00:00:00Z", validUntil=bad))
+        with self.assertRaises(ValueError):
+            window(dict(validFrom=last, validUntil="2098-12-31T23:59:59.999999999Z"))
+
+    def test_policy_record_and_attribute_order(self):
+        # Extend the SDK mixed vector with revision and GrantConstraints.
+        # Java MessageDigest over the compact record with sorted attributes.
+        vectors = load(Path(__file__).parent / "fixtures/permission-validity-v1.json")
+        active = json.loads(next(v["canonical"] for v in vectors if v["name"] == "mixed"))
+        active["capabilities"][0]["revision"] = 2
+        grant = active["grants"][0]
+        grant["constraints"] = dict(requiredAmr=[], resourceAttributes={"z": "2", "alfa": "1"},
+                                    resourceType=None, resourceId=None, requiredAcr=None,
+                                    allowedDataLabels=[], allowedDetailLevels=[], maxAuthenticationAgeSeconds=None,
+                                    externalRoleRef="citt\u00e0", effect="ALLOW")
+        pin = "280e4521d3f237a9c608d46fa69f6456b1c16c796b3f94be114bb24ab28844bf"
+        self.assertEqual(permission.policy_hash(active), pin)
+        grant["constraints"]["unexpected"] = True
+        with self.assertRaises(ValueError):
+            permission.policy_hash(active)
+        del grant["constraints"]["unexpected"]
+        active["grants"].reverse()
+        self.assertNotEqual(permission.policy_hash(active), pin)
+
+    def test_java_role_id(self):
+        # OufRoleCatalogue.grantId, Java SHA-256 UTF-8.
+        self.assertEqual(auth.role_grant_id("tenant-a", "reader", "read"),
+                         "ouf-role:80a707af7dc77ee1:b852dbfd59ab3de86512a6ac9ddb51f8637e5d2657563648425f2d49cfe5e76c")
+        # CsvRule.java uses UUID.nameUUIDFromBytes on the UTF-8 tenant.
+        auth.compile_policy(dict(self.site, tenant="tenant-a"), self.plan)
+        members = self.plan["proposals"][0]["members"]
+        self.assertTrue(any(g["grantId"].startswith("csv-draft-v2:d114be92-bb1b-302e-8c91-60286ecd5c9f:")
+                            for g in members))
 
     def test_same_validity_for_every_authorization(self):
         for select in (lambda p: p["bundle"]["grants"][-1],
@@ -98,30 +203,33 @@ class Authorization(unittest.TestCase):
         state["bindings"][0].update(revision=2, role="nuovo")
         revoked = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
         active["grants"].remove(revoked)
-        def observe():
-            state["contentHash"] = H(active)
+        def observe(pin):
+            state["contentHash"] = pin
             return policy.observe(self.plan, state, self.routes, now)
-        self.assertEqual(observe()["grants"], len(active["grants"]))
+        self.assertEqual(observe(REVOKED)["grants"], len(active["grants"]))
         assignment = state["roles"][0]["payload"]["assignments"].pop()
         with self.assertRaisesRegex(ValueError, "revoca del ruolo"):
-            observe()
+            observe(REVOKED)
         active["grants"] = [g for g in active["grants"]
                             if g["grantId"] != auth.role_grant_id(self.plan["tenant"], assignment["assignmentId"],
                                                                   g["capabilityId"])]
-        self.assertEqual(observe()["assignments"], len(auth.ROLES)-1)
+        self.assertEqual(observe(REMOVED)["assignments"], len(auth.ROLES)-1)
         self.assertNotIn(revoked, active["grants"])
         temporary = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
         temporary["validUntil"] = "2033-01-03T00:00:00Z"
         service = active["grants"][0]
         service["validUntil"] = "2033-01-02T00:00:00Z"
-        self.assertEqual(observe()["temporary"], [service["validUntil"], temporary["validUntil"]])
-        for end in (None, "", "forever", "2033-01-01", "2030-01-01T00:00:00Z"):
+        self.assertEqual(observe(TEMPORARY)["temporary"], [service["validUntil"], temporary["validUntil"]])
+        # Exercise invalid windows without changing the pinned bundle.
+        temporary = dict(assignment, assignmentId="extra")
+        state["roles"][0]["payload"]["assignments"].append(temporary)
+        for end in (None, "", "forever", "2033-01-01", "2030-01-01T00:00:00Z", "2098-12-31T23:00:00-01:00"):
             temporary["validUntil"] = end
             with self.assertRaises(ValueError):
-                observe()
+                observe(TEMPORARY)
         del temporary["validUntil"]
         with self.assertRaises(ValueError):
-            observe()
+            observe(TEMPORARY)
 
     def test_observer_rejects_drift(self):
         from scripts.a5 import policy
@@ -132,7 +240,10 @@ class Authorization(unittest.TestCase):
                        lambda s: s["active"]["grants"].pop()):
             now, state = snapshot(365)
             change(state)
-            state["contentHash"] = H(state["active"])
+            if len(state["active"]["grants"]) != len(self.db["active"]["grants"]):
+                state["contentHash"] = "ab90830b2bc897aa5feac4ac9b01df68f7ebc8eeac391fe598ebf61e3bcef84b"
+            elif state["active"]["grants"][0]["servicePrincipalId"] == "other":
+                state["contentHash"] = "a3e6c48c8868e4f2dfc4c2ee3ad391391a21a4e2cf00fe676755814b09b7a4e8"
             with self.assertRaises(ValueError):
                 policy.observe(self.plan, state, self.routes, now)
 
