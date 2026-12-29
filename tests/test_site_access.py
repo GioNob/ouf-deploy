@@ -124,7 +124,7 @@ class Access(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
         self.site = synthetic(self.root)
         self.a = self.site["access"]
         self.stage = self.root / "stage"

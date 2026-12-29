@@ -346,6 +346,32 @@ def numeric_assets(image, ref=APISIX_REF):
     return assets
 
 
+def wait_directory(path, uid):
+    """Retry even a cut between mkdir, chmod and chown. Never unlink a checkpoint."""
+    import stat
+    path.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid in (0, uid), "Proprietario delle attese inatteso")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+        if (info.st_uid, info.st_gid) != (uid, uid):
+            os.fchown(fd, uid, uid)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    from tools.platform_restart.profile import sync_dir
+    sync_dir(path.parent)
+
+
+def oidc_args(root):
+    from tools.platform_restart.profile import WAIT_DIRS
+    target, uid = WAIT_DIRS["gateway"]
+    return ["--user", f"{uid}:{uid}", "--env", "OUF_OIDC_WAIT_DIR="+target,
+            "--mount", f"type=bind,src={root/'oidc-waits'},dst={target}"]
+
+
 def apisix_mounts(folder, image):
     files = {CONFIG: folder/"config.yaml", **numeric_assets(image)}
     return [arg for target, path in files.items() for arg in mount(path, target)]
@@ -397,6 +423,8 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
     config["nginx_config"]["http"] = dict(client_max_body_size=str(csv_limits.BYTES))
+    if private:
+        keys = [*keys, "OUF_OIDC_WAIT_DIR"]
     if keys:  # APISIX refuses to start with an empty list.
         config["nginx_config"]["envs"] = list(keys)
     if private:
@@ -421,6 +449,7 @@ server {{
     ssl_certificate_key /lab/gateway.key;
     {allow}deny all;
     location / {{
+        proxy_read_timeout 300s;
         proxy_set_header Host {site["domain"]};
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_ssl_trusted_certificate /lab/ca.pem;

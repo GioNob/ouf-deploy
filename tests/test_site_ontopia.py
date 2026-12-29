@@ -151,7 +151,7 @@ class Delivery(unittest.TestCase):
         self.test_generation()
 
     def test_generation(self):
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
         sources = None
         if os.getenv("OUF_AUTHORIZATION_SOURCES"):
             from test_site_authorization import ROLES
@@ -196,6 +196,8 @@ class Delivery(unittest.TestCase):
             batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service,
                                baseline=batches[0]["ontopia"] if i else None)
             properties = (out / "semantic.properties").read_text()
+            frame_id = "ouf.semantic.discovery-worker.frame-id="+site["access"]["installationId"]+"\n"
+            self.assertEqual(properties.count(frame_id), 1)
             self.assertIn("server.ssl.bundle=ingresso\n", properties)
             self.assertIn("ouf.authorization.registry-token-file=/tokens/semantic/policy\n", properties)
             self.assertNotIn("/private/policy", properties)
@@ -221,6 +223,7 @@ class Delivery(unittest.TestCase):
                 self.assertIn(("snapshot-directory="+target+"/"+"7"*64).encode(), new)
                 self.assertIn(("manifest-sha256="+"7"*64).encode(), new)
                 self.assertNotIn(b"spring.config.import=", new)
+                self.assertIn(frame_id.encode(), new)
             self.assertEqual(install["user"], "10001:10001")
             self.assertTrue(install["readonlyRootfs"])
             self.assertEqual(install["tmpfs"][0]["target"], "/tmp")

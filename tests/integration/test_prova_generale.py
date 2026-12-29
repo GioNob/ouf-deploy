@@ -30,12 +30,12 @@ class PostgresProof(unittest.TestCase):
             with self.assertRaisesRegex(pg.Held, code):
                 pg.pg_capacity.validate(dict(profile, **{field: value}))
 
-    def test_reviewed_mcp_inventories_include_040(self):
+    def test_reviewed_mcp_inventories_include_042(self):
         import hashlib
         import test_postgres_generation as pg
         pins = pg.mcp_checksums()
-        self.assertEqual(len(pins), 40)
-        for count in (38, 39, 40):
+        self.assertEqual(len(pins), 42)
+        for count in (38, 39, 40, 42):
             expected = hashlib.sha256(bytes.fromhex("".join(pins[:count]))).hexdigest()
             self.assertEqual(pg.bootstrap.MCP_INVENTORIES[count], expected)
 
@@ -725,7 +725,7 @@ class Rehearsal(unittest.TestCase):
         matrix.parent.mkdir(parents=True)
         shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
         lab.save(source/"policy.json",{})
-        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
+        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))

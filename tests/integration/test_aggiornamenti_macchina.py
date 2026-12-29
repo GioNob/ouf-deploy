@@ -298,9 +298,13 @@ class Release(Installed):
         real = Path.read_bytes
         executor = root/"executor"
         executor.mkdir(exist_ok=True)
+        key = identity.SPKI + bytes(32)
+        (root/"pub").write_bytes(key)
+        self.cfg["moduleReleases"][self.module]["receiptSigning"]["publicKey"]["sha256"] = cold.sha(key)
         store.save(executor/"profile.json", self.cfg)
         with patch.object(identity,"EXECUTOR",executor), patch.object(identity,"release_locks"), \
                 patch.object(cold,"read_json",side_effect=docs), patch.object(cold,"mirror"), \
+                patch.object(cold.attese,"sources",return_value={}), \
                 patch.object(Path,"read_bytes",lambda p: real(p) if p.exists() else b"profile"), patch.object(profile,"load_profile",return_value=self.platform), \
                 patch.object(cold,"command",side_effect=responses), patch.object(instance,"system_id",return_value="system"), \
                 patch.object(cold.campione,"sql",side_effect=lambda peer, db, *_: db.encode()), \

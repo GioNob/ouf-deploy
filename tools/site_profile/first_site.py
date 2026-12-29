@@ -67,10 +67,10 @@ def sql_directories(cfg):
 
 def storage_profile(base, name, ip, image, jdk, previous, host):
     from tools.storage import generation as g
-    modules = dict(onboarding=11001, udp=11002, ingestion=11003, semantic=11004, mcp=11005)
+    modules = dict(onboarding=11001, udp=11002, ingestion=11003, semantic=11004, mcp=MODULES["mcp"][0])
     spaces = {k: {"name": k, "target": target} for k, target in
               dict(journal="/stato/giornale", authority="/stato/autorita",
-                   index="/stato/indice", exports="/tmp").items()}
+                   index="/stato/indice", exports="/tmp", probes="/var/lib/ouf-mcp").items()}
     for module in modules:
         for kind in ("tokens", "config"):
             spaces[module + "." + kind] = {"name": module + "-" + kind, "target": "/" + kind}

@@ -16,7 +16,7 @@ import uuid
 from .docker import GateHeld
 from . import identity
 from .identity import messages
-from .profile import Held, canonical, require, save, sha, unique
+from .profile import Held, canonical, require, save, sha, unique, wait_mount
 
 
 def reconcile_publications(sources):
@@ -307,6 +307,16 @@ class Controller:
                                 addresses.setdefault((net, ip), set()).add(name)
         if "generation" in self.cfg:
             g = self.cfg["generation"]
+            if action == "start":
+                for role, source in self.cfg.get("recovery", {}).get("waitSources", {}).items():
+                    name = g.get("roles", {}).get(role)
+                    if name in selected:
+                        try:
+                            cid, _, mounts, _ = self.docker.install_frame(g["active"][name])
+                            require(cid == selected[name]["cid"], "GENERATION_CID_DRIFT")
+                            wait_mount(role, source, mounts)
+                        except (Held, OSError):
+                            reasons.append(["WAIT_DIRECTORY_DRIFT", name])
             for name, cid in {**g["active"], **g["retained"]}.items():
                 row = selected.get(name)
                 if row and name in g["active"] and "recovery" in self.cfg:

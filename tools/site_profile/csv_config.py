@@ -110,6 +110,8 @@ def properties(site, ctx, role):
     if role != "onboarding":
         root["ouf.authorization.registry-token-file"] = tokens + "policy"
     if role == "semantic":
+        # D-144 and the running worker must see the same identity across image changes.
+        root["ouf.semantic.discovery-worker.frame-id"] = a["installationId"]
         if "nativeMode" in a["control"]:
             root["ouf.semantic.discovery-recovery"] = dict(operator_role=a["operatorRole"], operations_tenant=tenant)
         # Additional local catalogue properties are bound after JAR verification.

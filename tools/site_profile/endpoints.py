@@ -150,6 +150,9 @@ def inventory(module, content, mains):
             require("org/springframework/boot/loader/launch/PropertiesLauncher.class" in jar.namelist()
                     and b"AcquisitionEvidenceApi;" in jar.read(name), "Avvio lettore "+module)
             if module == "udp":
+                snapshots = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/ServingSnapshot.class")]
+                require(len(snapshots) == 1 and b"ServingSnapshot;" in jar.read(name),
+                        "Avvio lettore UDP: ServingSnapshot")
                 feeds = [s for s in jar.namelist()
                          if s.startswith(root) and s.endswith("/LotReferenceFeed.class")]
                 require(len(feeds) == 1, "Distinta UDP: LotReferenceFeed assente o ambiguo")

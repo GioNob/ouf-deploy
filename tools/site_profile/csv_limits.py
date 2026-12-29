@@ -19,7 +19,32 @@ GUARDS = (("#length > 8", "#length > "+str(len(str(BYTES)))),
           ("tonumber(length) > 10485760", "tonumber(length) > "+str(BYTES)))
 
 
+# Gateway owner_timeouts.OWNER_READ_SECONDS. The outer MCP request can include
+# three reads, assessment, and 15 seconds to complete the response.
+CSV_READ = dict.fromkeys(("row-model-pin", "row-model-source", "row-model-read", "row-model-reconcile",
+                          "row-model-propose", "codelist-pin-csv", "codelist-source-chat", "codelist-propose",
+                          "mcp-managed-file-review-read"), 35)
+CSV_READ["row-model-assess"] = 50
+MCP_READ = 3 * 40 + 55 + 15 + 5
+
+
 def gateway(resources, *, project=False):
+    for row in resources:
+        if row["kind"] != "routes":
+            continue
+        name = row["id"]
+        seconds = CSV_READ.get(name)
+        if seconds is None and name != "public-mcp-endpoint":
+            continue
+        upstream = row["body"]["upstream"]
+        timeout = upstream.get("timeout") or {}
+        if project:
+            read = seconds or max(MCP_READ, timeout.get("read", 0))
+            upstream["timeout"] = {"connect": 60, "send": 60, **timeout, "read": read}
+        else:
+            read = timeout.get("read")
+            require(type(read) is int and (read == seconds if seconds else read >= MCP_READ),
+                    "Scadenza Gateway diversa su "+name)
     selected = [r for r in resources if r["kind"] == "routes" and r["id"] in FILE_ROUTES]
     require(len(selected) == len(FILE_ROUTES) and {r["id"] for r in selected} == FILE_ROUTES,
             "Rotte CSV incomplete")

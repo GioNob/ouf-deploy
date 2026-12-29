@@ -174,7 +174,7 @@ class Readers(unittest.TestCase):
         def u(n, size=2):
             return n.to_bytes(size, "big")
 
-        def package(op):
+        def package(op, snapshot=True):
             expression = "${ouf.udp.deferred-visibility.enabled:false} "+op+" ${ouf.udp.references.enabled:true}"
             pool = ["RuntimeVisibleAnnotations",
                     "Lorg/springframework/boot/autoconfigure/condition/ConditionalOnExpression;", "value", expression]
@@ -186,11 +186,15 @@ class Readers(unittest.TestCase):
             with ZipFile(buf, "w") as jar:
                 jar.writestr("org/springframework/boot/loader/launch/PropertiesLauncher.class", b"loader")
                 jar.writestr("BOOT-INF/classes/sample/UdpAcquisitionReadApplication.class",
-                             b"Lsample/AcquisitionEvidenceApi;")
+                             b"Lsample/AcquisitionEvidenceApi;Lsample/ServingSnapshot;")
+                if snapshot:
+                    jar.writestr("BOOT-INF/classes/sample/ServingSnapshot.class", raw)
                 jar.writestr("BOOT-INF/classes/sample/LotReferenceFeed.class", raw)
             return buf.getvalue()
 
         mains = {}
+        with self.assertRaisesRegex(ValueError, "ServingSnapshot"):
+            endpoints.inventory("udp", package("&&", snapshot=False), {})
         endpoints.inventory("udp", package("&&"), mains)
         self.assertIn("udp", mains)
         with self.assertRaisesRegex(ValueError, "LotReferenceFeed"):
@@ -222,7 +226,9 @@ class Readers(unittest.TestCase):
             buf = BytesIO()
             with ZipFile(buf, "w") as jar:
                 jar.writestr("org/springframework/boot/loader/launch/PropertiesLauncher.class", b"loader")
-                jar.writestr("BOOT-INF/classes/sample/UdpAcquisitionReadApplication.class", b"Lsample/AcquisitionEvidenceApi;")
+                jar.writestr("BOOT-INF/classes/sample/UdpAcquisitionReadApplication.class",
+                             b"Lsample/AcquisitionEvidenceApi;Lsample/ServingSnapshot;")
+                jar.writestr("BOOT-INF/classes/sample/ServingSnapshot.class", raw)
                 jar.writestr("BOOT-INF/classes/sample/LotReferenceFeed.class", raw)
             return buf.getvalue()
         endpoints.inventory("udp", package(), {})

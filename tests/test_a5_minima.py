@@ -95,6 +95,28 @@ class Baseline(TestCase):
             with self.assertRaises(contract.Held):
                 reprocessing.check_permit(p)
 
+    def test_wait_directory_resume(self):
+        import stat
+        from unittest.mock import Mock
+        from tools.platform_restart import profile
+        kernel = Mock(O_DIRECTORY=1, O_NOFOLLOW=2)
+        kernel.open.return_value = 5
+        kernel.fstat.return_value = Mock(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o750)
+        kernel.fchown.side_effect = [InterruptedError, None]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(foundation, "os", kernel), patch.object(profile, "sync_dir"):
+            path = Path(tmp)/"oidc-waits"
+            with self.assertRaises(InterruptedError):
+                foundation.wait_directory(path, 636)
+            foundation.wait_directory(path, 636)
+            kernel.fchmod.assert_called_with(5, 0o700)
+            kernel.fchown.assert_called_with(5, 636, 636)
+            kernel.fstat.return_value = Mock(st_uid=636, st_gid=636, st_mode=stat.S_IFDIR | 0o700)
+            checkpoint = path/"retry.wait"
+            checkpoint.write_bytes(b"503 999999")
+            foundation.wait_directory(path, 636)
+            self.assertEqual(checkpoint.read_bytes(), b"503 999999")
+            self.assertEqual(kernel.fchown.call_count, 2)
+
     def test_numeric_pins(self):
         for image in foundation.APISIX_IDS:
             args = foundation.apisix_mounts(Path("/lab"), image)
@@ -113,6 +135,65 @@ class Baseline(TestCase):
 class Composition(TestCase):
     setUp = fixtures.Readers.setUp
     demo = fixtures.Readers.demo
+
+    def test_replica_and_boot(self):
+        from tools.storage import generation as storage
+        site, _, _, _, _, profiles, extra = self.demo()
+        cfg = site["access"]["storage"]
+        self.assertEqual(storage.layout(cfg)["probes"][1:], (10005, 10005, 0o700))
+        source = cfg["root"]+"/probes"
+        self.assertEqual([(role,b["target"],b["mode"]) for role,p in profiles.items()
+                          for b in p["install"]["binds"] if b["source"] == source],
+                         [("mcp","/var/lib/ouf-mcp","rw")])
+        self.assertEqual(recovery.limits(extra["recovery"])["waitSources"],
+                         dict(mcp=source, gateway=site["root"]+"/servizi/oidc-waits"))
+
+    def test_gateway_wait(self):
+        root = self.tmp
+        with patch.object(Path, "read_text", return_value="fixture"):
+            cfg, _ = foundation.apisix(self.site, "gateway", root, [], [], ["ANOTHER"])
+        self.assertEqual(cfg["nginx_config"]["envs"], ["ANOTHER", "OUF_OIDC_WAIT_DIR"])
+        with patch.dict(cfg["nginx_config"], envs=["ANOTHER"]), self.assertRaises(ValueError):
+            minima.gateway_config(cfg, "gateway", self.readers)
+        args = foundation.oidc_args(root)
+        self.assertIn("OUF_OIDC_WAIT_DIR=/var/lib/ouf-oidc", args)
+        self.assertIn(f"type=bind,src={root/'oidc-waits'},dst=/var/lib/ouf-oidc", args)
+
+    def test_outer_deadlines(self):
+        site, stage, *_ = self.demo()
+        resources = json.loads((stage/"gateway.json").read_bytes())["resources"]
+        routes = {r["id"]:r["body"] for r in resources}
+        for rid, seconds in (("row-model-assess",50), ("row-model-read",35),
+                             ("mcp-managed-file-review-read",35), ("row-model-propose",35)):
+            self.assertEqual(routes[rid]["upstream"]["timeout"]["read"], seconds)
+        timeout = routes["public-mcp-endpoint"]["upstream"]["timeout"]
+        self.assertGreater(timeout["read"], 3*40+55+15)
+        edge = foundation.ingress_rows(site, [r for r in resources if r["id"] == "public-mcp-endpoint"])
+        public = next(r for r in edge if r["id"] == "public-mcp-endpoint")
+        self.assertGreater(public["upstream"]["timeout"]["read"], timeout["read"])
+        with patch.dict(timeout, read=3), self.assertRaises(ValueError):
+            csv_limits.gateway(resources)
+
+    def test_semantic_frame(self):
+        def frame():
+            return csv_config.properties(self.site, self.ctx, "semantic")["ouf.semantic.discovery-worker.frame-id"]
+        original = frame()
+        self.assertTrue(original)
+        with patch.dict(self.site["modules"]["semantic"]["ci"], imageId="sha256:"+"f"*64):
+            self.assertEqual(frame(), original)
+        with patch.dict(self.site["access"], installationId="other-site"):
+            self.assertNotEqual(frame(), original)
+
+    def test_migrations(self):
+        from tools.module_release import bootstrap
+        self.assertEqual(bootstrap.MCP_INVENTORIES.get(42),
+                         "fa26470c2f0bf1fec40226ca361827646fb60d721954c3de8811c1d89aa8e4aa")
+        for module, names in (("udp", ["V94__lot_row_quarantine.sql","V96__lake_shadow_verification.sql"]),
+                              ("semantic", ["V61__tls_probe_schedule.sql"])):
+            d213.required_migrations(module, names)
+            for name in names:
+                with self.assertRaises(ValueError):
+                    d213.required_migrations(module, set(names)-{name})
 
     def test_site(self):
         site, stage, _, _, _, profiles, extra = self.demo()

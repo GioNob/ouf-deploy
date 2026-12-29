@@ -134,7 +134,14 @@ def inputs(site, folder, inbox=None):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
-def java_rows(archive, jar, locations, manifest, inspect_jar=None):
+def required_migrations(module, scripts):
+    required = {"udp": {"V94__lot_row_quarantine.sql", "V96__lake_shadow_verification.sql"},
+                "semantic": {"V61__tls_probe_schedule.sql"}}
+    missing = required.get(module, set()).difference(scripts)
+    require(not missing, "Migrazioni mancanti " + module + " " + ", ".join(sorted(missing)))
+
+
+def java_rows(archive, jar, locations, manifest, inspect_jar=None, *, module=None):
     # Read only the application JAR from the verified docker-save, never unpack the filesystem.
     archive.seek(0)
     with tarfile.open(fileobj=archive, mode="r:gz") as image:
@@ -151,6 +158,8 @@ def java_rows(archive, jar, locations, manifest, inspect_jar=None):
                     content = layer.extractfile(file).read()
                     rows = flyway.java_migrations(io.BytesIO(content), locations=locations, scripts=scripts)
                     require(rows, "Inventario Flyway vuoto")
+                    if module:
+                        required_migrations(module, scripts)
                     if manifest is not None:
                         require(sorted(manifest, key=lambda x: x["name"]) ==
                                 [dict(name=k, sha256=sha(scripts[k])) for k in sorted(scripts)],
@@ -198,6 +207,7 @@ def evidence_sql(row, facts, folder, staging):
     rows = [dict(version=i, checksum=sha(file.read_bytes()))
             for i, file in enumerate(sorted(sql.glob("*.sql")), 1)]
     bootstrap.mcp_scripts(dict(sqlDirectory=str(sql.resolve()), migrations=rows))
+    require((sql / "042_iam_probe.sql").is_file(), "Migrazione MCP 042 assente")
     return rows
 
 def private_bytes(path, raw):
@@ -317,6 +327,8 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
              for path in STATE.get(module, [])]
     if ctx:
         binds = list(ctx["mounts"][module])
+    elif module == "mcp":
+        binds.append(dict(source=root+"/stato/probes", target="/var/lib/ouf-mcp", mode="rw"))
     env = application(site, module, row, staging, binds, ctx=ctx)
     ready = dict(port=row["port"], attempts=site["attempts"], functionsPath=None,
                  path="/health/ready", acceptStatus=[204])
@@ -356,7 +368,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             if module == "udp":
                 binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
             rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"),
-                             facts.get("migrations"), inspect_jar)
+                             facts.get("migrations"), inspect_jar, module=module)
             if inspect_jar and module == "semantic" and "mirror" in ctx:
                 for bind in binds:
                     if bind["target"] == SPRING:

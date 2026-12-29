@@ -248,9 +248,13 @@ class Services(unittest.TestCase):
         self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
         self.assertEqual(config["nginx_config"]["http"], {"client_max_body_size":"104857600"})
         # An empty list stops APISIX at startup: the ingress has no variables of its own.
-        self.assertNotIn("envs", config["nginx_config"])
+        self.assertEqual(config["nginx_config"]["envs"], ["OUF_OIDC_WAIT_DIR"])
+        (folder/"public.key").write_text("synthetic")
+        (folder/"public.pem").write_text("synthetic")
+        public, _ = f.apisix(site,"public",folder,["x.example.test"],[],[])
+        self.assertNotIn("envs", public["nginx_config"])
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],["KEY_A"])
-        self.assertEqual(config["nginx_config"]["envs"], ["KEY_A"])
+        self.assertEqual(config["nginx_config"]["envs"], ["KEY_A", "OUF_OIDC_WAIT_DIR"])
         # Without this every person would share the address, and the limits, of the ingress.
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
         self.assertEqual(config["nginx_config"]["http"], dict(client_max_body_size="104857600", real_ip_header="X-Forwarded-For",

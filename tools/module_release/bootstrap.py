@@ -149,6 +149,8 @@ MCP_INVENTORIES = {
     38: "80a17c8f1feb0f09f74d27ae8251b1ee0f6a32c4815e2d37e0444d9eabda1dcf",
     39: "28667bb3a1ae3b743dd32d99fc6f91b2ca6a6f4dff38f124a59bc5c95a6f6e6f",
     40: "858c81898423f635f23c4039fa492628296c82b98736ec546e4b5dec2022bbbc",
+    # 041 reconciles reads, 042 creates the singleton under SET LOCAL ROLE.
+    42: "fa26470c2f0bf1fec40226ca361827646fb60d721954c3de8811c1d89aa8e4aa",
 }
 
 
@@ -214,6 +216,9 @@ GRANT {owner} TO :"role" WITH INHERIT TRUE, SET TRUE;
 SET LOCAL ROLE :"role";
 GRANT CREATE ON SCHEMA ouf_mcp TO {owner};''')
         sql.append(body)
+        if version == 42:
+            sql.append("""SELECT 1 / (has_table_privilege(current_user,'ouf_mcp.iam_probe','SELECT')
+ AND has_table_privilege(current_user,'ouf_mcp.iam_probe','UPDATE'))::int;""")
         if owner:
             sql.append(f'''REVOKE CREATE ON SCHEMA ouf_mcp FROM {owner};
 RESET ROLE;

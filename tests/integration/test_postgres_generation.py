@@ -33,9 +33,9 @@ INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',1
 
 
 JAVA = {"onboarding": ("ONB", "ouf_onboarding", 128, "131"),
-        "udp": ("UDP", "ouf_udp", 92, "92"),
+        "udp": ("UDP", "ouf_udp", 95, "96"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
-        "semantic": ("SEM", "ouf_sem", 58, "58")}
+        "semantic": ("SEM", "ouf_sem", 61, "61")}
 
 
 def mcp_checksums():
@@ -44,6 +44,8 @@ def mcp_checksums():
     return json.loads(pins.read_bytes()) + [
         "05580d81f8d2da55ced7499c2dcda1eadc973488ad93d6fd693fe898cb92b695",
         "9fe8556bdc313fa29b5f32e5b78af959e01e18e9d0cf9da559a5dac698e54407",
+        "c97d2b451ae7b3741989777e0e102b2bdab095a2f6ef4b66e4dc9a6342cf3468",
+        "8e3d3138f17a2d54227095679101b9dde4b026089fd8d78daa886b0f3242732e",
     ]
 
 
@@ -357,6 +359,10 @@ class SeparatePostgres(unittest.TestCase):
         self.assertEqual(query("SELECT version,checksum FROM ouf_mcp.schema_migration ORDER BY version"),
                          "\n".join(f"{r['version']}|{r['checksum']}" for r in rows))
         self.assertEqual(query(privileges), "t")
+        if len(rows) >= 42:
+            self.assertEqual(query("""SET ROLE chat_writer;
+                UPDATE ouf_mcp.iam_probe SET generation=generation WHERE singleton RETURNING generation;
+                SELECT count(*) FROM ouf_mcp.iam_probe;"""), "0\n1")
         self.assertEqual(query("""SELECT count(*) FROM pg_proc p JOIN pg_roles r ON p.proowner=r.oid
             WHERE p.pronamespace='ouf_mcp'::regnamespace AND p.prosecdef AND NOT r.rolcanlogin
               AND NOT has_schema_privilege(r.oid,'ouf_mcp','CREATE')

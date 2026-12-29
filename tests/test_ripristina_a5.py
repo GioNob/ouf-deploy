@@ -34,7 +34,7 @@ class Site(unittest.TestCase):
         data = dict(machine=fixture, executables=host.executables("test",fixture), revision="a"*40, transfer=dict(origin="b"*64),
                     generation="test",backup=dict(generation="test",sample={}),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,self.pin),
-                    receiptKeys={},catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
+                    receiptKeys={},catalogue=dict(waitSources={},databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
                         generation={},policySha256=host.identity.digest(dict(modules={})),receiptKeysSha256=host.identity.digest({})),
                     units=[host.BOOT],enabled=[host.BOOT],paths=paths,account={})
         self.use(patch.object(host.identity,"read",return_value=dict(modules={})))
@@ -68,6 +68,8 @@ class Site(unittest.TestCase):
             log.step("accounts",lambda:None)
         self.use(patch.object(host,"prepare_machine",side_effect=prepare))
         activate = self.use(patch.object(host,"activate",side_effect=[TimeoutError(),None]))
+        empty = self.use(patch.object(host.attese,"recreate"))
+        probe = self.use(patch.object(host.attese,"shared_probe"))
         self.use(patch.object(host,"wake"))
         check = self.use(patch.object(host,"verify_site",side_effect=[TimeoutError(),None]))
         for _ in range(2):
@@ -78,8 +80,73 @@ class Site(unittest.TestCase):
         host.restore(data,tar,self.pin,lambda cfg:None)
         self.assertFalse(gate.call_args.args[1])
         self.assertEqual((unpack.call_count,activate.call_count,check.call_count),(1,2,2))
+        empty.assert_called_once()
+        probe.assert_called_once()
         with self.assertRaises(Held):
             host.restore(data,tar,self.pin,lambda cfg:None)
+
+    def test_cold_wait_inventory_and_recreation(self):
+        from tools.site_profile import foundation
+        from scripts.a5 import attese
+        root = self.tmp
+        paths = dict(mcp=str(root/"data/probes"), gateway=str(root/"servizi/oidc-waits"))
+        services = {role:dict(waitSource=p) for role,p in paths.items()}
+        site = dict(access=dict(storage=dict(root=str(root/"data"), spaces=dict(probes=dict(name="probes")))))
+        batch = dict(recovery=dict(services=services))
+        (root/"data").mkdir()
+        (root/"servizi").mkdir()
+        def create(path, uid):
+            path.mkdir(exist_ok=True)
+        with patch.object(attese, "read_json", side_effect=lambda path: site if path.name=="sito.json" else batch), \
+                patch.object(attese, "custody"), patch.object(foundation, "wait_directory", side_effect=create) as make:
+            attese.recreate(root, paths)
+            make.assert_any_call(Path(paths["mcp"]), 10005)
+            make.assert_any_call(Path(paths["gateway"]), 636)
+            for role in paths:
+                stale = Path(paths[role])/"stale"
+                stale.touch()
+                with self.assertRaisesRegex(Held, "RESTORED_WAIT_NOT_EMPTY"):
+                    attese.recreate(root, paths)
+                stale.unlink()
+        self.use(patch.object(host, "check_mirror"))
+        self.use(patch.object(host, "resume"))
+        self.use(patch.object(host.ripresa, "transition"))
+        self.use(patch.object(host, "release_generation", return_value={}))
+        self.use(patch.object(host.identity, "read", return_value={}))
+        self.use(patch.object(host, "module_mounts"))
+        self.use(patch.object(host, "receipt_material", return_value=({},["private"])))
+        self.use(patch.object(host, "command", return_value=""))
+        self.use(patch.object(host.os, "sync", create=True))
+        self.use(patch.object(host.cold, "seal", side_effect=lambda c,d,i,pack,**kw:pack(None)))
+        pack = self.use(patch.object(host.cold, "pack"))
+        sealed = host.identity.digest({})
+        info = dict(enabled=[], paths=[str(root)], catalogue=dict(generation={}, waitSources=paths,
+                    policySha256=sealed, receiptKeysSha256=sealed))
+        host.capture_locked({}, root, info, None)
+        self.assertEqual(set(pack.call_args.kwargs["exclude"]), {"private", *paths.values()})
+
+    def test_shared_schedule_only_before_workers(self):
+        from tools.module_release import instance
+        from scripts.a5 import attese
+        from unittest.mock import Mock
+        cid = "a"*64
+        peer = dict(postgresCid=cid, system="42", dockerSocket="/local")
+        db = dict(peer, database="app", databaseOid=123, role="worker", roleOid=456)
+        batch = dict(instanceReceipt=peer, receipts=dict(mcp=db))
+        gen = dict(active={"db":cid},roles=dict(postgres="db"))
+        with patch.object(attese, "read_json", return_value=batch), patch.object(instance, "system_id", return_value="42"), \
+                patch.object(attese.subprocess, "run") as sql:
+            with self.assertRaisesRegex(Held, "WRITER_RUNNING"):
+                attese.shared_probe(self.tmp, gen, Mock(side_effect=["","b"*64]))
+            sql.assert_not_called()
+            command = Mock(side_effect=["",cid,"healthy"])
+            attese.shared_probe(self.tmp, gen, command)
+            self.assertEqual(command.call_count, 3)
+            query = sql.call_args.kwargs["input"]
+            self.assertIn(b"SET LOCAL ROLE", query)
+            self.assertIn(b"UPDATE ouf_mcp.iam_probe SET generation=generation+1", query)
+            self.assertIn(b"not_before=NULL, lease_until=NULL", query)
+            self.assertEqual(query.count(b"UPDATE "), 1)
 
     def test_retry_after_full_disk_always_wakes(self):
         marker = self.tmp/"resume"

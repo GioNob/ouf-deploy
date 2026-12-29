@@ -162,7 +162,7 @@ def collect(root, source, cfg, run=run):
                 inspect = None
                 if name+"-acquisition-reader" in evidence.PROFILES:
                     inspect = lambda content: reader_inventory(name, content)
-                history = d213.java_rows(archive, jar, loc, facts.get("migrations"), inspect)
+                history = d213.java_rows(archive, jar, loc, facts.get("migrations"), inspect, module=name)
                 save(root/(name+"-history.json"), history)
             else:
                 pin = row["evidenceSha256"]

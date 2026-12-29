@@ -102,6 +102,26 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(plan["status"], "PLAN_READY", plan)
         return self.controller.run("apply", action, plan["planSha256"])
 
+    def test_wait_directory_drift_before_start(self):
+        from tools.platform_restart import profile
+        name = "sample-0"
+        row = self.engine.rows[name]
+        row["memory"] = 1 << 30
+        source = "/srv/example/oidc-waits"
+        self.cfg.update(generation=dict(active={name:row["cid"]}, retained={}, roles=dict(gateway=name)),
+                        recovery=dict(memoryBytes={name:row["memory"]}, waitSources=dict(gateway=source)))
+        mount = dict(Type="bind", Destination="/var/lib/ouf-oidc", Source=source, RW=True)
+        self.engine.install_frame = lambda cid: (cid, None, [mount], {})
+        info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=636, st_gid=636)
+        with patch.object(profile, "custody"), patch.object(Path, "lstat", return_value=info):
+            self.assertFalse(self.controller.plan("start")["reasons"])
+            for change in (dict(RW=False), dict(Source="/srv/other"), dict(Type="volume")):
+                with patch.dict(mount, change):
+                    self.assertIn(["WAIT_DIRECTORY_DRIFT",name], self.controller.plan("start")["reasons"])
+            info.st_mode |= 0o050
+            self.assertIn(["WAIT_DIRECTORY_DRIFT",name], self.controller.plan("start")["reasons"])
+            self.assertFalse(self.controller.plan("stop")["reasons"])
+
     def test_levels_skip_readiness_and_reverse_stop(self):
         self.engine.change("start", self.engine.rows["sample-1"]["cid"], None)
         self.engine.changes.clear()
