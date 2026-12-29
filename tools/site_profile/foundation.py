@@ -291,13 +291,16 @@ def key_path(root, name):
 
 # The copies inherit the read-only mode of the sources. Without -f every start after the first one fails.
 APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
+# The standalone watcher must follow atomic replacements inside the directory mount.
+PUBLIC_START = ("cp -f /lab/config.yaml /usr/local/apisix/conf/; "
+                "ln -sf /lab/apisix.yaml /usr/local/apisix/conf/apisix.yaml; "
+                "exec /docker-entrypoint.sh docker-start")
 
 
-def ingress_rows(site):
-    """The public listener only forwards. Every route and its private certificate stay on the Gateway."""
+def ingress_rows(site, resources):
+    from tools.privileged_executor.gateway_policy import public_routes
     a = site["access"]
-    return [dict(id="proxy", host=site["domain"], uri="/*", upstream=dict(type="roundrobin", scheme="https",
-            pass_host="pass", nodes=[dict(host=a["privateHost"], port=a["privatePort"], weight=1)]))]
+    return public_routes(resources, site["domain"], a["privateHost"], a["privatePort"])
 
 
 def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):
@@ -314,15 +317,47 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
                f"proxy_ssl_name {tls_name};\nproxy_ssl_server_name on;\n"
                f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
                "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
-    config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
+    config = dict(apisix=dict(node_listen=[], enable_admin=False, dns_resolver_valid=5,
         ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
         deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
-        nginx_config=dict(worker_processes=1, envs=list(keys),
+        nginx_config=dict(worker_processes=1,
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    if keys:  # APISIX refuses to start with an empty list.
+        config["nginx_config"]["envs"] = list(keys)
+    if private:
+        # Legacy module clients send a bearer token without a TLS identity. Keep their former
+        # second hop on the private Gateway, reachable only from the fixed module addresses.
+        from ipaddress import IPv4Address
+        port = site["gatewayPort"]
+        require(type(port) is int and 0 < port <= 65535 and port != a["privatePort"]
+                and all(re.fullmatch("[a-z0-9.-]+", h) for h in (site["domain"], a["privateHost"])),
+                "Gateway service listener")
+        peers = list(site["modules"].values())
+        if "ip" in a["control"]:
+            peers.append(a["control"])
+        allow = "".join(f'allow {IPv4Address(row["ip"])};\n' for row in peers)
+        config["nginx_config"]["http_configuration_snippet"] += f"""
+server {{
+    listen {port} ssl;
+    ssl_certificate /lab/gateway.pem;
+    ssl_certificate_key /lab/gateway.key;
+    {allow}deny all;
+    location / {{
+        proxy_set_header Host {site["domain"]};
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_ssl_trusted_certificate /lab/ca.pem;
+        proxy_ssl_verify on;
+        proxy_ssl_name {a["privateHost"]};
+        proxy_ssl_server_name on;
+        proxy_ssl_certificate /lab/gateway.pem;
+        proxy_ssl_certificate_key /lab/gateway.key;
+        proxy_pass https://127.0.0.1:{a["privatePort"]};
+    }}
+}}"""
     if ingress:
         config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
-                                              real_ip_from=[ingress+"/32"])
+                                              real_ip_from=[ingress+"/32", "127.0.0.1/32"])
     return config, cert

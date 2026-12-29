@@ -317,8 +317,10 @@ def confidential(src, report, patience, marker, issued=()):
         verdict("righe di comando", hits, "sonda" in hits, "il processo di prova non compare, ricerca non dimostrata")
     for role in sorted(src.batch["recovery"]["services"]):
         with report.reading(7, "variabili di "+role):
-            text = src.variables(role)
-            verdict("variabili di "+role, known.found([text]), known.found([text+b" "+marker.encode()]),
+            text, expected = src.variables(role)
+            if expected:
+                report.coverage.setdefault("variabiliRiservatePreviste", {})[role] = expected
+            verdict("variabili inattese di "+role, known.found([text]), "sonda" in known.found([text+b" "+marker.encode()]),
                     "ricerca non dimostrata")
     report.add(7, "memoria dei processi e copie di sicurezza", UNKNOWN,
                "non lette, la prova copre registri, righe di comando e configurazione dei contenitori")

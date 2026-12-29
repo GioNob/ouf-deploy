@@ -84,7 +84,9 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
                 "ingestion" if "/ingestion/" in uri else "semantic" if "/semantic/" in uri else "onboarding")
         dest = site["modules"][role]
         upstream = dict(scheme="http", nodes=[dict(host=dest["container"], port=dest["port"], weight=1)])
-        rows.append(dict(kind="routes", id=f"test-{len(rows):03}", body=dict(host=host, uri=uri, labels=labels or {}, upstream=upstream,
+        rows.append(dict(kind="routes", id=f"test-{len(rows):03}", body=dict(host=host, uri=uri, methods=["GET"],
+                         labels={"ouf-exposure": "public" if host == site["domain"] else "internal", **(labels or {})},
+                         upstream=upstream,
                          plugins={"openid-connect": {"required_scopes": scopes or []}})))
 
     route(site["domain"], "/mcp")
@@ -260,7 +262,7 @@ class Access(unittest.TestCase):
     def test_gateway_local_metadata_and_unavailable_adapter(self):
         self.site["domain"] = "api.lab.test"
         urls = access.origins(self.site)
-        body = dict(uri="/.well-known/oauth-protected-resource", plugins={"mocking": {
+        body = dict(uri="/.well-known/oauth-protected-resource", methods=["GET"], labels={"ouf-exposure": "public"}, plugins={"mocking": {
             "response_example": access.oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"]}})
         metadata = dict(kind="routes", id="public-mcp-oauth-protected-resource", body=body)
         adapter = dict(kind="routes", id="codelist-snapshot", body=dict(

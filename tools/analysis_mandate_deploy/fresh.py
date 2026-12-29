@@ -69,6 +69,8 @@ def provision(plan, gateway):
             db.chmod(0o600)
             os.chown(state, uid, uid)
             (stage / "generation").write_text(receipt)
+            # After a power cut the new name can survive without the contents: put them on disk first.
+            os.sync()
             stage.rename(root)
             os.fsync(fd)
 

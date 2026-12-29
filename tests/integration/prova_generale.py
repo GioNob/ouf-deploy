@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -552,7 +553,7 @@ def gateway(root, site, cfg, out, label):
         private = role == "gateway"
         # Same shape as the server: the Gateway holds every route, the ingress only forwards.
         rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"] if private \
-            else foundation.ingress_rows(site)
+            else foundation.ingress_rows(site, routes)
         require(rows, "Rotte "+role)
         folder = base/role
         folder.mkdir(exist_ok=True)
@@ -569,7 +570,22 @@ def gateway(root, site, cfg, out, label):
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
-            "-ec",foundation.APISIX_START])
+            "-ec",foundation.APISIX_START if private else foundation.PUBLIC_START])
+    for name, port in ((a["privateHost"],a["privatePort"]), (site["domain"],site["gatewayPort"])):
+        listening(root.name+("-gateway" if name == a["privateHost"] else "-public"), addresses(site)[name], port)
+
+
+def listening(name, ip, port):
+    """An invalid configuration ends the container at once. Say it here, not after every later wait."""
+    for _ in range(30):
+        try:
+            socket.create_connection((ip, port), 2).close()
+            return
+        except OSError:
+            state, code = run("docker","inspect","-f","{{.State.Status}} {{.State.ExitCode}}",name).split()
+            require(state != "exited" or code in ("0","137","143"), "Servizio "+name.split("-")[-1]+" spento con codice "+code)
+            time.sleep(1)
+    raise TimeoutError("APISIX_NOT_LISTENING")
 
 
 def start_control(root, site, label):

@@ -40,8 +40,7 @@ def wait(check):
         time.sleep(2)
     for cid in docker("ps", "-aq").split():
         state = docker("inspect", "-f", "{{.Name}} {{.State.Status}}", cid.decode())
-        print(state.decode().strip(), subprocess.run(["docker", "logs", "--tail", "6", cid.decode()],
-              capture_output=True, text=True).stderr[-900:], sep="\n", flush=True)
+        print(state.decode().strip(), flush=True)
     raise RuntimeError("timeout " + check.__name__)
 
 

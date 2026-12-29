@@ -548,6 +548,14 @@ public class Start {
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
                        network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
                        sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
+        if executor or inventories is not None:
+            profile["databaseRoles"] = {m: ["fresh_"+m, m+"_writer"] for m in (*JAVA, "mcp")}
+        else:
+            profile["databaseRoles"] = {"udp": ["fresh", "writer"]}
+            if os.getenv("SEMANTIC_JAR"):
+                profile["databaseRoles"]["semantic"] = ["fresh_sem", "sem_writer"]
+        if not executor and (inventories is not None or os.getenv("MCP_SQL_DIRECTORY")):
+            profile["databaseRoles"]["mcp"] = ["chat", "chat_writer"]
         if fresh:
             profile["initialImage"] = image
         if rotate:
@@ -688,6 +696,11 @@ public class Start {
         self.assertEqual(result["databaseOid"], docker("exec", "-u", "postgres", cid, "psql", "-XwqAt",
                          "-d", "postgres", "-c", "SELECT oid FROM pg_database WHERE datname='fresh'"))
         self.assertEqual(result, bootstrap.apply(db, approved))
+        self.assertEqual(docker("exec", "-u", "postgres", cid, "psql", "-XwqAt", "-d", "postgres", "-c",
+                         """SELECT NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)
+                         AND NOT EXISTS(SELECT FROM pg_database WHERE datallowconn AND datname <> 'fresh'
+                           AND has_database_privilege('writer', oid, 'CONNECT,TEMPORARY,CREATE'))
+                         AND has_database_privilege('writer', 'fresh', 'CONNECT')"""), "t")
         binding = dict(postgresCid=old, database="postgres", socket="/var/run/postgresql", schema="public",
                        urlEnv="OUF_UDP_DB_URL", userEnv="OUF_UDP_DB_USER", passwordEnv="OUF_UDP_DB_PASSWORD")
         p = rt.p = dict(journal=str(root), dockerSocket=SOCKET, module="udp", readiness={"attempts": 2},

@@ -582,6 +582,8 @@ class Host:
             publish_directory(self.root, lambda d: build_root(c, self.ca, d, state["plan"], net))
 
     def save(self, state):
+        if state["pending"] is None:
+            os.sync()  # A completed phase is on disk with everything its services wrote.
         with tempfile.NamedTemporaryFile(dir=STATE.parent, delete=False) as out:
             out.write(seed.canonical(state))
             out.flush()

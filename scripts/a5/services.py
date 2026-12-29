@@ -462,6 +462,8 @@ class Host:
     def save(self, data):
         self.work.mkdir(mode=0o700, exist_ok=True)
         m.private_directory(self.work)
+        if data["pending"] is None:
+            os.sync()  # A completed phase is on disk with everything its services wrote.
         profile.sync_dir(self.root)
         profile.save(self.journal, data)
 

@@ -27,7 +27,8 @@ def present(status):
 
 def routes(src, report, patience):
     """Returns the random address it asked for. The scan of the logs must find it again."""
-    rows = gateway.declared(src.document("gateway.json"), src.site)
+    rows = [r for r in gateway.declared(src.document("gateway.json"), src.site)
+            if r.id not in getattr(src, "disabled_routes", ())]
     public, table = src.ingress("public"), src.tls_table()
     marker = "ouf-collaudo-"+secrets.token_hex(12)
 
@@ -37,9 +38,7 @@ def routes(src, report, patience):
         twin(report, 2, "rotta non dichiarata", absent(ask("GET", "/"+marker)),
              ADMITTED if ask("GET", METADATA) == 200 else UNCLEAR,
              accepted="percorso non dichiarato servito, verificare le rotte")
-    outside = [r for r in rows if not r.private]
-    # The ingress forwards every path, so a route without a private host answers there too.
-    exposed = [r for r in outside if not r.internal]
+    exposed = [r for r in rows if not r.internal]
     for route in exposed:
         point = "rotta "+route.id
         with report.reading(2, point):
@@ -47,7 +46,7 @@ def routes(src, report, patience):
             if path is None:
                 report.add(2, point, UNKNOWN, "il percorso dichiarato non si ricostruisce dal modello")
                 continue
-            allowed = {m for r in outside if r.covers(path) for m in r.methods}
+            allowed = {m for r in exposed if r.covers(path) for m in r.methods}
             positive = ADMITTED if any(present(ask(route.methods[0], p)) == ADMITTED
                                        for p in route.addresses()) else UNCLEAR
             for verb in gateway.VERBS:
@@ -61,17 +60,19 @@ def routes(src, report, patience):
             continue
         point = "rotta interna "+route.id
         with report.reading(2, point):
-            path, method = route.path(), route.methods[0]
+            path = route.path()
             if path is None:
                 report.add(2, point, UNKNOWN, "il percorso dichiarato non si ricostruisce dal modello")
                 continue
             host = route.host or src.site["access"]["privateHost"]
-            positive = present(patience(inside.call, method, path, None, None, host).status)
-            seen = [absent(ask(method, path, host))]
-            if not any(r.covers(path) for r in exposed):
-                seen.append(absent(ask(method, path)))
-            twin(report, 2, point, ADMITTED if ADMITTED in seen else UNCLEAR if UNCLEAR in seen else REFUSED, positive,
-                 accepted="rotta interna raggiungibile dall'ingresso pubblico, la ferma solo il controllo successivo")
+            for method in route.methods:
+                positive = present(patience(inside.call, method, path, None, None, host).status)
+                seen = [absent(ask(method, path, host))]
+                if not any(r.covers(path) and method in r.methods for r in exposed):
+                    seen.append(absent(ask(method, path)))
+                result = ADMITTED if ADMITTED in seen else UNCLEAR if UNCLEAR in seen else REFUSED
+                twin(report, 2, point if len(route.methods) == 1 else point+" "+method, result, positive,
+                     accepted="rotta interna raggiungibile dall'ingresso pubblico")
     report.coverage.update(rotteEsposte=len(exposed), rotteInterne=len(rows)-len(exposed))
     return marker
 
@@ -93,11 +94,13 @@ def ports(src, report, patience):
         if not extra:
             report.add(6, "porte dell'host non dichiarate", OK)
     if "etcd" in declared["services"]:
-        report.add(6, "accesso a etcd", UNKNOWN, "la distinta non dichiara chi può raggiungerlo, lo separa solo la rete")
+        with report.reading(6, "rete dedicata etcd"):
+            report.compare(6, "rete dedicata etcd", patience(src.isolated_etcd),
+                           "controllare rete interna, soli membri Gateway ed etcd e porte non pubblicate")
     for role, wanted in sorted(declared["services"].items()):
         with report.reading(6, "porte di "+role):
             seen = {port for kind, address, port in src.listeners(role) if kind == "tcp" and not address.is_loopback}
-            if not wanted & seen:
+            if not wanted & seen or role == "gateway" and not wanted <= seen:
                 raise TimeoutError
             extra = sorted(seen-wanted)
             report.add(6, "porte di "+role, UNKNOWN if extra else OK, "" if not extra else
@@ -171,7 +174,45 @@ def handshake(endpoint, context, preface=b""):
             return False
 
 
-def certificates(src, report, patience):
+def application_certificate(src, report, patience, access, role, own):
+    """Use a protected read on the module itself. Only the TLS client identity changes."""
+    point = "applicazione "+role+" senza certificato"
+    if access:
+        target = src.site["modules"][role]
+        for route in gateway.declared(src.document("gateway.json"), src.site):
+            if ("GET" not in route.methods or not route.scopes or len(route.nodes) != 1
+                    or any(route.nodes[0].get(k) != target[f] for k, f in (("host", "container"), ("port", "port")))):
+                continue
+            path = route.path()
+            if not path or path.startswith("/actuator/"):
+                continue
+            for caller in (route.caller or ("human" if route.human else "")).split("-or-"):
+                if not set(route.scopes) <= set(access.plan["scopes"].get(caller, [])):
+                    continue
+                if caller == "human":
+                    holders = access.holders.get(route.capability)
+                    if not holders:
+                        continue
+                    token = access.people.token(access.users[min(holders)], caller, route.scopes)
+                else:
+                    token = access.people.workload(caller, " ".join(route.scopes))
+                if not token:
+                    continue
+                headers = {"Authorization": "Bearer "+token}
+                def ask(endpoint):
+                    return patience(endpoint.call, "GET", path, headers).status
+                if not 200 <= ask(own) < 300:
+                    continue
+                status = ask(own._replace(pair=()))
+                positive = ADMITTED if 200 <= ask(own) < 300 else UNCLEAR
+                negative = REFUSED if status in (401, 403) else ADMITTED if 200 <= status < 300 else UNCLEAR
+                twin(report, 3, point+" su "+route.id, negative, positive,
+                     accepted="lettura protetta ammessa senza certificato client")
+                return
+    report.add(3, point, UNKNOWN, "nessuna lettura protetta riuscita con certificato e token validi")
+
+
+def certificates(src, report, patience, access=None):
     table = src.tls_table()
     rows, services = table["rows"], table["inventory"]["docker"]
     modules = src.batch["modules"]
@@ -192,13 +233,15 @@ def certificates(src, report, patience):
                 return (REFUSED if status is None or status in (400, 401, 403) and status != accepted
                         else ADMITTED if status == accepted else UNCLEAR)
             accepted = patience(own.knock, path, method)
-            cases = (("senza certificato", own._replace(pair=()), optional and
-                      "il servizio chiede il certificato senza imporlo, il legame è provato sulle rotte"),
+            cases = (("senza certificato", own._replace(pair=()), None),
                      ("certificato di "+other, own._replace(pair=src.pair(table, other)), role != "m8" and
                       "l'ascolto verifica l'autorità comune, il chiamante è provato sulle rotte"),
                      ("certificato di un'altra autorità", own._replace(pair=forged), None))
             for name, endpoint, limit in cases:
                 with report.reading(3, f"{point} {name}"):
+                    if optional and name == "senza certificato":
+                        application_certificate(src, report, patience, access, role, own)
+                        continue
                     negative = outcome(endpoint, accepted)
                     # Asked again after the refusal, so a service that just stopped is not a refusal.
                     positive = ADMITTED if accepted is not None and patience(own.knock, path, method) == accepted \

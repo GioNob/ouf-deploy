@@ -258,6 +258,18 @@ def apisix_document(path, role):
 
 
 def update_apisix(row, role):
+    if os.name != "posix":
+        return _update_apisix(row, role)
+    import fcntl
+    directory = os.open(Path(row["files"][0]["path"]).parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        _update_apisix(row, role)
+    finally:
+        os.close(directory)
+
+
+def _update_apisix(row, role):
     import yaml
     leaf, key = (Path(f["path"]) for f in row["files"])
     path = leaf.parent/"apisix.yaml"

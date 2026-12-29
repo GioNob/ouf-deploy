@@ -80,6 +80,57 @@ class Stage(IntEnum):
     APERTO = 2
 
 
+def public_routes(resources, domain, private_host, private_port):
+    """Project only selectors. The second hop retains the original Host and all authorization."""
+    result, internal = [], []
+    for item in resources:
+        if item["kind"] != "routes":
+            continue
+        body = item["body"]
+        labels = body.get("labels")
+        exposure = labels.get("ouf-exposure") if isinstance(labels, dict) else None
+        if exposure not in ("internal", "public"):
+            raise ValueError("Gateway ouf-exposure required")
+        if "hosts" in body or "host" in body and not isinstance(body["host"], str):
+            raise ValueError("Gateway host selector")
+        host = body.get("host", domain)
+        if not match("[A-Za-z0-9.-]+", host) or exposure == "public" and host.lower() != domain.lower():
+            raise ValueError("Gateway public host")
+        if type(body.get("status", 1)) is not int or body.get("status", 1) not in (0, 1):
+            raise ValueError("Gateway route status")
+        if body.get("status", 1) == 0:
+            continue
+        methods = body.get("methods")
+        paths = body.get("uris", [body.get("uri")])
+        if (("uri" in body) == ("uris" in body) or not isinstance(paths, list) or not paths
+                or not all(match(r"/[^*?#\s]+\*?|/", path) for path in paths)
+                or not isinstance(methods, list) or not methods or not all(match("[A-Z]+", m) for m in methods)):
+            raise ValueError("Gateway route selector")
+        if exposure == "internal":
+            if host.lower() == domain.lower():
+                internal.append((paths, methods))
+            continue
+        if any(k in body for k in ("filter_func", "remote_addrs")):
+            raise ValueError("Unsupported public route selector")
+        selectors = {k: body[k] for k in ("uri", "uris", "methods", "vars", "priority") if k in body}
+        if selectors.get("priority") == 0:
+            selectors.pop("priority")  # Admin read-back may supply this default on return.
+        result.append(dict(id=item["id"], host=domain, **selectors,
+                           upstream=dict(type="roundrobin", scheme="https", pass_host="pass",
+                                         nodes=[dict(host=private_host, port=private_port, weight=1)])))
+
+    def overlaps(x, y):
+        return x == y or x.endswith("*") and y.startswith(x[:-1]) or y.endswith("*") and x.startswith(y[:-1])
+
+    # A hostless internal selector would still match a forwarded public request.
+    for row in result:
+        for paths, methods in internal:
+            if set(methods).intersection(row["methods"]) and any(
+                    overlaps(x, y) for x in paths for y in row.get("uris", [row.get("uri")])):
+                raise ValueError("Gateway public and internal routes overlap")
+    return sorted(result, key=lambda row: row["id"])
+
+
 class Route(NamedTuple):
     minimum: Stage | None  # None reserves the separate Internet decision.
     host: str | None

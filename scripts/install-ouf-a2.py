@@ -304,9 +304,14 @@ def inspect(profile, *, initial=False):
         check(contract.matches(contract.NAME, cfg.get("runnerName")), "D213_RUNNER_NAME_REQUIRED")
     if "d213Gateway" in cfg:
         projection = cfg["d213Gateway"]
-        check("gateway" in cfg and set(projection) - {"catalogue"} == {"sourceSha256", "zipSha256", "path", "sha256"}
+        check("gateway" in cfg and set(projection) - {"catalogue", "ingress"} == {"sourceSha256", "zipSha256", "path", "sha256"}
               and all(re.fullmatch("[0-9a-f]{64}", projection[k]) for k in ("sourceSha256", "zipSha256", "sha256")),
               "D213_GATEWAY_BINDING")
+        if "ingress" in projection:
+            binding = projection["ingress"]
+            check(set(binding) == {"path", "port"} and type(binding["port"]) is int and 0 < binding["port"] < 65536
+                  and Path(binding["path"]) == Path(cfg["modules"]["onboarding"]["journal"]).parent/"public/apisix.yaml",
+                  "D213_INGRESS_BINDING")
         if "catalogue" in projection:
             pin = projection["catalogue"]
             check(set(pin) == {"template", "frame", "tenant", "mirror", "commit", "base", "destination", "policy", "search"}

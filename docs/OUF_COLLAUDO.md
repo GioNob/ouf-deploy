@@ -48,9 +48,9 @@ porte, banche e chiavi vengono dalla distinta e dai contratti.
 | Ruoli | Ogni capacità destinata a persone con ogni ruolo esterno, un utente senza ruoli del sito, uno di un altro ente, un account di servizio, nessun token e un token con chiave estranea | Le capacità che si esercitano solo creando dati, perché la prova positiva lascerebbe effetti. Restano al passo `percorso` del banco |
 | Token | Mancante, firma alterata, chiave estranea anche con scadenza, destinatario ed emittente diversi, destinatario diverso emesso da IAM, ruolo revocato, rinnovo dopo l'uscita, token dopo l'uscita alla scadenza | Emittente diverso con firma valida, perché servirebbe la chiave privata di IAM. Destinatario diverso quando il rifiuto è 403, perché può dipendere da attore o scope |
 | Rotte | Percorso casuale, ogni metodo non dichiarato, ogni rotta interna chiesta all'ingresso pubblico | Percorsi che non si ricostruiscono dal modello |
-| Certificati | Nessun certificato, certificato di un altro servizio, certificato di un'autorità creata sul momento, TLS precedente a 1.2, PostgreSQL senza TLS, token di un servizio con il certificato di un altro | La versione TLS minima non è dichiarata nella distinta. Un ascolto che chiede il certificato senza imporlo è segnalato |
+| Certificati | Nessun certificato, certificato di un altro servizio, certificato di un'autorità creata sul momento, TLS precedente a 1.2, PostgreSQL senza TLS, token di un servizio con il certificato di un altro | La versione TLS minima non è dichiarata nella distinta. Con `want` serve una lettura applicativa ammessa con il certificato |
 | Database | Per ogni ruolo accesso alle altre banche, privilegi e proprietari di ogni oggetto, tentativi di lettura, scrittura e creazione fuori dallo schema | I ruoli inerti, senza login e senza membri, sono contati in `copertura.grantRuoliInerti` |
-| Deposito e reti | Lettura e scrittura con la chiave di un altro modulo, chiave errata, porte in ascolto sull'host e nei contenitori | Porte interne ai contenitori senza dichiarazione. Accesso a etcd, separato solo dalla rete |
+| Deposito e reti | Lettura e scrittura con la chiave di un altro modulo, chiave errata, porte in ascolto sull'host e nei contenitori | Porte interne ai contenitori senza dichiarazione. Per etcd si prova l’isolamento della rete, senza attestare autenticazione |
 | Segreti | Impronte dei valori installati e di quelli della prova cercate in registri, righe di comando e configurazione dei contenitori | Memoria dei processi e copie di sicurezza |
 
 I token non validi usano una chiave generata sul momento e cancellata subito.
@@ -66,6 +66,51 @@ La ricerca dei segreti confronta solo lunghezze e impronte. La ricevuta riporta
 il nome del file di origine e il punto in cui il valore compare, mai il valore.
 Il percorso casuale chiesto al Gateway deve comparire nei registri, altrimenti
 la ricerca non è dimostrata.
+
+### Come leggere i risultati dell’ingresso
+
+La composizione richiede `ouf-exposure` su ogni rotta, anche disabilitata.
+Per l’ingresso seleziona le rotte `public` attive. Fissa l’host pubblico anche
+quando il Gateway accetta più host sulla stessa rotta. Conserva metodi,
+percorsi, condizioni e priorità. I plugin di autorizzazione restano sul Gateway.
+
+Con A5 l’ingresso parte chiuso. A2 aggiorna il file standalone durante la
+pubblicazione governata. Prima mantiene solo i selettori comuni alle due
+versioni. Dopo la rilettura del Gateway pubblica la selezione di destinazione.
+Il ritorno usa il verso opposto. Il rinnovo TLS usa lo stesso blocco sulla
+directory. Il processo segue il file montato anche dopo una sostituzione atomica.
+Una nuova rotta richiede il consueto aggiornamento del catalogo approvato,
+della distinta e della pubblicazione A2. Non serve ricreare l’ingresso.
+Restano valide le decisioni separate sull’apertura degli open data.
+
+Il banco carica la selezione del proprio catalogo standalone con lo stesso
+proiettore. `leggi` distingue il filtro pubblico dall’inventario completo del
+Gateway. `prova` misura gli effetti HTTP dopo la propagazione della modifica.
+I client interni che usavano l’origine pubblica per le chiamate di servizio
+usano un ascolto TLS del Gateway privato riservato ai moduli e a Control.
+Il secondo tratto usa il certificato del Gateway e conserva i controlli applicativi.
+
+### Limiti delle prove locali
+
+- Con `client-auth=want`, una readiness accessibile non dimostra l’accesso
+  ai dati. Il collaudo ripete una GET protetta sul modulo con lo stesso token.
+  Per la conformità richiede un successo con certificato prima e dopo un 401
+  o 403 senza certificato. Un successo senza certificato è difforme.
+  Senza una lettura ammessa l’esito resta non verificabile.
+- Per etcd il collaudo confronta rete interna, identità dei due membri attivi,
+  reti di ciascuno e assenza di porte pubblicate. La prova riguarda l’istante
+  della lettura. Il banco standalone non usa etcd.
+- Per PostgreSQL si confrontano impronta e validità del file `pg_hba.conf`
+  con le coppie della generazione. La verifica delle ACL comprende anche
+  le banche create dopo l’installazione. Una banca creata fuori dal bootstrap
+  può ricevere grant predefiniti e restare esclusa dalle regole di rete.
+- Le variabili riservate previste sono contate in
+  `copertura.variabiliRiservatePreviste` solo per una corrispondenza esatta
+  di servizio, nome e valore. L’amministratore del runtime può leggerle.
+  Il bootstrap IAM e i riferimenti APISIX usano variabili, come i contratti
+  datasource Flyway e URL MCP. I consumatori che accettano file utilizzano
+  i mount dedicati. Copie inattese in altre variabili, argomenti, etichette
+  o registri restano difformi.
 
 ### Utenti temporanei
 

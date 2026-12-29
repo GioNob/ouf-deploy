@@ -406,7 +406,7 @@ def diagnostics(lines):
              ("Esaminare le aggiunte IAM", "iam-voto"), ("Verificare il piano A2", "a2"),
              ("Attesa preparazione", "clock"), ("Verificare HUMAN", "custode"),
              ("Custode laboratorio,", "a2"), ("Prossimo passo", "a2"))
-    result = dict(phase="", reason="fase", log=[], containers={})
+    result = dict(phase="", reason="fase", log=[], containers={}, stopped={})
     for line in lines:
         if re.fullmatch("Fase [a-z]+", line):
             result["phase"] = line.split()[1]
@@ -421,6 +421,15 @@ def diagnostics(lines):
                 break
     result["log"] = result["log"][-12:]
     return result
+
+
+def stopped(name):
+    """Why a synthetic service left. Long tokens never leave the guest."""
+    p = sp.run(["docker","logs","--tail","200",name], stdout=sp.PIPE, stderr=sp.STDOUT, timeout=20)
+    lines = [x for x in p.stdout.decode("ascii", "replace").splitlines()
+             if re.search(r"ERROR|FATAL|Exception|Caused by|Error:|denied|corrupt", x)]
+    return [run("docker","inspect","-f","{{.State.ExitCode}}",name).strip(),
+            *(re.sub(r"[^ -~]", "?", re.sub(r"[A-Za-z0-9+/=_-]{32,}", "***", x))[:240] for x in lines[:2]+lines[2:][-4:])]
 
 
 def diagnose(root):
@@ -441,6 +450,8 @@ def diagnose(root):
                 name, status = row.split()
                 if name in roles:
                     data["containers"][roles[name]] = status
+                    if status == "exited":
+                        data["stopped"][roles[name]] = stopped(name)
         except (OSError, sp.SubprocessError):
             pass
     if (root/"journal/servizi.json").exists() and "avvio" in read(root/"journal/servizi.json")["done"]:

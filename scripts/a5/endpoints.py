@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from scripts.a5.machine import require, seed
 from tools.cert_autorenew import runtime
-from tools.module_release.contract import digest
+from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
 from tools.site_profile import access, foundation as base
 
@@ -104,6 +104,9 @@ class Services:
                     and (not running or peer["IPAddress"] == address), "Indirizzo o alias cambiato per "+role)
             return running
         if not inspect():
+            code = self.docker("inspect","--type","container","-f","{{.State.Status}} {{.State.ExitCode}}",cid)
+            if matches("exited [1-9][0-9]*", code):
+                print("Servizio",role,"spento con codice",code.split()[1]+". Lo riaccendo. Motivo in: docker logs",name,flush=True)
             self.docker("start",cid)
             if not inspect():
                 raise TimeoutError
@@ -138,7 +141,7 @@ class Services:
                     "--group-add",str(uid), *base.mount(folder,"/lab"),
                     "--mount",f"type=bind,src={self.data('iam',uid)},dst=/opt/keycloak/data",
                     *base.mount(realm,"/opt/keycloak/data/import/"+self.s["realm"]+"-realm.json"),
-                    self.images["keycloak"],"start","--import-realm","--hostname",f"https://{hostname}:{port}",
+                    self.images["keycloak"],"start","--import-realm","--cache=local","--hostname",f"https://{hostname}:{port}",
                     "--https-port="+str(port),"--https-certificate-file=/lab/iam.pem",
                     "--https-certificate-key-file=/lab/iam.key","--http-enabled=false"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
@@ -189,13 +192,21 @@ class Services:
             rows = []  # AVVIO and opening belong exclusively to A2.
         else:
             args += [*base.mount(self.root/"gateway","/upstream"),"--env","APISIX_STAND_ALONE=true"]
-            rows = base.ingress_rows(self.s)
+            rows = base.ingress_rows(self.s, load(host.draft/"gateway.json")["resources"])
             config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"])
-        config["apisix"]["node_listen"] = []
         base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)
-        base.put(folder/"apisix.yaml",(yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(),uid)
+        path = folder/"apisix.yaml"
+        if not private and expected:
+            # A2 may already have published AVVIO or APERTO when A5 resumes.
+            _, installed, listener = runtime.apisix_document(path, role)
+            require(listener == cert and set(installed) == {"routes", "ssls"}
+                    and installed["routes"] == [r for r in rows if r in installed["routes"]],
+                    "Filtro pubblico estraneo alla generazione")
+        else:
+            # The first publication belongs to A2. Start closed, including on an interrupted create.
+            base.put(path, (yaml.safe_dump(dict(routes=[], ssls=[cert]))+"#END\n").encode(), uid)
         args += ["--entrypoint","/bin/sh",image,"-ec",
-                 base.APISIX_START]
+                 base.APISIX_START if private else base.PUBLIC_START]
         cid = self.start(role,args,image,expected)
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
         if private:

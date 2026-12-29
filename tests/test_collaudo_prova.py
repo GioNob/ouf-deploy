@@ -44,6 +44,7 @@ def route(key, uri, methods, capability=None, scope=None, host=None, **labels):
     if scope:
         plugins["openid-connect"] = dict(required_scopes=[scope])
         plugins["serverless-post-function"] = dict(functions=[HUMAN_CODE])
+    labels.setdefault("ouf-exposure", "public")
     if capability:
         labels["ouf-capability"] = capability
     return dict(kind="routes", id=key, body=dict(uri=uri, methods=methods, plugins=plugins, labels=labels,
@@ -486,7 +487,7 @@ class Data(unittest.TestCase):
                 log=lambda name: [b"GET /sonda-di-prova-1234 404" if name == "public" and not quiet else b"avvio",
                                   log.replace(b"@", value)],
                 commands=lambda: [b"python sonda-di-prova-1234", b"shim "+b"c"*64, command.replace(b"@", value)],
-                variables=lambda role: b"PATH=/bin "+variable.replace(b"@", value))
+                variables=lambda role: (b"PATH=/bin "+variable.replace(b"@", value), 0))
             report = Report("prova")
             # Windows reports every file as readable by others.
             (root/"clients/human").chmod(0o600)
@@ -504,7 +505,7 @@ class Data(unittest.TestCase):
                          ["registro iam clients/human", "registro public clients/human"])
         self.assertEqual(self.secrets(command=b"run --key=@")[0], ["righe di comando clients/human"])
         self.assertEqual(self.secrets(variable=b"KEYx@")[0],
-                         ["variabili di iam clients/human", "variabili di public clients/human"])
+                         ["variabili inattese di iam clients/human", "variabili inattese di public clients/human"])
         # A log that does not even show our own request cannot be declared clean.
         self.assertEqual(self.secrets(quiet=True), ([], ["registro iam", "registro public", always]))
 

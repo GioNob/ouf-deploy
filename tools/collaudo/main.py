@@ -34,8 +34,9 @@ def prove(src, report, patience):
         nonlocal marker
         with report.reading(2, "ingresso pubblico"):
             marker = prove_network.routes(src, report, patience)
-        for area, name, check in ((3, "certificati dei servizi", prove_network.certificates),
-                                  (6, "porte in ascolto", prove_network.ports),
+        with report.reading(3, "certificati dei servizi"):
+            prove_network.certificates(src, report, patience, access if done else None)
+        for area, name, check in ((6, "porte in ascolto", prove_network.ports),
                                   (4, "privilegi dei ruoli", prove_data.databases),
                                   (6, "spazi del deposito", prove_data.deposit)):
             with report.reading(area, name):

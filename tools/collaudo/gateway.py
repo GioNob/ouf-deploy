@@ -16,6 +16,7 @@ class Route:
         labels = body.get("labels", {})
         plugins = body.get("plugins", {})
         identity = plugins.get("openid-connect")
+        self.nodes = body.get("upstream", {}).get("nodes", [])
         self.caller = labels.get("ouf-caller")
         self.service = self.caller not in (None, "human") or "ouf-mcp-workload" in labels
         self.capability = labels.get("ouf-capability")
@@ -24,7 +25,9 @@ class Route:
         access = site["access"]
         self.private = self.host in (access["privateHost"], access["exchangeHost"])
         exposure = labels.get("ouf-exposure")
-        self.internal = self.private or exposure == "internal" or self.service and exposure != "public"
+        if exposure not in ("internal", "public") or self.private and exposure == "public":
+            raise ValueError("Gateway exposure")
+        self.internal = exposure == "internal"
         code = "\n".join(f for p in plugins.values() if isinstance(p, dict) for f in p.get("functions", []))
         self.human = bool(identity and not self.internal and HUMAN.search(code))
         self.pattern = next((v[2] for v in body.get("vars", []) if v[:2] == ["uri", "~~"]), None)

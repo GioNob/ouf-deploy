@@ -166,6 +166,12 @@ def source_projection(family, obj, data):
 def inline(family, name, value):
     if not value:
         return False
+    if family == "container" and "/Env/" in name:
+        key = name.split("/Env/", 1)[1].split("/", 1)[0]
+        if (key in {"OUF_ADMIN", "SPRING_APPLICATION_JSON", "MCP_DATABASE_URL"}
+                or isinstance(value, str) and "trustStorePassword=" in value
+                or SENSITIVE.search(key) and not key.endswith(("_FILE", "_PATH", "_DIR"))):
+            return True
     if FORBIDDEN.search(name):
         return True
     if isinstance(value, str):
@@ -462,7 +468,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
         if not p.is_absolute() or ".." in p.parts or p.is_relative_to(output) or output.is_relative_to(p):
             issue(p, "Percorso non sicuro o sovrapposto alla destinazione", "Separare le radici e la destinazione")
             return
-        if any(p.is_relative_to(q) for q in denied):
+        if p.name in {"iam.env", "gateway.env", "admin.env"} or any(p.is_relative_to(q) for q in denied):
             add("file", str(p), 0, "escluso per regola", "custodia locale, rigenerare")
             return
         if any(q.is_symlink() for q in p.parents):
