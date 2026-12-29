@@ -25,7 +25,7 @@ if __name__ == "__main__":
 
 from tools.cert_autorenew import settings, table
 from tools.module_release import frame_spec
-from tools.site_profile.d213 import ACCESS_SECRETS, MODULES
+from tools.site_profile.d213 import FIRST_SECRETS as ACCESS_SECRETS, MODULES
 
 STATE = Path("/var/lib/ouf-a5.json")
 STEPS = ("pacchetti", "utenti", "docker", "reti", "autorita", "materiali")
@@ -212,7 +212,7 @@ def publish_directory(dest, build):
 
 def material_groups(kind):
     from tools.site_profile.evidence import PROFILES
-    roles = [*MODULES, *PROFILES, "authorization", "identity", "ths", "gateway", "human", "control"]
+    roles = [*MODULES, *PROFILES, "authorization", "identity", "ths", "gateway", "human", "control", "certificates"]
     if kind == "keycloak-ouf":
         roles.append("master")
     groups = dict.fromkeys(ACCESS_SECRETS, 0)

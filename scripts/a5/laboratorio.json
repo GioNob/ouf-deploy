@@ -47,6 +47,7 @@
     "chiave": ""
   },
   "windowHours": 24,
+  "nativeMode": "disabled",
   "nativeSources": {},
   "zone": "ouf.test"
 }

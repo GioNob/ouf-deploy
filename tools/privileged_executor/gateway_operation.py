@@ -8,7 +8,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, public_routes
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, public_routes, DISCOVERY_ROUTES, discovery_routes
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -131,11 +131,12 @@ def chatbot_routes(projection, values, state, uninstalled=()):
     domains = [values[key].lower() for key in (PUBLIC, INTERNAL, EXCHANGE)]
     need(len(set(domains)) == 3, "GATEWAY_DOMAIN_COLLISION")
     active = set()
+    routes = ROUTES | DISCOVERY_ROUTES
     for item in projection["resources"]:
         if item["kind"] != "routes":
             continue
         body = item["body"]
-        route = ROUTES.get(item["id"])
+        route = routes.get(item["id"])
         code = "GATEWAY_UNKNOWN_ROUTE"
         need(route and not {"service_id", "upstream_id"}.intersection(body)
              and "hosts" not in body and ("host" in body) == bool(route.host)
@@ -155,6 +156,8 @@ def chatbot_routes(projection, values, state, uninstalled=()):
             need("upstream" not in body, code)
         # Explicit status also makes read-back catch a disabled APISIX default.
         enabled = route.minimum is not None and stage >= route.minimum
+        if route.service == "ouf-source-api-adapter" and nodes[0]["host"] == "non-configurato.invalid":
+            enabled = False
         if stage == AVVIO and route.service in uninstalled:
             enabled = False
         body["status"] = int(enabled and body.get("status", 1))
@@ -210,9 +213,10 @@ def window_matches(kind, live, expected):
 
 
 def private_projection(resources):
+    routes = ROUTES | DISCOVERY_ROUTES
     for row in resources:
         if row["kind"] == "routes":
-            need(row["id"] in ROUTES and (ROUTES[row["id"]].minimum == AVVIO
+            need(row["id"] in routes and (routes[row["id"]].minimum == AVVIO
                  or row["body"].get("status") == 0), "GATEWAY_WINDOW_OPENING")
     return digest(resources)
 
@@ -884,9 +888,13 @@ class GatewayRelease:
             need(ci["zipSha256"] == pin["zipSha256"] and digest(verified) == pin["sourceSha256"],
                  "GATEWAY_D213_ARTIFACT_DRIFT")
             projected = json.loads(bound(pin).read_bytes())
+            original = verified["resources"]
+            extra = projected["resources"][len(original):]
+            if extra:
+                need(extra == discovery_routes(original, self.profile["values"]), "GATEWAY_D213_DISCOVERY")
             need(projected.get("retired") == verified.get("retired")
                  and [(r["kind"], r["id"]) for r in projected["resources"]] ==
-                     [(r["kind"], r["id"]) for r in verified["resources"]], "GATEWAY_D213_SCOPE")
+                     [(r["kind"], r["id"]) for r in original + extra], "GATEWAY_D213_SCOPE")
             stage = "APERTO" if "opening" in req else "AVVIO"
             chatbot_routes(projected, self.profile["values"], stage, uninstalled_services(self.root))
             verified = projected

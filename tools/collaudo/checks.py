@@ -52,6 +52,10 @@ def policy(src, report):
     snapshot = src.policy()
     active = snapshot["policy"]
     expect(active is not None, "policy assente, verificare la pubblicazione")
+    if "nativeMode" in site["access"].get("control", {}):
+        from . import pages
+        with report.reading(1, "continuità delle pagine"):
+            pages.inspect(src, report, plan, active)
     report.compare(1, "registro capacità", sorted(map(digest, snapshot["registered"])) ==
                    sorted(map(digest, plan["registrations"])),
                    "capacità mancante o in più, riconciliare il registro con i contratti")
@@ -101,6 +105,19 @@ def routes(src, report):
     rows = src.routes(bundle)
     wanted = [(r["id"], r["body"]) for r in bundle["resources"] if r["kind"] == "routes"]
     live = dict(rows)
+    control = src.site.get("access", {}).get("control", {})
+    if "nativeMode" in control:
+        mode = control["nativeMode"]
+        sources = control.get("sources")
+        try:
+            access.native_registry(mode, sources)
+        except (ValueError, TypeError):
+            raise Drift("modalità e registro delle sorgenti native discordanti") from None
+        for key in access.NATIVE:
+            state = "accesa" if sources else "spenta"
+            report.compare(2, key+" dichiarata "+state,
+                           all(key in inventory and inventory[key].get("status", 1) == int(bool(sources))
+                               for inventory in (dict(wanted), live)), "rotta incoerente con la modalità nativa")
     expect(wanted and len(dict(wanted)) == len(wanted) and len(live) == len(rows),
            "inventario vuoto o duplicato, controllare la pubblicazione Gateway")
     report.coverage.update(rotte=len(wanted), rotteLette=len(rows),

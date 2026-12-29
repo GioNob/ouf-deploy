@@ -68,7 +68,7 @@ def roles(plan, cap, detail=False, labelled=False, *, public=False):
         return set()
     result = set()
     for grant in bundle["grants"] + plan["proposals"][0]["members"]:
-        limits = grant.get("constraints", {})
+        limits = grant.get("constraints") or {}
         role = limits.get("externalRoleRef")
         if (grant["capabilityId"] == cap and grant["tenantId"] == plan["tenant"]
                 and role in plan["roles"].values() and limits.get("effect") == "ALLOW"
@@ -102,6 +102,13 @@ def token(site, staging, plan, role, member, scope, mount):
 
 
 def check(site, staging, mcp, artifact, handlers, profiles, extra):
+    from . import surfaces
+    result, plan, routes, service = check_tools(site, staging, mcp, artifact, handlers, profiles, extra)
+    surfaces.check(site, staging, plan, routes, handlers, service, result)
+    _write(staging/"strumenti.json", result)
+
+
+def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
     a = site["access"]
     plan = load(staging/"authorization.json")
     authorization.validity(plan)
@@ -308,4 +315,29 @@ def check(site, staging, mcp, artifact, handlers, profiles, extra):
     service_grant("onboarding", access.IDENTITY, "identity-preflight")
     require(identity["labels"]["ouf-source-onboarding-workload"] == clients["onboarding"]
             and identity["plugins"]["openid-connect"]["required_scopes"] == [access.IDENTITY], "Autorizzazione identità UDP")
-    _write(staging/"strumenti.json", result)
+    if "source.file.upload" in result:
+        require("registerPickerHandoffStatusTool(server," in kernel and '"source.file.upload.status"' in kernel
+                and "source.file.upload.status" not in result, "source.file.upload.status")
+        upload = result["source.file.upload"]
+        status = dict(upload, links=[r for r in upload["links"] if r["endpoint"].endswith("/handoff")])
+        require(len(status["links"]) == 1, "source.file.upload.status — handoff")
+        result["source.file.upload.status"] = status
+    if "source.onboarding.read" in result:
+        from .human import RUN_LINK, SEM_LINK
+        for cap, page in ((RUN_LINK, "ingestion-run-recovery"), (SEM_LINK, "semantic")):
+            item = caps.get(cap, {})
+            require(item.get("owner") == "onboarding" and item["requiredAuthorizationCapability"] == cap
+                    and item["gatewayBindingRef"] == "capability://"+cap and plan["roles"]["titolare"] in roles(plan, cap),
+                    page+" — emissione del collegamento")
+            links = execute(cap, "onboarding", item["gatewayBindingRef"], roles(plan, cap))
+            result["source.onboarding.read" if cap == RUN_LINK else "semantic.proposal.read"]["links"].extend(links)
+        require("mcp.attempt.recover" in plan["scopes"]["mcp"]
+                and routes["mcp-generic-recovery"]["plugins"]["openid-connect"]["required_scopes"] == ["mcp.attempt.recover"]
+                and routes["mcp-generic-recovery"].get("status", 1) == 1
+                and env["MCP_GATEWAY_RECOVERY_ENDPOINT"] == access.origins(site)["services"]+"/internal/capabilities/v1/recovery"
+                and "worker.RunOnce(" in main and "maintenance-worker" in main, "Manutenzione MCP")
+        token(site, staging, plan, "certificates", "settings", access.READ, site["root"]+"/certificate-tokens")
+        service_grant("certificates", access.READ)
+        require(("onboarding", "GET", "/internal/certificate-settings/v1") in handlers,
+                "certificate-settings — lettore dei tempi")
+    return result, plan, routes, service

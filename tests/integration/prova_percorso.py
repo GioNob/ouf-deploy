@@ -184,7 +184,7 @@ class Pilot:
         path = root/"live/authorization.json"
         require(ontopia.file_hash(path) == self.batch["access"]["files"]["authorization.json"], "Piano")
         plan = load(path)
-        caps = set(authorization.ROLES["titolare"][-1].split())
+        caps = set(authorization.role_specs(plan["roles"])["titolare"][-1].split()) - authorization.human.THS_ONLY
         self.scopes = sorted({"mcp.connect","ouf.semantic.read"} | {
             c["requiredScope"] for c in plan["bundle"]["capabilities"] if c["capabilityId"] in caps})
         require(set(self.scopes) <= set(plan["scopes"]["human"]), "Scope CSV")

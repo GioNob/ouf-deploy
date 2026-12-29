@@ -32,7 +32,7 @@ def bundle(site, folder, checkout):
         out = Path(work)
         args = [sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", str(out),
                 "--workflow-path", ".github/workflows/"+ci["workflow"], "--run-id", str(ci["runId"]),
-                "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+                "--certificate-settings", "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
                 "--include-row-model", "--include-row-model-v2", "--include-row-model-exchange", "--lot-bulk",
                 "--csv-local-key", "--csv-reader-proofs", "--codelist-v2", "--codelist-v3", "--codelist-doubts",
                 "--column-meaning", "--csv-meaning-review", "--publishedData", "--open-data",

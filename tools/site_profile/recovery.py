@@ -148,6 +148,26 @@ def compile_profile(batch, state, binary, docker_factory=Docker):
     return result
 
 
+def maintenance_units(cid):
+    """Run inside the verified MCP generation, inheriting its workload, mounts and cgroup."""
+    import re
+    require(isinstance(cid, str) and re.fullmatch("[0-9a-f]{64}", cid), "Identità MCP non valida")
+    return {
+        "ouf-mcp-maintenance.service": (
+            "[Unit]\nDescription=Riconcilia gli esiti incerti di MCP\n"
+            "After=docker.service ouf-platform-start.service\n"
+            "[Service]\nType=oneshot\nTimeoutStartSec=45s\nMemoryMax=128M\nTasksMax=64\n"
+            "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nUMask=0077\n"
+            "StandardOutput=null\nStandardError=null\n"
+            f"ExecStartPre=/usr/bin/sha256sum --check --status {DEST}/boot.sha256\n"
+            "ExecStart=/usr/bin/docker exec --user 10005:10005 --env MCP_MAINTENANCE_BATCH=50 "
+            f"--env MCP_MAX_UNKNOWN_HOLD=24h {cid} /usr/local/bin/ouf-mcp maintenance-worker --once\n"),
+        "ouf-mcp-maintenance.timer": (
+            "[Unit]\nAfter=ouf-platform-start.service\n[Timer]\nOnActiveSec=10s\n"
+            "OnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"),
+    }
+
+
 def launchers(meta):
     py = meta["python"]
     command = (f"{py} -I -B {DEST}/platform.pyz MODE --profile {DEST}/profile.json "
@@ -155,9 +175,14 @@ def launchers(meta):
                f"--incidents {meta['incidents']}")
     verify = f"{meta['checksum']} --check --status {DEST}/boot.sha256"
     files = {}
+    if "maintenance" in meta:
+        files.update({UNITS/name: data.encode("ascii") for name, data in maintenance_units(meta["maintenance"]).items()})
     for name, mode in (("ouf-accendi", "start"), ("ouf-spegni", "stop"), ("ouf-stato", "status")):
         script = "#!/bin/sh\nset -eu\n" + verify + "\n"
         if mode == "status":
+            if "maintenance" in meta:
+                script += ("systemctl show ouf-mcp-maintenance.timer -p ActiveState -p LastTriggerUSec\n"
+                           "systemctl show ouf-mcp-maintenance.service -p Result -p ExecMainStatus\n")
             script += 'test "$#" = 0\n'
             if "renewals" in meta:
                 script += ("rc=0\n" + shlex.join([py, "-I", "-B", *meta["renewals"]]) +
@@ -183,6 +208,8 @@ def activate(args, commit):
     meta = window.load(DEST / "installation.json")
     if hasattr(args, "renewals"):
         meta["renewals"] = args.renewals
+    if hasattr(args, "maintenance"):
+        meta["maintenance"] = args.maintenance
     files = launchers(meta)
     for path, data in files.items():
         profile.custody(path.parent, stat.S_ISDIR)
@@ -213,6 +240,16 @@ def activate(args, commit):
     profile.require(started["status"] == "SUCCEEDED", "START_RECEIPT_REQUIRED")
     args.mode, args.receipt = "enable", started["receipt"]
     install.administer(args, DEST, commit)
+    if "maintenance" in meta:
+        timer = "ouf-mcp-maintenance.timer"
+        # A loaded timer has not necessarily run. Require a completed cycle on this generation.
+        try:
+            install.systemctl(system, "start", "ouf-mcp-maintenance.service")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise TimeoutError("MCP_MAINTENANCE_PENDING") from exc
+        install.systemctl(system, "enable", "--now", timer)
+        profile.require(install.systemctl(system, "is-enabled", timer) == "enabled"
+                        and install.systemctl(system, "is-active", timer) == "active", "MCP_MAINTENANCE_NOT_ENABLED")
     install.systemctl(system, "enable", "--now", "ouf-guardian.timer")
     profile.require(install.systemctl(system, "is-enabled", "ouf-guardian.timer") == "enabled"
                     and install.systemctl(system, "is-active", "ouf-guardian.timer") == "active",
@@ -284,5 +321,7 @@ def finish(folder):
         reader = STATE / "renewal_state.py"
         install.publish(reader, Path(__file__).with_name(reader.name).read_bytes(), 0o600)
         args.renewals = [str(reader), str(folder.resolve()), install.filehash(folder/"d213.json")]
+        generation = cfg["generation"]
+        args.maintenance = generation["active"][generation["roles"]["mcp"]]
         activate(args, commit)
 

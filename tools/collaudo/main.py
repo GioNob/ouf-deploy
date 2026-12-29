@@ -48,6 +48,10 @@ def prove(src, report, patience):
         with access.open():
             with report.reading(1, "matrice dei permessi"):
                 access.matrix()
+            if "nativeMode" in src.site["access"].get("control", {}):
+                from . import pages
+                with report.reading(1, "sessioni delle pagine"):
+                    pages.probe(access)
             with report.reading(5, "token"):
                 access.tokens()
             with report.reading(3, "legame token e certificato"):
@@ -91,6 +95,10 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None):
                 (7, "protezioni contenitori", checks.containers)):
             with report.reading(area, name):
                 check(src, report)
+        if "nativeMode" in src.site.get("access", {}).get("control", {}) and not bench:
+            from . import pages
+            with report.reading(5, "manutenzione MCP"):
+                pages.maintenance(report)
         if mode == "prova":
             with report.reading(1, "metadati pubblici"):
                 src.discovery()

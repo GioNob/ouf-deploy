@@ -1,0 +1,225 @@
+"""Cross the public selectors, MVC mappings, feature flags and proposed HUMAN roles."""
+import re
+
+from tools.privileged_executor.gateway_policy import ROUTES, DISCOVERY_ROUTES
+from tools.row_model_profiles import require
+from . import access, human as h
+from .generate import _write
+
+
+# A new tool must have its possible handoffs reviewed, including a deliberate empty list.
+PRACTICE = ("onboarding", "published-data", "ingestion-run-recovery", "resolution")
+ANALYSIS = ("managed-files/recovery", "onboarding", "semantic", "codelist-doubts")
+TOOLS = {
+    **dict.fromkeys("""
+        urban.object.related_search urban.object.search ouf.system.status ouf.ingestion.status ouf.ingestion.history
+        ouf.operations.incidents ouf.operations.explain ouf.operations.summary ouf.ingestion.acquisition.read
+        urban.acquisition.read semantic.search semantic.get semantic.discovery.request semantic.discovery.status
+        semantic.discovery.candidates semantic.discovery.assess semantic.discovery.adopt semantic.propose
+        source.file.preview
+    """.split(), ()),
+    **dict.fromkeys("authorization.permissions.read authorization.permissions.propose authorization.proposal.read".split(),
+                    ("authorization",)),
+    **dict.fromkeys("semantic.review.prepare semantic.approval.request semantic.proposal.read".split(), ("semantic",)),
+    **dict.fromkeys("source.analysis.plan source.analysis.read source.analysis.step source.analysis.decide".split(), ANALYSIS),
+    **dict.fromkeys("source.onboarding.create source.onboarding.read source.onboarding.review.prepare "
+                    "source.onboarding.revision.prepare source.onboarding.revision.read".split(), PRACTICE),
+    "source.file.upload": ("managed-files",),
+    "source.file.upload.status": ("managed-files",),
+    "source.file.profile": ("managed-files/recovery",),
+    "source.values.doubts.read": ("codelist-doubts",),
+}
+
+# Relative to the page. A wildcard route alone does not establish a working controller.
+ACTIONS = {
+    "managed-files": ("session", "upload rejection"),
+    "managed-files/expiry": ("expiry.js expiry.css api/term api/preview", "api/term"),
+    "managed-files/recovery": ("recovery.js recovery.css api/x/y api/x/y/ownership",
+                               "api/x/y/resume api/x/y/budget api/x/y/cancel api/x/y/ownership"),
+    "ingestion-run-recovery": ("recovery.js recovery.css api/x/y", "api/x/y/resume api/x/y/abort"),
+    "resolution": ("review.js review.css api/package", "api/package/confirm"),
+    "authorization": ("permissions.js permissions.css session.js api/proposals/x api/permissions",
+                      "api/proposals/x/confirm api/proposals/x/reject api/revocations"),
+    "onboarding": ("review.js review.css api/x api/x/values api/x/rows api/x/rows/list "
+                   "api/practices/x/rows api/practices/x/rows/list row-model/x/lots/y source-api/row-model/x/y",
+                   "api/x/confirm api/x/reject api/x/changes api/x/activate api/x/resume api/x/budget "
+                   "api/x/rows api/practices/x/rows api/x/access api/x/continue-visible api/x/meanings source-api/row-model/x/y"),
+    "semantic": ("review.js review.css api/x", "api/x/decision api/x/publish"),
+    "published-data": ("review.js review.css api/rows api/publications api/visibility api/open-data",
+                       "api/visibility api/visibility/decide api/visibility/confirm api/visibility/seen api/withdraw "
+                       "api/open-data/prepare api/open-data/preview api/open-data/decide api/open-data/stop"),
+    "codelist-doubts": ("review.js review.css api/page", "api/approve"),
+    "onboarding/certificate-settings": ("settings.js settings.css api/settings", "api/preview api/settings"),
+}
+SCOPES = {
+    "trusted-human-managed-file-preview-get": ["ouf.managed-source.preview"],
+    "trusted-human-managed-file-actions-post": [h.PROFILE],
+    "trusted-human-managed-file-upload": [h.UPLOAD],
+    "trusted-human-onboarding-approvals-get": [h.WRITE],
+    "trusted-human-onboarding-approvals-post": [h.WRITE],
+    "ths-published-data-read": ["urban.object.search"],
+    "ths-open-data-preview": ["urban.object.search"],
+    "semantic-human-card": ["ouf.semantic.review"],
+    "semantic-human-decision": ["ouf.semantic.approve", h.REJECT],
+    "semantic-human-publish": ["ouf.semantic.publish"],
+    "ths-codelist-doubts-read": ["codelist.doubt.read"],
+    "ths-codelist-doubts-approve": ["codelist.doubt.read", "codelist.doubt.decide"],
+    "ths-resolution-package-read": ["resolution.issue.read"],
+    "ths-resolution-package-confirm": ["resolution.match.approve"],
+    **{h.RUN+k: ["ingestion.run."+k] for k in ("read", "abort", "resume")},
+    h.QUARANTINE+"read": ["ingestion.quarantine.read"],
+    h.QUARANTINE+"retry": ["ouf.ingestion.quarantine.retry"],
+    h.JOB+"review": [h.MATERIALIZE], h.JOB+"retry": [h.MATERIALIZE],
+    "semantic-discovery-operations-read": [h.DISCOVERY+"read"],
+    "semantic-discovery-operations-resume": [h.DISCOVERY+"resume"],
+    "row-model-catalog-changed-retry": ["ouf.semantic.row-model.retry"],
+}
+
+
+def endpoint(handlers, target, verb, path):
+    def matches(pattern):
+        parts = re.split(r"(\{[^{}]+\})", pattern)
+        return re.fullmatch("".join(
+            "(?:"+(p[1:-1].partition(":")[2] or "[^/]+")+")" if p.startswith("{") else re.escape(p)
+            for p in parts), path.rstrip("/"))
+    return any(s == target and m == verb and matches(p) for s, m, p in handlers)
+
+
+def covers(body, verb, path):
+    if verb not in body["methods"]:
+        return False
+    if not any(p == path or p.endswith("*") and path.startswith(p[:-1])
+               for p in body.get("uris", [body.get("uri")])):
+        return False
+    for variable, operator, pattern in body.get("vars", []):
+        if variable == "uri" and operator == "~~" and not re.fullmatch(pattern, path):
+            return False
+    return True
+
+
+def page_routes(name, routes, handlers):
+    page = h.PAGES[name]
+    prefix = "/trusted-human/"+name+"/"
+    reads, writes = ACTIONS[name]
+    for verb, actions in (("GET", ["", *reads.split()]), ("POST", writes.split())):
+        for action in actions:
+            path = prefix+action
+            require(any(covers(routes[r], verb, path) for r in page.routes)
+                    and endpoint(handlers, "onboarding", verb, path), name+" — percorso mancante "+verb+" "+path)
+
+
+OUTSIDE = {"table-review": "Revisione tabellare estesa senza mediazione degli owner",
+           "source-api": "Acquisizioni da gestionali e variazioni di schema",
+           "csv-version": "Sostituzione di un elenco pubblicato"}
+
+
+def disabled(site, routes, props):
+    ctrl = site["access"]["control"]
+    sources = access.native_registry(ctrl["nativeMode"], ctrl["sources"])
+    off = dict(OUTSIDE)
+    for rid in access.NATIVE:
+        require(routes[rid].get("status", 1) == int(bool(sources)), "Stato sorgente nativa "+rid)
+        if not sources:
+            off[rid] = "Sito senza sorgenti native"
+    require(not any("table-review" in path or "/csv-version/" in path for b in routes.values()
+                    for path in b.get("uris", [b.get("uri", "")]) if b.get("status", 1))
+            and not any(covers(routes[h.REVIEW], "GET", "/trusted-human/onboarding/source-api/"+suffix)
+                        for suffix in ("credential", "notices", "time-zero/x", "review/x"))
+            and props["onboarding"].get("ouf.onboarding.source-api.conversation-enabled", "false") == "false"
+            and not any(k.startswith(("ouf.workflow.table-review.", "ouf.onboarding.source-api.gateway-base-url"))
+                        for k in props["onboarding"])
+            and props["onboarding"]["ouf.onboarding.row-model.csv-version-enabled"] == "false"
+            and props["ingestion"]["ouf.ingestion.mapping-bundle.csv-version-enabled"] == "false"
+            and props["udp"]["ouf.udp.csv-version.enabled"] == "false", "Funzione fuori dal primo sito attiva")
+    return off
+
+
+def tool_pages(result):
+    require(result.keys() == TOOLS.keys() | {"ouf.wait"}, "Strumenti senza censimento delle pagine: "+
+            ", ".join(sorted(set(result) ^ (TOOLS.keys() | {"ouf.wait"}))))
+    for tool, pages in TOOLS.items():
+        result[tool]["pages"] = list(pages)
+    wait = result["ouf.wait"]
+    wait["pages"] = sorted({p for tool in wait["boundRead"] for p in result[tool]["pages"]})
+
+
+def check(site, staging, plan, routes, handlers, service, result):
+    tool_pages(result)
+    require(not any(g["capabilityId"].startswith("ouf.source.analysis.table-review.")
+                    for g in plan["bundle"]["grants"]+plan["proposals"][0]["members"]),
+            "table-review — permesso attivo fuori perimetro")
+    props = {k:dict(l.split("=", 1) for l in (staging/(k+".properties")).read_text("ascii").splitlines())
+             for k in ("onboarding", "semantic", "udp", "ingestion")}
+    urls = access.origins(site)
+    onb = props["onboarding"]
+    client = "spring.security.oauth2.client.registration.ouf-ths."
+    require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
+            and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")
+    expected = {"ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
+                "ouf.managed-file-picker.gateway-upload-url":urls["public"]+"/api/managed-sources/v1/files",
+                "ouf.semantic.discovery-recovery.operator-role":plan["roles"]["operatore"],
+                "ouf.semantic.discovery-recovery.operations-tenant":plan["tenant"]}
+    specs = ROUTES | DISCOVERY_ROUTES
+    values = access.executor_values(site)
+    cards = {}
+    for name, page in h.MATRIX.items():
+        try:
+            cards[name] = h.rights(name, plan)
+            require(onb.get("ouf.iam.enabled") == "true", "IAM Onboarding spento")
+            if name in h.PAGES:
+                cards[name]["path"] = "/trusted-human/"+name+"/"
+            for flag in page.flags:
+                role, key = flag.split(":")
+                require(props[role].get(key) == expected.get(key, "true"), "servizio spento "+key)
+            for rid in (*page.routes, *page.owners, "authorization-ths-login"):
+                body, spec = routes[rid], specs[rid]
+                target = access.SERVICES[spec.service]
+                service(target)
+                upstream = body["upstream"]
+                node, = upstream["nodes"]
+                module = site["modules"][target]
+                require(body.get("status", 1) == 1 and body["methods"] == spec.methods.split()
+                        and body.get("uris", [body.get("uri")]) == list(spec.paths)
+                        and body.get("host") == values.get(spec.host) and upstream.get("scheme") == "https"
+                        and node["host"] == module["container"] and node["port"] == module["port"], "rotta "+rid)
+                if rid not in page.owners:
+                    require(body["labels"]["ouf-exposure"] == "public", "pagina non pubblica "+rid)
+                else:
+                    scopes = body["plugins"].get("openid-connect", {}).get("required_scopes", [])
+                    require(scopes and set(scopes) <= set(plan["scopes"]["ths"])
+                            and set(scopes) == set(SCOPES[rid]), "scope "+rid)
+                    if name in h.INTERNAL:
+                        require(body["labels"]["ouf-exposure"] == "internal", "esposizione "+rid)
+                    path = body["plugins"].get("proxy-rewrite", {}).get("uri", spec.paths[0])
+                    suffix = {"resume": "x/resume", "abort": "x/abort", "retry": "x/retry",
+                              "decision": "x/decision", "publish": "x/publish"}.get(rid.split("-")[-1], "x")
+                    if rid.endswith("operations-resume"):
+                        suffix = "x:resume"
+                    if rid.startswith("trusted-human-managed-file-") and path.endswith("*"):
+                        suffix = "x/profile-jobs/y/recovery"+("/resume" if spec.methods == "POST" else "")
+                    if rid.startswith("trusted-human-onboarding-approvals"):
+                        suffix = "x/review"+("/confirm" if spec.methods == "POST" else "")
+                    paths = [path.replace("*", suffix)]
+                    if rid == "trusted-human-managed-file-preview-get":
+                        paths.append(paths[0]+"/ownership")
+                    if rid == "trusted-human-managed-file-actions-post":
+                        paths += [paths[0].removesuffix("resume")+v for v in ("cancel", "budget", "ownership")]
+                    if rid == "trusted-human-onboarding-approvals-post":
+                        paths += [paths[0].removesuffix("confirm")+v for v in (
+                            "reject", "changes", "activate", "resume", "budget", "access")]
+                        paths.append(paths[0].removesuffix("review/confirm")+"meanings")
+                    require(all(endpoint(handlers, target, spec.methods, p) for p in paths), "endpoint "+rid)
+            if name in h.PAGES:
+                page_routes(name, routes, handlers)
+        except (ValueError, KeyError, TypeError, IndexError) as err:
+            raise ValueError("Pagina "+name+" — "+str(err)) from err
+    mandate = "ouf.authorization.analysis-mandate."
+    require(onb[mandate+"enabled"] == "true" and onb[mandate+"mode"] == "LOCAL"
+            and onb[mandate+"local.operator-role"] == plan["roles"]["operatore"]
+            and onb[mandate+"local.revoke-scope"] == "ouf.analysis.mandate.revoke" in plan["scopes"]["ths"]
+            and onb[mandate+"ths-client"] == plan["clients"]["ths"]
+            and endpoint(handlers, "onboarding", "POST", "/api/internal/v1/authorization/analysis-mandates/revoke"),
+            "Revoca mandato di analisi")
+    _write(staging/"pagine.json", dict(policyVersion=2, pages=cards, disabled=disabled(site, routes, props),
+                                      mandate=dict(role=plan["roles"]["operatore"], scope=onb[mandate+"local.revoke-scope"],
+                                                   route="M8", resource="Mandato di analisi dell’ente")))

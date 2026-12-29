@@ -79,6 +79,8 @@ def properties(site, ctx, role):
     if role != "onboarding":
         root["ouf.authorization.registry-token-file"] = tokens + "policy"
     if role == "semantic":
+        if "nativeMode" in a["control"]:
+            root["ouf.semantic.discovery-recovery"] = dict(operator_role=a["operatorRole"], operations_tenant=tenant)
         # Additional local catalogue properties are bound after JAR verification.
         return flatten(root)
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)

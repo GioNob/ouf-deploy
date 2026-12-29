@@ -58,6 +58,13 @@ def native_sources(sources):
     return sources
 
 
+def native_registry(mode, sources):
+    native_sources(sources)
+    require(mode == ("configured" if sources else "disabled"),
+            "nativeMode richiede configured con sorgenti oppure disabled con registro vuoto")
+    return sources
+
+
 def gateway_values(site, urls, data):
     a = site["access"]
     c = a["clients"]
@@ -82,7 +89,7 @@ def gateway_values(site, urls, data):
         values["services.bindings." + service] = row["container"]
         values["services.ports." + service] = row["port"]
     if "sources" in a["control"]:
-        sources = native_sources(a["control"]["sources"])
+        sources = native_registry(a["control"].get("nativeMode"), a["control"]["sources"])
         node = sources[min(sources)] if sources else dict(host="non-configurato.invalid", port=8443)
         values["services.bindings.ouf-source-api-adapter"] = node["host"]
         values["services.ports.ouf-source-api-adapter"] = node["port"]
@@ -181,7 +188,7 @@ def transport(site, bundle):
         require({"image", "ip", "uid", "sources"} <= ctrl.keys()
                 and "control" in site["access"].get("pins", {}) and "control" in site["access"].get("clients", {}),
                 "Gateway control profile")
-        sources = native_sources(ctrl["sources"])
+        sources = native_registry(ctrl.get("nativeMode"), ctrl["sources"])
         require(contract.matches(contract.IMAGE, ctrl["image"]) and ctrl["container"] == site["access"]["installationId"]+"-control"
                 and ctrl["ip"] not in [site["access"]["m8Ip"], *(m["ip"] for m in site["modules"].values())],
                 "Gateway control identity")
@@ -223,7 +230,7 @@ def transport(site, bundle):
             if sources:
                 require(dict(host=node["host"], port=node["port"]) == sources[min(sources)], "Native destination")
             else:
-                require(site["domain"].endswith(".test") and (node["host"], node["port"]) ==
+                require((node["host"], node["port"]) ==
                         ("non-configurato.invalid", 8443), "Native bindings required")
                 body["status"] = 0
             continue
@@ -250,12 +257,31 @@ def transport(site, bundle):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
     if "certificateSettings" in site["access"]:
+        if managed:
+            page, = [r["body"] for r in projected["resources"] if r["id"] == "trusted-human-onboarding-review"]
+            selector = page.get("vars", [])
+            lua = "\n".join(page["plugins"].get("serverless-pre-function", {}).get("functions", []))
+            prefix = "onboarding/certificate-settings/"
+            require(len(selector) == 1 and selector[0][:2] == ["uri", "~~"]
+                    and all(re.fullmatch(selector[0][2], "/trusted-human/"+prefix+suffix)
+                            and (prefix+suffix).replace("-", "%-").replace(".", "%.")+"$" in lua
+                            for suffix in ("", "settings.js", "settings.css", "api/settings", "api/preview")),
+                    "Gateway senza certificate-settings, rigenerare il bundle")
         require(any(r["kind"] == "routes" and body.get("uri") == "/trusted-human/onboarding/*"
                     and body.get("host", site["domain"]) == site["domain"] and body.get("status", 1) == 1
                     and set(body.get("methods", [])) == {"GET", "POST"}
                     and body["upstream"]["nodes"][0]["host"] == site["modules"]["onboarding"]["container"]
                     and body["plugins"].get("serverless-pre-function") and "openid-connect" not in body["plugins"]
                     for r in projected["resources"] for body in [r["body"]]), "THS Onboarding GET/POST")
+    if managed:
+        from tools.privileged_executor.gateway_policy import discovery_routes
+        decision, = [r["body"] for r in projected["resources"] if r["id"] == "semantic-human-decision"]
+        oidc = decision["plugins"].get("openid-connect", {})
+        require(oidc.get("required_scopes") in (["ouf.semantic.approve"], ["ouf.semantic.approve", "ouf.semantic.reject"]),
+                "semantic — scope di decisione non riconosciuto")
+        # This shared route admits the designated reviewer. Semantic checks the actual choice per item.
+        oidc["required_scopes"] = ["ouf.semantic.approve", "ouf.semantic.reject"]
+        projected["resources"].extend(discovery_routes(bundle["resources"], executor_values(site)))
     return projected
 
 
@@ -386,6 +412,10 @@ def tokens(site, index, routes, exchange):
     scopes["human"].update(a["humanScopes"])
     scopes["ths"].update(set(a["humanScopes"]) - {"mcp.connect", "authorization.bootstrap"})
     scopes["ths"].update(("profile", "ouf.analysis.mandate.revoke", "codelist.doubt.read", "codelist.doubt.decide"))
+    if "nativeMode" in a["control"]:
+        from .human import THS_ONLY
+        require(not scopes["human"] & THS_ONLY, "Intervento riservato alla THS")
+        scopes["ths"].update(THS_ONLY)
     require(not scopes["human"] & {"codelist.doubt.read", "codelist.doubt.decide"}, "THS only")
     require(not any({READ, MANAGE} & values for values in scopes.values()), "Reserved certificate scopes")
     if "certificateSettings" in a:
@@ -514,7 +544,7 @@ def prepare(site, folder, staging, uids):
     control = " control " + " ".join(evidence.PROFILES) if "sources" in a["control"] else ""
     fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + control + (" certificates" if cert else ""))
     fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8"+control)
-    fields(a["control"], "container port" + (" uid ip image sources" if control else ""))
+    fields(a["control"], "container port" + (" uid ip image sources nativeMode" if control else ""))
     if control:
         uid = a["control"]["uid"]
         require(type(uid) is int and 0 < uid < 2**31 and uid not in (*uids.values(), a["m8Uid"]), "Control UID")
