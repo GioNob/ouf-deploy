@@ -150,8 +150,10 @@ def main(apisix, python, caddy, pebble):
             del args[i:i+2]
         # Caddy creates private directories as root. Return ownership of the
         # disposable bind to the test user after container removal.
-        stack.callback(lab.run, "docker","run","--rm","--network=none","--pull=never",
-                       "-v",f"{data}:/data",python,"chown","-R",user,"/data")
+        own = ("docker","run","--rm","--network=none","--pull=never","-v",f"{data}:/data",python,"chown","-R")
+        stack.callback(lab.run, *own, user, "/data")
+        # As in the installation: Caddy is root without DAC_OVERRIDE, so the directory must be its own.
+        lab.run(*own, "0:0", "/data")
         name = keep("caddy")
         lab.run("docker","create","--pull=never","--name",name,"--network-alias",API,
                 "--network-alias",IAM,"--env","SSL_CERT_FILE=/etc/ouf/test.pem",*args)
@@ -163,7 +165,12 @@ def main(apisix, python, caddy, pebble):
         path.write_bytes(tls.caddyfile(t, IPS, "prova"))
         retry(lambda: lab.run("docker","exec",name,"/usr/bin/caddy","reload","--force",
                               "--address","unix//config/admin.sock","--config","/etc/ouf/Caddyfile"))
-        before = retry(lambda: ask(CHECK))
+        try:
+            before = retry(lambda: ask(CHECK))
+        except SystemExit:
+            log = subprocess.run(["docker","logs","--tail","25",name], capture_output=True, text=True, timeout=30)
+            print(log.stdout+log.stderr, flush=True)
+            raise
         lab.run("docker","stop",authority)
         lab.run("docker","kill",name)
         lab.run("docker","start",name)
