@@ -9,19 +9,31 @@ import time
 
 
 def github(resource):
+    # Connected capture only. The offline verifier does not ship the HTTP client.
+    from . import github_retry
+    from .store import Invalid
+
     for delay in (0, 2, 8):
         if delay:
             time.sleep(delay)
+        github_retry.wait()
         conn = http.client.HTTPSConnection("api.github.com", timeout=20)
         try:
             conn.request("GET", "/repos/" + resource, headers={"User-Agent": "ouf-release-kit"})
             with conn.getresponse() as response:
                 if response.status in (404, 409, 422):
                     return {}
+                message = response.read(4096).decode(errors="replace") if response.status == 403 else ""
+                if github_retry.retry(response.status, response.headers, message):
+                    raise RuntimeError("GitHub non disponibile")
+                if response.status == 403:
+                    raise Invalid("GitHub 403, verificare i permessi di lettura")
                 if response.status == 200:
                     value = json.loads(response.read())
                     if isinstance(value, dict) and value:
                         return value
+        except Invalid:
+            raise
         except (OSError, http.client.HTTPException, ValueError):
             pass
         finally:

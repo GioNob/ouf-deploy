@@ -5,7 +5,8 @@ on:
   push:
     branches-ignore: [main]
     paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml',
-            'tests/integration/prova_ci.py', 'scripts/a5/artifacts.py', 'tools/module_release/provenance.py']
+            'tests/integration/prova_ci.py', 'scripts/a5/artifacts.py', 'tools/module_release/provenance.py',
+            'tests/test_release_kit_github.py']
 permissions: {}
 jobs:
   registra:
@@ -20,8 +21,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Prova classificazione, arresto e ripresa con dati generati
-        run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
       - name: Prepara la raccolta sul runner dedicato
         run: |
           set -eu
@@ -33,12 +32,17 @@ jobs:
             sudo update-alternatives --set "$tool" "/usr/lib/jvm/java-21-openjdk-amd64/bin/$tool"
           done
           df -h /
+      - name: Prova classificazione, arresto e ripresa con dati generati
+        env:
+          OUF_GITHUB_DEADLINE: ${{ runner.temp }}/test.github.deadline
+        run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
       - name: Raccogli pubblicazioni D-213, SeaweedFS e snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           for delay in 0 30 120; do
-            sleep "$delay"
+            # Il client attende la scadenza salvata in /lab anche al rilancio.
+            if ! sudo test -s /lab/github.deadline; then sleep "$delay"; fi
             status=0
             sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect || status=$?
             if [ "$status" -ne 75 ]; then exit "$status"; fi
@@ -47,7 +51,7 @@ jobs:
       - name: Registra dai commit della prova generale
         run: |
           for delay in 0 30 120; do
-            sleep "$delay"
+            if ! sudo test -s /lab/github.deadline; then sleep "$delay"; fi
             sudo /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work && exit 0
             status=$?
             if [ "$status" -ne 75 ]; then exit "$status"; fi

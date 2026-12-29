@@ -100,7 +100,9 @@ jobs:
             rc=0
             "$PY" -I -B "$KIT" raccogli "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit" || rc=$?
             if (( rc != 75 )); then exit "$rc"; fi
-            sleep $((n*15))
+            if (( n < 3 )) && [[ ! -s "$RUNNER_TEMP/.kit.github.deadline" ]]; then
+              sleep $((n*15))
+            fi
           done
           exit 75
       - name: Composizione e controllo offline
