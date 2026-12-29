@@ -1,0 +1,368 @@
+"""Roles, actors, tenants and tokens, through the public ingress only."""
+import base64
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Callable, NamedTuple
+from uuid import uuid4
+
+from tools.site_profile.authorization import ADMIN
+from . import gateway, samples
+from .readers import decode
+from .report import UNKNOWN, expect
+from .wire import ADMITTED, REFUSED, UNCLEAR, entitled, outsider, twin
+
+PROTOCOL = "2026-07-28"
+READING = ("READ", "SEARCH")
+NOBODY, FOREIGN = "senza-ruolo", "altro-ente"
+SKEW = 150
+
+
+class Probe(NamedTuple):
+    way: str
+    client: str
+    scopes: frozenset
+    ask: Callable  # token or None -> HTTP status, None when the outcome cannot be attributed
+
+
+def refusal(result):
+    """The decision returned by MCP. Only its own admission counts, not the owner's later answer."""
+    rows = [result.get("structuredContent")]
+    for item in result.get("content", []):
+        try:
+            rows.append(json.loads(item.get("text", "")))
+        except ValueError:
+            pass
+    rows = [row for row in rows if isinstance(row, dict)]
+    for row in rows:
+        if row.get("authorizationPhase") == "MCP_PRE_ADMISSION":
+            return 403, row
+    if any(row.get("retryable") is True for row in rows):
+        raise TimeoutError
+    if any("authorizationPhase" in row or row.get("code") == "INVALID_TOOL_ARGUMENTS" for row in rows):
+        return None, {}
+    return 200, {}
+
+
+def encoded(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+def altered(token):
+    head, body, signature = token.split(".")
+    middle = len(signature)//2
+    other = "A" if signature[middle] != "A" else "B"
+    return ".".join((head, body, signature[:middle]+other+signature[middle+1:]))
+
+
+@contextmanager
+def stranger():
+    """Signs with a key that exists only inside this block. The issuer's key is never read."""
+    with tempfile.TemporaryDirectory() as folder:
+        key = Path(folder)/"prova.key"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                        "-out", str(key)], check=True, capture_output=True, timeout=60)
+
+        def sign(header, claims):
+            text = encoded(json.dumps(header).encode())+"."+encoded(json.dumps(claims).encode())
+            signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key)], input=text.encode(),
+                                       check=True, capture_output=True, timeout=10).stdout
+            return text+"."+encoded(signature)
+        yield sign
+
+
+class Access:
+    def __init__(self, src, report, patience):
+        self.src, self.report, self.patience = src, report, patience
+        self.plan = src.document("authorization.json")
+        self.public = src.ingress("public")
+        self.routes = [r for r in gateway.declared(src.document("gateway.json"), src.site) if r.human]
+        self.people = src.people(self.plan, patience)
+        roles = self.plan["roles"]
+        self.refs = sorted(set(roles.values()))
+        self.names = {ref: "/".join(sorted(k for k, v in roles.items() if v == ref)) for ref in self.refs}
+        self.users, self.tools, self.canaries, self.session = {}, None, {}, None
+        self.capabilities = {c["capabilityId"]: c for c in self.plan["bundle"]["capabilities"]
+                             if "HUMAN" in c["allowedActors"]}
+        card, = self.plan["proposals"]
+        self.holders = {cap: set() for cap in self.capabilities}
+        for grant in self.plan["bundle"]["grants"]+card["members"]:
+            ref = grant.get("constraints", {}).get("externalRoleRef")
+            if ref and grant["capabilityId"] in self.holders and grant["tenantId"] == self.plan["tenant"]:
+                self.holders[grant["capabilityId"]].add(ref)
+        # Held through the protected designation, not through a grant.
+        if ADMIN in self.holders:
+            self.holders[ADMIN].add(roles["amministratore"])
+
+    @contextmanager
+    def open(self):
+        with stranger() as self.foreign, self.people.temporary(self.report):
+            for i, ref in enumerate(self.refs, 1):
+                self.users[ref] = self.people.create(str(i), [ref], self.plan["tenant"])
+            self.users[NOBODY] = self.people.create(NOBODY, [], self.plan["tenant"])
+            self.users[FOREIGN] = self.people.create(FOREIGN, self.refs, "ouf-collaudo-altro-ente")
+            yield self
+
+    def scopes(self, client, reading=False):
+        """What each session asks. The same set for every user, so only role, tenant or actor can differ."""
+        offered = set(self.plan["scopes"].get(client, []))
+        wanted = ({"mcp.connect", "ouf.semantic.read"} | {c["requiredScope"] for c in self.capabilities.values()
+                  if c["operation"] in READING} if reading else {s for r in self.routes for s in r.scopes})
+        return frozenset(wanted & offered)
+
+    def http(self, cap):
+        """Declared routes for the capability, reads first."""
+        rows = [r for r in self.routes if r.capability == cap or not r.capability
+                and [c for c, d in self.capabilities.items() if [d["requiredScope"]] == r.scopes] == [cap]]
+        reading = self.capabilities[cap]["operation"] in READING
+        rows = [r for r in rows if r.harmless or reading]
+        for route in sorted(rows, key=lambda r: not set(r.methods) & set(gateway.READS)):
+            method = next((m for m in route.methods if m in gateway.READS), route.methods[0])
+            path, message = route.path(), route.message(method)
+            if path is None or message is None:
+                continue
+
+            def ask(token, method=method, path=path, message=message):
+                headers = dict(message[0], **({"Authorization": "Bearer "+token} if token else {}))
+                return self.patience(self.public.call, method, path, headers, message[1]).status
+            for client in ("human", "ths"):
+                scopes = self.scopes(client)
+                if set(route.scopes) <= scopes:
+                    yield Probe("Gateway", client, scopes, ask)
+
+    def rpc(self, token, method, **params):
+        meta = {"io.modelcontextprotocol/"+k: v for k, v in dict(protocolVersion=PROTOCOL, clientCapabilities={},
+                clientInfo=dict(name="ouf-collaudo", version="1")).items()}
+        body = dict(jsonrpc="2.0", id=str(uuid4()), method=method, params=dict(params, _meta=meta))
+        headers = {"Content-Type": "application/json", "Mcp-Method": method, "Mcp-Protocol-Version": PROTOCOL,
+                   "Accept": "application/json, text/event-stream"}
+        if "name" in params:
+            headers["Mcp-Name"] = params["name"]
+        if token:
+            headers["Authorization"] = "Bearer "+token
+        reply = self.patience(self.public.call, "POST", "/mcp", headers, json.dumps(body).encode())
+        if reply.status != 200:
+            return reply.status, {}
+        text = reply.body.decode()
+        document = json.loads("".join(s[5:] for s in text.splitlines() if s.startswith("data:")) or text)
+        return (200, document["result"]) if "result" in document else (None, {})
+
+    def tool(self, cap):
+        """Read-only tools. The refusal to a user without roles names the capability that the tool requires."""
+        scopes = self.scopes("human", reading=True)
+        if self.tools is None:
+            self.tools, args = {}, {}
+            token = self.people.token(self.users[NOBODY], "human", scopes)
+            rows = []
+            while True:
+                status, page = self.rpc(token, "tools/list", **args)
+                expect(status == 200, "elenco degli strumenti respinto a una sessione valida, verificare MCP")
+                rows += page["tools"]
+                if not page.get("nextCursor") or args.get("cursor") == page["nextCursor"]:
+                    break
+                args = dict(cursor=page["nextCursor"])
+            for row in rows:
+                given = samples.instance(row["inputSchema"]) if (
+                    row.get("annotations", {}).get("readOnlyHint") is True) else None
+                if given is None:
+                    continue
+                try:
+                    status, denial = self.patience(self.invoke, token, row["name"], given)
+                except TimeoutError:
+                    continue  # Left out of the map, so its capability stays unverified.
+                if denial.get("requiredCapability"):
+                    self.tools.setdefault(denial["requiredCapability"], (row["name"], given))
+            self.report.coverage.update(strumentiMCP=len(rows), strumentiProvati=len(self.tools))
+        if cap in self.tools:
+            name, given = self.tools[cap]
+            yield Probe("MCP", "human", scopes, lambda token: self.patience(self.invoke, token, name, given)[0])
+
+    def invoke(self, token, name, given):
+        status, result = self.rpc(token, "tools/call", name=name, arguments=given)
+        return refusal(result) if status == 200 else (status, {})
+
+    def status(self, probe, user):
+        return probe.ask(self.people.token(self.users[user], probe.client, probe.scopes))
+
+    def choose(self, cap, holder):
+        kept = None
+        for source in (self.http, self.tool):
+            for probe in source(cap):
+                nobody, own = outsider(self.status(probe, NOBODY)), entitled(self.status(probe, holder))
+                if nobody == ADMITTED or (nobody, own) == (REFUSED, ADMITTED):
+                    return probe
+                if own == REFUSED:
+                    kept = probe
+        return kept
+
+    def matrix(self):
+        report, cases = self.report, len(self.refs)+4
+        report.coverage["combinazioniRuoli"] = len(self.capabilities)*cases
+        for cap in sorted(self.capabilities):
+            point, before = "capacità "+cap, len(report.rows)
+            with report.reading(1, point):
+                holders = sorted(self.holders[cap])
+                if not holders:
+                    report.add(1, point, UNKNOWN, "nessun ruolo dichiarato la possiede, manca la prova positiva", cases)
+                    continue
+                probe = self.choose(cap, holders[0])
+                if not probe:
+                    report.add(1, point, UNKNOWN, "nessuna lettura pubblica la raggiunge, la prova positiva "
+                               "creerebbe dati" if self.capabilities[cap]["operation"] not in READING else
+                               "nessuna rotta o strumento di lettura isola questa autorizzazione", cases)
+                    continue
+                nobody, answer = outsider(self.status(probe, NOBODY)), self.status(probe, holders[0])
+                positive = entitled(answer)
+                for ref in self.refs:
+                    label = f"{point} ruolo {self.names[ref]}"
+                    if ref in holders:
+                        twin(report, 1, label, nobody, entitled(self.status(probe, ref)))
+                    else:
+                        twin(report, 1, label, outsider(self.status(probe, ref)), positive)
+                twin(report, 1, point+" altro ente", outsider(self.status(probe, FOREIGN)), positive)
+                twin(report, 1, point+" account di servizio", outsider(probe.ask(self.service(probe))), positive)
+                twin(report, 1, point+" senza token", outsider(probe.ask(None)), positive)
+                header, claims = self.parts(self.people.token(self.users[holders[0]], probe.client, probe.scopes))
+                forged = outsider(probe.ask(self.foreign(header, claims)))
+                twin(report, 1, point+" token di una chiave estranea", forged, positive)
+                # A full answer is the best comparison for the tokens. After a 404 an accepted token looks unclear.
+                known = self.canaries.get(probe.way)
+                if (nobody, positive) == (REFUSED, ADMITTED) and (not known or answer < 300 <= known[2]):
+                    self.canaries[probe.way] = probe, holders[0], answer
+            # An interrupted capability still accounts for the pairs it did not reach.
+            missing = cases-sum(r["casi"] for r in report.rows[before:])
+            if missing > 0:
+                report.add(1, point, UNKNOWN, "combinazioni non raggiunte per l'esito precedente", missing)
+
+    def service(self, probe):
+        """The service with most of the requested scopes. IAM may refuse the rest before the Gateway."""
+        offered = {role: set(self.plan["scopes"].get(role, [])) for role in self.plan["clients"]
+                   if role not in ("human", "ths", "identity")}
+        role = max(sorted(offered), key=lambda r: len(offered[r] & probe.scopes))
+        token = self.people.workload(role, " ".join(sorted(offered[role] & probe.scopes)) or None)
+        expect(token, "scope dichiarati non concessi al client di servizio, verificare IAM")
+        return token
+
+    def workloads(self):
+        """The Gateway ties the token of a service to its own certificate. Reads only."""
+        report, table = self.report, self.src.tls_table()
+        rows, proved = table["rows"], set()
+        for route in gateway.declared(self.src.document("gateway.json"), self.src.site):
+            method = next((m for m in route.methods if m in gateway.READS), None)
+            path = route.path()
+            for caller in (route.caller or "").split("-or-"):
+                if (not method or not path or caller in proved or not route.scopes or caller not in rows
+                        or not set(route.scopes) <= set(self.plan["scopes"].get(caller, []))):
+                    continue
+                point = f"rotta {route.id} certificato di "+caller
+                other = next(r for r in sorted(self.src.batch["modules"]) if r != caller)
+                with report.reading(3, point):
+                    token = self.people.workload(caller, " ".join(route.scopes))
+                    expect(token, "scope dichiarati non concessi al client di servizio, verificare IAM")
+
+                    def ask(owner):
+                        endpoint = self.src.listener(table, "gateway", owner)
+                        return self.patience(endpoint.call, method, path, {"Authorization": "Bearer "+token}, None,
+                                             route.host).status
+                    crossed, own = ask(other), ask(caller)
+                    # The owner can refuse an empty question, so a refusal here does not blame the certificate.
+                    twin(report, 3, f"{point} usato da {other}", outsider(crossed),
+                         ADMITTED if entitled(own) == ADMITTED else UNCLEAR)
+                    if outsider(crossed) == REFUSED and entitled(own) == ADMITTED:
+                        proved.add(caller)
+        for caller in sorted({c for r in gateway.declared(self.src.document("gateway.json"), self.src.site)
+                              for c in (r.caller or "").split("-or-") if c in rows}-proved):
+            report.add(3, "legame token e certificato di "+caller, UNKNOWN,
+                       "nessuna lettura di servizio distingue il certificato")
+
+    @staticmethod
+    def parts(token):
+        header, claims = (json.loads(decode(part)) for part in token.split(".")[:2])
+        return {k: header[k] for k in ("alg", "typ", "kid") if k in header}, claims
+
+    def tokens(self):
+        report = self.report
+        report.add(5, "emittente diverso con firma valida", UNKNOWN,
+                   "richiederebbe la chiave privata dell'emittente, provato solo con una chiave estranea")
+        for way in ("Gateway", "MCP"):
+            if way in self.canaries:
+                self.invalid(way, *self.canaries[way][:2])
+            else:
+                report.add(5, "token non validi su "+way, UNKNOWN, "nessuna lettura ammessa da usare come confronto")
+        if not self.canaries:
+            return
+        probe, holder, _ = min(self.canaries.values(), key=lambda c: c[2])
+        self.closing(probe, holder)
+
+    def invalid(self, way, probe, holder):
+        report, user = self.report, self.users[holder]
+
+        def valid():
+            return entitled(probe.ask(self.people.token(user, probe.client, probe.scopes)))
+        token = self.people.token(user, probe.client, probe.scopes)
+        header, claims = self.parts(token)
+        now = int(time.time())
+        cases = {"token mancante": None, "firma alterata": altered(token)}
+        for name, change in {
+                "chiave estranea": {},
+                "chiave estranea, scaduto": dict(iat=now-7200, exp=now-3600),
+                "chiave estranea, altro destinatario": dict(aud="ouf-collaudo"),
+                "chiave estranea, altro emittente": dict(iss="https://iam.collaudo.invalid/realms/prova")}.items():
+            cases[name] = self.foreign(header, dict(claims, **change))
+        for name, value in cases.items():
+            with report.reading(5, f"{name} su {way}"):
+                twin(report, 5, f"{name} su {way}", outsider(probe.ask(value)), valid())
+        name = "destinatario diverso, emesso da IAM, su "+way
+        with report.reading(5, name):
+            other = self.people.workload("identity")
+            audience = self.parts(other)[1].get("aud", [])
+            if self.plan["audience"] in ([audience] if isinstance(audience, str) else audience):
+                report.add(5, name, UNKNOWN, "ogni client installato ha lo stesso destinatario")
+            elif (status := probe.ask(other)) == 403:
+                report.add(5, name, UNKNOWN, "respinto con 403, ma il token differisce anche per attore e scope")
+            else:
+                twin(report, 5, name, outsider(status), valid())
+
+    def closing(self, probe, holder):
+        report = self.report
+        with report.reading(5, "ruolo revocato"):
+            person = self.people.create("revoca", [holder], self.plan["tenant"])
+            before = entitled(probe.ask(self.people.token(person, probe.client, probe.scopes)))
+            self.patience(self.people.revoke_role, person, holder)
+            after = outsider(probe.ask(self.people.token(person, probe.client, probe.scopes)))
+            twin(report, 5, "ruolo revocato, nuovo accesso", after, before)
+        with report.reading(5, "uscita"):
+            person = self.people.create("uscita", [holder], self.plan["tenant"])
+            document = self.patience(self.people.document, person, probe.client, probe.scopes)
+            renewed = self.patience(self.people.renew, probe.client, document)
+            self.patience(self.people.logout, person)
+            again = self.patience(self.people.renew, probe.client, renewed or document)
+            twin(report, 5, "uscita, rinnovo della sessione", ADMITTED if again else REFUSED,
+                 ADMITTED if renewed else REFUSED, accepted="sessione rinnovata dopo l'uscita, verificare IAM")
+            self.session = probe, person, document["access_token"]
+
+    def expiry(self, sleep=time.sleep):
+        """The Gateway verifies tokens offline. After logout the access token ends with its declared lifetime."""
+        point = "token dopo uscita e scadenza"
+        if not self.session:
+            self.report.add(5, point, UNKNOWN, "manca il token della sessione chiusa")
+            return
+        probe, person, token = self.session
+        claims = self.parts(token)[1]
+        self.report.coverage["durataTokenSecondi"] = claims["exp"]-claims["iat"]
+        with self.report.reading(5, point):
+            if claims["exp"]-time.time() > 1800:
+                self.report.add(5, point, UNKNOWN, "durata oltre il tempo della prova")
+                return
+            while time.time() < claims["exp"]:
+                sleep(min(15, max(0.1, claims["exp"]-time.time())))
+            # A small clock tolerance is normal. It is measured and reported, never assumed.
+            while (seen := outsider(probe.ask(token))) != REFUSED and time.time() < claims["exp"]+SKEW:
+                sleep(10)
+            self.report.coverage["tolleranzaScadenzaSecondi"] = int(time.time()-claims["exp"])
+            fresh = entitled(probe.ask(self.people.token(person, probe.client, probe.scopes)))
+            twin(self.report, 5, point, ADMITTED if seen != REFUSED else seen, fresh,
+                 accepted="token accettato oltre la durata dichiarata, verificare Gateway e orologi")
