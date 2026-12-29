@@ -2391,8 +2391,10 @@ class Phases(unittest.TestCase):
             if len(self.admin.writes) == 2:
                 raise RuntimeError(SECRET)
         self.admin.on_write = lose_ack
-        with self.assertRaisesRegex(mandate.Held, "^GATEWAY_WRITE_FAILED_RESTORED$"):
+        with self.assertRaisesRegex(mandate.Held, "^GATEWAY_WRITE_FAILED_RESTORED$") as stopped:
             self.phase(req)
+        self.assertIn("stage=write resource=routes/one", stopped.exception.public_context)
+        self.assertNotIn(SECRET, stopped.exception.public_context)
         self.assertEqual(self.admin.data, self.before)
         self.assertEqual(self.admin.writes, [("upstreams", "one"), ("routes", "one"),
                                             ("routes", "one"), ("upstreams", "one")])

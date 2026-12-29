@@ -476,6 +476,23 @@ class GatewayRelease:
         entries.append(dict(stage=stage, kind=row["kind"], id=row["id"], paths=paths, **metadata))
         save(path, entries, replace=True)
 
+    def failure_context(self):
+        """Name the first refused resource. Field paths and HTTP status only, never bodies."""
+        path = self.path / ("gateway." + self.req["phase"] + ".diagnostics")
+        if not path.exists():
+            return ""
+        first = read(path)[0]
+        context = f"stage={first['stage']} resource={first['kind']}/{first['id']}"
+        if "httpStatus" in first:
+            context += f" http={first['httpStatus']}"
+        fields = ",".join(re.sub(r"[^A-Za-z0-9_.$\[\]-]", "_", p.split(":")[0])[:80] for p in first["paths"][:4])
+        return context + (" fields=" + fields if fields else "")
+
+    def write_failure(self, code):
+        error = Held(code)
+        error.public_context = self.failure_context()
+        return error
+
     def observe(self, stage, row, operation, *args):
         try:
             return operation(row, *args)
@@ -814,7 +831,7 @@ class GatewayRelease:
                      "GATEWAY_RETRY_DRIFT")
                 self.check_state(admin, plan["rows"], "before" if forward else "after")
                 self.finish_restoration(admin, plan, parent)
-                raise Held("GATEWAY_WRITE_FAILED_RESTORED")
+                raise self.write_failure("GATEWAY_WRITE_FAILED_RESTORED")
             self.check_destinations(plan, identity, "after" if forward else "before")
             self.transition(admin, plan, review, parent, successor, resuming=True)
             return dict(status="APPLIED" if forward else "RETURNED", digest=applied["digest"])
@@ -1124,8 +1141,8 @@ class GatewayRelease:
                     raise
                 if not isinstance(exc, Held):
                     self.error_location = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
-                raise Held("GATEWAY_RECONCILIATION_REQUIRED") from None
-            raise Held("GATEWAY_WRITE_FAILED_RESTORED") from None
+                raise self.write_failure("GATEWAY_RECONCILIATION_REQUIRED") from None
+            raise self.write_failure("GATEWAY_WRITE_FAILED_RESTORED") from None
         result = self.path / (prefix + ".result")
         outcome = successor if forward else {"status": "RETURNED"}
         if resuming and result.exists():
