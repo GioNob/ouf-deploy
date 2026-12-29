@@ -224,6 +224,10 @@ class Services(unittest.TestCase):
         self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])
         self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
         self.assertNotIn("http", config["nginx_config"])
+        # An empty list stops APISIX at startup: the ingress has no variables of its own.
+        self.assertNotIn("envs", config["nginx_config"])
+        config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],["KEY_A"])
+        self.assertEqual(config["nginx_config"]["envs"], ["KEY_A"])
         # Without this every person would share the address, and the limits, of the ingress.
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
         self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
