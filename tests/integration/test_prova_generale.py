@@ -610,6 +610,11 @@ class Rehearsal(unittest.TestCase):
             lab.lab_root("../bank")
 
     def test_compose(self):
+        from unittest.mock import patch
+        from tools.site_profile import postgres
+        size = patch.object(postgres, "resources", return_value=(16384, 4))
+        size.start()
+        self.addCleanup(size.stop)
         import hashlib
         import json
         import shutil

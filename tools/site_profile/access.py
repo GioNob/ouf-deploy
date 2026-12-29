@@ -321,7 +321,7 @@ def transport(site, bundle):
                     and body["plugins"].get("serverless-pre-function") and "openid-connect" not in body["plugins"]
                     for r in projected["resources"] for body in [r["body"]]), "THS Onboarding GET/POST")
     if managed:
-        from tools.privileged_executor.gateway_policy import discovery_routes
+        from tools.privileged_executor.gateway_policy import KINDS, discovery_routes
         decision, = [r["body"] for r in projected["resources"] if r["id"] == "semantic-human-decision"]
         oidc = decision["plugins"].get("openid-connect", {})
         require(oidc.get("required_scopes") in (["ouf.semantic.approve"], ["ouf.semantic.approve", "ouf.semantic.reject"]),
@@ -329,6 +329,8 @@ def transport(site, bundle):
         # This shared route admits the designated reviewer. Semantic checks the actual choice per item.
         oidc["required_scopes"] = ["ouf.semantic.approve", "ouf.semantic.reject"]
         projected["resources"].extend(discovery_routes(bundle["resources"], executor_values(site)))
+        # The approval summary and the executor read kinds and ids in this order.
+        projected["resources"].sort(key=lambda r: (KINDS.index(r["kind"]), r["id"]))
     return projected
 
 

@@ -889,12 +889,14 @@ class GatewayRelease:
                  "GATEWAY_D213_ARTIFACT_DRIFT")
             projected = json.loads(bound(pin).read_bytes())
             original = verified["resources"]
-            extra = projected["resources"][len(original):]
+            known = {(r["kind"], r["id"]) for r in original}
+            extra = [r for r in projected["resources"] if (r["kind"], r["id"]) not in known]
             if extra:
                 need(extra == discovery_routes(original, self.profile["values"]), "GATEWAY_D213_DISCOVERY")
             need(projected.get("retired") == verified.get("retired")
                  and [(r["kind"], r["id"]) for r in projected["resources"]] ==
-                     [(r["kind"], r["id"]) for r in original + extra], "GATEWAY_D213_SCOPE")
+                     sorted(((r["kind"], r["id"]) for r in original + extra),
+                            key=lambda row: (KINDS.index(row[0]), row[1])), "GATEWAY_D213_SCOPE")
             stage = "APERTO" if "opening" in req else "AVVIO"
             chatbot_routes(projected, self.profile["values"], stage, uninstalled_services(self.root))
             verified = projected
