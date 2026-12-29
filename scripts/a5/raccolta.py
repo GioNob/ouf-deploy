@@ -1,5 +1,6 @@
 """Network boundary. The inner Linux engine never uses the host Docker socket."""
 from datetime import datetime, timezone
+import errno
 import os
 from pathlib import Path
 import re
@@ -101,6 +102,30 @@ def archives(target, runner):
                 containerd=get("containerd",runtime,url,checksum.read_text().split()[0]))
 
 
+def nested_cgroups(root=Path("/sys/fs/cgroup")):
+    """A container engine inside a container cannot set a memory limit while our processes sit in the root group."""
+    if not (root/"cgroup.controllers").is_file():
+        return
+    leaf = root/"init"
+    leaf.mkdir(exist_ok=True)
+    for _ in range(100):
+        pids = (root/"cgroup.procs").read_text().split()
+        for pid in pids:
+            try:
+                (leaf/"cgroup.procs").write_text(pid)
+            except ProcessLookupError:
+                pass    # It ended between the read and the move.
+        try:
+            (root/"cgroup.subtree_control").write_text(
+                " ".join("+"+name for name in (root/"cgroup.controllers").read_text().split()))
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+        time.sleep(.1)
+    raise TimeoutError
+
+
 def collect(commit, use_runner):
     from scripts.a5 import artifacts as ci
     token = sys.stdin.readline().strip()
@@ -114,6 +139,7 @@ def collect(commit, use_runner):
     for name in ("docker","containerd"):
         ci.run("tar","-xzf",target/(name+".tgz"),"--strip-components=1","-C","/usr/bin")
     # Same engine and runtime as the destination, disposable data volumes.
+    nested_cgroups()
     subprocess.Popen(["dockerd"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(90):
         if not subprocess.run(["docker","info"],capture_output=True, timeout=15).returncode:
@@ -171,18 +197,23 @@ def collect(commit, use_runner):
     (export/kit.RAW).write_bytes(kit.encode(data))
 
 
+def report(exc):
+    """The PostgreSQL proof already closes its own vocabulary. Print only its exact record."""
+    sys.path.insert(0, str(kit.REPO/"tests/integration"))
+    from prova_postgres import RECORD
+    if RECORD.fullmatch(str(exc)):
+        print(exc, flush=True)
+
+
 if __name__ == "__main__":
     try:
         collect(sys.argv[1], sys.argv[2] == "runner")
-    except (TimeoutError, subprocess.TimeoutExpired):
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        report(exc)
         sys.exit(75)
     except Exception as exc:
         import traceback
         for frame in traceback.extract_tb(exc.__traceback__)[-3:]:
             print(Path(frame.filename).name, frame.lineno, type(exc).__name__)
-        # The PostgreSQL proof already closes its own vocabulary. Print only its exact record.
-        sys.path.insert(0, str(kit.REPO/"tests/integration"))
-        from prova_postgres import RECORD
-        if RECORD.fullmatch(str(exc)):
-            print(exc)
+        report(exc)
         sys.exit(2)
