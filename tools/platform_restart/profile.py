@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 
 HEX = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
@@ -32,13 +33,36 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def save(path, state):
+    """Atomic replacement of a controller checkpoint under the platform lock."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(canonical(state))
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    sync_dir(path.parent)
+
+
+def sync_dir(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def safe_path(value):
     require(isinstance(value, str) and PATH.fullmatch(value)
             and not {".", ".."}.intersection(value.split("/")), "INVALID_PATH")
     return Path(value)
 
 
-def custody(path, kind=stat.S_ISREG):
+def publication_temp(path, pin):
+    return path.with_name("." + path.name + "." + pin)
+
+
+def custody(path, kind=stat.S_ISREG, *, publishing=None):
     path = Path(path)
     for entry in [*reversed(path.parents), path]:
         info = entry.lstat()
@@ -48,8 +72,58 @@ def custody(path, kind=stat.S_ISREG):
             require(not info.st_mode & 0o002, "SOCKET_CUSTODY_REQUIRED")
         else:
             require(not info.st_mode & 0o022, "ROOT_CUSTODY_REQUIRED")
-        if check == stat.S_ISREG:
-            require(info.st_nlink == 1, "ROOT_CUSTODY_REQUIRED")
+        if check == stat.S_ISREG and info.st_nlink != 1:
+            # Read-only install planning can encounter the exact pair left by
+            # publish_unit. All ordinary readers still require a single link.
+            require(info.st_nlink == 2 and publishing is not None and HEX.fullmatch(publishing),
+                    "ROOT_CUSTODY_REQUIRED")
+            tmp = publication_temp(path, publishing)
+            require(tmp.is_file() and not tmp.is_symlink() and tmp.samefile(path)
+                    and info.st_gid == 0 and sha(path.read_bytes()) == publishing, "ROOT_CUSTODY_REQUIRED")
+
+
+# Vendored from site_profile/detach_guard.py for the isolated A2 finish
+# delivery, which excludes the guard and its imports. Only the local names
+# of need and operation.sync_dir differ. test_staged_finish_uses_the_guard_source
+# checks these functions against the owner on every change.
+def unit_custody(path):
+    custody(path)
+    require(path.stat().st_gid == 0, "UNIT_CUSTODY")
+
+
+def capture(path, limit=65536):
+    unit_custody(path)
+    info = path.stat()
+    require(info.st_size <= limit, "UNIT_CUSTODY")
+    return dict(mode=stat.S_IMODE(info.st_mode), content=path.read_bytes().hex())
+
+
+def publish_unit(path, entry, pin, limit=65536):
+    """Only complete the hard link of this exact plan in the root-owned directory."""
+    tmp = path.with_name("." + path.name + "." + pin)
+    if os.path.lexists(tmp):
+        info = tmp.lstat()
+        require(stat.S_ISREG(info.st_mode), "FOREIGN_UNIT_PRESERVED")
+        if os.path.lexists(path):
+            require(stat.S_ISREG(path.lstat().st_mode) and info.st_nlink == 2 and tmp.samefile(path)
+                 and tmp.read_bytes().hex() == entry["content"] and stat.S_IMODE(info.st_mode) == entry["mode"],
+                 "FOREIGN_UNIT_PRESERVED")
+        else:
+            require(info.st_nlink == 1, "FOREIGN_UNIT_PRESERVED")
+            unit_custody(tmp)
+            require(info.st_size <= limit and bytes.fromhex(entry["content"]).startswith(tmp.read_bytes()),
+                 "FOREIGN_UNIT_PRESERVED")
+        tmp.unlink()
+    if not os.path.lexists(path):
+        with tmp.open("xb") as stream:
+            stream.write(bytes.fromhex(entry["content"]))
+            stream.flush()
+            tmp.chmod(entry["mode"])
+            os.fsync(stream.fileno())
+        os.link(tmp, path)
+        tmp.unlink()
+    sync_dir(path.parent)
+    require(path.lstat().st_nlink == 1 and capture(path, limit) == entry, "FOREIGN_UNIT_PRESERVED")
 
 
 def safe_socket(value):

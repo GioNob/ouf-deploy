@@ -1,6 +1,7 @@
 """D-229, local observations and A2 journals only. No engine or system manager."""
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -67,6 +68,252 @@ class Recovery(unittest.TestCase):
         self.assertTrue(list(self.root.glob("incident-*.json")))
         self.assertTrue(self.engine.rows[self.names[0]]["running"])
         self.assertFalse(any(action == "stop" for action, name in self.engine.changes))
+
+    def test_deferred_systemd_boot_resumes_or_obeys_stop(self):
+        unit = install.TEMPLATE.read_text()
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("RestartPreventExitStatus=2", unit)
+        self.assertRegex(unit, r"RestartSec=[1-9][0-9]*s")
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                case = Recovery()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                boot = str(uuid.uuid4())
+                row = case.engine.rows[case.names[1]]
+                row["health"] = "starting"
+                result = case.ctl.run("boot", "start", boot_id=boot)
+                self.assertEqual(result["status"], "HELD")
+                self.assertTrue(result["deferred"])
+                self.assertFalse(case.engine.rows[case.names[-1]]["running"])
+                row["health"] = "healthy"
+                if stop:
+                    recovery.request_stop(case.root)
+                ctl = Controller(case.cfg, case.ctl.profile_hash, case.engine,
+                                 clock=lambda:case.clock.now, sleep=case.clock.sleep, tcp=lambda *_:True)
+                result = ctl.run("boot", "start", boot_id=boot)
+                if stop:
+                    self.assertEqual(result["reason"], "STOP_REQUESTED")
+                    self.assertFalse(result.get("deferred"))
+                    self.assertFalse(case.engine.rows[case.names[-1]]["running"])
+                else:
+                    self.assertEqual(result["status"], "SUCCEEDED", result)
+                    self.assertEqual(case.engine.changes, [("start", name) for name in case.names])
+                    self.assertEqual(ctl.run("boot", "start", boot_id=boot)["reason"], "BOOT_ALREADY_ATTEMPTED")
+
+    def test_boot_cuts_at_each_publication(self):
+        from tools.platform_restart import controller
+        for cut in ("claim", "plan", "incident", "failure", "deferred", "success", "guardian", "complete"):
+            with self.subTest(cut=cut):
+                case = Recovery()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                boot = str(uuid.uuid4())
+                row = case.engine.rows[case.names[1]]
+                row["health"] = "starting" if cut not in ("success", "guardian", "complete") else "healthy"
+                persist, replace = controller.persist, os.replace
+                def write(directory, filename, data):
+                    persist(directory, filename, data)
+                    if ((cut == "incident" and filename.startswith("incident-")) or
+                            (cut == "plan" and data.get("mode") == "boot-plan") or
+                            (cut == "failure" and data.get("mode") == "boot" and data["status"] == "HELD") or
+                            (cut == "success" and data.get("status") == "SUCCEEDED")):
+                        raise KeyboardInterrupt
+                def swap(src, dst):
+                    replace(src, dst)
+                    phase = json.loads(Path(dst).read_bytes()).get("phase")
+                    if ((cut == "claim" and phase == "running") or (cut == phase and phase in ("deferred", "complete"))
+                            or (cut == "guardian" and Path(dst).name == "guardian.json")):
+                        raise KeyboardInterrupt
+                case.engine.command = Mock(side_effect=profile.Held("DOCKER_TIMEOUT"))
+                def start():
+                    return case.ctl.run("boot", "start", boot_id=boot,
+                                        on_boot_success=lambda: recovery.monitor(case.ctl, "start", boot))
+                with patch.object(controller, "persist", write), patch.object(os, "replace", swap), \
+                        self.assertRaises(KeyboardInterrupt):
+                    start()
+                row["health"] = "healthy"
+                result = start()
+                if cut == "complete":
+                    self.assertEqual(result["reason"], "BOOT_ALREADY_ATTEMPTED")
+                else:
+                    self.assertEqual(result["status"], "SUCCEEDED", result)
+                self.assertTrue(json.loads((case.root/"guardian.json").read_bytes())["enabled"])
+                self.assertEqual(case.engine.changes, [("start", n) for n in case.names])
+
+    def test_restart_after_module_witness_revalidates_plan_and_epoch(self):
+        from contextlib import nullcontext
+        name = self.names[0]
+        member = self.ctl.members[name]
+        member.update(gate=dict(identity=dict(source="module-install", module="fixture")),
+                      readiness=dict(timeoutSeconds=1, budgetSeconds=3))
+        release = "a"*64
+        def resolve(gate, name, target, docker, context):
+            context.update(planSha256=release)
+            return dict(command=["fixture"], imageId="sha256:"+"d"*64)
+        self.enterContext(patch.object(identity, "resolve", resolve))
+        self.enterContext(patch.object(identity, "release_locks", return_value=nullcontext()))
+        self.enterContext(patch("tools.platform_restart.controller.application_ready", return_value=True))
+        row = self.engine.rows[name]
+        self.engine.command = Mock()
+        self.engine.gate_state = lambda *args: (
+            (row["startedAt"], 100), "application" if self.engine.command.called else "armed")
+        replace = os.replace
+        def interrupt(source, path):
+            replace(source, path)
+            if Path(path).name == "restart-"+release+".json":
+                raise KeyboardInterrupt
+        def start():
+            return self.ctl.run("apply", "start", self.ctl.run("plan", "start")["planSha256"])
+        with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+            start()
+        release = "b"*64
+        self.assertEqual(start()["gateReason"], "GATE_START_NOT_OWNED")
+        release = "a"*64
+        self.engine.command.assert_not_called()
+        self.assertEqual(start()["status"], "SUCCEEDED")
+        self.engine.command.assert_called_once()
+        self.assertEqual(self.engine.changes.count(("start", name)), 1)
+
+    def test_plan_custody_allows_only_the_expected_pair(self):
+        import stat
+        path = self.root / "unit"
+        path.write_bytes(b"fixture")
+        pin = profile.sha(path.read_bytes())
+        tmp = profile.publication_temp(path, pin)
+        os.link(path, tmp)
+        lstat = Path.lstat
+        def root_info(entry):
+            info = lstat(entry)
+            return SimpleNamespace(st_mode=info.st_mode & ~0o022, st_nlink=info.st_nlink, st_uid=0, st_gid=0)
+        with patch.object(Path, "lstat", root_info):
+            with self.assertRaises(profile.Held):
+                profile.custody(path)
+            profile.custody(path, publishing=pin)
+            with self.assertRaises(profile.Held):
+                profile.custody(path, publishing="a"*64)
+            tmp.rename(self.root / "foreign")
+            with self.assertRaises(profile.Held):
+                profile.custody(path, publishing=pin)
+
+    def test_staged_finish_uses_the_guard_source(self):
+        import inspect
+        import subprocess
+        import sys
+        from tools.site_profile import detach_guard as guard
+        for name in ("unit_custody", "capture", "publish_unit"):
+            source = inspect.getsource(getattr(guard, name))
+            self.assertEqual(inspect.getsource(getattr(profile, name)),
+                             source.replace("operation.sync_dir(", "sync_dir(").replace("need(", "require("))
+        # install-ouf-a2 stages neither detach_guard nor its dependencies.
+        for package, files in (("platform_restart", (*install.MODULES, "install", "recovery")),
+                               ("module_release", ("__init__", "contract", "frame", "public_output",
+                                                   "fingerprints", "supervised_gate"))):
+            folder = self.root / "tools" / package
+            folder.mkdir(parents=True)
+            for name in files:
+                path = folder / (name+".py")
+                path.write_bytes((install.SOURCE / path.relative_to(self.root)).read_bytes())
+        subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys, pathlib
+from unittest.mock import patch
+sys.path.insert(0, str(pathlib.Path.cwd()))
+from tools.platform_restart import install, profile
+with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE', return_value=0o600):
+    install.publish(pathlib.Path('source'), b'fixture', 0o600)
+"""], check=True, cwd=self.root)
+        self.assertEqual((self.root/"source").read_bytes(), b"fixture")
+
+    def test_finish_resumes_the_exact_guard_publication(self):
+        from contextlib import ExitStack
+        # Windows does not expose Unix modes or root ownership. Keep actual
+        # inode/link checks, including the two links left by a dead process.
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(profile, "unit_custody"))
+            stack.enter_context(patch.object(install, "custody"))
+            if os.name == "nt":
+                stack.enter_context(patch.object(profile.stat, "S_IMODE", return_value=0o600))
+            publish = stack.enter_context(patch.object(profile, "publish_unit", wraps=profile.publish_unit))
+            for cut in ("partial", "sync", "link", "unlink", "directory"):
+                with self.subTest(cut=cut):
+                    path = self.root / cut
+                    data = b"fixture"
+                    pin = profile.sha(data)
+                    tmp = path.with_name("." + path.name + "." + pin)
+                    if cut == "partial":
+                        tmp.write_bytes(data[:2])
+                    else:
+                        owner, name = {"sync": (os, "fsync"), "link": (os, "link"),
+                                       "unlink": (Path, "unlink"), "directory": (profile, "sync_dir")}[cut]
+                        real = getattr(owner, name)
+                        def interrupt(*args, **kwargs):
+                            real(*args, **kwargs)
+                            raise KeyboardInterrupt
+                        with patch.object(owner, name, interrupt), self.assertRaises(KeyboardInterrupt):
+                            install.publish(path, data, 0o600)
+                        if cut == "link":
+                            self.assertEqual(path.stat().st_nlink, 2)
+                    install.publish(path, data, 0o600)
+                    self.assertEqual(publish.call_args.args[:3], (path, dict(mode=0o600, content=data.hex()), pin))
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertEqual(path.stat().st_nlink, 1)
+                    self.assertFalse(tmp.exists())
+            other = self.root / "other"
+            os.link(path, other)
+            with self.assertRaises((ValueError, profile.Held)):
+                install.publish(path, data, 0o600)
+            self.assertTrue(other.samefile(path))
+
+    def test_finish_resumes_each_delivery_link_including_last_unit(self):
+        from contextlib import ExitStack
+        import stat
+        files = ("profile.json", "platform.pyz", "boot.sha256", "installation.json", install.UNIT)
+        for target in files:
+            with self.subTest(target=target), ExitStack() as stack:
+                work = self.root / ("cut-" + target)
+                work.mkdir()
+                dest = work / "dest"
+                units = work / "units"
+                units.mkdir()
+                cfg = dict(self.cfg, receipts=str(work/"receipts"), incidents=str(work/"incidents"))
+                args = SimpleNamespace(mode="plan", unit_dir=str(units), systemctl="manager", checksum="checksum")
+                def manager(binary, action, *options, **kwargs):
+                    if action == "show":
+                        return dict(LoadState="not-found", FragmentPath=str(units / install.UNIT),
+                                    DropInPaths="", NeedDaemonReload="no")[options[1]]
+                    return "disabled"
+                def filehash(path, **kw):
+                    return profile.sha(Path(path).read_bytes()) if Path(path).exists() else cfg["docker"]["sha256"]
+                for key, value in (("safe_path", Path), ("custody", Mock()), ("private_dir", Mock()),
+                                   ("filehash", filehash), ("systemctl", manager)):
+                    stack.enter_context(patch.object(install, key, value))
+                stack.enter_context(patch.object(install.sys, "version_info", (3, 13)))
+                stack.enter_context(patch.object(profile, "unit_custody"))
+                real_publish = profile.publish_unit
+                def publish(path, entry, *args):
+                    with patch.object(stat, "S_IMODE", return_value=entry["mode"]):
+                        real_publish(path, entry, *args)
+                stack.enter_context(patch.object(profile, "publish_unit", publish))
+                link = os.link
+                def cut(src, dst):
+                    link(src, dst)
+                    if Path(dst).name == target:
+                        raise KeyboardInterrupt
+                def finish():
+                    if install.delivery_pending(dest, units):
+                        args.mode = "plan"
+                        args.plan_sha256 = install.install_files(args, dest, "fixture", b"profile", cfg)["planSha256"]
+                        args.mode = "apply"
+                        install.install_files(args, dest, "fixture", b"profile", cfg)
+                    args.mode = "verify"
+                    return install.administer(args, dest, "fixture")
+                with patch.object(os, "link", cut), self.assertRaises(KeyboardInterrupt):
+                    finish()
+                path = (units if target == install.UNIT else dest)/target
+                self.assertEqual(path.stat().st_nlink, 2)
+                self.assertEqual(finish()["status"], "VERIFIED")
+                self.assertEqual(path.stat().st_nlink, 1)
+                self.assertEqual(sorted(p.name for p in dest.iterdir()), sorted(files[:-1]))
 
     def test_loaded_old_launcher_or_return_blocks_finish(self):
         work = self.root/"guard-retirement"

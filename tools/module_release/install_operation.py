@@ -133,6 +133,7 @@ def plan(p, runtime=None, *, resume=None):
             require(matches(SHA, resume), "PLAN_DIGEST_REQUIRED")
             root = Path(p["journal"]) / resume
             require((root / "install-intent.json").is_file() and not (root / "park-intent.json").exists()
+                    and not (root / "install-return.json").exists()
                     and not (root / "failure.json").exists(), "INSTALL_RESUME_UNAVAILABLE")
         body, req, defaults = observe(p, rt, resume=resume)
         stamp = hashlib.sha256(frame_spec.canonical(body)).hexdigest()
@@ -358,7 +359,12 @@ def finish(p, rt, root, req, defaults, networks, cid):
 
 
 def install_claim(p, req, stamp):
-    return {"module": p["module"], "requestSha256": public_output.binding("install.request", req), "planSha256": stamp}
+    claim = {"module": p["module"], "requestSha256": public_output.binding("install.request", req), "planSha256": stamp}
+    if "generation" in p:
+        root = Path(p["journal"]) / stamp
+        if not (root / "install-intent.json").exists() or read(root, "install-intent.json") != claim:
+            claim["dispatch"] = "install-dispatch.json"
+    return claim
 
 
 def verify_creation(p, rt, root, body, req, defaults, cid):
@@ -414,19 +420,34 @@ def restart_custody(path):
                     for p in (path, *path.parents)), "RESTART_CUSTODY")
 
 
-def restarted(root, doc, observed, original):
-    """The controller writes this private witness after checking the gate, before USR1."""
-    path = RESTART_RECEIPTS/("restart-"+root.name+".json")
-    if not path.is_file() or path.is_symlink():
-        return False
-    restart_custody(path)
-    witness = read(path.parent, path.name)
+def restarted(root, doc, observed, original, rt, name):
+    """Accept the exact restart witness or a still gated, interrupted start."""
     state = doc["State"]
-    return (original["cid"] == doc["Id"] and observed["stableFrameSha256"] == original["stableFrameSha256"]
-            and observed["epoch"]["restartCount"] == original["epoch"]["restartCount"]
-            and witness == dict(cid=doc["Id"], planSha256=root.name, startedAt=state["StartedAt"], pid=witness["pid"])
-            and type(witness["pid"]) is int and witness["pid"] > 0
-            and (state["Pid"] == witness["pid"] if state["Running"] else state["Pid"] == 0 and state["Status"] == "exited"))
+    if (original["cid"] != doc["Id"] or observed["stableFrameSha256"] != original["stableFrameSha256"]
+            or observed["epoch"]["restartCount"] != original["epoch"]["restartCount"]):
+        return False
+    path = RESTART_RECEIPTS/("restart-"+root.name+".json")
+    if path.is_file() and not path.is_symlink():
+        restart_custody(path)
+        witness = read(path.parent, path.name)
+        if witness.get("startedAt") == state["StartedAt"]:
+            pid = witness.get("pid")
+            return (witness == dict(cid=doc["Id"], planSha256=root.name, startedAt=state["StartedAt"], pid=pid)
+                    and type(pid) is int and pid > 0
+                    and (state["Pid"] == pid if state["Running"] else state["Pid"] == 0 and state["Status"] == "exited"))
+    gate = RESTART_RECEIPTS/("gate-"+doc["Id"]+".state")
+    if not state["Running"] or not gate.is_file() or gate.is_symlink():
+        return False
+    restart_custody(gate)
+    intent = read(gate.parent, gate.name)
+    previous = intent.get("previousStartedAt")
+    profile = intent.get("profileSha256")
+    launch = dict(imageId=doc["Image"], entrypoint=doc["Config"]["Entrypoint"], command=doc["Config"]["Cmd"])
+    starting = dict(phase="starting", cid=doc["Id"], planSha256=root.name, containerName=name,
+                    previousStartedAt=previous, profileSha256=profile, gateSha256=digest(launch))
+    armed = dict(starting, phase="armed", startedAt=state["StartedAt"], pid=state["Pid"])
+    return (matches(SHA, profile) and isinstance(previous, str) and previous and previous != state["StartedAt"]
+            and intent in (starting, armed) and rt.process(doc, gated=True))
 
 
 def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
@@ -442,14 +463,19 @@ def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
         require(owner is None or owner["Id"] == cid, "CUSTODY_NAME_OCCUPIED")
     observed = park_proof(doc)
     original = read(root, "gate-run.json") if (root/"gate-run.json").exists() else None
-    governed = (failure is None and original and (root/"receipt.json").exists()
-                and observed["epoch"] != original["epoch"] and restarted(root, doc, observed, original))
+    changed = (failure is None and original and (root/"receipt.json").exists()
+               and observed["epoch"] != original["epoch"])
     if continuing:
         claim = read(root, "park-intent.json")
         require(claim["cid"] == cid and (observed["frameSha256"] == claim["frameSha256"]
                 or same_stopped_run(doc, observed, claim)),
                 "PARK_GENERATION_CHANGED")
+        # A stopped gate can no longer be inspected. Its verified epoch is
+        # already pinned by the park intent, before any stop or disconnection.
+        governed = changed and (claim.get("restartOf") == original["frameSha256"]
+                                or restarted(root, doc, observed, original, rt, p["container"]))
     else:
+        governed = changed and restarted(root, doc, observed, original, rt, p["container"])
         claim = observed
         if not never_started(doc):
             require(read(root, "start-intent.json") == {"cid": cid}, "GENERATION_CHANGED")
@@ -472,7 +498,7 @@ def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
     if not continuing:
         if failure is not None:
             confirm(root, "failure.json", {"reason": reason(failure)})
-        record(root, "park-intent.json", claim)
+        record(root, "park-intent.json", dict(claim, restartOf=binding["generation"]) if governed else claim)
 
     def check(current, first):
         verify_frame(p, current, req, defaults, networks, cid, parking=continuing or not first)
@@ -574,11 +600,18 @@ def rollback(p, stamp, runtime=None):
         body = public_output.use_plan(read(root, "plan.json"))
         require(body["operation"] == "module-install" and digest(body) == stamp
                 and body["profileSha256"] == public_output.binding("profile", p), "PLAN_CHANGED")
-        if "generation" in p and not (root / "created.json").exists():
+        if "generation" in p and (not (root / "created.json").exists()
+                                  or read(root, "created.json")["cid"] is None):
             defaults = rt.image_defaults(p["ci"]["imageId"])
             req = approved_create(p, root, body, defaults)
             confirm(root, "install-return.json", {"planSha256": stamp})
-            create_install(p, rt, root, body, req, defaults, install_claim(p, req, stamp), returning=True)
+            cid = create_install(p, rt, root, body, req, defaults, install_claim(p, req, stamp), returning=True)
+            if cid is None:
+                # The window pairs parked with the CREATE outcome. Null denotes
+                # verified absence and must never be passed to an Engine method.
+                result = dict(status="ROLLED_BACK", cid=None, planSha256=stamp)
+                confirm(root, "parked.json", result)
+                return result
         require((root / "created.json").exists(), "CREATE_UNCERTAIN")
         cid = read(root, "created.json")["cid"]
         require(matches(SHA, cid), "CREATE_UNCERTAIN")
@@ -815,7 +848,8 @@ def create_install(p, rt, root, body, req, defaults, claim, *, returning=False):
         return dispatch_create(p, rt, req)
 
     return operation.reconcile(root, "install", claim, observed, None if returning else create,
-                               proof="created.json", attempts=p["readiness"]["attempts"], pause=rt.pause)["cid"]
+                               proof="created.json", attempts=p["readiness"]["attempts"], pause=rt.pause,
+                               dispatch=claim.get("dispatch"))["cid"]
 
 
 def start_once(rt, root, cid):

@@ -192,6 +192,44 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(doc["NetworkSettings"]["Networks"], {})
         self.assertEqual(doc["Mounts"][0]["Source"], "/srv/fixture/data")
 
+    def test_return_during_restart_before_final_witness(self):
+        for phase in ("starting", "armed", "admitted"):
+            with self.subTest(phase=phase):
+                case = InstallTest()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                stamp = case.plan()
+                self.assertEqual(case.apply(stamp)["status"], "READY")
+                root = case.root/stamp
+                doc = case.rt.docs[fixture.OLD]
+                gate = dict(imageId=doc["Image"], entrypoint=doc["Config"]["Entrypoint"], command=doc["Config"]["Cmd"])
+                intent = dict(phase="starting" if phase == "starting" else "armed", cid=fixture.OLD, planSha256=stamp,
+                              containerName=case.p["container"], previousStartedAt=doc["State"]["StartedAt"],
+                              profileSha256="a"*64, gateSha256=install.digest(gate))
+                if phase != "starting":
+                    intent.update(startedAt="second", pid=234)
+                doc["State"].update(StartedAt="second", Pid=234)
+                case.rt.gates.add(fixture.OLD)
+                path = root/("gate-"+fixture.OLD+".state")
+                with patch.object(install, "RESTART_RECEIPTS", root), patch.object(install, "restart_custody"):
+                    for bad in (dict(planSha256="d"*64), dict(cid="c"*64), dict(previousStartedAt="second"),
+                                dict(gateSha256="f"*64), dict(pid=333)):
+                        path.write_text(json.dumps(intent | bad))
+                        self.assertEqual(install.rollback(case.p, stamp, case.rt)["reason"], "GENERATION_CHANGED")
+                    path.write_text(json.dumps(intent))
+                    if phase == "admitted":
+                        case.rt.gates.remove(fixture.OLD)
+                        operation.record(root, "restart-"+stamp+".json",
+                                         dict(cid=fixture.OLD, planSha256=stamp, startedAt="second", pid=234))
+                    # Resume isolation even when the process supplying the gate proof has stopped.
+                    stop = case.rt.stop
+                    def interrupt(cid):
+                        stop(cid)
+                        raise KeyboardInterrupt
+                    with patch.object(case.rt, "stop", interrupt), self.assertRaises(KeyboardInterrupt):
+                        install.rollback(case.p, stamp, case.rt)
+                    case.assert_parked(stamp)
+
     def test_return_requires_restart_witness_for_exact_epoch(self):
         stamp = self.plan()
         self.assertEqual(self.apply(stamp)["status"], "READY")
