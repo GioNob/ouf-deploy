@@ -146,10 +146,10 @@ EXCHANGE = "gateway.rowModel.exchangeHost"
 
 # Closed inventory of publisher selectors. A new ID or path requires review here.
 ROUTES = {
-    "authorization-ths-api": Route(AVVIO, None, "GET POST", ("/trusted-human/authorization/api/proposals/*",), "ouf-onboarding"),
+    "authorization-ths-api": Route(AVVIO, None, "GET POST", ("/trusted-human/authorization/api/proposals/*", "/trusted-human/authorization/api/permissions", "/trusted-human/authorization/api/revocations"), "ouf-onboarding"),
     "authorization-ths-login": Route(AVVIO, None, "GET", ("/oauth2/authorization/ouf-ths", "/login/oauth2/code/ouf-ths"), "ouf-onboarding"),
     "authorization-ths-logout": Route(AVVIO, None, "POST", ("/trusted-human/authorization/logout",), "ouf-onboarding"),
-    "authorization-ths-page": Route(AVVIO, None, "GET", ("/trusted-human/authorization/", "/trusted-human/authorization/permissions.js", "/trusted-human/authorization/permissions.css"), "ouf-onboarding"),
+    "authorization-ths-page": Route(AVVIO, None, "GET", ("/trusted-human/authorization/", "/trusted-human/authorization/permissions.js", "/trusted-human/authorization/permissions.css", "/trusted-human/authorization/session.js"), "ouf-onboarding"),
     "codelist-artifact-i-receipt": Route(AVVIO, EXCHANGE, "POST", ("/api/internal/v1/semantic/row-model/codelist/artifact",), "ouf-semantic-registry"),
     "codelist-catalog": Route(AVVIO, EXCHANGE, "POST", ("/api/internal/v1/semantic/row-model/catalog",), "ouf-semantic-registry"),
     "codelist-check-i": Route(AVVIO, EXCHANGE, "POST", ("/api/internal/v1/ingestion/mapping-compatibility",), "ouf-ingestion-runtime"),

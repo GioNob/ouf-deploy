@@ -1,0 +1,42 @@
+name: Tutte le rotte vere su APISIX vero
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-rotte.yml
+      - tests/integration/prova_rotte.py
+      - tests/test_gateway_release.py
+      - tools/site_profile/foundation.py
+      - tools/privileged_executor/gateway_*.py
+      - tools/chatbot_file_cohort/assets/apisix/**
+
+permissions:
+  contents: read
+
+env:
+  APISIX: apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281
+  ETCD: quay.io/coreos/etcd:v3.5.17
+
+jobs:
+  rotte:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-api-gateway
+          # The Gateway revision whose selectors gateway_policy.ROUTES declares.
+          ref: 2cb6e5e80f2a6ff8e991b7e68d41e4d29dcb04f0
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Ogni rotta accettata e riletta uguale
+        run: |
+          set -eu
+          python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema
+          for image in "$APISIX" "$ETCD"; do
+            docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
+          done
+          OUF_GATEWAY_SOURCE="$PWD/.pairwise/gateway" python3 -B tests/integration/prova_rotte.py "$APISIX" "$ETCD"
