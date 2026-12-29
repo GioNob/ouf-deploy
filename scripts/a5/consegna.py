@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -435,6 +436,11 @@ def main(argv=None):
         print("In attesa — ripetere la raccolta", file=sys.stderr)
         return 75
     except (Stop, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        if not isinstance(exc, Stop):
+            # Where it stopped, never the message: it may carry a value of the site.
+            for frame in traceback.extract_tb(exc.__traceback__)[-4:]:
+                if Path(frame.filename).is_relative_to(REPO):
+                    print("Posizione", Path(frame.filename).name, frame.lineno, type(exc).__name__, file=sys.stderr)
         print(exc if isinstance(exc, Stop) else str(getattr(exc,"filename",None) or args.action)
               +" — verificare file e prerequisiti", file=sys.stderr)
         return 2
