@@ -1,5 +1,135 @@
 # Cattura fuori host e ricostruzione su un secondo host
 
+## Sito nuovo A5 con Keycloak locale
+
+Usare la stessa revisione deploy sul PC e per il soccorso. Conservare il
+checkout completo e il binario age verificato fuori macchina insieme alle
+istruzioni per DNS, rete, orologio e accesso amministrativo. Conservare
+l'identità privata age separatamente. La macchina di raccolta del kit
+include age fra i pacchetti Debian. Una consegna composta prima di questa
+modifica va verificata per la presenza del programma e dei pacchetti.
+
+Questa procedura richiede la generazione A5 dedicata, runner locale, senza
+R3, con il solo motore del sito e volumi locali. Concordare il fermo
+notturno e sospendere i cambi di versione. La durata comprende la lettura
+e la cifratura di tutti i dati e delle immagini. Il profilo fisico
+`physical=a5` del manifest v2 usa `docker-inventory.age` e
+`host-files.age`. Aprirlo con i comandi sotto. Le procedure logiche più
+avanti restano per il laboratorio. Possono escludere dati e chiavi e non
+sono accettate da `ripristina`.
+
+### Prima copia
+
+Sulla macchina del sito predisporre un file JSON root 0600 fuori dalle
+radici salvate. Sostituire tutti i segnaposto. Usare campioni sintetici
+stabili, ancora disponibili dopo la conservazione ordinaria.
+
+```json
+{
+  "generation": "<generazione>",
+  "recipients": ["<destinatario pubblico age>"],
+  "minFreeMiB": 4096,
+  "keep": 3,
+  "sample": {
+    "practice": "<UUID pratica CSV visibile>",
+    "object": "<UUID oggetto urbano attivo con revisione corrente>",
+    "asset": "<UUID file originale conservato, massimo 32 MiB>",
+    "slug": "<nome della distribuzione CSV pubblicata>"
+  }
+}
+```
+
+Tenere le copie in una directory privata dedicata. Sul server la directory
+è `/var/backups/ouf-a5`. Da root nella versione installata eseguire
+
+```sh
+A5="/opt/$GENERAZIONE-deploy/scripts/a5/ripristina.py"
+python3 -I -B "$A5" programma "$PROFILO"
+python3 -I -B "$A5" salva
+python3 -I -B "$A5" ultima
+systemctl list-timers 'ouf-salvataggio*'
+```
+
+Annotare separatamente il pin del manifest e la cartella restituiti.
+`programma` abilita la copia alle 02:30 locali e il controllo orario.
+Servono spazio per una copia aggiuntiva e il margine configurato.
+Il server conserva le ultime `keep` copie e quella confermata se è più
+vecchia. La rotazione segue la verifica dopo la riaccensione.
+In caso di errore controllare il journal e gli avvisi locali
+(`daemon.alert` e `wall`). Se il processo manuale è stato ucciso usare
+`python3 -I -B "$A5" riaccendi`. Il servizio ha anche un recupero in uscita.
+Un campione ritirato o scaduto impedisce la convalida della nuova copia.
+Per cambiare campioni aggiornare il profilo privato 0600 installato in
+`/var/backups/ouf-a5/profilo.json` e provare subito `salva`.
+
+### PC del custode
+
+Usare un alias SSH già verificato per l'accesso amministrativo abilitato
+anche a SCP, senza inoltro dell'agente. Sul PC, da una copia fidata del
+deploy, eseguire almeno giornalmente (anche con l'utilità di pianificazione
+del PC). Il percorso remoto è quello assoluto di `$A5` sopra.
+
+```sh
+python -I -B scripts/a5/ripristina.py preleva "$ALIAS" "$A5" "$COPIE" "$IDENTITA"
+python -I -B scripts/a5/ripristina.py verifica "$COPIE/$CARTELLA" "$IDENTITA" "$PIN"
+```
+
+La cartella padre deve già esistere ed essere dedicata a un solo sito.
+Usare un disco privato cifrato anche per i temporanei di apertura.
+Il PC confronta le impronte, apre gli archivi e controlla i membri prima
+di confermare via SSH. Conserva una copia al giorno per gli ultimi 14 giorni
+disponibili, una per il mese corrente e tre mensili precedenti fra i mesi
+disponibili. Elimina solo le cartelle marcate dal prelievo.
+Il comando server `controlla` segnala conferma mancante o età di almeno
+48 ore della copia o della conferma. Una nuova lettura della stessa copia
+non azzera il contatore. Il solo avviso locale non rileva un server spento.
+
+### Dopo la perdita
+
+Isolare la vecchia macchina e preparare una Debian 13 amd64 pulita con
+Python 3.13, age, GNU tar, systemd, ip, nome e indirizzo coerenti con la
+consegna e ora sincronizzata. Riapplicare DNS e `ingressi/hosts` del kit.
+Usare la stessa organizzazione dei dischi, con le destinazioni sullo
+stesso filesystem della radice, supporto per attributi estesi e spazio
+sia per l'archivio in chiaro sia per l'estrazione. Usare un checkout
+fidato root esterno alle destinazioni, per esempio sotto `/root`. Da root
+con il supporto di soccorso privato e l'identità 0600 montata solo qui
+
+```sh
+python3 -I -B scripts/a5/ripristina.py ripristina "$COPIA" "$IDENTITA" "$PIN"
+ouf-stato
+systemctl list-timers 'ouf-salvataggio*'
+```
+
+Usare il pin custodito separatamente. Una copia cifrata per una chiave
+pubblica non autentica da sola il mittente. Il comando esegue codice
+ripristinato con privilegi di amministrazione. Usare solo una copia fidata.
+Con 75 ripetere lo stesso comando, con 2 correggere la causa indicata.
+Non rimuovere il giornale `/var/lib/ouf-ripristino.json`. Dopo il successo
+il comando rifiuta la riesecuzione. Rimuovere il supporto privato e verificare
+il login HUMAN e l'ingresso esterno prima di aprire il traffico.
+Il controllo automatico effettua un nuovo grant di servizio firmato,
+verifica la pratica con la promozione UDP, l'oggetto e la revisione,
+l'originale S3 rispetto alla banca, il CSV pubblico e la politica attiva.
+Verificare subito una nuova copia fuori macchina.
+
+### Perimetro
+
+Si recuperano lo stato fisico di PostgreSQL 17 (cinque banche applicative
+e `ouf_iam`), la directory del deposito SeaweedFS, etcd e la pubblicazione
+statica, il mirror iniziale e gli aggiornamenti OntoPiA, giornali, codice,
+pacchetti, motore e immagini, unità e materiali TLS compreso Caddy se attivo.
+Il ripristino fisico conserva identificatori, ruoli e OID legati alle ricevute.
+Non eseguire anche un import logico o un secondo bootstrap IAM.
+Sono riservati in particolare `issuer.key`, `postgres.key` o `server.key`,
+`truststore`, `clients/*`, `fingerprint`, `mcp-fingerprint`, `csv-semantic`,
+`udp-private-value`, `onboarding-private-value`, le credenziali S3 e delle
+banche, le chiavi del realm e il materiale ACME. La chiave privata age, le
+chiavi SSH, la firma R3 e l'account di un runner esterno rimangono fuori.
+Per TLS fornito dall'ente predisporre anche i file esterni per il prossimo
+rinnovo. La copia contiene la coppia attiva installata.
+
+
 ## Profilo v2, ricognizione e copia
 
 Il [modello parametrico](../config/capture-profile-v2.example.json) mostra i campi.

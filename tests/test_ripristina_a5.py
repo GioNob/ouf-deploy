@@ -1,0 +1,191 @@
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.a5 import ripristina as cli, campione
+from scripts.a5 import sito_freddo as host
+from capture.contract import Held, digest_file, sha
+
+
+class Site(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.use = stack.enter_context
+        self.tmp = Path(self.use(tempfile.TemporaryDirectory()))
+        self.use(patch.object(cli, "ROOT", self.tmp))
+        self.use(patch.object(cli, "ACK", self.tmp/"ack"))
+        self.pin = "9"*64
+
+    def test_restore_retries_only_incomplete_steps(self):
+        machine = self.tmp/"id"
+        machine.write_bytes(b"fixture")
+        stage = self.tmp/"stage"
+        journal = self.tmp/"journal"
+        target = self.tmp/"site"
+        media = self.tmp/"media"
+        tar = self.tmp/"archive"
+        tar.touch()
+        paths = list(map(str,[media,target]))
+        data = dict(generation="test",backup=dict(generation="test",sample={}),sample={},
+                    witnesses=dict.fromkeys(cli.CHECKS,self.pin),
+                    catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"}),
+                    units=[host.BOOT],enabled=[host.BOOT],paths=paths,account={})
+        self.use(patch.object(host,"generation",return_value=target))
+        self.use(patch.object(host,"selected",return_value=paths))
+        self.use(patch.object(host,"digest_file",return_value=digest_file(machine)))
+        self.use(patch.object(host,"UNITS",self.tmp))
+        self.use(patch.object(host,"STAGE",stage))
+        self.use(patch.object(host,"JOURNAL",journal))
+        self.use(patch.object(host,"custody"))
+        self.use(patch.object(host.m,"validate"))
+        self.use(patch.object(host.m,"runtime"))
+        self.use(patch.object(host.m,"accounts"))
+        self.use(patch.object(host.m.seed,"trusted"))
+        def extract(tar,root):
+            for p in (media,target):
+                (root/p.relative_to(p.anchor)).mkdir(parents=True)
+            machine = dict(generation="test",iamKind="keycloak-ouf",paths=dict(root=str(target)))
+            (root/media.relative_to(media.anchor)/"macchina.json").write_text(json.dumps(machine))
+        unpack = self.use(patch.object(host.cold,"extract",side_effect=extract))
+        def prepare(machine, account, log):
+            log.step("accounts",lambda:None)
+        self.use(patch.object(host,"prepare_machine",side_effect=prepare))
+        activate = self.use(patch.object(host,"activate",side_effect=[TimeoutError(),None]))
+        self.use(patch.object(host,"wake"))
+        check = self.use(patch.object(host,"verify_site",side_effect=[TimeoutError(),None]))
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                host.restore(data,tar,self.pin,lambda cfg:None)
+            self.assertFalse(json.loads(journal.read_text())["finished"])
+        host.restore(data,tar,self.pin,lambda cfg:None)
+        self.assertEqual((unpack.call_count,activate.call_count,check.call_count),(1,2,2))
+        with self.assertRaises(Held):
+            host.restore(data,tar,self.pin,lambda cfg:None)
+
+    def test_retry_after_full_disk_always_wakes(self):
+        marker = self.tmp/"resume"
+        self.use(patch.object(host,"RESUME",marker))
+        self.use(patch.object(host,"custody"))
+        self.use(patch.object(host.os,"sync",create=True))
+        self.use(patch("tools.platform_restart.identity.maintenance_lock"))
+        log = []
+        def command(*args,**kwargs):
+            log.append(args)
+            return "inactive" if "show" in args else ""
+        self.use(patch.object(host,"command",command))
+        self.use(patch.object(host.cold,"seal",side_effect=Held("CAPTURE_FREE_SPACE")))
+        with self.assertRaises(Held):
+            host.stopped_copy({},self.tmp,dict(enabled=[host.BOOT,"ouf-guardian.timer"]))
+        self.assertIn(("/usr/local/sbin/ouf-spegni",),log)
+        self.assertIn(("/usr/local/sbin/ouf-accendi",),log)
+        self.assertEqual(log[-1],("systemctl","start","ouf-guardian.timer"))
+        self.assertFalse(marker.exists())
+
+    def test_busy_writer_blocks_before_sealing(self):
+        self.use(patch.object(host,"RESUME",self.tmp/"resume"))
+        self.use(patch.object(host,"resume"))
+        self.use(patch("tools.platform_restart.identity.maintenance_lock"))
+        seal = self.use(patch.object(host.cold,"seal"))
+        self.use(patch.object(host,"command",side_effect=["","running"]))
+        with self.assertRaises(Held):
+            host.stopped_copy({},self.tmp,dict(enabled=[host.BOOT]))
+        seal.assert_not_called()
+
+    def test_ack_after_open_only(self):
+        remote = self.tmp/"remote"
+        remote.mkdir()
+        for k in ("manifest.json","host-files.age","docker-inventory.age"):
+            (remote/k).write_bytes(k.encode())
+        run = "0"*20
+        info = dict(folder=run,pin=digest_file(remote/"manifest.json"))
+        def copy(args):
+            name = args[-2].split("/")[-1]
+            Path(args[-1]).write_bytes((remote/name).read_bytes())
+        def manifest(folder,pin):
+            return dict(archives={p.stem:dict(cipherBytes=p.stat().st_size,cipherSha256=digest_file(p))
+                                  for p in remote.glob("*.age")})
+        ssh = self.use(patch.object(cli.transfer,"ssh",return_value=json.dumps(info)))
+        self.use(patch.object(cli.transfer,"execute",copy))
+        self.use(patch.object(cli.cold,"manifest",manifest))
+        args = ("laboratorio","/private/tool",self.tmp,self.tmp/"key","age")
+        with patch.object(cli.cold,"opened",side_effect=Held("CORRUPT")), self.assertRaises(Held):
+            cli.fetch(*args)
+        self.assertEqual(ssh.call_count,1)
+        with patch.object(cli.cold,"opened") as opened:
+            opened.return_value.__enter__.return_value = ({},None)
+            with patch.object(host,"inventory",side_effect=Held("A5_DATABASES")), self.assertRaises(Held):
+                cli.fetch(*args)
+            self.assertEqual(ssh.call_count,2)
+            with patch.object(host,"inventory"):
+                self.assertEqual(cli.fetch(*args),info)
+        self.assertTrue(opened.call_args.kwargs["off_host"])
+        self.assertEqual(ssh.call_args.args[-3:],("conferma",run,info["pin"]))
+
+    def test_pc_preserves_daily_and_previous_months(self):
+        day = 86400*1000000
+        runs = [f"{i*day:020d}" for i in range(160)]
+        expired = cli.pc_expired(runs)
+        self.assertTrue(set(runs[-14:]).isdisjoint(expired))
+        self.assertIn(runs[0],expired)
+        self.assertIn(len(runs)-len(expired),(16,17))
+
+    def test_old_copy_does_not_clear_alarm(self):
+        run = "0"*20
+        (self.tmp/run).mkdir()
+        (self.tmp/run/"manifest.json").touch()
+        with patch.object(cli.cold,"manifest"):
+            cli.acknowledge(run,self.pin)
+        with self.assertRaises(Held):
+            cli.monitor()
+
+    def test_scheduling_and_no_secret(self):
+        with patch.object(cli,"SCRIPT",Path("/opt/example/scripts/a5/ripristina.py")):
+            units = cli.units()
+        raw = b"\n".join(units.values())
+        for part in (b"OnFailure=",b"02:30:00",b"hourly",b"Persistent=yes",b"ExecStopPost=",b"daemon.alert"):
+            self.assertIn(part,raw)
+        self.assertNotIn(b"identity",raw)
+
+    def test_inventory_rejects_foreign_units_and_paths(self):
+        with self.assertRaises(Held):
+            host.selected("demo",["unrelated.service"])
+        with self.assertRaises(Held):
+            host.selected("../other",[host.BOOT])
+        paths = host.selected("demo",[host.BOOT])
+        for path in ("/srv/demo","/var/lib/docker","/var/lib/containerd",
+                     "/opt/demo-media","/opt/demo-deploy","/etc/ouf/demo","/opt/ouf-platform"):
+            self.assertIn(path,paths)
+        self.assertNotIn("/etc",paths)
+
+    def test_published_practice_bound_to_promoted_generation(self):
+        sample = dict.fromkeys(["practice","object"],"00000000-0000-0000-0000-000000000001")
+        batch = dict(instanceReceipt={},receipts={k:dict(database=k) for k in ("udp","onboarding")})
+        practice = b'["lot","hash","bundle","12"]'
+        for generation in (b'["hash","bundle","12","head"]',b'["hash","other","12","head"]'):
+            with patch.object(campione,"sql",side_effect=[practice,generation,self.pin.encode()]):
+                if b"other" in generation:
+                    with self.assertRaises(cli.SiteHeld):
+                        campione.rows(batch,sample)
+                else:
+                    self.assertEqual(campione.rows(batch,sample)[0],sha(practice))
+
+    def test_original_compared_with_database(self):
+        from tools.storage import generation as g
+        store = dict(root=str(self.tmp), prefixes=dict(onboarding="managed-files/"),
+                     configDir="conf",identities=dict(onboarding="a"),
+                     renewal=dict(clients=dict(onboarding=dict(bucket="test"))))
+        self.use(patch.object(g.site,"configure"))
+        self.use(patch.object(g,"credentials"))
+        self.use(patch.object(campione,"read_json",return_value=dict(identities=[dict(name="a")])))
+        self.use(patch.object(campione,"sql",return_value=json.dumps([
+            "object://managed-files/example","sha256:"+sha(b"file"),4])))
+        args = (store,dict(instanceReceipt={},receipts=dict(onboarding=dict(database="test"))),
+                "00000000-0000-0000-0000-000000000001")
+        with patch.object(g,"request",return_value=(200,b"file")):
+            self.assertEqual(campione.original(*args),sha(b"file"))
+        with patch.object(g,"request",return_value=(200,b"else")), self.assertRaises(cli.SiteHeld):
+            campione.original(*args)

@@ -40,7 +40,7 @@ def run(*args, data=None, ok=True):
     return r.stdout.decode().strip() if ok else r
 
 
-def main(postgres, image, python, *_, chatbot=None):
+def main(postgres, image, python, *_, chatbot=None, recovery=None):
     os.environ["MSYS_NO_PATHCONV"] = "1"
     marks = []
 
@@ -144,6 +144,8 @@ def main(postgres, image, python, *_, chatbot=None):
                 for v in reversed(victims):
                     run("docker","start",NAME+v)
                 mark(name+": riparte da solo con la stessa chiave", ready(token, 150, "-kc") == first)
+            if recovery:
+                recovery(psql, token, ready, first)
         finally:
             for v in ("-kc","-pg"):
                 run("docker","rm","-f","-v",NAME+v,ok=False)
