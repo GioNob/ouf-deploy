@@ -27,7 +27,7 @@ PARAM = "ingressi/parametri.json"
 SUMS = "SHA256SUMS"
 IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8", "control")
 SOURCES = {
-    "onboarding": ["contracts/row-control-routes.schema.json",
+    "onboarding": ["catalogue/certificate-settings-capabilities.json", "contracts/row-control-routes.schema.json",
                    *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
     "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
                 "tools/gateway_operational_collector.py",
@@ -113,7 +113,7 @@ def validate(p):
             "parametri.json — completare deploy")
     from tools.site_profile import csv_config
     csv_config.retention(p)
-    access.native_sources(p["nativeSources"])
+    access.native_registry(p["nativeMode"], p["nativeSources"])
     tls.options(p)
     if p["runner"]:
         require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],

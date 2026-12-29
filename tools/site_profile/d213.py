@@ -41,6 +41,9 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+FIRST_SECRETS = ACCESS_SECRETS + ("client-certificates",)
+
+
 def inputs(site, folder, inbox=None):
     require({"r3", "semanticR3"}.isdisjoint(site), "Distinta R3 obsoleta. Rigenerare senza R3.")
     errors = []
@@ -493,9 +496,14 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
             with tempfile.TemporaryFile() as archive:
                 contract.package(dict(ci=site["modules"]["onboarding"]["ci"], inbox=str(inbox or folder)), archive)
                 history = java_rows(archive, MODULES["onboarding"][3], "classpath:db/migration", None)
-            if any(r["script"] == "V122__certificate_settings.sql" for r in history):
+            present = any(r["script"] == "V122__certificate_settings.sql" for r in history)
+            first = "nativeMode" in a["control"]
+            require(not first or present, "certificate-settings richiede Onboarding V122")
+            if present:
                 require("authorization" in site and "client-certificates" in site["secrets"]
-                        and option.keys() == {"enabled", "client", "gid"} and "certificates" not in a["clients"],
+                        and option.keys() == {"enabled", "client", "gid"}
+                        and (a["clients"].get("certificates") == option["client"] if first
+                             else "certificates" not in a["clients"]),
                         "Certificate settings require authorization, client, gid and client-certificates")
                 a["certificateSettings"] = option
                 a["clients"]["certificates"] = option["client"]

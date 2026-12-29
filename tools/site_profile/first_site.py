@@ -137,7 +137,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     ip = lambda i: str(subnet[i])
     zone = settings["zone"]
     site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
-                observer=settings["observer"], attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
+                observer=settings["observer"], attempts=120, modules={}, secrets=list(d213.FIRST_SECRETS),
                 domain=settings.get("tls", {}).get("api") or "api."+zone, realm=settings["realm"],
                 tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
                 iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
@@ -164,7 +164,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
             renewal["clients"][name].update(jdk[name], name=m["container"], uid=MODULES[name][0],
                 application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
-    clients.update(control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    clients.update(certificates="ouf-certificati", control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     from .evidence import PROFILES
     clients.update({role: "ouf-"+role for role in PROFILES})
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
@@ -180,12 +180,13 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         m8Host="batch."+zone, statePort=8444, timeoutSeconds=3, installationId=prefix,
         eligibleFrom=None, schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081, ip=ip(42), uid=11235,
-                     image=cfg["control"], sources=settings.get("nativeSources", {})),
+                     image=cfg["control"], nativeMode=settings["nativeMode"], sources=settings["nativeSources"]),
+        certificateSettings=dict(enabled=True, client=clients["certificates"], gid=19001),
         openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
-    site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
+    site["authorization"] = dict(roles=dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv", openData="csv", vocabolari="esperto",
                                 amministratore=settings["adminRole"], lettore="lettore", scadenza="scadenza"))
     urls = access.origins(site)
     a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})

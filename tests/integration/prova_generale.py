@@ -180,7 +180,7 @@ def prepare(root, cfg, label):
                     "--entrypoint", "id", pg, "-u", "postgres")
     site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox",
-                           dict(zone=prefix+".test", tenant="lab", realm="lab", observer="lab_reader",
+                           dict(zone=prefix+".test", nativeMode="disabled", nativeSources={}, tenant="lab", realm="lab", observer="lab_reader",
                                 adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
     site["access"]["storage"]["networkId"] = storage_id
     certificates(root, site, int(pg_uid))

@@ -39,6 +39,13 @@ def materials(host):
     from tools.site_profile import control
     from scripts.a5 import evidence
     gateway = Path(host.cfg["sources"]["gateway"])
+    # Create both directories before the read-only mount and the first token renewal.
+    if "certificateSettings" in host.site["access"]:
+        name = "ouf-"+host.site["access"]["installationId"]+"-certificates.conf"
+        path = host.draft/name
+        require(ontopia.file_hash(path) == load(host.draft/"d213.json")["access"]["files"][name],
+                "Directory dei certificati discordanti")
+        run("systemd-tmpfiles", "--create", path)
     base.provision(host.root, gateway, host.draft, host.issue)
     control.prepare(host.site, gateway, host.work, host.issue)
     evidence.prepare(host, load(host.draft/"d213.json"))
@@ -516,7 +523,7 @@ class Host:
         from tools.storage.generation import verify_empty
         verify_empty(Path(self.site["access"]["storage"]["root"]))
         for p in (A2, CERT, UNITS/"ouf-certificati.timer", UNITS/"ouf-accendi.service",
-                  UNITS/"ouf-guardian.timer", recovery.DEST, recovery.STATE):
+                  UNITS/"ouf-guardian.timer", UNITS/"ouf-mcp-maintenance.timer", UNITS/"ouf-mcp-maintenance.service", recovery.DEST, recovery.STATE):
             require(not os.path.lexists(p), "Risorsa già presente "+str(p))
         require(not self.work.exists() or not any(self.work.iterdir()), "Directory servizi occupata")
 
@@ -865,9 +872,9 @@ class Host:
                 and ontopia.file_hash(original) == meta["unitSha256"]
                 and run("systemctl","show",alias.name,"-p","FragmentPath","--value") == str(original),
                 "Controllare profilo e unità di avvio installati")
-        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
+        for unit in (original.name,"ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
             require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
-        for timer in ("ouf-guardian.timer","ouf-certificati.timer"):
+        for timer in ("ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer"):
             run("systemctl","is-active",timer,wait=True)
         from tools.site_profile import control
         import time

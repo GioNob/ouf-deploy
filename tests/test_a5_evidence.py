@@ -99,7 +99,7 @@ class Readers(unittest.TestCase):
             self.assertNotIn("execution.enabled=true", props)
             self.assertNotIn("spring.datasource.password", props)
             self.assertIn("file:/config/"+role+".pem", props)
-            route, = [r for r in routes if r["kind"] == "routes" and fixtures.ROUTES[r["id"]].service == role]
+            route, = [r for r in routes if r["kind"] == "routes" and (fixtures.ROUTES | fixtures.DISCOVERY_ROUTES)[r["id"]].service == role]
             self.assertEqual(route["body"]["upstream"]["nodes"][0]["host"], reader["container"])
         with self.assertRaises(ValueError):
             evidence.compile_profiles(self.site, self.ctx, self.stage, {})
@@ -215,8 +215,7 @@ class Readers(unittest.TestCase):
 
     def test_composition(self):
         args = self.demo()
-        continuity.check(*args)
-        proof = load(self.stage/"strumenti.json")
+        proof, *_ = continuity.check_tools(*args)
         self.assertEqual(list(proof), ["proof"])
         self.assertEqual(proof["proof"]["links"][0]["service"], "ingestion-acquisition-reader")
 

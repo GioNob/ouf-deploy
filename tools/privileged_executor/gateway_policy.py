@@ -357,3 +357,41 @@ ROUTES = {
     "row-model-source": Route(APERTO, INTERNAL, "GET", ("/api/internal/v2/onboarding/row-model/source",), "ouf-onboarding"),
     "public-open-data": Route(None, PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution"),
 }
+
+
+# A5 retains the complete upstream publisher inventory. The only local additions
+# are derived deterministically from the two reviewed internal HUMAN templates.
+DISCOVERY_PATH = "/api/semantic/v1/operations/discovery"
+DISCOVERY_ROUTES = {
+    "semantic-discovery-operations-read": Route(APERTO, PUBLIC, "GET", (DISCOVERY_PATH,), "ouf-semantic-registry"),
+    "semantic-discovery-operations-resume": Route(APERTO, PUBLIC, "POST", (DISCOVERY_PATH+"/incidents/*",),
+                                                  "ouf-semantic-registry"),
+}
+
+
+def discovery_routes(resources, values):
+    import copy
+    by_id = {r["id"]:r["body"] for r in resources if r["kind"] == "routes"}
+    result = []
+    for rid, spec in DISCOVERY_ROUTES.items():
+        read = spec.methods == "GET"
+        template = "r4a-ingestion-human-quarantine-"+("read" if read else "retry")
+        body = copy.deepcopy(by_id[template])
+        plugins = body["plugins"]
+        oidc = plugins["openid-connect"]
+        if (body["labels"]["ouf-exposure"] != "internal" or body["methods"] != [spec.methods]
+                or not plugins["serverless-post-function"]["functions"]
+                or oidc.get("bearer_only") is not True or oidc.get("ssl_verify") is not True):
+            raise ValueError("Protezione HUMAN del recupero discovery discordante")
+        oidc["required_scopes"] = ["ouf.semantic.discovery.operations."+("read" if read else "resume")]
+        body.update(uri=spec.paths[0], host=values[PUBLIC], name=rid, desc="Recupero discovery Semantic")
+        body.pop("vars", None)
+        if not read:
+            uuid = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+            body["vars"] = [["uri", "~~", "^"+DISCOVERY_PATH+"/incidents/"+uuid+":resume$"]]
+        host = values["services.bindings."+spec.service]
+        port = values["services.ports."+spec.service]
+        body["upstream"] = dict(type="roundrobin", scheme="https", retries=0, pass_host="rewrite",
+                                upstream_host=host, nodes=[dict(host=host, port=port, weight=1)])
+        result.append(dict(kind="routes", id=rid, body=body))
+    return result

@@ -12,7 +12,7 @@ from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
 from test_site_access import package, synthetic
-from tools.privileged_executor.gateway_policy import ROUTES
+from tools.privileged_executor.gateway_policy import ROUTES, DISCOVERY_ROUTES
 from tools.site_profile import control
 
 
@@ -65,6 +65,18 @@ def publisher(folder, site):
             row = controls[body["uri"]]
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
+        if name == "trusted-human-onboarding-review":
+            prefix = "onboarding/certificate-settings/"
+            paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
+            body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]
+            body["plugins"]["serverless-pre-function"] = dict(functions=[
+                p.replace("-", "%-").replace(".", "%.")+"$" for p in paths])
+        if name == "semantic-human-decision":
+            body["plugins"]["openid-connect"] = dict(required_scopes=["ouf.semantic.approve"])
+        if name.startswith("r4a-ingestion-human-quarantine-"):
+            body["labels"]["ouf-exposure"] = "internal"
+            body["plugins"]["openid-connect"] = dict(bearer_only=True, ssl_verify=True)
+            body["plugins"]["serverless-post-function"] = dict(functions=["HUMAN"])
         if name in kit.access.NATIVE:
             body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
         if name == "mcp-authorization-policy-bundle-read":
@@ -214,7 +226,7 @@ class Delivery(unittest.TestCase):
         import json
         p = dict(self.p, ambiente="produzione", custode="custode", runner=True, zone="ente.example",
                  dnsName="host.ente.example", callback="https://chat.ente.example/callback",
-                 nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
+                 nativeMode="configured", nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
                  deploy=dict(self.p["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
         kit.validate(p)
         production = dict(self.data, runner=True, images=dict(self.data["images"], caddy="sha256:"+"c"*64))
@@ -230,7 +242,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(services["images"]["control"], site["access"]["control"]["image"])
         bundle = self.published(site)
         routes = kit.access.transport(site, bundle)["resources"]
-        self.assertEqual({r["id"] for r in routes if r["body"].get("status",1)}, set(ROUTES))
+        self.assertEqual({r["id"] for r in routes if r["body"].get("status",1)}, set(ROUTES) | set(DISCOVERY_ROUTES))
         for row in bundle["resources"]:
             if "upstream" in row["body"]:
                 peer, = row["body"]["upstream"]["nodes"]

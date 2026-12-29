@@ -7,7 +7,7 @@ from uuid import UUID
 from tools.iam_profile.plan import csv_additions
 from tools.module_release.contract import digest
 from tools.row_model_profiles import fields, load, require
-from . import access, evidence
+from . import access, evidence, human
 from .generate import _json, _write
 from .permission import UNTIL_REVOKED, instant, window
 
@@ -104,14 +104,32 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
-ONBOARDING_CATALOGUES = ("chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
+ONBOARDING_CATALOGUES = ("r4a-managed-profile-recovery", "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
                  "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
                  "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search")
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
 
-def catalogue(onboarding, mcp, gateway, certificates=False):
+def role_specs(roles):
+    if "operatore" not in roles:
+        return ROLES
+    result = dict(ROLES)
+    title, action, _, caps = result["titolare"]
+    caps = [c for c in caps.split() if not c.startswith("ouf.source.analysis.table-review.")]
+    result["titolare"] = (title, action+" e decide le proposte semantiche",
+                           "Può approvare, rifiutare, chiedere modifiche e ottenere il link per le proprie lavorazioni.",
+                           " ".join([*caps, human.REJECT, human.RUN_LINK]))
+    result["recuperoFile"] = ("Recupero dei propri file", "Riprende, annulla o concede nuovi tentativi",
+                               "Serve la proprietà del file e del lavoro di profilazione.", human.PROFILE+" "+human.RELEASE)
+    result["operatore"] = ("Operatore dei recuperi", "Riprende o annulla lavorazioni e risolve identità",
+                            "Interviene su quarantena, materializzazione e ricerca dell’ente. "
+                            "Vede identità anche sensibili e può revocare mandati di analisi.",
+                            " ".join(human.OPERATOR))
+    return result
+
+
+def catalogue(onboarding, mcp, gateway, certificates=False, roles=None):
     entries = {}
 
     def add(owner, cap, operation, actor, scope=None):
@@ -127,13 +145,18 @@ def catalogue(onboarding, mcp, gateway, certificates=False):
             fields(d, "capabilityId operation requiredScope allowedActors")
             actor, = d["allowedActors"]
             add(item["ownerRef"], d["capabilityId"], d["operation"], actor, d["requiredScope"])
+    if roles and "operatore" in roles:
+        add("semantic", human.REJECT, "COMMAND", "HUMAN")
+        for cap in human.OPERATOR:
+            owner = ("ingestion" if "ingestion." in cap else "semantic" if "semantic." in cap else "udp")
+            add(owner, cap, "READ" if cap.endswith(".read") else "COMMAND", "HUMAN")
     # AuthorizationCapabilities.java uses EXECUTE for the admin decision, not the HTTP verb.
     add("authorization", ADMIN, "EXECUTE", "HUMAN")
     add("authorization", access.POLICY, "READ", "SERVICE")
     manifest = _json((mcp / "internal/manifest/capabilities.json").read_bytes(), "MCP")
     for item in manifest["capabilities"]:
         cap = item["requiredAuthorizationCapability"]
-        if cap == item["capabilityId"] and cap in human_ids():
+        if cap == item["capabilityId"] and cap in human_ids(roles):
             require(item["publicationState"] == "ACTIVE" and "HUMAN" in item.get("allowedActors", ["HUMAN"]),
                     "MCP non attivo " + cap)
             if cap not in entries:
@@ -160,22 +183,26 @@ def catalogue(onboarding, mcp, gateway, certificates=False):
     return entries
 
 
-def human_ids():
-    return {ADMIN, *FIRST, *(cap for *_, caps in ROLES.values() for cap in caps.split())}
+def human_ids(roles=None):
+    return {ADMIN, *FIRST, *(cap for *_, caps in role_specs(roles or {}).values() for cap in caps.split())}
 
 
 def prepare(site, onboarding, mcp, gateway):
     fields(site["authorization"], "roles")
     roles = site["authorization"]["roles"]
-    fields(roles, " ".join(ROLES))
+    first = "nativeMode" in site["access"]["control"]
+    fields(roles, " ".join(ROLES) + (" operatore recuperoFile" if first else ""))
+    if first:
+        require(roles["operatore"] == site["access"]["operatorRole"] and roles["recuperoFile"] == roles["titolare"],
+                "Operatore dei recuperi o proprietario del file discordante")
     require(all(re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", role) and not role.startswith("default-roles-")
                 and role not in ("offline_access", "uma_authorization")
-                for role in roles.values()) and len(set(roles.values())) == 5
-            and roles["openData"] == roles["titolare"] and site["access"]["operatorRole"] not in roles.values(),
+                for role in roles.values()) and len(set(roles.values())) == (6 if first else 5)
+            and roles["openData"] == roles["titolare"] and (first or site["access"]["operatorRole"] not in roles.values()),
             "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
     certificates = "certificateSettings" in site["access"]
-    entries = catalogue(onboarding, mcp, gateway, certificates)
-    humans = human_ids()
+    entries = catalogue(onboarding, mcp, gateway, certificates, roles)
+    humans = human_ids(roles)
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
     if "control" in site["access"]["clients"]:
         manifest = _json((mcp/"internal/manifest/capabilities.json").read_bytes(), "MCP")
@@ -216,7 +243,7 @@ def prepare(site, onboarding, mcp, gateway):
     require(matrix["routes"] and digest(matrix) == a["exchangeSha256"],
             "Matrice degli scambi discordante")
     scopes = {entries[k]["descriptor"]["requiredScope"] for k in humans - {access.MANAGE}} | {"mcp.connect", "ouf.semantic.read"}
-    scopes -= THS_ONLY
+    scopes -= human.THS_ONLY if first else THS_ONLY
     require(set(a["humanScopes"]) <= scopes, "Scope HUMAN estraneo")
     site = dict(site, access=dict(a, humanScopes=sorted(scopes)))
     schema = load(onboarding / "contracts/row-control-routes.schema.json")
@@ -322,17 +349,22 @@ def compile_policy(site, plan):
     catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
     table = plan["table"] = []
     members = []
-    for key, (title, action, why, caps) in ROLES.items():
+    for key, (title, action, why, caps) in role_specs(roles).items():
         if key == "amministratore" and "certificateSettings" in a:
             caps += " " + access.MANAGE
             action += " e modifica i tempi dei certificati"
         table.append(dict(ruolo=title, keycloak=roles[key], azione=action, motivo=why))
-        catalogue["roles"].append(dict(roleId=key, displayName=title,
-                                       permissions=[dict(capabilityId=c) for c in caps.split()]))
+        permissions = []
+        catalogue["roles"].append(dict(roleId=key, displayName=title, permissions=permissions))
         catalogue["assignments"].append(dict(assignmentId=key, roleId=key, externalRoleRef=roles[key], **dates))
         for cap in caps.split():
             gid = role_grant_id(tenant, key, cap)
-            members.append(grant(gid, cap, externalRoleRef=roles[key]))
+            limits = human.constraints(key, cap)
+            permission = dict(capabilityId=cap)
+            if limits:
+                permission["constraints"] = dict(effect="ALLOW", **limits)
+            permissions.append(permission)
+            members.append(grant(gid, cap, externalRoleRef=roles[key], **limits))
     step("Assegna i ruoli dell'ente per le pratiche CSV.", members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
 
     def stable(row):

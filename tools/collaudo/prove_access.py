@@ -156,14 +156,20 @@ class Access:
         if self.tools is None:
             self.tools, args = {}, {}
             token = self.people.token(self.users[NOBODY], "human", scopes)
-            rows = []
+            rows, seen = [], set()
             while True:
                 status, page = self.rpc(token, "tools/list", **args)
                 expect(status == 200, "elenco degli strumenti respinto a una sessione valida, verificare MCP")
                 rows += page["tools"]
-                if not page.get("nextCursor") or args.get("cursor") == page["nextCursor"]:
+                if not page.get("nextCursor"):
                     break
+                expect(page["nextCursor"] not in seen, "paginazione MCP ripetuta")
+                seen.add(page["nextCursor"])
                 args = dict(cursor=page["nextCursor"])
+            if "nativeMode" in self.src.site.get("access", {}).get("control", {}):
+                self.report.compare(1, "strumenti pubblicati e pagine",
+                                    sorted(row["name"] for row in rows) == sorted(self.src.document("strumenti.json")),
+                                    "strumento assente, duplicato o senza censimento")
             for row in rows:
                 given = samples.instance(row["inputSchema"]) if (
                     row.get("annotations", {}).get("readOnlyHint") is True) else None
