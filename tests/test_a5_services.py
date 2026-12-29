@@ -1,0 +1,311 @@
+"""Task 971. Nessuna chiamata a Docker, systemd, IAM o GitHub."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import Mock, patch
+import tempfile
+from types import SimpleNamespace
+from scripts.a5 import endpoints
+
+from test_a5_machine import example
+from scripts.a5 import services as s
+from tools.site_profile import foundation as f
+
+
+class Cut(BaseException):
+    pass
+
+
+class Fake:
+    def __init__(self):
+        self.plan = "a"*64
+        self.state = None
+        self.current = {}
+        self.changes = []
+        self.errors = []
+
+    def preflight(self):
+        return self.errors
+
+    def save(self, data):
+        self.state = copy.deepcopy(data)
+
+    def reconcile(self, step, expected):
+        if step not in self.current:
+            self.changes.append(step)
+            self.current[step] = step+"-id"
+        return self.current[step]
+
+
+class Services(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("builtins.print"))
+
+    def test_interruption_before_and_after_each_effect(self):
+        for step in s.STEPS:
+            for after in (False, True):
+                with self.subTest(step=step, after=after):
+                    h = Fake()
+                    run = h.reconcile
+                    def crash(name, expected):
+                        if name == step:
+                            if after:
+                                run(name, expected)
+                            raise Cut
+                        return run(name, expected)
+                    with patch.object(h, "reconcile", crash), self.assertRaises(Cut):
+                        s.converge(h, True)
+                    self.assertEqual(h.state["pending"], step)
+                    self.assertEqual(s.converge(h, True), [])
+                    self.assertEqual(s.converge(h, True), [])
+                    self.assertEqual(h.changes, list(s.STEPS))
+
+    def test_wait_and_drift(self):
+        h = Fake()
+        with patch.object(h, "reconcile", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            s.converge(h, True)
+        self.assertEqual(h.state["pending"], s.STEPS[0])
+        s.converge(h, True)
+        h.current[s.STEPS[0]] = "foreign"
+        with self.assertRaises(s.Stop):
+            s.converge(h, True)
+        h.plan = "b"*64
+        with self.assertRaises(s.Stop):
+            s.converge(h, True)
+        h.plan = "a"*64
+        del h.state["done"][s.STEPS[1]]
+        with self.assertRaises(s.Stop):
+            s.converge(h, True)
+
+    def test_all_errors_before_writes(self):
+        h = Fake()
+        self.assertEqual(s.converge(h, False), list(s.STEPS))
+        h.errors = ["rete", "profilo", "immagine"]
+        with self.assertRaises(s.Stop) as exc:
+            s.converge(h, True)
+        for key in h.errors:
+            self.assertIn(key, str(exc.exception))
+        self.assertIsNone(h.state)
+        self.assertFalse(h.changes)
+        errors = " ".join(s.parameters({}))
+        for key in s.model():
+            self.assertIn(key, errors)
+
+    def test_runner_token_not_in_command(self):
+        c = example()
+        cfg = dict(repository="test/example", runnerName="temporary")
+        runner = dict(unit="temporary.service", label="label-test", archive="/opt/media/archive",
+                      tokenFile="/private/file")
+        args = s.runner_command(c, cfg, runner, 1001, "worker")
+        self.assertIn("--property=StandardInput=file:/private/file", args)
+        self.assertNotIn("--token", args)
+        self.assertIn("--property=Type=notify", args)
+        self.assertIn("--uid=robot", args)
+        self.assertIn("label-test", args)
+
+    def test_reject_foreign_container_and_resume_after_create(self):
+        calls = []
+        cid = "d"*64
+        def docker(*args):
+            calls.append(args)
+            return cid if args[0] == "ps" else "false"
+        self.assertEqual(f.container(docker, "owner=test", "svc", ["--memory","32m","image"]), cid)
+        self.assertEqual(calls[-1], ("start", cid))
+        self.assertNotIn("create", [c[0] for c in calls])
+        with self.assertRaises(ValueError):
+            f.container(docker, "owner=test", "svc", [], expected="c"*64)
+
+    def test_retry_not_ready(self):
+        with self.assertRaises(TimeoutError):
+            f.expect({"status":"RETRY"}, "READY")
+        with self.assertRaises(ValueError):
+            f.expect({"status":"HELD","reason":"INVALID"}, "READY")
+
+    def test_model_and_help_offline(self):
+        def cli(arg):
+            return subprocess.check_output([sys.executable, "-B", "-I", "-S", str(Path(s.__file__)), arg])
+        self.assertEqual(json.loads(cli("modello")), s.model())
+        for word in (b"controlla", b"prepara", b"75"):
+            self.assertIn(word, cli("--help"))
+
+    def test_executor_lost_reply_and_new_plan(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        batch = work/"draft"
+        batch.mkdir()
+        for path in (batch/"a2.json", work/"profile.json"):
+            path.write_text("{}")
+        def plan(action):
+            return json.dumps(dict(planSha256="a"*64,files={"a":dict(action=action)}))
+        invoke = self.enterContext(patch.object(s,"run",return_value=plan("create")))
+        self.enterContext(patch.object(s,"A2",work))
+        self.enterContext(patch.object(s.m,"checked_file"))
+        with self.assertRaises(TimeoutError):
+            s.install_executor(batch,work)
+        approval = work/"a2-draft.sha256"
+        approval.write_text("b"*64)
+        with self.assertRaises(s.Stop):
+            s.install_executor(batch,work)
+        approval.write_text("a"*64)
+        invoke.side_effect = [plan("create"),TimeoutError(),plan("unchanged")]
+        with self.assertRaises(TimeoutError):
+            s.install_executor(batch,work)
+        self.assertEqual(s.install_executor(batch,work),s.contract.digest({}))
+        self.assertEqual([c.args[4] for c in invoke.call_args_list].count("apply"),1)
+
+    def test_external_iam_requires_exact_receipt_and_watch(self):
+        host = object.__new__(s.Host)
+        host.c = dict(iamKind="existing-iam")
+        host.cfg = s.model()
+        host.root = Path("test")
+        host.site = dict(iamHost="login.example.test",iamPort=443,domain="api.example.test",
+            realm="test",gatewayPort=443,access=dict(privateHost="private.example.test",privatePort=9443,
+            exchangeHost="exchange.example.test",m8Host="m8.example.test",m8Port=8443,
+            installationId="test",certificates=dict(iam=dict(chain="external"))))
+        proof = dict(kind="existing-iam",installationId="test",issuer=s.access.origins(host.site)["issuer"])
+        self.enterContext(patch.object(s,"private",return_value=proof))
+        gate = self.enterContext(patch("tools.iam_profile.plan.gate",return_value=dict(status="HELD")))
+        with self.assertRaises(s.Stop):
+            host.check_iam()
+        gate.return_value = dict(status="VERIFIED")
+        host.check_iam()
+        proof["issuer"] += "-other"
+        with self.assertRaises(s.Stop):
+            host.check_iam()
+
+    def test_discovery_ignores_foreign_key_location(self):
+        site = dict(iamHost="id.example.test", iamPort=443, domain="api.example.test", realm="test",
+            gatewayPort=443,access=dict(privateHost="p.example.test",exchangeHost="e.example.test",
+            privatePort=8443,m8Host="m.example.test",m8Port=9443,certificates=dict(iam=dict(chain="ca"))))
+        self.enterContext(patch.object(endpoints.ssl,"create_default_context"))
+        call = self.enterContext(patch.object(endpoints,"request",return_value=(200,json.dumps(dict(
+            issuer=s.access.origins(site)["issuer"],jwks_uri="https://other.example.test/keys")))))
+        with self.assertRaises(s.Stop):
+            endpoints.issuer_key(site,site["iamHost"])
+        self.assertEqual(call.call_count,1)
+
+    def test_resume_uses_only_bound_container(self):
+        host = SimpleNamespace(site=dict(access={},recovery=dict(etcd=dict(network="protected"))),
+            cfg=dict(addresses={},images={}), c=example(), root=Path("root"),work=Path("work"),
+            machine_done={"reti":{"test-net":"a"*64}},plan="a"*64,docker=Mock())
+        app = endpoints.Services(host)
+        args = ["--network","test-net","--ip","10.8.0.4","--memory","64m","image"]
+        cid = "e"*64
+        net = dict(IPAddress="10.8.0.4",NetworkID="a"*64,Aliases=[],IPAMConfig=dict(IPv4Address="10.8.0.4"))
+        def inspect(running):
+            return json.dumps([cid,"/test-a-iam","image","no",64<<20,{"test-net":net},running,{}])
+        host.docker.side_effect = [cid,inspect(False),cid,inspect(True)]
+        self.assertEqual(app.start("iam",args,"image",cid),cid)
+        self.assertEqual(host.docker.call_args_list[2].args,("start",cid))
+        net["IPAddress"]="10.8.0.5"
+        host.docker.side_effect = [cid,inspect(True)]
+        with self.assertRaises(s.Stop):
+            app.start("iam",args,"image",cid)
+
+    def test_private_proxy_and_tls_validation(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("gateway.key","gateway.pem","ca.pem"):
+            (folder/name).write_text("synthetic")
+        site = dict(access=dict(privatePort=9443))
+        config, listener = f.apisix(site,"gateway",folder,["x.example.test"],[],[])
+        self.assertEqual(listener["client"]["ca"],"synthetic")
+        self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])
+        self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
+
+    def test_no_local_iam_in_external_recovery(self):
+        from tools.platform_restart import profile
+        roles = [r for group in profile.ORDER for r in group if r not in profile.OPTIONAL and r != "iam"]
+        generation = dict(strategy="D-213",roles={k:k for k in roles},active={k:f"{i:064x}" for i,k in enumerate(roles)},
+                          retained={},externalIam=True)
+        cfg = dict(generation=generation, governedElsewhere=[],levels=[dict(containers=[
+            dict(containerName=k,gate=dict(identity=dict(module=k,source="module-install")))]) for k in roles])
+        profile.validate_generation(cfg)
+        del generation["externalIam"]
+        with self.assertRaises(profile.Held):
+            profile.validate_generation(cfg)
+
+    def test_listener_wait_after_put_and_readback(self):
+        import contextlib
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("gateway.key", "gateway.pem", "ca.pem"):
+            (folder/name).write_text("synthetic")
+        cert = dict(id="gateway", snis=["example.test"],cert="synthetic",key="synthetic",
+                    client={"ca":"synthetic"})
+        admin = dict(admin_listen=dict(ip="127.0.0.1",port=9180))
+        config = dict(deployment=dict(role="traditional",admin=admin))
+        (folder/"config.yaml").write_text(json.dumps(config))
+        (folder/"apisix.yaml").write_text(json.dumps(dict(ssls=[cert])))
+        inv = dict(root=str(folder),socket="test",docker={"gateway":{"name":"unit"}})
+        row = dict(certificate=str(folder/"gateway.pem"),names=cert["snis"],
+                   files=[dict(path=str(folder/name)) for name in ("gateway.pem","gateway.key")])
+        table = dict(inventory=inv,rows=dict(gateway=row))
+        reply = (200,json.dumps(dict(value=cert)))
+        client = Mock(base="/apisix/admin")
+        client._request.side_effect = [(404,""),(201,""),(503,""),reply]
+        modules = dict(yaml=SimpleNamespace(safe_load=json.loads),
+            gateway_admin=SimpleNamespace(connect=lambda cfg:contextlib.nullcontext((client,{"cid":"local"}))))
+        with patch.dict(sys.modules,modules):
+            with self.assertRaises(TimeoutError):
+                endpoints.runtime.publish_listener(table,"local")
+            endpoints.runtime.publish_listener(table,"local")
+            with self.assertRaises(ValueError):
+                endpoints.runtime.publish_listener(table,"other")
+        self.assertEqual([r.args[0] for r in client._request.call_args_list],["GET","PUT","GET","GET"])
+        self.assertTrue(all(r.args[1] == "/apisix/admin/ssls/gateway" for r in client._request.call_args_list))
+
+    def test_internal_network_conflicts_on_resume(self):
+        net = dict(Name="n",Driver="bridge",Scope="local",Internal=True,EnableIPv6=False,
+                   Id="a"*64,Labels={"ouf.a5":"p"},Containers={"cid":{"Name":"gate"}},
+                   IPAM=dict(Config=[{"Subnet":"10.8.0.0/24"}]))
+        inspect = lambda members:s.m.inspect_network(net,"n","10.8.0.0/24","p",members=members)
+        self.assertEqual(inspect({"gate"}),"a"*64)
+        with self.assertRaises(s.Stop):
+            inspect({"other"})
+        with self.assertRaises(s.Stop):
+            inspect(set())
+
+    def test_runner_receipt_never_reuses_consumed_file(self):
+        host = object.__new__(s.Host)
+        host.c = example()
+        host.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = host.work/"input"
+        token.touch()
+        host.r = dict(unit="temporary.service",label="label-test",archive="/media/runner",tokenFile=str(token))
+        host.a2 = dict(runnerName="temp",repository="test/example")
+        host.machine_done = dict(utenti={"runner":[1001,1001]})
+        host.token = Mock()
+        active = False
+        def system(*args, **kw):
+            nonlocal active
+            if args[0]=="systemd-run":
+                active = True
+                return ""
+            return dict(ActiveState="active" if active else "inactive",User="robot",Type="notify",
+                        Transient="yes").get(args[4],"")
+        with patch.object(s,"run",side_effect=system) as run:
+            self.assertEqual(host.register(),"label-test")
+            self.assertEqual(host.register(),"label-test")
+            active = False
+            with self.assertRaises(TimeoutError):
+                host.register()
+        self.assertEqual(sum(call.args[0]=="systemd-run" for call in run.call_args_list),1)
+
+    def test_iam_approval_only_for_changes(self):
+        host = object.__new__(s.Host)
+        host.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        host.plan = "a"*64
+        host.draft = host.work/"draft"
+        host.iam_changes = Mock(return_value=[dict(additions=[])])
+        host.approve_iam()
+        host.iam_changes.return_value = [dict(additions=[{}],approvalSha256="b"*64)]
+        with self.assertRaises(TimeoutError):
+            host.approve_iam()
+        path = host.work/"iam.sha256"
+        with patch.object(s.m,"checked_file"):
+            path.write_text("0"*64)
+            with self.assertRaises(s.Stop):
+                host.approve_iam()
+            path.write_text(s.contract.digest(dict(plan=host.plan,changes=["b"*64])))
+            host.approve_iam()

@@ -405,11 +405,10 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
           inbox=None, baseline=None):
     original_access = site.get("access")
     if original_access:
-        from tools.cert_autorenew.identity import pin
+        from .foundation import certificate_pins
         site = copy.deepcopy(site)
         a = site["access"]
-        pins = {k: pin("spiffe://" + a["installationId"] + "/ouf/" + k)
-                for k in (*MODULES, "authorization", "gateway", "m8")}
+        pins = certificate_pins(a["installationId"])
         require(a.get("pins", pins) == pins, "Certificate pin diverso dall'URI")
         a["pins"] = pins
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
@@ -657,7 +656,10 @@ def main(argv=None, *, baseline_frame=None):
                 cfg = executor_profile(base, batch, staging, args.output.resolve())
                 if "access" in batch:
                     from . import access
-                    a = site["access"]
+                    from .foundation import certificate_pins
+                    a = dict(site["access"])
+                    a.setdefault("pins", certificate_pins(a["installationId"]))
+                    site = dict(site, access=a)
                     data = access._open_data_projection(access.open_data_settings(a["openData"]))
                     cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
                     if batch["status"] == "CREATED":

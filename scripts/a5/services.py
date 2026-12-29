@@ -1,0 +1,716 @@
+"""D-238. Da machine.py alle ricevute D-213. Solo input locali del custode."""
+import contextlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(REPO))
+
+from scripts.a5 import machine as m
+from scripts.a5.machine import Stop, require, seed
+from tools.module_release import contract
+from tools.platform_restart import profile
+from tools.row_model_profiles import load
+from tools.site_profile import access, d213, foundation as base, ontopia, recovery, runner, window
+
+A2 = Path("/opt/ouf-a2")
+UNITS = recovery.UNITS
+CERT = recovery.COMMANDS/"ouf-certificati"
+INSTALL = REPO/"scripts/install-ouf-a2.py"
+STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
+         "proxy", "a2", "runner", "banche", "moduli", "catalogo", "apertura", "avvio")
+
+
+def model():
+    return dict(machine="", site="", policy="", snapshot="", a2Base="", routes="", semanticService="",
+                sources=dict(onboarding="", mcp="", gateway=""),
+                images=dict(apisix="", etcd="", m8="", keycloak=""),
+                addresses=dict(gateway="", public="", etcd="", iam=""),
+                runner=dict(archive="", tokenFile="", label="", unit=""),
+                iam=dict(callback="", admin="", profile="", snapshot="", receipt=""))
+
+
+def parameters(cfg):
+    errors = []
+    def check(obj, spec, prefix):
+        if not isinstance(obj, dict):
+            obj = {}
+        for k, item in spec.items():
+            name = prefix+k
+            if isinstance(item, dict):
+                check(obj.get(k), item, name+".")
+            elif not isinstance(obj.get(k), str) or (not obj[k] and prefix != "iam."
+                     and name not in ("images.keycloak", "addresses.iam")):
+                errors.append("Compilare "+name)
+        if obj.keys() - spec.keys():
+            errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
+    check(cfg, model(), "")
+    return errors
+
+
+def converge(host, apply):
+    state = host.state if host.state is not None else dict(plan=host.plan, done={}, pending=None)
+    require(state.get("plan") == host.plan, "Piano o macchina cambiati. Ripristinare gli input approvati")
+    done = state["done"]
+    require(isinstance(done, dict) and set(done) == set(STEPS[:len(done)]) and
+            (state["pending"] is None or STEPS[len(done):][:1] == (state["pending"],)),
+            "Giornale incoerente. Verificare la sequenza e le ricevute")
+    errors = host.preflight()
+    if errors:
+        raise Stop("\n".join(errors))
+    if apply:
+        host.state = state
+        for step in STEPS:
+            print("Fase", step, flush=True)
+            if step not in done:
+                state["pending"] = step
+                host.save(state)
+            value = host.reconcile(step, done.get(step))
+            if value is None:
+                raise TimeoutError
+            if step in done:
+                require(done[step] == value, "Esito cambiato. Controllare la fase "+step)
+            else:
+                done[step] = value
+                state["pending"] = None
+                host.save(state)
+    return list(STEPS[len(done):])
+
+
+def trusted(raw):
+    require(m.matches(r"/[A-Za-z0-9_./@+-]+", raw) and ".." not in raw.split("/"),
+            "Indicare un percorso assoluto canonico")
+    path = Path(raw)
+    require(str(path) == raw, "Correggere il percorso non canonico")
+    seed.trusted(path)
+    return path
+
+
+def private(raw):
+    path = trusted(raw)
+    m.checked_file(path, mode=0o600)
+    return m.parse(path.read_bytes())
+
+
+def run(*args, timeout=180, wait=False):
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=seed.ENV, cwd="/")
+    if p.returncode == 75 or (p.returncode and wait):
+        raise TimeoutError
+    require(not p.returncode, "Comando non riuscito. Controllare "+Path(args[0]).name+" e il profilo della fase")
+    return p.stdout.decode().strip()
+
+
+def runner_command(c, a2, r, uid, body):
+    home = c["paths"]["runner"]
+    return ["systemd-run", "--quiet", "--collect", "--expand-environment=no", "--unit="+r["unit"],
+            "--uid="+c["runnerAccount"], "--working-directory="+home, "--property=LimitCORE=0",
+            "--property=Type=notify", "--property=NotifyAccess=all", "--property=TimeoutStartSec=5min",
+            "--property=StandardInput=file:"+r["tokenFile"], "--property=StandardOutput=null",
+            "--property=StandardError=null", "--property=PrivateTmp=yes", "--property=UMask=0077",
+            f"--property=TemporaryFileSystem={home}:rw,noswap,mode=0700,uid={uid}",
+            "/bin/bash", "-c", body, "bootstrap-runner", c["runnerAccount"], a2["repository"],
+            r["unit"], a2["runnerName"], r["label"], home, r["archive"]]
+
+
+def install_executor(batch, approvals):
+    target = batch/"a2.json"
+    cmd = [sys.executable, "-I", "-B", INSTALL]
+    def plan():
+        return json.loads(run(*cmd, "plan", target))
+    current = plan()
+    if not all(row["action"] == "unchanged" for row in current["files"].values()):
+        pin = current["planSha256"]
+        require(m.matches(contract.SHA, pin), "Piano A2 non valido")
+        approval = approvals/("a2-"+batch.name+".sha256")
+        if not approval.exists():
+            print("Verificare il piano A2", pin, "e depositare l'approvazione in", approval)
+            raise TimeoutError
+        m.checked_file(approval, mode=0o600)
+        require(approval.read_text().strip() == pin, "Piano A2 diverso. Riesaminare il piano corrente")
+        run(*cmd, "apply", target, "--plan-sha256", pin)
+        require(all(row["action"] == "unchanged" for row in plan()["files"].values()), "Verificare installazione A2")
+    require(load(A2/"profile.json") == load(target), "Riconciliare il profilo A2 installato")
+    return contract.digest(load(target))
+
+
+def enabled(timer):
+    run("systemctl", "enable", "--now", timer, wait=True)
+    for check, want in (("is-enabled", "enabled"), ("is-active", "active")):
+        if run("systemctl", check, timer, wait=True) != want:
+            raise TimeoutError
+
+
+def install_units(files):
+    for path, data in files.items():
+        seed.trusted(path.parent)
+        mode = 0o644 if path.parent == UNITS else 0o700
+        base.put(path, data, mode=mode)
+        m.checked_file(path, mode=mode)
+    run("systemctl", "daemon-reload")
+    for path in files:
+        if path.parent == UNITS and "@" not in path.name:
+            def prop(key):
+                return run("systemctl", "show", "-p", key, "--value", path.name)
+            require(prop("FragmentPath") == str(path) and not prop("DropInPaths")
+                    and prop("NeedDaemonReload") == "no", "Controllare unità e override di "+path.name)
+
+
+class Host:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.errors = []
+        self.waits = []
+        self.inputs = {}
+        for k in ("machine", "site", "policy", "a2Base", "routes"):
+            self.check("Leggere "+k+" da un JSON root 0600", lambda: self.inputs.update({k:private(cfg[k])}))
+        self.c = self.inputs.get("machine") if isinstance(self.inputs.get("machine"),dict) else {}
+        self.site = self.inputs.get("site") if isinstance(self.inputs.get("site"),dict) else {}
+        self.a2 = self.inputs.get("a2Base", {})
+        self.r = cfg["runner"]
+        self.check("Controllare la consegna di machine.py", self.machine)
+        if self.c.get("iamKind") == "existing-iam":
+            for key in ("profile","snapshot","receipt"):
+                self.check("Controllare IAM "+key,
+                    lambda: self.inputs.update({"iam-"+key:private(cfg["iam"][key])}))
+        self.state = None
+        self.plan = None
+        if hasattr(self, "root") and isinstance(self.inputs.get("site"),dict):
+            self.work = self.root/"servizi"
+            self.draft = self.work/"draft"
+            self.created = self.work/"created"
+            self.live = self.work/"live"
+            self.journal = self.root/"journal/servizi.json"
+            if self.journal.exists():
+                self.state = seed.private_record(self.journal)
+            self.plan = contract.digest([self.owner, cfg, self.inputs])
+
+    def check(self, message, fn):
+        try:
+            fn()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            self.waits.append(message)
+        except Exception as exc:
+            self.errors.append(message + (" — "+str(exc) if isinstance(exc, Stop) else ""))
+
+    def machine(self):
+        m.validate(self.c)
+        host = m.Host(self.c)
+        state = host.state
+        self.owner = seed.digest(seed.canonical([host.machine, self.c]))
+        require(state["plan"] == self.owner and state["pending"] is None and set(state["done"]) == set(m.STEPS),
+                "Terminare prima la preparazione A5")
+        self.machine_done = state["done"]
+        self.root = host.root
+        self.ca = host.ca
+
+    def bindings(self):
+        s, c = self.site, self.c
+        a, pg = s["access"], s["postgres"]
+        storage = a["storage"]
+        net = c["network"]
+        require(all(s[k] == c[k] for k in ("domain","iamHost")) and s["root"] == str(self.root)
+                and a["iamKind"] == c["iamKind"] and storage["generation"] == c["generation"]
+                and a["installationId"] == c["generation"] and pg["network"] == net
+                and pg["subnet"] == c["networks"][net] and storage["renewal"]["network"] == net
+                and s["origin"].keys() == {"image","networkId"}
+                and s["origin"]["networkId"] == self.machine_done["reti"][net]
+                and storage["previous"] == {"absent":True} and storage["previous"]["absent"] is True
+                and not (s.keys() & {"r3","semanticR3","instanceReceipt","bootstrapReceipts","returnProof","approved"})
+                and not any(k.startswith("r3") for k in a["certificates"]), "Usare la consegna senza predecessori")
+        require(Path(self.cfg["site"]).parent == self.root/"inbox" and
+                Path(storage["root"]).parent == self.root, "Correggere inbox e radice del deposito")
+        require(s["dockerSocket"] == self.a2["socket"] == self.a2["gateway"]["dockerSocket"]
+                and Path(s["dockerSocket"]).resolve() == Path("/run/docker.sock"), "Usare il motore locale A5")
+        require(self.a2["gateway"]["container"] == c["generation"]+"-gateway"
+                and self.a2["gateway"]["keyFile"] == str(self.work/"admin")
+                and ipaddress.ip_address(self.a2["gateway"]["host"]).is_loopback
+                and self.a2["gateway"]["adminPath"] == "/apisix/admin", "Correggere la gestione APISIX")
+        require(self.a2["gateway"]["source"] == {k:a["gateway"]["ci"][k] for k in ("repository","workflow")}
+                and self.a2["gateway"]["host"].count(".") == 3,
+                "Allineare la provenienza Gateway e usare il loopback IPv4")
+        require(set(s["modules"]) == set(d213.MODULES) and set(s["recovery"]) == set(recovery.DEFAULTS)|{"etcd"},
+                "Completare i cinque moduli, i limiti e il servizio etcd")
+
+    def networks(self):
+        cfg, c, site = self.cfg, self.c, self.site
+        for name, subnet in c["networks"].items():
+            net, = json.loads(self.docker("network","inspect",name))
+            members = set()
+            if self.state and ("distinta" in self.state["done"]):
+                draft = load(self.draft/"d213.json")
+                require(contract.digest(draft) == self.state["done"]["distinta"], "Verificare il pin D-213")
+                for role, item in draft["recovery"]["services"].items():
+                    if name == item.get("network", c["network"]) or (
+                            role == "gateway" and name == site["recovery"]["etcd"]["network"]):
+                        members.add(item["name"])
+            require(m.inspect_network(net, name, subnet, self.owner, members=members) == self.machine_done["reti"][name],
+                    "Rete sostituita "+name)
+        etcd = site["recovery"]["etcd"]["network"]
+        require(etcd != c["network"], "Riservare una rete interna a etcd e Gateway")
+        ips = [site["access"]["storage"]["ip"], site["access"]["m8Ip"],
+               *(row["ip"] for row in site["modules"].values()), *filter(None,cfg["addresses"].values())]
+        require(len(set(ips)) == len(ips), "Separare gli indirizzi dei servizi")
+        for ip in ips:
+            subnet = ipaddress.ip_network(c["networks"][etcd if ip == cfg["addresses"]["etcd"] else c["network"]])
+            require(ipaddress.ip_address(ip) in subnet and ip not in (str(subnet[0]),str(subnet[1]),str(subnet[-1])),
+                    "Scegliere indirizzi liberi nelle reti preparate")
+
+    def routing(self):
+        a2, r = self.a2, self.r
+        runner.binding(dict(self.c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
+                            runnerLabel=r["label"], runnerUnit=r["unit"]))
+        routes = self.inputs["routes"]
+        require(routes["contract"] == "ouf.install-routes.v1" and routes["repository"] == a2["repository"]
+                and routes["deployCommit"] == a2["commit"] and a2["runner"] == self.c["runnerAccount"]
+                and [h["runnerSha256"] for h in routes["hosts"] if h["label"] == r["label"]]
+                == [seed.digest(a2["runnerName"].encode())]
+                and sorted(v for h in routes["hosts"] for v in h["instances"].values()) == sorted(d213.MODULES),
+                "Allineare runner e instradamento dei moduli al commit A2")
+        seed.trusted(REPO)
+        require(run("git","-C",REPO,"rev-parse","HEAD") == a2["commit"], "Usare la revisione A2 approvata")
+        require(not run("git","-C",REPO,"status","--porcelain","--untracked-files=normal","--","scripts","tools"),
+                "Usare il codice della revisione approvata senza modifiche locali")
+        require(m.matches(r"[a-zA-Z0-9_-]{1,63}",self.cfg["semanticService"]),
+                "Indicare il nome del servizio libpq di sola lettura")
+
+    def check_iam(self):
+        opt = self.cfg["iam"]
+        if self.c["iamKind"] == "existing-iam":
+            from tools.iam_profile.plan import gate
+            iam, snapshot, receipt = (private(opt[k]) for k in ("profile","snapshot","receipt"))
+            require(not self.cfg["addresses"]["iam"] and not self.cfg["images"]["keycloak"]
+                    and self.site["access"]["certificates"]["iam"]["chain"] != str(self.root/"ca.pem")
+                    and gate(iam, snapshot, receipt)["status"] == "VERIFIED"
+                    and iam["installationId"] == self.site["access"]["installationId"]
+                    and receipt["kind"] == "existing-iam" and receipt["issuer"] == access.origins(self.site)["issuer"],
+                    "Servono profilo, osservazione e ricevuta IAM coerenti")
+        else:
+            require(self.cfg["addresses"]["iam"] and self.cfg["images"]["keycloak"]
+                    and m.matches(r"https://[A-Za-z0-9./:_-]+", opt["callback"])
+                    and m.matches(contract.NAME,opt["admin"]), "Indicare callback HTTPS e amministratore Keycloak")
+
+    def preflight(self):
+        c, s = self.c, self.site
+        self.check("Riconciliare sito, A2 e macchina", self.bindings)
+        self.check("Verificare motore e binari A5", self.engine)
+        self.check("Verificare certificati e porte", self.listeners)
+        self.check("Verificare il profilo del deposito", self.storage)
+        self.check("Verificare i permessi del proxy di sistema",
+                   lambda: trusted("/usr/lib/systemd/systemd-socket-proxyd"))
+        self.check("Verificare reti A5 e indirizzi", self.networks)
+        self.check("Verificare le identità locali", lambda: require(
+            m.accounts(c, True) == self.machine_done["utenti"], "Ripristinare UID e GID"))
+        self.check("Verificare CA e truststore", lambda: require(
+            m.verify_authority(c, self.ca) == self.machine_done["autorita"], "Autorità cambiata"))
+        self.check("Verificare i materiali della generazione", lambda: require(
+            m.verify_root(c, self.ca, self.root, self.owner) == self.machine_done["materiali"], "Materiali cambiati"))
+        self.check("Verificare sincronizzazione e nome macchina", lambda: require(
+            run("timedatectl","show","-p","NTPSynchronized","--value") == "yes" and
+            os.uname().nodename == c["dnsName"], "Correggere orologio o DNS"))
+        self.check("Verificare runner e checkout", self.routing)
+        self.check("Controllare IAM", self.check_iam)
+        self.check("Correggere access.codeRoot", lambda: self.code_root())
+        self.check("Installare l'archivio runner fissato", lambda: self.archive())
+        if self.state is None or "runner" not in self.state["done"]:
+            if self.state is None or self.state["pending"] != "runner":
+                self.check("Preparare il file privato del token runner", self.token)
+        for k, v in self.cfg["sources"].items():
+            self.check("Verificare il percorso sorgente "+k, lambda: trusted(v))
+        self.check("Correggere l'inventario locale OntoPiA", self.snapshot)
+        self.check("Completare i materiali D-213", lambda: self.artifacts())
+        images = dict(self.cfg["images"])
+        if c.get("iamKind") == "existing-iam":
+            images.pop("keycloak")
+        self.check("Indicare l'immagine PostgreSQL", lambda: images.update(postgres=s["origin"]["image"]))
+        self.check("Indicare l'immagine SeaweedFS", lambda: images.update(
+            storage=s["access"]["storage"]["renewal"]["server"]["image"]))
+        for role, image in images.items():
+            self.check("Caricare e verificare l'immagine locale "+role, lambda: require(
+                m.matches(contract.IMAGE, image) and self.docker("image","inspect","-f","{{.Id}}",image) == image,
+                "ID immagine diverso"))
+        if self.state is None:
+            self.check("Controllare l'assenza di generazioni precedenti", self.empty)
+        if self.state is not None:
+            self.check("Controllare la directory dei servizi", lambda: m.private_directory(self.work))
+        modules = s.get("modules")
+        for name, row in (modules.items() if isinstance(modules,dict) else ()):
+            if name in d213.MODULES:
+                self.check("Verificare archivio CI e SHA-256 di "+name,
+                           lambda: self.archive_pin(row["ci"]["zipSha256"]))
+        self.check("Verificare archivio CI e SHA-256 del Gateway",
+                   lambda: self.archive_pin(s["access"]["gateway"]["ci"]["zipSha256"]))
+        self.check("Verificare archivio SQL di MCP",
+                   lambda: self.archive_pin(s["modules"]["mcp"]["evidenceSha256"]))
+        if self.waits and not self.errors:
+            print("\n".join(self.waits))
+            raise TimeoutError
+        return self.errors + self.waits
+
+    def engine(self):
+        for unit in ("containerd.service", "docker.service"):
+            run("systemctl","is-active",unit,wait=True)
+            require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
+        current = {p:m.checked_file(Path(p)) for p in m.BINARIES}
+        require(seed.digest(seed.canonical(current)) == self.machine_done["docker"],
+                "Ripristinare i binari e le unità della preparazione")
+
+    def storage(self):
+        from tools.storage import generation
+        generation.validate(self.site["access"]["storage"], m.frame_spec.path)
+
+    def listeners(self):
+        a = self.site["access"]
+        local = self.c["iamKind"] == "keycloak-ouf"
+        require(not local or self.site["iamPort"] != self.site["gatewayPort"],
+                "Separare le porte HTTPS pubbliche sulla stessa macchina")
+        for role in ("public", "gateway", *(["iam"] if local else [])):
+            spec = a["certificates"][role]
+            require(spec["certificate"] == str(self.root/role/(role+".pem"))
+                    and spec["chain"] == str(self.root/"ca.pem") and type(spec["uid"]) is int and spec["uid"] > 0,
+                    "Controllare proprietario e percorso TLS di "+role)
+        require(a["certificates"]["public"]["uid"] == a["certificates"]["gateway"]["uid"],
+                "Verificare la lettura del certificato a monte da APISIX")
+
+    def archive_pin(self, pin):
+        require(m.matches(contract.SHA,pin), "Indicare lo SHA-256 del pacchetto")
+        path = self.root/"inbox"/(pin+".zip")
+        require(m.checked_file(path) == pin, "Archivio cambiato")
+
+    def archive(self):
+        archive = trusted(self.r["archive"])
+        pin = m.checked_file(archive)
+        require(pin+"  $archive" in (HERE.parent/"bootstrap-runner.sh").read_text(), "SHA-256 runner diverso")
+
+    def token(self):
+        path = trusted(self.r["tokenFile"])
+        m.checked_file(path, mode=0o600)
+        require(path.stat().st_size <= 1024 and re.fullmatch(rb"[A-Za-z0-9_.-]{1,1023}\n?",path.read_bytes()),
+                "Sostituire il file del token")
+
+    def snapshot(self):
+        policy = self.inputs["policy"]
+        actual = ontopia.inventory(trusted(self.cfg["snapshot"]))
+        require(all(policy[k] == v for k,v in actual.items()), "Verificare le impronte del mirror")
+
+    def code_root(self):
+        from tools.site_profile.operations import check_code_root
+        code = self.site["access"]["codeRoot"]
+        require(trusted(code) == REPO, "Usare il checkout locale verificato")
+        for package in ("cert_autorenew","site_profile","storage"):
+            check_code_root(str(REPO/"tools"/package))
+
+    def artifacts(self):
+        s = self.site
+        pins = base.certificate_pins(self.c["generation"])
+        require(s["access"].get("pins", pins) == pins, "Correggere i pin SPIFFE della generazione")
+        try:
+            d213.inputs(ontopia.initial(s, self.inputs["policy"]), self.root/"inbox")
+        except ValueError as exc:
+            if str(exc).startswith("Manca "):
+                raise Stop(str(exc)) from None
+            raise
+
+    def empty(self):
+        from tools.storage.generation import verify_empty
+        verify_empty(Path(self.site["access"]["storage"]["root"]))
+        for p in (A2, CERT, UNITS/"ouf-certificati.timer", UNITS/"ouf-accendi.service",
+                  UNITS/"ouf-guardian.timer", recovery.DEST, recovery.STATE):
+            require(not os.path.lexists(p), "Risorsa già presente "+str(p))
+        require(not self.work.exists() or not any(self.work.iterdir()), "Directory servizi occupata")
+
+    def docker(self, *args):
+        return run("docker","--host","unix://"+self.site["dockerSocket"], *args, wait=True)
+
+    def save(self, data):
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        m.private_directory(self.work)
+        profile.sync_dir(self.root)
+        profile.save(self.journal, data)
+
+    def compile(self, folder):
+        cfg = self.cfg
+        args = ["--require-access","--ontopia",cfg["policy"],"--authorization-sources",
+                *(cfg["sources"][k] for k in ("onboarding","mcp","gateway")),
+                "--a2-base", self.created/"a2.json" if folder == self.live else cfg["a2Base"]]
+        if folder != self.draft:
+            args.extend(["--database-state",A2/"state"])
+        if folder == self.live:
+            args.extend(["--semantic-service",cfg["semanticService"]])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])))
+        if result == 75:
+            raise TimeoutError
+        require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")
+        batch = load(folder/"d213.json")
+        recovery.check_memory(recovery.limits(batch["recovery"]))
+        for name, pin in batch["access"]["files"].items():
+            require(ontopia.file_hash(folder/name) == pin, "File pubblicato diverso dalla distinta")
+        return batch
+
+    def distinta(self):
+        mirror = ontopia.stage(Path(self.cfg["snapshot"]), self.root, self.inputs["policy"])
+        for path in [mirror, *mirror.rglob("*")]:
+            os.chown(path, 0, d213.MODULES["semantic"][0])
+            path.chmod(0o550 if path.is_dir() else 0o440)
+        batch = self.compile(self.draft)
+        require(batch["status"] == "DRAFT", "Usare una distinta iniziale")
+        from tools.privileged_executor.gateway_policy import valid_profile
+        require(valid_profile(load(self.draft/"a2.json")["gateway"]), "Verificare il profilo Gateway di A2")
+        if self.c["iamKind"] == "existing-iam":
+            for delta in self.iam_changes():
+                require(not delta["additions"], "Qualificare anche le aggiunte CSV sul gestore IAM esterno")
+        return contract.digest(batch)
+
+    def iam_changes(self):
+        return [load(self.draft/"iam-additions.json"), load(self.draft/"authorization.json")["iamAfterAccess"]]
+
+    def approve_iam(self):
+        changes = [d["approvalSha256"] for d in self.iam_changes() if d["additions"]]
+        if not changes:
+            return
+        pin = contract.digest(dict(plan=self.plan, changes=changes))
+        path = self.work/"iam.sha256"
+        if not path.exists():
+            print("Esaminare le aggiunte IAM in", self.draft, "e depositare", pin, "in", path)
+            raise TimeoutError
+        m.checked_file(path,mode=0o600)
+        require(path.read_text().strip() == pin, "Verificare l'approvazione delle aggiunte IAM")
+
+    def issue(self, directory, gid, *roles):
+        if roles != ("postgres",):
+            base.put(directory/"ca.pem", (self.root/"ca.pem").read_bytes(), gid)
+        journal = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")/"giornale.json"
+        for role in roles:
+            def observe():
+                return load(journal)["items"].get(role,{}) if journal.exists() else {}
+            def first():
+                p = subprocess.run([CERT,"rinnova","--riga",role,"--iniziale"], timeout=600,
+                                   capture_output=True, env=seed.ENV, stdin=subprocess.DEVNULL)
+                require(p.returncode in (0,75), "Verificare la prima emissione di "+role)
+                return observe()
+            base.initial(self.root, role, directory, observe, first)
+
+    def certificates(self):
+        draft = self.draft
+        files = load(draft/"d213.json")["access"]["files"]
+        rows = load(draft/"tls.json")["rows"]
+        units = base.tls_units(files, rows)
+        lib = Path("/usr/libexec/ouf")
+        lib.mkdir(mode=0o755, exist_ok=True)
+        targets = {UNITS/name:(draft/name).read_bytes() for name in units}
+        targets[CERT] = (draft/"ouf-certificati").read_bytes()
+        for name in files:
+            if re.fullmatch("prova-tls-[a-z0-9-]+",name):
+                targets[lib/name] = (draft/name).read_bytes()
+            if re.fullmatch("ouf-[a-z0-9-]+-tokens-[a-z0-9-]+[.](service|timer)",name):
+                targets[UNITS/name] = (draft/name).read_bytes()
+            if re.fullmatch("tokens-[a-z0-9-]+.json",name) or name == "tls.json":
+                base.put(self.root/name,(draft/name).read_bytes())
+        install_units(targets)
+        for role in ("postgres","gateway","public","iam"):
+            row = rows[role]
+            if role == "iam" and self.c["iamKind"] == "existing-iam":
+                require(row["adapter"] == "watch", "IAM esterno richiede sorveglianza TLS")
+                continue
+            spec = row["files"][0]
+            dest = Path(spec["path"]).parent
+            require(dest == self.root/("postgres-tls" if role == "postgres" else role),
+                    "Percorso TLS diverso dal servizio "+role)
+            dest.mkdir(exist_ok=True)
+            seed.trusted(dest)
+            os.chown(dest, 0, spec["uid"])
+            dest.chmod(0o750)
+            self.issue(dest, spec["uid"], role)
+        enabled("ouf-certificati.timer")
+        return files["tls.json"]
+
+    def register(self):
+        unit = self.r["unit"]
+        def prop(key):
+            return run("systemctl","show",unit,"-p",key,"--value")
+        if prop("ActiveState") == "activating":
+            raise TimeoutError
+        uid = self.machine_done["utenti"]["runner"][0]
+        record = self.work/"registrazione.json"
+        if prop("ActiveState") != "active":
+            if not Path(self.r["tokenFile"]).exists():
+                print("Depositare un nuovo token privato per il runner effimero")
+                raise TimeoutError
+            self.token()
+            info = Path(self.r["tokenFile"]).stat()
+            attempt = [str(n) for n in (info.st_dev, info.st_ino, info.st_mtime_ns)]
+            if record.exists() and load(record) == attempt:
+                print("Runner effimero terminato. Verificare la registrazione e sostituire il file del token")
+                raise TimeoutError
+            require(not prop("FragmentPath") and not prop("DropInPaths"), "Unità runner occupata")
+            body = (HERE.parent/"bootstrap-runner.sh").read_text()
+            profile.save(record,attempt)
+            run(*runner_command(self.c,self.a2,self.r,uid,body), timeout=330, wait=True)
+        require(record.exists() and prop("User") == self.c["runnerAccount"] and prop("Type") == "notify"
+                and prop("Transient") == "yes" and prop("ActiveState") == "active",
+                "Verificare identità e registrazione del runner")
+        return self.r["label"]
+
+    def next_job(self, batch):
+        flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
+        upcoming = flow["next"]
+        print("Prossimo passo", upcoming["step"], upcoming.get("workflow") or "")
+        if upcoming.get("run"):
+            print("Riprendere il run", upcoming["run"], "senza nuovo invio")
+        if (upcoming.get("workflow") or "").endswith(".yml"):
+            if upcoming.get("inputs") and not upcoming.get("run"):
+                from tools.site_profile.operations import dispatch
+                print("Comando per il responsabile autorizzato", dispatch(upcoming))
+            self.register()
+        raise TimeoutError
+
+    def reconcile(self, step, expected):
+        from tools.storage import generation as storage
+        from scripts.a5 import endpoints
+        done, pending = self.state["done"], self.state["pending"]
+        service = endpoints.Services(self)
+        if "avvio" in done:
+            if step == "avvio":
+                return self.boot()
+            return expected
+        if step == "distinta":
+            return self.distinta()
+        if step == "deposito":
+            return base.expect(storage.run(load(self.draft/"storage.json")), "READY")["cid"]
+        if step == "certificati":
+            return self.certificates()
+        if step == "iam":
+            if self.c["iamKind"] == "keycloak-ouf" and not expected:
+                self.approve_iam()
+            return service.iam(expected)
+        if step == "materiali":
+            base.provision(self.root, self.work/"issuer.pem", Path(self.cfg["sources"]["gateway"]),
+                           self.draft, self.issue)
+            base.refresh(self.draft)
+            timers = sorted(self.draft.glob("ouf-*-tokens-*.timer"))
+            require(timers, "Controllare i produttori dei token")
+            for path in timers:
+                enabled(path.name)
+            return [p.name for p in timers]
+        if step == "etcd":
+            return service.etcd(expected)
+        if step in ("gateway","proxy"):
+            return service.apisix(step == "gateway", expected)
+        if step == "a2":
+            if "banche" in done or pending == "banche" and (self.created/"a2.json").exists():
+                return expected
+            return install_executor(self.draft, self.work)
+        if step == "runner":
+            return expected or self.register()
+        if step == "banche":
+            try:
+                d213.database_result(A2/"state",load(self.draft/"d213.json"))
+            except TimeoutError:
+                self.next_job(load(self.draft/"d213.json"))
+            batch = self.compile(self.created)
+            require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
+                    "Verificare le cinque ricevute di bootstrap")
+            service.postgres(batch["instanceReceipt"]["postgresCid"])
+            if "catalogo" not in done and not (pending == "catalogo" and (self.live/"a2.json").exists()):
+                install_executor(self.created, self.work)
+            return contract.digest(batch)
+        if step == "moduli":
+            if expected:
+                return service.m8(expected)
+            batch = load(self.created/"d213.json")
+            flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
+            if any(not item["done"] for item in flow["steps"] if item["workflow"] == "module-install.yml"
+                   and item["step"] != "mcp") or not flow["steps"][4]["done"]:
+                self.next_job(batch)
+            return service.m8(expected)
+        if step == "catalogo":
+            batch = self.compile(self.live)
+            if batch["ontopia"]["phase"] != "ACKED":
+                raise TimeoutError
+            return install_executor(self.live,self.work)
+        if step == "apertura":
+            batch = load(self.live/"d213.json")
+            if not window.window(batch,A2/"state")["steps"][-2]["done"]:
+                self.next_job(batch)
+            return contract.digest(batch)
+        if step == "avvio":
+            if not expected:
+                run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600,wait=True)
+            return self.boot()
+        raise Stop("Fase sconosciuta")
+
+    def boot(self):
+        original = UNITS/recovery.install.UNIT
+        alias = UNITS/"ouf-accendi.service"
+        if not os.path.lexists(alias):
+            alias.symlink_to(original.name)
+            profile.sync_dir(UNITS)
+        require(alias.is_symlink() and alias.resolve(strict=True) == original, "Verificare l'alias di avvio")
+        run("systemctl","daemon-reload")
+        meta = load(recovery.DEST/"installation.json")
+        require(ontopia.file_hash(recovery.DEST/"profile.json") == meta["profileSha256"]
+                and ontopia.file_hash(original) == meta["unitSha256"]
+                and run("systemctl","show",alias.name,"-p","FragmentPath","--value") == str(original),
+                "Controllare profilo e unità di avvio installati")
+        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer"):
+            require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
+        for timer in ("ouf-guardian.timer","ouf-certificati.timer"):
+            run("systemctl","is-active",timer,wait=True)
+        for name in self.state["done"]["materiali"]:
+            run("systemctl","is-active",name,wait=True)
+        return meta["profileSha256"]
+
+
+def main(argv):
+    if argv in (["--help"], ["-h"]):
+        print("""Servizi A5 dopo machine.py. Debian 13, root, checkout fidato.
+python3 -I -B scripts/a5/services.py modello
+python3 -I -B scripts/a5/services.py controlla /percorso/servizi.json
+python3 -I -B scripts/a5/services.py prepara /percorso/servizi.json
+Usare file privati root 0600. runner.tokenFile indica solo il percorso.
+Il controllo non installa nulla. prepara riprende lo stesso piano, compresi
+i passaggi D-213. 75 indica attesa, 2 richiede correzione, 0 indica successo.
+Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
+        return 0
+    if argv == ["modello"]:
+        print(json.dumps(model(), indent=2))
+        return 0
+    try:
+        require(len(argv) == 2 and argv[0] in ("controlla","prepara"), "Consultare --help")
+        require(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == 0,
+                "Usare root e Python isolato (-I) su Debian 13")
+        import fcntl
+        os.umask(0o077)
+        cfg = private(argv[1])
+        errors = parameters(cfg)
+        require(not errors, "\n".join(errors))
+        with contextlib.ExitStack() as stack:
+            fd = os.open(m.STATE.parent, os.O_DIRECTORY|os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            remaining = converge(Host(cfg), argv[0] == "prepara")
+        if remaining:
+            print("Da completare", ", ".join(remaining))
+        else:
+            print("Avvio e guardiano abilitati")
+        return 0
+    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError):
+        print("In attesa del servizio o della ricevuta. Ripetere lo stesso comando", file=sys.stderr)
+        return 75
+    except Stop as exc:
+        print("Fermo.",exc,file=sys.stderr)
+    except Exception as exc:
+        print("Controllare input e permessi della fase corrente.",type(exc).__name__,file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

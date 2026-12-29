@@ -47,6 +47,9 @@ def inventory(site, modules, tls):
         add(role, p["container"], spec["memory"]["limitBytes"])
     for role, port in dict(iam=site["iamPort"], gateway=site["access"]["privatePort"],
                            public=site["gatewayPort"], m8=site["access"]["m8Port"]).items():
+        if role == "iam" and site["access"].get("iamKind") == "existing-iam":
+            require("iam" not in tls["docker"], "IAM esterno con binding locale")
+            continue
         binding = tls["docker"].get(role, {})
         add(role, binding.get("name", tls["generation"] + "-" + role), cfg[role] << 20,
             binding.get("port", port))
@@ -122,6 +125,8 @@ def compile_profile(batch, state, binary, docker_factory=Docker):
             cfg["levels"].append(dict(timeoutSeconds=300, containers=items))
     cfg.update(governedElsewhere=sorted(retained),
                generation=dict(strategy="D-213", roles=roles, active=active, retained=retained))
+    if "iam" not in services:
+        cfg["generation"]["externalIam"] = True
     result = window.boot_profile(batch, state, cfg)
     require(result["generation"]["active"] == active, "CID diverso dalle ricevute")
     return result

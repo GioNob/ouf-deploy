@@ -238,9 +238,11 @@ GATED = ("onboarding", "semantic", "udp", "ingestion", "mcp")
 def validate_generation(cfg):
     """D-213 cold boot uses the installed identities and a disjoint parked set."""
     g = cfg["generation"]
-    fields(g, "strategy roles active retained")
+    external = g.get("externalIam") is True
+    fields(g, "strategy roles active retained" + (" externalIam" if external else ""))
+    optional = OPTIONAL | ({"iam"} if external else set())
     roles, active, retained = g["roles"], g["active"], g["retained"]
-    fields(roles, " ".join(role for group in ORDER for role in group if role not in OPTIONAL))
+    fields(roles, " ".join(role for group in ORDER for role in group if role not in optional))
     require(g["strategy"] == "D-213" and type(active) is dict and type(retained) is dict
             and set(retained) <= set(cfg["governedElsewhere"]), "GENERATION_SCOPE")
     levels = {m["containerName"]: i for i, level in enumerate(cfg["levels"]) for m in level["containers"]}
@@ -250,7 +252,7 @@ def validate_generation(cfg):
             "GENERATION_IDENTITY")
     last = -1
     for group in ORDER:
-        if group[0] in OPTIONAL:
+        if group[0] in optional:
             continue
         require(all(isinstance(roles[r], str) and roles[r] in levels and levels[roles[r]] > last for r in group),
                 "GENERATION_ORDER")

@@ -442,7 +442,7 @@ def prepare(site, folder, staging, uids):
                                client=clients[role], gid=gid, directory=directory + "/" + role,
                                files=files[role], interval=a["renewSeconds"], generation=cfg["generation"],
                                endpoint=urls["issuer"] + "/protocol/openid-connect/token",
-                               ca=site["root"] + "/ca.pem", credential=site["root"] + "/clients/" + role)
+                               ca=a["certificates"]["iam"]["chain"], credential=site["root"] + "/clients/" + role)
     _write(staging / "iam-additions.json", iam)
     require(type(a["m8Uid"]) is int and 0 < a["m8Uid"] < 2**31 and a["m8Uid"] not in uids.values()
             and a["storeSourceSha256"] == STORE_SOURCE, "M8 owner or store constructor")

@@ -150,10 +150,12 @@ def check_apt(c, plan):
                     "APT richiede rimozioni, versioni o dipendenze fuori distinta")
 
 
-def inspect_network(net, name, subnet, owner):
+def inspect_network(net, name, subnet, owner, *, members=()):
     require(net["Name"] == name and net["Driver"] == "bridge" and net["Scope"] == "local"
             and net["Internal"] is True and net["EnableIPv6"] is False
-            and net["Labels"] == {"ouf.a5": owner} and not net["Containers"]
+            and net["Labels"] == {"ouf.a5": owner}
+            and isinstance(net["Containers"], dict)
+            and all(isinstance(peer, dict) and peer.get("Name") in members for peer in net["Containers"].values())
             and [row["Subnet"] for row in net["IPAM"]["Config"]] == [subnet]
             and matches("[a-f0-9]{64}", net["Id"]), "Rete occupata o diversa da quella richiesta")
     return net["Id"]
