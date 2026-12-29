@@ -69,6 +69,7 @@ NIGHT_0607_SOURCE_REFERENCES = {
 }
 # Sprint 05 tasks 914, 921, 947 (ouf-spegni/ouf-accendi, PR #380): reviewed baseline.
 POWER_SOURCE_REFERENCE = "ef22ce5e1b3f94b7c3e1b8b910cbbb5df0141c88"
+POWER_REGISTER_REFERENCE = "051e0a9f6fc6ce81d1c113726f3741b2817a1d9e"
 POWER_SOURCE_PATHS = frozenset({
     "tools/platform_restart/controller.py",
     "tools/platform_restart/identity.py",
@@ -778,6 +779,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
         references.update(dict.fromkeys(POWER_SOURCE_PATHS, POWER_SOURCE_REFERENCE))
+        references["tools/privileged_executor/host-register.json"] = POWER_REGISTER_REFERENCE
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
