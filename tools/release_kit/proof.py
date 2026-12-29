@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import PurePosixPath
 import re
+import tarfile
 import zipfile
 import zlib
 
@@ -52,6 +53,7 @@ def hash1(entries):
 
 def go_zip(path, prefix, expected):
     entries = {}
+    sizes = {}
     try:
         with zipfile.ZipFile(path) as archive:
             for info in archive.infolist():
@@ -61,12 +63,13 @@ def go_zip(path, prefix, expected):
                     return {}
                 with archive.open(info) as member:
                     entries[name] = hashlib.file_digest(member, "sha256").hexdigest()
+                    sizes[name] = info.file_size
     except (ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error):
         return {}
     if hash1(entries) != expected:
         return {}
     escaped = re.sub("[A-Z]", lambda m: "!" + m[0].lower(), prefix)
-    return {escaped + n[len(prefix):]: h for n, h in entries.items()}
+    return {escaped + n[len(prefix):]: (sizes[n], h) for n, h in entries.items()}
 
 
 def npm_sums(data):
@@ -172,17 +175,46 @@ def image_layers(lock, objects, bases=()):
     return raw, expanded
 
 
+def package_files(path, source):
+    """Only original regular files from a fully authenticated distribution."""
+    try:
+        if source == "requirements":
+            with zipfile.ZipFile(path) as wheel:
+                for info in wheel.infolist():
+                    if not info.is_dir():
+                        with wheel.open(info) as member:
+                            yield info.file_size, hashlib.file_digest(member, "sha256").hexdigest()
+        elif source == "package-lock.json":
+            with tarfile.open(path, "r|gz") as archive:
+                for info in archive:
+                    if info.isfile():
+                        with archive.extractfile(info) as member:
+                            yield info.size, hashlib.file_digest(member, "sha256").hexdigest()
+    except (ValueError, RuntimeError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error):
+        return
+
+
 class Proofs:
-    """One classification per logical use. Sharing an object never transfers a privilege."""
+    """Row privileges stay local. Members may reuse only authenticated bytes."""
 
     def __init__(self, rows, path, plan):
         self.public = {}
+        self.members = {}
+        self.layers = (set(), set())
+        self.add(rows, path, plan)
+
+    def remember(self, size, sha):
+        self.members.setdefault(size, set()).add(sha)
+
+    def add(self, rows, path, plan):
+        # Called only after store.validate, including on checkpoint resume.
         lock = plan.get("lock", {})
         docs = {r["name"]: path(r).read_bytes() for r in rows
                 if r["module"] == "images" and r["name"].startswith("proofs/images/")}
         bases = [(r["origin"], r.get("pinned")) for r in rows if r["module"] == "images"
                  and re.fullmatch(r"images/base-[0-9]+\.tar", r["name"]) and r["phase"] == "costruzione"]
-        self.layers = image_layers(lock, docs, bases)
+        if docs:
+            self.layers = image_layers(lock, docs, bases)
         for module in {r["module"] for r in rows}:
             own = {r["name"]: r for r in rows if r["module"] == module}
             if "runs" in lock and module not in lock["runs"]:
@@ -208,7 +240,8 @@ class Proofs:
                 entries = go_zip(path(own[name]), prefix, expected)
                 if entries:
                     self.public[name] = "go.sum:zip"
-                    for member, h in entries.items():
+                    for member, (size, h) in entries.items():
+                        self.remember(size, h)
                         key = deps + "go/" + member
                         if key in own and own[key]["sha256"] == h:
                             self.public[key] = "go.sum"
@@ -233,3 +266,11 @@ class Proofs:
                     fixed = lock.get("maven", {})
                     if maven_artifact(rel) and row["sha256"] == fixed.get(rel, central.get(rel)):
                         self.public[name] = "maven" if rel in fixed else "central"
+
+        for row in rows:
+            source = self.public.get(row["name"])
+            # h1 covers file contents and paths, never the ZIP envelope.
+            if source and source != "go.sum:zip":
+                self.remember(row["size"], row["sha256"])
+                for size, sha in package_files(path(row), source):
+                    self.remember(size, sha)

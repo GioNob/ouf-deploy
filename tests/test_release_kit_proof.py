@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
-from tools.release_kit import build, collect, proof, replay, store
+from tools.release_kit import build, collect, proof, replay, safety, store
 
 
 def zip_bytes(**entries):
@@ -142,6 +142,143 @@ class Provenance(unittest.TestCase):
         files[name] = out.getvalue()
         with self.assertRaisesRegex(store.Invalid, "interno=ZIP regola=credenziale"):
             self.record()
+
+    def library(self):
+        data = zip_bytes(example=KEY)
+        self.rows["tiny"] = {"dependencies/tiny/maven/" + JAR: data,
+                             "proofs/tiny/central.json": store.encode({JAR: sha(data)})}
+        return data
+
+    def test_boot_jar_renamed_library_even_beyond_eight_envelopes(self):
+        data = self.library()
+        app = zip_bytes(**{"BOOT-INF/lib/renamed.bin": data})
+        for _ in range(10):
+            app = zip_bytes(**{"deep.jar": app})
+        self.rows["tiny"]["verification/tiny/output.jar"] = app
+        self.seal()
+
+    def test_one_changed_byte_and_a_private_sibling_both_stop(self):
+        data = bytearray(self.library())
+        data[10] ^= 1  # ZIP time, same size and same readable payload.
+        self.rows["tiny"]["verification/tiny/output.jar"] = zip_bytes(**{
+            "BOOT-INF/lib/lib-1.jar": data, "BOOT-INF/classes/app.properties": CONFIG})
+        with self.assertRaises(store.Invalid) as error:
+            self.record()
+        self.assertIn("lib-1.jar > example regola=chiave", str(error.exception))
+        self.assertIn("app.properties regola=credenziale", str(error.exception))
+
+    def test_bad_member_crc_does_not_hide_the_next_file(self):
+        data = self.library()
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            archive.writestr("lib.jar", data)
+            archive.writestr("own", CONFIG)
+        self.rows["tiny"]["app.jar"] = out.getvalue().replace(data, b"!" + data[1:], 1)
+        with self.assertRaises(store.Invalid) as error:
+            self.record()
+        self.assertIn("lib.jar regola=archivio-illeggibile", str(error.exception))
+        self.assertIn("own regola=credenziale", str(error.exception))
+
+    def test_nested_go_zip_h1_never_authenticates_the_envelope(self):
+        self.packages()
+        name, = [k for k in self.rows["tiny"] if k.endswith(".zip")]
+        out = io.BytesIO(self.rows["tiny"][name])
+        with zipfile.ZipFile(out, "a") as archive:
+            archive.comment = CONFIG
+        self.rows["tiny"][name] = out.getvalue()
+        self.rows["tiny"]["app.tar"] = tar_bytes({"module.zip": out.getvalue()})
+        with self.assertRaisesRegex(store.Invalid, "module.zip > ZIP regola=credenziale"):
+            self.record()
+
+    def test_exact_library_does_not_cover_siblings_comments_or_local_extra(self):
+        data = self.library()
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            info = zipfile.ZipInfo("exact.jar")
+            info.comment = KEY
+            info.extra = b"XX" + len(CONFIG).to_bytes(2, "little") + b"x" * len(CONFIG)
+            archive.writestr(info, data)
+            archive.writestr("own", CONFIG)
+            archive.comment = CONFIG
+        # Local-only extra, independent of the central directory.
+        self.rows["tiny"]["app.jar"] = out.getvalue().replace(b"x" * len(CONFIG), CONFIG, 1)
+        with self.assertRaises(store.Invalid) as error:
+            self.record()
+        message = str(error.exception)
+        for member in ("own", "ZIP", "exact.jar"):
+            self.assertIn("interno=" + member + " regola=credenziale", message)
+        self.assertIn("interno=exact.jar regola=chiave", message)
+        self.assertNotIn("exact.jar > example", message)
+        self.assertNotIn(SECRET.decode(), message)
+
+    def test_installation_before_producer_resume_and_recheck_after_proof_loss(self):
+        data = self.library()
+        self.specs = {n: ("a"*40, "test") for n in ("images", "installation", "tiny")}
+        layer = tar_bytes({"app.jar": zip_bytes(**{"BOOT-INF/lib/app.jar": data})})
+        image = tar_bytes({"blobs/sha256/other": gzip.compress(layer)})
+        self.rows.update(images={"images/local.tar": (image, {"imageId": "id"})},
+                         installation={"installation/app.zip": (
+                             zip_bytes(**{"image.tar.gz": gzip.compress(image)}), {"imageId": "id"})})
+        self.rows["tiny"]["sources/tiny/problem"] = CONFIG
+        with self.assertRaisesRegex(store.Invalid, "sources/tiny/problem"):
+            self.record()
+        self.assertTrue((self.work / "installation.pending.json").is_file())
+        self.assertEqual(self.calls, ["images", "installation", "tiny"])
+        self.rows["tiny"]["sources/tiny/problem"] = b"ok"
+        self.record("tiny")
+        manifest = self.seal()
+        self.assertEqual(self.calls, ["images", "installation", "tiny", "tiny"])
+        rows = [r for r in manifest["files"] if not r["name"].endswith("central.json")]
+        with self.assertRaises(store.Invalid) as error:
+            store.audit(self.dest, rows, self.plan)
+        for module in self.specs:
+            self.assertIn("modulo=" + module, str(error.exception))
+
+    def test_installed_wheel_and_npm_files_require_exact_locked_payloads(self):
+        self.packages()
+        files = self.rows["tiny"]
+        # Give each distribution its own payload, independent of the Go example.
+        for name in list(files):
+            if "/go/" in name or name.endswith("go.sum"):
+                del files[name]
+        wheel = zip_bytes(example=CONFIG)
+        files["dependencies/tiny/wheels/demo_pkg-1.0-py3-none-any.whl"] = wheel
+        files["sources/tiny/deploy/authority/requirements-authority.txt"] = (
+            "demo-pkg==1.0 --hash=sha256:" + sha(wheel)).encode()
+        files["app.tar"] = tar_bytes({"site-packages/example": CONFIG, "renamed.whl": wheel,
+                                      "resources/node_modules/example": KEY,
+                                      "resources/changed": KEY + b"!", "site-packages/changed": CONFIG + b"x"})
+        with self.assertRaises(store.Invalid) as error:
+            self.record()
+        message = str(error.exception)
+        self.assertIn("resources/changed", message)
+        self.assertIn("site-packages/changed", message)
+        self.assertNotIn("/example", message)
+        self.assertNotIn("renamed.whl", message)
+
+    def test_templates_and_code_references_never_exempt_literal_values(self):
+        examples = [
+            ("wait.go", b"updated := next()\n\ttoken = updated", b'updated := next()\n\ttoken = "updated"'),
+            ("Gateway.java", b'call("token:"+token, other)', b'call("token:synthetic", other)'),
+            ("fixture.mjs", b"call('secret://sample-ref', other)", b"call('secret:synthetic', other)"),
+            ("settings.xml", b"<password>${env.DEMO}</password>", b"<password>synthetic</password>"),
+            ("config", b"_authToken=${NPM_TOKEN}", b"_authToken=${NPM_TOKEN}-literal"),
+            ("script.sh", b'run -e DB_PASSWORD="$DB_VALUE"', b'run -e DB_PASSWORD="synthetic"'),
+            ("config", b"CI_TOKEN=${SAMPLE}", b"CI_TOKEN=synthetic\r\n"),
+        ]
+        for name, reference, literal in examples:
+            with self.subTest(name=name):
+                self.assertFalse(safety.scan(io.BytesIO(reference), name))
+                self.assertIn("credenziale", safety.scan(io.BytesIO(literal), name))
+
+    def test_no_proof_for_apt_toolchain_or_ontopia_by_name(self):
+        self.rows["tiny"] = {"app.tar": tar_bytes({"cache/package.deb": CONFIG,
+                              "var/lib/apt/lists/Packages": CONFIG, "toolchain/go": CONFIG}),
+                              "data/ontopia/manifest.json": CONFIG}
+        with self.assertRaises(store.Invalid) as error:
+            self.record()
+        for part in ("package.deb", "Packages", "toolchain/go", "ontopia"):
+            self.assertIn(part, str(error.exception))
 
     def test_central_requires_complete_independent_response(self):
         self.addCleanup(collect.central_digest.cache_clear)

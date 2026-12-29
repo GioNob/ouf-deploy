@@ -84,9 +84,10 @@ def validate(root, rows):
                 "Impronta o dimensione discordante " + r["sha256"])
 
 
-def audit(root, rows, plan, images=()):
+def audit(root, rows, plan, *, proofs=None):
     # All object digests must have been checked before consulting any evidence.
-    proofs = proof.Proofs([*images, *rows], lambda r: root / location(r), plan)
+    if proofs is None:
+        proofs = proof.Proofs(rows, lambda r: root / location(r), plan)
     problems = []
 
     def report(module, name, trail, rule):
@@ -102,8 +103,14 @@ def audit(root, rows, plan, images=()):
         source = proofs.public.get(name)
         if source and source != "go.sum:zip":
             continue
+        # A second top-level use of the very same object still needs its
+        # own evidence. Inspect such aliases independently, as before.
+        members = proofs.members
+        if row["sha256"] in members.get(row["size"], ()):
+            members = None
         layers = proofs.layers if module in ("installation", "images") and "imageId" in row else ((), ())
-        for trail, rule in safety.findings(root / location(row), name, layers, proven_members=bool(source)):
+        for trail, rule in safety.findings(root / location(row), name, layers,
+                                           proven_members=bool(source), members=members):
             report(module, name, trail, rule)
     if problems:
         raise Invalid("Contenuto non distribuibile\n" + "\n".join(problems))
@@ -141,7 +148,12 @@ def record(work, plan, specs, capture, repeat=None):
     if not pin.exists():
         atomic(pin, encode(plan))
     require(pin.read_bytes() == encode(plan), "Versione o ricette cambiate, usare una nuova cartella")
-    images = []
+    def path(row):
+        return work / location(row)
+
+    proofs = proof.Proofs([], path, plan)
+    seen = set()
+    deferred = []
     if repeat is not None:
         require(repeat in specs and (work / (repeat + ".pending.json")).is_file(),
                 "Si può ripetere solo il modulo fermo")
@@ -161,12 +173,26 @@ def record(work, plan, specs, capture, repeat=None):
             batch = json.loads(pending.read_bytes())
         require(batch and all(r["module"] == module for r in batch), "Modulo incoerente")
         validate(work, batch)
+        require(not seen.intersection(r["name"] for r in batch), "Riga duplicata")
+        seen.update(r["name"] for r in batch)
+        proofs.add(batch, path, plan)
         if not marker.exists():
+            # Keep collection order and its atomic checkpoint. Public bases
+            # are needed immediately for builds. Our deliveries need all locks.
+            if module == "installation" or (module == "images" and any(
+                    "imageId" in r and "pinned" not in r for r in batch)):
+                deferred.append((pending, marker, batch))
+                continue
             print("Controlla", module, flush=True)
-            audit(work, batch, plan, images)
+            audit(work, batch, plan, proofs=proofs)
             pending.replace(marker)
-        if module == "images":
-            images = batch
+    if deferred:
+        rows = [r for _, _, batch in deferred for r in batch]
+        for _, marker, _ in deferred:
+            print("Controlla", marker.stem, flush=True)
+        audit(work, rows, plan, proofs=proofs)
+        for pending, marker, _ in deferred:
+            pending.replace(marker)
 
 
 def close(work, dest, specs, completeness):
