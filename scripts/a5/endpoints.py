@@ -14,6 +14,7 @@ from tools.cert_autorenew import runtime
 from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
 from tools.site_profile import access, foundation as base
+from tools.platform_restart import profile
 
 
 def request(address, port, path, context=None, hostname=None, method="GET"):
@@ -103,6 +104,8 @@ class Services:
             if role in ("gateway", "public"):
                 mounts = json.loads(self.docker("inspect", "-f", "{{json .Mounts}}", cid))
                 base.verify_apisix(self.root/role, image, mounts)
+                if role == "gateway":
+                    profile.wait_mount(role, str(self.work/"oidc-waits"), mounts)
             wanted = {network, self.store["network"]} if role == "gateway" else {network}
             if attach and role == "gateway" and set(nets) == {network} and not running:
                 self.docker("network","connect",self.store["network"],cid)
@@ -186,6 +189,8 @@ class Services:
                 *(arg for name in names for arg in ("--network-alias",name)), *base.mount(folder,"/lab"),
                 "--group-add",str(uid)]
         if private:
+            base.wait_directory(self.work/"oidc-waits", profile.WAIT_DIRS[role][1])
+            args += base.oidc_args(self.work)
             env = self.work/"gateway.env"
             source = Path(load(host.draft/"m8-init.json")["root"])/"config"
             keys = base.gateway_env(self.root,a["storage"],source,self.work,env, a["control"]["sources"])

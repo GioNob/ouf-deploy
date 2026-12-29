@@ -82,11 +82,15 @@ def inventory(site, modules, tls):
         host(role, spec["memoryBytes"])
     require(set(modules) == set(profile.GATED), "Moduli della generazione discordanti")
     require(len({s["name"] for s in services.values()}) == len(services), "Nomi dei servizi duplicati")
+    if "spaces" in storage:
+        services["mcp"]["waitSource"] = storage["root"]+"/"+storage["spaces"]["probes"]["name"]
+        services["gateway"]["waitSource"] = site["root"]+"/servizi/oidc-waits"
     return dict(services=services, reserveMiB=cfg["reserveMiB"])
 
 
 def limits(spec):
-    return dict(reserveMiB=spec["reserveMiB"],
+    sources = {r:s["waitSource"] for r,s in spec["services"].items() if "waitSource" in s}
+    return dict(reserveMiB=spec["reserveMiB"], **({"waitSources": sources} if sources else {}),
                 memoryBytes={s["name"]: s["memoryBytes"] for s in spec["services"].values()})
 
 
@@ -121,7 +125,8 @@ def resume_modules(batch, state, *, roles):
         cfg = dict(docker=dict(path=binary, sha256=install.filehash(binary)),
                    dockerSocket=batch["instance"]["dockerSocket"], receipts=str(STATE/"receipts"),
                    incidents=str(STATE/"incidents"), inventoryTimeoutSeconds=120, stopTimeoutSeconds=180,
-                   governedElsewhere=[], generation=dict(active=active, retained={}),
+                   governedElsewhere=[], generation=dict(active=active, retained={},
+                       roles={r:batch["modules"][r]["container"] for r in roles}),
                    recovery=limits(batch["recovery"]), levels=levels)
         check_memory(cfg["recovery"])
         ctl = controller.Controller(cfg, profile.sha(profile.canonical(cfg)), Docker(cfg))

@@ -12,6 +12,12 @@ def absolute_path(value):
 
 
 def check_persistent_paths(profile, old):
+    if profile.get("module") == "mcp" and len(profile.get("migration", {}).get("installedHistory", [])) >= 42:
+        target = "/var/lib/ouf-mcp"
+        observed = [m for m in old["Mounts"] if m["Destination"] == target]
+        require(len(observed) == 1 and observed[0]["Type"] == "bind" and observed[0]["RW"] is True
+                and old["Config"]["User"] == "10005:10005" and target not in (old["HostConfig"].get("Tmpfs") or {}),
+                "MCP_PROBE_BIND")
     if "persistentPathEnv" not in profile:
         return
     names = profile["persistentPathEnv"]

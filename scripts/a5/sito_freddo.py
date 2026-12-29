@@ -12,7 +12,7 @@ import time
 from capture import cold
 from capture.contract import Held, canonical, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
-from scripts.a5 import machine as m, campione, ripresa
+from scripts.a5 import machine as m, attese, campione, ripresa
 from tools.platform_restart import identity, recovery
 
 UNITS = Path("/etc/systemd/system")
@@ -242,6 +242,8 @@ def catalogue(root, *, verify=False, locked=False):
         fmt = '[{{json .Id}},{{json .State.Status}},{{json .HostConfig.RestartPolicy.Name}},{{json .NetworkSettings.Networks}}]'
         current, status, restart, networks = json.loads(command("docker","inspect","-f",fmt,name))
         require(current == old and status == "exited" and restart == "no" and not networks, "CONTAINER_DRIFT")
+    from tools.platform_restart.profile import wait_mount
+    waits = attese.sources(root, services)
     images, volumes = {}, set()
     for name in sorted(names):
         fields = '[{{json .Id}},{{json .Image}},{{json .Mounts}},{{json .State.Running}},{{json .HostConfig.RestartPolicy.Name}}]'
@@ -250,6 +252,11 @@ def catalogue(root, *, verify=False, locked=False):
         if not running:
             raise TimeoutError
         images[name] = image
+        for role, source in waits.items():
+            if name == services[role]["name"]:
+                wait_mount(role, source, mounts)
+            else:
+                require(all(m.get("Source") != source for m in mounts), "SHARED_WAIT_DIRECTORY")
         for mount in mounts:
             if mount["Type"] == "volume":
                 volumes.add(mount["Name"])
@@ -278,7 +285,7 @@ def catalogue(root, *, verify=False, locked=False):
     require(site["access"]["installationId"] == root.name, "A5_GENERATION")
     return dict(generation=generation, policySha256=identity.digest(policy), receiptKeysSha256=identity.digest(keys),
                 images=images, databases=sorted(databases), system=peer["system"],
-                mirror=current_mirror,
+                mirror=current_mirror, waitSources=waits,
                 gateway=sha(canonical(sorted([row["key"], row["value"]] for row in data["kvs"]))),
                 public=digest_file(root/"public/apisix.yaml"))
 
@@ -374,7 +381,7 @@ def executables(gen, machine):
     from scripts.a5.consegna import encode
     files = {f"opt/{gen}-deploy/{path}":digest_file(base/path) for path in (
         "scripts/a5/machine.py", "scripts/a5/install-docker.sh", "scripts/a5/ripristina.py",
-        "scripts/a5/sito_freddo.py", "scripts/a5/ripresa.py", "tools/capture/cold.py")}
+        "scripts/a5/sito_freddo.py", "scripts/a5/attese.py", "scripts/a5/ripresa.py", "tools/capture/cold.py")}
     files[f"opt/{gen}-media/macchina.json"] = sha(encode(machine))
     return files
 
@@ -467,6 +474,7 @@ def capture_locked(cfg, folder, info, locks):
         info["receiptKeys"], excluded = receipt_material(policy)
         require(identity.digest(info["receiptKeys"]) == measured["receiptKeysSha256"], "SIGNATURE_INVENTORY")
         module_mounts(policy,info["paths"])
+        excluded = [*excluded, *measured["waitSources"].values()]
     # Anche un rilascio interrotto può avere un giornale aperto senza un processo.
     command("/usr/local/sbin/ouf-spegni","--prova",timeout=600,locks=locks)
     ripresa.transition(RESUME, "COPY", enabled=enabled, generation=info.get("generation"))
@@ -690,6 +698,7 @@ def restore(data, tar, pin, schedule, *, arm=None):
         require(identity.digest(policy) == data["catalogue"]["policySha256"], "MODULE_PROFILE_DRIFT")
         restore_keys(policy,data["receiptKeys"])
         require(release_generation() == data["catalogue"]["generation"], "GENERATION_CHANGED")
+        attese.recreate(root, data["catalogue"]["waitSources"])
         journal.state["mounts"] = module_mounts(policy,paths,destination=journal.state["binding"])
     journal.step("mounts",rebind)
     # Prima di avviare il motore chiudiamo anche i port forwarding. Al reboot
@@ -698,6 +707,7 @@ def restore(data, tar, pin, schedule, *, arm=None):
     if "verified" not in journal.state["done"]:
         ingress(root, True)
     journal.step("services", lambda: activate(machine, data["enabled"]))
+    journal.step("iam-probe", lambda: attese.shared_probe(root, data["catalogue"]["generation"], command))
     wake(data["enabled"])
     journal.step("verified", lambda: verify_site(root, data))
     journal.step("schedule", lambda: schedule(data["backup"]))

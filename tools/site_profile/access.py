@@ -582,7 +582,7 @@ def spaces(site, uids):
             env[role]["AWS_EC2_METADATA_DISABLED"] = "true"
             env[role].update(truststore_environment(role, "/storage/" + store))
     for key, target in dict(index="/stato/indice", exports="/tmp", journal="/stato/giornale",
-                            authority="/stato/autorita").items():
+                            authority="/stato/autorita", probes="/var/lib/ouf-mcp").items():
         require(cfg["spaces"][key]["target"] == target, "Storage target")
     return mounts, env
 

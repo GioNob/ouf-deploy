@@ -34,7 +34,7 @@ class Generation(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.site = example(self.root)
         # Only the privileged SQL allowlist is replaced for the invented SQL.
-        self.enterContext(patch.object(bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
+        self.enterContext(patch.object(bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
 
     def build(self):
         staging = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -164,7 +164,12 @@ class Generation(unittest.TestCase):
             minima.compare(name, request["HostConfig"])
             protections.verify(name, memory, request["HostConfig"])
             if name == "mcp":
-                self.assertEqual(len(list((out / "sql").glob("*.sql"))), 38)
+                self.assertEqual(len(list((out / "sql").glob("*.sql"))), 42)
+                mounts = request["HostConfig"]["Mounts"]
+                probe, = [b for b in mounts if b["Target"] == "/var/lib/ouf-mcp"]
+                self.assertFalse(probe["ReadOnly"])
+                with patch.dict(p["install"], binds=[]), self.assertRaisesRegex(contract.Held, "MCP_PROBE_BIND"):
+                    frame_spec.install_shape(p)
                 continue
             if name in generation.FILE_MODULES:
                 env = generation.project_environment(p, "synthetic-marker")
@@ -184,7 +189,7 @@ class Generation(unittest.TestCase):
             for key in ("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_DATASOURCE_URL", "SPRING_FLYWAY_URL"):
                 with self.assertRaises(contract.Held):
                     d213.admit(p, {"Env": [key + "=other"]}, {"apps": "1"*64})
-        self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1"])
+        self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1", "94", "96"])
 
     def test_drift(self):
         # A collision is visible before a receipt binds the database names.
@@ -283,14 +288,16 @@ def return_proof(batch, root):
 class RealSql(unittest.TestCase):
     def test_archives(self):
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as staging:
-            site = example(Path(folder), json.loads(os.environ["OUF_SQL_DIRECTORIES"]))
+            sources = json.loads(os.environ["OUF_SQL_DIRECTORIES"])
+            site = example(Path(folder), sources)
             batch = d213.build(site, Path(folder), Path(staging))
             self.assertEqual({name: len(row["history"]) for name, row in batch["inventories"].items()},
-                             dict(onboarding=118, udp=87, ingestion=39, semantic=55, mcp=38))
+                             {k:sum(len(list(Path(p).glob("*.sql"))) for p in (v if isinstance(v,list) else [v]))
+                              for k,v in sources.items()})
 
 
-# Java MessageDigest over the 38 binary digests of script(1)..script(38).
-SQL_INVENTORY = "3d0989eb630f8af58ae752dacd56273766643cb1141068fc39ff638423848ca4"
+# SHA-256 over the 42 binary digests of script(1)..script(42).
+SQL_INVENTORY = "5cce297341084528a2276306a752fd745b73b8b4bff694edf560ab827ae4a041"
 
 
 def script(i):
@@ -327,6 +334,11 @@ def example(root, directories=None, *, certificates=False):
                     files["migration/V122__certificate_settings.sql"] = script(122)
                 if name == "udp":
                     files["lot/V3_1__lot.sql"] = script(7)
+                    files["lot/V94__lot_row_quarantine.sql"] = script(94)
+                    files["lot/V96__lake_shadow_verification.sql"] = script(96)
+                if name == "semantic":
+                    files.update({f"migration/V{n}__test.sql": script(n) for n in range(2, 61)})
+                    files["migration/V61__tls_probe_schedule.sql"] = script(61)
                 if directories:
                     files = {path.parent.name + "/" + path.name: path.read_bytes()
                              for directory in directories[name] for path in Path(directory).glob("*.sql")}
@@ -352,7 +364,8 @@ def example(root, directories=None, *, certificates=False):
             ci["transportSha256"] = contract.package(dict(ci=ci, inbox=str(root)), transport=True)["transportSha256"]
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("internal/manifest/capabilities.json", b"{}")
-                sql = {f"{n:03d}_test.sql": script(n) for n in range(1, 39)}
+                sql = {f"{n:03d}_test.sql": script(n) for n in range(1, 42)}
+                sql["042_iam_probe.sql"] = script(42)
                 if directories:
                     sql = {p.name: p.read_bytes() for p in sorted(Path(directories[name]).glob("*.sql"))}
                 for key, raw in sql.items():

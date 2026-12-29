@@ -1206,7 +1206,7 @@ class Pipeline(unittest.TestCase):
                 transport, "verify_tested_tree"):
             for _ in range(2):
                 result = transport.transport(p, 5, 5, inbox)
-                self.assertEqual(result["sqlCount"], 38)
+                self.assertEqual(result["sqlCount"], 42)
                 self.assertEqual(result["evidenceSha256"], row["evidenceSha256"])
             with self.assertRaises(contract.Held):
                 transport.transport(dict(p, evidenceSha256="a"*64), 5, 5, inbox)

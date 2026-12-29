@@ -52,6 +52,22 @@ def sync_dir(path):
             os.close(fd)
 
 
+# Seal the location and custody, never the contents of a live worker's journal.
+WAIT_DIRS = {"mcp": ("/var/lib/ouf-mcp", 10005), "gateway": ("/var/lib/ouf-oidc", 636)}
+
+
+def wait_mount(role, source, mounts):
+    target, uid = WAIT_DIRS[role]
+    matches = [m for m in mounts if m["Destination"] == target or m.get("Source") == source]
+    require(len(matches) == 1 and matches[0]["Type"] == "bind" and matches[0]["RW"] is True
+            and matches[0]["Destination"] == target and matches[0]["Source"] == source, "WAIT_BIND_DRIFT")
+    path = Path(source)
+    custody(path.parent, stat.S_ISDIR)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+            == (uid, uid, 0o700), "WAIT_DIRECTORY_DRIFT")
+
+
 def safe_path(value):
     require(isinstance(value, str) and PATH.fullmatch(value)
             and not {".", ".."}.intersection(value.split("/")), "INVALID_PATH")
@@ -336,7 +352,12 @@ def load_profile(raw, expected):
         validate_generation(cfg)
     if "recovery" in cfg:
         limits = cfg["recovery"]
-        fields(limits, "reserveMiB memoryBytes" + (" ontopia" if "ontopia" in limits else ""))
+        fields(limits, "reserveMiB memoryBytes" + (" ontopia" if "ontopia" in limits else "")
+               + (" waitSources" if "waitSources" in limits else ""))
+        if "waitSources" in limits:
+            sources = limits["waitSources"]
+            require(isinstance(sources, dict) and sources.keys() == WAIT_DIRS.keys()
+                    and len({safe_path(v) for v in sources.values()}) == len(WAIT_DIRS), "INVALID_WAIT_SOURCES")
         if "ontopia" in limits:
             binding = limits["ontopia"]
             fields(binding, "root batchSha256")

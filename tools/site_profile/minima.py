@@ -101,6 +101,14 @@ def applications(site, profiles, readers, directory, gateway, instance):
                 and generation.file_source(profiles[role])
                 and profiles[role]["migration"]["flyway"].get("passwordFiles") is True,
                 "Credenziale DB su file richiesta")
+    storage = site["access"]["storage"]
+    source = storage["root"]+"/"+storage["spaces"]["probes"]["name"]
+    require([(r, b["source"], b["mode"]) for r, p in profiles.items() for b in p["install"]["binds"]
+             if b["target"] == "/var/lib/ouf-mcp" or b["source"] == source] == [("mcp", source, "rw")],
+            "Volume privato MCP")
+    require(env("udp").get("SPRING_FLYWAY_LOCATIONS") == "classpath:db/migration,classpath:db/lot"
+            and props("semantic").get("ouf.semantic.discovery-worker.frame-id") == site["access"]["installationId"],
+            "Migrazioni UDP o identita Semantic")
     mcp = env("mcp")
     require(csv_config.mcp_features().items() <= mcp.items()
             and mcp["MCP_MANAGED_UPLOAD_ENABLED"] == "picker"
@@ -131,8 +139,9 @@ def gateway_config(config, role, readers):
             and int(nginx["http"]["client_max_body_size"]) == csv_limits.BYTES,
             "Configurazione Gateway")
     if role == "gateway":
+        require(nginx.get("envs", []).count("OUF_OIDC_WAIT_DIR") == 1, "Ambiente OIDC Gateway")
         lines = [line.strip() for line in nginx["http_configuration_snippet"].splitlines()]
-        require("deny all;" in lines and all("allow "+r["ip"]+";" in lines[:lines.index("deny all;")]
+        require("proxy_read_timeout 300s;" in lines and "deny all;" in lines and all("allow "+r["ip"]+";" in lines[:lines.index("deny all;")]
                 for r in readers.values()), "Filtro dei lettori")
 
 
@@ -155,13 +164,18 @@ def installed(src):
             import yaml
             foundation.verify_apisix(src.base/role, image, mounts)
             gateway_config(yaml.safe_load((src.base/role/"config.yaml").read_bytes()), role, src.batch["readers"])
+        if role in ("gateway", "mcp"):
+            from tools.platform_restart.profile import wait_mount
+            wait_mount(role, row["waitSource"], mounts)
         if role in src.batch["readers"]:
             reader = src.batch["readers"][role]
             require(readonly(mounts, reader) and image == reader["image"]
                     and d213.sha((src.base/role/"application.properties").read_bytes()) == reader["propertiesSha256"],
                     "Profilo installato del lettore")
-        if role in ("udp", "onboarding", "mcp"):
+        if role in ("udp", "onboarding", "mcp", "gateway"):
             flag = "MCP_MANAGED_UPLOAD_ENABLED=picker" if role == "mcp" else "AWS_EC2_METADATA_DISABLED=true"
+            if role == "gateway":
+                flag = "OUF_OIDC_WAIT_DIR=/var/lib/ouf-oidc"
             fmt = '{{range .Config.Env}}{{if eq . "'+flag+'"}}ok{{end}}{{end}}'
             require(src.service(role, "inspect", "-f", fmt).strip() == b"ok", "Opzione assente "+role)
         if role in src.batch["modules"]:

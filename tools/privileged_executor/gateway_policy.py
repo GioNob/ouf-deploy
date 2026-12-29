@@ -115,8 +115,15 @@ def public_routes(resources, domain, private_host, private_port):
         selectors = {k: body[k] for k in ("uri", "uris", "methods", "vars", "priority") if k in body}
         if selectors.get("priority") == 0:
             selectors.pop("priority")  # Admin read-back may supply this default on return.
+        # The public hop must outlive the private route, including the MCP
+        # response and the managed picker. Never copy plugins or credentials.
+        timeout = body.get("upstream", {}).get("timeout")
+        outer = {}
+        if timeout and "read" in timeout:
+            outer["timeout"] = dict(connect=max(60, timeout.get("connect", 0)),
+                                    send=max(60, timeout.get("send", 0)), read=max(60, timeout["read"] + 5))
         result.append(dict(id=item["id"], host=domain, **selectors,
-                           upstream=dict(type="roundrobin", scheme="https", pass_host="pass",
+                           upstream=dict(type="roundrobin", scheme="https", pass_host="pass", **outer,
                                          nodes=[dict(host=private_host, port=private_port, weight=1)])))
 
     def overlaps(x, y):

@@ -27,7 +27,8 @@ import site_profile as site
 import stores
 
 ROLES = ("onboarding", "udp")
-STATE = {"journal": "ingestion", "authority": "ingestion", "index": "udp", "exports": "udp"}
+STATE = {"journal": "ingestion", "authority": "ingestion", "index": "udp", "exports": "udp",
+         "probes": "mcp"}
 LABEL = "ouf.storage.generation"
 
 
@@ -124,7 +125,7 @@ def layout(cfg):
     """Flat leaves under a root-only parent meet frame_spec.bind_facts custody."""
     rows = cfg["spaces"]
     modules = cfg["modules"]
-    check({"ingestion", *ROLES} <= modules.keys(), "MODULES_REQUIRED")
+    check(set(STATE.values()) | set(ROLES) <= modules.keys(), "MODULES_REQUIRED")
     wanted = {**STATE, **{f"{m}.{kind}": m for m in modules for kind in ("tokens", "config")}}
     check(rows.keys() == wanted.keys(), "INCOMPLETE_SPACES")
     leaves = {}

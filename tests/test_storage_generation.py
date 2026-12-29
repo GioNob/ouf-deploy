@@ -62,6 +62,24 @@ class Generation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "NOT_EMPTY"):
                 g.separate(busy, [old])
 
+    def test_mcp_release_bind_and_fingerprint(self):
+        from tools.module_release import contract, frame, persistent_paths
+        profile = dict(module="mcp", migration=dict(installedHistory=list(range(1,43))))
+        mount = dict(Type="bind", Destination="/var/lib/ouf-mcp", Source="/srv/test/probes", RW=True)
+        bind = dict(Type="bind", Target=mount["Destination"], Source=mount["Source"], ReadOnly=False)
+        doc = dict(Config=dict(User="10005:10005", Labels={"ouf.install.plan":"a"*64}),
+                   Mounts=[mount], HostConfig=dict(Mounts=[bind]), NetworkSettings=dict(Networks={}))
+        for image in ("candidate", "previous"):
+            request = frame.request(doc, image)
+            self.assertEqual(request["HostConfig"]["Mounts"], [bind])
+        persistent_paths.check_persistent_paths(profile, doc)
+        pin = contract.digest(frame.frame_mounts(doc))
+        for change in (dict(RW=False), dict(Type="volume"), dict(Destination="/tmp")):
+            with patch.dict(mount, change), self.assertRaisesRegex(contract.Held, "MCP_PROBE_BIND"):
+                persistent_paths.check_persistent_paths(profile, doc)
+        with patch.dict(mount, Source="/srv/other/probes"):
+            self.assertNotEqual(pin, contract.digest(frame.frame_mounts(doc)))
+
     def test_wait(self):
         for error in (OSError(28, "disk"), TimeoutError(), g.Wait("S3")):
             with patch.object(g, "apply", side_effect=error):
@@ -73,6 +91,8 @@ class Generation(unittest.TestCase):
             root = g.validate(cfg)
             self.assertEqual(root, PurePosixPath("/srv/lab/later"))
             binds = g.bindings(cfg, root)
+            self.assertEqual([m for m in binds["mcp"] if m["mode"] == "rw"],
+                             [dict(source=str(root/"probes"), target="/var/lib/ouf-mcp", mode="rw")])
             self.assertEqual({m["target"] for m in binds["ingestion"] if m["mode"] == "rw"},
                              {"/stato/giornale", "/stato/autorita"})
             self.assertEqual({m["target"] for m in binds["udp"] if m["mode"] == "rw"},
@@ -264,7 +284,7 @@ class Generation(unittest.TestCase):
             save(run / "approvals", ["apply"])
             save(run / "apply.review", dict(review="e" * 64, request=dict(module="udp", operation="module-install",
                                              phase="apply", run="12", digest=stamp)))
-            engine = Mock()
+            engine = Mock(cfg={"generation": {}})
             engine.install_frame.return_value = (cid, stamp, [], {})
             args = (dict(module="udp", journalRoot=str(journal)), state,
                     dict(journal=str(journal), container="candidate", module="udp", install={}, networks={},

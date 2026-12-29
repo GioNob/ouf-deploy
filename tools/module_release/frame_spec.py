@@ -103,6 +103,10 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=(), 
         fd = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK, fd)
         info = os.fstat(fd)
         owners = bind_owners(entry, mount, info, writable_uid)
+        if entry["target"] == "/var/lib/ouf-mcp":
+            check(stat.S_ISDIR(info.st_mode) and not mount["ReadOnly"]
+                  and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (10005, 10005, 0o700),
+                  "MCP_PROBE_BIND")
         if fresh and not mount["ReadOnly"]:
             check(stat.S_ISDIR(info.st_mode) and info.st_uid == writable_uid
                   and stat.S_IMODE(info.st_mode) == 0o700, "GENERATION_WRITABLE_OWNER_OR_MODE")
@@ -207,6 +211,9 @@ def install_shape(spec):
     for root in section["bindRoots"]:
         path(root)
     mounts = [bind_shape(row, section["bindRoots"], spec) for row in section["binds"]]
+    if spec.get("module") == "mcp" and len(spec.get("migration", {}).get("migrations", [])) >= 42:
+        check(section["user"] == "10005:10005" and any(
+            m["Target"] == "/var/lib/ouf-mcp" and not m["ReadOnly"] for m in mounts), "MCP_PROBE_BIND")
     tmp = [validate_tmpfs(row) for row in section["tmpfs"]]
     targets = [path(m["Target"]) for m in mounts] + [path(target) for target, _ in tmp]
     check(all(disjoint(target, targets[:i]) for i, target in enumerate(targets)), "MOUNT_TARGET_OVERLAP")
