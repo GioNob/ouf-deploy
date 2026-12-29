@@ -611,6 +611,8 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         self.enterContext(patch.object(profile,"custody"))
         self.enterContext(patch.object(profile,"private_dir"))
         self.enterContext(patch.object(identity,"maintenance_lock"))
+        # No release yet: the generation is the one of the installation receipts.
+        self.enterContext(patch.object(identity,"read",return_value=dict(moduleReleases={})))
         self.enterContext(patch.object(identity,"resolve",side_effect=gate))
         self.enterContext(patch.object(window,"install_receipt",side_effect=lambda b,s,k:receipts.get(k)))
         self.enterContext(patch.object(site,"Docker",return_value=engine))
