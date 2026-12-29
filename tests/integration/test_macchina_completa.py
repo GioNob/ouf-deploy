@@ -269,6 +269,10 @@ class Lab(unittest.TestCase):
         self.assertNotIn(marker,json.dumps(failed))
         where = ["Posizione services.py 565 KeyError", "Posizione /etc/"+marker+" 1 KeyError", "Posizione a.py 1 "+marker+"=x"]
         self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(where)))["giornale"], where[:1])
+        held = ["Fermo. A2 locale — controllare il giornale /a/state ("+x+")" for x in
+                ("GATEWAY_ROUTE_MISSING", "HELD/KeyError@store.py:41", marker+"=x", "/etc/"+marker)]
+        self.assertEqual([x for x in bench.diagnosis(json.dumps(guest.diagnostics(held)))["giornale"] if x.startswith("Codice")],
+                         ["Codice GATEWAY_ROUTE_MISSING", "Codice HELD/KeyError@store.py:41"])
         path = self.work/"public.zip"
         with zipfile.ZipFile(path,"w") as archive:
             archive.writestr("nested/.env",b"synthetic")

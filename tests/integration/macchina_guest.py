@@ -374,6 +374,8 @@ def check(small, restart, root, nonce):
 
 
 POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
+# Stable reason of the privileged executor, already free of values and paths.
+CODE = "Codice [A-Za-z0-9_]{3,60}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
 
 
 def diagnostics(lines):
@@ -401,6 +403,9 @@ def diagnostics(lines):
             result["log"].append("fase:"+result["phase"])
         if re.fullmatch(POSITION, line):
             result["log"].append(line)
+        code = re.search(r"\(([^()]*)\)$", line) if line.startswith("Fermo. A2") else None
+        if code and re.fullmatch(CODE, "Codice "+code[1]):
+            result["log"].append("Codice "+code[1])
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
                 result["reason"] = code

@@ -59,9 +59,9 @@ CONTAINERS = set("created restarting running removing paused exited dead".split(
 def diagnosis(value):
     # No guest free text, command lines, container names or exception messages.
     row = json.loads(value)
-    lines = [REASONS[k] if k in REASONS else k if re.fullmatch(guest.POSITION, k) else "Fase "+k[5:]
+    lines = [REASONS[k] if k in REASONS else k if re.fullmatch(guest.POSITION, k) or re.fullmatch(guest.CODE, k) else "Fase "+k[5:]
              for k in row["log"][-12:]
-             if k in REASONS or re.fullmatch(guest.POSITION, k) or k.startswith("fase:") and k[5:] in PHASES]
+             if k in REASONS or re.fullmatch(guest.POSITION, k) or re.fullmatch(guest.CODE, k) or k.startswith("fase:") and k[5:] in PHASES]
     return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
                 motivo=REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
