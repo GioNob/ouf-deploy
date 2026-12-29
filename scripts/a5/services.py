@@ -158,6 +158,11 @@ def enabled(timer):
             raise TimeoutError
 
 
+def clocked(path):
+    """The certificate journal keeps clock readings with decimals. The contract reader refuses them."""
+    return json.loads(path.read_bytes())
+
+
 def install_units(files):
     for path, data in files.items():
         seed.trusted(path.parent)
@@ -532,7 +537,7 @@ class Host:
         journal = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")/"giornale.json"
         for role in roles:
             def observe():
-                return load(journal)["items"].get(role,{}) if journal.exists() else {}
+                return clocked(journal)["items"].get(role,{}) if journal.exists() else {}
             def first():
                 p = subprocess.run([CERT,"rinnova","--riga",role,"--iniziale"], timeout=600,
                                    capture_output=True, env=seed.ENV, stdin=subprocess.DEVNULL)
@@ -724,7 +729,7 @@ class Host:
                 # The expiry report also includes the independent, volatile
                 # policy observation. Check every initial TLS ACK directly.
                 directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
-                items = load(directory/"giornale.json")["items"]
+                items = clocked(directory/"giornale.json")["items"]
                 from tools.cert_autorenew import manager
                 if any(items.get(k, {}).get("phase") != manager.DONE
                        for k, row in load(self.root/"tls.json")["rows"].items() if row["adapter"] == "internal"):
