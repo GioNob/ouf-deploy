@@ -308,9 +308,11 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
         deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
-        nginx_config=dict(worker_processes=1, envs=list(keys),
+        nginx_config=dict(worker_processes=1,
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    if keys:  # APISIX refuses to start with an empty list.
+        config["nginx_config"]["envs"] = list(keys)
     if ingress:
         config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
                                               real_ip_from=[ingress+"/32"])

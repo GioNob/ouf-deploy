@@ -47,7 +47,7 @@ class Lab:
         except requests.exceptions.SSLError:
             raise ValueError("TLS laboratorio") from None
         except requests.RequestException:
-            raise TimeoutError from None
+            raise TimeoutError("HTTP_CONNECTION_FAILED") from None
         step.http_result(r.status_code, r.headers.get("Retry-After"))
         if r.status_code == 409 and url.startswith(self.public+step.CARDS):
             return r
