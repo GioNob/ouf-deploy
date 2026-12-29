@@ -31,18 +31,29 @@ class Dedicated(unittest.TestCase):
     def test_mcp_scripts_require_independent_pin_and_reviewed_bytes(self):
         from tools.module_release import bootstrap
         with tempfile.TemporaryDirectory() as directory:
-            rows, inventory = [], hashlib.sha256()
+            # MCP 1387737 internal/adapter/postgres/{migrations/037_csv_open_data_offer.sql,
+            # migrate_test.go}. Other 37 scripts are synthetic. Java MessageDigest
+            # over the 38 binary SHA-256 values gives the independent inventory.
+            sql = (b"CREATE TABLE ouf_mcp.csv_open_data_offer (\n"
+                   b"    scope_practice_hash bytea PRIMARY KEY CHECK (octet_length(scope_practice_hash) = 32)\n);\n")
+            pin = "f2c0fdf2f6d95127dd1dd78ac9f9dc1b4ed2d45909994af21bc76df4f7f0f0df"
+            inventory = "012c394fd2ab90cfac7f719ac19fd135dd593ea8c573a385c3dc758892a52baf"
+            rows = []
             for version in range(1, 39):
                 path = Path(directory) / f"{version:03d}_fixture.sql"
-                body = f"SELECT {version};".encode()
+                body = sql if version == 37 else f"SELECT {version};".encode()
                 path.write_bytes(body)
-                inventory.update(hashlib.sha256(body).digest())
-                rows.append(dict(version=version, checksum=hashlib.sha256(body).hexdigest()))
+                rows.append(dict(version=version, checksum=pin if version == 37 else hashlib.sha256(body).hexdigest()))
             migration = dict(migrations=rows, sqlDirectory=directory)
             with self.assertRaisesRegex(operation.Held, "MCP_INVENTORY_CHANGED"):
                 bootstrap.mcp_scripts(migration)
-            with patch.object(bootstrap, "MCP_INVENTORY", inventory.hexdigest()):
+            with patch.object(bootstrap, "MCP_INVENTORY", inventory):
                 self.assertEqual(len(bootstrap.mcp_scripts(migration)), 38)
+                source = Path(directory) / "037_fixture.sql"
+                source.write_bytes(sql.replace(b"\n", b"\r\n"))
+                with self.assertRaisesRegex(operation.Held, "MCP_INVENTORY_CHANGED"):
+                    bootstrap.mcp_scripts(migration)
+                source.write_bytes(sql)
                 path.write_bytes(b"SELECT 0;")
                 with self.assertRaisesRegex(operation.Held, "MCP_INVENTORY_CHANGED"):
                     bootstrap.mcp_scripts(migration)

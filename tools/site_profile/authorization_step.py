@@ -6,7 +6,6 @@ import math
 import os
 import tempfile
 import time
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -15,6 +14,7 @@ from uuid import UUID
 
 from tools.module_release.contract import digest
 from tools.row_model_profiles import load, require, uuid
+from . import permission
 from .authorization import ADMIN, BOOT, sha, validity
 
 API = "/api/trusted-human/v1/authorization"
@@ -76,9 +76,19 @@ def projection(data):
 def compact(value):
     """Jackson writes absent selectors as null and empty constraint collections."""
     if isinstance(value, dict):
-        return {k: compact(v) for k, v in value.items() if v is not None and not (
-            k in ("allowedDetailLevels", "allowedDataLabels", "requiredAmr", "resourceAttributes",
-                  "capabilityRevisions") and v in ([], {}))}
+        empty = ("allowedDetailLevels", "allowedDataLabels", "requiredAmr", "resourceAttributes",
+                 "capabilityRevisions")
+        result = {}
+        for key, item in value.items():
+            if item is None or (key in empty and item in ([], {})):
+                continue
+            if key == "resourceAttributes":
+                result[key] = item  # Attribute names are data, even when named validFrom.
+            elif key in ("validFrom", "publishedAt") or (key == "validUntil" and item != permission.UNTIL_REVOKED):
+                result[key] = permission.stamp(item)
+            else:
+                result[key] = compact(item)
+        return result
     if isinstance(value, list):
         return [compact(v) for v in value]
     return value
@@ -126,9 +136,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
             require(known[key, 1] == row, "Collisione nel registro " + key)
     active = db["active"]
     bundle = plan["bundle"]
-    now = datetime.now(timezone.utc)
-    start = validity(plan)
-    if now < datetime.fromisoformat(start.replace("Z", "+00:00")):
+    if time.time_ns() < permission.instant(validity(plan)):
         raise TimeoutError
     if active is None:
         if db["closed"] is not False or db["versions"]:
@@ -142,7 +150,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
             return dict(action="CREATE_DRAFT", path=API+"/policies", body=bundle, sha256=plan["bundleSha256"])
         draft, = db["drafts"]
         require(draft["tenant"] == tenant and draft["base"] == "NONE" and draft["revision"] == 0
-                and compact(draft["policy"]) == bundle, "Bozza diversa")
+                and compact(draft["policy"]) == compact(bundle), "Bozza diversa")
         return dict(action="HUMAN_PUBLISH", path=API+"/policies/"+uuid(draft["id"])+":publish",
                     headers={"If-Match": '"0"'}, body={}, sha256=plan["bundleSha256"])
     if missing or not db["closed"] or db["versions"] > active["version"]:
@@ -158,7 +166,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
             and digest(change) == step["sha256"], "Scheda CSV non valida")
     catalogue, = [e["roleCatalogue"] for e in change["entries"] if e["operation"] == "REPLACE_ROLES"]
     expected = [] if version == 1 else [dict(tenant=tenant, payload=catalogue)]
-    require(compact(db["roles"]) == expected, "Ruoli diversi")
+    require(compact(db["roles"]) == compact(expected), "Ruoli diversi")
     if iam["bootstrap"] is not False:
         return dict(action="REMOVE_TEMPORARY_SCOPE", scope=BOOT, client=plan["clients"]["human"])
     ref = bundle["bundleId"] + ":" + str(version)
@@ -192,7 +200,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
         if q["state"] in ("PENDING", "PUBLISHED"):
             prior = history[-2]["id"] if len(history) > 1 else None
             require(q["key"] == card_key(base, step, prior), "Chiave proposta diversa")
-            require(compact(q["change"]) == change and re.fullmatch("sha256:[a-f0-9]{64}", q["hash"]),
+            require(compact(q["change"]) == compact(change) and re.fullmatch("sha256:[a-f0-9]{64}", q["hash"]),
                     "Scheda diversa")
             check_policy(plan, q["policy"], 2)
             if q["state"] == "PUBLISHED":

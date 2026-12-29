@@ -155,7 +155,7 @@ def mcp_scripts(migration):
     scripts = []
     inventory = hashlib.sha256()
     for version, (path, row) in enumerate(zip(files, rows), 1):
-        body = path.read_bytes().replace(b"\r\n", b"\n")
+        body = path.read_bytes()  # Go migrationFiles.ReadFile hashes the embedded bytes.
         checksum = hashlib.sha256(body)
         require(path.name.startswith(f"{version:03d}_")
                 and row == {"version": version, "checksum": checksum.hexdigest()}, "MCP_INVENTORY_CHANGED")

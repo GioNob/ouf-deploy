@@ -122,6 +122,15 @@ class Audit(unittest.TestCase):
         self.src.snapshot["registered"].append(dict(ownerRef="m", descriptor={"capabilityId":"NEVER_RENDER"}))
         self.drift("capacità mancante o in più")
 
+    def test_same_permission_in_different_zones(self):
+        self.src.site["access"]["eligibleFrom"] = "2019-12-31T19:00:00-05:00"
+        self.src.snapshot["policy"]["grants"][0]["validFrom"] = "2020-01-01T01:00:00+01:00"
+        assignment = self.src.snapshot["catalogues"][0]["payload"]["assignments"][0]
+        assignment["validFrom"] = "2020-01-01T02:00:00.000+02:00"
+        self.assertEqual(self.audit()["codice"], 0)
+        assignment["validFrom"] = "2020-01-01T02:00:00.000000001+02:00"
+        self.drift("termine inatteso")
+
     def test_unwanted_deadline_even_if_plan_matches(self):
         plan = self.src.document("authorization.json")
         for item, active in ((plan["bundle"]["grants"][0], self.src.snapshot["policy"]["grants"][0]),

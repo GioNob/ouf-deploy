@@ -1,5 +1,4 @@
 """D-213. Synthetic publishers, no engine, network, credentials or live journal."""
-import hashlib
 import os
 import io
 import json
@@ -35,8 +34,7 @@ class Generation(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.site = example(self.root)
         # Only the privileged SQL allowlist is replaced for the invented SQL.
-        self.enterContext(patch.object(bootstrap, "MCP_INVENTORY", hashlib.sha256(
-            b"".join(hashlib.sha256(script(i)).digest() for i in range(1, 39))).hexdigest()))
+        self.enterContext(patch.object(bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
 
     def build(self):
         staging = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -167,13 +165,17 @@ class Generation(unittest.TestCase):
         self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1"])
 
     def test_drift(self):
+        # A collision is visible before a receipt binds the database names.
+        # After bootstrap, changing the same name invalidates the receipt first.
+        with patch.dict(self.site["modules"]["udp"], database="old_udp"), self.assertRaisesRegex(ValueError, "occupato"):
+            self.build()
         self.complete()
         for obj, key, wrong, reason in [
             (self.site["modules"]["udp"]["ci"], "imageId", "sha256:"+"9"*64, "IMAGE_ID"),
             (self.site["origin"], "paths", ["/srv/new/stato/giornale"], "condiviso"),
             (self.site["instanceReceipt"], "system", "81", "Server"),
             (self.site["bootstrapReceipts"]["udp"], "role", "other", "bootstrap"),
-            (self.site["modules"]["udp"], "database", "old_udp", "occupato"),
+            (self.site["modules"]["udp"], "database", "old_udp", "ricevuta PostgreSQL"),
         ]:
             with self.subTest(key=key), patch.dict(obj, {key: wrong}), self.assertRaisesRegex(ValueError, reason):
                 self.build()
@@ -259,6 +261,10 @@ class RealSql(unittest.TestCase):
             batch = d213.build(site, Path(folder), Path(staging))
             self.assertEqual({name: len(row["history"]) for name, row in batch["inventories"].items()},
                              dict(onboarding=118, udp=87, ingestion=39, semantic=55, mcp=38))
+
+
+# Java MessageDigest over the 38 binary digests of script(1)..script(38).
+SQL_INVENTORY = "3d0989eb630f8af58ae752dacd56273766643cb1141068fc39ff638423848ca4"
 
 
 def script(i):

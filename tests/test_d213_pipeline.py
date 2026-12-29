@@ -522,7 +522,7 @@ class Pipeline(unittest.TestCase):
 
         from tools.site_profile import ontopia
         policy = dict(manifestSha256="a"*64, commit="c"*40, search=dict(kind="CLASS", intent="Indirizzo", iri="https://w3id.org/italia/onto/CLV/Address"))
-        manifest, release = ontopia.base("city", policy["manifestSha256"])
+        _, release = ontopia.base("city", policy["manifestSha256"])
         final["access"] = dict(files={"gateway.json": "1"*64})
         (f.root/"gateway-materialized.json").write_text("{}")
         delivery = final["ontopia"] = dict(phase="BASE", policy=policy, tenant="city", destinationSha256="d"*64,
@@ -536,8 +536,9 @@ class Pipeline(unittest.TestCase):
             if "install" in profile:
                 d213.install_contract.validate(profile)
         self.assertEqual(first["fingerprintKeyFile"], final["modules"]["mcp"]["fingerprintKeyFile"])
-        manifest["publicationSetId"] = "new"
-        delivery.update(phase="ACKED", publicationSetId="new", catalogHash=ontopia.hash_json(manifest))
+        # Same live catalogue as test_site_ontopia, independently pinned with Java SHA-256.
+        delivery.update(phase="ACKED", publicationSetId="new",
+                        catalogHash="sha256:c7b6ea6fe2df87bbc3f8bcd00b908fe80d4aa18ae077519a1a0cb4633bd22390")
         with self.assertRaises(ValueError):
             d213.executor_profile(first, final, f.root, f.root/"live")
         entry["value"] = delivery["catalogHash"]

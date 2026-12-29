@@ -1,4 +1,3 @@
-import hashlib
 import io
 import json
 import os
@@ -9,9 +8,10 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from test_site_access import synthetic, script
+from test_site_access import synthetic
+from test_site_generation import SQL_INVENTORY
 from tools.module_release.contract import digest
-from tools.row_model_profiles import H, load
+from tools.row_model_profiles import load
 from tools.site_profile import d213, ontopia, ontopia_check as check
 
 
@@ -19,9 +19,11 @@ class Delivery(unittest.TestCase):
     def test_base_is_not_live(self):
         manifest = "a" * 64
         base, release = ontopia.base("tenant", manifest)
-        self.assertEqual((base, release), ontopia.base("tenant", manifest))
+        # Synthetic catalogues and index pins below: compact sorted JSON,
+        # independently hashed with Java MessageDigest (SHA-256, UTF-8).
+        self.assertEqual(release["catalogHash"], "sha256:d0a1b530079ee73ba11e81bdb146032c5dacac8d706ed56a9ebbeb3dae639923")
         live = dict(base, publicationSetId="02345678-0000-4000-8000-000000000001")
-        self.assertNotEqual(release["catalogHash"], ontopia.hash_json(live))
+        self.assertEqual(ontopia.hash_json(live), "sha256:335d961f86d347fbd322298051cca4213f79a15b3c4e052ac8955e1434dc54fd")
 
     def test_health_is_not_delivery(self):
         for absent in ("ingestion", "udp"):
@@ -140,8 +142,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
 
     def test_generation(self):
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", hashlib.sha256(
-            b"".join(hashlib.sha256(script(i)).digest() for i in range(1, 39))).hexdigest()))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
         sources = None
         if os.getenv("OUF_AUTHORIZATION_SOURCES"):
             from test_site_authorization import ROLES
@@ -181,6 +182,8 @@ class Delivery(unittest.TestCase):
             for key, value in dict(self.policy["search"], tenant=site["tenant"]).items():
                 self.assertIn(f"ouf.semantic.discovery.selfcheck.{key}={value}\n", properties)
             self.assertEqual("1"*64, batch["ontopia"]["frame"])
+            self.assertEqual(batch["ontopia"]["destinationSha256"],
+                             "b0aec858c9745721ba8e13dc1ab3629b9bb388032b1ce8b38089876caa03e85a")
             semantic = batch["modules"]["semantic"]
             install = semantic["install"]
             mounts = {b["target"]: b for b in install["binds"]}
@@ -206,7 +209,9 @@ class Delivery(unittest.TestCase):
                 self.assertIn(mounts[target]["mode"], ("ro", "dirRo"))
             for key in ("csv-semantic", "client-semantic", "semantic-proposal"):
                 self.assertEqual(mounts["/private/"+key]["mode"], "ro")
-            self.assertEqual(H(load(out/"catalogo.json")), load(out/"rilascio.json")["catalogHash"])
+            expected = "sha256:bb038d7200f0df81cd5a6fb30190b5dca9e53e131076b3d8dce88a8bf49c0f3b"
+            self.assertEqual(ontopia.hash_json(load(out/"catalogo.json")), expected)
+            self.assertEqual(load(out/"rilascio.json")["catalogHash"], expected)
             raw = (out/"semantic.properties").read_text()
             for item in ("source-policy=MIRROR_ONLY", "schema-gov.enabled=false", "live-catalog=true",
                          "ontopia-publication.policy-ref=D-180", "codelist-v3-enabled=true"):
@@ -224,18 +229,25 @@ class Delivery(unittest.TestCase):
 
     def observation(self):
         pin = self.policy["manifestSha256"]
-        catalog, installed = ontopia.base("tenant", pin)
+        catalog = dict(version="1", turtle="", valueMaps=[])
         catalog["publicationSetId"] = "new"
-        live = dict(state="ACKED", publication_set_id="new", base_epoch=1, base_hash=installed["catalogHash"],
-                    catalog_hash=H(catalog), manifest=json.dumps(catalog), mirror_hash=pin, generation="gen",
+        live = dict(state="ACKED", publication_set_id="new", base_epoch=1,
+                    base_hash="sha256:c26b706eb15bc60362db5657116d7e49c6bc4c5602a8a19144e67b46fc35d1cb",
+                    catalog_hash="sha256:c7b6ea6fe2df87bbc3f8bcd00b908fe80d4aa18ae077519a1a0cb4633bd22390",
+                    manifest=json.dumps(catalog), mirror_hash=pin, generation="gen",
                     epoch=2, event_id="event", destination_hash="callback")
         schemes = []
-        for v in (2, 3):
+        for v, page, index in (
+            (2, "sha256:d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+                "sha256:0c05a8512ea2af14f9e6b35be549174d7dd9fc064a8a23aa001d5cace33b0de6"),
+            (3, "sha256:4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+                "sha256:8fd681fd0f720573a897f89291a63985699975c80d66293c67e0afba855c93db"),
+        ):
             m = dict(contract=f"ouf.codelist.manifest.v{v}", schemeIri=ontopia.CITIES, generation="sha256:gen",
-                     publicationSetId="new", conceptCount=2, pages=[dict(pageHash=H(v), conceptCount=2)])
-            m["indexHash"] = H(m)
+                     publicationSetId="new", conceptCount=2, pages=[dict(pageHash=page, conceptCount=2)])
+            m["indexHash"] = index
             schemes.append(dict(iri=ontopia.CITIES, version=v, state="READY", reason=None, hash=m["indexHash"],
-                                manifest=m, pages=[H(v)], samples=[["old",[{"from":None,"until":"2000-01-01"}]],
+                                manifest=m, pages=[page], samples=[["old",[{"from":None,"until":"2000-01-01"}]],
                                                                   ["now",[{"from":"2000-01-01","until":None}]]]))
         return dict(frame=["frame",0,"ACTIVE",False], external=False, rejected=False, head="new",
                     release=[pin,self.policy["commit"],0,"D-180","new",[ontopia.ONTO],"D-187/v1"],
@@ -260,7 +272,7 @@ class Delivery(unittest.TestCase):
             self.assertEqual(expected, check.publication(site, "service", delivery))
         for change in (dict(external=True), dict(terms=[]), dict(frame=["wrong"]), dict(rejected=True),
                        dict(live=dict(row["live"], destination_hash="old")),
-                       dict(live=dict(row["live"], catalog_hash=H("stale"))), dict(schemes=[])):
+                       dict(live=dict(row["live"], catalog_hash="sha256:" + "0"*64)), dict(schemes=[])):
             with self.assertRaises(ValueError):
                 check.reconcile(dict(row, **change), "tenant", delivery)
         for key, value in (("pages",["wrong"]), ("samples",[]), ("state","DEGRADED")):
@@ -279,22 +291,37 @@ class Delivery(unittest.TestCase):
                 self.assertIn(b"repeatable read read only", call.call_args.kwargs["input"])
                 self.assertIn("sslmode=verify-full", " ".join(call.call_args.args[0]))
 
-    @unittest.skipUnless(os.getenv("OUF_SEMANTIC_CHECKOUT"), "Semantic public v3 vector")
     def test_contract(self):
+        # Extracts from Onboarding a55c7f25 contracts/:
+        # ouf.row-model.v1/{catalogo.json,esempi/csv.json#catalog} and
+        # ouf.codelist.v{2,3}/{index.json,vectors/01-lexical.json}.
+        vectors = load(Path(__file__).parent / "fixtures/onboarding-hashes.json")
+        catalog = vectors["catalog"]
+        self.assertEqual(ontopia.hash_json(catalog["manifest"]), catalog["reference"]["hash"])
+        for version in ("2", "3"):
+            with self.subTest(version=version):
+                vector = vectors[version]
+                self.check_contract(version, vector)
+
+    @unittest.skipUnless(os.getenv("OUF_SEMANTIC_CHECKOUT"), "Semantic public v3 vector")
+    def test_semantic_checkout(self):
         root = Path(os.environ["OUF_SEMANTIC_CHECKOUT"])/"contracts/ouf.codelist.v3"
-        idx, vector = load(root/"index.json"), load(root/"vectors/01-lexical.json")
-        pub, receipt, evidence = (vector[k] for k in ("published","receipt","evidence"))
-        manifest = idx["manifest"]
+        self.check_contract("3", {**load(root/"index.json"), **load(root/"vectors/01-lexical.json")})
+
+    def check_contract(self, version, vector):
+        pub, receipt, evidence = (vector[k] for k in ("published", "receipt", "evidence"))
+        manifest = vector["manifest"]
         key = manifest.pop("indexHash")
-        self.assertEqual(key, H(manifest))
-        all_files = [manifest, *idx["pages"], receipt, evidence]
-        for item in all_files:
-            (self.root/(H(item)[7:]+".json")).write_text(json.dumps(item))
-        delivery = dict(indices={manifest["schemeIri"]:{"3": dict(index=key,pages=list(map(H,idx["pages"])))}},
+        pages = [p["pageHash"] for p in manifest["pages"]]
+        files = {key: manifest, pub["verification"]["receiptHash"]: receipt,
+                 receipt["evidenceHash"]: evidence, **dict(zip(pages, vector["pages"], strict=True))}
+        for pin, item in files.items():
+            (self.root/(pin[7:]+".json")).write_text(json.dumps(item))
+        delivery = dict(indices={manifest["schemeIri"]: {version: dict(index=key, pages=pages)}},
                         generation=manifest["generation"], publicationSetId=manifest["publicationSetId"])
-        ing = dict(artifacts=[[H(x),H(x)] for x in all_files], rules=[pub["ruleHash"]])
-        args = delivery,self.root,receipt["tenant"],receipt["sourceId"],[pub],ing
-        self.assertEqual(set(check.consumers(*args)), set(map(H,all_files)))
+        ing = dict(artifacts=[[pin, pin] for pin in files], rules=[pub["ruleHash"]])
+        args = delivery, self.root, receipt["tenant"], receipt["sourceId"], [pub], ing
+        self.assertEqual(set(check.consumers(*args)), set(files))
         (self.root/(key[7:]+".json")).write_text("{}")
         with self.assertRaises(ValueError):
             check.consumers(*args)

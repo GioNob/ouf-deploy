@@ -5,7 +5,7 @@ import re
 import time
 
 from tools.module_release.contract import digest
-from tools.site_profile import access, authorization_step as auth, expiry
+from tools.site_profile import access, authorization_step as auth, expiry, permission
 from .readers import permissions
 from .report import OK, BAD, UNKNOWN, Drift, expect
 
@@ -58,8 +58,12 @@ def policy(src, report):
     report.compare(1, "chiusura bootstrap", snapshot["closed"] is True and snapshot["bindings"] == [
         dict(tenant=plan["tenant"], issuer=plan["issuer"], role=plan["roles"]["amministratore"], revision=0)],
         "designazione diversa o avvio aperto, verificare la pubblicazione HUMAN")
-    report.compare(1, "catalogo e assegnazioni", auth.compact(snapshot["catalogues"]) ==
-                   [dict(tenant=plan["tenant"], payload=auth.compact(catalogue))],
+    try:
+        same_catalogue = auth.compact(snapshot["catalogues"]) == [
+            dict(tenant=plan["tenant"], payload=auth.compact(catalogue))]
+    except (ValueError, KeyError, TypeError):
+        same_catalogue = False
+    report.compare(1, "catalogo e assegnazioni", same_catalogue,
                    "ruoli o assegnazioni diversi, riesaminare la pubblicazione HUMAN")
     try:
         auth.check_policy(plan, active, access.installed_policy(plan)["version"])
@@ -70,7 +74,7 @@ def policy(src, report):
     try:
         observed, = snapshot["catalogues"]
         start = auth.validity(plan, active["grants"] + observed["payload"]["assignments"])
-        valid = start == site["access"]["eligibleFrom"] and expiry.instant(start) <= time.time()
+        valid = permission.effective(start, site["access"]["eligibleFrom"])
     except (KeyError, TypeError, ValueError):
         valid = False
     report.compare(1, "permessi e assegnazioni fino a revoca", valid,
