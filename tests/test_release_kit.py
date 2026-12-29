@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import io
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from tools.release_kit import build, collect, replay, safety, store
+from tools.release_kit import build, collect, proof, replay, safety, store
 
 
 def jar(day, content):
@@ -128,7 +129,13 @@ class Offline(unittest.TestCase):
     def test_ci_and_secret_rejection_including_nested_archive(self):
         self.extra = self.root / "lib.jar"
         self.extra.write_bytes(jar(1, {"foo": b"GITHUB_TOKEN=example-only"}))
-        self.record()
+        with self.assertRaisesRegex(store.Invalid, "lib.jar interno=foo regola=ambiente_ci"):
+            self.record()
+        self.assertFalse((self.work / "tiny.json").exists())
+        # A stale checkpoint from a version that did not inspect at capture
+        # must still be rejected independently by closure.
+        with patch.object(store, "audit"):
+            self.record()
         with self.assertRaisesRegex(ValueError, "non distribuibile"):
             self.close()
         self.assertFalse(self.kit.exists())
@@ -206,6 +213,19 @@ class Offline(unittest.TestCase):
             if key != "seaweed":
                 lock["sha256"][key] = hashlib.sha256(archives[key]).hexdigest()
 
+        archives["evidence"] = jar(1, {"sql": b"demo"})
+        lock["sha256"]["evidence"] = hashlib.sha256(archives["evidence"]).hexdigest()
+        plan["seaweed"] = dict(producerCommit="f"*40, producerArtifact=dict(
+            digest="sha256:" + hashlib.sha256(archives["seaweed"]).hexdigest()))
+        by_digest = {hashlib.sha256(data).hexdigest(): data for data in archives.values()}
+        app = self.root / "app"
+        collect.bootstrap(app)
+        synthetic = io.BytesIO()
+        with zipfile.ZipFile(app) as source, zipfile.ZipFile(synthetic, "w") as out:
+            replacements = {collect.LOCK: store.encode(lock), lock["seaweed"]: store.encode(plan["seaweed"])}
+            for item in source.infolist():
+                out.writestr(item, replacements.get(item.filename, source.read(item)))
+
         def capture(entry, folder):
             name = entry.module
 
@@ -220,9 +240,10 @@ class Offline(unittest.TestCase):
                             "installation/deploy/tools/site_profile/d213.py", "installation/deploy/" + lock["seaweed"]]:
                     put(key)
                 put("installation/d213/lock.json", b"{}")
-                put("ouf-kit.pyz", jar(1, {"__main__.py": b""}))
-                for key, data in archives.items():
-                    put(f"installation/{key}.zip", data, imageId=ident)
+                put("ouf-kit.pyz", synthetic.getvalue())
+                for path, (repo, rev, pin) in proof.deliveries(plan):
+                    meta = {} if pin == lock["sha256"]["evidence"] else dict(imageId=ident)
+                    put(path, by_digest[pin], origin=repo, commit=rev, **meta)
                 return
             if name == "images":
                 for n, ref in zip(("postgres", "apisix", "keycloak"), ("local", build.MAVEN, "node:22-bookworm-slim")):
@@ -252,6 +273,8 @@ class Offline(unittest.TestCase):
         dest = self.root / "install"
         with patch.object(build, "run", side_effect=fake_run), \
                 patch.object(replay.socket, "if_nameindex", return_value=[(1, "lo")]):
-            replay.verify(self.kit, replay.complete, dest)
+            app = str(self.kit / "ouf-kit.pyz")
+            with patch.object(sys, "argv", [app, "verifica", "--kit", str(self.kit), "--prepara", str(dest)]):
+                runpy.run_path(app, run_name="__main__")
         self.assertEqual(set(json.loads((dest / "lock.json").read_bytes())["sources"]), set(lock["runs"]))
         self.assertTrue((dest / "deploy/scripts/a5/machine.py").is_file())

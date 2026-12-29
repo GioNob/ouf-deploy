@@ -53,8 +53,25 @@ deduplicazione opera sui file interi, senza riscrivere gli archivi qualificati.
 | `images` | Basi e strumenti risolti per digest e ID locale, APISIX standalone, Keycloak e PostGIS. Export tramite la famiglia immagini A5 anche per immagini pubblicate |
 | `dependencies` | Repository Maven per modulo, moduli Go, wheel Gateway e cache npm Semantic |
 | `verification` | JAR e binario MCP prodotti durante la registrazione |
-| `installation` | Distinta e inbox D-213 con pacchetti originali, prove SQL e storico, bundle Gateway, immagini M8 e SeaweedFS, codice Deploy selezionato e procedure A5 |
+| `installation` | Distinta e inbox D-213 con pacchetti originali, prove SQL e storico, bundle Gateway, immagini M8 e SeaweedFS |
+| `deploy-sources` | Codice Deploy selezionato e procedure A5, ripristinati in `deploy` |
 | `data/ontopia` | Snapshot controllato, licenza e sorgenti delle etichette quando presenti |
+
+`registra` interroga GitHub senza credenziali e verifica il commit del checkout.
+Alla ripresa ricontrolla la visibilità anche per i gruppi già raccolti. Se GitHub
+o un registro non risponde, il codice 75 indica attesa. Ripetere `registra` sullo
+stesso runner con la stessa directory di lavoro.
+
+Il filtro usa le prove Git in `proofs/<modulo>/git.json` e le impronte degli ZIP
+originali fissate dalla prova generale e dal lock SeaweedFS. Per immagini e
+dipendenze conserva in `proofs/<modulo>/registry.json` l'origine verificata senza
+credenziali e l'impronta del file. Il digest del registro, l'ID locale e la somma
+del TAR esportato identificano passaggi distinti. Go ricrea i sorgenti dei moduli
+dalla cache dei download. Una discordanza delle impronte ferma il kit.
+
+Solo i file pubblici verificati passano interi senza ispezione. Il filtro controlla
+i contenuti privati, i file generati, il bundle Gateway e i profili, anche negli
+archivi. `chiudi` e `verifica` ricontrollano le prove locali senza interrogare le origini.
 
 Le schede in `tools/release_kit/build.py` descrivono i comandi e le cache.
 Ogni registrazione parte da cache dedicate vuote. Per Semantic e Onboarding
@@ -147,7 +164,7 @@ spazio nei due job e durata. Conservare una copia indipendente solo dopo il
 successo di entrambi i job. La retention di Actions è temporanea.
 
 ```sh
-python3 -B -m unittest discover -s tests -p test_release_kit.py
+python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
 python3 -B -m unittest discover -s tests -p test_vps_workflows_manual_only.py
 python3 -B -m unittest discover -s tests -p test_configuration_register.py
 ```

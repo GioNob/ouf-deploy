@@ -7,13 +7,13 @@ import socket
 import tempfile
 import zipfile
 
-from . import build
-from .store import encode, location, read, require, restore
+from . import build, proof
+from .store import encode, identity, location, read, require, restore
 
 
 def specs(plan):
     deploy = plan["deploy"], "ouf-deploy"
-    return {"installation": deploy, "images": deploy,
+    return {"images": deploy, "installation": deploy,
             **{name: (rev, repo) for name, (repo, rev, *_) in plan["lock"]["runs"].items()}}
 
 
@@ -25,12 +25,20 @@ def complete(manifest):
     rows = manifest["files"]
     require({r["module"] for r in rows} == specs(plan).keys(), "Moduli incompleti")
     names = {r["name"] for r in rows}
+    deploy = "deploy-sources/" if any(n.startswith("deploy-sources/") for n in names) else "installation/deploy/"
     required = {"ouf-kit.pyz", "OUF_KIT_VERSIONE.md", "data/ontopia/manifest.json", "data/ontopia/LICENSE",
                 "installation/d213/lock.json", "installation/d213/policy.json", "installation/m8.zip",
-                "installation/seaweed.zip", "installation/deploy/scripts/a5/machine.py",
-                "installation/deploy/tools/site_profile/d213.py", "installation/deploy/" + lock["seaweed"],
+                "installation/seaweed.zip", deploy + "scripts/a5/machine.py",
+                deploy + "tools/site_profile/d213.py", deploy + lock["seaweed"],
                 "images/postgres.tar", "images/apisix.tar", "images/keycloak.tar"}
     require(required <= names, "Installazione incompleta")
+    delivery = {r["name"]: r for r in rows if r["module"] == "installation"}
+    for path, (repo, rev, pin) in proof.deliveries(plan):
+        require(path in delivery, "Pacchetto mancante " + path)
+        row = delivery[path]
+        identity((row["origin"], row["commit"], row["sha256"]) == (repo, rev, pin), row)
+        if pin != lock["sha256"]["evidence"]:
+            require(row.get("imageId"), "Immagine mancante " + path)
     for name in build.RECIPES:
         own = [r for r in rows if r["module"] == name]
         require(all(r["commit"] == lock["runs"][name][1] for r in own), "Commit incoerente " + name)
@@ -40,9 +48,6 @@ def complete(manifest):
         for _, kind, _ in build.RECIPES[name]:
             require(any(r["name"].startswith(f"dependencies/{name}/{kind}/") for r in own),
                     "Dipendenze mancanti " + name + "/" + kind)
-        key = "m8" if name == "gateway" else name
-        require(any(r.get("imageId") and r["sha256"] == lock["sha256"][key] for r in rows),
-                "Pacchetto mancante " + key)
         require(any(name in r.get("users", []) and "pinned" in r for r in rows), "Base mancante " + name)
 
 
@@ -77,6 +82,7 @@ def prepare(root, rows, dest):
         stage = Path(tmp) / "tree"
         restore(root, rows, stage, "installation/d213")
         restore(root, rows, stage / "deploy", "installation/deploy")
+        restore(root, rows, stage / "deploy", "deploy-sources")
         restore(root, rows, stage / "sources", "sources")
         restore(root, rows, stage / "snapshot", "data/ontopia")
         lock = stage / "lock.json"

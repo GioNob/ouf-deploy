@@ -19,9 +19,11 @@ def validate(manifest):
     if hasattr(__loader__, "archive"):
         with zipfile.ZipFile(__loader__.archive) as app:
             lock = json.loads(app.read(collect.LOCK))
+            seaweed = json.loads(app.read(lock["seaweed"]))
     else:
         lock = json.loads((collect.ROOT / collect.LOCK).read_bytes())
-    store.require(manifest["plan"]["lock"] == lock, "Prova generale diversa")
+        seaweed = json.loads((collect.ROOT / lock["seaweed"]).read_bytes())
+    store.require(manifest["plan"]["lock"] == lock and manifest["plan"]["seaweed"] == seaweed, "Prova generale diversa")
 
 
 def main():
@@ -29,6 +31,8 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("registra", "chiudi", "verifica"):
         cmd = sub.add_parser(name)
+        if name == "registra":
+            cmd.add_argument("--ripeti-modulo", help="Raccogli di nuovo solo il modulo fermo invece di ricontrollarlo")
         if name != "verifica":
             cmd.add_argument("--lavoro", type=Path, required=True)
         if name != "registra":
@@ -38,7 +42,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "registra":
-        collect.register(args.lavoro.resolve(), replay.specs)
+        collect.register(args.lavoro.resolve(), replay.specs, args.ripeti_modulo)
     elif args.action == "chiudi":
         work = args.lavoro.resolve()
         plan = collect.plan()
@@ -53,6 +57,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except store.Wait as error:
+        print("Attesa", error, file=sys.stderr)
+        sys.exit(75)
     except Exception as error:
         if isinstance(error, store.Invalid):
             reason = str(error)
