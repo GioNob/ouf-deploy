@@ -341,6 +341,7 @@ def schema_proof(root, cfg):
     path = root/"schema.json"
     if not path.exists():
         env = dict(os.environ, OUF_D213_SITE=str(inbox/"proof-input.json"),
+                   OUF_SQL_HISTORY=str(root),
                    OUF_SQL_DIRECTORIES=json.dumps(sql_directories(cfg)), POSTGIS_IMAGE=cfg["postgres"])
         out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
                   "SeparatePostgres.test_real_migrations", env=env, timeout=1200)
@@ -499,6 +500,29 @@ def generate(root, cfg, phase, **extra):
     return out
 
 
+def delegates(rows):
+    # One transaction per adapter. The southbound shares the provider's journal.
+    owners = {}
+    for role, row in rows.items():
+        if row["adapter"] not in ("storage", "r3") or role == row["authority"] or role == "r3-southbound":
+            continue
+        issuer = row["authority"]
+        require(issuer in rows and rows[issuer]["adapter"] == row["adapter"]
+                and "overlapDays" in rows[issuer], "Autorità delegata assente")
+        owners[role] = issuer
+    require("storage" in owners, "Delegato deposito assente")
+    return owners
+
+
+def tls_units(files, rows):
+    units = ["ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
+             "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service", "ouf-certificati.timer"]
+    services = {"storage":"ouf-certificati-storage.service", "r3":"ouf-r3-cert-renewal.service"}
+    units.extend(services[rows[role]["adapter"]] for role in delegates(rows))
+    require(set(units) <= files.keys(), "Unità TLS mancante")
+    return units
+
+
 def install_tls(root, draft):
     """Only for the disposable runner. Leave any unrelated installation untouched."""
     files = load(draft/"d213.json")["access"]["files"]
@@ -507,7 +531,9 @@ def install_tls(root, draft):
         require(d213.sha(data) == files[name], "File TLS diverso dalla distinta")
         return data
 
-    put(root/"new/tls.json", approved("tls.json"))
+    tls = approved("tls.json")
+    units = tls_units(files, json.loads(tls)["rows"])
+    put(root/"new/tls.json", tls)
     put(root/"clock.py", b"""import runpy, sys
 from pathlib import Path
 lab = Path(__file__).parent
@@ -530,9 +556,7 @@ runpy.run_path(str(program), run_name="__main__")
     for name in files:
         if re.fullmatch("prova-tls-[a-z0-9-]+", name):
             put(lib/name, approved(name), mode=0o700)
-    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
-                 "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service",
-                 "ouf-certificati.timer", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
+    for name in units:
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
         data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
@@ -542,7 +566,7 @@ runpy.run_path(str(program), run_name="__main__")
         if name == "ouf-certificati.timer":
             data = data.replace(b"OnBootSec=1min", b"OnActiveSec=1s\nOnUnitInactiveSec=15s")
         elif name in ("ouf-certificati.service", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
-            # Only the disposable lab substitutes a clock. Keep all three real entry points.
+            # Only the disposable lab substitutes a clock. Keep the generated entry points.
             prefix = b"ExecStart=/usr/bin/python3 -I -B "
             require(data.count(prefix) == 1, "Comando timer")
             data = data.replace(prefix, prefix+os.fsencode(root/"clock.py")+b" ")
@@ -591,6 +615,8 @@ def rotate(root):
         if tx.get("initial") and tx["phase"] != manager.DONE:
             tx = certificate_command(root, role)
         if tx.get("phase") != manager.DONE and role not in log:
+            if tx.get("initial") and tx.get("reason") == "MissingAck":
+                raise TimeoutError("TLS_INITIAL_ACK_MISSING")
             raise TimeoutError
         if role not in log:
             require(tx["initial"] and tx["result"] == "RINNOVATO", "Verifica iniziale")
@@ -641,16 +667,15 @@ def rotate_authority(root):
     inv, rows = table["inventory"], table["rows"]
     require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
     timer = "ouf-certificati.timer"
-    owners = {"storage": "storage-ca", "r3-provider": "r3-ca"}
+    owners = delegates(rows)
     paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
     baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
     if not baseline.exists():
-        print("Copertura limitata: il laboratorio prepara soltanto lo specchio. "
-              "Non prepara i due provider R3 né la sonda locale dei moduli. "
-              "Il cambio delle tre autorità richiede queste componenti esterne.", flush=True)
-        for provider in ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2"):
-            require(docker("inspect", "-f", '{{index .Config.Labels "ouf.lab"}}', provider)
-                    == load(root/"owner"), "R3 del laboratorio richiesto")
+        for row in rows.values():
+            if row["adapter"] == "r3":
+                for provider in row["names"]:
+                    require(docker("inspect", "-f", '{{index .Config.Labels "ouf.lab"}}', provider)
+                            == load(root/"owner"), "R3 del laboratorio richiesto")
         adapters.save(baseline, {k:d213.sha(path.read_bytes()) for k,path in paths.items()})
     config = dict(schema="ouf.certificate-settings.v1", author="prova generale",
                   date="2026-01-01T00:00:00Z", defaults={"frequencyMinutes":15},
@@ -684,13 +709,13 @@ def rotate_authority(root):
             require(runtime.ready(table, role, 10) == actual, "Firma TLS")
     verified_delegates(root, table)
     run("systemctl", "stop", timer)
-    print("Cambio delle tre autorità verificato", flush=True)
+    print("Cambio autorità verificato", 1 + len(owners), flush=True)
 
 
 def verified_delegates(root, table):
     from tools.cert_autorenew import manager
     after = load(root/"overlap-observed.json")
-    for role, issuer in (("storage", "storage-ca"), ("r3-provider", "r3-ca")):
+    for role, issuer in delegates(table["rows"]).items():
         tx = transaction(root, role)
         ca = Path(table["rows"][issuer]["files"][0]["path"])
         require(tx.get("phase") == manager.DONE and tx.get("caPhase") == "finished"
@@ -823,7 +848,10 @@ def start_iam(root, site, cfg, out, label):
 
 def refresh(out):
     files = load(out/"d213.json")["access"]["files"]
-    for path in sorted(out.glob("tokens-*.json")):
+    paths = sorted(out.glob("tokens-*.json"))
+    expected = {name for name in files if re.fullmatch(r"tokens-[a-z0-9-]+\.json", name)}
+    require(expected and {path.name for path in paths} == expected, "Inventario produttori token")
+    for path in paths:
         print("Token",path.stem,flush=True)
         result = renew.main(path, files[path.name])
         if result == 75:

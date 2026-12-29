@@ -74,21 +74,39 @@ def check_claims(token, profile, scope, now):
         raise ValueError("Unexpected IAM claims")
 
 
+def token_directories(files, declared):
+    """Only direct children of the role's protected mount. A file cannot shadow a directory."""
+    def safe_name(name):
+        return name not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
+
+    if not isinstance(declared, list) or not all(isinstance(n, str) and safe_name(n) for n in declared):
+        raise ValueError("Token directory invalid")
+    names = set(declared)
+    for member, scope in files.items():
+        if safe_name(member):
+            continue
+        if member != "csv/" + scope or not safe_name(scope):
+            raise ValueError("Unexpected token path")
+        names.add("csv")
+    if names.intersection(files):
+        raise ValueError("Token directory invalid")
+    return sorted(names)
+
+
 def refresh(profile):
+    base, gid = Path(profile["directory"]), profile["gid"]
+    names = token_directories(profile["files"], profile.get("directories", []))
+    directory(base, gid)
+    for name in names:
+        directory(base / name, gid)
+    context = ssl.create_default_context(cafile=profile["ca"])
     from tools.semantic_policy_token_owner.producer import (CredentialFile, Binding, HttpsGrant, token_response,
                                                            Temporary, Permanent)
-    base, gid = Path(profile["directory"]), profile["gid"]
-    directory(base, gid)
-    context = ssl.create_default_context(cafile=profile["ca"])
     grant = HttpsGrant(lambda: (time.time(), time.monotonic()), context)
     secret = CredentialFile(profile["credential"]).read()
     pending = False
     for member, scope in profile["files"].items():
         target = base / member
-        if target.parent != base:
-            if target.parent != base / "csv" or target.name != scope:
-                raise ValueError("Unexpected token path")
-            directory(target.parent, gid)
         binding = Binding(profile["endpoint"], profile["client"], scope, str(target.parent), target.name, gid,
                           minimum_remaining=profile["interval"] + 30)
         try:

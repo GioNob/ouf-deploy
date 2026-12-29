@@ -274,12 +274,14 @@ class Pilot:
             return r.json()
         return self.retry(read)
 
-    def post(self, path, view, body, upload=False):
+    def post(self, path, view, body, upload=False, *, preview=False):
         headers = {"Origin":self.base, view["csrfHeader"]:view["csrfToken"], "Accept":"application/json"}
         args = dict(json=body)
-        if upload:
-            headers.update({"Content-Type":"text/csv", "X-OUF-File-Name":self.sample.name+".csv",
+        if upload or preview:
+            headers.update({"Content-Type":"text/csv", "X-File-Name":self.sample.name+".csv",
                             "X-Content-SHA256":self.sample.digest})
+            if upload:
+                headers["X-Confirmed-CSV"] = self.sample.digest
             args = dict(data=body)
 
         def send():
@@ -322,7 +324,11 @@ class Pilot:
             require(not self.upload_started, "Secondo upload")
             self.upload_started = True
             self.mark("selettore")
-            answer = self.post(PICKER+"upload?handoff="+ref, self.get(PICKER+"session"), self.sample.raw, True)
+            path = PICKER+"upload?handoff="+ref
+            session = self.get(PICKER+"session")
+            preview = self.post(path+"&preview=true", session, self.sample.raw, preview=True)
+            require(preview["columns"] == HEADER, "Intestazioni anteprima CSV")
+            answer = self.post(path, session, self.sample.raw, upload=True)
             if answer:
                 require(answer["status"] == "STAGED" and answer["mediaType"] == "text/csv", "Staging CSV")
                 self.asset = str(UUID(answer["assetId"]))

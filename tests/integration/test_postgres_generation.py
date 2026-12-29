@@ -1,6 +1,7 @@
 """Linux, local Docker and a preloaded PostGIS 17 image. No pull, no published ports."""
 import hashlib
 import io
+from itertools import zip_longest
 import json
 import signal
 import os
@@ -32,13 +33,13 @@ INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',1
 """
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 121, "124"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 123, "126"),
         "udp": ("UDP", "ouf_udp", 87, "87"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
         "semantic": ("SEM", "ouf_sem", 55, "55")}
 
 
-def java_sql(module, directories):
+def java_sql(module, directories, packaged=None):
     # Use the release reader for Flyway version ordering and checksums.
     roots = ["db/migration"] + (["db/lot"] if module == "udp" else [])
     archive = io.BytesIO()
@@ -49,9 +50,19 @@ def java_sql(module, directories):
     scripts = {}
     locations = ",".join("classpath:" + root for root in roots)
     rows = flyway.java_migrations(archive, scripts=scripts, locations=locations)
-    if not rows or (len(rows), rows[-1]["version"]) != JAVA[module][2:]:
+    # The rehearsal has the verified JAR from collect(). Standalone SQL tests
+    # without release artifacts retain their independent inventory guard.
+    if packaged is None:
+        matches = rows and (len(rows), rows[-1]["version"]) == JAVA[module][2:]
+    else:
+        matches = rows and rows == packaged
+    if not matches:
         error = ValueError(f"Incomplete {module} SQL inventory")
-        error.migration_version = rows[-1]["version"] if rows else None
+        if packaged is not None and rows != packaged:
+            actual, expected = next((a, b) for a, b in zip_longest(rows, packaged) if a != b)
+            error.migration_version = (expected or actual)["version"]
+        else:
+            error.migration_version = rows[-1]["version"] if rows else None
         raise error
     return locations, rows, scripts
 
@@ -423,9 +434,11 @@ public class Start {
             directories = json.loads(os.environ["OUF_SQL_DIRECTORIES"])
             self.assertEqual(set(directories), {*JAVA, "mcp"})
             inventories = {"mcp": directories["mcp"]}
+            history = os.getenv("OUF_SQL_HISTORY")
             for module in JAVA:
                 self.module = module
-                inventories[module] = java_sql(module, directories[module])
+                packaged = json.loads((Path(history)/f"{module}-history.json").read_bytes()) if history else None
+                inventories[module] = java_sql(module, directories[module], packaged)
             self.module = "postgres"
             self.round_trip(inventories)
         except Exception as exc:

@@ -248,9 +248,10 @@ def application(site, module, row, staging, binds, ctx=None):
     if module == "udp":
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
         env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
-    if module == "ingestion":
+    if module in ("ingestion", "semantic"):
         from .access import truststore_environment
         env.update(truststore_environment(module, "/trust/cacerts"))
+    if module == "ingestion":
         props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
         props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
         props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"
@@ -508,6 +509,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
     extra = {"ontopia": delivery} if delivery else {}
     if ctx:
+        access.write_producers(site, ctx, staging)
         access.check(site, ctx, profiles, staging)
         access.jobs(site, staging, ctx, permissions, profiles, plan)
         from .recovery import inventory

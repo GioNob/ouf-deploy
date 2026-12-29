@@ -246,14 +246,98 @@ EVENT = re.compile(r"\b(?:ERROR|FATAL|WARN|PANIC|OutOfMemoryError|Permission den
 
 
 # Code identifiers only: never the message, which may quote a setting.
-CAUSE = re.compile(r"^Caused by: ([A-Za-z0-9_$.]{1,160})", re.M)
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+ ")
+CAUSE = re.compile(r"^[ \t]*Caused by: ([\w.$]+)(?:: ([^\r\n]*))?\r?$", re.M)
 BEAN = re.compile(r"creating bean with name '([A-Za-z0-9_$.]{1,120})'")
-FUNCTION = re.compile(r"CONFIGURATION_INVALID function=([A-Z_]{1,40})")
+FUNCTION = re.compile(r"CONFIGURATION_INVALID function=(AGENT_REQUESTS|PREVIEW_PAGES|FILE_STORAGE|ROW_CHANNEL|CURRENT_RIGHTS)\b")
+SAFE_BEANS = set("""
+    dataSource flyway flywayInitializer entityManagerFactory jwtDecoder memoryGuard
+    codelistStorageWorker mappingInstallation gatewayReadReceiptVerifier ingestionJwtDecoder
+    codelistStorage codelistIndexCache mappingServiceIdentity executionGatewayClient publicationGatewayClient
+    managedFileContentInspector managedFileService managedFilePickerPage rowSemantic installationConfigurationService
+    iamSecurityConfiguration semanticIamSecurityConfiguration semanticProposalReceiptVerifier rowModelOutbox
+    rowModelRemoteConfiguration rowModelGatewayClient codelistV2Identities semanticJwtDecoder
+    publishedRuntimeConfiguration udpIamSecurityConfiguration udpJwtDecoder csvIdentities
+""".split())
+SAFE_CLASSES = set("""
+    java.lang.IllegalArgumentException java.lang.IllegalStateException java.io.IOException
+    java.nio.file.NoSuchFileException java.nio.file.AccessDeniedException java.net.UnknownHostException
+    java.net.ConnectException javax.net.ssl.SSLHandshakeException org.postgresql.util.PSQLException
+    org.flywaydb.core.api.FlywayException org.flywaydb.core.api.exception.FlywayValidateException
+    org.springframework.beans.factory.BeanCreationException org.springframework.beans.factory.UnsatisfiedDependencyException
+    org.springframework.boot.context.properties.bind.BindException
+""".split())
+SAFE_CODES = set("""
+    ING_MAPPING_BUNDLE_INVALID ING_MAPPING_TOKEN_DIRECTORY_MISSING ING_MAPPING_TOKEN_DIRECTORY_DENIED
+    INGESTION_IAM_BINDING_REQUIRED INGESTION_READ_OWNER_KEY_REQUIRED INGESTION_READ_OWNER_KEY_UNAVAILABLE
+    INGESTION_READ_INSTALLATION_BINDINGS_REQUIRED ING_CODELIST_MEMORY_INVALID ING_CODELIST_PAGE_READS_INVALID
+    ING_ACTIVATION_GATEWAY_INVALID ING_EXECUTION_GATEWAY_INVALID
+    ONB_CONFIGURATION_INVALID INSTALLATION_CONFIGURATION_INVALID CSV_INSTALL_CONFIGURATION CSV_READER_BINDING_MISMATCH
+    ROW_MODEL_REMOTE_CONFIGURATION ROW_MODEL_CALLBACK_CONFIGURATION CSV_KEY_FILE CSV_KEY_SIZE
+    CODELIST_V2_CONFIGURATION CODELIST_IDENTITY_CONFIGURATION ONTOPIA_NOT_VERIFIED ONTOPIA_PIN_CHANGED
+    DISCOVERY_CAPACITY_CONFIG_INVALID INVALID_OPEN_DATA_RULE SERVICE_IDENTITY INDEX_CACHE_LIMIT
+""".split())
+# Go's slog emits a fixed message plus a separate (potentially private) error.
+MCP_STARTUP = {
+    "database connection failed": ("database", "MCP_DATABASE_CONNECTION_FAILED"),
+    "database migration failed": ("database", "MCP_DATABASE_MIGRATION_FAILED"),
+    "manifest load failed": ("manifest", "MCP_MANIFEST_LOAD_FAILED"),
+    "workload identity initialization failed": ("workloadIdentity", "MCP_WORKLOAD_IDENTITY_FAILED"),
+    "authorization policy bundle client initialization failed": ("policyBundle", "MCP_POLICY_CLIENT_FAILED"),
+    "Gateway client initialization failed": ("gatewayClient", "MCP_GATEWAY_CLIENT_FAILED"),
+    "fingerprint key initialization failed": ("fingerprintKey", "MCP_FINGERPRINT_KEY_FAILED"),
+    "batch mandate installation failed": ("batchMandate", "MCP_BATCH_MANDATE_INSTALLATION_FAILED"),
+    "kernel initialization failed": ("kernel", "MCP_KERNEL_INITIALIZATION_FAILED"),
+}
+
+
+def startup_failure(trace, beans, causes):
+    names = [name for name in BEAN.findall(trace) if name in SAFE_BEANS]
+    chain = CAUSE.findall(trace)
+    beans.update(names)
+    causes.update(cls for cls, _ in chain if cls in SAFE_CLASSES)
+    if names and chain:
+        cls = chain[-1][0]
+        code = next((msg for _, msg in reversed(chain) if msg in SAFE_CODES), "UNKNOWN")
+        return dict(bean=names[-1], rootClass=cls if cls in SAFE_CLASSES else "UNKNOWN", code=code)
+
+
+def startup_events(lines):
+    # Docker prefixes each physical line, including frames of plain Spring traces.
+    plain = []
+    for line in lines.splitlines():
+        raw = STAMP.sub("", line)
+        if raw.lstrip().startswith("{"):
+            if plain:
+                yield dict(stack_trace="\n".join(plain))
+                plain = []
+            try:
+                event = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                yield event
+        else:
+            if plain and not raw.startswith((" ", "\t", "Caused by:", "...")):
+                yield dict(stack_trace="\n".join(plain))
+                plain = []
+            plain.append(raw)
+    if plain:
+        yield dict(stack_trace="\n".join(plain))
 
 
 def safe_logs(lines, role=None):
     events = []
-    trust = None
+    trust = failure = None
+    beans, causes = set(), set()
+    for event in startup_events(lines):
+        trace = event.get("stack_trace")
+        if isinstance(trace, str):
+            failure = startup_failure(trace, beans, causes) or failure
+        if role == "mcp" and event.get("level") == "ERROR" and isinstance(event.get("msg"), str):
+            match = MCP_STARTUP.get(event["msg"])
+            if match:
+                failure = dict(bean=match[0], rootClass="UNKNOWN", code=match[1])
     for line in lines.splitlines():
         if "NOTE: Picked up JDK_JAVA_OPTIONS:" in line or "Picked up _JAVA_OPTIONS:" in line:
             # Only the last launcher/VM notice. Never publish option values.
@@ -268,7 +352,7 @@ def safe_logs(lines, role=None):
             stamp = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
             events.append(dict(time=stamp[0] if stamp else None, codes=codes[:8]))
     return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:], labTruststore=trust,
-                causes=sorted(set(CAUSE.findall(lines)))[:20], beans=sorted(set(BEAN.findall(lines)))[:20],
+                causes=sorted(causes)[:20], beans=sorted(beans)[:20], startupFailure=failure,
                 functions=sorted(set(FUNCTION.findall(lines))))
 
 
@@ -287,6 +371,9 @@ def diagnostics():
             rows.append(dict(cid=cid[:12], role=role, running=bool(state["Running"]), exit=int(state["ExitCode"]),
                              oom=bool(state["OOMKilled"]), restarts=int(restarts), logAvailable=not logs.returncode,
                              logs=safe_logs(logs.stdout.decode(errors="replace"), role)))
+            failure = rows[-1]["logs"]["startupFailure"]
+            if failure:
+                print("startupFailure", role, json.dumps(failure, sort_keys=True))
         except (OSError, subprocess.TimeoutExpired):
             rows.append(dict(cid=cid[:12], unavailable=True))
     try:

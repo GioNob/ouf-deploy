@@ -486,6 +486,51 @@ class Access(unittest.TestCase):
                     self.assertEqual(k, "csv/" + scope)
                     self.assertNotIn(" ", scope)
 
+    def test_token_directories_follow_properties_before_grants(self):
+        from tools.site_profile import csv_config, renew
+        original = csv_config.properties
+        def extra(site, ctx, role):
+            props = original(site, ctx, role)
+            if role == "udp":
+                props["ouf.udp.extra-token-directory"] = "/tokens/udp/extra"
+            return props
+        with patch.object(csv_config, "properties", side_effect=extra), \
+                patch.object(access, "check", wraps=access.check) as checked:
+            self.build()
+        site, ctx, profiles, stage = checked.call_args.args
+        for role, expected in (("ingestion", ["api", "csv"]), ("udp", ["csv", "extra"]),
+                               ("onboarding", ["assessments", "csv"])):
+            job = load(stage / f"tokens-{role}.json")
+            self.assertEqual(job["directories"], expected)
+            base = self.root / role
+            def create(path, gid):
+                self.assertEqual(gid, job["gid"])
+                path.mkdir(exist_ok=True)
+            with patch.object(renew, "directory", side_effect=create), \
+                    patch.object(renew.ssl, "create_default_context", side_effect=StopIteration):
+                for _ in range(2):
+                    with self.assertRaises(StopIteration):
+                        renew.refresh(dict(job, directory=str(base)))
+            self.assertEqual(sorted(p.name for p in base.iterdir()), expected)
+        self.assertFalse((self.root/"ingestion/api").samefile(self.root/"ingestion/csv"))
+        producer = ctx["producers"]["ingestion"]
+        producer["directories"].remove("api")
+        (stage/"tokens-ingestion.json").write_text(json.dumps(producer))
+        with patch.object(csv_config, "properties", side_effect=extra), self.assertRaisesRegex(ValueError, "Token directory"):
+            access.check(site, ctx, profiles, stage)
+
+    def test_invalid_token_directory_rejected_before_io(self):
+        from tools.site_profile import renew
+        for bad in ("..", ".", "", "/absolute", "a/b", r"a\b", "policy"):
+            with self.subTest(bad=bad), patch.object(renew, "directory") as create:
+                with self.assertRaises(ValueError):
+                    renew.refresh(dict(directory="/new/tokens/test", gid=42,
+                                       directories=[bad], files={"policy":"read"}))
+                create.assert_not_called()
+        for member in ("csv/..", "csv/.", "csv/", "../other", "csv/nested/file", "/other"):
+            with self.subTest(member=member), self.assertRaises(ValueError):
+                renew.token_directories({member:member.removeprefix("csv/")}, [])
+
     def test_s3_jvm(self):
         batch = self.build()
         cfg = load(self.stage / "storage.json")

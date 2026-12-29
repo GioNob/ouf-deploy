@@ -181,7 +181,26 @@ class Delivery(unittest.TestCase):
             for key, value in dict(self.policy["search"], tenant=site["tenant"]).items():
                 self.assertIn(f"ouf.semantic.discovery.selfcheck.{key}={value}\n", properties)
             self.assertEqual("1"*64, batch["ontopia"]["frame"])
-            mounts = {b["target"]: b for b in batch["modules"]["semantic"]["install"]["binds"]}
+            semantic = batch["modules"]["semantic"]
+            install = semantic["install"]
+            mounts = {b["target"]: b for b in install["binds"]}
+            self.assertEqual(set(mounts), {*batch["ontopia"]["readOnly"].values(),
+                "/home/ouf/.postgresql/root.crt", "/trust/cacerts", "/private/csv-semantic",
+                "/private/client-semantic", "/private/semantic-proposal", "/config", "/tokens"})
+            self.assertTrue(all(b["mode"] in ("dirRo", "ro") for b in mounts.values()))
+            self.assertEqual(install["user"], "10001:10001")
+            self.assertTrue(install["readonlyRootfs"])
+            self.assertEqual(install["tmpfs"][0]["target"], "/tmp")
+            self.assertEqual(semantic["gate"]["command"], ["java", "-jar", "/app/application.jar"])
+            self.assertTrue(semantic["resilience"]["restart"])
+            self.assertEqual(semantic["migration"]["flyway"]["schema"], "ouf_sem")
+            env = d213.generation.project_environment(semantic, "synthetic")
+            self.assertEqual(set(env), {"OUF_SEM_DB_URL", "OUF_SEM_DB_USER", "OUF_SEM_DB_PASSWORD",
+                                        "SPRING_APPLICATION_JSON"})
+            self.assertIn("sslmode=verify-full", env["OUF_SEM_DB_URL"])
+            table = load(out/"tls.json")["inventory"]["docker"]["semantic"]
+            self.assertEqual(table["journal"], semantic["journal"])
+            self.assertEqual(table["command"], semantic["gate"]["command"])
             self.assertEqual(mounts[d213.SPRING]["sha256"], d213.sha((out/"semantic.properties").read_bytes()))
             for target in batch["ontopia"]["readOnly"].values():
                 self.assertIn(mounts[target]["mode"], ("ro", "dirRo"))

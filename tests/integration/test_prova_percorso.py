@@ -45,6 +45,32 @@ class PathTest(unittest.TestCase):
         p.tools = pilot.TOOLS
         return p
 
+    def test_picker_confirms_only_the_previewed_header(self):
+        for columns in (pilot.HEADER, pilot.HEADER[::-1]):
+            p = self.pilot()
+            ref, asset = str(pilot.uuid4()), str(pilot.uuid4())
+            handoff = dict(decisionKind="CHOOSE_FILE", reviewUrl=p.base+pilot.PICKER+"?handoff="+ref)
+            p.get = Mock(return_value=dict(csrfHeader="X-CSRF", csrfToken="synthetic"))
+            p.ths = Mock()
+            p.ths.send.side_effect = [
+                Mock(status_code=200, **{"json.return_value":dict(columns=columns)}),
+                Mock(status_code=201, **{"json.return_value":dict(status="STAGED", mediaType="text/csv", assetId=asset)})]
+            if columns != pilot.HEADER:
+                with self.assertRaises(ValueError):
+                    p.human(handoff)
+                self.assertEqual(p.ths.send.call_count, 1)
+                continue
+            p.human(handoff)
+            preview, upload = p.ths.send.call_args_list
+            self.assertIn("preview", preview.args[0])
+            self.assertNotIn("X-Confirmed-CSV", preview.kwargs["headers"])
+            self.assertEqual(upload.args[0], p.base+pilot.PICKER+"upload?handoff="+ref)
+            self.assertEqual(upload.kwargs["headers"]["X-Confirmed-CSV"], p.sample.digest)
+            self.assertEqual(upload.kwargs["headers"]["X-File-Name"], p.sample.name+".csv")
+            self.assertNotIn("X-OUF-File-Name", upload.kwargs["headers"])
+            self.assertEqual(preview.kwargs["data"], upload.kwargs["data"])
+            self.assertEqual(p.asset, asset)
+
     def test_follow_wait_receipt_reopen(self):
         p = self.pilot()
         selector = dict(sourceId=p.practice[0], practiceRef=p.practice[1], publicationRef="bundle", canonicalType="address")

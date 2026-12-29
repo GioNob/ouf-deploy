@@ -456,10 +456,24 @@ def prepare(site, folder, staging, uids):
         require("siteCa" not in client, "Storage CA override")
         client["siteCa"] = dict(path=site["root"] + "/ca.pem", sha256=site["files"]["ca.pem"])
     _write(staging / "storage.json", storage)
-    for role, profile in producers.items():
-        _write(staging / ("tokens-" + role + ".json"), profile)
     return dict(mounts=mounts, env=env, urls=urls, scopes=scopes, data=data, exchange=exchange,
                 routes=routes, listener=listener, producers=producers)
+
+
+def write_producers(site, ctx, staging):
+    """Include empty directories declared in the final Spring configuration."""
+    from . import renew
+    for role, profile in ctx["producers"].items():
+        declared = []
+        if role in site["modules"]:
+            for line in (staging / (role + ".properties")).read_text("ascii").splitlines():
+                key, _, value = line.partition("=")
+                if key.endswith("token-directory"):
+                    prefix = f"/tokens/{role}/"
+                    require(value.startswith(prefix), "Token directory drift")
+                    declared.append(value[len(prefix):])
+        profile["directories"] = renew.token_directories(profile["files"], declared)
+        _write(staging / ("tokens-" + role + ".json"), profile)
 
 
 def check(site, ctx, profiles, staging):
@@ -521,9 +535,15 @@ def check(site, ctx, profiles, staging):
             require(profiles[role]["readiness"].get("tls") == dict(address=site["modules"][role]["ip"],
                     serverName=site["modules"][role]["container"], caFile=site["root"]+"/ca.pem"), "TLS probe drift")
             for key, value in required.items():
-                if key.endswith("token-file"):
-                    _, _, caller, member = value.split("/", 3)
-                    require(member in ctx["producers"][caller]["files"], "Token path drift")
+                if key.endswith(("token-file", "token-directory")):
+                    prefix = f"/tokens/{role}/"
+                    producer = ctx["producers"][role]
+                    require(value.startswith(prefix), "Token path drift")
+                    member = value[len(prefix):]
+                    if key.endswith("token-directory"):
+                        require(member in producer.get("directories", []), "Token directory drift")
+                    else:
+                        require(member in producer["files"], "Token path drift")
         require(expected.items() <= env.items(), "CSV env drift")
 
 
