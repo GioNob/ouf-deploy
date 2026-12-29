@@ -1,4 +1,5 @@
 """Turn the selected Docker inventory into static platform_restart levels."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -200,6 +201,20 @@ class PowerController(controller.Controller):
         profile = dict(levels=levels, governedElsewhere=peers, receipts=str(cycle.directory))
         super().__init__(profile, cycle.state["hash"], cycle.docker, clock=cycle.clock, sleep=cycle.sleep)
 
+    @contextmanager
+    def idle(self, rows):
+        modules = [(module, name, rows[name]["cid"]) for name, module in self.modules.items()]
+        with identity.idle_releases(modules) as proofs:
+            for module, name, _ in modules:
+                row = rows[name]
+                # Power may reverse its own interrupted start in the same boot.
+                record = self.cycle.state["starts"].get(row["cid"])
+                owned = (self.cycle.state["phase"] == "starting"
+                         and self.can_signal(record, (row["startedAt"], row["pid"])))
+                identity.check_application(self.docker, row, self.members[name]["gate"],
+                                           self.clock() + 30, module, proofs[name], owned=owned)
+            yield
+
     def plan(self, action):
         if action == "start":
             for level in self.cfg["levels"]:
@@ -268,9 +283,10 @@ class PowerController(controller.Controller):
                 if row["running"]:
                     self.check_process(row)
                 try:
-                    modules = [(self.modules[label], label)] if label in self.modules else []
-                    with identity.idle_releases(modules):
-                        super().execute(dict(plan, steps=[step]), report, False)
+                    modules = [(self.modules[label], label, row["cid"])] if label in self.modules else []
+                    with identity.idle_releases(modules) as proofs:
+                        current = dict(step, release=proofs.get(label, {}))
+                        super().execute(dict(plan, steps=[current]), report, False)
                 except Held as exc:
                     failed(label, self.local_failure(step, exc))
                 else:
@@ -284,7 +300,7 @@ class PowerController(controller.Controller):
 
     def local_failure(self, step, exc):
         reason = exc.detail if isinstance(exc, GateHeld) else str(exc)
-        if isinstance(exc, GateHeld) or reason in ("RELEASE_TRANSACTION_OPEN", "RELEASE_JOURNAL_UNVERIFIED"):
+        if isinstance(exc, (GateHeld, identity.ReleaseError)):
             # Do not probe a gate that belongs to a release or repeat an uncertain signal.
             self.held.add(step["containerName"])
             return reason
@@ -443,6 +459,9 @@ class PowerController(controller.Controller):
         record = self.cycle.state["starts"].get(row["cid"])
         if status == "application" or self.can_signal(record, generation):
             return status == "application"
+        if not (record and record["boot"] == self.cycle.boot and record.get("generation") == list(generation)
+                and record.get("signal")):
+            raise identity.OpenTransaction("gate", step["release"].get("planSha256")).describe(self.modules[label])
         # Give an already sent signal time to exec. Never signal an unknown
         # generation or repeat an uncertain delivery on the same process.
         self.sleep(1)

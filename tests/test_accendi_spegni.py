@@ -528,9 +528,12 @@ class PowerTests(unittest.TestCase):
         self.run_cycle("stop")
         row = self.docker.rows["demo-udp"]
         row.update(opened=False, status="running", running=True, pid=301, startedAt="alien")
-        self.run_cycle("start")
-        self.assertEqual([e[0] for e in self.docker.events[8:] if e[1]=="demo-udp"], ["stop", "start", "USR1"])
-        self.assertNotEqual(row["startedAt"], "alien")
+        # A shell started outside Power can belong to A2. Even a stop would
+        # interfere with its migration. Only Power's own start can be resumed.
+        events = len(self.docker.events)
+        self.assertIn("cancello", self.run_cycle("start"))
+        self.assertFalse(any(name == "demo-udp" for _, name in self.docker.events[events:]))
+        self.assertEqual(row["startedAt"], "alien")
 
     def test_transient_failed_start(self):
         self.run_cycle("stop")
@@ -858,6 +861,9 @@ class PowerTests(unittest.TestCase):
 
     def test_release_lock_held_through_signal_and_completed_receipt(self):
         from contextlib import contextmanager
+        # Take the last good photo before an interrupted pointer publication.
+        # Stop itself now needs a proven head, just like start and refresh.
+        self.run_cycle("stop")
         state = self.executor / "state"
         run = state / "4"
         run.mkdir()
@@ -874,7 +880,6 @@ class PowerTests(unittest.TestCase):
                            (run / "apply.review", dict(request=request, review="e"*64)),
                            (run / "apply.result", receipt)):
             path.write_bytes(canonical(data))
-        self.run_cycle("stop")
         self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
         self.assertFalse(self.docker.rows["demo-udp"]["running"])
         (state / "module-udp.ready").write_bytes(canonical(dict(run="4", phase="apply", planSha256=digest)))

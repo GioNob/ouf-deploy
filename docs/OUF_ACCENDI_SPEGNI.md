@@ -48,7 +48,20 @@ Dopo l'installazione e dopo ogni rilascio o ritorno concluso, eseguire da root
 
 Il comando verifica inventario, unità, journal A2, cancelli già aperti, sonde e processi. Non ferma né avvia servizi. Pubblica prima i nuovi file privati e per ultimo il puntatore. Con `--prova` esegue solo i controlli. La conferma è `OK fotografia aggiornata, nessun servizio arrestato`. Se compare `FERMO`, risolvere la causa indicata prima di riprovare. Non cancellare la fotografia precedente.
 
-All'accensione un CID diverso o un servizio mancante lascia fermi il ramo interessato e i dipendenti ancora da avviare. Verificare il rilascio, ripristinare il servizio con il suo gestore e aggiornare la fotografia. Con `RELEASE_TRANSACTION_OPEN` attendere o riconciliare il rilascio. Con `RELEASE_JOURNAL_UNVERIFIED` verificare profilo e journal di `/opt/ouf-a2`. Il comando non invia USR1 in questi casi.
+### Come riconoscere un rilascio in corso
+
+Per MCP, Onboarding, UDP e Ingestion la fotografia, lo spegnimento, l'accensione e la risoluzione dell'identità in installazione seguono la stessa regola. Anche `--prova` controlla i rilasci. Semantic conserva il suo journal A2 separato.
+
+1. Se l'esecutore è occupato o resta il lock del modulo, attendere o far verificare l'operazione ad A2. Lo spegnimento mantiene l'esclusione fino al termine e controlla i moduli prima di pubblicare la fotografia o fermare servizi.
+2. Il CID in servizio, oppure quello della fotografia verificata a modulo spento, deve coincidere con il successore del puntatore READY. Dopo un ritorno concluso conta il CID ripristinato, provato dall'intento, dalla ricevuta `ROLLED_BACK` e dall'esito della run di ritorno. È possibile il ritorno anche prima della pubblicazione di READY.
+3. Su un contenitore già acceso deve essere in esecuzione l'applicazione. Un cancello in attesa può appartenere a una migrazione. Power può riprendere un proprio avvio interrotto solo se riconosce la generazione registrata nello stesso boot.
+4. Dal puntatore verificato si risale lungo i collegamenti `oldCid` → `successorCid`. Una READY successiva provata supera i tentativi sulla generazione precedente. Gli orari e i numeri delle run non stabiliscono l'ordine. Un'approvazione mai usata non avvia il rilascio. Un `HELD` ancora sulla base corrente può seguire uno stop o una creazione, anche se riporta un ripristino automatico. Resta bloccante, come un `GATED` in attesa di migrazione, un ritorno incompleto o un tentativo che non si riesce a collocare nella catena.
+
+Prima del primo rilascio Power può usare l'identità verificata del contenitore e la propria fotografia. L'installazione con identità dinamica richiede comunque una ricevuta valida per ricostruire il comando di avvio.
+
+Con `RELEASE_TRANSACTION_OPEN` leggere modulo, prefisso del piano o run e azione indicata. Un lock globale può impedire di identificare il piano. Per esempio, `RELEASE_TRANSACTION_OPEN - modulo udp, piano abcdef012345, GATED, completare la migrazione o il ritorno con A2`. Con `RELEASE_JOURNAL_UNVERIFIED` verificare profilo, ricevute, firme e custodia dei file di `/opt/ouf-a2`. Conservare lock e journal.
+
+All'accensione un CID diverso, un rilascio aperto o un servizio mancante lascia fermi il ramo interessato e i dipendenti ancora da avviare. Il comando non invia USR1 al modulo bloccato. Verificare il rilascio, ripristinare il servizio con il suo gestore e aggiornare la fotografia a piattaforma sana.
 
 ## Spegnimento e accensione
 
@@ -62,7 +75,7 @@ Entrambe le modalità mettono in sicurezza R3 anche con journal `QUIESCED` e ver
 sudo -n /opt/ouf-power/scripts/ouf-accendi
 ```
 
-Entrambi accettano `--prova`. Il codice 0 indica riuscita, 1 blocco o unità mancanti, 2 sintassi errata, 130 interruzione. Dopo un'interruzione si può riprendere o invertire il comando. Anche dopo una caduta della macchina, `ouf-accendi` usa l'ultima fotografia completa e verifica i processi già accesi. Se un cancello resta in attesa senza prova dell'avvio o dopo un segnale incerto, riavvia quel modulo e invia USR1 solo al nuovo processo verificato.
+Entrambi accettano `--prova`. Il codice 0 indica riuscita, 1 blocco o unità mancanti, 2 sintassi errata, 130 interruzione. Dopo un'interruzione si può riprendere o invertire il comando. Anche dopo una caduta della macchina, `ouf-accendi` usa l'ultima fotografia completa e verifica i processi già accesi. Se un cancello resta in attesa dopo un segnale incerto di Power sulla propria generazione, il comando può riavviare quel modulo e inviare USR1 solo al nuovo processo verificato. Senza prova dell'avvio lascia il cancello al gestore del rilascio.
 
 Lo stato privato in `/var/lib/ouf-power` lega la fotografia JSON e la lista leggibile al ciclo. Gli argomenti restano in memoria, il file conserva eseguibile e impronta. Non eliminare stato, claim o ricevute. Un'uscita diversa da zero o per OOM viene registrata come «chiuso di forza» e consente di proseguire dopo la verifica di PID zero. Un container ancora acceso impedisce lo spegnimento della macchina.
 

@@ -1,5 +1,6 @@
 """D-228. Operator entry points and durable state around platform_restart."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,6 @@ import stat
 import time
 import uuid
 
-from . import identity
 from .docker import GateHeld
 from .power_boot import SUPERVISOR, publish, secure_next_boot
 from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile, role
@@ -135,9 +135,10 @@ class Cycle:
             self.state["r3-kept"] = True
         else:
             require(self.provider.closed(blocked=True) != "QUIESCING", "R3 in chiusura")
-        ctl = PowerController(self, {r["name"]: r for r in rows})
+        found = {r["name"]: r for r in rows}
+        ctl = PowerController(self, found)
         require(ctl.members, "Nessun servizio ordinario acceso")
-        with identity.idle_releases([(module, name) for name, module in ctl.modules.items()]):
+        with ctl.idle(found):
             plan = ctl.plan("start")
             ctl.processes = {r["name"]: (r["startedAt"], r["pid"]) for r in rows if r["name"] in ctl.members}
             current = self.system.snapshot()
@@ -238,7 +239,8 @@ class Cycle:
 
     def run(self, action, **options):
         self.missing = []
-        outcome = self._run(action, **options)
+        with ExitStack() as locks:
+            outcome = self._run(action, locks, **options)
         if action == "photo":
             return outcome
         forced = sorted(self.state.get("forced", {}))
@@ -255,7 +257,7 @@ class Cycle:
             key: self.state.pop(key) for key in ("r3-stop", "r3-start") if key in self.state}
         self.state["r3-id"] = uuid.uuid4().hex
 
-    def _run(self, action, *, dry=False, machine=False, r3=False, automatic=False):
+    def _run(self, action, locks, *, dry=False, machine=False, r3=False, automatic=False):
         require(action in ("start", "stop", "photo") and (not machine or action == "stop")
                 and (not r3 or action == "start"), "Operazione non valida")
         self.dry, self.automatic = dry, automatic
@@ -288,16 +290,11 @@ class Cycle:
         active = {r["cid"] for r in rows.values() if r["running"]}
         keep_pair = False
         operate = False
-        if fresh:
-            for label, item in ctl.members.items():
-                if "gate" in item and rows[label]["running"]:
-                    row = rows[label]
-                    generation, status = self.docker.gate_state(dict(containerName=label, observation=row),
-                                                              item["gate"], self.clock()+30)
-                    require(status in ("application", "armed", "arming")
-                            and generation == (row["startedAt"], row["pid"]), f"Cancello cambiato per {label}")
-            if not dry:
-                self.publish_photo(raw)
+        if stop or dry:
+            # Exclude dispatch through the last stop, including publication and R3.
+            locks.enter_context(ctl.idle(rows))
+        if fresh and not dry:
+            self.publish_photo(raw)
         self.say(f"{len(self.photo)} container in fotografia, impronta {self.state['hash']}")
         if dry:
             for name in runners if stop else self.units:

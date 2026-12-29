@@ -1013,13 +1013,23 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), signals)
 
-    def test_new_approval_without_terminal_blocks_prior_return(self):
+    def test_unused_approval_does_not_reopen_completed_return(self):
+        # A2 records approval before dispatch. Without apply.review nothing
+        # executed and the proven return still identifies the service.
         self.returned()
         pending = self.journal.state / "3"
         pending.mkdir()
         store_json(pending / "plan.review", self.journal.review("plan", pending.name))
         store_json(pending / "approvals", ["apply"])
-        self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        self.assertIn(("USR1", "sample-0"), self.engine.trace)
+
+    def test_release_lock_reports_affected_module_without_probing(self):
+        with patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("executor-lock")):
+            result = self.ctrl.run("plan", "stop")
+        self.assertEqual(result["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertIn("example", result["message"])
+        self.assertIn("attendere", result["message"])
         self.assertEqual(self.engine.trace, [])
 
     def test_dynamic_and_static_profile_contract(self):
