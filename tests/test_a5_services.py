@@ -213,6 +213,11 @@ class Services(unittest.TestCase):
         self.assertEqual(listener["client"]["ca"],"synthetic")
         self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])
         self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
+        self.assertNotIn("http", config["nginx_config"])
+        # Without this every person would share the address, and the limits, of the ingress.
+        config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
+        self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
+                         real_ip_recursive="on", real_ip_from=["192.0.2.7/32"]))
 
     def test_no_local_iam_in_external_recovery(self):
         from tools.platform_restart import profile
