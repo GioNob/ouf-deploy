@@ -8,6 +8,8 @@ import tarfile
 import zipfile
 import zlib
 
+from . import gitproof
+
 HEX = re.compile("[0-9a-f]{64}")
 ALGORITHMS = {"sha256", "sha384", "sha512"}
 GO_CACHE = "cache/download/"
@@ -200,11 +202,44 @@ class Proofs:
     def __init__(self, rows, path, plan):
         self.public = {}
         self.members = {}
+        self.git_blobs = {}
         self.layers = (set(), set())
         self.add(rows, path, plan)
 
     def remember(self, size, sha):
         self.members.setdefault(size, set()).add(sha)
+
+    def sources(self, module, own, path, plan):
+        deploy = module == "installation"
+        if deploy:
+            repo, rev = "ouf-deploy", plan.get("deploy")
+            prefix = "deploy-sources/"
+        else:
+            run = plan.get("lock", {}).get("runs", {}).get(module)
+            if not run:
+                return
+            repo, rev = run[:2]
+            prefix = f"sources/{module}/"
+        evidence = own.get(f"proofs/{module}/git.json")
+        if not evidence or evidence["commit"] != rev or evidence["origin"] != repo:
+            return
+        blobs = gitproof.verify(json_object(path(evidence).read_bytes()), repo, rev)
+        for size, oid in blobs.values():
+            self.git_blobs.setdefault(size, set()).add(oid)
+        for name, row in own.items():
+            if row["commit"] != rev or row["origin"] != repo:
+                continue
+            if name.startswith(prefix):
+                rel = name[len(prefix):]
+            elif deploy and name == "OUF_KIT_VERSIONE.md":
+                rel = "docs/" + name
+            else:
+                continue
+            expected = blobs.get(rel.encode())
+            if expected:
+                with path(row).open("rb") as stream:
+                    if (row["size"], gitproof.blob_id(stream, row["size"])) == expected:
+                        self.public[name] = "git"
 
     def add(self, rows, path, plan):
         # Called only after store.validate, including on checkpoint resume.
@@ -217,6 +252,7 @@ class Proofs:
             self.layers = image_layers(lock, docs, bases)
         for module in {r["module"] for r in rows}:
             own = {r["name"]: r for r in rows if r["module"] == module}
+            self.sources(module, own, path, plan)
             if "runs" in lock and module not in lock["runs"]:
                 continue
             commit = lock.get("runs", {}).get(module, [None, None])[1]
@@ -270,7 +306,7 @@ class Proofs:
         for row in rows:
             source = self.public.get(row["name"])
             # h1 covers file contents and paths, never the ZIP envelope.
-            if source and source != "go.sum:zip":
+            if source and source not in ("go.sum:zip", "git"):
                 self.remember(row["size"], row["sha256"])
                 for size, sha in package_files(path(row), source):
                     self.remember(size, sha)

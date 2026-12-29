@@ -11,8 +11,8 @@ import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import build, proof
-from .store import encode, files, require, sha, record
+from . import build, gitproof, proof
+from .store import encode, files, require, sha, record, Invalid
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = Path("/lab/ci")
@@ -27,7 +27,7 @@ def git(root, *args):
 
 def bootstrap(dest):
     with zipfile.ZipFile(dest, "x") as app:
-        modules = ("__init__", "build", "collect", "proof", "replay", "safety", "store")
+        modules = ("__init__", "build", "collect", "gitproof", "proof", "replay", "safety", "store")
         for path in [ROOT / "scripts/ouf-kit.py", ROOT / LOCK,
                      *(ROOT / "tools/release_kit" / (n + ".py") for n in modules)]:
             name = "__main__.py" if path.name == "ouf-kit.py" else path.relative_to(ROOT).as_posix()
@@ -59,6 +59,16 @@ def evidence(entry, tmp, name, data):
         path = tmp / "evidence.json"
         path.write_bytes(data)
         entry.add(path, key, "verifica")
+
+
+def source_proof(entry, tmp, root):
+    try:
+        doc = gitproof.capture(root, entry.origin, entry.commit)
+    except RuntimeError as error:
+        raise Invalid("GitHub non disponibile, riprendere con registra nella stessa cartella") from error
+    if doc:
+        require(gitproof.verify(doc, entry.origin, entry.commit), "Albero Git discordante")
+        evidence(entry, tmp, "git", encode(doc))
 
 
 def registry_proof(entry, tmp, pin, saved):
@@ -144,6 +154,7 @@ def images(entry, tmp, cfg, lock):
 
 
 def installation(entry, tmp, cfg, lock):
+    source_proof(entry, tmp, ROOT)
     from capture.contract import registry
     import prova_generale as lab
     require({"capture.images", "deploy.module-install.store"} <= registry().keys(), "Registro configurazione")
@@ -180,7 +191,7 @@ def installation(entry, tmp, cfg, lock):
              "profiles/row-model/open-data-settings.example.json"]
     for name in git(ROOT, "ls-files", "-z", "--", *paths).rstrip("\0").split("\0"):
         if "__pycache__" not in name and not name.startswith("tools/release_kit/") and not name.endswith(".pyc"):
-            entry.add(ROOT / name, "installation/deploy/" + name, "installazione")
+            entry.add(ROOT / name, "deploy-sources/" + name, "installazione")
 
 
 def npm_metadata(lock):
@@ -241,6 +252,7 @@ def dependency(path, kind):
 def module(entry, tmp, cfg, work, lock):
     name = entry.module
     src = checkout(cfg, name, entry.commit)
+    source_proof(entry, tmp, src)
     build.run("git", "-C", src, "checkout-index", "--all", "--prefix=" + str(tmp / "src") + "/")
     entry.tree(tmp / "src", "sources/" + name)
     refs = {r["origin"]: r for r in json.loads((work / "images.json").read_bytes()) if "pinned" in r}

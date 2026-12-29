@@ -25,10 +25,11 @@ def complete(manifest):
     rows = manifest["files"]
     require({r["module"] for r in rows} == specs(plan).keys(), "Moduli incompleti")
     names = {r["name"] for r in rows}
+    deploy = "deploy-sources/" if any(n.startswith("deploy-sources/") for n in names) else "installation/deploy/"
     required = {"ouf-kit.pyz", "OUF_KIT_VERSIONE.md", "data/ontopia/manifest.json", "data/ontopia/LICENSE",
                 "installation/d213/lock.json", "installation/d213/policy.json", "installation/m8.zip",
-                "installation/seaweed.zip", "installation/deploy/scripts/a5/machine.py",
-                "installation/deploy/tools/site_profile/d213.py", "installation/deploy/" + lock["seaweed"],
+                "installation/seaweed.zip", deploy + "scripts/a5/machine.py",
+                deploy + "tools/site_profile/d213.py", deploy + lock["seaweed"],
                 "images/postgres.tar", "images/apisix.tar", "images/keycloak.tar"}
     require(required <= names, "Installazione incompleta")
     for name in build.RECIPES:
@@ -77,6 +78,7 @@ def prepare(root, rows, dest):
         stage = Path(tmp) / "tree"
         restore(root, rows, stage, "installation/d213")
         restore(root, rows, stage / "deploy", "installation/deploy")
+        restore(root, rows, stage / "deploy", "deploy-sources")
         restore(root, rows, stage / "sources", "sources")
         restore(root, rows, stage / "snapshot", "data/ontopia")
         lock = stage / "lock.json"

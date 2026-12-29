@@ -53,8 +53,16 @@ deduplicazione opera sui file interi, senza riscrivere gli archivi qualificati.
 | `images` | Basi e strumenti risolti per digest e ID locale, APISIX standalone, Keycloak e PostGIS. Export tramite la famiglia immagini A5 anche per immagini pubblicate |
 | `dependencies` | Repository Maven per modulo, moduli Go, wheel Gateway e cache npm Semantic |
 | `verification` | JAR e binario MCP prodotti durante la registrazione |
-| `installation` | Distinta e inbox D-213 con pacchetti originali, prove SQL e storico, bundle Gateway, immagini M8 e SeaweedFS, codice Deploy selezionato e procedure A5 |
+| `installation` | Distinta e inbox D-213 con pacchetti originali, prove SQL e storico, bundle Gateway, immagini M8 e SeaweedFS |
+| `deploy-sources` | Codice Deploy selezionato e procedure A5, ripristinati in `deploy` |
 | `data/ontopia` | Snapshot controllato, licenza e sorgenti delle etichette quando presenti |
+
+`registra` interroga GitHub senza credenziali per visibilità pubblica e commit fissato.
+Se GitHub non risponde riprova dopo 2 e 8 secondi, poi si riprende nella stessa cartella.
+Da `proofs/<modulo>/git.json` si ricalcolano offline commit, alberi e blob regolari.
+Solo byte identici passano con questa prova, anche dentro archivi annidati.
+Restano controllati `installation`, dati del sito, file generati, contenuti LFS espansi
+e fine riga modificati. Link, sottomoduli e archivi generati da GitHub non fanno prova.
 
 Le schede in `tools/release_kit/build.py` descrivono i comandi e le cache.
 Ogni registrazione parte da cache dedicate vuote. Per Semantic e Onboarding
@@ -147,7 +155,7 @@ spazio nei due job e durata. Conservare una copia indipendente solo dopo il
 successo di entrambi i job. La retention di Actions è temporanea.
 
 ```sh
-python3 -B -m unittest discover -s tests -p test_release_kit.py
+python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
 python3 -B -m unittest discover -s tests -p test_vps_workflows_manual_only.py
 python3 -B -m unittest discover -s tests -p test_configuration_register.py
 ```

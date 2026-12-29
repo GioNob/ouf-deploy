@@ -109,8 +109,9 @@ def audit(root, rows, plan, *, proofs=None):
         if row["sha256"] in members.get(row["size"], ()):
             members = None
         layers = proofs.layers if module in ("installation", "images") and "imageId" in row else ((), ())
+        git_blobs = None if name.startswith(("installation/", "data/")) else proofs.git_blobs
         for trail, rule in safety.findings(root / location(row), name, layers,
-                                           proven_members=bool(source), members=members):
+                                           proven_members=bool(source), members=members, git_blobs=git_blobs):
             report(module, name, trail, rule)
     if problems:
         raise Invalid("Contenuto non distribuibile\n" + "\n".join(problems))
