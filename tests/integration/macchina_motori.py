@@ -71,7 +71,7 @@ class Engine:
         s = self.s
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
                               s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
-                              "si" if s["reboots"] else "no", s["id"] if s.get("synthetic") else "-",
+                              "si" if s["reboots"] or s.get("event") == "aggiorna" else "no", s["id"] if s.get("synthetic") else "-",
                               s.get("mediaPin", "-"), str(int(time.time()))])
         # The minimal guest holds only invented data, its messages explain a stop.
         errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica") else sp.DEVNULL

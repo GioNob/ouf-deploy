@@ -192,12 +192,21 @@ def check_live_networks(old, doc):
         require(digest(actual) == digest(expected), "ENDPOINT_DELTA")
 
 
+def frame_mounts(doc):
+    # Docker can enumerate bind mounts in a different order on every inspect.
+    # Preserve the historical digest format for releases outside ModuleInstall.
+    if "ouf.install.plan" in (doc["Config"].get("Labels") or {}):
+        return sorted(doc["Mounts"], key=lambda m: m["Destination"])
+    return doc["Mounts"]
+
+
 def snapshot(old, *, recorded=False):
     nets = deepcopy(old["NetworkSettings"])
     nets.pop("MacAddress", None)
     for ep in nets["Networks"].values():
         ep.pop("MacAddress", None)
-    return bind_frame(old, recorded, [old["Name"], old["Image"], configuration(old), old["HostConfig"], old["Mounts"],
+    mounts = frame_mounts(old)
+    return bind_frame(old, recorded, [old["Name"], old["Image"], configuration(old), old["HostConfig"], mounts,
                    old["Path"], old["Args"], nets, epoch(old)])
 
 

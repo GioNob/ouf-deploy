@@ -704,6 +704,28 @@ def validate(p):
         validate_generation(p)
 
 
+def ordinary_release(policy, module):
+    """Same database, launch and probes as the sealed D-213 installation."""
+    installed = policy["modules"][module]
+    spec = policy.get("moduleReleases", {}).get(module)
+    if spec is None:
+        return installed
+    require("d213Gateway" in policy and module in ("udp", "ingestion", "onboarding")
+            and installed["schema"] == "ouf.module-install.v1" and "generation" in installed
+            and set(spec) == {"retainedName", "failedName", "ci", "receiptSigning", "rollbackCompatible"}
+            and spec["rollbackCompatible"] is True and "flyway" in installed["migration"]
+            and all(spec["ci"][key] == installed["ci"][key] for key in
+                    ("repository", "workflow", "manifestSchema", "artifactPrefix")),
+            "MODULE_PROFILE_DRIFT")
+    profile = {k: v for k, v in installed.items() if k not in ("generation", "install")}
+    profile.update({k: v for k, v in spec.items() if k != "rollbackCompatible"},
+                   schema="ouf.module-release.v1", oldImage=installed["ci"]["imageId"],
+                   migration=dict(installed["migration"], rollbackCompatible=True),
+                   sameSchema=True)
+    validate(profile)
+    return profile
+
+
 def valid_source_version(p, value):
     return type(value) is int and (value > 0 or value == 0 and "generation" in p and "install" in p)
 

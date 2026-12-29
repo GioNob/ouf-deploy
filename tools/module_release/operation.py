@@ -90,6 +90,8 @@ def observe(p, rt, previous_release=None):
     }
     if previous:
         body["predecessorPlanSha256"] = previous["planSha256"]
+    if p.get("sameSchema"):
+        body["custody"] = {key: p[key] for key in ("retainedName", "failedName")}
     if "candidate" in p:
         removed = p["candidate"].get("removeArgs", [])
         body["candidateReview"] = {**({"commandMac": "hmac-sha256"} if public_output.run_fields() else {}),
@@ -513,6 +515,8 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
                  "generation": generation, "predecessorFrame": body["oldFrameSha256"], "migration": p["migration"]}
         if "flyway" in p["migration"] and "generation" not in p:
             proof = flyway.checkpoint(rt, checked())
+            if p.get("sameSchema"):
+                require(proof["pending"] == [] and proof["before"] == proof["after"], "FLYWAY_BASELINE_CHANGED")
             require(all(proof[k] == v for k, v in body["flywayBaseline"].items()), "FLYWAY_BASELINE_CHANGED")
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
             stage["flywayReview"] = proof

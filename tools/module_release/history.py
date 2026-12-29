@@ -360,6 +360,50 @@ def read_tip(state, module, h, pointer=None):
         return suffix
 
 
+def automatic_return(h, state, source, base):
+    """A failed same-schema migration has no separate rollback dispatch."""
+    plan, result = h.plans[source], h.results[source]
+    if ("custody" not in plan or result.get("rollback") != "ROLLED_BACK"
+            or base != h.active or h.head == source):
+        return False
+    root = h.journal / source
+    read = h.read
+    require(len(h.applies.get(source, ())) == 1, "MODULE_APPROVAL_DRIFT")
+    run, = h.applies[source]
+    stage = read(root / "stage.json")
+    candidate = result["successorCid"]
+    epoch = read(root / "restore-generation.json")["epoch"]
+    proof = read(root / "flyway-plan.json")
+    proposal = read(run / "plan")
+    require(proposal["status"] == "PLANNED" and proposal["plan"] == plan and proposal["planSha256"] == source
+            and result == read(run / "migrate.result") and stage == read(run / "apply.result")
+            and stage["status"] == "GATED" and stage["planSha256"] == source
+            and stage["migrationSha256"] == result["migrationSha256"]
+            and stage["successorCid"] == candidate != base and HEX.fullmatch(candidate)
+            and result["restoredCid"] == result["predecessorCid"] == base
+            and result["predecessorReadiness"] == "UP" and result["predecessorReadyHttp"] == 200
+            and read(root / "rollback-intent.json") == {"cid": base}
+            and read(root / "created.json") == {"cid": candidate}
+            and read(root / "restore-start.json")["cid"] == base
+            and len(epoch) == 4 and epoch[0] == base
+            and read(root / "restore-signal.json") == read(root / "restore-dispatch.json") == dict(cid=base, epoch=epoch)
+            and read(root / "park-epoch.json")["cid"] == candidate
+            and read(root / "migration-review-consumed.json") == {"digest": stage["migrationSha256"]}
+            and proof == read(root / "migration-plan.json")["flywayReview"]
+            and proof["pending"] == [] and proof["before"] == proof["after"]
+            and read(run / "approvals") == ["apply", "migrate"], "MODULE_RETURN_DRIFT")
+    for phase, pin in (("apply", source), ("migrate", stage["migrationSha256"])):
+        claim = read(run / (phase + ".review"))
+        req = claim["request"]
+        require(req["operation"] == RELEASE and req["module"] == plan["module"]
+                and HEX.fullmatch(pin) and req["phase"] == phase and req["digest"] == pin
+                and req["run"] == run.name and HEX.fullmatch(claim["review"])
+                and read(state / ("module-" + phase + "-" + pin)) == claim, "MODULE_APPROVAL_DRIFT")
+    require(req == dict(read(run / "apply.review")["request"], phase="migrate",
+                        digest=stage["migrationSha256"]), "MODULE_APPROVAL_DRIFT")
+    return True
+
+
 def classify(state, journal, module, read, *, cid=None, verify_ready=None, pending=None, pointer=None):
     h = History(journal, read)
     lock = journal / (module + ".lock")
@@ -575,6 +619,8 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None, pendi
                 and candidate not in ancestors and not exists(journal / source / "return-intent.json")):
             h.states[source] = SUPERSEDED
             h.closed_by[source] = ancestors[base]
+        elif automatic_return(h, state, source, base):
+            h.states[source] = RETURN
         else:
             h.block("receipt.json", source)
     # An install has no predecessor CID. Its approved plan instead commits to

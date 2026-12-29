@@ -225,7 +225,7 @@ def certificate_status(status, output):
             and items["policy"]["state"] == "ACTIVE")
 
 
-def inventory(small, restart, root=None):
+def inventory(small, restart, root=None, *, ids_after=None):
     if small:
         unit = "banco.service"
         levels = [["banco-db"], ["banco-web"]]
@@ -241,7 +241,7 @@ def inventory(small, restart, root=None):
         certs = sp.run(["ouf-certificati", "stato"], capture_output=True, timeout=90)
         certificate_status(certs.returncode, certs.stdout)
         profile = read(PROFILE)
-        ids = profile["generation"]["active"]
+        ids = profile["generation"]["active"] if ids_after is None else ids_after
         levels = expected_levels(root, profile)
     require(run("systemctl", "is-enabled", unit) == "enabled")
     if restart:
@@ -284,7 +284,11 @@ class ProbeFailure(Exception):
     pass
 
 
-def site_checks(root):
+def release_register(code):
+    return json.loads(run(sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"))
+
+
+def site_checks(root, targets=None):
     # Report the failing probe by its stable number, never its raw exception.
     point = 22
     try:
@@ -293,7 +297,8 @@ def site_checks(root):
         with redirect_stdout(sys.stderr):
             for module in lab.MODULES:
                 point = 24 + ("onboarding", "semantic", "udp", "ingestion", "mcp").index(module)
-                lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module)
+                lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module,
+                           expected_image=(targets or {}).get(module, {}).get("image"))
             point = 29
             lab.site_access.live(site, root, internet=False)
             from tools.cert_autorenew import runtime
@@ -355,8 +360,7 @@ def site_checks(root):
             audit.iam(plan, user.iam_state(plan), report)
             require(report.result()["codice"] == 0)
             point = 35
-            releases = json.loads(run(sys.executable, "-I", "-B", Path(site["access"]["codeRoot"])/"scripts/ouf-rilasci",
-                                      "--json"))
+            releases = release_register(Path(site["access"]["codeRoot"]))
             require(not releases["errori"] and {r["modulo"] for r in releases["moduli"]} == set(batch["modules"])
                     and all(r["inUso"] and not r["daGuardare"] for r in releases["moduli"]))
             point = 36
@@ -373,7 +377,13 @@ def site_checks(root):
         raise ProbeFailure(point) from None
 
 
-def check(small, restart, root, nonce):
+def release_code(root):
+    code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
+    sys.path[:0] = [str(code), str(code/"tests/integration")]
+    return code
+
+
+def check(small, restart, root, nonce, updating=False):
     # Codici chiusi per la diagnosi. Non esportare stdout dei servizi.
     try:
         require(run("systemctl", "is-system-running") == "running")
@@ -381,14 +391,20 @@ def check(small, restart, root, nonce):
     except Exception:
         return 20
     try:
-        digest = inventory(small, restart, root)
+        ids = targets = None
+        if updating:
+            require(not small and restart and re.fullmatch("[a-f0-9]{32}", nonce))
+            code = release_code(root)
+            import aggiornamenti_macchina as releases
+            ids, targets = releases.verify(read(PROFILE), nonce, BOOT.read_text().strip(), release_register(code))
+        digest = inventory(small, restart, root, ids_after=ids)
     except Exception:
         return 21
     try:
         if small:
             web()
         else:
-            site_checks(root)
+            site_checks(root, targets)
     except ProbeFailure as failure:
         return failure.args[0]
     except Exception:
@@ -501,6 +517,25 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
         return install(small, phase, action == "prepara", identity, pin, stamp)
     elif action == "scrivi":
         writes(small, nonce)
+    elif action in ("aggiorna", "ritorno", "copia"):
+        require(not small and identity != "-" and re.fullmatch("[a-f0-9]{32}", nonce))
+        os.umask(0o077)
+        mount()
+        lab_session(identity, pin, stamp)
+        root = Path(path)
+        require(str(root) == read(MEDIA/"macchina.json")["paths"]["root"])
+        code = release_code(root)
+        import aggiornamenti_macchina as releases
+        if action == "aggiorna":
+            releases.update(root, code, nonce, lambda: writes(False, nonce))
+        else:
+            require(read(releases.WITNESS)["nonce"] == nonce)
+            with redirect_stdout(sys.stderr):
+                if action == "ritorno":
+                    releases.rollback(code)
+                else:
+                    releases.backup(root)
+            print("OK")
     elif action == "diagnosi":
         diagnose(Path(path))
     elif action == "collaudo":
@@ -522,7 +557,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     elif action == "verifica":
         if not small:
             mount()
-        return check(small, restart == "si", Path(path), nonce)
+        return check(small, restart == "si", Path(path), nonce, phase == "aggiornata")
     else:
         return 2
     return 0

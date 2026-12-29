@@ -250,18 +250,34 @@ def install_gate(identity, state, profile, name, live, docker, context):
     require(profile["journal"] == str(journal) and profile["container"] == name
             and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
     plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context)
-    require(plan["operation"] == "module-install", "INSTALL_POINTER_DRIFT")
     stamp = terminal.parent.name
-    run = state / read(state / ("module-" + module + ".installed"))["run"]
+    installed = read(state / ("module-" + module + ".installed"))
+    run = state / installed["run"]
     receipt = read(terminal)
     cid = live["Id"]
-    require(receipt["imageId"] == live["Image"], "INSTALL_RECEIPT_DRIFT")
+    if plan["operation"] == history.RELEASE:
+        policy = read(state.parent / "profile.json")
+        require("generation" in docker.cfg and module in policy.get("moduleReleases", {})
+                and terminal.name == "receipt.json" and "custody" in plan
+                and receipt["successorCid"] == cid and live["Image"] == plan["ci"]["imageId"]
+                and read(terminal.parent / "created.json") == {"cid": cid}
+                and docker.release_label(cid) == stamp, "MODULE_CREATE_DRIFT")
+        check_publication(publication_profile(policy, module), plan, terminal, state, module, cid, context)
+        # The descendant inherits the original sealed mounts, networks and command.
+        original = installed["planSha256"]
+        require(HEX.fullmatch(original), "INSTALL_POINTER_DRIFT")
+        plan = read(journal / original / "plan.json")
+        require(digest(plan) == original and plan["operation"] == history.INSTALL, "INSTALL_POINTER_DRIFT")
+    else:
+        require(plan["operation"] == history.INSTALL and installed["planSha256"] == stamp,
+                "INSTALL_POINTER_DRIFT")
+        require(receipt["imageId"] == live["Image"], "INSTALL_RECEIPT_DRIFT")
     if module == "mcp" and "generation" in docker.cfg:
         require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
                 frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
     # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
     found, label, mounts, networks = docker.install_frame(cid)
-    require(found == cid and label == stamp, "INSTALL_OWNER_CHANGED")
+    require(found == cid and label == installed["planSha256"], "INSTALL_OWNER_CHANGED")
     binds = profile["install"].get("binds", [])
     require(len(mounts) == len(binds) and
             {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
@@ -278,9 +294,12 @@ def install_gate(identity, state, profile, name, live, docker, context):
     for key, endpoint in networks.items():
         wanted = profile["networks"][key]
         aliases = set(wanted["aliases"])
+        observed = set(endpoint.get("Aliases") or [])
+        if stamp != installed["planSha256"]:
+            observed.discard(read(journal / installed["planSha256"] / "created.json")["cid"][:12])
         require((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == wanted["ipv4"]
                 and endpoint.get("IPAddress", "") in ("", wanted["ipv4"])
-                and set(endpoint.get("Aliases") or []) in (aliases, aliases | {cid[:12]})
+                and observed in (aliases, aliases | {cid[:12]})
                 and endpoint.get("NetworkID") in ("", plan["preconditions"]["networks"][key]["NetworkID"]),
                 "INSTALL_NETWORK_DRIFT")
     context.update(planSha256=stamp, terminal="receipt.json")
@@ -340,6 +359,77 @@ def semantic_idle(state):
             raise OpenTransaction(marker)
 
 
+def publication_profile(policy, module):
+    profile = policy["modules"][module]
+    spec = policy.get("moduleReleases", {}).get(module)
+    return dict(profile, receiptSigning=spec["receiptSigning"]) if spec else profile
+
+
+def current_generation(cfg):
+    """Under A2 locks, derive the active and parked CIDs from the sealed install.
+
+    Never change profile.json or learn identities from Docker names. Every
+    replacement must descend from the installation and have a signed READY.
+    """
+    from copy import deepcopy
+    result = deepcopy(cfg)
+    generation = result["generation"]
+    active, parked = generation["active"], generation["retained"]
+    policies = {}
+    try:
+        for level in result["levels"]:
+            for item in level["containers"]:
+                identity = item.get("gate", {}).get("identity", {})
+                if identity.get("source") != "module-install":
+                    continue
+                root = Path(identity["executorRoot"])
+                module, name = identity["module"], item["containerName"]
+                if root not in policies:
+                    policies[root] = read(root / "profile.json")
+                policy = policies[root]
+                if module not in policy.get("moduleReleases", {}):
+                    continue
+                profile = publication_profile(policy, module)
+                state, journal = root / "state", Path(identity["journalRoot"])
+                require(profile["journal"] == str(journal) and profile["container"] == name,
+                        "MODULE_PROFILE_DRIFT")
+                h = history.classify(state, journal, module, read)
+                if h.problems:
+                    raise OpenTransaction(*h.problems[0])
+                tip = read(state / ("module-" + module + ".installed"))
+                source = tip["planSha256"]
+                require(HEX.fullmatch(source) and not h.warnings and h.head and h.active,
+                        "MODULE_RELEASE_HISTORY_UNPROVEN")
+                history.install_head(state, module, journal / source, tip, h.plans[source], h.results[source], read)
+                require(h.results[source]["cid"] == active[name]
+                        and h.results[source]["imageId"] == profile["ci"]["imageId"], "INSTALL_POINTER_DRIFT")
+                for stamp, status in h.states.items():
+                    plan = h.plans[stamp]
+                    if plan["operation"] != history.RELEASE or status == history.CLEAN:
+                        continue
+                    receipt = h.results[stamp]
+                    require(plan["oldCid"] != active[name] or plan["oldImage"] == profile["ci"]["imageId"],
+                            "INSTALL_POINTER_DRIFT")
+                    if status == history.SUCCESS:
+                        check_publication(profile, plan, journal / stamp / "receipt.json",
+                                          state, module, receipt["successorCid"], {})
+                        label, cid = plan["custody"]["retainedName"], plan["oldCid"]
+                    else:
+                        require(status in (history.RETURN, history.SUPERSEDED)
+                                and receipt.get("rollback") == "ROLLED_BACK", "MODULE_RETURN_DRIFT")
+                        label, cid = plan["custody"]["failedName"], receipt["successorCid"]
+                    require(label not in active and label not in parked and HEX.fullmatch(cid),
+                            "GENERATION_IDENTITY")
+                    parked[label] = cid
+                active[name] = h.active
+        ids = [*active.values(), *parked.values()]
+        require(len(ids) == len(set(ids)), "GENERATION_IDENTITY")
+        result["governedElsewhere"] = sorted(set(cfg["governedElsewhere"]) | parked.keys())
+        return result
+    except (history.Held, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError):
+        raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
+
+
 def check_publication(profile, plan, terminal, state, module, cid, context):
     if plan["operation"] == "module-install":
         if module == "mcp" and "generation" in profile:
@@ -368,7 +458,7 @@ def check_release(module, name, cid, context):
         else:
             check_semantic_attempts(state)
         return
-    profile = policy["modules"][module]
+    profile = publication_profile(policy, module)
     require(profile["container"] == name, "MODULE_PROFILE_DRIFT")
     journal = Path(profile["journal"])
     require(journal.is_absolute(), "MODULE_PROFILE_DRIFT")
