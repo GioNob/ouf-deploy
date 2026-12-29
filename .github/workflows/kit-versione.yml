@@ -29,7 +29,9 @@ jobs:
           sudo install -d -m 700 /lab
           sudo apt-get update -qq
           sudo apt-get install -y openjdk-21-jdk-headless python3-yaml python3-requests python3-jsonschema
-          sudo update-alternatives --set java /usr/lib/jvm/java-21-openjdk-amd64/bin/java
+          for tool in java javac; do
+            sudo update-alternatives --set "$tool" "/usr/lib/jvm/java-21-openjdk-amd64/bin/$tool"
+          done
           df -h /
       - name: Raccogli pubblicazioni D-213, SeaweedFS e snapshot
         env:

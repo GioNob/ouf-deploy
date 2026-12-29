@@ -55,10 +55,12 @@ def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
 def maven(text):
     """Only an unreachable repository is a wait. A red build of public sources says why and stops here."""
     rows = [line.strip()[:300] for line in text.splitlines() if "ERROR" in line or "FAILURE" in line]
-    # Only public sources are built here: the reason of the build is not a secret and is the only clue.
-    for line in rows[:15]:
-        print(line, flush=True)
     if not re.search(r"Could not (?:transfer|resolve|find)|Connection|timed out|Unknown host", "\n".join(rows)):
+        # The output stays private: a code tells which known cause stopped the build.
+        for sign, code in (("release version", "MAVEN_JDK_VERSION"), ("COMPILATION ERROR", "MAVEN_COMPILATION_FAILED"),
+                           ("There are test failures", "MAVEN_TESTS_FAILED")):
+            if sign in "\n".join(rows):
+                raise ValueError(code)
         raise ValueError("MAVEN_BUILD_FAILED")
     raise TimeoutError("MAVEN_DEPENDENCY_UNAVAILABLE")
 
@@ -432,7 +434,7 @@ def hosted_bundle(cfg):
 def java_env():
     # sudo may restore another JAVA_HOME from /etc/environment: Maven must use the javac on PATH.
     javac = shutil.which("javac")
-    require(javac, "Installare il JDK 21")
+    require(javac and re.match(r"javac 21(?:\.|$)", run(javac, "-version")), "Installare il JDK 21 e sceglierlo come javac")
     return dict(os.environ, JAVA_HOME=str(Path(javac).resolve().parents[1]))
 
 

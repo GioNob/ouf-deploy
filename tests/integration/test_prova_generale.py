@@ -114,6 +114,10 @@ class PostgresProof(unittest.TestCase):
             with contextlib.redirect_stdout(out), self.assertRaises(expected) as caught:
                 lab.artifacts.maven("ERROR PRIVATE "+detail)
             self.assertNotIn("PRIVATE", out.getvalue()+str(caught.exception))
+        for detail, code in (("error: release version 21 not supported", "MAVEN_JDK_VERSION"),
+                             ("There are test failures.", "MAVEN_TESTS_FAILED")):
+            with self.assertRaisesRegex(ValueError, "^"+code+"$"):
+                lab.artifacts.maven("[ERROR] PRIVATE "+detail)
 
     def test_mcp_transaction_locates_script_even_before_ledger_insert(self):
         scripts = ["SELECT 1;\n", "SELECT\n PRIVATE;\n"]
