@@ -8,7 +8,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, public_routes
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, TABLE_SELECTORS, public_routes
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -142,10 +142,11 @@ def chatbot_routes(projection, values, state, uninstalled=()):
              and body.get("host") == values.get(route.host)
              and body.get("methods") == route.methods.split()
              and ("uri" in body) != ("uris" in body)
-             and (body.get("uris", [body.get("uri")]) == list(route.paths)
-                  or item["id"] == "trusted-human-onboarding-review"
-                  and body.get("uris") == [*route.paths, "/trusted-human/table-review/*"])
+             and body.get("uris", [body.get("uri")]) == list(route.paths)
              and type(body.get("status", 1)) is int and body.get("status", 1) in (0, 1), code)
+        if item["id"] in TABLE_SELECTORS:
+            need(body.get("labels", {}).get("ouf-exposure") == "internal"
+                 and body.get("vars") == [["uri", "~~", TABLE_SELECTORS[item["id"]]]], code)
         if route.service:
             upstream = body.get("upstream")
             need(isinstance(upstream, dict), code)

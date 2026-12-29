@@ -1,7 +1,7 @@
 """Collaudo HUMAN in memoria, compresa la risposta persa dopo il salvataggio."""
 import copy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tools.collaudo import checks
 from tools.collaudo.report import Drift, Report, BAD
@@ -30,6 +30,35 @@ class Certificates:
 
 
 class Human(unittest.TestCase):
+    def test_table_page_requires_session_assets_and_mcp_response(self):
+        from tools.collaudo import pages
+        from tools.site_profile import human
+        url = "https://site.test/trusted-human/table-review/"
+        for code, result in (("TABLE_REVIEW_NOT_FOUND", 0), ("NOT_FOUND", 2)):
+            session = Mock(plan=dict(roles=dict(titolare="owner")), users={"owner":"owner"},
+                           refs=[], report=Report("prova"))
+            person = session.people
+            person.public = "https://site.test"
+            person.login.return_value = person.public+"/callback"
+
+            def send(path, **kwargs):
+                if path == url and not person.login.called:
+                    return Mock(status_code=401)
+                if path.startswith(url+"api/"):
+                    response = Mock(status_code=404)
+                    response.json.return_value = dict(code=code)
+                    return response
+                return Mock(status_code=200, content=b"page")
+
+            person.send.side_effect = send
+            with patch.object(human, "PAGES", {"table-review":human.PAGES["table-review"]}), \
+                    patch.object(pages, "session_rights", return_value=True), \
+                    patch.object(pages, "review_denials"), patch.object(pages, "review_routes"):
+                pages.probe(session)
+            self.assertEqual(session.report.result()["codice"], result, session.report.rows)
+            self.assertEqual([c.args[0] for c in person.send.call_args_list][2:5],
+                             [url, url+"review.js", url+"review.css"])
+
     def test_denials_for_review_and_recovery(self):
         from tools.collaudo import pages, prove_access
         from tools.site_profile import human
@@ -41,6 +70,7 @@ class Human(unittest.TestCase):
         person.public = "https://site.test"
         person.login.return_value = person.public+"/callback"
         pages.review_denials(session)
+        self.assertLessEqual(set(human.TABLE_ROUTES.values()), {c.args[0][-1] for c in person.authorize.call_args_list})
         for call in person.authorize.call_args_list:
             self.assertTrue(call.kwargs["reject"])
         self.assertIn("ouf.semantic.propose", {c.args[0][-1] for c in person.authorize.call_args_list})
@@ -65,7 +95,7 @@ class Human(unittest.TestCase):
                     pages.review_routes(session)
             else:
                 pages.review_routes(session)
-                self.assertEqual(len(set(posted)), 7)
+                self.assertEqual(len(set(posted)), 11)
         session.plan["scopes"]["human"].append("ouf.semantic.proposal.read")
         with self.assertRaises(Drift):
             pages.review_denials(session)

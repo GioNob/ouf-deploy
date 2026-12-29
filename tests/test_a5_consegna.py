@@ -69,7 +69,6 @@ def publisher(folder, site):
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
         if name == "trusted-human-onboarding-review":
-            body["uris"] = [body.pop("uri"), "/trusted-human/table-review/*"]
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
             body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]
@@ -83,7 +82,9 @@ def publisher(folder, site):
             body["plugins"]["serverless-post-function"] = dict(functions=["HUMAN"])
         if name in surfaces.NEW_SCOPES:
             body["labels"]["ouf-exposure"] = "internal"
-            if name in human.PROPOSAL_ROUTES:
+            if name in human.TABLE_ROUTES:
+                body["vars"] = [["uri", "~~", surfaces.TABLE_SELECTORS[name]]]
+            if name in human.PROPOSAL_ROUTES or name in human.TABLE_ROUTES:
                 body["labels"]["ouf-ths-client-id"] = ref("iam.thsClientId")
             body["plugins"]["openid-connect"] = dict(bearer_only=True, ssl_verify=True,
                                                       required_scopes=[surfaces.NEW_SCOPES[name]])

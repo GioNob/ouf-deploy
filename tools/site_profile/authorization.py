@@ -121,6 +121,8 @@ def role_specs(roles):
     from . import first_features
     caps = [c for c in caps.split() if first_features.enabled("tableReview")
             or not c.startswith("ouf.source.analysis.table-review.")]
+    if first_features.enabled("tableReview"):
+        action += ", legge, corregge, invia e conferma la mappatura delle proprie tabelle"
     result["titolare"] = (title, action+" e decide le proposte semantiche",
                            "Può approvare, rifiutare, chiedere modifiche e ottenere il link per le proprie lavorazioni.",
                            " ".join([*caps, human.REJECT, human.RUN_LINK]))
@@ -272,6 +274,8 @@ def prepare(site, onboarding, mcp, gateway):
         desc = entries[cap]["descriptor"]
         service = cap in services
         require(desc["allowedActors"] == ["SERVICE" if service else "HUMAN"], "Attore " + cap)
+        if cap in human.TABLE_ROUTES.values():
+            require(desc["requiredScope"] == cap, "Scope di revisione tabella discordante "+cap)
         if service:
             require(desc["operation"] == ("READ" if cap.endswith(".read") else "COMMAND")
                     and desc["requiredScope"] == ("ouf.internal.object-storage.read" if cap == FILE else cap),

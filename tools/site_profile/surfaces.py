@@ -1,7 +1,7 @@
 """Cross the public selectors, MVC mappings, feature flags and proposed HUMAN roles."""
 import re
 
-from tools.privileged_executor.gateway_policy import ROUTES
+from tools.privileged_executor.gateway_policy import ROUTES, TABLE_SELECTORS
 from tools.row_model_profiles import require
 from . import access, csv_config, first_features, human as h
 from .generate import _write
@@ -61,6 +61,7 @@ ACTIONS = {
 }
 NEW_SCOPES = {
     **h.PROPOSAL_ROUTES,
+    **h.TABLE_ROUTES,
     h.QUARANTINE+"list": "ingestion.quarantine.read",
     h.JOB+"list": h.MATERIALIZE,
     **{"semantic-discovery-operations-"+op: h.DISCOVERY+op for op in ("read", "resume")},
@@ -94,13 +95,20 @@ SCOPES = {
 def check_review_routes(routes, client):
     require(bool(client), "Client THS assente")
     for rid, scope in NEW_SCOPES.items():
-        body = routes[rid]
+        body = routes.get(rid, {})
         labels, plugins = body.get("labels", {}), body.get("plugins", {})
+        if rid in h.TABLE_ROUTES:
+            spec = ROUTES[rid]
+            require(body.get("uri") == spec.paths[0] and "uris" not in body
+                    and not {"host", "hosts"}.intersection(body) and body.get("methods") == [spec.methods]
+                    and body.get("vars") == [["uri", "~~", TABLE_SELECTORS[rid]]]
+                    and body.get("status", 1) == 1, "Selettore discordante "+rid)
         oidc = plugins.get("openid-connect", {})
         require(labels.get("ouf-exposure") == "internal" and oidc.get("required_scopes") == [scope]
                 and oidc.get("bearer_only") is True and oidc.get("ssl_verify") is True
                 and plugins.get("serverless-post-function", {}).get("functions")
-                and (rid not in h.PROPOSAL_ROUTES or labels.get("ouf-ths-client-id") == client),
+                and (rid not in h.PROPOSAL_ROUTES and rid not in h.TABLE_ROUTES
+                     or labels.get("ouf-ths-client-id") == client),
                 "Protezione HUMAN o client THS discordante "+rid)
 
 
@@ -206,7 +214,7 @@ def check(site, staging, plan, routes, handlers, service, result):
                 require(props[role].get(key) == expected.get(key, "true"), "servizio spento "+key)
             for rid in (*page.routes, *page.owners, "authorization-ths-login"):
                 body, spec = routes[rid], ROUTES[rid]
-                paths = first_features.review_paths() if rid == h.REVIEW else list(spec.paths)
+                paths = list(spec.paths)
                 target = access.SERVICES[spec.service]
                 service(target)
                 upstream = body["upstream"]
@@ -214,7 +222,9 @@ def check(site, staging, plan, routes, handlers, service, result):
                 module = site["modules"][target]
                 require(body.get("status", 1) == 1 and body["methods"] == spec.methods.split()
                         and body.get("uris", [body.get("uri")]) == paths
-                        and body.get("host") == values.get(spec.host) and upstream.get("scheme") == "https"
+                        and body.get("host") == values.get(spec.host)
+                        and (upstream.get("scheme") == "https"
+                             or rid in h.TABLE_ROUTES and upstream.get("scheme") == "http")
                         and node["host"] == module["container"] and node["port"] == module["port"], "rotta "+rid)
                 if rid not in page.owners:
                     require(body["labels"]["ouf-exposure"] == "public", "pagina non pubblica "+rid)
@@ -229,6 +239,10 @@ def check(site, staging, plan, routes, handlers, service, result):
                               "decision": "x/decision", "publish": "x/publish"}.get(rid.split("-")[-1], "x")
                     if rid.endswith("operations-resume"):
                         suffix = "x:resume"
+                    if rid in h.TABLE_ROUTES:
+                        suffix = "00000000-0000-4000-8000-000000000001"
+                        if spec.methods == "POST":
+                            suffix += "/"+rid.rsplit("-", 1)[1]
                     if rid.startswith("trusted-human-managed-file-") and path.endswith("*"):
                         suffix = "x/profile-jobs/y/recovery"+("/resume" if spec.methods == "POST" else "")
                     if rid.startswith("trusted-human-onboarding-approvals"):

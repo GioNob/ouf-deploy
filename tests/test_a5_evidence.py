@@ -118,9 +118,9 @@ class Readers(unittest.TestCase):
         props = csv_config.properties(self.site, self.ctx, "onboarding")
         for key, value in self.site["access"]["csvTerms"].items():
             self.assertEqual(props["ouf.onboarding.csv-terms."+key], value)
-        for key in ("mcp-url", "semantic-context-url", "semantic-challenge-url"):
-            self.assertTrue(props["ouf.workflow.table-review."+key].startswith(self.ctx["urls"]["services"]+"/"))
-        self.assertTrue(props["ouf.workflow.table-review.mcp-url"].endswith("/api/internal/v1/mcp/table-review"))
+        prefix = "ouf.workflow.table-review."
+        self.assertEqual({k:v for k,v in props.items() if k.startswith(prefix)},
+                         {prefix+"mcp-url": self.ctx["urls"]["services"]+"/api/internal/v1/mcp/table-review"})
         reader = evidence.properties(self.site, self.ctx, "ingestion-acquisition-reader")
         self.assertEqual(reader["ouf.ingestion.acquisition-reader"], "true")
         rights = {*human.PROPOSALS.values(), "ouf.semantic.search", "ouf.semantic.reject", "ouf.semantic.approve",

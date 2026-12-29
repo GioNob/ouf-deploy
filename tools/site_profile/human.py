@@ -32,6 +32,8 @@ MATERIALIZE = "udp.materialization.retry"
 PROPOSALS = {"create": "ouf.semantic.propose", "validate": "ouf.semantic.review.prepare",
              "review": "ouf.semantic.approval.request", "read": "ouf.semantic.proposal.read"}
 PROPOSAL_ROUTES = {"semantic-human-proposal-"+op: cap for op, cap in PROPOSALS.items()}
+TABLE_ROUTES = {"ths-table-review-"+op: "ouf.source.analysis.table-review."+op
+                for op in ("read", "patch", "submit", "confirm")}
 WORKFLOW = "onboarding:ouf.workflow.ths.gateway-base-url"
 PICKER = "trusted-human-managed-file-picker"
 REVIEW = "trusted-human-onboarding-review"
@@ -95,10 +97,9 @@ if first_features.enabled("certificates"):
         flags=("onboarding:ouf.onboarding.certificate-settings.enabled",))
 if first_features.enabled("tableReview"):
     PAGES["table-review"] = Page("titolare", "Revisione di una tabella della propria pratica",
-        ("ouf.source.analysis.table-review.read",),
-        tuple("ouf.source.analysis.table-review."+op for op in ("patch", "submit", "confirm")),
-        (REVIEW,), flags=(WORKFLOW, *("onboarding:ouf.workflow.table-review."+key
-                    for key in ("mcp-url", "semantic-context-url", "semantic-challenge-url"))))
+        (TABLE_ROUTES["ths-table-review-read"],),
+        tuple(cap for rid, cap in TABLE_ROUTES.items() if rid != "ths-table-review-read"),
+        (REVIEW,), tuple(TABLE_ROUTES), (WORKFLOW, "onboarding:ouf.workflow.table-review.mcp-url"))
 
 INTERNAL = {
     "quarantena": Page("operatore", "Voce in quarantena dell’ente, nuovo tentativo sulla versione letta",
@@ -120,7 +121,7 @@ MATRIX = PAGES | INTERNAL
 OPERATOR = sorted({cap for row in MATRIX.values() if row.role == "operatore" for cap in row.read+row.decide})
 THS_ONLY = {*OPERATOR, *PROPOSALS.values(), RELEASE, REJECT, WRITE, ADMIN, MANAGE, RUN_LINK, SEM_LINK,
             "ouf.managed-source.file.expiry.manage", "ouf.analysis.mandate.revoke",
-            *("ouf.source.analysis.table-review."+op for op in ("read", "patch", "submit", "confirm")),
+            *TABLE_ROUTES.values(),
             "ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review",
             "codelist.doubt.read", "codelist.doubt.decide"}
 # ingestion.run.read is also one of the three preconditions for acquisition evidence.
@@ -157,6 +158,8 @@ def rights(name, plan, active=None):
     def check(cap, key, client):
         ref = plan["roles"][key]
         d = descriptors.get(cap, {})
+        if cap in TABLE_ROUTES.values():
+            require(d.get("requiredScope") == cap, name+" — scope discordante "+cap)
         require(d.get("allowedActors") == ["HUMAN"] and d.get("requiredScope") in plan["scopes"][client],
                 name+" — manca il diritto o lo scope "+cap)
         if cap == ADMIN:

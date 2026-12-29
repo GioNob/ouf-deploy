@@ -46,6 +46,11 @@ def bundle(site, folder, checkout):
             "codelist_doubts=True,include_row_model=True,include_row_model_v2=True)))",
             json.dumps(dict(publicApiBaseUrl=urls["public"], issuerUrl=urls["issuer"]))], cwd=checkout)
         resources = load(out/"bundle.json")["resources"]
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]: r["body"] for r in resources if r["kind"] == "routes"}
+        require(routes.keys() == surfaces.ROUTES.keys()
+                and routes[human.REVIEW].get("uris") == first_features.review_paths(), "Gateway route inventory")
+        surfaces.check_review_routes(routes, {"$installation": "iam.thsClientId"})
         scopes = access.published(resources, source=True)
         original = json.loads(from_gateway)
         metadata = json.loads(original[access.META])

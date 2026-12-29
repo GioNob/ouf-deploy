@@ -70,12 +70,7 @@ def term_settings(domain, overrides):
 
 
 def table_review_urls(services):
-    # The table owner requires a Gateway identity. Both reads need private Gateway
-    # bindings. Keep the bearer on that listener, never send it directly to the Go HTTP port.
-    base = services+"/api/trusted-human/v1/semantic-approval-challenges"
-    return {"mcp-url":services+"/api/internal/v1/mcp/table-review",
-            "semantic-context-url":services+"/api/internal/v1/mcp/table-review-context",
-            "semantic-challenge-url":base}
+    return {"mcp-url":services+"/api/internal/v1/mcp/table-review"}
 
 
 def properties(site, ctx, role):
