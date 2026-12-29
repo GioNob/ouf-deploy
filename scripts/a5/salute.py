@@ -125,14 +125,14 @@ def install(host):
     key = host.cfg.get("backupRecipient", "")
     if not key:
         spec = dict(disabled="chiave pubblica assente")
-    elif not host.local or host.c["iamKind"] != "keycloak-ouf":
-        spec = dict(disabled="la copia fisica richiede runner e Keycloak locali")
     else:
-        cfg = backup.automatic(host.c["generation"], key)
-        # Verifica il destinatario prima di programmare qualunque arresto.
-        subprocess.run(["/usr/bin/age", "-r", key], input=b"", check=True,
-                       capture_output=True, timeout=10)
-        backup.schedule(cfg)
+        # Con runner registrato programma destinazione.install_backup dopo prepara.
+        # Il monitor verifica i timer a ogni lettura, anche dopo la consegna.
+        if host.local:
+            cfg = backup.automatic(host.c["generation"], key)
+            subprocess.run(["/usr/bin/age", "-r", key], input=b"", check=True,
+                           capture_output=True, timeout=10)
+            backup.schedule(cfg)
         spec = dict(directory=str(backup.ROOT))
     configure(host.root, services.REPO, spec)
     files = ("ouf-salute.service", "ouf-salute.timer")

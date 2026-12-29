@@ -169,6 +169,15 @@ def restart_until_ready(locks):
             custody(RESUME)
             enabled = read_json(RESUME)
             recovery.COPY_PAUSE.unlink(missing_ok=True)
+            # Il registro salute è nell'archivio. Solo a tar chiuso può tornare
+            # a scrivere, anche se wake deve ancora riprovare per ore.
+            if "ouf-salute.timer" in enabled:
+                try:
+                    command("systemctl", "start", "ouf-salute.timer", wait=True, timeout=15)
+                except Exception:
+                    # Non subordinare la riaccensione al monitor. wake riprova
+                    # anche il timer insieme agli altri servizi.
+                    print("Timer salute in attesa di riavvio", file=sys.stderr)
             if recovery.stopping("/var/lib/ouf-platform/receipts"):
                 # Anche lo spegnimento esplicito ha bisogno del motore.
                 command("systemctl","start","containerd.service","docker.service", wait=True)

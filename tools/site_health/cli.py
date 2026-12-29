@@ -1,4 +1,4 @@
-"""Il comando senza argomenti legge solo l'ultimo campione completo."""
+"""Durante la copia a freddo il timer è sospeso e si legge il fermo in corso."""
 import argparse
 from copy import deepcopy
 from functools import partial
@@ -28,7 +28,12 @@ def template(root):
 
 def execute(mode):
     if mode == "leggi":
-        code, text = monitor.read(STATE, time.time())
+        now = time.time()
+        row = site.night(site.COPY_ROOT, now)
+        if row.maintenance:
+            print(monitor.render("OUF", vars(row)))
+            return row.level
+        code, text = monitor.read(STATE, now)
         print(text)
         return code
     cfg = site.load(CONFIG)
@@ -52,7 +57,8 @@ def execute(mode):
         for key, row in rows.items():
             print(monitor.render(key, dict(vars(row), since=row.since or time.time())))
         level = max(v.level for v in rows.values())
-        print("OUF", mode, "—", monitor.LABELS[level], "· prova senza salvataggio e senza invio.")
+        status = monitor.label(level, any(v.maintenance for v in rows.values()))
+        print("OUF", mode, "—", status, "· prova senza salvataggio e senza invio.")
         return level
     import fcntl
     os.umask(0o077)
