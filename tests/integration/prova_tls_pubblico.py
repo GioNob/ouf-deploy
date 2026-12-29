@@ -123,7 +123,7 @@ def main(apisix, python, caddy, pebble):
                       certificate="/lab/pebble.pem", privateKey="/lab/pebble.key", httpPort=80, tlsPort=443)
         (ca/"config.json").write_text(json.dumps(dict(pebble=config)))
         authority = keep("pebble")
-        user = f"{os.getuid()}:{os.getgid()}"
+        user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "0:0"
         lab.run("docker","run","-d","--pull=never","--name",authority,"--network",EDGE,"--user",user,
                 "--network-alias",CA,"-v",f"{ca}:/lab:ro","-e","PEBBLE_VA_NOSLEEP=1",
                 "-e","PEBBLE_WFE_NONCEREJECT=0",pebble,"-config","/lab/config.json")

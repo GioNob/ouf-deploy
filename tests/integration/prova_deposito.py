@@ -27,9 +27,16 @@ def wait_for(fn):
     for _ in range(60):
         try:
             return fn()
-        except (ConnectionError, TimeoutError, g.Wait):
+        except (OSError, g.Wait) as problem:
+            last = problem
             time.sleep(1)
-    raise TimeoutError("Deposito non pronto")
+    out = subprocess.run(["docker", "ps", "-a", "--filter", "name="+NAME, "--format", "{{.Names}} {{.Status}}"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if " Exited" in line or line.split()[0] == NAME:
+            log = subprocess.run(["docker", "logs", "--tail", "30", line.split()[0]], capture_output=True, text=True)
+            out += log.stdout+log.stderr
+    raise TimeoutError(f"Deposito non pronto: {last!r}\n{out}")
 
 
 def prepare(root, image, ident):

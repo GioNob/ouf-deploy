@@ -55,7 +55,7 @@ class Public(unittest.TestCase):
 
     def test_caddy_and_ports(self):
         text = tls.caddyfile(settings(contatto="utente@ouf.test"), self.ips, "prova").decode()
-        for value in ("issuer acme", "email utente@ouf.test", "ca https://ca.ouf.test/dir",
+        for value in ("issuer acme", "email utente@ouf.test", "dir https://ca.ouf.test/dir",
                       "request_header -X-Forwarded-*", "tls_trust_pool file", "header Strict-Transport-Security",
                       "tls_server_name", " 308"):
             self.assertEqual(text.count(value), 2)

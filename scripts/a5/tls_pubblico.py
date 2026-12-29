@@ -130,7 +130,7 @@ def caddyfile(t, ips, realm, *, active=True):
         if t["profilo"] == "acme":
             lines += ["    tls {", "        issuer acme {"]
             if t["directory"]:
-                lines += ["            ca "+t["directory"]]
+                lines += ["            dir "+t["directory"]]
             if t["contatto"]:
                 lines += ["            email "+t["contatto"]]
             lines += ["        }", "    }"]

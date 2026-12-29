@@ -311,7 +311,9 @@ def key_path(root, name):
 # APISIX 3.18.0-debian, linux/amd64. Index, selected manifest and config
 # are distinct digests. See chatbot-gateway-numeric-qualification-20261016.
 APISIX_REF = "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281"
+# Docker reports the config with the classic store and the pulled digest with the containerd store.
 APISIX_IDS = ("sha256:84e6b5e787e9f889ebff88161cb9a16599bafcffa236c6b54c7f779a0655940d",
+              APISIX_REF.split("@")[1],
               "sha256:b6fd21b8c341f3bf274ddabbad2e3c1bbb6a17566f0e41bf618166e63e4641e4")
 CONFIG = "/usr/local/apisix/conf/config.yaml"
 LUA = {
