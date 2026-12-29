@@ -45,5 +45,6 @@ retry sudo unshare --mount --propagation private bash -ec '
   awk -v output="$RUNNER_TEMP/prova.log" '
     /^Misura [0-9]+ [0-9]+ [0-9]+$/ {print >> output; next}
     /^Fine [0-9a-f]+ [0-9a-f]+$/ && length($2)==64 && length($3)==64 {print >> output; next}
+    /^ouf-salute moduli (sano|fermo)$/ {print > "/dev/stderr"; next}
     {print; fflush()}' |
   grep --line-buffered -E '^(TLS fase [a-z0-9-]+ [a-z-]+|Sentinelle (csv|xlsx) [a-z]+ [a-z_]+ [a-z]+ (OK|FUGA|ASSENTE|INATTESO|NON VERIFICABILE)|TLS (iniziali verificati|ritorno verificato|(avvio|verificato) (authorization|control|gateway|iam|ingestion|ingestion-acquisition-reader|udp-acquisition-reader|m8|mcp|onboarding|postgres|public|semantic|udp|ritorno))|Profili (draft|planned|created|live)|OK (lettori|configurazione_installata|onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z-]+|Authorization [A-Z_]+ *|Percorso [a-z]+ [0-9.]+ s|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'

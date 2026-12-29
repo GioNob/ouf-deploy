@@ -69,7 +69,35 @@ def sql(peer, db, query, value):
     return proc.stdout.strip()
 
 
-def rows(batch, sample):
+def choose(batch):
+    """Un testimone per famiglia disponibile. Gli errori SQL non sono assenze."""
+    selection = {
+        "practice": ("onboarding", """SELECT practice_id FROM ouf_onboarding.csv_execution
+            WHERE phase='VISIBLE' AND incident IS NULL ORDER BY started_at DESC, practice_id"""),
+        "asset": ("onboarding", """SELECT asset_id FROM ouf_onboarding.managed_file_asset
+            WHERE status IN ('STAGED','PROFILED') AND size_bytes BETWEEN 1 AND 52428800
+            AND staging_ref LIKE 'object://managed-files/%'
+            ORDER BY created_at DESC, asset_id"""),
+        "object": ("udp", """SELECT urban_object_id FROM ouf_udp.urban_object
+            WHERE status='ACTIVE' AND current_revision_id IS NOT NULL
+            ORDER BY updated_at DESC, urban_object_id"""),
+        "slug": ("udp", """SELECT e.name FROM ouf_udp.open_data_edition e
+            JOIN ouf_udp.open_data d USING (partition_id)
+            WHERE d.status='ACTIVE' AND e.state='PUBLISHED' AND NOT e.draft
+            AND EXISTS (SELECT FROM ouf_udp.open_data_file f WHERE f.edition_id=e.id
+                        AND f.format='csv' AND NOT f.obsolete)
+            ORDER BY e.published_at DESC, e.id"""),
+    }
+    sample = {}
+    for field, (module, statement) in selection.items():
+        value = sql(batch["instanceReceipt"], batch["receipts"][module]["database"],
+                    statement+" LIMIT 1", field).decode()
+        if value:
+            sample[field] = value if field == "slug" else str(UUID(value))
+    return sample
+
+
+def practice_head(batch, sample):
     peer = batch["instanceReceipt"]
     dbs = batch["receipts"]
     practice = str(UUID(sample["practice"]))
@@ -87,13 +115,21 @@ def rows(batch, sample):
         AND c.lot->>'lotId'=:sample""", lot)
     head = json.loads(generation)
     require(head[:3] == [outcome, bundle, sequence] and head[3], "PRACTICE_UDP")
-    raw = sql(peer, dbs["udp"]["database"], """
+    return sha(visible), generation
+
+
+def rows(batch, sample):
+    practice, generation = (practice_head(batch, sample) if "practice" in sample
+                            else (sha(b"no-visible-practice"), b"no-generation"))
+    if "object" not in sample:
+        return practice, sha(generation+b"no-active-object")
+    raw = sql(batch["instanceReceipt"], batch["receipts"]["udp"]["database"], """
         SELECT encode(sha256(convert_to(jsonb_build_array(o,r)::text,'UTF8')),'hex')
         FROM ouf_udp.urban_object o JOIN ouf_udp.object_revision r
           ON r.urban_object_id=o.urban_object_id AND r.revision_id=o.current_revision_id
         WHERE o.urban_object_id=(:sample)::uuid AND o.status='ACTIVE'""", str(UUID(sample["object"])))
     require(re.fullmatch(rb"[0-9a-f]{64}", raw), "UDP_OBJECT")
-    return sha(visible), sha(generation + raw)
+    return practice, sha(generation + raw)
 
 
 def original(storage, batch, asset):
@@ -102,7 +138,7 @@ def original(storage, batch, asset):
         SELECT json_build_array(staging_ref, content_hash, size_bytes)
         FROM ouf_onboarding.managed_file_asset WHERE asset_id=(:sample)::uuid""", str(UUID(asset)))
     ref, expected, size = json.loads(meta)
-    require(ref.startswith("object://managed-files/") and 0 < size <= 32 << 20, "ORIGINAL_REFERENCE")
+    require(ref.startswith("object://managed-files/") and 0 < size <= 50 << 20, "ORIGINAL_REFERENCE")
     key = ref.removeprefix("object://")
     root = Path(storage["root"])
     g.site.configure(root/"site.json")
@@ -120,11 +156,14 @@ def original(storage, batch, asset):
 
 
 def public(site, slug):
+    from tools.site_profile.schema import open_data_settings
     require(re.fullmatch("[a-zA-Z0-9_-]+", slug), "OPEN_DATA_NAME")
+    data = open_data_settings(site["access"]["openData"])
     context = ssl.create_default_context(cafile=str(Path(site["root"])/"ca.pem"))
     conn = http.client.HTTPSConnection(site["domain"], site["gatewayPort"], context=context, timeout=20)
     try:
-        conn.request("GET", "/opendata/"+slug+"/dati.csv", headers={"Accept":"text/csv"})
+        conn.request("GET", data["path"].rstrip("/")+"/"+slug+"/"+data["fileStem"]+".csv",
+                     headers={"Accept":"text/csv"})
         with conn.getresponse() as response:
             if response.status >= 500 or response.status in (408, 425, 429):
                 raise TimeoutError
@@ -149,5 +188,7 @@ def measure(root, sample):
     batch = read_json(root/"servizi/live/d213.json")
     practice, obj = rows(batch, sample)
     return dict(accesso=login(root, batch), pratica=practice, udp=obj,
-                file=original(site["access"]["storage"], batch, sample["asset"]),
-                openData=public(site, sample["slug"]), permessi=permissions(root))
+                file=original(site["access"]["storage"], batch, sample["asset"])
+                     if "asset" in sample else sha(b"no-managed-file"),
+                openData=public(site, sample["slug"]) if "slug" in sample else sha(b"no-public-csv"),
+                permessi=permissions(root))

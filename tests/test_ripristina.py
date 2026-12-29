@@ -124,5 +124,7 @@ class Recovery(unittest.TestCase):
             with self.assertRaises(Held), cold.opened(folder, "1"*64, src):
                 pass
             (folder/"host-files.age").write_bytes(b"broken")
+            with self.assertRaises(Held):
+                cold.verify_archives(folder, pin)
             with self.assertRaises(Held), cold.opened(folder, pin, src):
                 pass

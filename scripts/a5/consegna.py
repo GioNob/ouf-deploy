@@ -44,6 +44,8 @@ indirizzo e orologio sincronizzato. La transazione locale verifica anche la
 versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
 come riferimento locale. Il DNS della rete deve risolvere macchina, API e IAM.
 Il comando **python3 scripts/a5/consegna.py funzioni** elenca le decisioni.
+In parametri.json backupRecipient è la chiave pubblica age per il sito dedicato
+con Keycloak e runner locale. Senza chiave ouf-salute segnala le copie spente.
 In parametri.json postgres accetta memoryMiB, sharedBuffersMiB e maxConnections.
 Il sito nel pacchetto contiene i minimi per la verifica offline. La destinazione
 calcola il piano effettivo prima di preparare la macchina. Predisporre DNS e
@@ -71,7 +73,7 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 
 def model():
-    return dict(read(HERE/"laboratorio.json"), postgres={}, csvTerms={})
+    return dict(read(HERE/"laboratorio.json"), postgres={}, csvTerms={}, backupRecipient="")
 
 
 def parameters(path):
@@ -79,7 +81,7 @@ def parameters(path):
     require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
     defaults = model()
     if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() | {"tls", "postgres", "csvTerms"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+        require(supplied.keys() | {"tls", "postgres", "csvTerms", "backupRecipient"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
     if isinstance(supplied.get("tls"), dict):
         supplied["tls"] = tls.MODEL | supplied["tls"]
     if isinstance(supplied["zone"], str):
@@ -101,6 +103,10 @@ def validate(p):
     defaults = model()
     require(isinstance(p, dict) and p.keys() == defaults.keys(), "parametri.json — usare i campi di modello")
     weekly(p)
+    from scripts.a5.ripristina import RECIPIENT
+    key = p["backupRecipient"]
+    require(isinstance(key, str) and (not key or re.fullmatch(RECIPIENT, key)),
+            "backupRecipient richiede una chiave pubblica")
     require(p["ambiente"] in ("laboratorio", "produzione") and type(p["runner"]) is bool,
             "parametri.json — correggere ambiente o runner")
     require(p["ambiente"] == "laboratorio" or (p["custode"] != "laboratorio" and p["runner"]),
@@ -327,6 +333,8 @@ def render(p, folder, data):
              images={k:data["images"][k] for k in s["images"]},
              addresses=first_site.addresses(p["subnet"], p["etcdSubnet"]))
     s["iam"].update(callback=p["callback"], admin=p["admin"])
+    if p.get("backupRecipient"):
+        s["backupRecipient"] = p["backupRecipient"]
     if "caddy" in site.get("recovery", {}):
         s["tls"] = settings | dict(ambiente=p["ambiente"])
         s["addresses"]["caddy"] = str(ip[14])
@@ -415,7 +423,7 @@ def main(argv=None):
             print(*first_features.lines(), sep="\n")
         elif args.action == "modello":
             defaults = model()
-            print(encode({k:defaults[k] for k in (*SITE, "tls", "postgres")}).decode(), end="")
+            print(encode({k:defaults[k] for k in (*SITE, "tls", "postgres", "backupRecipient")}).decode(), end="")
         elif args.action == "raccogli":
             from scripts.a5.raccolta import gather
             p = parameters(args.parametri)

@@ -9,6 +9,27 @@ on:
       - tools/storage/**
       - tools/collaudo/**
       - scripts/a5/artifacts.py
+      - scripts/a5/ripristina.py
+      - scripts/a5/consegna.py
+      - scripts/a5/lettura.py
+      - scripts/a5/raccolta.py
+      - scripts/a5/sito_freddo.py
+      - scripts/a5/campione.py
+      - scripts/a5/salute.py
+      - scripts/a5/services.py
+      - scripts/a5/machine.py
+      - scripts/a5/install-docker.sh
+      - tools/capture/**
+      - tools/platform_restart/**
+      - tools/site_health/**
+      - tools/privileged_executor/host-register.json
+      - contracts/configuration-register-v1.schema.json
+      - tests/test_ripristina*.py
+      - tests/test_a5_salute_copie.py
+      - tests/test_first_recovery.py
+      - tests/integration/prova_ripristina.py
+      - tests/integration/prova-generale.json
+      - releases/seaweedfs-452-generation33-candidate-lock-20261104.json
       - tests/integration/prova_keycloak_banca.py
       - tests/integration/prova_deposito.py
       - .github/workflows/prova-banca-deposito.yml
@@ -48,7 +69,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Immagine del deposito, per impronta
+      - &immagine-deposito
+        name: Immagine del deposito, per impronta
         run: |
           set -eu
           lock=releases/seaweedfs-452-generation33-candidate-lock-20261104.json
@@ -66,11 +88,12 @@ jobs:
           docker load -i "$RUNNER_TEMP/weed.tar"
           docker image inspect "$config" >/dev/null
           echo "WEED=$config" >> "$GITHUB_ENV"
-      - name: Rete propria, estraneo, rilascio, riavvio e ripristino
+      - &proxy-deposito
+        name: Dipendenze e proxy statico del deposito
         run: |
           set -eu
+          sudo apt-get -o Acquire::Retries=4 update -qq
           sudo apt-get -o Acquire::Retries=4 install -y busybox-static python3-yaml python3-requests python3-jsonschema
-          docker pull -q busybox:1.37
           # The installation uses the static Docker archive. The runner package can ship a dynamic proxy.
           sha=d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70
           grep -q "docker_sha=$sha" scripts/a5/install-docker.sh
@@ -80,4 +103,34 @@ jobs:
           file -L /usr/bin/docker-proxy || true
           tar -xzf "$RUNNER_TEMP/docker.tgz" -C "$RUNNER_TEMP" docker/docker-proxy
           sudo install -m 755 "$RUNNER_TEMP/docker/docker-proxy" /usr/bin/docker-proxy
+      - name: Rete propria, estraneo, rilascio, riavvio e ripristino
+        run: |
+          set -eu
+          docker pull -q busybox:1.37
           sudo python3 -B tests/integration/prova_deposito.py "$WEED" busybox:1.37
+
+  ripristina:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - *immagine-deposito
+      - *proxy-deposito
+      - name: Copia cifrata, fermo misurato e ricostruzione
+        run: |
+          set -eu
+          sudo apt-get -o Acquire::Retries=4 install -y age
+          PYTHONPATH=tests/integration:tests:tools:. /usr/bin/python3 -B -m unittest \
+            test_a5_salute_copie test_ripristina test_ripristina_a5 \
+            test_first_recovery.Recovery.test_power_loss_during_cold_copy_never_holds_ordered_boot
+          pg=$(jq -er '.sha256.postgres' tests/integration/prova-generale.json)
+          POSTGRES="postgis/postgis@sha256:$pg"
+          for image in "$POSTGRES" "$KEYCLOAK" "$PYTHON"; do
+            [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+            docker pull -q --platform=linux/amd64 "$image"
+          done
+          sudo /usr/bin/python3 -B tests/integration/prova_ripristina.py "$POSTGRES" "$KEYCLOAK" "$PYTHON" "$WEED"

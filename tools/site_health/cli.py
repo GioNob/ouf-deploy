@@ -1,5 +1,6 @@
 """Il comando senza argomenti legge solo l'ultimo campione completo."""
 import argparse
+from copy import deepcopy
 from functools import partial
 import hashlib
 import json
@@ -22,7 +23,7 @@ def template(root):
     if batch["status"] != "CREATED":
         raise ValueError
     return dict(root=str(root), batchSha256=digest, volumes=[], latencyMs=1000,
-                reserveMiB=batch["recovery"]["reserveMiB"], modules={k:{} for k in owners.MODULES})
+                reserveMiB=batch["recovery"]["reserveMiB"], modules=deepcopy(owners.SOURCES))
 
 
 def execute(mode):
@@ -45,12 +46,14 @@ def execute(mode):
                 print(module, "lettura non disponibile, verificare servizio libpq e autorizzazioni")
                 failed = 1
         return failed
-    if mode == "prova":
-        rows = site.Site(cfg, {}, time.time()).collect()
+    if mode in ("prova", "moduli"):
+        reader = site.Site(cfg, {}, time.time())
+        rows = reader.modules() if mode == "moduli" else reader.collect()
         for key, row in rows.items():
             print(monitor.render(key, dict(vars(row), since=row.since or time.time())))
-        print("Prova senza salvataggio e senza invio.")
-        return max(v.level for v in rows.values())
+        level = max(v.level for v in rows.values())
+        print("OUF", mode, "—", monitor.LABELS[level], "· prova senza salvataggio e senza invio.")
+        return level
     import fcntl
     os.umask(0o077)
     STATE.parent.mkdir(mode=0o700, exist_ok=True)
@@ -69,6 +72,7 @@ def main():
     sub = parser.add_subparsers(dest="mode")
     sub.add_parser("prepara", help="stampa la configurazione iniziale").add_argument("root", type=Path)
     sub.add_parser("prova", help="lettura senza invio e senza scrittura")
+    sub.add_parser("moduli", help="disponibilità, incidenti e coda dei cinque moduli")
     sub.add_parser("colonne", help="elenca i nomi candidati già leggibili nei cinque moduli")
     sub.add_parser("controlla", help="aggiorna il riepilogo ed eventualmente avvisa")
     sub.add_parser("leggi", help="mostra il riepilogo")

@@ -11,6 +11,10 @@ from .profile import Held, require, save, supervised_gate
 WINDOW = 300
 ALARM = 3
 
+# La sospensione per copia vale solo per questo avvio. Non diventa mai
+# "stopped" e non si mescola con gli stop persistenti dell'operatore.
+COPY_PAUSE = Path("/run/ouf-copia.pause")
+
 
 def retry_boot(report):
     """Only transient failures release the lock for another systemd invocation."""
@@ -34,6 +38,9 @@ def request_stop(directory):
     import uuid
     marker = Path(directory)/("stop-"+uuid.uuid4().hex+".pending")
     from .controller import persist
+    if os.environ.get("OUF_COLD_COPY") == "1":
+        persist(COPY_PAUSE.parent, COPY_PAUSE.name, {"action":"copy"})
+        return COPY_PAUSE
     persist(directory, marker.name, {"action":"stop"})
     return marker
 
@@ -47,7 +54,7 @@ def resume_after_stop(directory, previous):
 
 def stopping(directory):
     root = Path(directory)
-    return (root/"stopped").exists() or any(root.glob("stop-*.pending"))
+    return COPY_PAUSE.exists() or (root/"stopped").exists() or any(root.glob("stop-*.pending"))
 
 
 def transition(row, sample, now):
@@ -62,6 +69,10 @@ def transition(row, sample, now):
         row["process"] = process
     row["recent"] = [t for t in row["recent"] if now - t < WINDOW]
     row["status"] = sample["status"]
+    if "databaseEndpoints" in sample:
+        row["databaseEndpoints"] = sample["databaseEndpoints"]
+    else:
+        row.pop("databaseEndpoints", None)
     if sample.get("waiting"):
         row.setdefault("waiting", now)
     else:
@@ -94,6 +105,14 @@ def observations(controller, names):
             if gated:
                 fields += " Config.Entrypoint Config.Cmd"
             fmt = "[" + ",".join("{{json ." + field + "}}" for field in fields.split()) + "]"
+            # L'istanza PostgreSQL non ha un IP statico. Nella stessa osservazione
+            # del guardiano includere solo i suoi riferimenti di rete correnti.
+            generation = controller.cfg["generation"]
+            postgres = generation["active"].get(generation.get("roles", {}).get("postgres"))
+            if postgres in ids and not gated:
+                fmt = (fmt[:-1] + '{{if eq .Id "' + postgres + '"}}{{range $n,$e := .NetworkSettings.Networks}}'
+                       ',[{{json $n}},{{json (index $e "NetworkID")}},{{json (index $e "IPAddress")}}]'
+                       '{{end}}{{end}}]')
             raw = controller.docker.command("inspect", "--type", "container", "--format", fmt, *ids)
             batch = [json.loads(line) for line in raw.splitlines()]
             require([row[0] for row in batch] == ids, "INVENTORY_CHANGED")
@@ -111,6 +130,8 @@ def sample(controller, name, rows=None):
         return dict(status="fermo", process=None, oom=oom, end=end,
                     failed=status == "exited" and (oom or code != 0))
     key = since
+    if name == controller.cfg["generation"].get("roles", {}).get("postgres"):
+        return dict(status="in esecuzione", process=key, databaseEndpoints=launch)
     if "gate" in controller.members[name]:
         entry, command = launch
         proc = Path("/proc") / str(pid)

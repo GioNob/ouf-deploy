@@ -776,6 +776,55 @@ def health(out, name):
             raise TimeoutError
 
 
+def check_health(root):
+    """Il banco installa i cinque moduli, senza l'avvio systemd del sito A5."""
+    from scripts.a5 import salute
+    base = root/"new"
+    live = base/"servizi/live"
+    live.mkdir(parents=True, exist_ok=True)
+    put(live/"d213.json", (root/"live/d213.json").read_bytes())
+    command = salute.configure(base, code_root(root), dict(disabled="banco senza copie"))
+    plan = load(root/"live/mcp.json")
+    rt = instance.Docker(plan)
+    doc = rt.inspect(plan["container"])
+    cid = doc["Id"]
+    require(doc["Image"] == plan["ci"]["imageId"] and doc["State"]["Running"] and
+            doc["Config"]["Labels"]["ouf.install.plan"] == load(root/"mcp.approval")["stamp"],
+            "MCP estraneo")
+
+    def expect_health(code):
+        result = subprocess.run([command, "moduli"], capture_output=True, text=True, timeout=75)
+        label = "fermo" if code else "sano"
+        require(result.returncode == code and "OUF moduli — "+label in result.stdout
+                and "Disponibilità mcp — "+label in result.stdout, "ouf-salute "+label)
+        print("ouf-salute moduli", label, flush=True)
+
+    expect_health(0)
+    rt.stop(cid)
+    try:
+        expect_health(2)
+    finally:
+        rt.start(cid)
+        until = time.monotonic()+60
+        while time.monotonic() < until:
+            current = rt.inspect(cid)
+            if rt.process(current, gated=True):
+                rt.signal(cid)
+                break
+            time.sleep(.25)
+        else:
+            raise TimeoutError
+    while True:
+        try:
+            health(root/"live", "mcp")
+            break
+        except TimeoutError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(1)
+    expect_health(0)
+
+
 def command_difference(command, raw):
     """First differing argv index (zero-based). Never decode or return child data."""
     expected = supervised_gate.command_line(command)[:-1].split(b"\0")
@@ -1145,6 +1194,7 @@ def main():
                 if row["adapter"] == "internal":
                     tls_reason(transaction(root, name))
             require(control.returncode in (0, 75), "Controllo TLS iniziale")
+            check_health(root)
 
         elif args.step == "rinnova":
             if not (root/"authority-start.json").exists():

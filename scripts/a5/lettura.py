@@ -28,7 +28,7 @@ def reader_name(module, receipt):
     return "ouf_read_" + contract.digest([module, receipt])[:32]
 
 
-def grants(batch, module, password):
+def binding(batch, module, password):
     receipt = batch["receipts"][module]
     peer = batch["instanceReceipt"]
     db = receipt["database"]
@@ -39,15 +39,21 @@ def grants(batch, module, password):
             and all(re.fullmatch("[1-9][0-9]*", str(receipt[k])) for k in ("databaseOid", "roleOid"))
             and re.fullmatch("[a-z_][a-z0-9_]{0,62}", db)
             and (password is None or re.fullmatch("[a-f0-9]{64}", password)), "Destinazione lettore non valida")
-    marker = contract.digest([module, receipt])
-    user = reader_name(module, receipt)
-    schema, tables = projection(module)
     # A previous interrupted reader may exist. Never adopt another role.
     sql = rf"""BEGIN;
 SELECT 1 / count(*) FROM pg_database WHERE datname=current_database() AND datname='{db}'
  AND oid={receipt["databaseOid"]} AND datdba={receipt["roleOid"]}
  AND shobj_description(datdba,'pg_authid')='module-bootstrap/{receipt["planSha256"]}';
 """
+    return db, sql
+
+
+def grants(batch, module, password):
+    db, sql = binding(batch, module, password)
+    receipt = batch["receipts"][module]
+    marker = contract.digest([module, receipt])
+    user = reader_name(module, receipt)
+    schema, tables = projection(module)
     if password is None:
         return db, user, sql+rf"""SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}'
  AND shobj_description(oid,'pg_authid')='{marker}') AS ours \gset
@@ -93,20 +99,26 @@ def revoke(batch, module):
     execute(peer, module, db, sql)
 
 
-@contextmanager
-def service(root, batch, module, name, *, scratch=None):
-    require(re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Nome lettore non valido")
+def address(batch):
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
-    revoke(batch, module)
-    ca = root/"ca.pem"
-    require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
     network = instance.Docker(peer).inspect(cid)
     endpoint = network["NetworkSettings"]["Networks"][peer["network"]]
     addr = ipaddress.IPv4Address(endpoint["IPAddress"])
     require(network["Id"] == cid and endpoint["NetworkID"] == peer["networkId"]
             and addr in ipaddress.IPv4Network(peer["subnet"])
             and re.fullmatch(contract.NAME, peer["container"]), "Rete del lettore diversa")
+    return addr
+
+
+@contextmanager
+def service(root, batch, module, name, *, scratch=None):
+    require(re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Nome lettore non valido")
+    peer = batch["instanceReceipt"]
+    revoke(batch, module)
+    ca = root/"ca.pem"
+    require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
+    addr = address(batch)
     password = secrets.token_hex(32)
     db, user, sql = grants(batch, module, password)
 

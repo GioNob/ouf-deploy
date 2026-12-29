@@ -27,12 +27,12 @@ UNITS = recovery.UNITS
 CERT = recovery.COMMANDS/"ouf-certificati"
 INSTALL = REPO/"scripts/install-ouf-a2.py"
 EXTERNAL_STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
-         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio")
+         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio", "salute")
 
 # A2 takes a snapshot of the private Gateway before creating the cluster.
 # Only the managed issuer needs the database and only token producers need the issuer.
 STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", "a2", "runner",
-         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio")
+         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio", "salute")
 
 
 def materials(host):
@@ -58,7 +58,7 @@ def steps(host):
     if getattr(host, "c", {}).get("iamKind") == "existing-iam":
         return EXTERNAL_STEPS
     if "tls" in getattr(host, "cfg", {}):
-        return (*STEPS[:-1], "caddy", "avvio")
+        return (*STEPS[:-2], "caddy", "avvio", "salute")
     return STEPS
 
 
@@ -91,6 +91,12 @@ def parameters(cfg):
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
     spec = model(edge=isinstance(cfg, dict) and "tls" in cfg)
+    if isinstance(cfg, dict) and "backupRecipient" in cfg:
+        from scripts.a5.ripristina import RECIPIENT
+        key = cfg["backupRecipient"]
+        if not isinstance(key, str) or key and not re.fullmatch(RECIPIENT, key):
+            errors.append("Verificare la chiave pubblica backupRecipient")
+        cfg = {k:v for k,v in cfg.items() if k != "backupRecipient"}
     if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
         r = cfg["runner"]
         if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
@@ -542,7 +548,7 @@ class Host:
         from tools.site_profile.operations import check_code_root
         code = self.site["access"]["codeRoot"]
         require(trusted(code) == REPO, "Usare il checkout locale verificato")
-        for package in ("cert_autorenew","site_profile","storage"):
+        for package in ("cert_autorenew","site_profile","storage","site_health","capture"):
             check_code_root(str(REPO/"tools"/package))
 
     def artifacts(self):
@@ -808,6 +814,9 @@ class Host:
         from tools.storage import generation as storage
         from scripts.a5 import endpoints
         done, pending = self.state["done"], self.state["pending"]
+        if step == "salute":
+            from scripts.a5 import salute
+            return salute.install(self)
         service = endpoints.Services(self)
         if "avvio" in done:
             if step == "avvio":
