@@ -395,6 +395,10 @@ def rotate_authority(root):
     def complete(phase):
         return all(t.get("phase") == manager.DONE and t.get("caPhase") == phase and
                    t.get("force") is False and t.get("renewCA") is False for t in delegated.values())
+    for name, row in dict(ca=tx, **{owners[k]:v for k,v in delegated.items()}).items():
+        value = row.get("caPhase") or row.get("phase") or "attesa"
+        if re.fullmatch("[a-z0-9-]+ [a-z-]+", name+" "+str(value)):
+            print("TLS fase", name, value, flush=True)
     if not observed.exists():
         if tx.get("phase") != authority.HOLD or not complete("overlap"):
             raise TimeoutError("Attesa della doppia fiducia")

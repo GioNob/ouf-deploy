@@ -312,7 +312,8 @@ class Delivery(unittest.TestCase):
         self.assertIsNone(site["access"]["eligibleFrom"])
         self.assertNotIn("policyUntil", site["access"])
         target = self.tmp/"sito.json"
-        destinazione.issue_site(site, target, start)
+        with patch.object(destinazione.foundation.os, "fchown", create=True):
+            destinazione.issue_site(site, target, start)
         installed = kit.read(target)
         a = installed["access"]
         self.assertEqual(datetime.fromisoformat(a["eligibleFrom"]), start)

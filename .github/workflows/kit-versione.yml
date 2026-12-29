@@ -34,7 +34,14 @@ jobs:
       - name: Raccogli pubblicazioni D-213, SeaweedFS e snapshot
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect
+        run: |
+          for delay in 0 30 120; do
+            sleep "$delay"
+            status=0
+            sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect || status=$?
+            if [ "$status" -ne 75 ]; then exit "$status"; fi
+          done
+          exit 75
       - name: Registra dai commit della prova generale
         run: |
           for delay in 0 30 120; do

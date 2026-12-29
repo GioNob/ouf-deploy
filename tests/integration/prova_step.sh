@@ -15,7 +15,8 @@ if [[ $step == spegni ]] && ! sudo test -f /var/lib/ouf-lab-csv732/owner; then
 fi
 retry() {
   local delay=5 rc attempt limit=1200
-  [[ $step == permessi ]] && limit=2700
+  # Retiring an authority delivers trust to every service twice, one after the other.
+  [[ $step == permessi || $step == rinnova ]] && limit=2700
   for ((attempt=1; ; attempt++)); do
     echo "$step tentativo $attempt"
     if "$@"; then return 0; else rc=$?; fi
@@ -42,4 +43,4 @@ retry sudo unshare --mount --propagation private bash -ec '
     /^Misura [0-9]+ [0-9]+ [0-9]+$/ {print >> output; next}
     /^Fine [0-9a-f]+ [0-9a-f]+$/ && length($2)==64 && length($3)==64 {print >> output; next}
     {print; fflush()}' |
-  grep --line-buffered -E '^(TLS (iniziali verificati|ritorno verificato|(avvio|verificato) (authorization|gateway|iam|ingestion|m8|mcp|onboarding|postgres|public|semantic|udp|ritorno))|Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Percorso [a-z]+ [0-9.]+ s|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'
+  grep --line-buffered -E '^(TLS fase [a-z0-9-]+ [a-z-]+|TLS (iniziali verificati|ritorno verificato|(avvio|verificato) (authorization|gateway|iam|ingestion|m8|mcp|onboarding|postgres|public|semantic|udp|ritorno))|Profili (draft|planned|created|live)|OK (onboarding|udp|ingestion|semantic|mcp|postgres|seaweedfs|M8_TLS|gateway|tokens|authorization|catalogo|separazione)|Limiti contenitori MiB [0-9]+|Token tokens-[a-z]+|Authorization [A-Z_]+ *|Percorso [a-z]+ [0-9.]+ s|Posizione [A-Za-z0-9_]+\.py [0-9]+ [a-zA-Z]+|Motivo .*|(onboarding|udp|ingestion|semantic|mcp|gateway) [0-9a-f]{40} [0-9a-f]{64}|[a-z]+ tentativo [0-9]+|Attesa [0-9]+s|[a-z]+ [0-9.]+ s)$'

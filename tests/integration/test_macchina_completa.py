@@ -196,7 +196,7 @@ class Lab(unittest.TestCase):
 
     def test_dns_and_control_required(self):
         c = dict(address="192.0.2.8/24",dnsName="b.test",domain="a.test",iamHost="i.test")
-        a = dict(privateHost="p.test",exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
+        a = dict(privateHost="p.test",privatePort=9443,exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
                  control=dict(container="control",port=8080,enabled=False))
         site = dict(access=a,domain=c["domain"],modules={})
         entries = consegna.local_hosts(c, site, dict(addresses=dict(gateway="192.0.2.3")))

@@ -29,7 +29,7 @@ permissions:
 jobs:
   laboratorio:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     env:
       STEP: tests/integration/prova_step.sh
     steps:
@@ -87,7 +87,7 @@ jobs:
         timeout-minutes: 45
         run: bash "$STEP" permessi
       - name: rinnova
-        timeout-minutes: 20
+        timeout-minutes: 50
         run: bash "$STEP" rinnova
       - name: controlla
         timeout-minutes: 10
