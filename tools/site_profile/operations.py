@@ -130,11 +130,12 @@ def plan(batch, state, routes=None, folder=None):
         "Cinque CREATED dello stesso run, rigenerare e installare A2", "bootstrap.result",
         "Isolare la nuova istanza, nessun downgrade SQL", retry)
     add("gestore", "Recintare upload, automatismi e writer, mantenere revoche e ACK",
-        [status], "Nessuna operazione ambigua, predecessori pronti per apply", "Riscontro isolamento",
+        [status], "Writer fermi con restart no. Lasciare PostgreSQL disponibile per i controlli al distacco",
+        "CID, configurazioni, storie e code verificati nel piano di distacco",
         "Riaprire solo la linea verificata", "Rileggere code e writer prima di proseguire.")
     if "modules" in batch["origin"]:
         guard = 'python3 -B -m tools.site_profile.detach_guard '
-        add("gestore", "Distaccare la guardia g2 del sito precedente",
+        add("gestore", "Sospendere il vecchio avviatore, fermare PostgreSQL e distaccare la guardia g2",
             [guard+'plan "$BATCH" "$STATE" "$POWER"', guard+'apply "$BATCH" "$STATE" "$POWER" "$DETACH_SHA"'],
             "Coppia ferma, lease BLOCKED o QUIESCED, autorizzazioni negate, nft vuoto e supervisore disabilitato",
             "Copia verificata, dipendenze Docker rilette",
@@ -427,7 +428,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                 work = state/runs[0]/"guard-retirement"
                 if "modules" not in batch["origin"]:
                     mark(9, "NO_PREDECESSOR", peer)
-                elif (work/"detached.json").exists() and not (work/"restoring.json").exists():
+                elif (work/"detached.json").exists() and not (work/"returning.json").exists() and not (work/"restoring.json").exists():
                     saved = load(work/"backup.json")
                     require(load(work/"detached.json") == dict(plan=digest(saved))
                             and saved["evidence"]["window"] == digest(load(work.parent/"plan")),

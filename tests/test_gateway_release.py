@@ -1424,7 +1424,8 @@ class Phases(unittest.TestCase):
         before = deepcopy(self.admin.data)
         req = dict(self.new_plan_request("72"), opening="chatbot")
         req["digest"] = mandate.intent(req)
-        with patch.object(operation, "opening_proof", return_value={"discoverySha256": "a"*64}) as proof:
+        with (patch.object(operation, "opening_proof", return_value={"discoverySha256": "a"*64}) as proof,
+              patch.object(operation, "installed_semantic") as semantic):
             self.assertEqual(self.phase(req)["status"], "RETRY")
             proof.assert_not_called()
             self.cfg["originalProfile"] = {"containerName": "semantic"}
@@ -1442,15 +1443,18 @@ class Phases(unittest.TestCase):
                     self.phase(dict(denied, digest=mandate.intent(denied)))
                 self.assertFalse((self.root/"74"/"gateway.plan").exists())
                 proof.side_effect = None
-                for run in ("75", "76"):
+                for run in ("75", "76", "77"):
                     other = dict(req, run=run)
                     candidate = self.phase(dict(other, digest=mandate.intent(other)))
                     with self.assertRaisesRegex(mandate.Held, "PLAN_DRIFT" if run == "75" else "WRITE_FAILED_RESTORED"):
                         if run == "75":
                             proof.return_value = {"discoverySha256": "b"*64}
-                        else:
+                        elif run == "76":
                             self.admin.on_write = Mock(side_effect=[ValueError(), None])
+                        else:
+                            semantic.side_effect = mandate.Held("WORKER_PROOF_DRIFT")
                         self.phase(dict(other, phase="apply", digest=candidate["digest"]))
+                    semantic.side_effect = None
                     self.admin.on_write = Mock()
                     proof.return_value = {"discoverySha256": "a"*64}
                     self.assertEqual(before, self.admin.data)
@@ -1464,7 +1468,9 @@ class Phases(unittest.TestCase):
                 self.assertEqual(self.phase(opening)["status"], "RETRY")
                 self.assertEqual(before, self.admin.data)
                 self.owners["mcp"] = {"mcp": {}}
+                semantic.reset_mock()
                 applied = self.phase(opening)
+                semantic.assert_called_with(self.root, self.cfg, dict(receipt, run="70"))
                 self.assertEqual(self.admin.data["routes", "public-mcp-endpoint"]["status"], 1)
                 self.assertEqual(self.admin.data["routes", "public-open-data"]["status"], 0)
                 returning = dict(self.return_req(applied), run="73", releaseRun="72")

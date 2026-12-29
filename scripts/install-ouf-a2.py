@@ -424,9 +424,44 @@ def journals(profile_bytes):
     return result
 
 
+def retain_renewal(files, paths, profile, inventory, previous):
+    """Keep the former timer self-contained until retirement, outside the ordinary import path."""
+    tls = ROOT/"lib/r3_cert"
+    if tls/"r3.py" not in previous:
+        return
+    retained = {p for p in previous if p.parent == tls}
+    for path in retained:
+        check(existing(path), "PREVIOUS_RENEWAL_REQUIRED")
+        files[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    if tls/"profile.json" not in retained:
+        check(existing(profile), "PREVIOUS_RENEWAL_REQUIRED")
+        files[tls/"profile.json"] = (profile.read_bytes(), 0o600)
+        # r3.py imports only these two functions from pipeline. Keep its old policy
+        # and reviewed runbooks private without installing a second A2 entrypoint.
+        files[tls/"pipeline.py"] = (b'from store import complete_policy as policy, prepare_entry_environment\n'
+                                     b'def complete_policy(root): return policy(root / "lib/r3_cert")\n', 0o600)
+        for name in ("runbooks.py", "r3_namespace_recovery.py", "semantic_identity_v25.py"):
+            source = ROOT/"lib"/name
+            check(source in previous and existing(source), "PREVIOUS_RENEWAL_REQUIRED")
+            files[tls/name] = (source.read_bytes(), 0o600)
+    legacy = json.loads(files[tls/"profile.json"][0])
+    for role, book in legacy["runbooks"].items():
+        path = ROOT/"books"/role
+        check(path.parent == ROOT/"books" and path in previous and str(path) == book["path"]
+              and existing(path) and sha(path.read_bytes()) == book["sha256"], "PREVIOUS_RENEWAL_REQUIRED")
+        files[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        retained.add(path)
+    retained.update(p for p in files if p.parent == tls)
+    paths.update(retained)
+    owned = set(json.loads(files[inventory][0]))
+    owned.update(p.relative_to(ROOT).as_posix() for p in retained)
+    files[inventory] = (json.dumps(sorted(owned)).encode(), 0o600)
+
+
 def manifest(files, *, qualify=None):
     inventory = ROOT / "managed-files.json"
     paths = set(files)
+    names = []
     if existing(inventory):
         names = json.loads(inventory.read_bytes())
         check(isinstance(names, list), "INVALID_INSTALL_INVENTORY")
@@ -436,6 +471,7 @@ def manifest(files, *, qualify=None):
                   and rel.as_posix() == name and ".." not in rel.parts, "INVALID_INSTALL_INVENTORY")
             paths.add(ROOT / rel)
     profile = ROOT / "profile.json"
+    current = json.loads(files[profile][0])
     new_journals = journals(files[profile][0])
     protected = {ROOT / "state"} | new_journals
     previous = profile.read_bytes() if existing(profile) else None
@@ -443,7 +479,6 @@ def manifest(files, *, qualify=None):
     # Keep a complete, private return copy before replacing the old executor.
     # No command or library is loaded from this archive by the new installer.
     prior = json.loads(previous) if previous else {}
-    current = json.loads(files[profile][0])
     preserve = "d213" in current and "runbooks" in prior
     if preserve:
         check(not any(os.path.lexists(ROOT / "state" / name) for name in
@@ -452,6 +487,8 @@ def manifest(files, *, qualify=None):
               "PREVIOUS_INVENTORY_REQUIRED")
     elif "semanticT2Base" not in current:
         check(not prior.get("semanticT2Base", {}).get("releases"), "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
+    if "d213" in current or "d213Gateway" in current:
+        retain_renewal(files, paths, profile, inventory, {ROOT/name for name in names})
     check(all(d.exists() or not any(p in d.parents for p in protected) for d in new_journals), "PROTECTED_INSTALL_STATE")
     helper = types.ModuleType("release_fingerprints")
     exec(files[ROOT / "lib/module_release/fingerprints.py"][0], helper.__dict__)

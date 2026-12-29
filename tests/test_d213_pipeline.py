@@ -645,6 +645,9 @@ class Pipeline(unittest.TestCase):
         draft["access"] = dict(files={"gateway.json": "d"*64, "gateway-return.json": "e"*64},
                                gatewayCI=dict(runId=1, pullRequest=2, sourceCommit="a"*40, artifactId=3, zipSha256="b"*64))
         self.enterContext(patch("gateway_operation.window_snapshot", return_value=dict(projection="d"*64)))
+        ids = {k:str(i)*64 for i,k in enumerate(draft["origin"].get("modules", {}), 1)}
+        self.enterContext(patch.object(executor.instance, "source_ids", return_value=ids))
+        self.enterContext(patch.object(executor.instance, "verify_stopped"))
         source = f.root / "batch"
         source.write_bytes(mandate.canonical(draft))
         cfg["d213"] = dict(path=str(source), sha256=mandate.digest(draft))
@@ -720,7 +723,8 @@ class Pipeline(unittest.TestCase):
                 invoke(req)
             work = state/"123/guard-retirement"
             work.mkdir()
-            saved = dict(evidence=dict(window=mandate.digest(store.read(state/"123/plan"))))
+            saved = dict(evidence=dict(window=mandate.digest(store.read(state/"123/plan")),
+                                       source={k:dict(cid=v) for k,v in ids.items()}))
             store.save(work/"backup.json", saved)
             store.save(work/"detached.json", dict(plan=mandate.digest(saved)))
         body = fixtures.install_plan(final["modules"]["onboarding"], final, f.root)
@@ -924,6 +928,7 @@ class Pipeline(unittest.TestCase):
         # The opening must refer to the same live ordinary installation.
         import gateway_operation
         cfg["modules"]["mcp"] = deferred
+        self.enterContext(patch("module_release.operation.ready_status", return_value=200))
         bound = store.read(state/"123/gateway.binding")["head"]
         with patch.object(install, "snapshot", return_value=candidate["frameSha256"]), \
                 patch.object(executor, "previous_steps", wraps=executor.previous_steps) as earlier:

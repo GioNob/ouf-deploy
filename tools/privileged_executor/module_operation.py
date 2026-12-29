@@ -23,18 +23,18 @@ def installed_worker(root, cfg):
         operation.public_output.use_plan(plan)
         need(digest(plan) == stamp and plan["profileSha256"] == operation.public_output.binding("profile", p),
              "MCP_PROFILE_DRIFT")
-    journal = Path(p["journal"]) / stamp
-    need(not any((journal / name).exists() for name in ("park-intent.json", "parked.json", "install-return.json")),
-         "WORKER_RETURNING")
-    receipt = read(path / "apply.result")
-    need(receipt["planSha256"] == stamp and receipt == read(journal / "receipt.json")
-         and receipt["status"] == "READY" and (path / "maintenance.proof").is_file(), "WORKER_PROOF_DRIFT")
-    try:
-        maintenance_proof(p, install.engine(p), path, receipt)
-    except (OSError, ReleaseHeld) as error:
-        if transient(error):
-            raise Held("MCP_WORKER_PROOF_PENDING") from None
-        raise
+        journal = Path(p["journal"]) / stamp
+        need(not any((journal / name).exists() for name in ("park-intent.json", "parked.json", "install-return.json")),
+             "WORKER_RETURNING")
+        receipt = read(path / "apply.result")
+        need(receipt["planSha256"] == stamp and receipt == read(journal / "receipt.json")
+             and receipt["status"] == "READY" and (path / "maintenance.proof").is_file(), "WORKER_PROOF_DRIFT")
+        try:
+            maintenance_proof(p, install.engine(p), path, receipt)
+        except (OSError, ReleaseHeld) as error:
+            if transient(error):
+                raise Held("MCP_WORKER_PROOF_PENDING") from None
+            raise
     return digest(read(path / "maintenance.proof"))
 
 

@@ -405,6 +405,30 @@ class InstallParkRuntime:
         return doc
 
 
+RESTART_RECEIPTS = Path("/var/lib/ouf-platform/receipts")
+
+
+def restart_custody(path):
+    require(path.resolve() == path and path.stat().st_nlink == 1
+            and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022
+                    for p in (path, *path.parents)), "RESTART_CUSTODY")
+
+
+def restarted(root, doc, observed, original):
+    """The controller writes this private witness after checking the gate, before USR1."""
+    path = RESTART_RECEIPTS/("restart-"+root.name+".json")
+    if not path.is_file() or path.is_symlink():
+        return False
+    restart_custody(path)
+    witness = read(path.parent, path.name)
+    state = doc["State"]
+    return (original["cid"] == doc["Id"] and observed["stableFrameSha256"] == original["stableFrameSha256"]
+            and observed["epoch"]["restartCount"] == original["epoch"]["restartCount"]
+            and witness == dict(cid=doc["Id"], planSha256=root.name, startedAt=state["StartedAt"], pid=witness["pid"])
+            and type(witness["pid"]) is int and witness["pid"] > 0
+            and (state["Pid"] == witness["pid"] if state["Running"] else state["Pid"] == 0 and state["Status"] == "exited"))
+
+
 def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
     failed = p["install"]["failedName"]
     networks = body["preconditions"]["networks"]
@@ -417,6 +441,9 @@ def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
         owner = rt.inspect(name, missing=True)
         require(owner is None or owner["Id"] == cid, "CUSTODY_NAME_OCCUPIED")
     observed = park_proof(doc)
+    original = read(root, "gate-run.json") if (root/"gate-run.json").exists() else None
+    governed = (failure is None and original and (root/"receipt.json").exists()
+                and observed["epoch"] != original["epoch"] and restarted(root, doc, observed, original))
     if continuing:
         claim = read(root, "park-intent.json")
         require(claim["cid"] == cid and (observed["frameSha256"] == claim["frameSha256"]
@@ -431,9 +458,9 @@ def isolate(p, rt, root, body, req, defaults, cid, *, failure=None):
             else:
                 require(failure is None and ("generation" in p or (root / "signal.json").exists()
                         and (root / "gate-run.json").exists()), "GENERATION_CHANGED")
-                claim = stopped_proof(root, doc, observed)
+                claim = observed if governed else stopped_proof(root, doc, observed)
                 require(same_stopped_run(doc, observed, claim), "GENERATION_CHANGED")
-    binding = {"cid": cid, "generation": claim["frameSha256"]}
+    binding = {"cid": cid, "generation": (original if governed else claim)["frameSha256"]}
     if failure is not None:
         require(not continuing and binding["generation"] == failure.generation, "GENERATION_CHANGED")
     if failure is not None or any((root / f).exists() for f in ("generation.json", "signal.json", "receipt.json")):

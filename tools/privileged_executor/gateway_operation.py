@@ -275,13 +275,18 @@ def installed_semantic(root, cfg, head):
     with public_output.scope(profile, key_path=cfg.get("fingerprintKeyFile")):
         public_output.use_plan(plan)
         need(plan["profileSha256"] == public_output.binding("profile", profile), "WORKER_PROOF_DRIFT")
-    need(plan["module"] == "semantic" and plan["operation"] == "module-install"
-         and plan["generation"]["destination"]["bootstrapReceiptSha256"] == digest(receipt)
-         and result["readyHttp"] == 200 and result["imageId"] == profile["ci"]["imageId"],
-         "WORKER_PROOF_DRIFT")
-    live = install.engine(profile).inspect(profile["container"])
-    need(live["Id"] == result["cid"] and live["State"]["Running"]
-         and install.snapshot(live) == result["frameSha256"], "WORKER_PROOF_DRIFT")
+        need(plan["module"] == "semantic" and plan["operation"] == "module-install"
+             and plan["generation"]["destination"]["bootstrapReceiptSha256"] == digest(receipt)
+             and result["readyHttp"] == 200 and result["imageId"] == profile["ci"]["imageId"],
+             "WORKER_PROOF_DRIFT")
+        from module_release.generation import confirm_available
+        rt = install.engine(profile)
+        def checked():
+            live = rt.inspect(result["cid"])
+            need(live["Id"] == result["cid"] and live["State"]["Running"]
+                 and install.snapshot(live) == result["frameSha256"], "WORKER_PROOF_DRIFT")
+            return live
+        confirm_available(profile, rt, checked)
     return plan
 
 
@@ -961,6 +966,10 @@ class GatewayRelease:
                          "GATEWAY_RETRY_DRIFT")
                     if "windowRun" in self.req:
                         self.check_window()
+                    if ("opening" in self.req and self.req["phase"] == "apply" and stage == "write"
+                            and row["kind"] == "routes" and row[side] and row[side].get("status", 1) == 1):
+                        snapshot = read(self.path/"gateway.snapshot")
+                        installed_semantic(self.root, self.cfg, snapshot["parent"])
                 except Exception:
                     # The HTTP request has not left the process.
                     attempt.close(attempt.source_side, stamp)
@@ -1056,6 +1065,10 @@ class GatewayRelease:
             need(read(result) == outcome, "GATEWAY_RETRY_DRIFT")
         else:
             save(result, outcome)
+        if not forward and self.projection:
+            from module_release.operation import confirm
+            confirm(self.root/req["releaseRun"], "gateway.returned",
+                    dict(run=req["run"], applied=parent, successor=successor))
         save(self.head, successor, replace=True)
 
 

@@ -38,6 +38,12 @@ def main():
                             profileSha256=args.profile_sha256)
             boot_id = None
             try:
+                if args.mode == "auto" and action == "start":
+                    marker = Path(args.receipts)/"stopped"
+                    previous = marker.stat() if marker.exists() else None
+                if args.mode == "auto" and action == "stop":
+                    from platform_restart.recovery import request_stop
+                    request_stop(args.receipts)
                 if args.mode != "status":
                     fcntl.flock(fd, fcntl.LOCK_EX if args.mode == "auto" else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.mode == "boot":
@@ -68,14 +74,25 @@ def main():
                 else:
                     require(args.mode not in ("watch", "status", "auto"), "RECOVERY_NOT_INSTALLED")
                 if args.mode == "auto":
+                    if action == "start":
+                        from platform_restart.recovery import resume_after_stop
+                        resume_after_stop(args.receipts, previous)
                     result = ctl.run("plan", action)
                     if result["status"] != "PLAN_READY":
                         print("FERMO", result["reason"])
                         return 1
                     args.mode, args.plan_sha256 = "apply", result["planSha256"]
                 if "recovery" in cfg and args.mode == "apply" and action == "stop":
+                    from platform_restart.recovery import request_stop, stopping
+                    if not stopping(args.receipts):
+                        request_stop(args.receipts)
+                    pending = list(Path(args.receipts).glob("stop-*.pending"))
                     monitor(ctl, "stop", current)
                 result = ctl.run(args.mode, action, args.plan_sha256, boot_id)
+                if "recovery" in cfg and action == "stop" and result["status"] == "SUCCEEDED":
+                    for marker in pending:
+                        os.replace(marker, Path(args.receipts)/"stopped")
+                    os.fsync(fd)
                 if "recovery" in cfg and action == "start" and result["status"] == "SUCCEEDED":
                     monitor(ctl, "start", current)
         finally:

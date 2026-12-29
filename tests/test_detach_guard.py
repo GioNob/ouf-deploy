@@ -67,10 +67,19 @@ class Guard(unittest.TestCase):
                    tables={k:dict(inet=False, bridge=False) for k in guard.operate.ROLES},
                    configurationSha256="a"*64, authorization=dict(sequence=1,sha256="b"*64))
         command = "/python -I -B /observer --pointer "+guard.POINTER+" --self-sha256 "+"b"*64
-        self.units["guard"].write_text("ExecStart="+command)
+        self.units["guard"].write_text("[Unit]\nBefore=docker.service other.service\n[Service]\nExecStart="+command)
         self.units["docker"].write_text("ExecStartPre="+command)
         self.enterContext(patch.dict(guard.UNITS,{k:str(p) for k,p in self.units.items()}))
+        enabled = {guard.OLD}
+        calls = []
         def systemctl(_, argv):
+            if argv[0] in ("disable", "enable", "stop", "start"):
+                calls.append(argv)
+                if argv[0] == "disable":
+                    enabled.discard(argv[-1])
+                elif argv[0] == "enable":
+                    enabled.add(argv[-1])
+                return b""
             if argv == ["daemon-reload"]:
                 return b""
             attached = self.units["docker"].exists()
@@ -78,7 +87,12 @@ class Guard(unittest.TestCase):
                     Requires=guard.GUARD if attached else "", ExecStartPre=command if attached else ""),
                     guard.GUARD:dict(ExecStart=command, FragmentPath=guard.UNITS["guard"]),
                     guard.operate.I.UNIT:dict(ActiveState="inactive",UnitFileState="disabled",MainPID="0",ControlPID="0")}
-            values = dict(NeedDaemonReload="no", **props[argv[1]])
+            props[guard.OLD] = dict(UnitFileState="enabled" if guard.OLD in enabled else "disabled",
+                                     ActiveState="inactive", MainPID="0", ControlPID="0", LoadState="loaded",
+                                     Wants=guard.GUARD, After=guard.GUARD)
+            if argv[1] not in props:
+                return b"LoadState=not-found"
+            values = dict(NeedDaemonReload="no", **props.get(argv[1], dict(LoadState="not-found")))
             return "\n".join(k+"="+values.get(k,"") for k in argv[-1].split("=")[1].split(",")).encode()
         def mock(obj, name, **kw):
             return self.enterContext(patch.object(obj, name, **kw))
@@ -96,22 +110,121 @@ class Guard(unittest.TestCase):
         observer = mock(guard.operate, "observe", return_value=obs)
         def run(action, pin=None):
             return guard.run(action, self.temp, state, self.temp, pin)
+        mock(guard.instance, "source_proof", return_value={})
+        mock(guard.instance, "verify_stopped")
+        mock(guard, "stop_source")
+        proposal["sourceIds"] = {}
+        data["d213-active"]["digest"] = guard.digest(proposal)
+        data["apply.review"]["request"]["digest"] = guard.digest(proposal)
         pin = run("plan")
         with patch.dict(data["d213-active"], run="18"), self.assertRaisesRegex(ValueError, "WINDOW_CLOSED"):
             run("apply", pin)
         with patch.dict(journal, state="QUIESCING"), self.assertRaisesRegex(ValueError, "LEASE_NOT_CLOSED"):
             run("apply", pin)
         self.assertEqual(run("apply", pin), "DETACHED")
+        self.assertFalse(enabled)
+        with patch.dict(data["d213-active"], run="18"), self.assertRaisesRegex(ValueError, "WINDOW_CLOSED"):
+            run("restore", pin)
+        (parent/"semantic.run").touch()
+        self.assertEqual(run("withdraw", pin), "WITHDRAWN")
+        self.assertTrue((parent/"guard-retirement/withdrawn.json").exists())
+        self.assertFalse(enabled)
+        with patch.object(guard, "verify_return", side_effect=ValueError("WRITER_ACTIVE")), self.assertRaisesRegex(ValueError, "WRITER_ACTIVE"):
+            run("restore", pin)
+        self.assertFalse(enabled)
+        self.assertFalse(self.units["docker"].exists())
+        mock(guard, "verify_return")
         observer.side_effect = AssertionError("restore must work with Docker unavailable")
         self.assertEqual(run("restore", pin), "RESTORED")
+        self.assertEqual(calls[-1], ["enable", guard.OLD])
+        self.assertIn("Before=other.service", self.units["guard"].read_text())
+        self.assertNotIn("docker.service", self.units["guard"].read_text())
+        self.assertFalse(self.units["docker"].exists())
+
+    def test_renewal_restores_only_the_verified_files(self):
+        tls = self.temp/"lib/r3_cert"
+        tls.mkdir(parents=True)
+        for name in ("r3.py", "runbooks.py", "pipeline.py"):
+            (tls/name).write_bytes(b"synthetic")
+        (tls/"profile.json").write_text(json.dumps(dict(runbooks={})))
+        files = sorted(p.relative_to(self.temp).as_posix() for p in tls.iterdir())
+        (self.temp/"managed-files.json").write_text(json.dumps(files))
+        saved = guard.renewal_files(self.temp)
+        (tls/"r3.py").unlink()
+        guard.restore_renewal(self.temp, saved, self.pin)
+        self.assertEqual((tls/"r3.py").read_bytes(), b"synthetic")
+        (tls/"r3.py").write_bytes(b"foreign")
+        with self.assertRaisesRegex(ValueError, "FOREIGN"):
+            guard.restore_renewal(self.temp, saved, self.pin)
+        self.assertEqual((tls/"r3.py").read_bytes(), b"foreign")
+
+    def test_unrelated_hard_link_is_never_reconciled(self):
+        guard.transition("apply", self.pin, *self.args)
+        path = self.units["guard"]
+        path.write_bytes(b"guard")
+        guard.os.link(path, self.temp/"foreign")
+        with self.assertRaisesRegex(ValueError, "FOREIGN"):
+            guard.transition("restore", self.pin, *self.args)
+        self.assertEqual(path.stat().st_nlink, 2)
+
+    def test_interrupted_detach_resumes_same_pin(self):
+        self.reload.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            guard.transition("apply", self.pin, *self.args)
+        self.reload.side_effect = None
+        self.assertEqual(guard.transition("apply", self.pin, *self.args), "DETACHED")
+        self.assertEqual(guard.transition("apply", self.pin, *self.args), "DETACHED")
+        self.assertEqual(guard.transition("restore", self.pin, *self.args), "RESTORED")
+
+    def test_foreign_temporary_preserved(self):
+        guard.transition("apply", self.pin, *self.args)
+        tmp = self.temp/(".guard."+self.pin)
+        tmp.write_bytes(b"foreign")
+        with self.assertRaisesRegex(ValueError, "FOREIGN"):
+            guard.transition("restore", self.pin, *self.args)
+        self.assertEqual(tmp.read_bytes(), b"foreign")
+
+    def test_previous_database_resume_after_start_reply_lost(self):
+        batch = dict(instance={}, origin=dict(sourceCid="old"))
+        proof = dict(postgres=dict(cid="old", startedAt="first"))
+        live = dict(postgres=dict(cid="old", startedAt="second"))
+        rt = Mock()
+        state = dict(Running=True)
+        rt.inspect.return_value = dict(State=state)
+        rt.stop.side_effect = lambda _: state.update(Running=False)
+        def lost_reply(cid):
+            state.update(Running=True)
+            raise KeyboardInterrupt
+        rt.start.side_effect = lost_reply
+        self.work.mkdir()
+        with patch.object(guard.instance, "Docker", return_value=rt), patch.object(
+                guard.instance, "source_proof", side_effect=[proof,live]), patch.object(guard.instance,"verify_stopped"):
+            guard.stop_source(batch, proof, {}, self.work, self.pin)
+            with self.assertRaises(KeyboardInterrupt):
+                guard.resume_source(batch, proof, {}, self.work, self.pin)
+            guard.resume_source(batch, proof, {}, self.work, self.pin)
+            guard.resume_source(batch, proof, {}, self.work, self.pin)
+        rt.start.assert_called_once_with("old")
+
+    def test_interrupted_unit_link(self):
+        guard.transition("apply", self.pin, *self.args)
+        link = guard.os.link
+        def lose_reply(src, dst):
+            link(src, dst)
+            raise KeyboardInterrupt
+        with patch.object(guard.os, "link", lose_reply), self.assertRaises(KeyboardInterrupt):
+            guard.transition("restore", self.pin, *self.args)
+        self.assertEqual(guard.transition("restore", self.pin, *self.args), "RESTORED")
+        self.assertTrue(self.units["guard"].stat().st_nlink == 1)
 
     def test_return_without_guard(self):
         guard.transition("apply", self.pin, *self.args)
         self.assertTrue(all(not path.exists() for path in self.units.values()))
         self.readback.assert_called_with(False)
         guard.transition("restore", self.pin, *self.args)
-        self.readback.assert_called_with(True)
-        self.assertTrue(all(path.read_bytes() == key.encode() for key,path in self.units.items()))
+        self.readback.assert_called_with(False)
+        self.assertFalse(self.units["docker"].exists())
+        self.assertEqual(self.units["guard"].read_bytes(), b"guard")
         self.assertTrue((self.work/"backup.json").is_file())
         with self.assertRaises(ValueError):
             guard.transition("apply", self.pin, *self.args)
@@ -120,7 +233,9 @@ class Guard(unittest.TestCase):
         self.readback.side_effect = [self.readback.return_value, {"dropins":[]}, self.readback.return_value]
         with self.assertRaisesRegex(ValueError, "OTHER_DOCKER_BINDINGS_CHANGED"):
             guard.transition("apply", self.pin, *self.args)
-        self.assertTrue(all(path.read_bytes() == key.encode() for key,path in self.units.items()))
+        guard.transition("restore", self.pin, *self.args)
+        self.assertFalse(self.units["docker"].exists())
+        self.assertEqual(self.units["guard"].read_bytes(), b"guard")
 
     def test_cut_after_first_file(self):
         unlink = Path.unlink
@@ -130,12 +245,16 @@ class Guard(unittest.TestCase):
             return unlink(path, *args, **kwargs)
         with patch.object(Path, "unlink", fail), self.assertRaises(OSError):
             guard.transition("apply", self.pin, *self.args)
-        self.assertTrue(all(path.read_bytes() == key.encode() for key,path in self.units.items()))
+        guard.transition("restore", self.pin, *self.args)
+        self.assertFalse(self.units["docker"].exists())
+        self.assertEqual(self.units["guard"].read_bytes(), b"guard")
     def test_reload_failure(self):
         self.reload.side_effect = [OSError(), None]
         with self.assertRaises(OSError):
             guard.transition("apply", self.pin, *self.args)
-        self.assertTrue(all(path.read_bytes() == key.encode() for key,path in self.units.items()))
+        guard.transition("restore", self.pin, *self.args)
+        self.assertFalse(self.units["docker"].exists())
+        self.assertEqual(self.units["guard"].read_bytes(), b"guard")
 
     def test_power_loss_and_foreign_file(self):
         self.reload.side_effect = KeyboardInterrupt
@@ -148,7 +267,8 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.units["docker"].read_bytes(), b"other")
         self.units["docker"].unlink()
         guard.transition("restore", self.pin, *self.args)
-        self.assertTrue(all(path.read_bytes() == key.encode() for key,path in self.units.items()))
+        self.assertFalse(self.units["docker"].exists())
+        self.assertEqual(self.units["guard"].read_bytes(), b"guard")
         self.assertTrue((self.work/"restoring.json").is_file())
 
     def test_backup_drift(self):

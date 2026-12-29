@@ -81,19 +81,21 @@ def compile_profile(batch, state, binary, docker_factory=Docker):
     origin = batch["origin"]
     retained = {}
     if "sourceCid" in origin:
+        parent = window.run_path(state, window.load(state/"d213-active")["run"])
+        proof = window.load(parent/"guard-retirement/backup.json")["evidence"]["source"]
         previous = docker.inspect(origin["sourceCid"])
         require(previous["cid"] == origin["sourceCid"], "Origine PostgreSQL discordante")
         retained[previous["name"]] = previous["cid"]
-    for row in origin.get("modules", {}).values():
+    for module, row in origin.get("modules", {}).items():
         old = row["container"]
         require(old not in retained, "Predecessore ambiguo")
-        retained[old] = None
+        retained[old] = proof[module]["cid"]
     names = set(memory["memoryBytes"])
     rows = {r["name"]: r for r in docker.inventory(names | retained.keys())}
     for name in retained:
         row = rows[name]
         require(not row["running"] and not row["restarting"] and row["restartPolicy"]["name"] == "no"
-                and retained[name] in (None, row["cid"]), "Versione precedente non recintata")
+                and retained[name] == row["cid"], "Versione precedente non recintata")
         retained[name] = row["cid"]
     roles, active = {}, {}
     for group in profile.ORDER:
@@ -177,6 +179,24 @@ def activate(args, commit):
                     "GUARDIAN_NOT_ENABLED")
 
 
+def check_handoff(parent, proposal):
+    if not proposal["detachPredecessor"]:
+        return
+    work = parent/"guard-retirement"
+    require(not any((work/(name+".json")).exists() for name in ("returning", "restoring", "restored")),
+            "WINDOW_RETURNING")
+    saved = window.load(work/"backup.json")
+    evidence = saved["evidence"]
+    require(window.load(work/"detached.json") == dict(plan=window.digest(saved))
+            and evidence["window"] == window.digest(proposal)
+            and {k:v["cid"] for k,v in evidence["source"].items() if k != "postgres"} == proposal["sourceIds"],
+            "DETACH_RECEIPT_DRIFT")
+    def prop(name):
+        return install.systemctl("/usr/bin/systemctl", "show", "--property", name, "--value", "ouf-accendi.service")
+    require(prop("UnitFileState") == "disabled" and prop("ActiveState") in ("inactive", "failed")
+            and prop("MainPID") == prop("ControlPID") == "0", "LEGACY_LAUNCHER_ACTIVE")
+
+
 def finish(folder):
     import fcntl
     from tools.platform_restart.identity import read
@@ -198,6 +218,8 @@ def finish(folder):
         profile.private_dir(directory)
     with (STATE / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(parent == read(state/"d213-active"), "WINDOW_CLOSED")
+        check_handoff(state/parent["run"], proposal)
         binary = "/usr/bin/docker"
         cfg = compile_profile(batch, state, dict(path=binary, sha256=install.filehash(binary)))
         raw = profile.canonical(cfg)
@@ -217,5 +239,6 @@ def finish(folder):
                         and meta["systemctlSha256"] == install.filehash(meta["systemctl"]), "INSTALL_DRIFT")
         args.mode = "verify"
         install.administer(args, DEST, commit)
+        check_handoff(state/parent["run"], proposal)
         activate(args, commit)
 

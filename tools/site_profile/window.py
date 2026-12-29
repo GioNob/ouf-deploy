@@ -52,6 +52,35 @@ def install_receipt(batch, state, module):
     return result
 
 
+def return_journal(batch, state, parent, module):
+    """The intent, not publication of the final pointer, makes isolation necessary."""
+    slot = parent/(module+".plan")
+    if not slot.is_file():
+        return None
+    pin = load(slot)
+    run = run_path(state, pin["run"])
+    stamp = pin["digest"]
+    require(matches(SHA, stamp), "WINDOW_PLAN_DRIFT")
+    journal = Path(batch["modules"][module]["journal"])/stamp
+    if not (journal/"install-intent.json").exists():
+        require(not any((journal/key).exists() for key in ("created.json", "start-intent.json", "receipt.json")),
+                "INSTALL_INTENT_CHANGED")
+        return None
+    plan = load(run/"plan")["plan"]
+    stamp = digest(plan)
+    require(pin["digest"] == stamp and load(parent/(module+".run"))["run"] == run.name
+            and plan["module"] == module and plan["operation"] == "module-install"
+            and plan["generation"]["destination"]["bootstrapReceiptSha256"] == digest(batch["receipts"][module]),
+            "WINDOW_PLAN_DRIFT")
+    intent = load(journal/"install-intent.json")
+    require(load(journal/"plan.json") == plan and intent["planSha256"] == stamp and intent["module"] == module,
+            "INSTALL_INTENT_CHANGED")
+    if (journal/"parked.json").exists():
+        require(load(journal/"parked.json") == dict(status="ROLLED_BACK", planSha256=stamp,
+                cid=load(journal/"created.json")["cid"]), "PARK_GENERATION_CHANGED")
+    return journal
+
+
 def window(batch, state, *, returning=False, routes=None):
     require(batch["strategy"] == "D-213" and set(batch["modules"]) == set(MODULES), "Distinta D-213 richiesta")
     require(ordinary_batch(batch), "Distinta R3 obsoleta. Rigenerare per module-install.")
@@ -117,15 +146,24 @@ def window(batch, state, *, returning=False, routes=None):
             dict(module=logical, window_run=window_run or "$WINDOW_RUN"))
         if window_run and not row and (state / window_run / (module + ".run")).is_file():
             steps[-1]["run"] = run_path(state, load(state / window_run / (module + ".run"))["run"]).name
-        if row:
+        stamp = row["planSha256"] if row else None
+        if returning and window_run:
+            journal = return_journal(batch, state, state/window_run, module)
+            if journal:
+                require(not stamp or stamp == journal.name, "WINDOW_PLAN_DRIFT")
+                stamp = None if (journal/"parked.json").exists() else journal.name
+        if stamp:
             back("Isolare " + module, "gestore modulo", "module-install.yml",
-                 dict(module=logical, return_plan=row["planSha256"]))
+                 dict(module=logical, return_plan=stamp))
     head = state / "gateway-head"
     applied = opened = False
     gateway_pending = None
     gateway_phase = "plan"
     if ready and head.is_file() and "gateway.json" in batch.get("access", {}).get("files", {}):
         gateway = load(head)
+        if returning and window_run and (state/window_run/"plan").exists() and (
+                gateway == load(state/window_run/"plan").get("gateway", {}).get("parent")):
+            gateway = None
         if gateway and gateway["status"] == "PENDING":
             gateway_pending = run_path(state, gateway["run"]).name
             gateway_phase = gateway["phase"]
@@ -147,6 +185,16 @@ def window(batch, state, *, returning=False, routes=None):
              "gateway-release.yml", dict(action="return", releaseRun=gateway["run"], receipt=gateway["digest"]))
     if returning:
         require(not head.exists() or (load(head) or {}).get("status") != "PENDING", "Transazione aperta")
+        if applied and not opened:
+            reverse.append(reverse.pop(0))  # Keep private AVVIO until the writers are parked.
+        if window_run:
+            work = state/window_run/"guard-retirement"
+            if (work/"backup.json").is_file() and not (work/"restored.json").exists():
+                pin = digest(load(work/"backup.json"))
+                action = "withdraw" if not (work/"withdrawn.json").exists() else "restore"
+                if action == "withdraw" or not reverse:
+                    reverse.insert(0, dict(step="Passaggio avviatori", owner="gestore", action=action,
+                        command='python3 -B -m tools.site_profile.detach_guard '+action+' "$BATCH" "$STATE" "$POWER" '+pin))
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
     gateway_votes = 0

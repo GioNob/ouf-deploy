@@ -248,9 +248,10 @@ def application(site, module, row, staging, binds, ctx=None):
     if module == "udp":
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
         env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
-    if module == "ingestion":
+    if module in ("ingestion", "semantic"):
         from .access import truststore_environment
         env.update(truststore_environment(module, "/trust/cacerts"))
+    if module == "ingestion":
         props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
         props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
         props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"
@@ -323,7 +324,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
             if "JDK_JAVA_OPTIONS" in env:
                 command = ["java", "-jar", "/app/" + jar]
-            if ctx and module in ("udp", "ingestion"):
+            if module in ("udp", "ingestion", "semantic"):
                 # Pin argv[0] across a musl launcher re-exec. The supervisor
                 # checks both the exact child command and its executable.
                 homes = [v.removeprefix("JAVA_HOME=") for v in defaults.get("Env") or []
