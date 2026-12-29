@@ -1,0 +1,177 @@
+"""Construct the D-213 inputs used by both the rehearsal and the offline delivery."""
+from datetime import timedelta
+import ipaddress
+import json
+from pathlib import Path
+import zipfile
+
+from tools.module_release import contract
+from tools.row_model_profiles import load, require
+from tools.site_profile import access, d213, foundation
+from tools.site_profile.d213 import MODULES
+
+REPO = Path(__file__).resolve().parents[2]
+SOCKET = "/var/run/docker.sock"
+
+
+def gateway_defaults(names):
+    refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
+                semanticProposalOwnerKeyEnv="PROPOSAL_OWNER_KEY", semanticDiscoveryOwnerKeyEnv="DISCOVERY_OWNER_KEY",
+                semanticReadOwnerKeyEnv="READ_OWNER_KEY", ingestionReadOwnerKeyEnv="INGESTION_OWNER_KEY",
+                udpReadOwnerKeyEnv="UDP_OWNER_KEY", gatewayOperationalOwnerKeyEnv="GATEWAY_SUMMARY_KEY",
+                ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
+    values = {"gateway."+name:value for name,value in refs.items()}
+    values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
+                   "services.bindings.ouf-source-api-adapter":"non-configurato.invalid",
+                   "services.ports.ouf-source-api-adapter":8443,
+                   "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
+                   "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
+    for name in names:
+        if name.startswith("gateway.rateLimits.") and ".openData." not in name:
+            defaults = dict(count=2000, timeWindowSeconds=60, key="remote_addr")
+            field = name.rsplit(".",1)[-1]
+            if field in defaults:
+                values[name] = defaults[field]
+    return {k:v for k,v in values.items() if k in names}
+
+
+def publisher_template():
+    modules = {}
+    memory = dict(onboarding=1536, udp=1536, ingestion=1024, semantic=3072, mcp=384)
+    for name in MODULES:
+        fields = contract.MCP_CI_COORDINATES+("transportSha256",) if name=="mcp" else contract.CI_COORDINATES+("artifactPrefix",)
+        ci = dict.fromkeys(fields)
+        modules[name] = dict(ci=ci,memoryMiB=memory[name])
+        if name=="mcp":
+            ci["publisherFormat"]="acquisition-mcp"
+            modules[name]["evidenceSha256"]=None
+        else:
+            ci["manifestSchema"]=f"ouf.{name}-tested-image.v1"
+    modules["semantic"]["ci"]["artifactPrefix"]="semantic-registry-governed-image"
+    gateway = dict(ci=dict.fromkeys(("repository","workflow","pullRequest","runId","runAttempt","artifactId",
+                                    "sourceCommit","zipSha256")), values={})
+    gateway["ci"]["repository"]="GioNob/ouf-api-gateway"
+    return modules, gateway
+
+
+def sql_directories(cfg):
+    sources = cfg["sources"]
+    result = {}
+    for name in MODULES:
+        if name=="mcp":
+            result[name] = sources[name]+"/internal/adapter/postgres/migrations"
+        else:
+            db = sources[name]+"/src/main/resources/db/"
+            result[name] = [db+"migration"] + ([db+"lot"] if name=="udp" else [])
+    return result
+
+
+def storage_profile(base, name, ip, image, jdk, previous, host):
+    from tools.storage import generation as g
+    modules = dict(onboarding=11001, udp=11002, ingestion=11003, semantic=11004, mcp=11005)
+    spaces = {k: {"name": k, "target": target} for k, target in
+              dict(journal="/stato/giornale", authority="/stato/autorita",
+                   index="/stato/indice", exports="/tmp").items()}
+    for module in modules:
+        for kind in ("tokens", "config"):
+            spaces[module + "." + kind] = {"name": module + "-" + kind, "target": "/" + kind}
+    clients = {}
+    for role in g.ROLES:
+        files = ([("OUF_ONBOARDING_STAGING_ACCESS_KEY_FILE", "access-key"),
+                  ("OUF_ONBOARDING_STAGING_SECRET_KEY_FILE", "secret-key")] if role == "onboarding"
+                 else [("AWS_SHARED_CREDENTIALS_FILE", "credentials")])
+        clients[role] = dict(jdk, name=name + "-" + role, uid=modules[role], destination="/storage",
+                             bucket=name + "-" + role, knownKey="health/" + name + "/" + role,
+                             credentialFormat="split" if role == "onboarding" else "aws-ini",
+                             credentialFiles=[dict(env=k, file=v) for k, v in files],
+                             truststore="truststore.p12", application="StorageClient")
+    server = dict(name=name, image=image, uid=10001, destination="/config", tlsDir="tls")
+    renewal = dict(schema="ouf.seaweedfs.cert-renewal.site.v1", host=host, port=9002,
+                   network=base.name, region="us-east-1", server=server, clients=clients,
+                   caCommonName=name + " CA", leafDays=2, leafThresholdDays=1, caDays=365, caThresholdDays=60)
+    return dict(generation=name, root=str(base / name), previous=previous, modules=modules, spaces=spaces, renewSeconds=3600,
+                renewal=renewal, ip=ip, advertiseIp="127.0.0.1", bindIp="0.0.0.0", dataDir="volume",
+                configDir="weed-config", dataTarget="/data", tmpTarget="/tmp", memoryBytes=1 << 30,
+                tmpBytes=64 << 20, pids=256, cpus=2, timeout=10, volumeMB=32, maxVolumes=128,
+                volume=18082, master=19332, filer=18882, clientDirs={r: r + "-s3" for r in g.ROLES},
+                identities={r: name + "-" + r for r in (*g.ROLES, "bootstrap")},
+                prefixes=dict(onboarding="managed-files/", udp=""), writeProbe="write-test", deniedProbe="denied")
+
+
+def jdk_profile(image, home, base):
+    from tools.storage import generation as g
+    row = dict(image=image, java=home + "/bin/java", keytool=home + "/bin/keytool",
+               cacerts=home + "/lib/security/cacerts", label="lab")
+    for field in ("keytool", "cacerts"):
+        row[field + "Sha256"] = g.docker("run", "--pull=never", "--rm", "--network=none",
+                                         "--entrypoint", "sha256sum", image, row[field]).split()[0]
+    work = base / "jdk"
+    work.mkdir()
+    raw = g.stores.keytool(row, work, "-list", "-rfc", "-keystore", row["cacerts"],
+                           "-storetype", "PKCS12", "-storepass", g.stores.PASSWORD)
+    row["trustedEntries"] = len(g.stores.listed(raw))
+    del row["label"]
+    return row
+
+
+def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, inbox, settings):
+    subnet = ipaddress.IPv4Network(cfg["subnet"])
+    ip = lambda i: str(subnet[i])
+    zone = settings["zone"]
+    site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
+                observer=settings["observer"], attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
+                domain="api."+zone, realm=settings["realm"], tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
+                iamHost="iam."+zone, iamPort=8443, client="ouf-mcp-server",
+                postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
+                              memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
+    storage = storage_profile(base, prefix, ip(61), cfg["weed"], {}, {"absent": True}, "storage."+zone)
+    storage["modules"] = {k:v[0] for k,v in MODULES.items()}
+    renewal = storage["renewal"]
+    renewal.update(network=network, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
+    for i, name in enumerate(sorted(MODULES), 1):
+        row = cfg["modules"][name]
+        m = site["modules"][name] = dict(row, database="new_"+name, role="app_"+name,
+                container=prefix+"-"+name, ip=ip(20+i), port=8080, tmpMiB=64)
+        if name == "mcp":
+            m["schemaProofSha256"] = proof
+        else:
+            m["maxRamPercentage"] = 75
+        if name in renewal["clients"]:
+            renewal["clients"][name].update(jdk[name], name=m["container"], uid=MODULES[name][0],
+                application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
+    clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
+    clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
+    if "publisher" in settings:
+        data.update(publisher=settings["publisher"], ipaCode=settings["ipaCode"],
+                    offices={settings["reviewOffice"]:dict(name=settings["officeName"], email=settings["officeEmail"])},
+                    catalog=dict(title=settings["catalogTitle"], description=settings["catalogDescription"]))
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
+    data["switches"] = dict.fromkeys(data["switches"], True)
+    def stamp(days):
+        return (start+timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
+    a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+zone,
+        exchangeHost="exchange."+zone, privatePort=8443, m8Ip=ip(41), m8Port=9443,
+        m8Host="batch."+zone, statePort=8444, timeoutSeconds=3, installationId=prefix,
+        eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
+        control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice=settings["reviewOffice"],
+        operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
+        humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
+        codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+    site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
+                                amministratore=settings["adminRole"], lettore="lettore", scadenza="scadenza"))
+    urls = access.origins(site)
+    a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
+    foundation.certificate_inputs(site, pg_uid)
+    computed = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
+    with zipfile.ZipFile(inbox/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
+        placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
+    values = gateway_defaults(placeholders) | a["gateway"]["values"]
+    adapter = "services.bindings.ouf-source-api-adapter"
+    if adapter in values:
+        values[adapter] = "non-configurato."+zone
+    missing = placeholders - computed.keys() - values.keys()
+    require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
+    a["gateway"] = dict(a["gateway"], values=values)
+    return site

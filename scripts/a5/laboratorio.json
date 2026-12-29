@@ -1,0 +1,39 @@
+{
+  "address": "192.0.2.10/24",
+  "admin": "admin",
+  "adminRole": "admin-lab",
+  "ambiente": "laboratorio",
+  "callback": "https://chat.ouf.test/callback",
+  "catalogDescription": "Dati sintetici",
+  "catalogTitle": "Catalogo di prova",
+  "custode": "laboratorio",
+  "decisionRef": "lab/D-180",
+  "deploy": {
+    "branch": "main",
+    "environmentId": 1,
+    "repository": "GioNob/ouf-deploy",
+    "repositoryId": 1,
+    "reviewerIds": [
+      1
+    ]
+  },
+  "dnsName": "host.ouf.test",
+  "etcdSubnet": "10.76.1.0/24",
+  "generation": "ouf-lab",
+  "ipaCode": "test_a",
+  "observer": "lab_reader",
+  "officeEmail": "dati@ouf.test",
+  "officeName": "Ufficio dati",
+  "operatorRole": "operator",
+  "owner": "office",
+  "publisher": "Editore di prova",
+  "realm": "lab",
+  "reviewOffice": "data",
+  "runner": false,
+  "runnerAccount": "ouf_runner",
+  "semanticService": "lab_semantic",
+  "subnet": "10.76.0.0/24",
+  "tenant": "lab",
+  "windowHours": 24,
+  "zone": "ouf.test"
+}

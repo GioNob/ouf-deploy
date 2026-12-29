@@ -1,0 +1,132 @@
+"""Bootstrap da installa.sh. Il supporto rimane immutato anche durante la ripresa."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.a5 import consegna as kit, machine as m
+from scripts.a5.machine import require, seed
+from tools.site_profile import foundation, ontopia
+
+
+def copy(source, target, mode=0o600):
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    seed.trusted(target.parent)
+    if not os.path.lexists(target):
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out, source.open("rb") as stream:
+            shutil.copyfileobj(stream, out)
+            os.fchmod(out.fileno(), mode)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, target)
+        seed.sync_directory(target.parent)
+    require(m.checked_file(target, mode=mode) == ontopia.file_hash(source),
+            "Ripristinare la copia approvata "+str(target))
+
+
+def complete(site, c, receipt):
+    require(site["files"] == {} and site["origin"].keys() == {"image"} and
+            all(receipt[k] == c[k] for k in ("generation","network","domain","iamHost","iamKind","previous"))
+            and receipt["root"] == site["root"] == c["paths"]["root"]
+            and receipt["subnet"] == site["postgres"]["subnet"] and receipt["secrets"] == site["secrets"]
+            and receipt["files"].keys() == {"ca.pem","truststore"}
+            and all(m.matches("[0-9a-f]{64}", v)
+                    for v in [receipt["networkId"], *receipt["files"].values()]),
+            "Verificare la ricevuta machine.json")
+    return dict(site, files=receipt["files"], origin=dict(site["origin"], networkId=receipt["networkId"]))
+
+
+def checkout(folder, code, commit):
+    def git(path, *args):
+        return subprocess.check_output(["git","-C",path,*args], env=dict(seed.ENV, GIT_NO_LAZY_FETCH="1",
+                                        GIT_NO_REPLACE_OBJECTS="1")).decode().strip()
+    if not os.path.lexists(code):
+        with tempfile.TemporaryDirectory(dir=code.parent) as tmp:
+            stage = Path(tmp)/"deploy"
+            stage.mkdir(mode=0o755)
+            git(stage, "init", "-q")
+            git(stage, "fetch", "-q", "--no-tags", str(folder/"codice.bundle"), "HEAD")
+            require(git(stage, "rev-parse","FETCH_HEAD") == commit, "Verificare codice.bundle")
+            git(stage, "checkout","-q","--detach",commit)
+            for path in [stage, *stage.rglob("*")]:
+                if not path.is_symlink() and ".git" not in path.parts:
+                    path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+            stage.rename(code)
+            seed.sync_directory(code.parent)
+    seed.trusted(code/".git")
+    require(git(code,"rev-parse","HEAD") == commit and not git(code,"status","--porcelain","--","scripts","tools"),
+            "Ripristinare il clone deploy approvato")
+
+
+def install(folder):
+    kit.build(folder)
+    c = kit.read(folder/"macchina.json")
+    cfg = kit.read(folder/"servizi.json")
+    site = kit.read(folder/"ingressi/sito.json")
+    data = kit.read(folder/kit.RAW)
+    root = Path(site["root"])
+    code = Path(site["access"]["codeRoot"])
+    media = Path(cfg["machine"]).parent
+    seed.trusted(media.parent)
+    marker = media/"macchina.pronta"
+    pin = ontopia.file_hash(folder/kit.SUMS).encode()
+    if not os.path.lexists(media):
+        m.publish_directory(media, lambda target: foundation.put(target/"consegna", pin))
+    seed.trusted(media)
+    m.checked_file(media/"consegna", mode=0o600)
+    require((media/"consegna").read_bytes() == pin, "Riprendere con la stessa consegna")
+    # Only the public runner archive is reachable by its unprivileged account.
+    media.chmod(0o711)
+    for name in ("macchina.json", "servizi.json"):
+        copy(folder/name, media/name)
+    for name in ("pacchetti", "ingressi", "sorgenti", "ontopia"):
+        for path in (folder/name).rglob("*"):
+            if path.is_file() and path.name != "avvio.tar":
+                copy(path, media/path.relative_to(folder))
+    if "archive" in cfg["runner"]:
+        copy(folder/"pacchetti/runner.tgz", Path(cfg["runner"]["archive"]), 0o644)
+    if not os.path.lexists(marker):
+        subprocess.run([sys.executable,"-I","-B",m.HERE/"machine.py","prepara",cfg["machine"]], check=True)
+        foundation.put(marker, pin)
+    m.checked_file(marker, mode=0o600)
+    require(marker.read_bytes() == pin, "Verificare la consegna preparata")
+    owner = m.Host(c)
+    receipt = seed.private_record(root/"machine.json")
+    require(owner.state["plan"] == receipt["plan"] == seed.digest(seed.canonical([owner.machine,c]))
+            and set(owner.state["done"]) == set(m.STEPS) and owner.state["pending"] is None
+            and receipt["networkId"] == owner.state["done"]["reti"][c["network"]],
+            "Controllare la preparazione macchina")
+    checkout(folder, code, data["commit"])
+    for path in (folder/"inbox").iterdir():
+        copy(path, root/"inbox"/path.name)
+    foundation.put(Path(cfg["site"]), kit.encode(complete(site, c, receipt)))
+    for role, ident in data["images"].items():
+        def loaded():
+            result = subprocess.run(["docker","image","inspect","-f","{{.Id}}",ident],
+                                    capture_output=True, env=seed.ENV)
+            return result.returncode == 0 and result.stdout.decode().strip() == ident
+        if not loaded():
+            seed.run("docker","image","load","--input",folder/"immagini"/(role+".tar"))
+            require(loaded(), "Verificare ID immagine "+role)
+    return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"])
+
+
+if __name__ == "__main__":
+    import fcntl
+    os.umask(0o077)
+    try:
+        fd = os.open("/srv", os.O_DIRECTORY|os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        sys.exit(install(Path.cwd()))
+    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired):
+        sys.exit(75)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(75 if exc.returncode == 75 else 2)
+    except Exception as exc:
+        print(exc if isinstance(exc,m.Stop) else "Verificare la consegna e i permessi "+type(exc).__name__, file=sys.stderr)
+        sys.exit(2)

@@ -174,7 +174,7 @@ def audience(value):
     return mapper(value, "audience", **{"included.custom.audience":value})
 
 
-def realm(site, out, read, callback):
+def realm(site, out, read, callback, *, sample_users=True):
     plan = load(out/"authorization.json")
     facts = dict(site["access"]["observation"]["facts"])
     for delta in (load(out/"iam-additions.json"), plan["iamAfterAccess"]):
@@ -235,7 +235,7 @@ def realm(site, out, read, callback):
     # Baseline confidential audience client for the gateway. No login or service account.
     clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
                         directAccessGrantsEnabled=False, serviceAccountsEnabled=False, defaultClientScopes=[]))
-    for role, assignment in plan["roles"].items():
+    for role, assignment in (plan["roles"].items() if sample_users else ()):
         users.append(dict(username=role, firstName=role, lastName="Lab", email=role+"@lab.test",
                           emailVerified=True, enabled=True, realmRoles=[assignment],
                           attributes={"tenant_id":[plan["tenant"]], "ouf_actor_type":["HUMAN"]},

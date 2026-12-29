@@ -222,6 +222,16 @@ def verify_retirement(parent, proposal):
 
 
 def window_parent(cfg, state, req, run, get):
+    def origin(parent, request):
+        source = get("/actions/runs/" + parent.name)
+        need(str(source["id"]) == parent.name and source["conclusion"] == "success"
+             and source["path"] == ".github/workflows/d213-databases.yml"
+             and source["head_sha"] == req["commit"] and source["actor"]["id"] == run["actor"]["id"]
+             and source["updated_at"] <= run["created_at"], "WINDOW_RUN_DRIFT")
+    return bind_window(cfg, state, req, origin)
+
+
+def bind_window(cfg, state, req, origin):
     parent = state / req["windowRun"]
     gateway_step = req.get("operation") == "gateway-release"
     module = "gateway-AVVIO" if gateway_step else req["module"]
@@ -236,11 +246,7 @@ def window_parent(cfg, state, req, run, get):
          and read(parent / "approvals") == ["apply"]
          and read(parent / "apply.review")["request"] == dict(request, phase="apply", digest=digest(proposal)),
          "WINDOW_PARENT_DRIFT")
-    source = get("/actions/runs/" + parent.name)
-    need(str(source["id"]) == parent.name and source["conclusion"] == "success"
-         and source["path"] == ".github/workflows/d213-databases.yml"
-         and source["head_sha"] == req["commit"] and source["actor"]["id"] == run["actor"]["id"]
-         and source["updated_at"] <= run["created_at"], "WINDOW_RUN_DRIFT")
+    origin(parent, request)
     records = read(parent / "bootstrap.result")
     group = read(parent / "apply.result")
     peer = group["instanceReceipt"]

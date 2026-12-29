@@ -1,0 +1,167 @@
+"""Root-only, single-host lab custodian for the installed D-213 executor."""
+import contextlib
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import sys
+
+from scripts.a5 import machine as m
+from scripts.a5.machine import require
+from tools.module_release.contract import digest
+from tools.module_release.install_contract import SCHEMA
+from tools.site_profile import foundation
+
+
+def vote(work, name, pin, plan):
+    path = work/("rilascio-"+name+".sha256")
+    if not path.exists():
+        print("Custode laboratorio, esaminare", plan, "e depositare", pin, "in", path)
+        raise TimeoutError
+    m.checked_file(path, mode=0o600)
+    require(path.read_text().strip() == pin, "Riesaminare piano e impronta in "+str(path))
+
+
+def job(batch, flow, plan):
+    step = flow["next"]
+    if step["workflow"] == "d213-databases.yml":
+        return "banche", dict(operation="d213-databases")
+    if step["workflow"] == "module-install.yml":
+        return step["step"], dict(operation="module-install", module=step["step"], schema=SCHEMA)
+    require(step["workflow"] == "gateway-release.yml", "Completare "+step["step"])
+    ci = batch["access"]["gatewayCI"]
+    fields = dict(operation="gateway-release", sourceRun=str(ci["runId"]), sourcePr=str(ci["pullRequest"]),
+                  sourceCommit=ci["sourceCommit"], artifact=str(ci["artifactId"]))
+    if flow["steps"][4]["done"] or step.get("run") == number(plan, "apertura"):
+        return "apertura", dict(fields, opening="chatbot")
+    return "gateway", fields
+
+
+def number(plan, name):
+    # Disjoint from normal run names in this empty, local-only installation.
+    return str(10**19 + int(digest([plan,name])[:15], 16))
+
+
+def advance(host, batch, flow):
+    import fcntl
+    from scripts.a5.services import A2
+    require(host.local and host.c["custodian"] == host.r["custode"] == host.r["ambiente"] == "laboratorio"
+            and os.geteuid() == 0 and sys.flags.isolated, "Richiesto custode locale laboratorio")
+    with contextlib.ExitStack() as stack:
+        installation = os.open(A2.parent, os.O_DIRECTORY)
+        stack.callback(os.close, installation)
+        fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        sys.path.insert(0, str(A2/"lib"))
+        stack.callback(sys.path.pop, 0)
+        import store
+        import mandate
+        lock = stack.enter_context(store.trusted(A2/"lock", private=True).open("rb"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cfg = store.complete_policy(A2)
+        phase = host.draft if batch["status"] == "DRAFT" else (
+            host.live if batch["ontopia"]["phase"] == "ACKED" else host.created)
+        require(cfg == store.read(phase/"a2.json") and batch == store.read(phase/"d213.json"),
+                "Verificare il profilo A2 installato e la distinta")
+        try:
+            execute(host, cfg, batch, flow, A2/"state")
+        except mandate.Held as exc:
+            raise m.Stop("A2 locale — controllare il giornale "+str(A2/"state")+" ("+str(exc)+")") from None
+
+
+def execute(host, cfg, batch, flow, state):
+    import d213
+    import gateway_bundle
+    import gateway_operation
+    import mandate
+    import module_operation
+    import store
+    from module_release.operation import confirm
+
+    name, fields = job(batch, flow, host.plan)
+    run = number(host.plan, name)
+    parent = number(host.plan, "banche")
+    directory = state/run
+    binding = dict(installation=host.plan, custode=host.c["custodian"], commit=cfg["commit"])
+    require(flow["next"].get("run", run) == run, "Riconciliare la finestra A2 esistente")
+    if name == "banche":
+        path = host.work/"finestra.json"
+        if not path.exists():
+            end = datetime.now(timezone.utc)+timedelta(hours=host.r["windowHours"])
+            foundation.put(path, m.seed.canonical(dict(binding, until=end.strftime("%Y-%m-%dT%H:%M:%SZ"))))
+        record = store.read(path)
+        fields["until"] = record["until"]
+        require(record == dict(binding, until=fields["until"]), "Riesaminare la finestra di laboratorio")
+    elif name != "apertura":
+        fields["windowRun"] = parent
+    request = dict(fields, commit=cfg["commit"], attempt="1", run=run, phase="plan")
+    request["digest"] = mandate.intent(request)
+    gateway = fields["operation"] == "gateway-release"
+    plan = directory/("gateway.plan" if gateway else "plan")
+
+    def origin(path, req):
+        require(path.name == parent and store.read(path/"custode") == binding and
+                req["operation"] == "d213-databases" and req["until"] == store.read(host.work/"finestra.json")["until"],
+                "Finestra locale di un altro custode")
+        vote(host.work, "banche", digest(store.read(path/"plan")), path/"plan")
+        vote(host.work, "bootstrap", digest(store.read(path/"apply.result")), path/"apply.result")
+
+    class LocalGateway(gateway_operation.GatewayRelease):
+        def publisher(self, profile, req, token):
+            # The authority artifact identifies M8. The release ZIP is produced
+            # from that same checkout and pinned independently by the D-213 plan.
+            ci = batch["access"]["gatewayCI"]
+            require(profile["source"] == {k:ci[k] for k in ("repository","workflow")}
+                    and ci == host.site["access"]["gateway"]["ci"], "Verificare provenienza Gateway")
+            archive = store.trusted(host.root/"inbox"/(ci["zipSha256"]+".zip"), private=True)
+            require(archive.stat().st_size <= gateway_bundle.LIMIT, "Verificare archivio Gateway")
+            return ci, gateway_bundle.verify(archive.read_bytes(), ci, profile["values"])
+
+    def dispatch(req):
+        mandate.validate(req, cfg)
+        review = digest([binding, req])
+        if "windowRun" in req:
+            review = d213.bind_window(cfg, state, req, origin)
+        if not directory.exists():
+            require(req["phase"] == "plan", "Manca la pianificazione A2")
+            store.begin_plan(directory)
+        elif not any(directory.iterdir()):
+            store.save(directory/"approvals", [])
+        confirm(directory, "custode", binding)
+        ledger = store.read(directory/"approvals")
+        if req["phase"] != "plan" and "windowRun" not in req:
+            if ledger == [] and req["phase"] == "apply":
+                store.consume_approval(directory, "apply", 1)
+            else:
+                require(ledger == ["apply"], "Verificare l'approvazione A2")
+        else:
+            require(ledger == [], "Approvazione già consumata")
+        if name == "banche":
+            result = d213.execute(cfg, state, req, review)
+        elif gateway:
+            result = LocalGateway(cfg, state, req).execute(review, None)
+        else:
+            runner = cfg["runnerName"]
+            identity = mandate.install_host(req, cfg, runner, state)
+            if req["phase"] == "plan":
+                confirm(directory, "plan.host", identity)
+            else:
+                confirm(state, "install-host-"+req["digest"], identity)
+            confirm(directory, req["phase"]+".execution",
+                    mandate.install_execution(req, runner, int(run), review))
+            result = module_operation.ModuleInstall(cfg, state, req).execute(review)
+        if result["status"] == "RETRY":
+            raise TimeoutError
+        return result
+
+    require(not any(directory.glob("*.held")), "A2 fermo, riconciliare il giornale "+str(directory))
+    if not plan.exists():
+        require(dispatch(request)["status"] == "PLANNED", "Verificare piano "+name)
+    record = store.read(plan)
+    pin = digest(record if gateway or name == "banche" else record["plan"])
+    vote(host.work, name, pin, plan)
+    result = dispatch(dict(request, phase="apply", digest=pin))
+    require(result["status"] == ("APPLIED" if gateway else "READY"), "Verificare esito "+name)
+    if name == "banche":
+        vote(host.work, "bootstrap", result["digest"], directory/"apply.result")
+        result = dispatch(dict(request, phase="bootstrap", digest=result["digest"]))
+        require(result["status"] == "CREATED", "Verificare bootstrap")
+    print("Ricevuta A2 locale", name, result["status"])

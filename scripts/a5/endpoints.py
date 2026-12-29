@@ -123,7 +123,7 @@ class Services:
             ip = self.s["iamHost"]
         else:
             folder, clients = self.root/"iam", self.root/"clients"
-            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"])
+            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"],sample_users=False)
             env = self.work/"iam.env"
             base.put(env,("KC_BOOTSTRAP_ADMIN_USERNAME="+opt["admin"]+"\nKC_BOOTSTRAP_ADMIN_PASSWORD="
                           +(clients/"master").read_text()+"\n").encode())

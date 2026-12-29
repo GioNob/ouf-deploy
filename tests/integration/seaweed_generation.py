@@ -13,35 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.storage import generation as g
 
 
+from tools.site_profile.first_site import storage_profile, jdk_profile
+
+
 def fixture(base, name, ip, image, jdk, previous):
-    modules = dict(onboarding=11001, udp=11002, ingestion=11003, semantic=11004, mcp=11005)
-    spaces = {k: {"name": k, "target": target} for k, target in
-              dict(journal="/stato/giornale", authority="/stato/autorita",
-                   index="/stato/indice", exports="/tmp").items()}
-    for module in modules:
-        for kind in ("tokens", "config"):
-            spaces[module + "." + kind] = {"name": module + "-" + kind, "target": "/" + kind}
-    clients = {}
-    for role in g.ROLES:
-        files = ([("OUF_ONBOARDING_STAGING_ACCESS_KEY_FILE", "access-key"),
-                  ("OUF_ONBOARDING_STAGING_SECRET_KEY_FILE", "secret-key")] if role == "onboarding"
-                 else [("AWS_SHARED_CREDENTIALS_FILE", "credentials")])
-        clients[role] = dict(jdk, name=name + "-" + role, uid=modules[role], destination="/storage",
-                             bucket=name + "-" + role, knownKey="health/" + name + "/" + role,
-                             credentialFormat="split" if role == "onboarding" else "aws-ini",
-                             credentialFiles=[dict(env=k, file=v) for k, v in files],
-                             truststore="truststore.p12", application="StorageClient")
-    server = dict(name=name, image=image, uid=10001, destination="/config", tlsDir="tls")
-    renewal = dict(schema="ouf.seaweedfs.cert-renewal.site.v1", host=name + ".test", port=9002,
-                   network=base.name, region="us-east-1", server=server, clients=clients,
-                   caCommonName=name + " CA", leafDays=2, leafThresholdDays=1, caDays=365, caThresholdDays=60)
-    return dict(generation=name, root=str(base / name), previous=previous, modules=modules, spaces=spaces, renewSeconds=3600,
-                renewal=renewal, ip=ip, advertiseIp="127.0.0.1", bindIp="0.0.0.0", dataDir="volume",
-                configDir="weed-config", dataTarget="/data", tmpTarget="/tmp", memoryBytes=1 << 30,
-                tmpBytes=64 << 20, pids=256, cpus=2, timeout=10, volumeMB=32, maxVolumes=128,
-                volume=18082, master=19332, filer=18882, clientDirs={r: r + "-s3" for r in g.ROLES},
-                identities={r: name + "-" + r for r in (*g.ROLES, "bootstrap")},
-                prefixes=dict(onboarding="managed-files/", udp=""), writeProbe="write-test", deniedProbe="denied")
+    return storage_profile(base, name, ip, image, jdk, previous, name + ".test")
 
 
 def inventory(cfg):
@@ -65,21 +41,6 @@ def ready(cfg):
         g.check(result["status"] == "RETRY", result["reason"])
         time.sleep(2)
     raise RuntimeError(result["reason"])
-
-
-def jdk_profile(image, home, base):
-    row = dict(image=image, java=home + "/bin/java", keytool=home + "/bin/keytool",
-               cacerts=home + "/lib/security/cacerts", label="lab")
-    for field in ("keytool", "cacerts"):
-        row[field + "Sha256"] = g.docker("run", "--pull=never", "--rm", "--network=none",
-                                         "--entrypoint", "sha256sum", image, row[field]).split()[0]
-    work = base / "jdk"
-    work.mkdir()
-    raw = g.stores.keytool(row, work, "-list", "-rfc", "-keystore", row["cacerts"],
-                           "-storetype", "PKCS12", "-storepass", g.stores.PASSWORD)
-    row["trustedEntries"] = len(g.stores.listed(raw))
-    del row["label"]
-    return row
 
 
 def start_clients(base, cfg):

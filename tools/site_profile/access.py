@@ -62,6 +62,15 @@ def gateway_values(site, urls, data):
     return values | oauth(urls["issuer"], urls["public"])
 
 
+def executor_values(site):
+    a = site["access"]
+    data = _open_data_projection(open_data_settings(a["openData"]))
+    values = a["gateway"]["values"] | gateway_values(site, origins(site), data)
+    if "gateway.analysisStartKeyEnv" in values:
+        values["gateway.analysisStartKeyFile"] = site["root"]+"/m8-"+a["installationId"]+"/config/startKey"
+    return values
+
+
 def oauth(issuer, public):
     # RFC 9728, checked against release_family_public_mcp.oauth_profile_values in the integration test.
     metadata = dict(authorization_servers=[issuer], bearer_methods_supported=["header"],

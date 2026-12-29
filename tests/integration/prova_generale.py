@@ -32,9 +32,12 @@ from scripts.a5 import machine
 import seaweed_generation as sea
 import site_access
 import prova_postgres
+from tools.site_profile import first_site
+from scripts.a5 import artifacts
+from tools.site_profile.first_site import publisher_template, gateway_defaults, sql_directories
+from scripts.a5.artifacts import run, docker, weed_image, copy_pin, schema_proof, WEED
 
 SOCKET = "/var/run/docker.sock"
-WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
 MODULES = d213.MODULES
 STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso spegni".split()
 
@@ -50,59 +53,12 @@ def phase(number):
         elapsed = time.monotonic_ns() - started
         print("Misura", number, (elapsed-waits[0])//1_000_000, waits[0]//1_000_000, flush=True)
 
-def gateway_defaults(names):
-    refs = dict(delegationKeyEnv="DELEGATION_KEY", sourceRevisionOwnerKeyEnv="ONBOARDING_OWNER_KEY",
-                semanticProposalOwnerKeyEnv="PROPOSAL_OWNER_KEY", semanticDiscoveryOwnerKeyEnv="DISCOVERY_OWNER_KEY",
-                semanticReadOwnerKeyEnv="READ_OWNER_KEY", ingestionReadOwnerKeyEnv="INGESTION_OWNER_KEY",
-                udpReadOwnerKeyEnv="UDP_OWNER_KEY", gatewayOperationalOwnerKeyEnv="GATEWAY_SUMMARY_KEY",
-                ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
-    values = {"gateway."+name:value for name,value in refs.items()}
-    values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
-                   "services.bindings.ouf-source-api-adapter":"non-configurato.invalid",
-                   "services.ports.ouf-source-api-adapter":8443,
-                   "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
-                   "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
-    for name in names:
-        if name.startswith("gateway.rateLimits.") and ".openData." not in name:
-            defaults = dict(count=2000, timeWindowSeconds=60, key="remote_addr")
-            field = name.rsplit(".",1)[-1]
-            if field in defaults:
-                values[name] = defaults[field]
-    return {k:v for k,v in values.items() if k in names}
-
-
 def template():
-    modules = {}
-    memory = dict(onboarding=1536, udp=1536, ingestion=1024, semantic=3072, mcp=384)
-    for name in MODULES:
-        fields = contract.MCP_CI_COORDINATES+("transportSha256",) if name=="mcp" else contract.CI_COORDINATES+("artifactPrefix",)
-        ci = dict.fromkeys(fields)
-        modules[name] = dict(ci=ci,memoryMiB=memory[name])
-        if name=="mcp":
-            ci["publisherFormat"]="acquisition-mcp"
-            modules[name]["evidenceSha256"]=None
-        else:
-            ci["manifestSchema"]=f"ouf.{name}-tested-image.v1"
-    modules["semantic"]["ci"]["artifactPrefix"]="semantic-registry-governed-image"
-    gateway = dict(ci=dict.fromkeys(("repository","workflow","pullRequest","runId","runAttempt","artifactId",
-                                    "sourceCommit","zipSha256")), values={})
-    gateway["ci"]["repository"]="GioNob/ouf-api-gateway"
+    modules, gateway = publisher_template()
     sources = {k:"/lab/"+v for k,v in dict(onboarding="wt-580b",mcp="wt-675",gateway="wt-629",
                                            ingestion="wt-663",semantic="wt-641",udp="wt-601").items()}
     return dict(modules=modules,gateway=gateway,sources=sources,snapshot="/lab/snapshot",
                 postgres=None,apisix=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
-
-
-def sql_directories(cfg):
-    sources = cfg["sources"]
-    result = {}
-    for name in MODULES:
-        if name=="mcp":
-            result[name] = sources[name]+"/internal/adapter/postgres/migrations"
-        else:
-            db = sources[name]+"/src/main/resources/db/"
-            result[name] = [db+"migration"] + ([db+"lot"] if name=="udp" else [])
-    return result
 
 
 def lab_root(name):
@@ -132,50 +88,6 @@ def save(path, value):
     put(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
 
 
-def copy_pin(source, dest, pin):
-    require(contract.matches(contract.SHA, pin) and not source.is_symlink(), "SHA-256 " + source.name)
-    if dest.exists():
-        require(ontopia.file_hash(dest) == pin, "Archivio cambiato " + dest.name)
-        return
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        target = Path(tmp)/"zip"
-        with source.open("rb") as src, target.open("xb") as out:
-            require(contract.checksum(src, out) == pin, "Impronta " + source.name)
-        target.rename(dest)
-
-
-def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
-    proof = len(args) > 2 and args[2] == HERE/"test_postgres_generation.py"
-    try:
-        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        if proof:
-            raise ValueError("Prova PostgreSQL " + type(exc).__name__) from None
-        raise
-    if result.returncode:
-        if proof:
-            raise prova_postgres.failure(result.stderr)
-        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
-            raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
-        print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
-        raise TimeoutError
-    return result.stdout.decode().strip()
-
-
-def docker(*args, **kw):
-    return run("/usr/bin/docker", "--host", "unix://" + SOCKET, *args, **kw)
-
-
-def weed_image():
-    lock = load(REPO/"releases/seaweedfs-452-generation33-candidate-lock-20261104.json")
-    # Docker classic, OCI and the historical daemon can show different IDs for this archive.
-    images = set(docker("image", "ls", "-aq", "--no-trunc").splitlines())
-    for ident in (WEED, lock["image"]["configDigest"], lock["image"]["manifestDigest"]):
-        if ident in images:
-            return ident
-    raise ValueError("SeaweedFS ID")
-
-
 def apply(root, name, runner, profile, status):
     """729: replace local plan/apply dispatch here, preserving the approval on RETRY."""
     path = root / (name + ".approval")
@@ -197,52 +109,7 @@ def stop_label(label):
 
 
 def collect(root, source, cfg):
-    inbox = root/"new/inbox"
-    inbox.mkdir(parents=True, exist_ok=True)
-    rows = cfg["modules"]
-    require(rows.keys() == MODULES.keys(), "Servono cinque moduli")
-    require(all(type(row["memoryMiB"]) is int and row["memoryMiB"] > 64 for row in rows.values()), "Memoria")
-    cfg["recovery"] = DEFAULTS | cfg.get("recovery", {})
-    for name, row in {**rows, "gateway": cfg["gateway"]}.items():
-        ci = row["ci"]
-        pin = ci["zipSha256"]
-        require(contract.matches(contract.SHA, pin), name)
-        dest = inbox/(pin+".zip")
-        copy_pin(source/(name+".zip"), dest, pin)
-        print(name, ci["sourceCommit"], pin, flush=True)
-        if name == "gateway":
-            with zipfile.ZipFile(dest) as z:
-                require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
-                bundle = json.loads(z.read("bundle.json"))
-                require(bundle["sourceCommit"] == ci["sourceCommit"], "Commit Gateway")
-                names = {p["name"] for p in bundle["placeholders"]}
-                require("gateway.managedUploadMediaTypes" not in names or
-                        "gateway.managedUploadMediaTypes" in row["values"], "Manca gateway.managedUploadMediaTypes")
-            continue
-        d213._package(dict(module=name, ci=ci), name)
-        with tempfile.TemporaryFile() as archive:
-            facts = contract.package(dict(ci=ci, inbox=str(inbox)), archive,
-                                     migrations_field="flywayMigrations" if name == "semantic" else None)
-            jar = MODULES[name][-1]
-            if jar:
-                loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
-                history = d213.java_rows(archive, jar, loc, facts.get("migrations"))
-                save(root/(name+"-history.json"), history)
-            else:
-                pin = row["evidenceSha256"]
-                require(contract.matches(contract.SHA, pin), name)
-                copy_pin(source/"evidence.zip", inbox/(pin+".zip"), pin)
-                with tempfile.TemporaryDirectory(dir=root) as tmp:
-                    d213.evidence_sql(row, facts, inbox, Path(tmp))
-    for role in (*MODULES, "gateway"):
-        checkout = Path(cfg["sources"][role])
-        require(run("git", "-C", checkout, "rev-parse", "HEAD") ==
-                (cfg["gateway"] if role == "gateway" else rows[role])["ci"]["sourceCommit"], "Checkout " + role)
-        require(not run("git", "-C", checkout, "status", "--porcelain", "--untracked-files=no"), "Checkout modificato")
-    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
-    save(inbox/(contract.digest(matrix)+".json"), matrix)
-    save(root/"policy.json", load(source/"policy.json"))
-    save(root/"lock.json", cfg)
+    return artifacts.collect(root, source, cfg, run=run)
 
 
 def certificates(root, site, pg_uid):
@@ -276,23 +143,6 @@ def container(label, name, args, start=True):
     return foundation.container(docker, label, name, args, start)
 
 
-def schema_proof(root, cfg):
-    inbox = root/"new/inbox"
-    row = cfg["modules"]["mcp"]
-    save(inbox/"proof-input.json", dict(modules=dict(mcp=row)))
-    path = root/"schema.json"
-    if not path.exists():
-        env = dict(os.environ, OUF_D213_EMPTY="1", OUF_D213_SITE=str(inbox/"proof-input.json"),
-                   OUF_SQL_HISTORY=str(root),
-                   OUF_SQL_DIRECTORIES=json.dumps(sql_directories(cfg)), POSTGIS_IMAGE=cfg["postgres"])
-        out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
-                  "SeparatePostgres.test_real_migrations", env=env, timeout=1200)
-        match = re.search(r"MCP schemaProofSha256 ([0-9a-f]{64})", out)
-        require(match, "Prova PostgreSQL assente o saltata")
-        save(path, match[1])
-    return load(path)
-
-
 def prepare(root, cfg, label):
     base = root/"new"
     sea.g.verify_empty(base / root.name)
@@ -311,65 +161,26 @@ def prepare(root, cfg, label):
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
     origin = dict(image=pg, networkId=net)
-    site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
-                observer="lab_reader", attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
-                domain="api."+prefix+".test", realm="lab", tenant="lab", audience="ouf-api", gatewayPort=443,
-                iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
-                postgres=dict(container=prefix+"-pg", network=prefix, subnet=str(subnet), volume=prefix+"-data",
-                              memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
-    storage = sea.fixture(base, prefix, ip(61), weed, {}, {"absent": True})
-    storage["modules"] = {k:v[0] for k,v in MODULES.items()}
-    renewal = storage["renewal"]
-    renewal.update(network=prefix, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
-    for i, (name, row) in enumerate(cfg["modules"].items(), 1):
-        m = site["modules"][name] = dict(row, database="new_"+name, role="app_"+name,
-                container=prefix+"-"+name, ip=ip(20+i), port=8080, tmpMiB=64)
-        if name == "mcp":
-            m["schemaProofSha256"] = proof
-        else:
-            m["maxRamPercentage"] = 75
-        if name in sea.g.ROLES:
-            p = dict(ci=row["ci"], inbox=str(base/"inbox"), dockerSocket=SOCKET)
-            with tempfile.TemporaryFile() as archive:
-                facts = contract.package(p, archive)
-                archive.seek(0)
-                instance.Docker(p).load(archive, facts)
-            with tempfile.TemporaryDirectory(dir=root) as work:
-                jdk = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
-            renewal["clients"][name].update(jdk, name=m["container"], uid=MODULES[name][0],
-                application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
-    clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
-    clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
-    data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
-    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
-    data["switches"] = dict.fromkeys(data["switches"], True)
     if not (root/"date").exists():
         save(root/"date", datetime.now(timezone.utc).isoformat())
     start = datetime.fromisoformat(load(root/"date"))
-    stamp = lambda days: (start+timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
-    a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+prefix+".test",
-        exchangeHost="exchange."+prefix+".test", privatePort=8443, m8Ip=ip(41), m8Port=9443,
-        m8Host="batch."+prefix+".test", statePort=8444, timeoutSeconds=3, installationId=prefix,
-        eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
-        control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice="data",
-        operatorRole="operator", owner="office", renewSeconds=45, iamKind="keycloak-ouf",
-        humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
-        codeRoot=code_root(root).as_posix(), exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
-    site["authorization"] = dict(roles=dict(titolare="csv", openData="csv", vocabolari="esperto",
-                                amministratore="admin-lab", lettore="lettore", scadenza="scadenza"))
-    urls = access.origins(site)
-    a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
+    jdk = {}
+    for name in sea.g.ROLES:
+        row = cfg["modules"][name]
+        p = dict(ci=row["ci"], inbox=str(base/"inbox"), dockerSocket=SOCKET)
+        with tempfile.TemporaryFile() as archive:
+            facts = contract.package(p, archive)
+            archive.seek(0)
+            instance.Docker(p).load(archive, facts)
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            jdk[name] = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
     pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
                     "--entrypoint", "id", pg, "-u", "postgres")
+    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet)), proof, origin, start, jdk, int(pg_uid),
+                           code_root(root).as_posix(), base/"inbox",
+                           dict(zone=prefix+".test", tenant="lab", realm="lab", observer="lab_reader",
+                                adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
     certificates(root, site, int(pg_uid))
-    computed = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
-    with zipfile.ZipFile(base/"inbox"/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
-        placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
-    values = gateway_defaults(placeholders) | a["gateway"]["values"]
-    missing = placeholders - computed.keys() - values.keys()
-    require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
-    a["gateway"] = dict(a["gateway"], values=values)
     mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
     for path in [mirror, *mirror.rglob("*")]:
         os.chown(path, 0, MODULES["semantic"][0])

@@ -52,7 +52,16 @@ def parameters(cfg):
                 errors.append("Compilare "+name)
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
-    check(cfg, model(), "")
+    spec = model()
+    if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
+        r = cfg["runner"]
+        if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
+                or r.get("ambiente") != "laboratorio" or r.get("custode") != "laboratorio"
+                or type(r.get("windowHours")) is not int or r["windowHours"] <= 0):
+            errors.append("Runner locale riservato al custode laboratorio in ambiente laboratorio")
+        cfg = dict(cfg, runner={k:r.get(k) for k in ("label","unit")})
+        spec["runner"] = dict(label="", unit="")
+    check(cfg, spec, "")
     return errors
 
 
@@ -175,6 +184,7 @@ class Host:
         self.site = self.inputs.get("site") if isinstance(self.inputs.get("site"),dict) else {}
         self.a2 = self.inputs.get("a2Base", {})
         self.r = cfg["runner"]
+        self.local = self.r.get("mode") == "locale"
         self.check("Controllare la consegna di machine.py", self.machine)
         if self.c.get("iamKind") == "existing-iam":
             for key in ("profile","snapshot","receipt"):
@@ -265,6 +275,8 @@ class Host:
 
     def routing(self):
         a2, r = self.a2, self.r
+        require(not self.local or self.c["custodian"] == self.r["custode"] == "laboratorio",
+                "Verificare il custode del laboratorio")
         runner.binding(dict(self.c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
                             runnerLabel=r["label"], runnerUnit=r["unit"]))
         routes = self.inputs["routes"]
@@ -318,9 +330,9 @@ class Host:
         self.check("Verificare runner e checkout", self.routing)
         self.check("Controllare IAM", self.check_iam)
         self.check("Correggere access.codeRoot", lambda: self.code_root())
-        self.check("Installare l'archivio runner fissato", lambda: self.archive())
-        if self.state is None or "runner" not in self.state["done"]:
-            if self.state is None or self.state["pending"] != "runner":
+        if not self.local:
+            self.check("Installare l'archivio runner fissato", self.archive)
+            if os.path.lexists(self.r["tokenFile"]):
                 self.check("Preparare il file privato del token runner", self.token)
         for k, v in self.cfg["sources"].items():
             self.check("Verificare il percorso sorgente "+k, lambda: trusted(v))
@@ -563,6 +575,10 @@ class Host:
         flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
         upcoming = flow["next"]
         print("Prossimo passo", upcoming["step"], upcoming.get("workflow") or "")
+        if self.local:
+            from scripts.a5.local_a2 import advance
+            advance(self, batch, flow)
+            return
         if upcoming.get("run"):
             print("Riprendere il run", upcoming["run"], "senza nuovo invio")
         if (upcoming.get("workflow") or "").endswith(".yml"):
@@ -571,6 +587,21 @@ class Host:
                 print("Comando per il responsabile autorizzato", dispatch(upcoming))
             self.register()
         raise TimeoutError
+
+    def local_steps(self, batch, *, opening):
+        while True:
+            steps = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
+            if opening:
+                ready = steps[-2]["done"]
+            else:
+                ready = steps[4]["done"] and all(item["done"] for item in steps
+                    if item["workflow"] == "module-install.yml" and item["step"] != "mcp")
+            if ready:
+                return
+            self.next_job(batch)  # Hosted jobs always wait for the operator.
+            current = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
+            require(sum(r["done"] for r in current) > sum(r["done"] for r in steps),
+                    "Riconciliare la ricevuta A2 prima di continuare")
 
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
@@ -609,7 +640,7 @@ class Host:
                 return expected
             return install_executor(self.draft, self.work)
         if step == "runner":
-            return expected or self.register()
+            return "locale" if self.local else expected or self.register()
         if step == "banche":
             try:
                 d213.database_result(A2/"state",load(self.draft/"d213.json"))
@@ -626,10 +657,7 @@ class Host:
             if expected:
                 return service.m8(expected)
             batch = load(self.created/"d213.json")
-            flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
-            if any(not item["done"] for item in flow["steps"] if item["workflow"] == "module-install.yml"
-                   and item["step"] != "mcp") or not flow["steps"][4]["done"]:
-                self.next_job(batch)
+            self.local_steps(batch, opening=False)
             return service.m8(expected)
         if step == "catalogo":
             batch = self.compile(self.live)
@@ -638,8 +666,7 @@ class Host:
             return install_executor(self.live,self.work)
         if step == "apertura":
             batch = load(self.live/"d213.json")
-            if not window.window(batch,A2/"state")["steps"][-2]["done"]:
-                self.next_job(batch)
+            self.local_steps(batch, opening=True)
             return contract.digest(batch)
         if step == "avvio":
             if not expected:

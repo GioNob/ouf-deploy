@@ -1,0 +1,183 @@
+"""Network boundary. The inner Linux engine never uses the host Docker socket."""
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from scripts.a5 import consegna as kit, machine
+from scripts.a5.machine import require
+from tools.module_release import contract
+from tools.site_profile import first_site, ontopia
+
+
+def gather(p, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    require(not any(folder.iterdir()), "Usare una cartella vuota per raccogli")
+    git = ["git", "-C", kit.REPO]
+    def output(*args):
+        return subprocess.check_output([*git,*args]).decode().strip()
+    require(not output("status","--porcelain","--","scripts","tools","profiles","tests/integration"),
+            "Raccogliere da una revisione deploy pulita che includa consegna.py")
+    require(output("rev-parse","--is-shallow-repository") == "false", "Usare il clone completo del deploy")
+    commit = output("rev-parse","HEAD")
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        stage = Path(tmp)
+        bundle = stage/"codice.bundle"
+        output("bundle","create",bundle,"HEAD")
+        output("bundle","verify",bundle)
+        require(output("bundle","list-heads",bundle) == commit+" HEAD", "HEAD cambiata durante la raccolta")
+        token = subprocess.check_output(["gh","auth","token","--hostname","github.com"]).strip()
+        require(token and b"\n" not in token, "Verificare autenticazione gh")
+        # No credentials in argv, bind mounts, image layers or the exported inventory.
+        script = (kit.HERE/"raccogli.sh").read_text(encoding="utf-8")
+        command = ["docker","run","--rm","--platform=linux/amd64","--privileged","-i",
+                   "--mount","type=bind,src="+str(stage)+",dst=/export",
+                   "--volume","/var/lib/docker","--volume","/var/lib/containerd",
+                   "debian:13","/bin/sh","-ec",script,"raccogli",commit,
+                   "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)())]
+        result = subprocess.run(command, input=token+b"\n")
+        if result.returncode == 75:
+            raise TimeoutError
+        require(not result.returncode, "Raccolta interrotta — verificare l'ultima fase indicata")
+        data = kit.read(stage/kit.RAW)
+        kit.check_raw(p, stage, data, kit.hashes(stage))
+        site = machine.parse(kit.render(p,stage,data)["ingressi/sito.json"])
+        kit.authorization.prepare(site, *(stage/"sorgenti"/k for k in ("onboarding","mcp","gateway")))
+        for path in stage.iterdir():
+            path.rename(folder/path.name)
+
+
+def packages(target):
+    """APT verifies InRelease, indexes and package hashes. Resolve against an empty dpkg status."""
+    from scripts.a5.artifacts import run
+    cache = Path("/lab/debs")
+    cache.mkdir()
+    status = Path("/lab/empty-status")
+    status.touch()
+    run("apt-get", "-o", "Dir::State::status="+str(status), "-o", "Dir::Cache::archives="+str(cache),
+        "--download-only", "--no-install-recommends", "-y", "install", *machine.PACKAGES, timeout=1800)
+    rows = {}
+    for path in cache.glob("*.deb"):
+        def field(name):
+            return run("dpkg-deb","-f",path,name)
+        name = field("Package")
+        require(name not in rows and field("Architecture") in ("amd64","all"), "Verificare "+path.name)
+        rows[name] = dict(version=field("Version"),sha256=ontopia.file_hash(path))
+        shutil.copyfile(path,target/(name+".deb"))
+    require(set(machine.PACKAGES) <= rows.keys(), "Distinta Debian incompleta")
+    indexes = target/"indici"
+    indexes.mkdir()
+    for path in Path("/var/lib/apt/lists").iterdir():
+        if path.name.endswith(("_InRelease","_Packages")):
+            shutil.copyfile(path,indexes/path.name)
+    return rows
+
+
+def archives(target, runner):
+    from scripts.a5.artifacts import request, pin
+    script = (kit.HERE/"install-docker.sh").read_text()
+    docker, runtime = re.search(r"docker_version=([\d.]+); runtime_version=([\d.]+)",script).groups()
+    docker_pin = re.search(r"docker_sha=([a-f0-9]{64})",script)[1]
+    url = f"https://github.com/containerd/containerd/releases/download/v{runtime}/containerd-static-{runtime}-linux-amd64.tar.gz"
+    checksum = Path("/lab/containerd.sha256sum")
+    request(url+".sha256sum", checksum)
+    def get(name, version, url, expected):
+        path = target/(name+".tgz")
+        request(url, path)
+        return dict(version=version, sha256=pin(name, ontopia.file_hash(path), expected))
+    if runner:
+        body = (kit.REPO/"scripts/bootstrap-runner.sh").read_text()
+        expected = re.search(r"([a-f0-9]{64})  \$archive",body)[1]
+        releases = request("https://api.github.com/repos/actions/runner/releases?per_page=100", public=True)
+        asset, = [a for release in releases for a in release["assets"]
+                  if a.get("digest") == "sha256:"+expected and a["name"].startswith("actions-runner-linux-x64-")]
+        get("runner",None,asset["browser_download_url"],expected)
+    return dict(docker=get("docker",docker,f"https://download.docker.com/linux/static/stable/x86_64/docker-{docker}.tgz",docker_pin),
+                containerd=get("containerd",runtime,url,checksum.read_text().split()[0]))
+
+
+def collect(commit, use_runner):
+    from scripts.a5 import artifacts as ci
+    token = sys.stdin.readline().strip()
+    export = Path("/export")
+    target = export/"pacchetti"
+    target.mkdir()
+    print("Debian 13, dipendenze e indici firmati", flush=True)
+    data = dict(commit=commit, created=datetime.now(timezone.utc).isoformat(), runner=use_runner,
+                lock=contract.digest(ci.LOCK), python=sys.version.split()[0], packages=packages(target),
+                **archives(target, use_runner))
+    for name in ("docker","containerd"):
+        ci.run("tar","-xzf",target/(name+".tgz"),"--strip-components=1","-C","/usr/bin")
+    # Same engine and runtime as the destination, disposable data volumes.
+    subprocess.Popen(["dockerd"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(90):
+        if not subprocess.run(["docker","info"],capture_output=True).returncode:
+            break
+        time.sleep(1)
+    else:
+        raise TimeoutError
+    modules, gateway = first_site.publisher_template()
+    cfg = dict(modules=modules, gateway=gateway, snapshot="/lab/snapshot",
+               sources={k:"/lab/"+k for k in ci.LOCK["runs"]})
+    ci.fetch_publishers(cfg,token, hosted=use_runner)
+    del token
+    work = Path("/lab/proof")
+    ci.collect(work,ci.CI,cfg)
+    print("Prova schema PostgreSQL e inventari JDK", flush=True)
+    proof = ci.schema_proof(work,cfg)
+    inbox = export/"inbox"
+    inbox.mkdir()
+    matrix = kit.read(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
+    exchange = contract.digest(matrix)
+    for path in (work/"new/inbox").iterdir():
+        if re.fullmatch(r"[a-f0-9]{64}\.(zip|json)",path.name):
+            shutil.copyfile(path,inbox/path.name)
+    m8 = ci.LOCK["sha256"]["m8"]+".zip"
+    shutil.copyfile(ci.CI/m8,inbox/m8)
+    jdk = {}
+    for name in ("onboarding","udp"):
+        with tempfile.TemporaryDirectory() as tmp:
+            jdk[name] = first_site.jdk_profile(modules[name]["ci"]["imageId"],"/opt/java/openjdk",Path(tmp))
+    print("Esportazione immagini e sorgenti", flush=True)
+    etcd = "quay.io/coreos/etcd:v3.5.21"
+    ci.docker("pull","--platform=linux/amd64",etcd,timeout=300)
+    cfg["etcd"] = ci.docker("image","inspect","-f","{{.Id}}",etcd)
+    images = export/"immagini"
+    images.mkdir()
+    for role in kit.IMAGES:
+        require(machine.matches(contract.IMAGE,cfg[role]), "Verificare ID "+role)
+        ci.docker("image","save","--output",images/(role+".tar"),cfg[role],timeout=600)
+    sources = export/"sorgenti"
+    sources.mkdir()
+    ci.run("git","archive","-o",sources/"avvio.tar",commit,"scripts/a5","scripts/bootstrap-runner.sh",
+           "tools","config/site-profile","profiles/row-model","tests/integration/prova-generale.json")
+    for role, parts in kit.SOURCES.items():
+        for part in parts:
+            src = Path(cfg["sources"][role])/part
+            dest = sources/role/part
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            require(src.is_file() and not src.is_symlink(), "Sorgente mancante "+part)
+            shutil.copyfile(src,dest)
+    shutil.copytree(cfg["snapshot"],export/"ontopia")
+    uid = ci.docker("run","--rm","--pull=never","--network=none","--entrypoint","id",cfg["postgres"],"-u","postgres")
+    data.update(pgUid=int(uid), modules=modules, gateway=gateway, schema=proof, exchange=exchange,
+                jdk=jdk, images={k:cfg[k] for k in kit.IMAGES}, policy=kit.read(ci.CI/"policy.json"),
+                files=kit.hashes(export))
+    (export/kit.RAW).write_bytes(kit.encode(data))
+
+
+if __name__ == "__main__":
+    try:
+        collect(sys.argv[1], sys.argv[2] == "runner")
+    except (TimeoutError, subprocess.TimeoutExpired):
+        sys.exit(75)
+    except Exception as exc:
+        import traceback
+        for frame in traceback.extract_tb(exc.__traceback__)[-3:]:
+            print(Path(frame.filename).name, frame.lineno, type(exc).__name__)
+        sys.exit(2)

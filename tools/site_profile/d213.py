@@ -660,8 +660,7 @@ def main(argv=None, *, baseline_frame=None):
                     a = dict(site["access"])
                     a.setdefault("pins", certificate_pins(a["installationId"]))
                     site = dict(site, access=a)
-                    data = access._open_data_projection(access.open_data_settings(a["openData"]))
-                    cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
+                    cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":
                         cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
                 if args.semantic_service:
