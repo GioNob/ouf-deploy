@@ -38,13 +38,25 @@ In `/var/lib/ouf-power` (0700) conserva la copia originale `r3-prima-<sha256>.js
 sudo systemctl enable --now ouf-semantic-lease-supervisor-v2.service
 ```
 
+## Aggiornare la fotografia a piattaforma accesa
+
+Dopo l'installazione e dopo ogni rilascio o ritorno concluso, eseguire da root
+
+```bash
+/opt/ouf-power/scripts/ouf-spegni --fotografa
+```
+
+Il comando verifica inventario, unità, journal A2, cancelli già aperti, sonde e processi. Non ferma né avvia servizi. Pubblica prima i nuovi file privati e per ultimo il puntatore. Con `--prova` esegue solo i controlli. La conferma è `OK fotografia aggiornata, nessun servizio arrestato`. Se compare `FERMO`, risolvere la causa indicata prima di riprovare. Non cancellare la fotografia precedente.
+
+All'accensione un CID diverso o un servizio mancante lascia fermi il ramo interessato e i dipendenti ancora da avviare. Verificare il rilascio, ripristinare il servizio con il suo gestore e aggiornare la fotografia. Con `RELEASE_TRANSACTION_OPEN` attendere o riconciliare il rilascio. Con `RELEASE_JOURNAL_UNVERIFIED` verificare profilo e journal di `/opt/ouf-a2`. Il comando non invia USR1 in questi casi.
+
 ## Spegnimento e accensione
 
 ```bash
 sudo -n /opt/ouf-power/scripts/ouf-spegni --macchina
 ```
 
-Senza `--macchina` verifica zero attivi e mette in sicurezza R3 se trova `QUIESCING` o `BLOCKED`. Con l'opzione attende anche sync, mette in sicurezza R3 anche con journal già chiuso e chiede poweroff a systemd sotto il lucchetto comune solo dopo la verifica finale. Verificare dal pannello lo stato spento. Dopo l'intervento accendere dal pannello, autenticarsi con `sudo -v` ed eseguire
+Entrambe le modalità mettono in sicurezza R3 anche con journal `QUIESCED` e verificano zero attivi. Con `--macchina` il comando attende anche sync e chiede poweroff a systemd sotto il lucchetto comune solo dopo la verifica finale. Verificare dal pannello lo stato spento. Dopo l'intervento accendere dal pannello, autenticarsi con `sudo -v` ed eseguire
 
 ```bash
 sudo -n /opt/ouf-power/scripts/ouf-accendi
@@ -60,9 +72,11 @@ Alla fine dell'avvio il comando ripristina i runner prima attivi e confronta sta
 
 Le attese predefinite sono 120 s per inventario, 30 s per comando Docker oltre alla grazia di 180 s per stop, 240 s per le pubblicazioni in /run e 240 s per la prontezza di ogni servizio. Fino a tre tentativi sulle letture transitorie. R3 ha 120 s per piano e 480 s per apply. Lo stato del guard viene letto prima del socket. In caso di diniego conservare lock, journal e protezioni.
 
-Usare `--con-r3` solo per una richiesta esplicita con entrambi i ruoli fotografati e autorizzazione ancora valida. Dopo il boot g2 può essere BLOCKED e richiedere recupero governato. L'avvio ordinario lascia la discovery esterna ferma. L'unità `ops/vps/systemd/ouf-accendi.service`, se installata e abilitata, lancia `ouf-accendi --avvio` a ogni accensione della macchina. Se qualcosa manca ritenta dopo 5 minuti, al massimo 12 volte al giorno. Non riaccende dopo un `ouf-spegni` chiesto nello stesso avvio.
+Usare `--con-r3` solo per una richiesta esplicita con entrambi i ruoli fotografati e autorizzazione ancora valida. Se manca corrente con R3 attivo o durante la chiusura del lease, la guardia g2 può negare l'avvio di Docker prima che OUF possa ripartire. Con R3 tenuto spento e messo al sicuro questo caso non si presenta. L'avvio ordinario lascia la discovery esterna ferma.
 
-Alla fine dell'accensione ordinaria, se trova R3 in `QUIESCING` o `BLOCKED`, il comando controlla il sorvegliante e segnala in una riga l'eventuale intervento. L'unità disabilitata di proposito è esclusa dai «mancano» dopo la verifica della ricevuta per la stessa generazione e lo stesso runtime. L'accensione ordinaria non la riabilita.
+L'unità `ops/vps/systemd/ouf-accendi.service`, se installata e abilitata, lancia `ouf-accendi --avvio` a ogni accensione della macchina. Se qualcosa manca, compresa la fotografia, ritenta con intervalli crescenti da 5 minuti a un'ora senza limite giornaliero. Verificare che systemd riconosca `RestartSteps` e `RestartMaxDelaySec`. Lo spegnimento generale nello stesso avvio interrompe i tentativi. Un runner già visto attivo e ora inattivo o un processo già osservato nello stesso avvio e uscito con 0 o 143 senza OOM restano fermi. Per riaccenderli usare `ouf-accendi` manualmente.
+
+All'inizio e alla fine dell'accensione ordinaria con R3 fermo il comando controlla il sorvegliante. L'unità disabilitata di proposito è esclusa dai «mancano» dopo la verifica della ricevuta per la stessa generazione e lo stesso runtime. L'accensione ordinaria non la riabilita. Dopo le attese sulle unità ripete sonde e controllo dei processi.
 
 ## Prove e confezionamento locali
 

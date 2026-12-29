@@ -3,7 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 exec "${2:-/usr/bin/python3.13}" -I -B - "${1:-/usr/bin/docker}" "${3:-python:3.13-slim}" <<'PY'
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from unittest.mock import patch
 import http.client
 import json
 import os
@@ -113,6 +114,9 @@ sys.exit(23)
 """
 
 with ExitStack() as stack:
+    # This isolated Engine fixture has neither an A2 installation nor a g2 supervisor.
+    stack.enter_context(patch("tools.platform_restart.power.secure_next_boot", return_value=None))
+    stack.enter_context(patch("tools.platform_restart.identity.idle_releases", return_value=nullcontext()))
     work = stack.enter_context(tempfile.TemporaryDirectory())
     # Bind sources belong to the daemon host. Expose the very same subdirectory
     # to the controller in this mount namespace, without a shared /run mount.

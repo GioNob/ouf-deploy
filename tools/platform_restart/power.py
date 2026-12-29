@@ -8,8 +8,9 @@ import stat
 import time
 import uuid
 
+from . import identity
 from .docker import GateHeld
-from .power_boot import RECEIPT, SUPERVISOR, publish, secure_next_boot, supervisor_off
+from .power_boot import SUPERVISOR, publish, secure_next_boot
 from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile, role
 from .power_r3 import DOCKER, ROOT, SYSTEMCTL, Provider, checked, command, daemon
 from .power_units import SystemUnits, runner
@@ -44,6 +45,9 @@ class Cycle:
         self.system = system if system is not None else SystemUnits()
         self.units = {}
         self.missing = []
+        self.blocked = {}
+        self.renamed = set()
+        self.automatic = False
         self.dry = False
 
     def save(self):
@@ -66,11 +70,11 @@ class Cycle:
             else:
                 self.photo, self.units = snapshot["containers"], snapshot["units"]
             require(self.photo, "Fotografia vuota")
+            # The journal can already have the new config hash while the immutable photo is older.
+            for item in self.photo:
+                item["order"] = role(item, self.cfg)[0]
+            self.photo.sort(key=lambda s: (s["order"], s["name"]))
             if self.state["config"] != sha(canonical(self.cfg)):
-                # An update may reorder roles. Identities stay those of the photograph.
-                for item in self.photo:
-                    item["order"] = role(item, self.cfg)[0]
-                self.photo.sort(key=lambda s: (s["order"], s["name"]))
                 self.state["config"] = sha(canonical(self.cfg))
                 self.say("Configurazione aggiornata, ordine ricalcolato sulla stessa fotografia")
 
@@ -88,6 +92,67 @@ class Cycle:
     def peers(self):
         return {s["cid"] for s in self.photo if s["order"] < 0}
 
+    def publish_photo(self, raw):
+        path = self.directory / self.state["id"]
+        publish(path.with_suffix(".json"), raw)
+        lines = [f"{s['order']:2} {s['name']} {s['cid']} {s['image']}" for s in self.photo]
+        lines.extend(f"{n} {u['active']} {u['enabled']}" for n, u in sorted(self.units.items()))
+        publish(path.with_suffix(".txt"), ("\n".join(lines)+"\n").encode())
+        self.save()  # Publish the pointer last.
+        self.say(f"Fotografia privata {path}.json e .txt")
+
+    def renamed_roles(self, found):
+        """Only pair a missing name with a single unambiguous successor for its role."""
+        old = {s["name"]: s["order"] for s in self.photo if s["order"] >= 0}
+        new = {n: role(r, self.cfg)[0] for n, r in found.items() if n not in old and r["running"]}
+        return {name: other for name in old.keys() - found.keys() for other in new
+                if old[name] == new[other] and list(old.values()).count(old[name]) == 1
+                and list(new.values()).count(old[name]) == 1}
+
+    def refresh(self, units):
+        previous = self.state
+        old_peers = {s["name"]: s for s in self.photo if s["order"] < 0}
+        rows = self.docker.inventory(set(old_peers))
+        live = {r["name"]: r for r in rows if r["running"]}
+        renamed = self.renamed_roles(live)
+        for item in self.photo:
+            if item["order"] >= 0:
+                require(item["name"] in live or item["name"] in renamed, f"{item['name']} spento o mancante")
+        for name, old in self.units.items():
+            if old["active"] == "active" and name not in (SUPERVISOR, "ouf-accendi.service"):
+                require(units.get(name) == old, f"Unità mancante o cambiata per {name}")
+        raw = self.capture(rows, units)
+        self.expected = {s["name"]: s for s in self.photo}
+        require(all(self.expected.get(n) == s for n, s in old_peers.items()), "Identità R3 cambiata")
+        self.state.update(phase="on", seen={r["cid"]: r["startedAt"] for r in rows if r["running"]},
+                          runners=[n for n, u in units.items() if runner(n) and u["active"] == "active"])
+        if old_peers:
+            self.state.update({k: v for k, v in previous.items() if k.startswith("r3-")})
+            self.state.setdefault("r3-id", previous["id"])
+        if any(r["running"] and r["cid"] in self.peers for r in rows):
+            require(self.peers <= {r["cid"] for r in rows if r["running"]}, "Coppia R3 incompleta")
+            self.provider.operate("stop", self.peers, self.directory, self.state, self.save, True)
+            self.state["r3-kept"] = True
+        else:
+            require(self.provider.closed(blocked=True) != "QUIESCING", "R3 in chiusura")
+        ctl = PowerController(self, {r["name"]: r for r in rows})
+        require(ctl.members, "Nessun servizio ordinario acceso")
+        with identity.idle_releases([(module, name) for name, module in ctl.modules.items()]):
+            plan = ctl.plan("start")
+            ctl.processes = {r["name"]: (r["startedAt"], r["pid"]) for r in rows if r["name"] in ctl.members}
+            current = self.system.snapshot()
+            self.check_runners(current)
+            for name, unit in units.items():
+                if unit["active"] == "active":
+                    require(current.get(name) == unit, f"Unità cambiata per {name}")
+            failures = ctl.recheck({s["containerName"]: s for s in plan["steps"]}, {}, {})
+            for name, reason in failures.items():
+                raise Held(f"{name} ({reason})")
+            if self.dry:
+                return "PROVA fotografia verificata, nessuna modifica"
+            self.publish_photo(raw)
+        return "OK fotografia aggiornata, nessun servizio arrestato"
+
     def verify(self, row):
         require(frame(row, self.cfg) == self.expected.get(row["name"]),
                 f"Identità, immagine o collegamenti cambiati per {row['name']}")
@@ -96,13 +161,35 @@ class Cycle:
         if self.state["phase"] == "stopping" and self.state["boot"] == self.boot:
             require(row["startedAt"] == self.state["since"][row["cid"]], f"Avvio esterno di {row['name']}")
 
-    def inventory(self):
+    def inventory(self, *, starting=False):
         rows = self.docker.inventory(set(self.expected))
-        require(len(rows) == len(self.expected) and {r["name"] for r in rows} == set(self.expected),
+        found = {r["name"]: r for r in rows}
+        if starting:
+            self.renamed = set(self.renamed_roles(found).values())
+        require(len(found) == len(rows) and found.keys() <= self.expected.keys() | self.renamed,
                 "Container mancante o estraneo acceso, inventario diverso dalla fotografia")
-        for row in rows:
-            self.verify(row)
-        return {r["name"]: r for r in rows}
+        for name in self.renamed:
+            found.pop(name, None)
+        for name, item in self.expected.items():
+            row = found.get(name)
+            if starting and item["order"] >= 0 and (not row or row["cid"] != item["cid"]):
+                require(not row or role(row, self.cfg)[0] == item["order"], f"Ruolo cambiato per {name}")
+                self.blocked[name] = ("container assente o CID diverso, verificare il rilascio, ripristinare "
+                                      "il servizio e a piattaforma sana eseguire ouf-spegni --fotografa")
+                self.say(f"{name} ({self.blocked[name]})")
+            if name not in self.blocked:
+                require(row, f"Container mancante per {name}")
+                self.verify(row)
+        return found
+
+    def keep_stopped(self, row):
+        # A normal exit after an observed start may be maintenance. An explicit start overrides it.
+        if not self.automatic or row["running"] or check_exit(row):
+            return False
+        cid = row["cid"]
+        generation = self.state["starts"].get(cid, {}).get("generation")
+        return (self.state.get("seen", {}).get(cid) == row["startedAt"]
+                or bool(generation and generation[0] == row["startedAt"]))
 
     def check_runners(self, units):
         names = sorted(n for n, u in units.items() if runner(n) and u["active"] in ("active", "activating", "reloading"))
@@ -121,6 +208,10 @@ class Cycle:
     def restore_runners(self, units):
         for name, old in self.units.items():
             if runner(name) and old["active"] == "active" and units.get(name, {}).get("active") != "active":
+                if (self.automatic and name in self.state.get("runners", [])
+                        and units.get(name, {}).get("active") != "failed"):
+                    self.say(f"{name} lasciato fermo in questo avvio")
+                    continue
                 self.say(f"Riavvio {name}, limite 60 s")
                 try:
                     self.system.change("start", name)
@@ -132,6 +223,8 @@ class Cycle:
         deadline = self.clock() + self.cfg["runSeconds"]
         while True:
             current = self.system.snapshot()
+            self.state["runners"] = sorted(set(self.state.get("runners", [])) |
+                                           {n for n, u in current.items() if runner(n) and u["active"] == "active"})
             self.missing = sorted(name for name, old in self.units.items() if old["active"] == "active"
                                   and (name not in current or current[name]["active"] != "active"
                                        or current[name]["enabled"] != old["enabled"]))
@@ -146,6 +239,8 @@ class Cycle:
     def run(self, action, **options):
         self.missing = []
         outcome = self._run(action, **options)
+        if action == "photo":
+            return outcome
         forced = sorted(self.state.get("forced", {}))
         note = "; nota sulla chiusura precedente, chiuso di forza: " if action == "start" else ", chiuso di forza: "
         return outcome + (note + ", ".join(forced) if forced else "")
@@ -160,16 +255,21 @@ class Cycle:
             key: self.state.pop(key) for key in ("r3-stop", "r3-start") if key in self.state}
         self.state["r3-id"] = uuid.uuid4().hex
 
-    def _run(self, action, *, dry=False, machine=False, r3=False):
-        require(action in ("start", "stop") and (not machine or action == "stop")
+    def _run(self, action, *, dry=False, machine=False, r3=False, automatic=False):
+        require(action in ("start", "stop", "photo") and (not machine or action == "stop")
                 and (not r3 or action == "start"), "Operazione non valida")
-        self.dry = dry
+        self.dry, self.automatic = dry, automatic
+        self.blocked = {}
+        self.renamed = set()
         self.load()
         phase = self.state.get("phase")
         stop = action == "stop"
-        require(stop or phase, "Fotografia assente")
+        require(action != "start" or phase, "Fotografia assente, a piattaforma sana usare ouf-spegni --fotografa")
         units = self.system.snapshot()
+        units.pop("ouf-accendi.service", None)
         runners = self.check_runners(units)
+        if action == "photo":
+            return self.refresh(units)
         reboot = bool(phase and self.state["boot"] != self.boot)
         fresh = stop and (not phase or phase == "on" and not reboot)
         if fresh:
@@ -180,9 +280,9 @@ class Cycle:
         if fresh:
             raw = self.capture(live, units)
         elif reboot:
-            self.state.update(starts={}, java={})
+            self.state.update(starts={}, java={}, seen={}, runners=[])
         self.expected = {s["name"]: s for s in self.photo}
-        rows = self.inventory()
+        rows = self.inventory(starting=not stop)
         ctl = PowerController(self, rows)
         peers = self.peers
         active = {r["cid"] for r in rows.values() if r["running"]}
@@ -197,14 +297,8 @@ class Cycle:
                     require(status in ("application", "armed", "arming")
                             and generation == (row["startedAt"], row["pid"]), f"Cancello cambiato per {label}")
             if not dry:
-                path = self.directory / self.state["id"]
-                publish(path.with_suffix(".json"), raw)
-                lines = [f"{s['order']:2} {s['name']} {s['cid']} {s['image']}" for s in self.photo]
-                lines.extend(f"{n} {u['active']} {u['enabled']}" for n, u in sorted(units.items()))
-                publish(path.with_suffix(".txt"), ("\n".join(lines)+"\n").encode())
-                self.save()
-                self.say(f"Fotografia privata {path}.json e .txt")
-        self.say(f"{len(rows)} container in fotografia, impronta {self.state['hash']}")
+                self.publish_photo(raw)
+        self.say(f"{len(self.photo)} container in fotografia, impronta {self.state['hash']}")
         if dry:
             for name in runners if stop else self.units:
                 if runner(name) and (stop or self.units[name]["active"] == "active"):
@@ -224,15 +318,26 @@ class Cycle:
                 if not dry:
                     self.stop_runners()
                 if operate:
-                    self.provider.operate("stop", peers, self.directory, self.state, self.save, dry)
-                    if not dry:
+                    try:
+                        self.provider.operate("stop", peers, self.directory, self.state, self.save, dry)
+                    except (KeyboardInterrupt, Held, OSError, ValueError, KeyError):
+                        # The native stop may have taken effect before we lost its reply.
+                        if not dry and "r3-stop" in self.state:
+                            try:
+                                secure_next_boot(self.provider, self.docker, self.directory)
+                            except (Held, OSError, ValueError, KeyError):
+                                self.say("R3 non verificato, non riavviare la macchina")
+                        raise
+                if not dry:
+                    secure_next_boot(self.provider, self.docker, self.directory)
+                    self.provider.closed(blocked=True)
+                    if operate:
                         rows = self.inventory()
                         require(not any(r["running"] for r in rows.values() if r["cid"] in peers),
                                 "R3 ancora acceso")
-                if not dry or not operate:
-                    lease = self.provider.closed(blocked=not operate or reboot)
-                    if dry and (machine or lease in ("QUIESCING", "BLOCKED")):
-                        self.say(secure_next_boot(self.provider, self.docker, self.directory, dry=True))
+                elif not operate:
+                    self.provider.closed(blocked=True)
+                    self.say(secure_next_boot(self.provider, self.docker, self.directory, dry=True))
             except Held:
                 if not dry and runners:
                     try:
@@ -253,11 +358,11 @@ class Cycle:
                 if not keep_pair:
                     r3 = True  # validate the existing receipt, no new start
             else:
-                lease = self.provider.closed(blocked=True)
-                if dry and lease in ("QUIESCING", "BLOCKED"):
-                    plan = secure_next_boot(self.provider, self.docker, self.directory, dry=True, automatic=True)
-                    if plan:
-                        self.say(plan)
+                self.provider.closed(blocked=True)
+                if not r3:
+                    secured = secure_next_boot(self.provider, self.docker, self.directory, dry=dry, automatic=True)
+                    if dry and secured:
+                        self.say(secured)
                 if r3 and "r3-start" in self.state:
                     self.next_r3_cycle(peers)
             self.state["r3-kept"] = keep_pair
@@ -281,6 +386,9 @@ class Cycle:
             return "PROVA completata, nessuna modifica"
         if not stop:
             self.state.update(phase="starting", boot=self.boot)
+            self.state.setdefault("seen", {}).update({r["cid"]: r["startedAt"] for r in rows.values()
+                                                       if r["running"]})
+            self.state["runners"] = sorted(set(self.state.get("runners", [])) | set(runners))
             self.save()
         plan = ctl.plan(action)
         report = dict(plan=plan, events=[])
@@ -297,10 +405,22 @@ class Cycle:
             r3 = False  # no new R3 start on a partial platform
         if not stop and r3 and not keep_pair:
             self.provider.operate("start", peers, self.directory, self.state, self.save, False)
-        elif stop:
-            lease = self.provider.closed(blocked=not operate or reboot)
-            if not machine and lease in ("QUIESCING", "BLOCKED"):
+        if stop:
+            self.provider.closed(blocked=True)
+            if not machine:
                 secure_next_boot(self.provider, self.docker, self.directory)
+        else:
+            self.compare_units()
+            if not (r3 or keep_pair):
+                self.provider.closed(blocked=True)
+                secured = secure_next_boot(self.provider, self.docker, self.directory, automatic=True)
+                if secured and SUPERVISOR in self.missing:
+                    self.missing.remove(SUPERVISOR)
+            elif r3 and not keep_pair:
+                ctl.peers = {n: (r["startedAt"], r["pid"]) for n, r in self.inventory().items()
+                             if r["cid"] in peers}
+            steps = {s["containerName"]: s for s in plan["steps"]}
+            failures.update(ctl.recheck(steps, failures, report))
         require(sha((self.directory / (self.state["id"]+".json")).read_bytes()) == self.state["hash"],
                 "Fotografia cambiata durante l’operazione")
         final = self.inventory()
@@ -326,14 +446,6 @@ class Cycle:
             return "OK spegnimento macchina richiesto, R3 fermo"
         if stop:
             return "OK zero attivi, R3 fermo, macchina pronta per lo spegnimento"
-        self.compare_units()
-        if not (r3 or keep_pair):
-            lease = self.provider.closed(blocked=True)
-            resume = (SUPERVISOR in self.missing and (self.directory / RECEIPT).exists() and supervisor_off())
-            if lease in ("QUIESCING", "BLOCKED") or resume:
-                secured = secure_next_boot(self.provider, self.docker, self.directory, automatic=True)
-                if secured and SUPERVISOR in self.missing:
-                    self.missing.remove(SUPERVISOR)
         if failures:
             causes = [f"{label} ({reason})" for label, reason in failures.items()]
             causes.extend(self.missing)
@@ -355,11 +467,16 @@ def stopped_on_purpose(directory, boot):
 def main(action):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--prova", action="store_true")
-    if action != "secure":
-        parser.add_argument("--macchina" if action == "stop" else "--con-r3", action="store_true")
+    if action == "stop":
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--macchina", action="store_true")
+        mode.add_argument("--fotografa", action="store_true", help="aggiorna la fotografia senza fermare servizi")
     if action == "start":
+        parser.add_argument("--con-r3", action="store_true")
         parser.add_argument("--avvio", action="store_true", help="solo per systemd")
     args = parser.parse_args()
+    if getattr(args, "fotografa", False):
+        action = "photo"
     import fcntl
     start = time.monotonic()
 
@@ -373,6 +490,15 @@ def main(action):
         fd = os.open(ROOT, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            automatic = getattr(args, "avvio", False)
+            if STATE.exists():
+                private_dir(STATE)
+            if automatic and stopped_on_purpose(STATE, boot):
+                say("OK spegnimento chiesto in questo avvio, non riaccendo")
+                return 0
+            say("Se manca corrente con R3 attivo, la guardia g2 può impedire l’avvio di Docker e di OUF. "
+                "Con R3 tenuto spento e messo al sicuro questo caso non si presenta.")
             say("Verifico guard e Docker, massimo 3 letture da 10 s e due pause da 2 s")
             daemon()
             custody(CONFIG)
@@ -383,10 +509,6 @@ def main(action):
                 STATE.mkdir(mode=0o700, exist_ok=True)
             if STATE.exists():
                 private_dir(STATE)
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if getattr(args, "avvio", False) and stopped_on_purpose(STATE, boot):
-                say("OK spegnimento chiesto in questo avvio, non riaccendo")
-                return 0
             docker = InventoryDocker(dict(docker=dict(path=DOCKER, sha256=checked(DOCKER)),
                                           dockerSocket="/run/docker.sock", receipts=str(STATE),
                                           stopTimeoutSeconds=cfg["stopSeconds"], inventoryTimeoutSeconds=120))
@@ -397,7 +519,7 @@ def main(action):
                 return 0
             cycle = Cycle(STATE, cfg, docker, provider, boot, say)
             outcome = cycle.run(action, dry=args.prova, machine=getattr(args, "macchina", False),
-                                r3=getattr(args, "con_r3", False))
+                                r3=getattr(args, "con_r3", False), automatic=automatic)
             say(outcome)
             return 1 if cycle.missing else 0
         finally:

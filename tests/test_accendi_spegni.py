@@ -1,5 +1,6 @@
 """No daemon, sudo, host state or wall-clock sleeps."""
 import copy
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from tools.platform_restart import power, power_engine, power_r3
+from tools.platform_restart import identity, power, power_engine, power_r3
 from tools.platform_restart.profile import GATE_LOOP, Held, canonical, sha
 
 
@@ -150,6 +151,17 @@ class PowerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.cfg = power.read(power.CONFIG)
+        self.executor = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.executor / "state").mkdir()
+        self.modules = {}
+        for module in ("udp", "mcp", "ingestion", "onboarding"):
+            (self.executor / module).mkdir()
+            self.modules[module] = dict(container="demo-" + module, journal=str(self.executor / module))
+        (self.executor / "profile.json").write_bytes(canonical(dict(modules=self.modules)))
+        self.enterContext(patch.object(identity, "EXECUTOR", self.executor, create=True))
+        self.enterContext(patch.object(identity, "custody"))
+        self.locks = self.enterContext(patch.object(identity, "release_locks", return_value=nullcontext()))
+        self.secure = self.enterContext(patch.object(power, "secure_next_boot", return_value="OK"))
         self.now = 0
         self.logs = []
         self.docker = FakeDocker()
@@ -197,9 +209,9 @@ class PowerTests(unittest.TestCase):
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertFalse(self.docker.events)
             self.run_cycle("stop")
-            with patch.object(power, "secure_next_boot", side_effect=lambda *a, poweroff: poweroff()) as secure:
+            with patch.object(power, "secure_next_boot", side_effect=lambda *a, poweroff=None: poweroff and poweroff()) as secure:
                 self.run_cycle("stop", machine=True)
-                secure.assert_called_once()
+                self.assertIsNotNone(secure.call_args.kwargs["poweroff"])
             self.assertEqual(host.call_args_list[-1].args[0], [power.SYSTEMCTL, "--no-ask-password", "poweroff"])
             fake_sudo_systemctl.assert_not_called()
         self.assertEqual(self.docker.events, [("R3", "stop")] + [("stop", "demo-"+name) for name in
@@ -236,7 +248,8 @@ class PowerTests(unittest.TestCase):
         with patch.object(self.provider, "closed", return_value="QUIESCING") as closed, \
                 patch.object(power, "secure_next_boot", return_value="OK") as secure:
             self.run_cycle("start")
-            secure.assert_called_once_with(self.provider, self.docker, self.directory, automatic=True)
+            self.assertEqual(secure.call_count, 2)
+            secure.assert_called_with(self.provider, self.docker, self.directory, automatic=True)
             self.assertEqual(self.cycle.missing, ["ouf-live.service"])
             closed.return_value = "BLOCKED"
             secure.return_value = None
@@ -247,11 +260,11 @@ class PowerTests(unittest.TestCase):
             with patch.object(power, "command", return_value=SimpleNamespace(returncode=0)) as host:
                 with self.assertRaisesRegex(Held, "lock occupato"):
                     self.run_cycle("stop", machine=True)
-                self.assertEqual([c.args[0] for c in host.call_args_list], [["/usr/bin/sync"]])
+                host.assert_not_called()
             secure.reset_mock()
             secure.side_effect = None
             self.run_cycle("stop")
-            secure.assert_called_once_with(self.provider, self.docker, self.directory)
+            secure.assert_called_with(self.provider, self.docker, self.directory)
 
     def test_refusal_and_counter_before_stop(self):
         self.provider.refuse = True
@@ -531,11 +544,16 @@ class PowerTests(unittest.TestCase):
 
     def test_signal_uncertain_is_not_replayed(self):
         self.run_cycle("stop")
-        with patch.object(self.docker, "command", side_effect=Held("DOCKER_TIMEOUT")) as signal:
-            with self.assertRaises(Held):
-                self.run_cycle("start")
-            self.assertEqual(signal.call_count, 1)
-        self.assertFalse(self.docker.rows["demo-mcp"]["running"])
+        original = self.docker.command
+        def lost(verb, sig, cid, deadline):
+            if self.docker.find(cid)["name"] == "demo-udp":
+                raise Held("DOCKER_TIMEOUT")
+            original(verb, sig, cid, deadline)
+        with patch.object(self.docker, "command", side_effect=lost) as signal:
+            self.assertIn("SIGNAL_UNCONFIRMED", self.run_cycle("start"))
+            self.assertEqual(signal.call_count, 2)
+        self.assertTrue(self.docker.rows["demo-mcp"]["opened"])
+        self.assertTrue(self.cycle.state["starts"][self.docker.rows["demo-udp"]["cid"]]["signal"])
         old = self.docker.rows["demo-udp"]["startedAt"]
         self.run_cycle("start")
         self.assertNotEqual(self.docker.rows["demo-udp"]["startedAt"], old)
@@ -582,6 +600,16 @@ class PowerTests(unittest.TestCase):
             out = stack.enter_context(redirect_stdout(io.StringIO()))
             self.assertEqual(sudo("sudo", "-n", "ouf-spegni", "--prova"), 0)
             self.assertEqual(systemctl.call_count, 2)
+            with patch.object(power, "publish") as publish:
+                self.assertEqual(sudo("sudo", "-n", "ouf-spegni", "--fotografa"), 0)
+                self.assertIn("OK fotografia aggiornata, nessun servizio arrestato", out.getvalue().splitlines()[-1])
+                self.assertEqual(publish.call_args.args[0], self.directory / "stato.json")
+                publish.reset_mock()
+                self.docker.rows["demo-udp"]["opened"] = False
+                self.assertEqual(sudo("sudo", "-n", "ouf-spegni", "--fotografa"), 1)
+                self.assertIn("FERMO demo-udp", out.getvalue().splitlines()[-1])
+                publish.assert_not_called()
+                self.assertIn("Se manca corrente con R3 attivo", out.getvalue())
             lock.flock.side_effect = BlockingIOError
             self.assertEqual(sudo("sudo", "-n", "ouf-spegni", "--prova"), 1)
             self.assertIn("altra operazione", out.getvalue())
@@ -644,7 +672,7 @@ class PowerTests(unittest.TestCase):
         with self.assertRaises(Held):
             self.run_cycle("start")
         self.docker.rows["demo-prev"]["running"] = False
-        for key, value in (("image", "sha256:"+"b"*64), ("cid", "b"*64), ("cmd", ["java", "other"])):
+        for key, value in (("image", "sha256:"+"b"*64), ("cmd", ["java", "other"])):
             with patch.dict(self.docker.rows["demo-udp"], {key:value}), self.assertRaises(Held):
                 self.run_cycle("start")
         path = self.directory / (power.read(self.directory / "stato.json")["id"]+".json")
@@ -676,6 +704,326 @@ class PowerTests(unittest.TestCase):
                 roles = self.cfg["roles"]
                 roles.insert(0, roles.pop([r[0] for r in roles].index("caddy")))
                 self.assertIn("OK", self.run_cycle("stop" if phase == "on" else "start"))
+
+    def test_old_order_twice_even_after_partial_start(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.setUp()
+                for i, label in enumerate(("demo-caddy", "demo-udp-evidence-read"), 20):
+                    self.docker.rows[label] = dict(self.docker.rows["demo-apisix"], name=label, cid=f"{i:064x}")
+                roles = self.cfg["roles"]
+                roles.insert(5, roles.pop(7))
+                self.run_cycle("stop")
+                path = self.directory / (self.cycle.state["id"] + ".json")
+                before = path.read_bytes()
+                roles.insert(7, roles.pop(5))
+                self.boot = "new"
+                self.cfg["runSeconds"] = 1
+                self.run_ready.return_value = not partial
+                self.assertIn("in parte" if partial else "OK", self.run_cycle("start"))
+                self.run_ready.return_value = True
+                self.assertIn("OK", self.run_cycle("start"))
+                self.assertEqual(path.read_bytes(), before)
+                starts = [name for op, name in self.docker.events if op == "start"]
+                self.assertLess(starts.index("demo-caddy"), starts.index("demo-udp-evidence-read"))
+
+    def test_changed_container_is_local_and_refresh_is_read_only_on_services(self):
+        self.run_cycle("stop")
+        self.boot = "new"
+        row = self.docker.rows["demo-etcd"]
+        row["cid"] = "e"*64
+        result = self.run_cycle("start")
+        for fragment in ("demo-etcd", "demo-apisix", "ouf-spegni --fotografa"):
+            self.assertIn(fragment, result)
+        self.assertTrue(self.docker.rows["demo-mcp"]["opened"])
+        self.assertFalse(row["running"] or self.docker.rows["demo-apisix"]["running"])
+        before = (self.directory / "stato.json").read_bytes()
+        with self.assertRaises(Held):
+            self.run_cycle("photo")
+        for name in ("demo-etcd", "demo-apisix"):
+            self.docker.rows[name].update(running=True, status="running", pid=42)
+        events = list(self.docker.events)
+        self.system.change.reset_mock()
+        self.secure.reset_mock()
+        self.tcp_ready.return_value = False
+        with self.assertRaises(Held):
+            self.run_cycle("photo")
+        self.tcp_ready.return_value = True
+        self.docker.rows["demo-udp"]["opened"] = False
+        with self.assertRaises(Held):
+            self.run_cycle("photo")
+        self.docker.rows["demo-udp"]["opened"] = True
+        self.assertEqual(before, (self.directory / "stato.json").read_bytes())
+        self.assertIn("OK fotografia aggiornata", self.run_cycle("photo"))
+        self.assertEqual(self.cycle.state["phase"], "on")
+        self.assertEqual(self.cycle.expected["demo-etcd"]["cid"], row["cid"])
+        self.assertEqual(len(self.cycle.peers), 2)
+        self.assertEqual(self.docker.events, events)
+        self.system.change.assert_not_called()
+        self.secure.assert_not_called()
+        self.assertIn("OK", self.run_cycle("start"))
+
+    def test_photo_rejects_lost_units_and_process_changes(self):
+        self.run_cycle("stop")
+        self.run_cycle("start")
+        before = (self.directory / "stato.json").read_bytes()
+        self.units[self.runner]["active"] = "inactive"
+        with self.assertRaisesRegex(Held, self.runner):
+            self.run_cycle("photo")
+        self.units[self.runner]["active"] = "active"
+        def changed(*args):
+            self.docker.rows["demo-postgres"]["pid"] += 1
+            return True
+        self.tcp_ready.side_effect = changed
+        with self.assertRaisesRegex(Held, "demo-postgres"):
+            self.run_cycle("photo")
+        self.assertEqual(before, (self.directory / "stato.json").read_bytes())
+
+    def test_renamed_role_is_never_adopted_on_boot(self):
+        self.run_cycle("stop")
+        previous = self.docker.rows.pop("demo-etcd")
+        self.docker.rows["other-etcd"] = dict(previous, name="other-etcd", running=True,
+                                               status="running", pid=42, cid="b"*64)
+        result = self.run_cycle("start")
+        self.assertIn("demo-etcd", result)
+        self.assertIn("demo-apisix", result)
+        self.assertTrue(self.docker.rows["demo-udp"]["opened"])
+        self.assertFalse(any(name == "other-etcd" for _, name in self.docker.events))
+        self.docker.rows["demo-apisix"].update(running=True, status="running", pid=43)
+        self.assertIn("OK", self.run_cycle("photo"))
+        self.assertIn("OK", self.run_cycle("start"))
+
+    def test_gate_changed_before_signal_is_local(self):
+        self.run_cycle("stop")
+        original = self.docker.gate_state
+        def race(step, gate, deadline):
+            record = self.cycle.state["starts"].get(step["observation"]["cid"], {})
+            if step["containerName"] == "demo-udp" and record.get("signal"):
+                return ("unowned", 456), "armed"
+            return original(step, gate, deadline)
+        self.docker.gate_state = race
+        self.assertIn("demo-udp", self.run_cycle("start"))
+        self.assertNotIn(("USR1", "demo-udp"), self.docker.events)
+        self.assertIn(("USR1", "demo-mcp"), self.docker.events)
+
+    def test_release_gated_or_pending_leaves_gate_to_owner(self):
+        self.run_cycle("stop")
+        row = self.docker.rows["demo-udp"]
+        row.update(opened=False, status="running", running=True, pid=301, startedAt="alien")
+        transaction = self.executor / "udp" / ("a"*64)
+        transaction.mkdir()
+        (transaction / "plan.json").write_bytes(canonical(dict(module="udp")))
+        (transaction / "receipt.json").write_bytes(canonical(dict(status="GATED")))
+        events = len(self.docker.events)
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertTrue(self.locks.called)
+        self.assertTrue(self.docker.rows["demo-mcp"]["opened"])
+        self.assertFalse(any(name == "demo-udp" for _, name in self.docker.events[events:]))
+        row.update(running=False, status="exited", pid=0)
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertFalse(row["running"])
+        row.update(running=True, status="running", pid=301, opened=True)
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.run_cycle("photo")
+
+    def test_semantic_marker_and_missing_executor_fail_closed(self):
+        label = "demo-semantic-cutover-xyz"
+        self.docker.rows[label] = dict(self.docker.rows["demo-udp"], name=label, cid="c"*64)
+        self.run_cycle("stop")
+        (self.executor / "state" / "forward-stage").touch()
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertFalse(self.docker.rows[label]["running"])
+        self.assertTrue(self.docker.rows["demo-mcp"]["opened"])
+        (self.executor / "state" / "forward-stage").unlink()
+        run = self.executor / "state" / "3"
+        run.mkdir()
+        (run / "approvals").write_bytes(canonical(["apply"]))
+        (run / "plan.review").write_bytes(canonical(dict(request=dict(direction="forward"))))
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertFalse(self.docker.rows[label]["running"])
+        self.locks.side_effect = FileNotFoundError
+        self.assertIn("RELEASE_JOURNAL_UNVERIFIED", self.run_cycle("start"))
+        self.assertFalse(self.docker.rows[label]["running"])
+
+    def test_orphan_migration_review_is_not_an_empty_release_history(self):
+        self.run_cycle("stop")
+        run = self.executor / "state" / "9"
+        run.mkdir()
+        (run / "approvals").write_bytes(canonical(["migrate"]))
+        request = dict(operation="module-release", module="udp", phase="migrate", run="9")
+        (run / "migrate.review").write_bytes(canonical(dict(request=request)))
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertNotIn(("start", "demo-udp"), self.docker.events)
+        self.assertIn(("USR1", "demo-mcp"), self.docker.events)
+
+    def test_release_lock_held_through_signal_and_completed_receipt(self):
+        from contextlib import contextmanager
+        state = self.executor / "state"
+        run = state / "4"
+        run.mkdir()
+        plan = dict(module="udp", operation="module-release", oldCid="a"*64)
+        digest = sha(canonical(plan))
+        tx = self.executor / "udp" / digest
+        tx.mkdir()
+        receipt = dict(operation="module-release", predecessorCid="a"*64, planSha256=digest,
+                       successorCid=self.docker.rows["demo-udp"]["cid"], successorFrameSha256="b"*64,
+                       status="READY", readiness="UP")
+        request = dict(operation="module-release", module="udp", phase="apply", digest=digest, run="4")
+        for path, data in ((tx / "plan.json", plan), (tx / "receipt.json", receipt),
+                           (run / "approvals", ["apply"]), (run / "plan", dict(plan=plan, planSha256=digest)),
+                           (run / "apply.review", dict(request=request, review="e"*64)),
+                           (run / "apply.result", receipt)):
+            path.write_bytes(canonical(data))
+        self.run_cycle("stop")
+        self.assertIn("RELEASE_TRANSACTION_OPEN", self.run_cycle("start"))
+        self.assertFalse(self.docker.rows["demo-udp"]["running"])
+        (state / "module-udp.ready").write_bytes(canonical(dict(run="4", phase="apply", planSha256=digest)))
+        with patch.dict(self.modules["udp"], receiptSigning={}):
+            (self.executor / "profile.json").write_bytes(canonical(dict(modules=self.modules)))
+            self.assertIn("RELEASE_", self.run_cycle("start"))
+            self.assertFalse(self.docker.rows["demo-udp"]["running"])
+        (self.executor / "profile.json").write_bytes(canonical(dict(modules=self.modules)))
+        held = []
+        @contextmanager
+        def lock(_):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+        self.locks.side_effect = lock
+        self.docker.after = lambda event: self.assertTrue(held) if event[1] == "demo-udp" else None
+        self.assertIn("OK", self.run_cycle("start"))
+        self.assertIn(("USR1", "demo-udp"), self.docker.events)
+        self.assertFalse(held)
+
+    def test_refresh_rechecks_health_before_publish(self):
+        self.run_cycle("stop")
+        self.run_cycle("start")
+        original = (self.directory / "stato.json").read_bytes()
+        def late_exit():
+            if self.system.snapshot.call_count == 2:
+                self.docker.rows["demo-udp"].update(running=False, status="exited", pid=0)
+            return copy.deepcopy(self.units)
+        self.system.snapshot.reset_mock()
+        self.system.snapshot.side_effect = late_exit
+        with self.assertRaisesRegex(Held, "demo-udp"):
+            self.run_cycle("photo")
+        self.assertEqual(original, (self.directory / "stato.json").read_bytes())
+
+    def test_stop_interrupted_after_r3_still_secures_guard(self):
+        def interrupt(event):
+            if event == ("R3", "stop"):
+                raise KeyboardInterrupt
+        self.docker.after = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cycle("stop")
+        self.secure.assert_called_once_with(self.provider, self.docker, self.directory)
+        self.assertEqual(self.docker.events, [("R3", "stop")])
+        self.assertIn("OK", self.run_cycle("stop"))
+        self.assertEqual(self.docker.events.count(("R3", "stop")), 1)
+
+    def test_automatic_retry_after_regular_stop_during_failed_probe(self):
+        self.run_cycle("stop")
+        self.boot = "new"
+        self.cfg["readySeconds"] = 2
+        def stopped(pid, probe, limit):
+            if probe["path"] == "/health/ready":
+                self.docker.rows["demo-mcp"].update(status="exited", pid=0, running=False, exitCode=143)
+                return False
+            return True
+        self.application_ready.side_effect = stopped
+        self.run_cycle("start", automatic=True)
+        self.application_ready.side_effect = None
+        self.run_cycle("start", automatic=True)
+        self.assertFalse(self.docker.rows["demo-mcp"]["running"])
+        self.assertEqual(self.docker.events.count(("start", "demo-mcp")), 1)
+        self.assertIn("OK", self.run_cycle("start"))
+
+    def test_automatic_retry_respects_clean_stop_and_runner_until_reboot(self):
+        self.run_cycle("stop")
+        self.boot = "new"
+        self.units["ouf-auth.timer"]["active"] = "inactive"
+        self.cfg["runSeconds"] = 1
+        self.assertIn("ouf-auth.timer", self.run_cycle("start", automatic=True))
+        self.units[self.runner]["active"] = "inactive"
+        self.units["ouf-auth.timer"]["active"] = "active"
+        udp = self.docker.rows["demo-udp"]
+        udp.update(running=False, status="exited", pid=0, exitCode=143)
+        for _ in range(2):
+            self.run_cycle("start", automatic=True)
+            self.assertFalse(udp["running"])
+            self.assertEqual(self.units[self.runner]["active"], "inactive")
+        self.boot = "another"
+        self.assertIn("OK", self.run_cycle("start", automatic=True))
+        self.assertTrue(udp["running"])
+        self.assertEqual(self.units[self.runner]["active"], "active")
+
+    def test_clean_stop_during_start_is_not_reversed_by_second_pass(self):
+        self.run_cycle("stop")
+        self.boot = "new"
+        def stop(event):
+            if event == ("start", "demo-chatbot"):
+                self.docker.rows["demo-udp"].update(running=False, status="exited", pid=0, exitCode=0)
+        self.docker.after = stop
+        self.run_cycle("start", automatic=True)
+        self.assertFalse(self.docker.rows["demo-udp"]["running"])
+        self.assertEqual(self.docker.events.count(("start", "demo-udp")), 1)
+
+    def test_final_probe_and_process_after_timer_wait(self):
+        self.run_cycle("stop")
+        self.units["ouf-auth.timer"]["active"] = "inactive"
+        def refresh():
+            if self.now >= 5:
+                self.units["ouf-auth.timer"]["active"] = "active"
+                self.docker.rows["demo-etcd"].update(running=False, status="exited", pid=0, exitCode=17)
+            return copy.deepcopy(self.units)
+        self.system.snapshot.side_effect = refresh
+        self.application_ready.side_effect = lambda pid, probe, limit: self.now < 5 or probe["path"] != "/health/ready"
+        result = self.run_cycle("start")
+        for name in ("demo-etcd", "demo-mcp"):
+            self.assertIn(name, result)
+            self.assertIn(name, self.cycle.missing)
+        self.assertEqual(self.cycle.state["phase"], "starting")
+
+    def test_secure_before_ordinary_operations_and_check_again_at_end(self):
+        with patch.object(self.provider, "closed", return_value="QUIESCED"):
+            counts = []
+            self.secure.side_effect = lambda *a, **kw: counts.append(len(self.docker.events))
+            self.run_cycle("stop")
+            self.assertEqual(counts, [1, len(self.docker.events)])
+            counts.clear()
+            before = len(self.docker.events)
+            self.run_cycle("start")
+            self.assertEqual(counts, [before, len(self.docker.events)])
+
+    def test_systemd_unbounded_backoff_and_missing_photo_visible(self):
+        unit = (power.CONFIG.parent / "systemd/ouf-accendi.service").read_text()
+        for line in ("StartLimitIntervalSec=0", "Restart=on-failure", "RestartSec=5min",
+                     "RestartSteps=4", "RestartMaxDelaySec=1h"):
+            self.assertIn(line, unit.splitlines())
+        self.assertNotIn("ConditionPathExists", unit)
+        with self.assertRaisesRegex(Held, "Fotografia assente"):
+            self.run_cycle("start", automatic=True)
+
+    def test_scheduled_start_preserves_general_stop_before_checking_docker(self):
+        import sys
+        from unittest.mock import Mock
+        self.run_cycle("stop")
+        self.enterContext(patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}))
+        self.enterContext(patch.object(sys, "argv", ["ouf-accendi", "--avvio"]))
+        self.enterContext(patch.object(power.os, "geteuid", create=True, return_value=0))
+        self.enterContext(patch.object(power.os, "umask"))
+        self.enterContext(patch.object(power.os, "O_DIRECTORY", create=True, new=0))
+        self.enterContext(patch.object(power.os, "open", return_value=7))
+        self.enterContext(patch.object(power.os, "close"))
+        self.enterContext(patch.object(power, "custody"))
+        self.enterContext(patch.object(power, "private_dir"))
+        self.enterContext(patch.object(power, "STATE", self.directory))
+        self.enterContext(patch.object(Path, "read_text", return_value=self.boot))
+        with patch.object(power, "daemon") as daemon, patch("builtins.print"):
+            self.assertEqual(power.main("start"), 0)
+            daemon.assert_not_called()
 
     def test_ordinary_termination_is_not_forced(self):
         row = dict(name="x", status="exited", running=False, pid=0, oom=False)

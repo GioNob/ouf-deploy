@@ -14,6 +14,7 @@ else:
 from .profile import HEX, Held, canonical, custody, require, sha, unique, validate_command
 
 RUN = re.compile(r"[1-9][0-9]{0,19}")
+EXECUTOR = Path("/opt/ouf-a2")
 SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -87,7 +88,7 @@ def verify_signature(binding, receipt, returning, context):
     context[field] = "verified"
 
 
-def module_history(state, journal, module):
+def module_history(state, journal, module, *, allow_empty=False):
     """Identify effectful dispatches, including a rollback with no published READY pointer."""
     if os.path.lexists(journal / (module + ".lock")):
         raise OpenTransaction("module-lock")
@@ -123,6 +124,10 @@ def module_history(state, journal, module):
             if claimed in ("apply", "rollback", "migrate") and not (run / (claimed + ".review")).exists():
                 if not request or request.get("module") == module:
                     raise OpenTransaction(claimed + ".approval")
+        if not (run / "apply.review").is_file() and os.path.lexists(run / "migrate.review"):
+            migration = read(run / "migrate.review")["request"]
+            if migration.get("operation") == "module-release" and migration["module"] == module:
+                raise OpenTransaction("migrate.review")
         for phase in ("apply", "rollback"):
             path = run / (phase + ".review")
             if not os.path.lexists(path):
@@ -155,6 +160,9 @@ def module_history(state, journal, module):
         # dispatch for that digest with no result is a separate outstanding intent.
         if len(primary_runs.get(source, ())) != 1:
             raise OpenTransaction("apply.review")
+    pointer = state / ("module-" + module + ".ready")
+    if allow_empty and not transactions and not os.path.lexists(pointer):
+        return None  # The first release has not been dispatched.
     require(represented == transactions.keys() and represented, "MODULE_RELEASE_HISTORY_UNPROVEN")
     for source, (_, terminal) in transactions.items():
         require((source in returns) == (terminal.name == "return-receipt.json"), "MODULE_RETURN_DRIFT")
@@ -162,7 +170,6 @@ def module_history(state, journal, module):
     # A GitHub run ID orders dispatch creation, not the executor's effects. Only the
     # READY pointer orders forward completions. A return before READY has no pointer:
     # attach it by its baseline CID to the terminal state of that pointer.
-    pointer = state / ("module-" + module + ".ready")
     if os.path.lexists(pointer):
         source = read_head(pointer)["planSha256"]
         require(source in transactions, "MODULE_RELEASE_HEAD_DRIFT")
@@ -263,6 +270,20 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     return approved["Entrypoint"], approved["Cmd"]
 
 
+def check_semantic_attempts(state, head=None):
+    for attempt in state.iterdir():
+        if not RUN.fullmatch(attempt.name) or not (attempt / "approvals").is_file():
+            continue
+        approvals = read(attempt / "approvals")
+        if "apply" not in approvals or not (attempt / "plan.review").exists():
+            continue
+        request = read(attempt / "plan.review")["request"]
+        if request.get("direction") not in ("forward", "return"):
+            continue
+        if (head is None or read(attempt / "plan")["head"] >= head) and not (attempt / "closed-transaction").exists():
+            raise OpenTransaction("apply.approval")
+
+
 def semantic_gate(state, name, context):
     tip = read_head(state / "completed-forward")
     require(RUN.fullmatch(tip["run"]), "CLOSURE_POINTER_DRIFT")
@@ -284,18 +305,7 @@ def semantic_gate(state, name, context):
     require(claim == {"request": digest(first["request"]), "parent": digest(first)}
             and created["planSha256"] == digest(claim) and staged["cid"] == created["result"],
             "CLOSURE_CREATE_DRIFT")
-    for attempt in state.iterdir():
-        if not RUN.fullmatch(attempt.name) or not (attempt / "approvals").is_file():
-            continue
-        approvals = read(attempt / "approvals")
-        if "apply" not in approvals or not (attempt / "plan.review").exists():
-            continue
-        request = read(attempt / "plan.review")["request"]
-        if request.get("direction") not in ("forward", "return"):
-            continue
-        candidate = read(attempt / "plan")
-        if candidate["head"] >= archive["head"] and not (attempt / "closed-transaction").exists():
-            raise OpenTransaction("apply.approval")
+    check_semantic_attempts(state, archive["head"])
     require(digest(plan) == origin["plan"] and digest(result) == archive["result"]
             and staged["parent"] == digest(read(run / "plan"))
             and archive["head"] == plan["sequence"] == plan["head"] + 1
@@ -305,6 +315,58 @@ def semantic_gate(state, name, context):
     require(staged["profile"]["image"] == plan["target"]["image"], "CLOSURE_IMAGE_DRIFT")
     context.update(terminal="completed-forward", archiveSha256=tip["archive"], head=archive["head"])
     return staged["cid"], plan["target"]["image"], plan["request"]["Entrypoint"], plan["request"]["Cmd"]
+
+
+def semantic_idle(state):
+    for marker in ("forward", "return", "forward-stage", "return-stage"):
+        if os.path.lexists(state / marker):
+            raise OpenTransaction(marker)
+
+
+def check_release(module, name):
+    """Power already pins the launch frame. Check the owner's journals under release_locks."""
+    state = EXECUTOR / "state"
+    custody(state, stat.S_ISDIR)
+    if module == "semantic":
+        semantic_idle(state)
+        if os.path.lexists(state / "completed-forward"):
+            semantic_gate(state, name, {})
+        else:
+            check_semantic_attempts(state)
+        return
+    profile = read(EXECUTOR / "profile.json")["modules"][module]
+    require(profile["container"] == name, "MODULE_PROFILE_DRIFT")
+    journal = Path(profile["journal"])
+    require(journal.is_absolute(), "MODULE_PROFILE_DRIFT")
+    custody(journal, stat.S_ISDIR)
+    transaction = module_history(state, journal, module, allow_empty=True)
+    if transaction:
+        plan, terminal = transaction
+        if terminal.name == "receipt.json":
+            ready_head(state, module, terminal.parent.name, plan, read(terminal))
+            # A2 publishes the ready pointer before issuing the detached receipt.
+            if "receiptSigning" in profile:
+                signature = terminal.with_suffix(".ed25519")
+                if not signature.is_file():
+                    raise OpenTransaction("receipt.ed25519")
+                custody(signature)
+                require(signature.stat().st_size == 64, "MODULE_RECEIPT_SIGNATURE_INVALID")
+
+
+@contextmanager
+def idle_releases(modules):
+    # Do not translate failures of the protected operation into journal errors.
+    with ExitStack() as stack:
+        try:
+            if modules:
+                stack.enter_context(release_locks([dict(executorRoot=EXECUTOR)]))
+            for module, name in modules:
+                check_release(module, name)
+        except OpenTransaction:
+            raise
+        except (Held, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
+        yield
 
 
 def resolve(gate, name, row, docker, context):
@@ -319,9 +381,7 @@ def resolve(gate, name, row, docker, context):
             custody(journal, stat.S_ISDIR)
             transaction = module_history(state, journal, identity["module"])
         else:
-            for marker in ("forward", "return", "forward-stage", "return-stage"):
-                if os.path.lexists(state / marker):
-                    raise OpenTransaction(marker)
+            semantic_idle(state)
             cid, image, entry, cmd = semantic_gate(state, name, context)
         require(row is not None, "MISSING_CONTAINER")
         live = docker.release_launch(row["cid"])

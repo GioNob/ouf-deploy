@@ -6,7 +6,7 @@ import stat
 import subprocess
 import time
 
-from . import controller
+from . import controller, identity
 from .docker import Docker, GateHeld
 from .profile import HEX, Held, canonical, name, require, safe_path, sha, validate_gate
 
@@ -139,6 +139,11 @@ class Unavailable(Held):
     """Local to one ordinary service. Identity and custody failures remain fatal."""
 
 
+def gate_check(condition, reason="Processo del cancello cambiato"):
+    if not condition:
+        raise GateHeld(reason)
+
+
 def boot_time():
     return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
 
@@ -176,13 +181,19 @@ class PowerController(controller.Controller):
         self.processes = {}
         cfg = cycle.cfg
         levels, peers = [], []
+        self.modules = {}
+        self.held = set(cycle.blocked)
         for snap in cycle.photo:
+            if snap["name"] in cycle.blocked:
+                continue
             row = rows[snap["name"]]
             index, rule = role(row, cfg)
             if index < 0:
                 peers.append(row["name"])
                 continue
             target = member(row, rule, cfg["readySeconds"])
+            if "gate" in target:
+                self.modules[row["name"]] = "semantic" if rule[0].startswith("semantic") else rule[0]
             # One barrier per service also gives exact reverse order and full stop grace.
             levels.append(dict(containers=[target], timeoutSeconds=max(cfg["readySeconds"], cfg["stopSeconds"] + 45)))
         self.peers = {name: (rows[name]["startedAt"], rows[name]["pid"]) for name in peers}
@@ -211,7 +222,7 @@ class PowerController(controller.Controller):
 
     def dependencies(self):
         cfg = self.cycle.cfg
-        roles = {name: cfg["roles"][self.cycle.expected[name]["order"]][0] for name in self.members}
+        roles = {s["name"]: cfg["roles"][s["order"]][0] for s in self.cycle.photo if s["order"] >= 0}
         needs = {}
         for label, role_name in roles.items():
             needs[label] = []
@@ -230,7 +241,7 @@ class PowerController(controller.Controller):
 
     def start(self, plan, report):
         needs = self.dependencies()
-        failures = {}
+        failures = self.cycle.blocked.copy()
 
         def failed(label, reason):
             failures[label] = reason
@@ -242,7 +253,7 @@ class PowerController(controller.Controller):
                 plan = self.plan("start")
             steps = {s["containerName"]: s for s in plan["steps"]}
             for label, parents in needs.items():
-                if attempt == 2 and label not in failures:
+                if label in self.held or (attempt == 2 and label not in failures):
                     continue
                 waiting = [p for p in parents if p in failures or p not in steps]
                 if waiting:
@@ -250,10 +261,16 @@ class PowerController(controller.Controller):
                     continue
                 step = steps[label]
                 row = step["observation"]
+                if self.cycle.keep_stopped(row):
+                    self.held.add(label)
+                    failed(label, "arresto regolare in questo avvio, usare ouf-accendi per riaccenderlo")
+                    continue
                 if row["running"]:
                     self.check_process(row)
                 try:
-                    super().execute(dict(plan, steps=[step]), report, False)
+                    modules = [(self.modules[label], label)] if label in self.modules else []
+                    with identity.idle_releases(modules):
+                        super().execute(dict(plan, steps=[step]), report, False)
                 except Held as exc:
                     failed(label, self.local_failure(step, exc))
                 else:
@@ -261,12 +278,16 @@ class PowerController(controller.Controller):
 
             for label, reason in self.recheck(steps, failures, report).items():
                 failed(label, reason)
-            if not failures:
+            if failures.keys() <= self.held:
                 break
         return failures
 
     def local_failure(self, step, exc):
         reason = exc.detail if isinstance(exc, GateHeld) else str(exc)
+        if isinstance(exc, GateHeld) or reason in ("RELEASE_TRANSACTION_OPEN", "RELEASE_JOURNAL_UNVERIFIED"):
+            # Do not probe a gate that belongs to a release or repeat an uncertain signal.
+            self.held.add(step["containerName"])
+            return reason
         if not isinstance(exc, Unavailable) and reason not in {
                 "DOCKER_COMMAND_FAILED", "DOCKER_TIMEOUT", "LEVEL_TIMEOUT", "READINESS_TIMEOUT",
                 "READINESS_NOT_UP", "RUNNING_GENERATION_UNVERIFIED", "HANDLER_NOT_ARMED"}:
@@ -276,9 +297,6 @@ class PowerController(controller.Controller):
         label = step["containerName"]
         if current["running"]:
             self.check_process(current)
-            if label in self.gates:
-                generation, _ = self.docker.gate_state(step, self.gates[label], self.clock() + 30)
-                require(generation == (current["startedAt"], current["pid"]), "Processo del cancello cambiato")
         else:
             self.processes.pop(label, None)
         return reason
@@ -336,6 +354,7 @@ class PowerController(controller.Controller):
         if not row["running"]:
             raise Unavailable(f"processo terminato (uscita {row['exitCode']})")
         self.check_process(row)
+        self.cycle.state["seen"][row["cid"]] = row["startedAt"]
         if not self.probe(row, probe, deadline, stability):
             return False
         self.processes[row["name"]] = (row["startedAt"], row["pid"])
@@ -404,10 +423,10 @@ class PowerController(controller.Controller):
         if operation == "skip":
             if status == "application":
                 return super().open_gate(step, member, operation, deadline, event)
-            require(self.can_signal(record, generation), "Processo del cancello cambiato")
+            gate_check(self.can_signal(record, generation))
             step = dict(step, observation=dict(row, startedAt=record["before"]))
         else:
-            require(record and record.get("generation") == list(generation), "Avvio non confermato")
+            gate_check(record and record.get("generation") == list(generation), "Avvio non confermato")
         return super().open_gate(step, member, "start", deadline, event)
 
     def can_signal(self, record, generation):
@@ -420,7 +439,7 @@ class PowerController(controller.Controller):
         gate = self.gates[label]
         deadline = self.clock() + self.cycle.cfg["stopSeconds"] + 45
         generation, status = self.docker.gate_state(step, gate, deadline)
-        require(generation == (row["startedAt"], row["pid"]), "Processo del cancello cambiato")
+        gate_check(generation == (row["startedAt"], row["pid"]))
         record = self.cycle.state["starts"].get(row["cid"])
         if status == "application" or self.can_signal(record, generation):
             return status == "application"
@@ -428,26 +447,26 @@ class PowerController(controller.Controller):
         # generation or repeat an uncertain delivery on the same process.
         self.sleep(1)
         current = self.observe(step, deadline)
-        require((current["startedAt"], current["pid"]) == generation, "Processo del cancello cambiato")
+        gate_check((current["startedAt"], current["pid"]) == generation)
         observed, status = self.docker.gate_state(step, gate, deadline)
-        require(observed == generation, "Processo del cancello cambiato")
+        gate_check(observed == generation)
         if status == "application":
             return True
-        require(status in ("armed", "arming"), "Stato del cancello inatteso")
+        gate_check(status in ("armed", "arming"), "Stato del cancello inatteso")
         self.cycle.say(f"Cancello di {label} in attesa, riavvio controllato del solo modulo")
         self.change_verified("stop", step, deadline)
         stopped = self.observe(step, deadline)
-        require(not stopped["running"] and stopped["startedAt"] == generation[0], "STOP_UNCONFIRMED")
+        gate_check(not stopped["running"] and stopped["startedAt"] == generation[0], "STOP_UNCONFIRMED")
         step.update(observation=stopped, operation="start", gateOperation="verify_and_signal")
         return False
 
     def signal_gate(self, step, generation, deadline, event):
         record = self.cycle.state["starts"][step["observation"]["cid"]]
-        require(record["generation"] == list(generation) and not record.get("signal"), "Segnale già richiesto")
+        gate_check(record["generation"] == list(generation) and not record.get("signal"), "Segnale già richiesto")
         record["signal"] = True
         self.cycle.save()
-        require(self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
-                == (generation, "armed"), "Processo del cancello cambiato")
+        gate_check(self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
+                   == (generation, "armed"))
         self.cycle.say(f"Apro il cancello di {step['containerName']} una sola volta")
         super().signal_gate(step, generation, deadline, event)
 
@@ -475,6 +494,8 @@ class PowerController(controller.Controller):
                 started.add((row["cid"], proof))
         super().level(action, [step], report, generations, gate_deadlines, started)
         self.processes.update(generations)
+        if action == "start":
+            cycle.state.setdefault("seen", {})[row["cid"]] = self.processes[label][0]
         for cid, since in started:
             cycle.state["java"][cid] = since
         cycle.state["last"] = label
