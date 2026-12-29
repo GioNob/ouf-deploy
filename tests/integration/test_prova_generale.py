@@ -172,6 +172,69 @@ class Rehearsal(unittest.TestCase):
                 self.assertRaisesRegex(TimeoutError, "^TLS_INITIAL_PENDING$"):
             lab.rotate(self.root)
 
+    def test_tls_diagnostic_even_between_attempts(self):
+        for blocked in (True, False):
+            tx = dict(reason="gateway.mcp." + ("GATE" if blocked else "STARTING"), blocked=blocked,
+                      waiting={"mcp":dict(reason="gateway.PRIVATE.MOUNT")})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                if blocked:
+                    with self.assertRaisesRegex(ValueError, "TLS_BLOCKED"):
+                        lab.tls_reason(tx)
+                else:
+                    lab.tls_reason(tx)
+            self.assertIn(tx["reason"], output.getvalue())
+            self.assertNotIn("PRIVATE", output.getvalue())
+
+    def test_isolated_tls_program_uses_product_units(self):
+        import prova_tls as mini
+        from tools.cert_autorenew import table
+        from tools.module_release import supervised_gate
+        compile(mini.SERVER, "<stand-in>", "exec")
+        (self.root/"ca.pem").write_bytes(b"fixture")
+        generate = table.write_units
+        def linux(staging, site, inv, rows):
+            slash = lambda text: text.replace(str(staging), "/var/lib/tls968").replace("\\", "/")
+            def projected(obj):
+                if isinstance(obj, dict):
+                    return {k:projected(v) for k,v in obj.items()}
+                if isinstance(obj, list):
+                    return list(map(projected, obj))
+                return slash(obj) if isinstance(obj, str) else obj
+            generate(staging, projected(site), projected(inv), projected(rows))
+        with patch.object(table, "write_units", linux):
+            data = mini.inventory(self.root, Path("/opt/test"), "tls968", "a"*64, "sha256:"+"b"*64)
+        self.assertEqual(data["rows"]["gateway"]["verify"], "mcp")
+        self.assertEqual(data["rows"]["mcp"]["verify"], "m8")
+        self.assertEqual(data["inventory"]["docker"]["mcp"]["command"], mini.command("mcp"))
+        self.assertIs(mini.supervised_gate.ENTRY, supervised_gate.ENTRY)
+        request = mini.module_request(data["inventory"], "a"*64)
+        self.assertEqual(request["Entrypoint"], supervised_gate.ENTRY)
+        self.assertEqual(request["Cmd"], mini.command("mcp"))
+        self.assertTrue(all(m["ReadOnly"] for m in request["HostConfig"]["Mounts"]))
+        self.assertEqual(request["User"], "10005:10005")
+        unit = (self.root/"ouf-prova-tls@.service").read_text()
+        for field in ("CAP_SYS_PTRACE", "CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID",
+                      "CAP_DAC_OVERRIDE", "ProtectSystem=strict", "runtime.py", "verify %i"):
+            self.assertIn(field, unit)
+        self.assertNotIn("ProtectProc=invisible", unit)
+        self.assertNotIn("PrivateNetwork=yes", unit)
+
+    def test_isolated_tls_program_resumes_only_incomplete_attempts(self):
+        import prova_tls as mini
+        pending = dict(phase=mini.manager.WAIT, retry=13, reason="gateway.mcp.STARTING")
+        completed = dict(phase=mini.manager.DONE)
+        call = Mock(side_effect=[{"gateway":pending}, {"gateway":completed}])
+        with patch.object(mini.time, "sleep") as sleep, patch.object(mini.time, "time", return_value=10):
+            mini.drive(call, "rinnova", "--riga", "gateway")
+        self.assertEqual(call.call_args_list, [unittest.mock.call("rinnova", "--riga", "gateway"),
+                                               unittest.mock.call("controlla")])
+        sleep.assert_called_once_with(3)
+        pending["retry"] = 910
+        with patch.object(mini.time, "time", return_value=10), self.assertRaises(ValueError):
+            mini.drive(lambda *a:{"gateway":pending}, "controlla")
+
+
     def test_no_fabricated_rejection_for_postgres(self):
         source = Path(lab.__file__).read_text()
         self.assertNotIn("fail_once(root)", source)
@@ -604,6 +667,14 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("ouf.udp.open-data.catalog-territorial=true", (out/"udp.properties").read_text())
         self.assertEqual("DRAFT",batch["status"])
         rows = lab.load(out/"tls.json")["rows"]
+        self.assertEqual(rows["gateway"]["verify"], "mcp")
+        self.assertEqual(rows["gateway"]["names"], [a["privateHost"], a["exchangeHost"]])
+        docker = lab.load(out/"tls.json")["inventory"]["docker"]
+        self.assertEqual(docker["gateway"], dict(name=root.name+"-gateway", port=8443, mount="/lab"))
+        self.assertEqual(docker["mcp"]["command"], ["/usr/local/bin/ouf-mcp", "server"])
+        self.assertEqual(docker["mcp"]["mount"], "/config")
+        self.assertEqual(docker["mcp"]["journal"], batch["modules"]["mcp"]["journal"])
+        self.assertEqual(rows["mcp"]["files"][0]["uid"], 10005)
         units = lab.tls_units(batch["access"]["files"], rows)
         self.assertIn("ouf-certificati-storage.service", units)
         self.assertIn("ouf-certificati.timer", units)

@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from .identity import future, validate
+from . import flow
 from .flow import MissingAck, NegativeAck
 from tools.site_profile import expiry
 
@@ -73,6 +74,36 @@ def closed_to_issuer(path=Path(__file__).resolve().with_name("issue.py")):
         return not path.stat().st_mode & 0o004 or any(not p.stat().st_mode & 0o001 for p in path.parents)
     except OSError:
         return True
+
+
+def worker_error(role, allowed, proof):
+    if isinstance(proof, dict) and proof.keys() == {"service", "check", "status"}:
+        service, check = proof["service"], proof["check"]
+        if (isinstance(service, str) and service in allowed and isinstance(check, str)
+                and check in flow.TRANSIENT | flow.PERMANENT):
+            error = flow.failure(service, check)
+            if error.status == proof["status"]:
+                return error
+    return flow.failure(role, "PROOF")
+
+
+def worker(state, role, allowed, unit, timeout):
+    # The manager holds the installation lock. Never read an earlier failure.
+    result = state/"errors/worker.failure"
+    result.parent.mkdir(mode=0o700, exist_ok=True)
+    result.unlink(missing_ok=True)
+    try:
+        run("systemctl", "start", unit, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise flow.failure(role, "TIMEOUT") from None
+    except subprocess.CalledProcessError:
+        if result.exists():
+            try:
+                details = json.loads(expiry.read(result))
+            except (OSError, ValueError):
+                raise flow.failure(role, "PROOF") from None
+            raise worker_error(role, allowed, details) from None
+        raise flow.failure(role, "WORKER") from None
 
 
 class Internal:
@@ -200,22 +231,38 @@ class Internal:
 
     def verify(self, returning=False):
         expected = self.tx["old" if returning else "new"]
-        if self.check(self.live) != expected:
-            raise ValueError("Certificato inatteso")
+        try:
+            if self.check(self.live) != expected:
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise flow.failure(self.role, "CERTIFICATE") from None
+        client = self.row["verify"]
+        allowed = {flow.service(self.role), client}
+        if self.role == "authorization":
+            allowed.add("m8")
         if not self.tx.get("initial"):
             unit = self.row["reload"]
-            run("systemctl", "start" if unit.startswith("ouf-tls@") else "try-reload-or-restart",
-                unit, timeout=420)
+            if unit.startswith("ouf-tls@"):
+                worker(self.state, self.role, allowed | ({"public"} if self.role == "gateway" else set()),
+                       unit, 420)
+            else:
+                run("systemctl", "try-reload-or-restart", unit, timeout=420)
         # Bind the installed worker response to this invocation and exact DER.
         challenge = os.urandom(16).hex()
-        client = self.row["verify"]
-        proof = json.loads(run(self.probe_path(), self.role, challenge, timeout=330))
-        if proof == dict(challenge=challenge, status="waiting"):
-            raise MissingAck
-        if proof == dict(challenge=challenge, status="rejected"):
+        try:
+            proof = json.loads(run(self.probe_path(), self.role, challenge, timeout=330))
+        except subprocess.TimeoutExpired:
+            raise flow.failure(self.role, "TIMEOUT") from None
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            raise flow.failure(self.role, "WORKER") from None
+        if not isinstance(proof, dict) or proof.pop("challenge", None) != challenge:
+            raise flow.failure(self.role, "PROOF")
+        if proof == dict(status="waiting"):
+            raise flow.failure(self.role, "BUSY")
+        if proof == dict(status="rejected"):
             raise NegativeAck
-        if proof.get("ok") is not True or proof != dict(challenge=challenge, client=client, role=self.role, leafSha256=expected, ok=True):
-            raise ValueError("Verifica dal client fallita")
+        if proof.get("ok") is not True or proof != dict(client=client, role=self.role, leafSha256=expected, ok=True):
+            raise worker_error(self.role, allowed, proof)
 
 
 class Delegate:

@@ -580,17 +580,29 @@ def transaction(root, role):
     return json.loads(path.read_bytes())["items"].get(role, {}) if path.exists() else {}
 
 
+def tls_reason(tx):
+    from tools.cert_autorenew import flow
+    roles = {*MODULES, "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
+    for detail in [*tx.get("waiting", {}).values(), tx]:
+        parts = str(detail.get("reason", "")).split(".")
+        if (len(parts) == 3 and set(parts[:2]) <= roles
+                and parts[2] in flow.TRANSIENT | flow.PERMANENT):
+            reason("TLS " + ("bloccato " if detail.get("blocked") else "riprovo ") + ".".join(parts))
+    if tx.get("blocked"):
+        raise ValueError("TLS_BLOCKED")
+
+
 def certificate_command(root, role, *options, returning=False):
     action = "ritorna" if returning else "rinnova"
     result = subprocess.run([root/"ouf-certificati", action, "--riga", role, *options],
                             timeout=3600 if role == "ca" else 600, capture_output=True)
     # Policy observations are absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
+    tx = transaction(root, role)
     if result.returncode:
-        for line in result.stdout.decode("utf-8", "replace").splitlines()[-4:]:
-            reason(line)
+        tls_reason(tx)
     require(result.returncode in (0, 75), "Comando certificati")
-    return transaction(root, role)
+    return tx
 
 
 def initial(root, role, directory):
@@ -692,6 +704,7 @@ def rotate_authority(root):
     run("systemctl", "is-active", "--quiet", timer)
     before = load(baseline)
     tx = transaction(root, "ca")
+    tls_reason(tx)
     delegated = {k:transaction(root, k) for k in owners}
     def complete(phase):
         return all(t.get("phase") == manager.DONE and t.get("caPhase") == phase and
@@ -1361,6 +1374,9 @@ def main():
                 install(root,final,"mcp")
             # All client namespaces now exist. Run the same control as the boot timer.
             control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600)
+            for name, row in load(root/"new/tls.json")["rows"].items():
+                if row["adapter"] == "internal":
+                    tls_reason(transaction(root, name))
             require(control.returncode in (0, 75), "Controllo TLS iniziale")
 
         elif args.step == "rinnova":

@@ -26,12 +26,20 @@ def wait(tx, now, delays):
               retry=model.retry(failures, now, delays))
 
 
+def deferred(tx, now):
+    # Older workers discarded the reason and scheduled a 15-minute delay
+    # even after a successful restart. Re-observe that published pair once.
+    legacy = tx.get("initial") and tx.get("resume") == LIVE and tx.get("reason") == "MissingAck"
+    return tx["phase"] == WAIT and now < tx["retry"] and not legacy
+
+
 def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
     if tx["phase"] == DONE:
         return
     tx.setdefault("since", now)
+    tx.pop("blocked", None)
     if tx["phase"] == WAIT:
-        if now < tx["retry"]:
+        if deferred(tx, now):
             return
         tx["phase"] = tx.pop("resume")
         tx.pop("retry", None)
@@ -61,11 +69,17 @@ def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
             checkpoint()
         flow.drive(tx, effects, checkpoint, authority=False, can_return=valid, publish_only=publish_only)
     except Exception as exc:
-        tx["reason"] = type(exc).__name__
-        print(f"{tx['role']} {tx['phase']}, ripresa automatica ({tx['reason']})", flush=True)
+        tx["reason"] = flow.report(tx["role"], exc)
+        if isinstance(exc, flow.Blocked):
+            tx["blocked"] = True
+            tx.pop("retry", None)
+            checkpoint()
+            return
         if tx["phase"] == LIVE and not internal:
             flow.move(tx, ISSUED)  # Ask the owner for a new receipt on retry.
         wait(tx, now, delays)
+        if isinstance(exc, flow.Pending):
+            tx["retry"] = now + 3
         checkpoint()
         return
     if tx["phase"] in model.TERMINAL:
@@ -147,6 +161,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             raise ValueError("Ritiro durante un rinnovo incompleto")
         del items[removed]
     outcomes = {}
+    blocked = []  # One faulty row never stops the renewal of the others.
     dirty = corrected or changed or not (directory/"scadenze.json").exists()
     if source:
         try:
@@ -185,6 +200,9 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                 items["ca"] = ca
         if active:
             authority.advance(table, directory, log, config, checkpoint, now, returning and request == "ca")
+            if ca.get("blocked"):
+                blocked.append("ca")
+                outcomes["ca"] = expiry.UNKNOWN
             dirty = True
             if ca["phase"] == DONE:
                 outcomes["ca"] = ca["result"]
@@ -275,7 +293,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                 state.setdefault("authority", {k: parent[k] for k in ("days", "advance", "overlapDays")})
                 state["sitePin"] = inv.get("caSha256")
                 state["retryMinutes"] = cfg["retryMinutes"]
-        if state["phase"] == WAIT and now < state["retry"]:
+        if deferred(state, now):
             continue
         if (state.get("resume", state["phase"]) == DUE and not state.get("initial")
                 and not settings.allowed(now, cfg)):
@@ -300,6 +318,10 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             checkpoint()
         transition(state, adapter(directory, role, row, inv, state), record, now, cfg["retryMinutes"],
                    publish_only=initial or defer_probes)
+        if state.get("blocked"):
+            blocked.append(role)
+            outcomes[role] = expiry.UNKNOWN
+            continue
         if initial and state["phase"] == LIVE:
             return 75
         if defer_probes and state["phase"] == LIVE:
@@ -329,7 +351,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound"), ("r3-provider", "r3-ca")):
         if group in items:
             profile["phases"][member] = items[group]["phase"]
-    profile["pending"] = {k: {field: v[field] for field in ("since", "reason", "retry", "waiting") if field in v}
+    profile["pending"] = {k: {field: v[field] for field in ("since", "reason", "retry", "waiting", "blocked") if field in v}
                           for k, v in items.items() if v["phase"] not in (OK, DONE)}
     for role, detail in ca.get("waiting", {}).items():
         if role in rows:
@@ -338,6 +360,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     if source:
         profile["settings"] = status
     result = (monitor or expiry.monitor)(profile, directory, outcomes)
+    if blocked:
+        return 2  # The timer observes these rows again. No manual reset.
     return 75 if result or pending or (request and items[request].get("due")) else 0
 
 

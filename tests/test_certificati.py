@@ -103,12 +103,13 @@ class Certificates(unittest.TestCase):
         inv = dict(docker=dict(public=dict(name="public")), network="net")
         table = dict(inventory=inv, rows=dict(gateway={}))
         raw = json.dumps(["a"*64, "/public", 0, {}, []])
-        with patch.object(runtime, "docker", return_value=raw), patch.object(runtime, "update_apisix"), \
+        with patch.object(runtime, "prepare_clients"), patch.object(runtime, "docker", return_value=raw), patch.object(runtime, "update_apisix"), \
                 patch.object(runtime, "loaded") as loaded, patch.object(runtime, "ready"):
             runtime.reload_service(table, "gateway")
             loaded.assert_called_once_with(table, "gateway")
-            with self.assertRaises((KeyError, ValueError)):
+            with self.assertRaises(runtime.flow.Pending) as error:
                 runtime.inspect(table, "public")  # Still mandatory for retirement.
+            self.assertEqual(error.exception.args, ("public", "STOPPED"))
 
     def test_initial_delivery_checks_java_store_before_accepting_tls(self):
         row = dict(verify="gateway")
@@ -131,6 +132,7 @@ class Certificates(unittest.TestCase):
             runtime.verify_live(table, "authorization", "leaf")
 
     def test_reload_and_wait(self):
+        self.enterContext(patch.object(runtime, "prepare_clients"))
         table = dict(inventory=dict(docker={}), rows=dict(postgres=dict(verify="onboarding")))
         with patch.object(runtime,"inspect",return_value=("cid",1,None,{})), \
                 patch.object(runtime,"docker") as docker, patch.object(runtime,"ready") as ready:

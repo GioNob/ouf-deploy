@@ -186,7 +186,6 @@ def coverage(rows, site, profiles):
 
 
 def generate(site, ctx, inv, staging, profiles, plan):
-    from tools.site_profile.d213 import _write
     rows = ctx.get("tlsRows") or compile_rows(site, ctx, inv, plan)
     a = site["access"]
     gen = inv["generation"]
@@ -225,6 +224,12 @@ def generate(site, ctx, inv, staging, profiles, plan):
         elif path.suffix == ".json" and path.name != "tls.json":
             generated[path.name] = json.loads(path.read_bytes())
     coverage(rows, site, generated)
+    write_units(staging, site, inv, rows)
+
+
+def write_units(staging, site, inv, rows):
+    from tools.site_profile.d213 import _write
+    docker = inv["docker"]
     path = staging/"tls.json"
     _write(path, dict(schema="ouf.certificates.v1", inventory=inv, rows=rows))
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -280,11 +285,11 @@ def generate(site, ctx, inv, staging, profiles, plan):
         f"InaccessiblePaths={storage_private} {r3_private} -/run/docker.sock\n"
         f"ExecStart={cmd}{code}/tools/cert_autorenew/custody.py {issuer} /var/lib/{state}\n")
     trust_dirs = sorted(set(writable + [root] + [str(PurePosixPath(p).parent) for p in inv["stores"].values()]))
-    units["ouf-fiducia.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in trust_dirs) +
+    units["ouf-fiducia.service"] = (worker + f"ReadWritePaths=/var/lib/{state}/errors " + " ".join("-"+p for p in trust_dirs) +
                                   f"\nExecStart={program} trust root\n")
     yaml_dirs = sorted({str(PurePosixPath(rows[k]["certificate"]).parent)
                         for k in ("gateway", "public") if k in docker})
-    units["ouf-tls@.service"] = (worker + "ReadWritePaths=" + " ".join("-"+p for p in yaml_dirs) +
+    units["ouf-tls@.service"] = (worker + f"ReadWritePaths=/var/lib/{state}/errors " + " ".join("-"+p for p in yaml_dirs) +
                                   f"\nExecStart={program} reload %i\n")
     units["ouf-prova-tls@.service"] = (worker + f"ReadWritePaths=/var/lib/{state}\n"
                                        f"ExecStart={program} verify %i\n")

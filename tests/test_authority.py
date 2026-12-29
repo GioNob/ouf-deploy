@@ -217,7 +217,8 @@ class Authority(unittest.TestCase):
         from tools.cert_autorenew import runtime
         table = dict(inventory=dict(docker=dict(gateway={}, public={}, mcp=dict(command=[]))),
                      rows=dict(gateway={}))
-        with patch.object(runtime, "inspect", side_effect=lambda t, r, **kw: (r, 1, None, {})) as inspect, \
+        with patch.object(runtime, "prepare_clients"), \
+                patch.object(runtime, "inspect", side_effect=lambda t, r, **kw: (r, 1, None, {})) as inspect, \
                 patch.object(runtime, "docker") as command, patch.object(runtime, "ready"), \
                 patch.object(runtime, "update_apisix"), patch.object(runtime, "sample", return_value=1), \
                 patch.object(runtime, "restart_module") as restart:

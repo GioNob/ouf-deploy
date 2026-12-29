@@ -1,5 +1,5 @@
 """D-213 Docker TLS endpoints. The coordinator never opens the Docker socket."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import http.client
 import json
@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -15,10 +16,35 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.cert_autorenew import ack
+from tools.cert_autorenew import ack, flow
 from tools.cert_autorenew.adapters import atomic, run, save
 from tools.cert_autorenew.identity import fingerprint
 from tools.site_profile.expiry import read
+
+
+@contextmanager
+def checking(name, code):
+    """Classify at the observation site. Never serialize exception text."""
+    try:
+        yield
+    except (flow.Pending, flow.Blocked, ack.Reload):
+        raise
+    except ack.Invalid as exc:
+        raise flow.failure(name, exc.args[0]) from None
+    except ack.MissingAck:
+        raise flow.failure(name, "PROCESS") from None
+    except PermissionError:
+        raise flow.failure(name, "PERMISSION") from None
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise flow.failure(name, "TIMEOUT") from None
+    except subprocess.CalledProcessError:
+        raise flow.failure(name, "DOCKER" if code in ("IDENTITY", "RECEIPT", "EPOCH") else code) from None
+    except (ProcessLookupError, FileNotFoundError):
+        raise flow.failure(name, "PROCESS" if code in ("PROC", "GATE", "EPOCH", "NAMESPACE") else code) from None
+    except OSError:
+        raise flow.failure(name, "DOCKER" if code == "RESTART" else code) from None
+    except Exception:
+        raise flow.failure(name, code) from None
 
 
 def require(condition):
@@ -35,16 +61,21 @@ def inspect(table, role, *, allow_stopped=False):
     service = inv["docker"][role]
     fmt = ("[{{json .Id}},{{json .Name}},{{json .State.Pid}},"
            "{{json .NetworkSettings.Networks}},{{json .Mounts}}]")
-    cid, name, pid, networks, mounts = json.loads(docker(inv, "inspect", "-f", fmt, service["name"]))
-    require(name == "/" + service["name"] and re.fullmatch("[a-f0-9]{64}", cid))
-    if allow_stopped and pid == 0:
-        return None
-    net = networks[inv["network"]]
-    require(net["NetworkID"] == inv["networkId"] and pid > 0 and net["IPAddress"])
+    with checking(role, "IDENTITY"):
+        cid, name, pid, networks, mounts = json.loads(docker(inv, "inspect", "-f", fmt, service["name"]))
+        require(name == "/" + service["name"] and re.fullmatch("[a-f0-9]{64}", cid))
+    if pid == 0:
+        if allow_stopped:
+            return None
+        raise flow.failure(role, "STOPPED")
+    with checking(role, "NETWORK"):
+        net = networks[inv["network"]]
+        require(net["NetworkID"] == inv["networkId"] and pid > 1 and net["IPAddress"])
     folder = PurePosixPath(table["rows"][role]["certificate"]).parent
     binds = {m["Destination"]: m["Source"] for m in mounts if m["Type"] == "bind" and not m["RW"]}
-    require(binds.get(service["mount"]) == str(folder))
-    require(not any(m["Destination"].startswith(service["mount"]+"/") for m in mounts))
+    with checking(role, "MOUNT"):
+        require(binds.get(service["mount"]) == str(folder))
+        require(not any(m["Destination"].startswith(service["mount"]+"/") for m in mounts))
     return cid, pid, net["IPAddress"], binds
 
 
@@ -65,6 +96,8 @@ def exchange(ctx, address, host, role, path):
             channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}Connection: close\r\n\r\n".encode("ascii"))
             with http.client.HTTPResponse(channel) as response:
                 response.begin()
+                if response.status in (502, 503, 504):
+                    raise flow.failure(role, "READINESS")
                 if relay:
                     expected = ((400, "ANALYSIS_REQUEST_ENVELOPE_INVALID") if role == "authorization"
                                 else (403, "ANALYSIS_HUMAN_REQUIRED"))
@@ -86,12 +119,24 @@ def connect(job):
     os.setgid(job["uid"])
     os.setuid(job["uid"])
     ca = os.read(job["ca"], 65537)
-    require(hashlib.sha256(ca).hexdigest() in job["caPins"])
+    if hashlib.sha256(ca).hexdigest() not in job["caPins"]:
+        raise flow.failure(job["role"], "CA")
     ctx = ssl.create_default_context(cadata=ca.decode("ascii"))
     def request(role):
-        return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
-    if job["role"] == "authorization":
-        require(request("anonymous") == job["receiver"])
+        try:
+            return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
+        except (flow.Pending, flow.Blocked):
+            raise
+        except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+            raise flow.failure(role, "CONNECT") from None
+        except ssl.SSLError:
+            raise flow.failure(role, "TLS") from None
+        except (OSError, http.client.RemoteDisconnected):
+            raise flow.failure(role, "CONNECT") from None
+        except Exception:
+            raise flow.failure(role, "HTTP") from None
+    if job["role"] == "authorization" and request("anonymous") != job["receiver"]:
+        raise flow.failure("m8", "PIN")
     if "cert" in job:
         with open(job["cert"], "rb") as cert:
             pinned = Path(f"/proc/self/fd/{cert.fileno()}")
@@ -99,7 +144,8 @@ def connect(job):
             sent = fingerprint(pinned)
     observed = request(job["role"])
     if job["role"] == "authorization":
-        require(observed == job["receiver"])
+        if observed != job["receiver"]:
+            raise flow.failure("m8", "PIN")
         return sent
     return observed
 
@@ -123,10 +169,12 @@ def probe(table, role):
     _, peer_pid, ip, _ = inspect(table, peer)
     service = inv["docker"][peer]
     if peer == "mcp":
-        module_ready(service, peer_pid)
+        with checking(peer, "READINESS"):
+            module_ready(service, peer_pid)
     files = rows[identity]["files"]
     mount = inv["docker"][client]["mount"]
-    require(Path(files[0]["path"]).parent == Path(binds[mount]))
+    if Path(files[0]["path"]).parent != Path(binds[mount]):
+        raise flow.failure(client, "MOUNT")
     path = {"public": "/.well-known/oauth-protected-resource",
             "iam": "/realms/"+inv["realm"]+"/.well-known/openid-configuration",
             "gateway": "/", "m8": "/health/ready", "mcp": "/",
@@ -134,12 +182,13 @@ def probe(table, role):
     job = dict(role=role, peer=peer, host=rows[peer]["names"][0], ip=ip, port=service["port"],
                uid=files[0]["uid"], caPins=inv.get("caPins", [inv["caSha256"]]), path=path)
     # Pin the live mount before dropping privileges. No key bytes in argv, stdin or stdout.
-    with ExitStack() as stack:
+    with checking(client, "NAMESPACE"), ExitStack() as stack:
         net = stack.enter_context(open(f"/proc/{pid}/ns/net", "rb"))
         root = Path(f"/proc/{pid}/root")
         directory = os.open(root/mount.lstrip("/"), os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            require(os.path.samestat(os.fstat(directory), os.stat(binds[mount])))
+            with checking(client, "MOUNT"):
+                require(os.path.samestat(os.fstat(directory), os.stat(binds[mount])))
             base = Path(f"/proc/self/fd/{directory}")
             trust = mount+"/ca.pem"
             if role not in ("postgres", "iam", "public"):
@@ -148,46 +197,78 @@ def probe(table, role):
                 job["receiver"] = fingerprint(Path(rows[peer]["certificate"]))
             if role in ("postgres", "iam", "public"):
                 trust = "/home/onboarding/.postgresql/root.crt" if role == "postgres" else "/trust/ca.pem"
-                require(binds[trust] == rows[role]["chain"])
+                with checking(client, "MOUNT"):
+                    require(binds[trust] == rows[role]["chain"])
             ca = stack.enter_context((root/trust.lstrip("/")).open("rb"))
             expected_ca = binds.get(trust, str(Path(binds[mount])/"ca.pem"))
-            require(os.path.samestat(os.fstat(ca.fileno()), os.stat(expected_ca)))
+            with checking(client, "MOUNT"):
+                require(os.path.samestat(os.fstat(ca.fileno()), os.stat(expected_ca)))
             job["ca"] = ca.fileno()
-            return subprocess.run(["/usr/bin/nsenter", "--net=/proc/self/fd/"+str(net.fileno()),
-                                   sys.executable, "-I", "-B", __file__, "connect"],
-                                  input=json.dumps(job).encode(), pass_fds=(directory, net.fileno(), ca.fileno()),
-                                  check=True, timeout=12, capture_output=True).stdout.decode().strip()
+            result = subprocess.run(["/usr/bin/nsenter", "--net=/proc/self/fd/"+str(net.fileno()),
+                                     sys.executable, "-I", "-B", __file__, "connect"],
+                                    input=json.dumps(job).encode(), pass_fds=(directory, net.fileno(), ca.fileno()),
+                                    timeout=12, capture_output=True)
+            data = result.stdout.decode("ascii").strip()
+            if result.returncode:
+                if data in flow.TRANSIENT | flow.PERMANENT:
+                    source = client if data in ("CLIENT", "CA", "PERMISSION") else peer
+                    raise flow.failure(source, data)
+                raise flow.failure(client, "NAMESPACE")
+            require(re.fullmatch("[a-f0-9]{64}", data))
+            return data
         finally:
             os.close(directory)
 
 
 def ready(table, role, seconds=100):
-    expected = fingerprint(Path(table["rows"][role]["certificate"]))
+    with checking(role, "CERTIFICATE"):
+        expected = fingerprint(Path(table["rows"][role]["certificate"]))
     deadline = time.monotonic() + seconds
     while True:
         try:
-            if probe(table, role) == expected:
-                return expected
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-            pass
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        time.sleep(1)
+            with checking(role, "CLIENT"):
+                if probe(table, role) == expected:
+                    return expected
+                raise flow.failure(role, "LEAF")
+        except flow.Pending as error:
+            if time.monotonic() >= deadline or error.args[1] not in ("LEAF", "CONNECT", "READINESS", "TIMEOUT"):
+                raise
+            time.sleep(1)
+
+
+def apisix_document(path, role):
+    """The route bundle can exceed the 1 MiB expiry record limit."""
+    import yaml
+    with checking(role, "APISIX"):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and path.resolve() == path)
+        # Same bound as gateway_bundle.LIMIT for unpacked resources.
+        limit = 32 << 20
+        if info.st_size > limit:
+            raise flow.failure(role, "APISIX_SIZE")
+        with path.open("rb") as stream:
+            require(os.path.samestat(info, os.fstat(stream.fileno())))
+            raw = stream.read(limit+1)
+        require(len(raw) == info.st_size)
+        loader = vars(yaml).get("CSafeLoader")
+        doc = yaml.load(raw, Loader=loader) if loader else yaml.safe_load(raw)
+        listener, = doc["ssls"]
+        require(listener["id"] == role)
+        return raw, doc, listener
 
 
 def update_apisix(row, role):
     import yaml
     leaf, key = (Path(f["path"]) for f in row["files"])
     path = leaf.parent/"apisix.yaml"
-    require(not path.is_symlink())
-    doc = yaml.safe_load(path.read_bytes())
-    listener, = doc["ssls"]
-    require(listener["id"] == role and listener["snis"] == row["names"])
+    previous, doc, listener = apisix_document(path, role)
+    with checking(role, "SNI"):
+        require(listener["snis"] == row["names"])
     if role == "gateway":
         listener["client"]["ca"] = (leaf.parent/"ca.pem").read_text("ascii")
     listener.update(cert=leaf.read_text("ascii"), key=key.read_text("ascii"))
     raw = (yaml.safe_dump(doc)+"#END\n").encode()
-    if path.read_bytes() != raw:
+    if previous != raw:
         atomic(path, raw, row["files"][0]["uid"])
 
 
@@ -252,45 +333,53 @@ def sample(table, role, *, trust_only=False):
     cid, pid, _, binds = inspect(table, service)
     app = inv["docker"][service]
     if "journal" in app:
-        installed(inv, app, cid)
+        with checking(service, "RECEIPT"):
+            installed(inv, app, cid)
     if "command" in app:
         task = Path("/proc")/str(pid)
         gate = dict(entrypoint=supervised_gate.ENTRY, command=app["command"])
-        state = supervised_gate.pid1_state(task, gate)
-        if state in ("armed", "arming"):
-            raise ack.Reload
-        if state != "application":
-            require("journal" not in app and (task/"cmdline").read_bytes() ==
-                    supervised_gate.command_line(app["command"]))
+        with checking(service, "GATE"):
+            state = supervised_gate.pid1_state(task, gate)
+            if state in ("armed", "arming"):
+                raise ack.Reload("GATE")
+            if state == "restarting":
+                raise flow.failure(service, "STARTING")
+            if state != "application":
+                require("journal" not in app and (task/"cmdline").read_bytes() ==
+                        supervised_gate.command_line(app["command"]))
     mount = app["mount"]
     folder = Path(binds[mount])
     files = []
     if not trust_only or service == "postgres":
         for entry in rows[role]["files"]:
             path = Path(entry["path"])
-            require(path.parent == folder)
+            with checking(service, "MOUNT"):
+                require(path.parent == folder)
             files.append((path, mount+"/"+path.name))
     if service != "postgres":
         root = Path(inv["root"])
         ca = folder/"ca.pem"
-        require(hashlib.sha256(read(ca)).hexdigest() == inv["caSha256"])
+        with checking(service, "CA"):
+            require(hashlib.sha256(read(ca)).hexdigest() == inv["caSha256"])
         files.append((ca, mount+"/ca.pem"))
         if service in ("gateway", "public"):
-            import yaml
             # APISIX copies both files at boot. Its inbound trust is embedded
             # in the listener, separate from the outbound CA file.
             for name in ("config.yaml", "apisix.yaml"):
                 files.append((folder/name, mount+"/"+name))
-            listener, = yaml.safe_load(read(folder/"apisix.yaml"))["ssls"]
-            require(listener["id"] == service and listener["snis"] == rows[service]["names"])
+            _, _, listener = apisix_document(folder/"apisix.yaml", service)
+            with checking(service, "SNI"):
+                require(listener["snis"] == rows[service]["names"])
             if service == "gateway":
-                require(listener["client"]["ca"].encode("ascii") == read(ca))
+                with checking(service, "CLIENT_CA"):
+                    require(listener["client"]["ca"].encode("ascii") == read(ca))
         if service == "public" and "/upstream" in binds:
             for entry in rows["gateway"]["files"]:
                 path = Path(entry["path"])
                 files.append((path, "/upstream/"+path.name))
         if service == "mcp" or "command" in app:
-            require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
+            with checking(service, "CA"):
+                require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
         if service == "mcp":
             files.append((root/"ca.pem", "/trust/ca.pem"))
         elif "command" in app:
@@ -301,39 +390,75 @@ def sample(table, role, *, trust_only=False):
                 files.append((store, "/storage/"+store.name))
             else:
                 files.append((root/"truststore", "/trust/cacerts"))
-    raw = docker(inv, "inspect", "-f", ack.FRAME, cid)
-    require(json.loads(raw)[2] == pid)
-    return ack.epoch(raw, cid, files, postmaster=service == "postgres")
+    with checking(service, "EPOCH"):
+        raw = docker(inv, "inspect", "-f", ack.FRAME, cid)
+        if json.loads(raw)[2] != pid:
+            raise flow.failure(service, "CHANGED")
+        return ack.epoch(raw, cid, files, postmaster=service == "postgres")
+
+
+def restart_and_wait(table, role, trust_only):
+    service = flow.service(role)
+    with checking(service, "RESTART"):
+        restart_service(table, service)
+    deadline = time.monotonic()+100
+    while True:
+        try:
+            with checking(service, "EPOCH"):
+                sample(table, role, trust_only=trust_only)
+            app = table["inventory"]["docker"].get(service, {})
+            if "readiness" in app:
+                pid = inspect(table, service)[1]
+                with checking(service, "READINESS"):
+                    module_ready(app, pid)
+            return
+        except ack.Reload as error:
+            # USR1 can still be in flight. A stale inode after a full
+            # restart, on the other hand, cannot be repaired by polling.
+            if error.args != ("GATE",) or time.monotonic() >= deadline:
+                raise flow.failure(service, "RELOAD") from None
+        except flow.Pending:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(0.25)
 
 
 def loaded(table, role, *, trust_only=False):
-    service = "onboarding" if role == "authorization" else role
-    def restart():
-        restart_service(table, service)
-        deadline = time.monotonic()+100
-        while True:
-            try:
-                sample(table, role, trust_only=trust_only)
-                app = table["inventory"]["docker"].get(service, {})
-                if "readiness" in app:
-                    module_ready(app, inspect(table, service)[1])
-                return
-            except (ack.MissingAck, ValueError, FileNotFoundError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(1)
-    ack.confirm(role, lambda:sample(table, role, trust_only=trust_only), lambda:None, restart)
+    with checking(role, "EPOCH"):
+        ack.confirm(role, lambda:sample(table, role, trust_only=trust_only), lambda:None,
+                    lambda:restart_and_wait(table, role, trust_only))
+
+
+def peers(table, role):
+    names = [role, table["rows"][role]["verify"]]
+    if role == "authorization":
+        names.append("m8")
+    return list(dict.fromkeys(names))
+
+
+def prepare_clients(table, role):
+    # reload runs in a separate unit, before the challenge. Its first
+    # handshake needs the same live client mounts as the final quorum.
+    for name in peers(table, role)[1:]:
+        try:
+            with checking(name, "EPOCH"):
+                sample(table, name)
+        except ack.Reload:
+            restart_and_wait(table, name, False)
 
 
 def reload_service(table, role):
     inv = table["inventory"]
     service = "onboarding" if role == "authorization" else role
     if role == "postgres":
+        prepare_clients(table, role)
         cid = inspect(table, role)[0]
         docker(inv, "kill", "--signal=HUP", cid)
         try:
             ready(table, role, 10)
-        except TimeoutError:
+        except (TimeoutError, flow.Pending) as error:
+            if isinstance(error, flow.Pending) and error.args[1] != "LEAF":
+                raise
             inspect(table, table["rows"][role]["verify"])
             restart_service(table, role)
             ready(table, role)
@@ -341,6 +466,7 @@ def reload_service(table, role):
     if role in ("gateway", "public"):
         update_apisix(table["rows"][role], role)
     loaded(table, role)
+    prepare_clients(table, role)
     ready(table, role)
     if service == "gateway" and "public" in inv["docker"]:
         # A stopped proxy has no old workers. It will mount the new pair at
@@ -363,18 +489,54 @@ def check_java_trust(inv, service):
 
 
 def verify_live(table, role, actual):
-    peers = {role, table["rows"][role]["verify"]}
-    if role == "authorization":
-        peers.add("m8")
+    participants = peers(table, role)
+    restarted = set()
+
+    def observe(name):
+        # The probe uses both the client's identity and its trust.
+        with checking(name, "EPOCH"):
+            try:
+                return sample(table, name)
+            except ack.Reload:
+                raise ack.Reload(name) from None
+
     def verify():
         inv = table["inventory"]
-        services = {"onboarding" if name == "authorization" else name for name in peers}
-        for service in services:
+        for service in dict.fromkeys(map(flow.service, participants)):
             if service != "mcp" and "command" in inv["docker"].get(service, {}):
-                check_java_trust(inv, service)
-        require(ready(table, role, 60) == actual)
-    ack.quorum({name: lambda name=name: sample(table, name, trust_only=name != role)
-                for name in peers}, verify)
+                with checking(service, "JAVA_TRUST"):
+                    check_java_trust(inv, service)
+        if ready(table, role, 60) != actual:
+            raise flow.failure(role, "LEAF")
+
+    while True:
+        try:
+            ack.quorum({name: lambda name=name: observe(name) for name in participants}, verify)
+            return
+        except ack.Reload as error:
+            name, = error.args
+            service = flow.service(name)
+            if service in restarted:
+                raise flow.failure(service, "RELOAD") from None
+            restarted.add(service)
+            restart_and_wait(table, name, False)
+            # Discard both sweeps and the handshake, even on a late reload.
+        except flow.Pending:
+            raise
+        except ack.MissingAck as error:
+            name = error.args[0] if error.args else role
+            raise flow.failure(name, "CHANGED") from None
+
+
+@contextmanager
+def worker(state, role, code):
+    try:
+        with checking(role, code):
+            yield
+    except (flow.Pending, flow.Blocked) as error:
+        flow.report(role, error)
+        save(state/"errors/worker.failure", dict(service=error.args[0], check=error.args[1], status=error.status))
+        raise
 
 
 def main(path, digest, op, *args):
@@ -394,7 +556,9 @@ def main(path, digest, op, *args):
             inv["caPins"] = [tx["dual"], tx["new" if phase == authority.REMOVE else "old"]]
         if op == "trust":
             from tools.cert_autorenew.trust import deploy
-            deploy(table, state, log["items"]["ca"], json.loads(read(state/"trust.job")))
+            task = json.loads(read(state/"trust.job"))
+            with worker(state, task["role"], "TRUST"):
+                deploy(table, state, log["items"]["ca"], task)
             return
     role = args[1] if op == "request" else args[0]
     row = table["rows"][role]
@@ -411,26 +575,36 @@ def main(path, digest, op, *args):
     elif op == "verify":
         challenge = json.loads(read(job))
         from tools.cert_autorenew.identity import validate
-        leaf = Path(row["certificate"])
-        actual = validate(row, leaf)
-        require(hashlib.sha256(read(Path(row["chain"]))).hexdigest() == inv["caSha256"])
         try:
-            loaded(table, role)
-            verify_live(table, role, actual)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-            save(result, dict(challenge=challenge, status="waiting"))
+            with checking(role, "CERTIFICATE"):
+                leaf = Path(row["certificate"])
+                actual = validate(row, leaf)
+            with checking(role, "CA"):
+                require(hashlib.sha256(read(Path(row["chain"]))).hexdigest() == inv["caSha256"])
+            with checking(role, "QUORUM"):
+                verify_live(table, role, actual)
+        except (flow.Pending, flow.Blocked) as error:
+            flow.report(role, error)
+            save(result, dict(challenge=challenge, status=error.status,
+                              service=error.args[0], check=error.args[1]))
             return
         save(result, dict(role=role, client=row["verify"], challenge=challenge,
                           leafSha256=actual, ok=True))
     else:
         require(op == "reload")
-        reload_service(table, role)
+        with worker(state, role, "RELOAD"):
+            reload_service(table, role)
 
 
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["connect"]:
-            print(connect(json.load(sys.stdin)))
+            try:
+                with checking("client", "CLIENT"):
+                    print(connect(json.load(sys.stdin)))
+            except (flow.Pending, flow.Blocked) as error:
+                print(error.args[1])
+                sys.exit(75 if isinstance(error, flow.Pending) else 2)
         else:
             main(*sys.argv[1:])
     except Exception as error:

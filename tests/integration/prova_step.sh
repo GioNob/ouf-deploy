@@ -23,7 +23,7 @@ retry() {
     if [[ $step != permessi && $step != rinnova ]] && (( attempt == 10 )); then return "$rc"; fi
     echo "Attesa ${delay}s"
     sleep "$delay"
-    if (( delay < 80 )); then delay=$((delay*2)); fi
+    if [[ $step != rinnova ]] && (( delay < 80 )); then delay=$((delay*2)); fi
   done
 }
 args=()

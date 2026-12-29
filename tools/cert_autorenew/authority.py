@@ -34,7 +34,8 @@ def custody(folder, tx, action):
 
 def trust(folder, role, mode):
     adapters.save(folder/"trust.job", dict(role=role, mode=mode))
-    adapters.run("systemctl", "start", "ouf-fiducia.service", timeout=600)
+    allowed = {"root", *map(flow.service, json.loads(expiry.read(folder/"giornale.json"))["items"]["ca"]["leaves"])}
+    adapters.worker(folder, role, allowed, "ouf-fiducia.service", 600)
 
 
 def proof(folder, table, role, pin, ca=None):
@@ -278,11 +279,15 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
                    elapsed=lambda: common.overlap_time(now) >= tx["until"])
     except Exception as error:
         count = tx.get("failures", 0)
-        tx.update(failures=count+1, reason=type(error).__name__,
-                  retry=model.retry(count, now, retry))
+        tx.update(failures=count+1, reason=flow.report("ca", error))
+        if isinstance(error, flow.Blocked):
+            tx["blocked"] = True
+            tx.pop("retry", None)
+        else:
+            tx["retry"] = now+3 if isinstance(error, flow.Pending) else model.retry(count, now, retry)
         checkpoint()
         return
-    for field in ("retry", "reason", "failures"):
+    for field in ("retry", "reason", "failures", "blocked"):
         tx.pop(field, None)
     if tx["phase"] in model.TERMINAL:
         log.pop("signer", None)

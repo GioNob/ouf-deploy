@@ -13,6 +13,46 @@ class NegativeAck(ValueError):
     pass
 
 
+# Only these codes cross the worker boundary. Service names come from
+# the approved inventory, never from a path, exception or Docker response.
+TRANSIENT = frozenset("STOPPED STARTING PROCESS CHANGED DOCKER CONNECT READINESS LEAF TIMEOUT BUSY".split())
+PERMANENT = frozenset(("IDENTITY NETWORK MOUNT RECEIPT GATE FILE CA APISIX APISIX_SIZE SNI CLIENT_CA "
+                       "JAVA_TRUST EPOCH PROC PERMISSION RELOAD RESTART PROOF CERTIFICATE "
+                       "NAMESPACE CLIENT TLS HTTP PIN QUORUM TRUST WORKER").split())
+
+
+class Pending(MissingAck):
+    status = "waiting"
+
+
+class Blocked(ValueError):
+    status = "blocked"
+
+
+def service(role):
+    return "onboarding" if role == "authorization" else role
+
+
+def failure(name, check):
+    if check in TRANSIENT:
+        return Pending(service(name), check)
+    if check in PERMANENT:
+        return Blocked(service(name), check)
+    raise ValueError("Codice TLS sconosciuto")
+
+
+def reason(role, error):
+    if isinstance(error, (Pending, Blocked)):
+        return ".".join((role, *error.args))
+    return type(error).__name__
+
+
+def report(role, error):
+    code = reason(role, error)
+    print("TLS", "bloccato" if isinstance(error, Blocked) else "riprovo", code, flush=True)
+    return code
+
+
 def move(tx, phase):
     tx.update(phase=phase, passed=[], waiting={})
     tx.pop("roll", None)
@@ -38,8 +78,12 @@ def each(tx, roles, effect, save, now, delays):
             effect(role)
         except Exception as error:
             n = pending.get("failures", 0)
-            waiting[role] = dict(since=pending.get("since", now), reason=type(error).__name__,
-                                 failures=n+1, retry=m.retry(n, now, delays))
+            waiting[role] = dict(since=pending.get("since", now), reason=reason(role, error), failures=n+1)
+            if isinstance(error, Blocked):
+                waiting[role]["blocked"] = True
+                save()
+                raise
+            waiting[role]["retry"] = now+3 if isinstance(error, Pending) else m.retry(n, now, delays)
             if failure is None or isinstance(error, NegativeAck):
                 failure = error
         else:

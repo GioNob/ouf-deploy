@@ -13,6 +13,10 @@ else:
     from flow import MissingAck
 
 
+class Invalid(MissingAck):
+    """Fixed mismatch in the local observation contract."""
+
+
 class Reload(MissingAck):
     """Running, but the mounted generation has not demonstrably been loaded."""
 
@@ -22,9 +26,13 @@ FRAME = ("[{{json .Id}},{{json .State.Status}},{{json .State.Pid}},"
 
 
 def file_stamp(source, mounted, started):
-    host, live = source.lstat(), mounted.lstat()
+    try:
+        host = source.lstat()
+    except FileNotFoundError:
+        raise Invalid("FILE") from None
+    live = mounted.lstat()
     if not stat.S_ISREG(host.st_mode) or source.resolve() != source:
-        raise MissingAck
+        raise Invalid("FILE")
     if not os.path.samestat(host, live) or (
             started is not None and max(host.st_ctime_ns, host.st_mtime_ns) >= started):
         raise Reload
@@ -79,14 +87,18 @@ def epoch(raw, cid, files, *, postmaster=False, proc=Path("/proc")):
         # Match the most specific mount, including a single-file bind.
         target = PurePosixPath(dest)
         if not target.is_absolute() or ".." in target.parts:
-            raise MissingAck
+            raise Invalid("MOUNT")
         mount = max((m for m in mounts if target.is_relative_to(m["Destination"])),
                     key=lambda m:len(m["Destination"]), default=None)
         if (not mount or mount["Type"] != "bind" or mount["RW"] is not False
                 or Path(mount["Source"])/target.relative_to(mount["Destination"]) != path):
-            raise MissingAck
+            raise Invalid("MOUNT")
         bound.append(file_stamp(path, task/"root"/str(target.relative_to("/")), started))
-    if not boot or not bound or not cohort:
+    if not boot:
+        raise Invalid("PROC")
+    if not bound:
+        raise Invalid("MOUNT")
+    if not cohort:
         raise MissingAck
     return boot, cid, stamp, pid, ticks, cohort, tuple(bound)
 
@@ -101,8 +113,10 @@ def quorum(samples, verify):
 
     before = collect()
     verify()
-    if collect() != before:
-        raise MissingAck
+    after = collect()
+    for name in before:
+        if before[name] != after[name]:
+            raise MissingAck(name)
 
 
 def confirm(role, sample, verify, restart=None):
