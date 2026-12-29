@@ -76,7 +76,7 @@ NIGHT_0607_SOURCE_REFERENCES = {
     "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
 }
 # Sprint 05 tasks 914, 921, 947 (ouf-spegni/ouf-accendi, PR #380): reviewed baseline.
-POWER_SOURCE_REFERENCE = "1d1b79abfd98d4413937194f7f1a058a5eab2b5e"
+POWER_SOURCE_REFERENCE = "ef22ce5e1b3f94b7c3e1b8b910cbbb5df0141c88"
 POWER_REGISTER_REFERENCE = "051e0a9f6fc6ce81d1c113726f3741b2817a1d9e"
 POWER_SOURCE_PATHS = frozenset({
     "tools/platform_restart/controller.py",
