@@ -16,7 +16,7 @@ SOURCE = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(SOURCE / "tools"))
     __package__ = "platform_restart"
-from .profile import Held, canonical, custody, load_profile, private_dir, require, safe_path, safe_socket, sha
+from .profile import Held, canonical, custody, load_profile, private_dir, publication_temp, require, safe_path, safe_socket, sha
 from .controller import receipt, stamp
 
 UNIT = "ouf-platform-start.service"
@@ -38,8 +38,8 @@ def archive(*, recovery=False):
     return result.getvalue()
 
 
-def filehash(path):
-    custody(path)
+def filehash(path, *, publishing=None):
+    custody(path, publishing=publishing)
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -72,6 +72,18 @@ def checked_unit(meta):
 
 
 def publish(path, data, mode):
+    from .profile import publish_unit
+    publish_unit(path, dict(mode=mode, content=data.hex()), sha(data), len(data))
+
+
+def delivery_pending(dest, units):
+    # The unit is published last. A link pair is still in progress even
+    # though both the manifest and the unit already exist.
+    unit = units / UNIT
+    return not (dest / "installation.json").exists() or not unit.exists() or unit.lstat().st_nlink != 1
+
+
+def standalone_publish(path, data, mode):
     # Publish only complete bytes. Exact partial installs can be planned again.
     if path.exists():
         require(filehash(path) == sha(data), "INSTALL_TARGET_CHANGED")
@@ -153,12 +165,19 @@ def install_files(args, dest, commit, profile, cfg):
     files = {dest / "profile.json": profile, dest / "platform.pyz": pyz, dest / "boot.sha256": sums.encode(),
              dest / "installation.json": canonical(meta), unit_path: unit.encode()}
     custody(dest.parent, stat.S_ISDIR)
+    resumable = "recovery" in cfg
     if dest.exists():
         private_dir(dest)
-        require(set(dest.iterdir()) <= set(files), "INSTALL_DIRECTORY_IN_USE")
+        allowed = set(files)
+        if resumable:
+            allowed.update(publication_temp(path, sha(raw)) for path, raw in files.items())
+        require(set(dest.iterdir()) <= allowed, "INSTALL_DIRECTORY_IN_USE")
     state = {}
     for path, raw in files.items():
-        state[str(path)] = filehash(path) if os.path.lexists(path) else None
+        current = None
+        if os.path.lexists(path):
+            current = filehash(path, publishing=sha(raw)) if resumable else filehash(path)
+        state[str(path)] = current
         require(state[str(path)] in (None, sha(raw)), "INSTALL_TARGET_CHANGED")
     fragment = installed_fragment(binary)
     require(fragment in ("", str(unit_path)), "UNIT_NAME_IN_USE")
@@ -171,8 +190,9 @@ def install_files(args, dest, commit, profile, cfg):
         return dict(status="PLAN_READY", plan=plan, planSha256=digest)
     require(args.plan_sha256 == digest, "INSTALL_PLAN_CHANGED")
     dest.mkdir(mode=0o700, exist_ok=True)
+    write = publish if resumable else standalone_publish
     for path, raw in files.items():
-        publish(path, raw, 0o644 if path == unit_path else 0o600)
+        write(path, raw, 0o644 if path == unit_path else 0o600)
     systemctl(binary, "daemon-reload")
     checked_unit(meta)
     require(systemctl(binary, "is-enabled", UNIT, check=False) == "disabled", "UNIT_NOT_DISABLED")

@@ -767,7 +767,8 @@ def verify_created(p, rt, old, body, doc, root):
         verify_empty(p, rt, old, body, dict(old, Config=doc["Config"]))
 
 
-def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False, attempts=1, pause=None):
+def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False, attempts=1, pause=None,
+              dispatch=None):
     """Under the installation lock, observe returns a verified proof or None for absence.
 
     Never infer absence from an exception. Only the exact intent may adopt an
@@ -776,10 +777,20 @@ def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False
     """
     claim = step + "-intent.json"
     proof = proof or step + ".json"
-    pending = (root / claim).exists()
-    if pending:
+    # Only a versioned intent can prove that no dispatch was possible.
+    # Legacy journals and an interrupted dispatch both have an unknown outcome.
+    if not (root / claim).exists():
+        require(perform is not None, "CREATE_UNCERTAIN")
+        require(not dispatch or not (root / dispatch).exists(), "DISPATCH_WITHOUT_INTENT")
+        phase = "new"
+    else:
         confirm(root, claim, intent)
-    require(pending or perform is not None, "CREATE_UNCERTAIN")
+        if dispatch and not (root / dispatch).exists():
+            phase = "prepared"
+        else:
+            if dispatch:
+                confirm(root, dispatch, intent)
+            phase = "dispatched"
 
     def observed():
         # A late Engine reply may be visible only on a subsequent inspect.
@@ -792,17 +803,25 @@ def reconcile(root, step, intent, observe, perform, *, proof=None, restart=False
                 return current
         return None
 
-    current = observed() if pending else observe()
-    if perform is None:
-        # Return is observation-only. An absent name is not proof of cancellation.
-        require(current is not None, "CREATE_UNCERTAIN")
-    if not pending:
+    current = observed() if phase == "dispatched" else observe()
+    if phase == "new":
         require(current is None and not (root / proof).exists(), step.upper() + "_WITHOUT_INTENT")
         before_effect()
         record(root, claim, intent)
+    elif phase == "prepared":
+        require(current is None, "INSTALL_OWNER_CHANGED")
+        if perform is None:
+            absent = {"cid": None, "status": "NOT_DISPATCHED"}
+            confirm(root, proof, absent)
+            return absent
+    elif perform is None:
+        # Return is observation-only. An absent name is not proof of cancellation.
+        require(current is not None, "CREATE_UNCERTAIN")
     if current is None:
         require(restart or not (root / proof).exists(), step.upper() + "_CONFIRMED_EFFECT_MISSING")
         before_effect()
+        if dispatch:
+            confirm(root, dispatch, intent)
         try:
             perform()
         except (OSError, Held):

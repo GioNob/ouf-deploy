@@ -64,7 +64,9 @@ class FirstInstall(unittest.TestCase):
         self.first_install("slow")
 
     def test_interrupted_adoption(self):
-        self.first_install("adopt")
+        for cut in ("install-intent", "install-return", "created", "parked", "unknown", "renamed", "late", "legacy"):
+            with self.subTest(cut=cut):
+                self.first_install("cancel-" + cut)
 
     def test_return_after_create(self):
         for cut in ("return-create", "return-create-foreign"):
@@ -94,7 +96,7 @@ class FirstInstall(unittest.TestCase):
                 self.first_install(name + ":" + when)
 
     def test_first_install_journal(self):
-        for marker in ("plan", "install-intent", "created", "start-intent", "generation", "gate-run",
+        for marker in ("plan", "install-intent", "install-dispatch", "created", "start-intent", "started", "generation", "gate-run",
                        "install-migration", "signal-prepared", "signal", "signal-sent", "receipt", "park-intent", "parked"):
             with self.subTest(marker=marker):
                 self.first_install(marker + ".json")
@@ -240,15 +242,62 @@ class FirstInstall(unittest.TestCase):
                 self.assertEqual(install.apply(p, stamp, rt)["status"], "READY")
                 self.assertEqual(len(target), 2)
                 return
-            if cut == "adopt":
-                with patch.object(rt, "create", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-                    install.apply(p, stamp, rt)
-                with patch.object(rt, "pause") as pause:
-                    self.assertEqual(install.rollback(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
-                    self.assertEqual(pause.call_count, p["readiness"]["attempts"] - 1)
-                with patch.object(rt, "create", side_effect=AssertionError) as create:
-                    self.assertEqual(install.apply(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
-                    create.assert_not_called()
+            if cut.startswith("cancel-"):
+                # Interrupting rt.create models an unknown reply, not the gap before dispatch.
+                # Only the latter can close on verified absence. Return never issues CREATE.
+                marker = cut.removeprefix("cancel-")
+                root = Path(p["journal"]) / stamp
+                original = operation.record
+                def stop_after(name):
+                    def write(folder, file, value):
+                        original(folder, file, value)
+                        if file == name + ".json":
+                            raise KeyboardInterrupt
+                    return patch.object(operation, "record", side_effect=write)
+                create = rt.create
+                with patch.object(rt, "create", side_effect=KeyboardInterrupt) as send:
+                    if marker == "late":
+                        with self.assertRaises(KeyboardInterrupt):
+                            install.apply(p, stamp, rt)
+                        with patch.object(rt, "pause") as pause:
+                            self.assertEqual(install.rollback(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
+                            self.assertEqual(pause.call_count, p["readiness"]["attempts"] - 1)
+                        self.assertEqual(install.apply(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
+                        send.assert_called_once()
+                        create(*send.call_args.args)
+                        self.assertEqual(install.apply(p, stamp, rt)["status"], "ROLLED_BACK")
+                        send.assert_called_once()
+                        return
+                    with stop_after("install-intent"), self.assertRaises(KeyboardInterrupt):
+                        install.apply(p, stamp, rt)
+                    if marker == "legacy":
+                        claim = operation.read(root, "install-intent.json")
+                        del claim["dispatch"]
+                        (root/"install-intent.json").unlink()
+                        original(root, "install-intent.json", claim)
+                        self.assertEqual(install.rollback(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
+                        self.assertEqual(install.apply(p, stamp, rt)["reason"], "CREATE_UNCERTAIN")
+                        self.assertFalse((root/"parked.json").exists())
+                        send.assert_not_called()
+                        return
+                    if marker == "unknown":
+                        with patch.object(rt, "owned_containers", side_effect=TimeoutError):
+                            self.assertEqual(install.rollback(p, stamp, rt)["status"], "RETRY")
+                    elif marker == "renamed":
+                        with patch.object(rt, "owned_containers", return_value={OLD}):
+                            self.assertEqual(install.rollback(p, stamp, rt)["reason"], "INSTALL_OWNER_CHANGED")
+                    elif marker != "install-intent":
+                        with stop_after(marker), self.assertRaises(KeyboardInterrupt):
+                            install.rollback(p, stamp, rt)
+                    resume = install.rollback if marker == "install-intent" else install.apply
+                    result = resume(p, stamp, rt)
+                    self.assertEqual(result, dict(status="ROLLED_BACK", cid=None, planSha256=stamp))
+                    self.assertEqual(operation.read(root, "created.json"), dict(cid=None, status="NOT_DISPATCHED"))
+                    self.assertEqual(operation.read(root, "parked.json"), result)
+                    self.assertEqual(install.rollback(p, stamp, rt), result)
+                    self.assertEqual(install.apply(p, stamp, rt), result)
+                    self.assertNotEqual(install.plan(p, rt)["planSha256"], stamp)
+                    send.assert_not_called()
                 return
             if ":" in cut:
                 name, when = cut.split(":")

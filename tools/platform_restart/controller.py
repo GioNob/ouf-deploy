@@ -15,7 +15,7 @@ import uuid
 
 from .docker import GateHeld
 from . import identity
-from .profile import Held, canonical, require, sha, unique
+from .profile import Held, canonical, require, save, sha, unique
 
 
 def stamp():
@@ -23,6 +23,13 @@ def stamp():
 
 
 def persist(directory, filename, value):
+    if value.get("mode") == "boot" and value.get("status") == "SUCCEEDED":
+        # The unique success receipt is a checkpoint too. Publish whole bytes
+        # under the platform lock, never an empty file left by process death.
+        path = Path(directory) / filename
+        require(not os.path.lexists(path), "BOOT_ALREADY_ATTEMPTED")
+        save(path, value)
+        return
     fd = os.open(Path(directory) / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(canonical(value) + b"\n")
@@ -51,6 +58,56 @@ def claim_boot(directory, boot_id):
         persist(directory, f"boot-{boot_id}.marker", {"bootId": boot_id})
     except FileExistsError:
         raise Held("BOOT_ALREADY_ATTEMPTED") from None
+
+
+class Boot:
+    """One boot, possibly many processes, serialized by the CLI platform lock."""
+
+    def __init__(self, controller, boot_id):
+        self.directory = Path(controller.cfg["receipts"])
+        self.binding = dict(bootId=boot_id, profileSha256=controller.profile_hash,
+                            sourceSha256=controller.source_hash)
+        self.active = False
+
+    def begin(self):
+        boot_id = self.binding["bootId"]
+        require(isinstance(boot_id, str) and str(uuid.UUID(boot_id)) == boot_id, "BOOT_ID_INVALID")
+        self.path = self.directory / f"boot-{boot_id}.marker"
+        success = self.directory / f"boot-{uuid.UUID(boot_id).hex}.json"
+        if self.path.exists():
+            saved = json.loads(self.path.read_bytes(), object_pairs_hook=unique)
+            require(saved in [dict(self.binding, phase=p) for p in ("running", "deferred")],
+                    "BOOT_ALREADY_ATTEMPTED")
+            if success.exists():
+                # The process died after the receipt but before the guardian or
+                # the final checkpoint. Finish those writes without another start.
+                prior = json.loads(success.read_bytes(), object_pairs_hook=unique)
+                expected = dict(self.binding, schema="ouf.platform-restart-receipt.v1",
+                                status="SUCCEEDED", action="start", mode="boot")
+                require(all(prior.get(k) == v for k, v in expected.items()), "BOOT_RECEIPT_CHANGED")
+                self.active = True
+                return dict(prior, receipt=success.name)
+        else:
+            require(not success.exists(), "BOOT_ALREADY_ATTEMPTED")
+        save(self.path, dict(self.binding, phase="running"))
+        self.active = True
+
+    def finish(self, result, supervised, on_success):
+        if not self.active:
+            return
+        phase = "held"
+        if result["status"] == "SUCCEEDED":
+            if on_success:
+                on_success()
+            phase = "complete"
+        elif result.get("reason") == "STOP_REQUESTED":
+            phase = "stopped"
+        elif supervised:
+            from .recovery import retry_boot
+            if retry_boot(result):
+                result["deferred"] = True
+                phase = "deferred"
+        save(self.path, dict(self.binding, phase=phase))
 
 
 def started_proofs(directory, wanted):
@@ -281,6 +338,36 @@ class Controller:
             from .recovery import stopping
             require(not stopping(self.cfg["receipts"]), "STOP_REQUESTED")
 
+    def gate_intent(self, step):
+        name = step["containerName"]
+        row = step["observation"]
+        path = Path(self.cfg["receipts"]) / ("gate-" + row["cid"] + ".state")
+        gate = sha(canonical(self.gates[name]))
+        # The inventory plan changes after start. Bind its stable approval and
+        # launch instead of comparing the new running plan to the stopped one.
+        binding = dict(cid=row["cid"], containerName=name, profileSha256=self.profile_hash,
+                       planSha256=step.get("release", {}).get("planSha256", gate), gateSha256=gate)
+        return path, binding
+
+    def arm_generation(self, step, operation, generation):
+        path, binding = self.gate_intent(step)
+        since, pid = generation
+        previous = step["observation"]["startedAt"]
+        if operation == "skip":
+            if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+                raise GateHeld("GATE_START_NOT_OWNED")
+            saved = json.loads(path.read_bytes(), object_pairs_hook=unique)
+            if not isinstance(saved, dict):
+                raise GateHeld("GATE_START_NOT_OWNED")
+            previous = saved.get("previousStartedAt")
+            intent = dict(binding, previousStartedAt=previous, phase="starting")
+            armed = dict(intent, phase="armed", startedAt=since, pid=pid)
+            if not isinstance(previous, str) or not previous or previous == since or saved not in (intent, armed):
+                raise GateHeld("GATE_START_NOT_OWNED")
+        armed = dict(binding, previousStartedAt=previous, phase="armed", startedAt=since, pid=pid)
+        save(path, armed)
+        return path, armed
+
     def open_gate(self, step, member, operation, deadline, event):
         gate = self.gates[step["containerName"]]
         generation, state = self.docker.gate_state(step, gate, deadline)
@@ -293,9 +380,7 @@ class Controller:
                 raise GateHeld("UNEXPECTED_GATE_RELEASE")
             event["gate"] = "already_open"
             return generation
-        if operation == "skip":
-            # A running shell may belong to an upgrade that has yet to migrate.
-            raise GateHeld("GATE_START_NOT_OWNED")
+        path, armed = self.arm_generation(step, operation, generation)
         while state == "arming":
             self.allow_start()
             remaining = deadline - self.clock()
@@ -311,16 +396,19 @@ class Controller:
             raise GateHeld("GATE_VERIFICATION_TIMEOUT")
         cid = step["observation"]["cid"]
         if "recovery" in self.cfg and member["gate"].get("identity", {}).get("source") == "module-install":
-            from .recovery import save
             stamp = step["release"]["planSha256"]
             save(Path(self.cfg["receipts"])/("restart-"+stamp+".json"),
                  dict(cid=cid, planSha256=stamp, startedAt=since, pid=generation[1]))
+        if operation == "skip" and self.docker.gate_state(step, gate, deadline) != (generation, "armed"):
+            raise GateHeld("GENERATION_CHANGED")
         self.allow_start()
         event["gate"] = "signal_unconfirmed"
         try:
             self.docker.command("kill", "--signal=USR1", cid, deadline=deadline)
         except Held:
+            save(path, dict(armed, phase="uncertain"))
             raise GateHeld("SIGNAL_UNCONFIRMED") from None
+        save(path, dict(armed, phase="sent"))
         event["gate"] = "signal_issued"
         return generation
 
@@ -401,6 +489,10 @@ class Controller:
                                 require(peer["restartPolicy"]["name"] == "no", "RETAINED_WRITER_ENABLED")
                     if action == "start":
                         self.allow_start()
+                        if "gate" in member:
+                            path, binding = self.gate_intent(step)
+                            save(path, dict(binding, phase="starting", previousStartedAt=row["startedAt"]))
+                            self.allow_start()
                     self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
@@ -507,19 +599,20 @@ class Controller:
                     report["events"].append(dict(at=stamp(), level=number, outcome="verified"))
                     break
 
-    def run(self, mode, action, requested=None, boot_id=None):
+    def run(self, mode, action, requested=None, boot_id=None, *, on_boot_success=None):
+        boot = Boot(self, boot_id) if mode == "boot" else None
         # Level retries already consume the configured readiness budget. Only
         # contention on the executor lock merits another complete attempt.
         delays = self.cfg["bootRetryDelaysSeconds"]
         for index in range(len(delays)+1):
-            result = self._attempt(mode, action, requested, boot_id, index > 0)
+            result = self._attempt(mode, action, requested, boot, index > 0)
             if result["status"] != "RETRY":
-                return result
+                break
             if index == len(delays):
                 result.update(status="HELD")
                 incident(self.cfg["incidents"], result)
                 result["receipt"] = receipt(self.cfg["receipts"], result)
-                return result
+                break
             until = self.clock() + delays[index]
             while self.clock() < until:
                 if "recovery" in self.cfg:
@@ -527,8 +620,11 @@ class Controller:
                     if stopping(self.cfg["receipts"]):
                         break
                 self.sleep(max(0, min(.25, until-self.clock())))
+        if boot:
+            boot.finish(result, "recovery" in self.cfg, on_boot_success)
+        return result
 
-    def _attempt(self, mode, action, requested, boot_id, retry):
+    def _attempt(self, mode, action, requested, boot, retry):
         require(mode in ("boot", "plan", "apply"), "MODE_INVALID")
         is_boot = mode == "boot"
         require(not is_boot or action == "start", "BOOT_START_ONLY")
@@ -538,9 +634,12 @@ class Controller:
         locks = ExitStack()
         try:
             if is_boot:
-                report["bootId"] = boot_id
+                report["bootId"] = boot.binding["bootId"]
                 if not retry:
-                    claim_boot(self.cfg["receipts"], boot_id)
+                    prior = boot.begin()
+                    if prior:
+                        self.allow_start()
+                        return prior
             if action == "start" and mode != "plan":
                 self.allow_start()
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
