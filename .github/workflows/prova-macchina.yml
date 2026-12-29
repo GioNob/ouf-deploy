@@ -1,0 +1,80 @@
+name: Prova macchina D-238 (consegna minima)
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/prova-macchina.yml
+      - tests/integration/prova_macchina.py
+      - tests/integration/test_prova_macchina.py
+      - tests/integration/macchina_guest.py
+      - tests/integration/macchina_motori.py
+      - tests/integration/macchina_minima.sh
+      - tests/integration/macchina_hyperv.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  banco:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OUF_VM: /tmp/ouf-vm-${{ github.run_id }}-${{ github.run_attempt }}
+      PROVA: tests/integration/prova_macchina.py
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: KVM e spazio per il banco minimo
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          # 16 GiB liberi sull'host, disco virtuale sparse da 32 GiB e 3 GiB RAM.
+          spazio() { test "$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)" -ge 17179869184; }
+          if ! spazio; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage xorriso python3-yaml
+          spazio
+      - name: Contratti offline
+        run: |
+          /usr/bin/python3 -I -B -m unittest discover -s tests/integration -p test_prova_macchina.py
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_vps_workflows_manual_only.py
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_configuration_register.py
+      - name: Debian verificata e preparazione
+        run: |
+          python3 -I -B "$PROVA" immagine
+          python3 -I -B "$PROVA" crea --minima
+      - name: Interruzione dell'installazione e ripresa
+        run: |
+          python3 -I -B "$PROVA" installa --stacca-durante deposito
+          python3 -I -B "$PROVA" installa
+          python3 -I -B "$PROVA" verifica
+      - name: Due riavvii ordinati e stacco durante le scritture
+        run: |
+          for prova in riavvia riavvia stacca; do
+            python3 -I -B "$PROVA" "$prova"
+            python3 -I -B "$PROVA" verifica
+          done
+      - name: Diagnosi prima della distruzione
+        if: always()
+        run: |
+          python3 -I -B "$PROVA" diagnosi > "$RUNNER_TEMP/diagnosi.json"
+          cat "$RUNNER_TEMP/diagnosi.json"
+          tail -n 60 "$OUF_VM"/vm-*/console.log || true
+      - name: Distruzione del banco
+        if: always()
+        run: python3 -I -B "$PROVA" distruggi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: macchina-minima-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diagnosi.json
+          retention-days: 1
+          if-no-files-found: error

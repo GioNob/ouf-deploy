@@ -1,0 +1,252 @@
+"""Motori per il solo banco D-238. Nessun accesso al daemon dell'host."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess as sp
+import threading
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+A5 = HERE.parents[1]/"scripts/a5"
+GUEST = (HERE/"macchina_guest.py").read_bytes()
+IMAGE = "debian-13-generic-amd64.qcow2"
+
+
+def require(ok):
+    if not ok:
+        raise ValueError()
+
+
+def run(*args, cwd=None, timeout=1800):
+    return sp.run(args, cwd=cwd, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                  check=True, timeout=timeout)
+
+
+def pin():
+    # Unica fonte per entrambi i motori, già revisionata per D-114.
+    src = (HERE.parent/"vm/fetch-image.sh").read_text(encoding="utf-8")
+    build = re.search(r"^release=(\d+-\d+)$", src, re.M)[1]
+    sha = re.search(r"^sha512=([a-f0-9]{128})$", src, re.M)[1]
+    url = f"https://cloud.debian.org/images/cloud/trixie/{build}/debian-13-generic-amd64-{build}.qcow2"
+    return url, sha
+
+
+def verify_image(path):
+    with path.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha512").hexdigest() == pin()[1])
+
+
+def source(folder, delivery):
+    if delivery is None:
+        delivery = folder/"minima"
+        delivery.mkdir(exist_ok=True)
+        script = (HERE/"macchina_minima.sh").read_bytes().replace(b"\r\n", b"\n")
+        (delivery/"installa.sh").write_bytes(script)
+        (delivery/"SHA256SUMS").write_text(hashlib.sha256(script).hexdigest()+"  installa.sh\n", encoding="ascii",
+                                           newline="\n")
+    else:
+        delivery = delivery.resolve(strict=True)
+        require(not folder.is_relative_to(delivery))
+        for name in ("installa.sh", "SHA256SUMS", "macchina.json", "servizi.json", "codice.bundle"):
+            require((delivery/name).is_file())
+        for name in ("ingressi", "inbox", "immagini", "pacchetti", "ontopia", "sorgenti"):
+            require((delivery/name).is_dir())
+    return delivery
+
+
+class Engine:
+    def __init__(self, work, state):
+        self.work = work
+        self.s = state
+        self.folder = work / ("vm-" + state["id"])
+
+    def ssh(self, action, phase="-", cut=None, timeout=120):
+        s = self.s
+        command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
+                              s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
+                              "si" if s["reboots"] else "no"])
+        # The minimal guest holds only invented data, its messages explain a stop.
+        errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica") else sp.DEVNULL
+        with sp.Popen([*self.client(), command], stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors) as p:
+            # SSH resta aperto durante il taglio. EOF prima del segnale non è una prova.
+            timer = threading.Timer(timeout, p.kill)
+            timer.start()
+            try:
+                p.stdin.write(GUEST)
+                p.stdin.close()
+                line = p.stdout.readline(128).strip()
+                if cut and line == b"TAGLIO" and p.poll() is None:
+                    cut()
+                    return 0, ""
+                return p.wait(), line.decode("ascii")
+            except BrokenPipeError:
+                return p.wait(), ""
+            finally:
+                timer.cancel()
+                if p.poll() is None:
+                    p.kill()
+
+    def boot(self, previous=None):
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            code, value = self.ssh("boot", timeout=12)
+            if code == 0 and value != previous and str(uuid.UUID(value)) == value:
+                return value
+            time.sleep(2)
+        raise TimeoutError()
+
+
+class Qemu(Engine):
+    def image(self):
+        image = self.work/IMAGE
+        if not image.exists():
+            part = image.with_suffix(".partial")
+            run("curl", "--proto", "=https", "--proto-redir", "=https", "--fail", "--location",
+                "--retry", "2", "--max-time", "600", "-o", part, pin()[0])
+            verify_image(part)
+            part.replace(image)
+        verify_image(image)
+
+    def client(self):
+        return ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                "-o", "IdentityAgent=none", "-o", "HostKeyAlias=banco", "-o", "UpdateHostKeys=no",
+                "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "StrictHostKeyChecking=yes",
+                "-o", "GlobalKnownHostsFile=none", "-o", 'UserKnownHostsFile="'+str(self.folder/"known")+'"',
+                "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=4", "-o", "ServerAliveCountMax=2",
+                "-i", self.folder/"client", "-p", str(self.s["port"]), "ouf-lab@127.0.0.1"]
+
+    def create(self, args):
+        f = self.folder
+        require(os.access("/dev/kvm", os.R_OK | os.W_OK))
+        verify_image(self.work/IMAGE)
+        f.mkdir(mode=0o700)
+        delivery = source(f, args.consegna)
+        run("xorriso", "-as", "mkisofs", "-iso-level", "3", "-R", "-V", "OUF977",
+            "-o", f/"consegna.iso", delivery)
+        for key in ("host", "client"):
+            run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "lab", "-f", f/key)
+        host = (f/"host.pub").read_text().strip()
+        (f/"known").write_text("banco "+host+"\n")
+        cloud = dict(fqdn=self.s["dns"], prefer_fqdn_over_hostname=True, manage_etc_hosts=True,
+                     disable_root=True, ssh_pwauth=False, ssh_deletekeys=True,
+                     ssh_keys=dict(ed25519_private=(f/"host").read_text(), ed25519_public=host),
+                     users=[dict(name="ouf-lab", shell="/bin/bash", lock_passwd=True,
+                                 sudo="ALL=(ALL) NOPASSWD:ALL",
+                                 ssh_authorized_keys=[(f/"client.pub").read_text().strip()])])
+        (f/"meta").write_text("instance-id: "+self.s["id"]+"\n")
+        (f/"user").write_text("#cloud-config\n"+json.dumps(cloud)+"\n")
+        run("cloud-localds", "seed.img", "user", "meta", cwd=f)
+        (f/"host").unlink()
+        (f/"user").unlink()
+        run("qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", "../"+IMAGE,
+            "guest.qcow2", str(args.disco)+"G", cwd=f)
+        if self.s["mode"] == "minima":
+            self.start(prepare=True)
+            self.s["boot"] = self.boot()
+            require(self.ssh("prepara", timeout=1200)[0] == 0)
+            require(self.ssh("poweroff")[0] in (0, 255))
+            self.wait_off(120)
+        self.start()
+
+    def start(self, prepare=False):
+        s = self.s
+        net = "user,model=virtio-net-pci,ipv6=off,"
+        if not prepare:
+            net += "restrict=on,"
+        net += f"hostfwd=tcp:127.0.0.1:{s['port']}-:22"
+        run("qemu-system-x86_64", "-daemonize", "-pidfile", self.folder/"pid",
+            "-uuid", str(uuid.UUID(s["id"])),
+            "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", str(s["ram"]),
+            "-display", "none", "-monitor", "none", "-serial", "file:console.log" if s.get("mode") == "minima" else "none",
+            "-drive", "file=guest.qcow2,if=virtio,format=qcow2,cache=none",
+            "-drive", "file=seed.img,if=virtio,format=raw,readonly=on",
+            "-drive", "file=consegna.iso,if=virtio,format=raw,readonly=on",
+            "-nic", net, cwd=self.folder)
+
+    def pidfd(self):
+        # Valida il processo DOPO l'apertura del pidfd. Mai kill su un PID riciclato.
+        try:
+            pid = int((self.folder/"pid").read_text())
+            fd = os.pidfd_open(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        try:
+            proc = Path("/proc")/str(pid)
+            argv = (proc/"cmdline").read_bytes().split(b"\0")
+            require(argv[0].endswith(b"qemu-system-x86_64")
+                    and argv[argv.index(b"-uuid")+1] == str(uuid.UUID(self.s["id"])).encode()
+                    and argv[argv.index(b"-pidfile")+1] == os.fsencode(self.folder/"pid"))
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def wait_off(self, timeout, kill=False, missing_ok=False):
+        fd = self.pidfd()
+        if fd is None:
+            require(not kill or missing_ok)
+            return
+        try:
+            if kill:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            require(select.select([fd], [], [], timeout)[0])
+        finally:
+            os.close(fd)
+
+    def cut(self):
+        self.wait_off(30, kill=True)
+
+    def destroy(self):
+        self.wait_off(30, kill=True, missing_ok=True)
+        if self.folder.exists():
+            shutil.rmtree(self.folder)
+
+
+class HyperV(Engine):
+    def ps(self, script, *args):
+        run("powershell.exe", "-NoProfile", "-NonInteractive", "-File", script, *args)
+
+    def image(self):
+        url, digest = pin()
+        self.ps(A5/"Get-OufDebianImage.ps1", "-ImageUri", url, "-ExpectedSha512", digest,
+                "-Destination", self.work/IMAGE)
+        verify_image(self.work/IMAGE)
+
+    def client(self):
+        marker = json.loads((self.folder/"a5-vm.json").read_bytes())
+        return ["ssh", "-F", self.folder/"ssh_config", "a5-"+marker["RunId"]]
+
+    def control(self, action):
+        self.ps(HERE/"macchina_hyperv.ps1", self.folder, action)
+
+    def create(self, args):
+        require(args.switch)
+        verify_image(self.work/IMAGE)
+        self.ps(A5/"New-OufRebuildVm.ps1", "-RunRoot", self.work, "-VmName", self.folder.name,
+                "-SwitchName", args.switch, "-LabDnsName", self.s["dns"], "-ImagePath", self.work/IMAGE,
+                "-ExpectedSha512", pin()[1], "-QemuImg", "qemu-img.exe", "-Oscdimg", "oscdimg.exe",
+                "-MemoryGiB", str(args.ram//1024), "-DiskGiB", str(args.disco))
+        delivery = source(self.folder, args.consegna)
+        run("oscdimg.exe", "-m", "-h", "-u2", "-udfver102", "-lOUF977", delivery, self.folder/"consegna.iso")
+        self.control("mount")
+        self.s["boot"] = self.boot()
+        if self.s["mode"] == "minima":
+            require(self.ssh("prepara", timeout=1200)[0] == 0)
+        self.control("isolate")
+
+    def cut(self):
+        self.control("cut")
+
+    def start(self):
+        self.control("start")
+
+    def destroy(self):
+        if self.folder.exists():
+            self.ps(A5/"Remove-OufRebuildVm.ps1", "-RunRoot", self.work, "-VmName", self.folder.name, "-Destroy")
