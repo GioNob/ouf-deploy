@@ -20,6 +20,9 @@ def make_plan(host, cfg, entries, profile_path, commit):
     for tool in ("age", "nice", "docker"):
         host.binary(tool)
     inv = host.inventory()
+    if "survey" in cfg:
+        from .survey import build
+        return build(host, cfg, entries, profile_path, commit, inv)
     reasons, files, skipped, families = set(), {}, {}, {}
     unknown = set()
     roots = {Path(k): v for k, v in mapping(cfg["paths"], "path").items()}

@@ -1,4 +1,5 @@
 """Portable off-host verification. Archive members are inspected, never extracted."""
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -15,11 +16,23 @@ HASH = re.compile(r"[0-9a-f]{64}")
 
 
 def check_manifest(document, entries):
-    require(document["schema"] == "ouf.capture-manifest.v1" and document["complete"] is True
-            and document["version"] == "1" and document["registerSha256"] == sha(canonical(entries))
+    v2 = document.get("version") == "2"
+    base = dict(BASE)
+    if v2:
+        require(document["scope"] in ("essenziale", "completo") and
+                re.fullmatch("[0-9a-f]{32}", document["run"]), "MANIFEST_SCOPE")
+        if "etcdMode" in document:
+            require(document["scope"] == "completo" and document["etcdMode"] == "logical-d072"
+                    and "etcd" not in document["archives"], "MANIFEST_SCOPE")
+            del base["etcd"]
+        if document["scope"] == "essenziale":
+            del base["etcd"]
+            require(document["archives"].keys() == base.keys(), "MANIFEST_SCOPE")
+    require(document["schema"] == "ouf.capture-manifest.v" + document["version"] and document["complete"] is True
+            and document["version"] in ("1", "2") and document["registerSha256"] == sha(canonical(entries))
             and HASH.fullmatch(document["planSha256"]), "MANIFEST_CONTRACT")
     rows, families = document["archives"], document["families"]
-    require(rows.keys() == families.keys() and BASE.keys() <= rows.keys(), "MISSING_FAMILY")
+    require(rows.keys() == families.keys() and base.keys() <= rows.keys(), "MISSING_FAMILY")
     covered = set()
     for name, row in rows.items():
         image = re.fullmatch(r"images-([1-9][0-9]*)", name)
@@ -43,7 +56,7 @@ def check_manifest(document, entries):
                 and all(HASH.fullmatch(row[k]) for k in ("plainSha256", "cipherSha256")), "ARCHIVE_CONTRACT")
         covered.update(ids)
     count = rows["docker-inventory"]["counts"]["localImages"]
-    require(count == len(rows) - len(BASE) and
+    require(count == len(rows) - len(base) and
             all(f"images-{i+1}" in rows for i in range(count)),
             "MISSING_IMAGE_FAMILY")
     for excluded in document["excluded"]:
@@ -60,6 +73,9 @@ def check_manifest(document, entries):
             allowed.add("GENERATED_MANIFEST")
         require(HASH.fullmatch(excluded["ref"]) and reason in allowed, "INVALID_EXCLUSION")
         covered.add(excluded["id"])
+    if v2:
+        require(not document["excluded"], "MANIFEST_EXCLUSIONS")
+        return
     require(covered == {k for k, e in entries.items() if e.get("kind")}, "REGISTER_COVERAGE")
 
 
@@ -148,7 +164,8 @@ def structure(name, path, counts):
     elif name == "docker-inventory":
         inv = read_json(path)
         require(len(inv["containers"]) == counts["containers"] and len(inv["volumes"]) == counts["volumes"]
-                and sum(not i["digests"] for i in inv["images"].values()) == counts["localImages"],
+                and (0 if inv.get("scope") == "essenziale" else sum(not i["digests"] for i in inv["images"].values()))
+                == counts["localImages"],
                 "INVALID_INVENTORY")
     else:
         with tarfile.open(path, "r:") as archive:
@@ -183,10 +200,40 @@ def decrypt(binary, identity, source, path, row):
     require(size == row["plainBytes"] and digest.hexdigest() == row["plainSha256"], "PLAIN_MISMATCH")
 
 
+@contextmanager
+def open_verified(folder, entries, identity, age="age", *, totals=None):
+    from .survey import reconcile
+    require(identity is not None, "IDENTITY_REQUIRED")
+    document = read_json(folder / "manifest.json")
+    check_manifest(document, entries)
+    opened = {}
+    with tempfile.TemporaryDirectory() as private:
+        for name, row in document["archives"].items():
+            source = folder / (name + ".age")
+            valid_cipher(source, row)
+            path = Path(private) / name
+            decrypt(age, identity, source, path, row)
+            structure(name, path, row["counts"])
+            opened[name] = path
+        if document["version"] == "2":
+            inv = read_json(opened["docker-inventory"])
+            archived = reconcile(inv, opened, document)
+            if totals is not None:
+                totals.update(liveCounts=inv["counts"], archiveCounts=archived)
+        yield opened
+
+
 def verify(folder, entries, identity=None, age="age"):
     document = read_json(folder / "manifest.json")
     check_manifest(document, entries)
     require(all(p.stem in document["archives"] for p in folder.glob("*.age")), "UNKNOWN_ARCHIVE")
+    if identity is not None and document["version"] == "2":
+        totals = {}
+        with open_verified(folder, entries, identity, age, totals=totals):
+            result = {k: dict(bytes=v["cipherBytes"], counts=v["counts"], status="OK")
+                      for k, v in document["archives"].items()}
+            result["docker-inventory"].update(totals)
+            return result
     result = {}
     for name, row in document["archives"].items():
         source = folder / (name + ".age")

@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-from .contract import CHUNK, custody, digest_file, require
+from .contract import CHUNK, Held, custody, digest_file, require
 
 DB_LIST = (
     "SELECT json_agg(json_build_array(datname, datallowconn, pg_database_size(oid)) "
@@ -64,6 +64,7 @@ class Host:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.direct_etcd = set()
 
     def boot_id(self):
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -102,8 +103,7 @@ class Host:
     def ids(self, *args):
         return sorted(self.read(*args).splitlines())
 
-    def inventory(self):
-        pg, etcd = self.cfg["postgres"], self.cfg["etcd"]
+    def engine_inventory(self):
         volumes = []
         for name in self.ids("volume", "ls", "--format", "{{.Name}}"):
             volumes.append(json.loads(self.read("volume", "inspect", "--format",
@@ -113,29 +113,87 @@ class Host:
             networks.append(json.loads(self.read("network", "inspect", "--format",
                 '[{{json .Id}},{{json .Name}},{{json .Driver}},{{json .IPAM.Config}}]', nid)))
         containers, images = [], {}
-        for cid in self.ids("ps", "--no-trunc", "--format", "{{.ID}}"):
-            lines = self.read("container", "inspect", "--format", CONTAINER, cid).splitlines()
-            header, *endpoints = map(json.loads, lines)
-            found, name, image, mounts = header
+        parameters = {}
+        for cid in self.ids("ps", "-a", "--no-trunc", "--format", "{{.ID}}"):
+            if "survey" in self.cfg:
+                raw, = json.loads(self.read("container", "inspect", cid))
+                found, name, image, mounts = (raw[k] for k in ("Id", "Name", "Image", "Mounts"))
+                nets = raw["NetworkSettings"].get("Networks") or {}
+                endpoints = [(n, v.get("IPAddress"), v.get("Aliases")) for n, v in nets.items()]
+            else:
+                lines = self.read("container", "inspect", "--format", CONTAINER, cid).splitlines()
+                header, *endpoints = map(json.loads, lines)
+                found, name, image, mounts = header
             require(found == cid, "INVENTORY_CHANGED")
             mounts = sorted(([m["Type"], m.get("Name") or m.get("Source"), m["Destination"],
                               m["RW"]] for m in mounts), key=lambda m: m[2])
             containers.append(dict(cid=cid, name=name.lstrip("/"), image=image, mounts=mounts,
                 networks={n: [ip, aliases] for n, ip, aliases in endpoints}))
+            if "survey" in self.cfg:
+                config = raw["Config"]
+                env = {}
+                for pair in config.get("Env") or []:
+                    key, _, value = pair.partition("=")
+                    env.setdefault(key, []).append(value)
+                config["Env"] = env
+                config.pop("MacAddress", None)
+                for endpoint in nets.values():
+                    endpoint.pop("MacAddress", None)
+                parameters[name.lstrip("/")] = dict(Config=config, HostConfig=raw["HostConfig"],
+                    Networks=nets, Mounts=sorted(raw["Mounts"], key=lambda m: m["Destination"]), Path=raw["Path"], Args=raw["Args"],
+                    State=raw["State"]["Status"])
             if image not in images:
                 ident, size, digests = json.loads(self.read("image", "inspect", "--format",
                     '[{{json .Id}},{{json .Size}},{{json .RepoDigests}}]', image))
                 require(ident == image and type(size) is int and size >= 0, "INVALID_IMAGE")
                 images[image] = dict(size=size, digests=sorted(digests or []))
-        cids = {c["name"]: c["cid"] for c in containers}
-        require(pg["container"] in cids and etcd["container"] in cids, "SOURCE_CONTAINER_MISSING")
-        databases = json.loads(self.read("exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
-            cids[pg["container"]], "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-U", pg["user"],
+        if "survey" in self.cfg:
+            for image in self.ids("image", "ls", "-a", "--no-trunc", "--format", "{{.ID}}"):
+                if image not in images:
+                    doc, = json.loads(self.read("image", "inspect", image))
+                    require(doc["Id"] == image, "INVENTORY_CHANGED")
+                    images[image] = dict(size=doc["Size"], digests=sorted(doc.get("RepoDigests") or []),
+                                         tags=sorted(doc.get("RepoTags") or []))
+        return dict(parameters=parameters, volumes=volumes, networks=networks,
+                    containers=containers, images=images)
+
+    def database_list(self, cid):
+        pg = self.cfg["postgres"]
+        return json.loads(self.read("exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
+            cid, "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-U", pg["user"],
             "-d", pg["database"], "-c", DB_LIST))
-        status = json.loads(self.read("exec", cids[etcd["container"]], "sh", "-c", ETCD_STATUS))
-        require(len(status) == 1 and type(status[0]["Status"]["dbSize"]) is int, "INVALID_ETCD_STATUS")
-        return dict(volumes=volumes, networks=networks, containers=containers, images=images,
-                    databases=databases, etcdBytes=status[0]["Status"]["dbSize"])
+
+    def inventory(self):
+        inv = self.engine_inventory()
+        self.direct_etcd.clear()
+        cids = {c["name"]: c["cid"] for c in inv["containers"]}
+        failures = []
+        for name in ("postgres", "etcd"):
+            try:
+                cid = cids[self.cfg[name]["container"]]
+                if name == "postgres":
+                    inv["databases"] = self.database_list(cid)
+                else:
+                    if "survey" in self.cfg:
+                        env = inv["parameters"][self.cfg[name]["container"]]["Config"]["Env"]
+                        if not env.get("ETCDCTL_USER"):
+                            self.direct_etcd.add(cid)
+                    if cid in self.direct_etcd:
+                        status = json.loads(self.read("exec", cid, "etcdctl", "endpoint", "status", "-w", "json"))
+                    else:
+                        status = json.loads(self.read("exec", cid, "sh", "-c", ETCD_STATUS))
+                    require(len(status) == 1 and type(status[0]["Status"]["dbSize"]) is int,
+                            "INVALID_ETCD_STATUS")
+                    inv["etcdBytes"] = status[0]["Status"]["dbSize"]
+            except (KeyError, ValueError, IndexError, TypeError, OSError, subprocess.SubprocessError, Held):
+                if "survey" not in self.cfg:
+                    raise
+                failures.append(name)
+        if failures:
+            inv.update(unavailable=failures)
+            inv.setdefault("databases", [])
+            inv.setdefault("etcdBytes", 0)
+        return inv
 
     def clean_snapshot(self, cid, digest):
         return bool(self.read("exec", cid, "sh", "-c", CLEAN, "cleanup", SNAP_DIR + "-" + digest))
