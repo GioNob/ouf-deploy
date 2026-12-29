@@ -15,6 +15,7 @@ class Result:
     automatic: str = "OUF ripete il controllo"
     human: str = "nessun intervento"
     since: float | None = None
+    maintenance: bool = False
 
 
 def fresh(at, now, limit):
@@ -133,7 +134,8 @@ def copies(receipt, ack, now):
     at = captured(receipt)
     message = f"prodotta {(now-at)/3600:.1f} ore fa"
     if not ack:
-        return Result(1, message+", uscita non confermata", human="verificare il prelievo sul PC")
+        return Result(1, message+", mai aperta con la chiave del custode",
+                      human="prelevare e aprire la copia sul PC del custode")
     previous = captured(ack)
     valid = (previous == ack["captured"] and previous <= ack["when"] <= now
              and ack["folder"] <= receipt["folder"]
@@ -141,6 +143,8 @@ def copies(receipt, ack, now):
     if not valid:
         return Result(1, message+", conferma esterna incoerente", human="verificare le ricevute")
     stale = now-previous >= 2*DAY
+    if stale:
+        message = "copia vecchia fuori macchina · "+message
     if ack["folder"] != receipt["folder"]:
         message += ", ultima in attesa di prelievo"
     return Result(int(stale), message+f", copia verificata fuori macchina di {(now-previous)/3600:.1f} ore fa",

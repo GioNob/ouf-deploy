@@ -20,8 +20,12 @@ def date(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
 
 
+def label(level, maintenance):
+    return "manutenzione" if not level and maintenance else LABELS[level]
+
+
 def render(key, row):
-    line = f"{key} — {LABELS[row['level']]} dal {date(row['since'])} · {row['cause']}"
+    line = f"{key} — {label(row['level'], row.get('maintenance'))} dal {date(row['since'])} · {row['cause']}"
     if row["level"]:
         line += f"\n  Automatico — {row['automatic']}. Persona — {row['human']}."
     return line
@@ -61,8 +65,10 @@ def read(path, now):
             extra.append("Consegna posta non confermata. Controllare il server di posta.")
         order = sorted(rows, key=lambda k: (-rows[k]["level"], k))
         counts = [sum(r["level"] == n for r in rows.values()) for n in range(3)]
-        extra.append(f"{counts[2]} fermi · {counts[1]} da guardare · {counts[0]} sani")
-        return level, "\n".join([f"OUF — {LABELS[level]} · verifica {date(data['at'])} · "
+        paused = sum(1 for r in rows.values() if r.get("maintenance") and not r["level"])
+        extra.append(f"{counts[2]} fermi · {counts[1]} da guardare · {counts[0]-paused} sani"
+                     + (f" · {paused} in manutenzione" if paused else ""))
+        return level, "\n".join([f"OUF — {label(level, paused)} · verifica {date(data['at'])} · "
                                  f"posta {data['mail']}", *extra, *(render(k, rows[k]) for k in order)])
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
         return 1, "OUF — da guardare · riepilogo assente o illeggibile. Controllare ouf-salute.timer."
@@ -131,7 +137,8 @@ def update(path, results, samples, now, mail):
         prior = old["rows"].get(key)
         since = result.since if result.since is not None else now
         fresh(since, now, now)
-        if prior and bool(prior["level"]) == bool(result.level):
+        if (prior and bool(prior["level"]) == bool(result.level)
+                and prior.get("maintenance", False) == result.maintenance):
             since = min(prior["since"], since)
         rows[key] = dict(vars(result), since=since)
     pending = old.get("pending") or []

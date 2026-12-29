@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 
-from tools.platform_restart import controller, register
+from tools.platform_restart import controller, recovery, register
 from tools.module_release.contract import digest
 from tools.module_release.profile_options import validate_readiness
 from tools.site_profile import expiry, renewal_state
@@ -17,6 +17,7 @@ from .checks import Result, fresh
 
 PLATFORM = Path("/opt/ouf-platform")
 STATE = Path("/var/lib")
+COPY_ROOT = Path("/var/backups/ouf-a5")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 
 
@@ -84,6 +85,96 @@ def gateway(root):
     return Result(0, "osservazioni APISIX ed etcd recenti")
 
 
+def schedule():
+    for suffix in ("", "-controllo"):
+        unit = "ouf-salvataggio"+suffix+".timer"
+        out = subprocess.run(["/usr/bin/systemctl", "show", unit, "--property=ActiveState,UnitFileState"],
+                             timeout=3, capture_output=True, check=True, text=True)
+        props = dict(line.split("=", 1) for line in out.stdout.splitlines())
+        if props["ActiveState"] != "active" or props["UnitFileState"] != "enabled":
+            cause = "copie spente" if not suffix else "controllo delle copie spento"
+            return Result(1, cause+" · timer inattivo o disabilitato", human="verificare "+unit)
+    return Result(0, "copia notturna e controllo orario programmati")
+
+
+def reconstruction():
+    path = STATE/"ouf-ripristino.json"
+    if path.exists():
+        journal = load(path)
+        if journal["finished"] is not True or journal["pending"] is not None:
+            return Result(1, "ricostruzione a metà · il ripristino non è concluso",
+                          "OUF conserva i passi completati", "riprendere il ripristino dalla stessa copia")
+    return Result(0, "nessuna ricostruzione in sospeso")
+
+
+def night(folder, now):
+    path = STATE/"ouf-riaccensione.json"
+    if not path.exists():
+        return Result(0, "nessuna copia in corso")
+    enabled = load(path)
+    if not isinstance(enabled, list) or "ouf-platform-start.service" not in enabled:
+        raise ValueError
+    start = path.stat().st_mtime
+    fresh(start, now, now)
+    # capture_locked salva il promemoria prima del fermo. restart_until_ready
+    # toglie la pausa prima di wake e il promemoria solo al successo.
+    waking = not recovery.COPY_PAUSE.exists() and (folder/".in-corso/manifest.json").is_file()
+    cause = ("riaccensione in corso dopo la copia · OUF riprova automaticamente" if waking else
+             "copia notturna · moduli fermi per il salvataggio")
+    if now-start >= 6*3600:  # TimeoutStartSec di ouf-salvataggio.service
+        return Result(1, cause+" · oltre il tempo previsto di 6 ore", maintenance=True,
+                      human="controllare i servizi di salvataggio e riaccensione", since=start)
+    return Result(0, cause, since=start, maintenance=True)
+
+
+def altered():
+    return Result(1, "copia alterata · archivio o impronta non corrispondente",
+                  human="conservare le copie e verificare gli archivi prima del ripristino")
+
+
+def runs(folder):
+    return sorted(p.name for p in folder.iterdir() if re.fullmatch("[0-9]{20}", p.name))
+
+
+def integrity(folder, now):
+    names = runs(folder)
+    if not names:
+        return None  # Nessun esito positivo con cui chiudere un episodio.
+    path = folder/"integrita.json"
+    report = load(path) if path.exists() else None
+    latest = int(names[-1])//1000000
+    if report is not None:
+        if type(report["ok"]) is not bool:
+            raise ValueError
+        if not report["ok"]:
+            return altered()
+        pins = report["copies"]
+        when = report["when"]
+        fresh(when, now, now)
+        if not isinstance(pins, dict) or not pins or not all(
+                re.fullmatch("[0-9]{20}", name) and re.fullmatch("[0-9a-f]{64}", pin)
+                for name, pin in pins.items()):
+            raise ValueError
+        for name in names:
+            if (folder/name).is_symlink():
+                raise ValueError
+            if name in pins and pins[name] != hashlib.sha256(expiry.read(folder/name/"manifest.json")).hexdigest():
+                return altered()
+        if set(pins) == set(names) and latest <= when:
+            # Il controllo orario riusa la verifica completa per meno di 24 ore.
+            if now-when < 25*3600:
+                return Result(0, "archivi verificati per tutte le copie conservate")
+            return Result(1, "verifica di integrità scaduta", human="controllare il timer di verifica oraria")
+        if names[-1] in pins or latest < when:
+            return Result(1, "verifica di integrità incoerente con le copie conservate",
+                          human="controllare le date e le impronte delle copie")
+    # Fra pubblicazione e primo controllo orario può esserci anche una rotazione.
+    if 0 <= now-latest < 3600:
+        return None
+    return Result(1, "verifica di integrità assente o riferita ad altre copie",
+                  human="controllare l'ultima verifica oraria")
+
+
 def copies(spec, now):
     if spec.get("disabled"):
         return Result(1, "copie spente · "+spec["disabled"], human="verificare il profilo di salvataggio")
@@ -104,14 +195,20 @@ def copies(spec, now):
                 raise ValueError
         return dict(folder=run, pin=hashlib.sha256(raw).hexdigest())
 
-    latest = max((p.name for p in folder.iterdir() if re.fullmatch("[0-9]{20}", p.name)), default=None)
-    if not latest:
+    names = runs(folder)
+    if not names:
         return Result(1, "nessuna copia completa prodotta", human="verificare il timer notturno")
+    latest = names[-1]
     ack = folder/"prelevata.json"
     record = load(ack) if ack.exists() else None
-    produced = receipt(latest)
-    if record and record["folder"] != latest and receipt(record["folder"])["pin"] != record["pin"]:
-        return Result(1, "impronta della copia prelevata incoerente")
+    try:
+        produced = receipt(latest)
+        if record:
+            confirmed = produced if record["folder"] == latest else receipt(record["folder"])
+            if confirmed["pin"] != record["pin"]:
+                return altered()
+    except (ValueError, KeyError, TypeError, FileNotFoundError):
+        return altered()
     return checks.copies(produced, record, now)
 
 
@@ -258,8 +355,24 @@ class Site:
             raise ValueError
         return batch
 
+    def backup_spec(self):
+        spec = self.config.get("backup", {})
+        # Le installazioni precedenti potevano escludere il runner registrato
+        # prima che il lanciatore installasse profilo e timer.
+        if "directory" not in spec and "path" not in spec and (COPY_ROOT/"profilo.json").is_file():
+            return dict(directory=str(COPY_ROOT))
+        return spec
+
+    def paused(self, spec):
+        if "directory" not in spec:
+            return False
+        self.check("Copia notturna", night, Path(spec["directory"]), self.now)
+        return self.rows["Copia notturna"].maintenance
+
     def modules(self):
         """Stesse fonti del riepilogo, utilizzabili anche prima del boot systemd."""
+        if self.paused(self.backup_spec()):
+            return self.rows
         batch = self.batch()
         self.receipts = batch["receipts"]
         if (PLATFORM/"installation.json").exists():
@@ -309,13 +422,21 @@ class Site:
                 del self.samples[key]
         self.check("Memoria", lambda: checks.memory(Path("/proc/meminfo").read_text(),
                                                    cfg.get("reserveMiB", 2048)))
+        self.check("Ricostruzione", reconstruction)
+        spec = self.backup_spec()
+        if self.paused(spec):
+            # L'assenza delle sonde sospese non chiude gli episodi già aperti.
+            return self.rows
+        if "directory" in spec:
+            self.check("Programmazione copie", schedule)
+            self.check("Integrità copie", integrity, Path(spec["directory"]), self.now)
         self.check("Generazione", self.generation)
         self.check("Manutenzione MCP", maintenance)
         self.check("Rilasci", releases)
-        if "backup" in cfg and "path" not in cfg["backup"]:
-            self.check("Salvataggi", copies, cfg["backup"], self.now)
-        elif "backup" in cfg:
-            self.check("Salvataggi", lambda: checks.backup(Path(cfg["backup"]["path"]), cfg["backup"], self.now))
+        if "path" in spec:
+            self.check("Salvataggi", lambda: checks.backup(Path(spec["path"]), spec, self.now))
+        elif spec:
+            self.check("Salvataggi", copies, spec, self.now)
         else:
             self.rows["Salvataggi"] = Result(1, "copie spente · chiave pubblica assente")
         return self.incidents()

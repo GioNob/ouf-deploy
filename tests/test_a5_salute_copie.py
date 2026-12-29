@@ -1,5 +1,6 @@
 """Installazione e interruzioni, senza servizi, rete o dati del sito."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
@@ -9,7 +10,160 @@ from unittest.mock import patch
 
 from scripts.a5 import campione, consegna, services, salute, ripristina as backup, sito_freddo as host
 from tools.module_release import contract, instance
-from tools.site_health import owners, checks, site, cli
+from tools.site_health import owners, checks, site, cli, monitor
+
+
+class Night(unittest.TestCase):
+    def setUp(self):
+        self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.now = 500000
+        self.state = root/"salute.json"
+        self.spec = dict(directory=str(root))
+        self.mail = []
+        self.enterContext(patch.object(site, "STATE", root))
+        self.enterContext(patch.object(site, "COPY_ROOT", root))
+        self.enterContext(patch.multiple(backup, ROOT=root, ACK=root/"prelevata.json"))
+        self.enterContext(patch.multiple(host, RESUME=root/host.RESUME.name, JOURNAL=root/host.JOURNAL.name))
+        self.enterContext(patch.object(host.recovery, "COPY_PAUSE", root/"pause"))
+        self.enterContext(patch.object(host.recovery, "stopping", return_value=False))
+        self.enterContext(patch.object(host, "custody"))
+        self.command = self.enterContext(patch.object(host, "command", side_effect=lambda *a, **kw:
+                                         "inactive" if "show" in a else ""))
+        self.enterContext(patch.object(host.os, "sync", create=True))
+        self.enterContext(patch.object(backup.cold, "verify_archives"))
+        self.timer = self.enterContext(patch.object(subprocess, "run", return_value=SimpleNamespace(
+            stdout="ActiveState=active\nUnitFileState=enabled\n")))
+        for name in ("maintenance", "releases"):
+            self.enterContext(patch.object(site, name, return_value=checks.Result(0, "ok")))
+        self.enterContext(patch.object(site.Site, "disk", return_value=checks.Result(0, "ok")))
+        self.enterContext(patch.object(Path, "read_text", return_value=""))
+        self.enterContext(patch.object(checks, "memory", return_value=checks.Result(0, "ok")))
+        self.generation = self.enterContext(patch.object(site.Site, "generation", return_value=checks.Result(0, "ok")))
+        self.enterContext(patch.object(site.Site, "incidents", lambda reader: reader.rows))
+        self.seal(root/".in-corso")
+        backup.publish(root/".in-corso", dict(keep=3))
+        run = backup.list_runs()[0]
+        self.ack = dict(folder=run, pin=backup.digest_file(root/run/"manifest.json"),
+                        captured=self.now, when=self.now)
+        backup.save(backup.ACK, self.ack)
+        backup.integrity(self.ack, self.now)
+
+    def seal(self, path, *args, **kwargs):
+        path.mkdir()
+        archives = {}
+        for name in ("host-files", "docker-inventory"):
+            (path/(name+".age")).write_bytes(b"x")
+            archives[name] = dict(cipherBytes=1)
+        backup.save(path/"manifest.json", dict(physical="a5", sealed=True, archives=archives))
+        os.utime(path/"manifest.json", (self.now, self.now))
+
+    def sample(self, level, phrase):
+        reader = site.Site(dict(root=str(self.root), backup=self.spec), {}, self.now)
+        rows = reader.collect()
+        monitor.update(self.state, rows, {}, self.now, lambda body, **kw: self.mail.append(body))
+        code, text = monitor.read(self.state, self.now)
+        self.assertEqual(code, level, text)
+        self.assertIn(phrase, text)
+        return monitor.previous(self.state)["sent"]
+
+    def test_whole_night(self):
+        self.sample(0, "OUF — sano")
+        self.now += 3600
+        self.generation.reset_mock()
+        partial = self.root/".in-corso"
+
+        def capture(*args, **kwargs):
+            os.utime(host.RESUME, (self.now, self.now))
+            backup.save(host.recovery.COPY_PAUSE, dict(action="copy"))
+            with patch.object(cli, "STATE", self.state), patch.object(cli.time, "time", return_value=self.now), \
+                    patch("builtins.print") as output:
+                status = cli.execute("leggi")
+                self.assertIn("OUF — manutenzione", output.call_args.args[0])
+                self.assertEqual(status, 0)
+            self.sample(0, "OUF — manutenzione")
+            self.seal(partial)
+            self.sample(0, "copia notturna")
+
+        def retry(seconds):
+            self.command.assert_any_call("systemctl", "start", "ouf-salute.timer", wait=True, timeout=15)
+            self.now += seconds
+            self.sample(0, "riaccensione in corso dopo la copia")
+            self.generation.assert_not_called()
+
+        with patch.object(host.cold, "seal", side_effect=capture), \
+                patch.object(host, "wake", side_effect=[TimeoutError, TimeoutError, None]) as wake, \
+                patch.object(host.time, "sleep", side_effect=retry):
+            host.capture_locked({}, partial, dict(enabled=[host.BOOT, "ouf-salute.timer"]), (1, 2))
+            self.assertEqual(wake.call_count, 3)
+        backup.publish(partial, dict(keep=3))
+        self.sample(0, "in attesa di prelievo")
+        backup.integrity(self.ack, self.now)
+        self.assertEqual(self.sample(0, "OUF — sano"), {})
+        self.assertEqual(self.mail, [])
+
+    def test_existing_episode_survives_pause(self):
+        path = self.root/"integrita.json"
+        row = site.load(path)
+        backup.save(path, dict(row, ok=False))
+        opened = self.sample(1, "copia alterata")
+        backup.save(host.RESUME, [host.BOOT])
+        os.utime(host.RESUME, (self.now, self.now))
+        self.assertEqual(self.sample(0, "manutenzione"), opened)
+        host.RESUME.unlink()
+        backup.save(path, row)
+        self.assertEqual(self.sample(0, "OUF — sano"), {})
+        self.assertEqual(len(self.mail), 2)
+
+    def test_integrity_episode(self):
+        path = self.root/"integrita.json"
+        row = site.load(path)
+        backup.save(path, dict(row, ok=False))
+        self.assertIn("Integrità copie", self.sample(1, "copia alterata"))
+        self.sample(1, "copia alterata")
+        backup.save(path, row)
+        self.assertEqual(self.sample(0, "OUF — sano"), {})
+        self.assertEqual(len(self.mail), 2)
+        self.assertIn("apertura · Integrità copie", self.mail[0])
+        self.assertIn("chiusura · Integrità copie", self.mail[1])
+        for change in (dict(copies={}), dict(when=self.now+1), dict(when=self.now-90001), dict(ok=1)):
+            backup.save(path, dict(row, **change))
+            self.sample(1, "Integrità copie")
+
+    def test_deadline_and_restore(self):
+        backup.save(host.RESUME, [host.BOOT])
+        os.utime(host.RESUME, (self.now-21601, self.now-21601))
+        self.sample(1, "oltre il tempo previsto")
+        host.RESUME.unlink()
+        backup.save(host.JOURNAL, dict(finished=False, pending="services"))
+        self.sample(1, "ricostruzione a metà")
+        backup.save(host.JOURNAL, dict(finished=True, pending=None))
+        self.assertEqual(self.sample(0, "OUF — sano"), {})
+
+    def test_timer_and_custody(self):
+        self.timer.return_value.stdout = "ActiveState=inactive\nUnitFileState=enabled\n"
+        self.sample(1, "copie spente")
+        backup.ACK.unlink()
+        self.assertIn("mai aperta con la chiave del custode", site.copies(self.spec, self.now).cause)
+        backup.save(backup.ACK, self.ack)
+        self.assertIn("copia vecchia", site.copies(self.spec, self.now+172800).cause)
+
+    def test_installed_schedule_supersedes_old_runner_assumption(self):
+        self.spec = dict(disabled="la copia fisica richiede runner e Keycloak locali")
+        (self.root/"profilo.json").touch()
+        self.sample(0, "copia notturna e controllo orario programmati")
+        self.assertEqual(self.timer.call_count, 2)
+
+    def test_manifest_drift_and_missing_check(self):
+        path = self.root/self.ack["folder"]/"manifest.json"
+        original = path.read_bytes()
+        path.write_bytes(original+b" ")
+        self.assertIn("Integrità copie", self.sample(1, "copia alterata"))
+        path.write_bytes(original)
+        (self.root/"integrita.json").unlink()
+        self.now += 3600
+        self.assertIn("Integrità copie", self.sample(1, "verifica di integrità assente"))
+        backup.integrity(self.ack, self.now)
+        self.assertEqual(self.sample(0, "OUF — sano"), {})
 
 
 class Automatic(unittest.TestCase):
@@ -137,6 +291,10 @@ class Automatic(unittest.TestCase):
             salute.install(cfg)
             self.assertIsNone(schedule.call_args.args[0]["sample"])
             self.assertEqual(configure.call_args.args[-1], dict(directory=str(backup.ROOT)))
+            cfg.local = False
+            cfg.c["iamKind"] = "existing-iam"
+            salute.install(cfg)
+            self.assertEqual(configure.call_args.args[-1], dict(directory=str(backup.ROOT)))
 
     def test_module_probe_reports_failure_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,8 +380,7 @@ class Automatic(unittest.TestCase):
                 backup.acknowledge(run,backup.status()["pin"],"a"*64)
             self.assertEqual(site.copies(spec,now).level,0)
             (folder/"host-files.age").write_bytes(b"")
-            with self.assertRaises(ValueError):
-                site.copies(spec,now)
+            self.assertIn("alterata", site.copies(spec,now).cause)
 
     def test_one_line_pc_schedule(self):
         from xml.etree import ElementTree as xml
