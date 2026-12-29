@@ -29,9 +29,23 @@ def base(tenant, pin):
     return catalog, dict(epoch=1, catalogHash=hash_json(catalog), mirrorManifestSha256=pin)
 
 
+def weekly(source):
+    fields(source, "repository branch")
+    branch = source["branch"]
+    require(contract.valid_repository(source["repository"]) and isinstance(branch, str)
+            and len(branch) <= 200 and ".." not in branch
+            and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", part)
+                    and not part.endswith((".", ".lock")) for part in branch.split("/")),
+            "Verificare repository e ramo OntoPiA")
+    return source
+
+
 def initial(site, policy):
     fields(policy, "decisionRef commit manifestSha256 licenseSha256 labelsSha256 namespaces terms schemes search"
+           + (" weekly" if "weekly" in policy else "")
            + (" liveCatalogues" if "liveCatalogues" in policy else ""))
+    if "weekly" in policy:
+        weekly(policy["weekly"])
     catalogues.validate(policy)
     require("access" in site and "catalogHash" not in site["access"], "Omettere i digest derivati, fornire access")
     require(re.fullmatch("[0-9a-f]{40}", policy["commit"])
@@ -135,6 +149,9 @@ def properties(site, ctx, directory, policy):
     providers = dict(source_policy="MIRROR_ONLY", schema_gov=dict(enabled=False),
                      ontopia_mirror=dict(enabled=True, snapshot_directory=str(directory), manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
+    publication = dict(enabled=True, policy_ref="D-180")
+    if "weekly" in policy:
+        publication["update_directory"] = str(directory.parent.parent / "ontopia-updates")
     workload = clients["mcp"]
     return flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
                         providers=providers, row_model=row, column_meaning_enabled=True,
@@ -142,11 +159,11 @@ def properties(site, ctx, directory, policy):
                         discovery_delegation=dict(key_file="/config/semanticDiscoveryKey", workload=workload),
                         proposal_receipt=dict(key_file="/private/semantic-proposal", workload=workload,
                                               issuer=urls["issuer"], audience=site["audience"]),
-                        review_batch=dict(enabled=True), ontopia_publication=dict(enabled=True, policy_ref="D-180")),
+                        review_batch=dict(enabled=True), ontopia_publication=publication),
                    "ouf.semantic.")
 
 
-def calculate(content, raw, probe):
+def calculate(content, raw, probe, *, required=None):
     """Run the existing D-144 reader against only BOOT-INF from the qualified JAR."""
     source = Path(__file__).resolve().parents[1] / "semantic_discovery_digest/DiscoveryDigest.java"
     with tempfile.TemporaryDirectory() as tmp:
@@ -176,7 +193,11 @@ def calculate(content, raw, probe):
             return result.stdout
 
         run("javac", "-proc:none", "-parameters", "-cp", cp, "-d", "out", str(source))
-        output = run("java", "-Xmx4g", "-Dd213.search="+probe["intent"], "-Dd213.kind="+probe["kind"],
+        extra = []
+        if required:
+            (work / "required.json").write_text(json.dumps(required), encoding="ascii")
+            extra.append("-Dd213.required=true")
+        output = run("java", "-Xmx4g", *extra, "-Dd213.search="+probe["intent"], "-Dd213.kind="+probe["kind"],
                      "-Dd213.iri="+probe["iri"], "-cp", "out:"+cp,
                      "it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest")
         matches = re.findall(rb"^D144=([0-9a-f]{64})$", output, re.M)
@@ -208,6 +229,9 @@ def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
     result = dict(inputs, frame=frame, catalogHash=release["catalogHash"], phase="BASE")
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}
+    if "weekly" in policy:
+        updates = settings["ouf.semantic.ontopia-publication.update-directory"]
+        result["readOnly"][updates] = updates
     # RowModelRemoteConfiguration.rowModelOutbox binds the ACK to this destination.
     result["destinationSha256"] = d213.sha("\n".join(settings["ouf.semantic.row-model.remote."+key]
         for key in ("client-id", "onboarding-client", "invalidate-uri", "token-endpoint")).encode())

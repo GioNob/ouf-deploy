@@ -333,9 +333,13 @@ def image_ids(archive, tag, repository, tested, *, publisher_config=None, image_
     return ids
 
 
+def github_repository(repository):
+    return "https://github.com/" + repository
+
+
 def verify_labels(labels, repository, tested, *, optional):
     expected = {"org.opencontainers.image.revision": tested,
-                "org.opencontainers.image.source": "https://github.com/" + repository}
+                "org.opencontainers.image.source": github_repository(repository)}
     require(all(labels.get(k) == v for k, v in expected.items() if not optional or k in labels),
             "IMAGE_LABELS_CHANGED")
 

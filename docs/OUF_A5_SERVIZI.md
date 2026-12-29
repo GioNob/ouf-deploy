@@ -151,6 +151,89 @@ Confrontare le osservazioni dei due collector e verificare che una fonte scaduta
 non dia stato sano. Ripetere dopo rinnovo e riavvio. La sonda iniziale verifica mTLS,
 readiness e rifiuto di entrambe le chiamate senza ricevuta.
 
+### Aggiornamento settimanale di OntoPiA
+
+La prima copia e il perimetro D-180 restano nella consegna. Per scegliere la fonte
+delle successive usare il campo `ontopia` di `scripts/a5/laboratorio.json`.
+Il valore iniziale `@initial` riprende il repository GitHub del lock di raccolta,
+`HEAD` segue il ramo predefinito. Per fissare un altro ramo o repository, per esempio,
+
+```json
+{"ontopia": {"repository": "ente-esempio/catalogo-esempio", "branch": "stabile"}}
+```
+
+La consegna espande questi valori in `policy.json`, campo `weekly`. Chi prepara
+direttamente i materiali per `services.py` deve impostare `weekly.repository`
+nella forma `organizzazione/repository` e `weekly.branch` al nome breve del ramo
+oppure a `HEAD`. La fonte deve essere pubblica e compatibile con il costruttore
+OntoPiA, inclusi i percorsi delle ontologie, dei vocabolari e della licenza.
+Non aggiungere URL, credenziali o opzioni Git. Il ramo non modifica i pin iniziali.
+
+La fase `avvio` richiede la distinta di apertura ACKED e installa
+`ouf-ontopia.service` e `ouf-ontopia.timer`. Non occorre raggiungere Internet
+per avviare i servizi. Conservare il checkout verificato, l'inbox della generazione,
+il JDK 21, Git e il servizio libpq di lettura Semantic. Il laboratorio usa
+il lettore temporaneo A5. Il timer persistente si attiva al boot e ogni ora
+dopo l'avvio ordinato D-229. Il limite di sette giorni decorre dalla prima
+consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
+
+| Evento | Comportamento |
+|---|---|
+| Rete assente, ramo spostato o risposta Git anomala | Fino a tre tentativi brevi per operazione, poi attesa di un'ora. Il servizio non ha un limite di settimane. |
+| Nuovo commit | Clone superficiale senza checkout automatico, verifica di commit, oggetti, percorsi, modi e dimensioni. Il JAR della distinta produce il formato 2. Il lettore verifica licenza invariata, contenuto, chiusura, sorgenti storiche, indice e ricerca locale D-144. |
+| Archivio o verifica non validi | Nessuna promozione. Nuova costruzione dopo un giorno. Se manca spazio il produttore riprova dopo un'ora. Se anche la ricevuta non è scrivibile resta valida l'ultima ricevuta durevole. |
+| Candidata consegnata | Doppia lettura SQL sulla banca della distinta. Servono il nuovo frame attivo, la pubblicazione D-180 corrispondente, l'ACK di Onboarding, i termini richiesti e gli indici v2/v3 serviti con manifesti e pagine coerenti. In caso di dubbio si ripete la lettura dopo un'ora sulla stessa candidata. |
+| Interruzione o concorrenza | Lock esclusivo dei rinnovi, sincronizzazione dei file e sostituzione atomica della ricevuta. Alla ripresa si riconcilia la candidata. La pulizia conserva attiva, precedente, eventuale candidata e la base iniziale montata separatamente. |
+
+`ouf-stato` e `ouf-collaudo leggi ROOT` mostrano commit, impronta, data di attivazione,
+ultimo controllo, prima data utile per il prossimo tentativo e motivo dell'attesa in UTC.
+La verifica oraria può partire fino a un'ora dopo tale data. Un rinvio dà 75 al
+produttore e un avviso nel journal al cambio di causa e ogni settimana di disservizio.
+Controllare anche `journalctl -u ouf-ontopia.service`. Il codice 75 è previsto
+dall'unità. Un ritardo del timer appare nel riepilogo. La pagina THS e la richiesta
+immediata non hanno un consumatore A5 in questo repository.
+
+#### Contratto con Semantic per la rotazione
+
+**Dipendenza per la pubblicazione automatica.** Il provider con snapshot e indice
+fissati al costruttore e `OntopiaPublicationStatus` con manifesto finale
+non acquisiscono una nuova copia. Con quella versione, alla prima novità il
+rinnovo resta in attesa di Semantic e la base continua a servire. Il riavvio
+con le sole proprietà iniziali non cambia l'impronta.
+
+1. Semantic deve osservare `release.json` nella directory in sola lettura
+   indicata da `ouf.semantic.ontopia-publication.update-directory`, anche al
+   riavvio. Prima della prima ricevuta valgono i pin della distinta. Il file
+   contiene `binding` (SHA-256 della sezione OntoPiA della distinta), `active`,
+   `previous` e `candidate`. Se la candidata è presente, leggere
+   `candidate.inventory` (commit, manifestSha256, licenseSha256, labelsSha256)
+   e `candidate.frame`. Il nome della sottodirectory è il solo SHA-256 esadecimale
+   del manifesto. Per il pin iniziale usare il mount iniziale. Verificare nuovamente
+   i file e caricare fuori dal percorso delle richieste il provider, le etichette
+   e il nuovo `OntopiaIndex`. Non modificare la distinta o il catalogo di base.
+2. Usare il passaggio D-141 dopo lo svuotamento dei lavori della generazione
+   precedente. Acquisire una sola volta la coppia manifesto e frame, passando a
+   `active.frameGeneration + 1`. Confermare il digest D-144 calcolato con percorso
+   e pin della candidata. Il worker D-180 deve pubblicare un nuovo set e un'epoca
+   superiore, mantenendo `base_hash` e `base_epoch` iniziali e aggiornando
+   `mirror_hash`. Aggiornare insieme il provider di ricerca, il catalogo
+   `RowModelCatalog`, gli indici dei vocabolari e il riferimento usato da
+   `OntopiaPublicationStatus.read()`. Servire ancora la generazione valida
+   durante la preparazione. Il cambio deve essere recuperabile se il processo
+   cade tra pubblicazione, ACK e registrazione della conferma su disco.
+3. Il produttore legge `ontopia_check.HEAD` due volte e promuove la candidata
+   nella ricevuta solo dopo le verifiche di `reconcile`. Se il database possiede
+   già la candidata, Semantic deve riprenderla senza duplicare la pubblicazione.
+   Prima della conferma rilasciare i riferimenti ai file più vecchi della precedente.
+   Un rifiuto della pubblicazione resta in attesa sulla stessa candidata. Occorre
+   un esito definitivo e correlato di Semantic per abbandonarla senza rischio.
+4. Preservare per le revisioni adottate i riferimenti a origine, commit, file,
+   impronte, dichiarazioni e provenienza V56. Non ricalcolare il JSON delle
+   revisioni storiche. Le regole dei dati pubblicati restano legate ai loro
+   indici e ricevute. Le voci ritirate o modificate seguono il riesame ordinario,
+   senza approvazione THS della release OntoPiA. Il produttore non scrive
+   nelle tabelle applicative.
+
 ### Elenchi delle sorgenti native
 
 `nativeSources` è il registro privato per la mediazione Gateway, fornito nei parametri
@@ -282,8 +365,8 @@ dopo ogni riavvio. Confrontare CID, database, storico delle migrazioni, dinieghi
 Verificare il rinnovo reale del listener privato su etcd e del proxy, la catena e i permessi.
 
 ```sh
-systemctl is-enabled ouf-platform-start.service ouf-guardian.timer ouf-certificati.timer
-systemctl is-active ouf-guardian.timer ouf-certificati.timer
+systemctl is-enabled ouf-platform-start.service ouf-guardian.timer ouf-certificati.timer ouf-ontopia.timer
+systemctl is-active ouf-guardian.timer ouf-certificati.timer ouf-ontopia.timer
 systemctl show ouf-accendi.service -p FragmentPath -p Result
 ouf-stato
 ouf-certificati stato

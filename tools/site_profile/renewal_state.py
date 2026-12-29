@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import stat
 import sys
 import tempfile
@@ -78,12 +79,15 @@ def locked(path):
         os.close(fd)
 
 
-def save(path, row):
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
+def save(path, row, *, reader_gid=None):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="."+path.name+"-")
     try:
         with os.fdopen(fd, "w", encoding="ascii") as stream:
             json.dump(row, stream, allow_nan=False)
             stream.flush()
+            if reader_gid is not None and os.name == "posix":
+                os.fchown(stream.fileno(), 0, reader_gid)
+                os.fchmod(stream.fileno(), 0o440)
             os.fsync(stream.fileno())
         os.replace(tmp, path)
         if os.name == "posix":
@@ -228,12 +232,63 @@ def summaries(profile, name):
             yield title, False, "stato non disponibile"
 
 
+MIRROR_REASONS = {
+    "OK": "verifica riuscita",
+    "NETWORK": "rete non disponibile o risposta Git inattesa",
+    "BUILD": "archivio incompleto, sorgenti o verifica locale non valide",
+    "SPACE": "spazio su disco insufficiente",
+    "SEMANTIC": "attesa pubblicazione Semantic, ACK e indici v2/v3",
+}
+
+
+def mirror_status(root, delivery):
+    # Also runs in the isolated copy installed by D-229. No application imports.
+    path = root/"ontopia-updates/release.json"
+    if path.resolve() != path or path.stat().st_size > 16384:
+        raise ValueError
+    row = json.loads(path.read_bytes())
+    active = row["active"]
+    pin, commit = active["manifestSha256"], active["commit"]
+    binding = json.dumps(delivery, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if (row["binding"] != hashlib.sha256(binding.encode()).hexdigest()
+            or not re.fullmatch("[0-9a-f]{64}", pin) or not re.fullmatch("[0-9a-f]{40}", commit)):
+        raise ValueError
+    folder = root/"ontopia" if pin == delivery["policy"]["manifestSha256"] else path.parent
+    manifest = folder/pin/"manifest.json"
+    if (manifest.resolve() != manifest or not manifest.is_file()
+            or hashlib.sha256(manifest.read_bytes()).hexdigest() != pin):
+        raise ValueError
+
+    def date(value):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+
+    reason = MIRROR_REASONS[row["reason"]]
+    ok = row["state"] == CURRENT and row["reason"] == "OK"
+    if row["candidate"] and ok:
+        reason, ok = MIRROR_REASONS["SEMANTIC"], False
+    if not ok:
+        reason += " dal " + date(row["since"])
+    if row["next"] + 3700 < clock()[0]:
+        reason, ok = "tentativo scaduto, verificare il timer e il disco", False
+    return ok, (f"copia {commit} ({pin}), attiva dal {date(active['installed'])}, "
+                f"ultimo controllo {date(row['at'])}, prossimo tentativo dal {date(row['next'])}, {reason}")
+
+
 def status(folder, pin):
     raw = (folder/"d213.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != pin:
         raise ValueError
     good = True
-    for name, expected in sorted(json.loads(raw)["access"]["files"].items()):
+    batch = json.loads(raw)
+    delivery = batch.get("ontopia", {})
+    if "weekly" in delivery.get("policy", {}):
+        try:
+            ok, detail = mirror_status(Path(delivery["snapshot"]).parent.parent, delivery)
+        except Exception:
+            ok, detail = False, "ricevuta non disponibile"
+        print("Rinnovo" if ok else "AVVISO rinnovo", "OntoPiA", detail)
+        good &= ok
+    for name, expected in sorted(batch["access"]["files"].items()):
         if not name.startswith("tokens-") or not name.endswith(".json"):
             continue
         data = (folder/name).read_bytes()

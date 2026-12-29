@@ -139,19 +139,20 @@ def samples(rows, today):
     raise ValueError("Manca un Comune storico o attuale con intervallo verificabile")
 
 
-def reconcile(row, tenant, delivery):
+def reconcile(row, tenant, delivery, *, successor=None):
     policy = delivery["policy"]
     pin = policy["manifestSha256"]
-    catalog, installed = base(tenant, pin)
+    catalog, installed = base(tenant, delivery["initialManifest"] if successor else pin)
     require(not row["external"], "Tentativo discovery esterno")
     require(not row["rejected"], "Pubblicazione o caricamento bloccato o esaurito")
     wait_for(row["frame"], "Frame")
-    require(row["frame"] == [delivery["frame"], 0, "ACTIVE", False], "Frame inatteso")
+    frame = successor["frameGeneration"] + 1 if successor else 0
+    require(row["frame"] == [delivery["frame"], frame, "ACTIVE", False], "Frame inatteso")
     live = row["live"]
     if live:
         require(live["state"] not in ("BLOCKED", "EXHAUSTED"), "Outbox non consegnabile")
     wait_for(row["release"] and live, "Pubblicazione D-180")
-    require(row["release"][:4] == [pin, policy["commit"], 0, "D-180"] and row["release"][6] == "D-187/v1"
+    require(row["release"][:4] == [pin, policy["commit"], frame, "D-180"] and row["release"][6] == "D-187/v1"
             and row["release"][5] == sorted(p for p in policy["namespaces"] if p.startswith(ONTO)),
             "Pubblicazione estranea")
     require(live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
@@ -185,11 +186,17 @@ def reconcile(row, tenant, delivery):
             indices[iri]["3"]["samples"] = samples(scheme["samples"], date.today())
     require(set(indices) == set(policy["schemes"]) and all(v.keys() == {"2", "3"} for v in indices.values()),
             "Indici v2/v3 incompleti")
+    if successor:
+        require(type(live["epoch"]) is int and live["epoch"] > successor["epoch"]
+                and generation != successor["generation"] and row["head"] != successor["publicationSetId"]
+                and live["catalog_hash"] != successor["catalogHash"], "Pubblicazione precedente")
+        return dict(frameGeneration=frame, epoch=live["epoch"], generation=generation,
+                    publicationSetId=row["head"], catalogHash=live["catalog_hash"], eventId=live["event_id"])
     return dict(phase="ACKED", catalogHash=live["catalog_hash"], publicationSetId=row["head"],
                 generation=generation, epoch=live["epoch"], eventId=live["event_id"], run=run, indices=indices)
 
 
-def publication(site, service, delivery, *, observe=None):
+def publication(site, service, delivery, *, observe=None, successor=None):
     policy = delivery["policy"]
     values = dict(comuni=CITIES)
     values.update({k: json.dumps(policy[k]) for k in ("terms", "schemes")})
@@ -197,7 +204,8 @@ def publication(site, service, delivery, *, observe=None):
     wait_for(receipt and receipt.get("status") == "CREATED", "Attesa ricevuta Semantic CREATED")
 
     def read():
-        return reconcile(query(service, receipt, HEAD, observe=observe, tenant=site["tenant"], **values), site["tenant"], delivery)
+        row = query(service, receipt, HEAD, observe=observe, tenant=site["tenant"], **values)
+        return reconcile(row, site["tenant"], delivery, successor=successor)
 
     first = read()
     wait_for(first == read(), "Catalogo in aggiornamento")

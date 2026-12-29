@@ -358,6 +358,9 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
                                       sha256=sha((staging/file).read_bytes())))
                 snapshot = ctx["mirror"]["snapshot"]
                 binds.append(dict(source=snapshot, target=snapshot, mode="dirRo"))
+                if "weekly" in ctx["mirror"]["policy"]:
+                    updates = root + "/ontopia-updates"
+                    binds.append(dict(source=updates, target=updates, mode="dirRo"))
             binding["expectedTail"] = [dict(version=r["version"], checksum=r["checksum"]) for r in rows]
             migration = dict(mode="spring-flyway", rollbackCompatible=False, flyway=binding)
             db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",

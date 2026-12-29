@@ -84,9 +84,17 @@ def parameters(path):
     return result
 
 
+def weekly(p):
+    source = p["ontopia"]
+    if isinstance(source, dict) and source.get("repository") == "@initial":
+        source = dict(source, repository=read(LOCK)["ontopia"][0])
+    return ontopia.weekly(source)
+
+
 def validate(p):
     defaults = model()
     require(isinstance(p, dict) and p.keys() == defaults.keys(), "parametri.json — usare i campi di modello")
+    weekly(p)
     require(p["ambiente"] in ("laboratorio", "produzione") and type(p["runner"]) is bool,
             "parametri.json — correggere ambiente o runner")
     require(p["ambiente"] == "laboratorio" or (p["custode"] != "laboratorio" and p["runner"]),
@@ -277,7 +285,7 @@ def render(p, folder, data):
     require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
     # Validate the empty-origin shape without inventing an engine identity.
     access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
-    policy = dict(data["policy"], decisionRef=p["decisionRef"])
+    policy = dict(data["policy"], decisionRef=p["decisionRef"], weekly=weekly(p))
     actual = ontopia.inventory(folder/"ontopia")
     lock = read(LOCK)
     require(all(policy[k] == v for k,v in actual.items()) and policy["commit"] == lock["ontopia"][1]

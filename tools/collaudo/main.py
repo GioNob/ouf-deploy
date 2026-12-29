@@ -84,6 +84,10 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None):
         src = installed
         report.add(0, "profilo e distinta", OK)
     if src is not None:
+        if not bench and "weekly" in src.batch.get("ontopia", {}).get("policy", {}):
+            with report.reading(0, "aggiornamento OntoPiA"):
+                from tools.site_profile import ontopia_refresh
+                ontopia_refresh.check(src.base, src.batch, report)
         for area, name, check in (
                 (1, "policy e catalogo", checks.policy), (2, "inventario Gateway", checks.routes),
                 (4, "cataloghi SQL", checks.databases), (3, "inventario TLS", checks.tls),

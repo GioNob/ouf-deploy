@@ -189,6 +189,8 @@ class Delivery(unittest.TestCase):
         for r in routes:
             if r["id"] in kit.access.CONTROL:
                 self.assertEqual(r["body"]["upstream"]["scheme"], "https")
+        weekly = kit.read(self.folder/"ingressi/policy.json")["weekly"]
+        self.assertEqual(weekly, dict(repository=kit.read(kit.LOCK)["ontopia"][0], branch="HEAD"))
         self.assertEqual(kit.read(self.folder/"servizi.json")["runner"]["mode"], "locale")
 
     def published(self, site):

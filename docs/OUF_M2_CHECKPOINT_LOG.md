@@ -1826,3 +1826,8 @@ bootstrap vincolato alla ricevuta, preparazione amministrativa e controlli
 della storia su entrambi i CID. Provate localmente la ripresa della prima
 installazione e la risposta CREATE tardiva. [Prova Docker](../tests/integration/test_postgres_generation.py)
 da eseguire su Linux. Nessun accesso al sito.
+
+## 29 dicembre 2026 · Rinnovo della copia OntoPiA
+
+A5 aggiunge il timer al passo di avvio. Il [contratto con Semantic](OUF_A5_SERVIZI.md#contratto-con-semantic-per-la-rotazione)
+distingue la consegna locale dalla pubblicazione confermata.

@@ -120,10 +120,14 @@ class Delivery(unittest.TestCase):
 
         def run(cmd, cwd, **_):
             self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
+            if "-Xmx4g" in cmd:
+                self.assertIn("-Dd213.required=true", cmd)
+                self.assertEqual(load(cwd/"required.json"), self.policy["terms"])
             return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
         with patch.object(ontopia.shutil, "which", side_effect=lambda name: "/"+name), \
                 patch.object(ontopia.subprocess, "run", side_effect=run):
-            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"]), "1"*64)
+            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"],
+                                               required=self.policy["terms"]), "1"*64)
 
     def test_stage_replay(self):
         root = self.root / "next"
@@ -140,6 +144,10 @@ class Delivery(unittest.TestCase):
     def test_selfcheck_java_properties(self):
         key = "ouf.semantic.discovery.selfcheck.intent"
         self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
+
+    def test_weekly_generation(self):
+        self.policy["weekly"] = dict(repository="group/example", branch="stable")
+        self.test_generation()
 
     def test_generation(self):
         self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
@@ -191,6 +199,15 @@ class Delivery(unittest.TestCase):
                 "/home/ouf/.postgresql/root.crt", "/trust/cacerts", "/private/csv-semantic",
                 "/private/client-semantic", "/private/semantic-proposal", "/config", "/tokens"})
             self.assertTrue(all(b["mode"] in ("dirRo", "ro") for b in mounts.values()))
+            if "weekly" in self.policy:
+                target = site["root"]+"/ontopia-updates"
+                self.assertEqual(mounts[target], dict(source=target, target=target, mode="dirRo"))
+                self.assertIn("ouf.semantic.ontopia-publication.update-directory="+target, properties)
+                from tools.site_profile.ontopia_refresh import candidate_properties
+                new = candidate_properties((out/"semantic.properties").read_bytes(),
+                                           batch["ontopia"], PurePosixPath(target, "7"*64))
+                self.assertIn(("snapshot-directory="+target+"/"+"7"*64).encode(), new)
+                self.assertIn(("manifest-sha256="+"7"*64).encode(), new)
             self.assertEqual(install["user"], "10001:10001")
             self.assertTrue(install["readonlyRootfs"])
             self.assertEqual(install["tmpfs"][0]["target"], "/tmp")
@@ -253,6 +270,25 @@ class Delivery(unittest.TestCase):
                     release=[pin,self.policy["commit"],0,"D-180","new",[ontopia.ONTO],"D-187/v1"],
                     live=live, terms=self.policy["terms"],
                     run=["run","sha256:gen","DONE",True,True], schemes=schemes)
+
+    def test_weekly_ack_requires_the_new_generation(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 1
+        row["live"]["epoch"] = 3
+        previous = dict(frameGeneration=0, generation="old", publicationSetId="old", epoch=2, catalogHash="old")
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"])
+        site = dict(tenant="tenant", bootstrapReceipts={"semantic": {"status":"CREATED"}})
+        with patch.object(check, "query", side_effect=[row, row]):
+            proof = check.publication(site, "service", delivery, successor=previous)
+        self.assertEqual(proof["frameGeneration"], 1)
+        for key in ("epoch", "generation", "publicationSetId", "catalogHash"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check.reconcile(row, "tenant", delivery, successor=dict(previous, **{key:proof[key]}))
+        with self.assertRaises(ValueError):
+            check.reconcile(self.observation(), "tenant", delivery, successor=previous)
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery)
 
     def test_resume_and_failures(self):
         delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
