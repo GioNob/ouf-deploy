@@ -20,7 +20,7 @@ retry() {
   for ((attempt=1; ; attempt++)); do
     echo "$step tentativo $attempt"
     if "$@"; then return 0; else rc=$?; fi
-    if [[ $step == percorso || $step == sentinelle ]] || (( rc != 75 || SECONDS + delay >= limit )); then return "$rc"; fi
+    if [[ $step == percorso || $step == sentinelle || $step == estensioni ]] || (( rc != 75 || SECONDS + delay >= limit )); then return "$rc"; fi
     if [[ $step != permessi && $step != rinnova ]] && (( attempt == 10 )); then return "$rc"; fi
     echo "Attesa ${delay}s"
     sleep "$delay"
@@ -28,7 +28,7 @@ retry() {
   done
 }
 args=()
-if [[ ${PROVA:-tls} == funzionale && $step =~ ^(controlla|percorso|sentinelle)$ ]]; then
+if [[ ${PROVA:-tls} =~ ^(funzionale|estensioni)$ && $step =~ ^(controlla|percorso|sentinelle|estensioni)$ ]]; then
   args=(--initial-ca)
 fi
 if [[ $step == raccogli ]]; then

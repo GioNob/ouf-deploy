@@ -216,15 +216,22 @@ class Rehearsal(unittest.TestCase):
         doc = yaml.safe_load((lab.REPO/".github/workflows/prova-generale.yml").read_bytes())
         job = doc["jobs"]["laboratorio"]
         self.assertEqual(job["timeout-minutes"], 195)
-        self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale"})
-        for branch in ("tls", "funzionale"):
+        self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
+        for branch in ("tls", "funzionale", "estensioni"):
             steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or
                      s["if"] == f"matrix.prova == '{branch}'"]
             names = [s.get("name") for s in steps]
+            self.assertEqual("estensioni" in names, branch=="estensioni")
             self.assertEqual("rinnova" in names, branch=="tls")
             self.assertEqual("percorso" in names and "sentinelle" in names, branch=="funzionale")
             self.assertTrue({"controlla","spegni"} <= set(names))
             self.assertLessEqual(sum(s["timeout-minutes"] for s in steps), job["timeout-minutes"])
+
+    def test_extensions_do_not_replay_uploads_or_decisions(self):
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn("$step == sentinelle || $step == estensioni",script)
+        self.assertIn("^(funzionale|estensioni)$",script)
+        self.assertIn("^(controlla|percorso|sentinelle|estensioni)$",script)
 
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
@@ -417,7 +424,7 @@ class Rehearsal(unittest.TestCase):
         self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
-        self.assertEqual(lab.STEPS[-5:], ["rinnova", "controlla", "percorso", "sentinelle", "spegni"])
+        self.assertEqual(lab.STEPS[-6:], ["rinnova", "controlla", "percorso", "sentinelle", "estensioni", "spegni"])
         simulation = source.index("operations simulate")
         self.assertLess(steps[-2], simulation)
         self.assertLess(simulation, steps[-1])

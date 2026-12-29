@@ -19,8 +19,8 @@ def marker():
 
 
 class Fixture:
-    """Stesso piano del percorso D-213. Chiave duplicata e data illeggibile."""
-    def __init__(self, fmt):
+    """Una chiave mancante o una coppia in conflitto, oltre a una data illeggibile."""
+    def __init__(self, fmt, *, single=False):
         if fmt not in ("csv", "xlsx"):
             raise ValueError("Formato sconosciuto")
         self.markers = m = {k: marker() for k in sorted(ALL - {"foglio"})}
@@ -31,7 +31,8 @@ class Fixture:
                      for i, city in enumerate(["001272", "015146", "032006", "058091", "037006", "048017"]*4
                                               + ["001272", "015146"])]
         self.rows[0] = [m["chiave"], m["aperto"], "001272", m["cella"], m["colonna"], m["esclusa"]]
-        self.rows[-1][:2] = [self.rows[-2][0], m["quarantena"]]
+        self.held = 1 if single else 2
+        self.rows[-1][:2] = ["" if single else self.rows[-2][0], m["quarantena"]]
         if fmt == "csv":
             stream = io.StringIO(newline="")
             csv.writer(stream).writerows([self.header, *self.rows])
@@ -42,39 +43,49 @@ class Fixture:
             self.raw = workbook(self.header, self.rows, m["foglio"])
             self.mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         self.digest = "sha256:"+hashlib.sha256(self.raw).hexdigest()
-        self.hidden = [m["intestazione"], m["cella"], *[r[1] for r in self.rows[-2:]],
-                       *(r[i] for r in self.rows for i in (0, 4, 5))]
+        self.hidden = [m["intestazione"], m["cella"], *[r[1] for r in self.rows[-self.held:]],
+                       *(r[i] for r in self.rows for i in (0, 4, 5) if r[i])]
 
 
 def workbook(header, rows, sheet):
-    """Un solo foglio OOXML, stringhe esplicite anche per date e codici."""
+    return xlsx([(sheet, [header, *rows])])
+
+
+def xlsx(tables):
+    """Stringhe esplicite anche per date e codici. Metadati ZIP riproducibili."""
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     package = "http://schemas.openxmlformats.org/package/2006"
     mime = "application/vnd.openxmlformats-officedocument.spreadsheetml"
 
-    def link(kind, target):
-        return (f'<Relationships xmlns="{package}/relationships">'
-                f'<Relationship Id="rId1" Type="{rel}/{kind}" Target="{target}"/></Relationships>')
+    def links(kind, targets):
+        refs = "".join(f'<Relationship Id="rId{i}" Type="{rel}/{kind}" Target="{target}"/>'
+                       for i,target in enumerate(targets,1))
+        return f'<Relationships xmlns="{package}/relationships">{refs}</Relationships>'
 
     data = io.BytesIO()
-    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("[Content_Types].xml", f'<Types xmlns="{package}/content-types">'
-                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                   '<Default Extension="xml" ContentType="application/xml"/>'
-                   f'<Override PartName="/xl/workbook.xml" ContentType="{mime}.sheet.main+xml"/>'
-                   f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{mime}.worksheet+xml"/></Types>')
-        z.writestr("_rels/.rels", link("officeDocument", "xl/workbook.xml"))
-        z.writestr("xl/_rels/workbook.xml.rels", link("worksheet", "worksheets/sheet1.xml"))
-        z.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>'
-                   f'<sheet name="{html.escape(sheet)}" sheetId="1" r:id="rId1"/></sheets></workbook>')
-        lines = []
-        for n, row in enumerate([header, *rows], 1):
-            cells = "".join(f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{escape(s)}</t></is></c>'
-                            for i, s in enumerate(row))
-            lines.append(f'<row r="{n}">{cells}</row>')
-        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{main}"><sheetData>'
-                   + "".join(lines) + "</sheetData></worksheet>")
+    with zipfile.ZipFile(data, "w") as z:
+        def put(name, text):
+            z.writestr(zipfile.ZipInfo(name), text)
+        files = [f"worksheets/sheet{i+1}.xml" for i in range(len(tables))]
+        overrides = "".join(f'<Override PartName="/xl/{name}" ContentType="{mime}.worksheet+xml"/>'
+                            for name in files)
+        put("[Content_Types].xml", f'<Types xmlns="{package}/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{mime}.sheet.main+xml"/>{overrides}</Types>')
+        put("_rels/.rels", links("officeDocument", ["xl/workbook.xml"]))
+        put("xl/_rels/workbook.xml.rels", links("worksheet", files))
+        sheets = "".join(f'<sheet name="{html.escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
+                         for i,(name,_) in enumerate(tables,1))
+        put("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>{sheets}</sheets></workbook>')
+        for file, (_, rows) in zip(files, tables, strict=True):
+            lines = []
+            for n, row in enumerate(rows, 1):
+                cells = "".join(f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{escape(s)}</t></is></c>'
+                                for i, s in enumerate(row))
+                lines.append(f'<row r="{n}">{cells}</row>')
+            put("xl/"+file, f'<worksheet xmlns="{main}"><sheetData>' + "".join(lines) + "</sheetData></worksheet>")
     return data.getvalue()
 
 
@@ -180,6 +191,7 @@ ALLOW = {
     "originale_riservato": ALL,
     "ths_selettore": ALL,
     "ths_scheda": ALL,
+    "ths_valori": ALL,
     "mcp": NAMES,
     "errore_mcp": set(),
     "intestazioni_http": set(),
@@ -197,7 +209,8 @@ SURFACES = {"mcp", "http", "log", "etichette", "metriche", "tabelle", "deposito"
 
 class Audit:
     """Un risultato negativo o incompleto resta tale per tutta la corsa."""
-    def __init__(self, fmt, markers):
+    def __init__(self, fmt, markers, *, restricted=False):
+        self.restricted = restricted
         if fmt not in ("csv", "xlsx") or not set(markers) <= ALL:
             raise ValueError("Tipi sconosciuti")
         self.fmt = fmt
@@ -218,6 +231,8 @@ class Audit:
         allowed = ALLOW[where]
         if public and where in ("http", "deposito") and self.stage in ("opendata", "lettori"):
             allowed = {"aperto"}
+        if self.restricted and where not in ("originale_riservato","ths_valori"):
+            allowed = set()
         if error:
             allowed = set()
         try:
@@ -244,6 +259,8 @@ class Audit:
         current = self.stage
         self.stage = "caricamento"
         expected = ALL if self.fmt == "xlsx" else ALL - {"foglio"}
+        if self.restricted:
+            expected = ALL - NAMES
         for absent in expected - set(self.finder.plain.values()):
             self.issue("originale_riservato", absent, "ASSENTE")
         for stage in STAGES:
@@ -251,11 +268,14 @@ class Audit:
             for where in SURFACES:
                 if (self.stage, where) not in self.seen:
                     self.issue(where)
-        for stage, where, kind in (("caricamento", "ths_selettore", "intestazione"),
-                                   ("ripresa", "ths_righe", "aperto"),
-                                   ("opendata", "anteprima", "aperto"),
-                                   ("opendata", "http", "aperto"),
-                                   ("lettori", "http", "aperto")):
+        positives = (("caricamento", "ths_selettore", "intestazione"),
+                     ("ripresa", "ths_righe", "aperto"),
+                     ("opendata", "anteprima", "aperto"),
+                     ("opendata", "http", "aperto"),
+                     ("lettori", "http", "aperto"))
+        if self.restricted:
+            positives = [("domande","ths_valori",kind) for kind in sorted(expected)]
+        for stage, where, kind in positives:
             self.stage = stage
             if (self.stage, where, kind) not in self.positive:
                 self.issue(where, kind, "ASSENTE")

@@ -51,16 +51,30 @@ ROLLBACK;
 """
 
 
-class Sample(Fixture):
-    contents = path.Sample.contents
-    clean = path.Sample.clean
+class Sample(Fixture, path.Sample):
+    def __init__(self, fmt, *, restricted=False, single=False):
+        super().__init__(fmt, single=single or restricted)
+        self.restricted = restricted
+        if fmt == "xlsx":
+            self.sheet = (0,1)
+            self.sheet_count = 1
+            self.sheet_name = self.markers["foglio"]
+        if restricted:
+            require(fmt == "csv", "Formato riservato")
+            # Schema names can be echoed by the chatbot. Use only cell probes.
+            self.header = path.HEADER
+            self.filename = "riservato.csv"
+            del self.markers["intestazione"], self.markers["file"]
+            self.public_fields = []
+            self.raw = path.csv_bytes(self)
+            self.digest = path.digest(self.raw)
 
 
 class Pilot(path.Pilot):
     def __init__(self, root, site, lab, sample, audit, end):
-        super().__init__(root, site, lab.refresh)
+        super().__init__(root, site, lab.refresh, sample=sample)
         self.root, self.lab, self.end = root, lab, end
-        self.sample, self.audit = sample, audit
+        self.audit = audit
         self.chat.observe = self.ths.observe = self.anonymous.observe = self.observe
         self.since = int(time.time()) - 1
         self.containers = set()
@@ -79,7 +93,7 @@ class Pilot(path.Pilot):
             if "preview=true" in url and response.status_code == 200:
                 positive = ("intestazione",)
         elif route.startswith(path.REVIEW):
-            where = "ths_scheda"
+            where = "ths_valori" if route.endswith("/values") else "ths_scheda"
         elif route == path.DATA+"api/rows":
             where = "ths_righe"
             if response.status_code == 200:
@@ -94,6 +108,8 @@ class Pilot(path.Pilot):
             if public and self.audit.stage in ("opendata", "lettori") and response.status_code == 200:
                 positive = ("aperto",)
                 self.distributions.add(route)
+        if self.sample.restricted:
+            positive = ()
         # Response headers never share the body exception, even on an authorized view.
         self.audit.inspect("intestazioni_http", json.dumps(dict(response.headers)))
         failure = response.status_code >= 400
@@ -110,6 +126,10 @@ class Pilot(path.Pilot):
             self.audit.stage = "domande"
         elif stage == "analisi":
             self.checkpoint()
+            if self.sample.restricted:
+                # The owner's private view proves the probes actually reached the practice.
+                values = self.get(path.REVIEW+"api/"+self.first+"/values?from=0")
+                self.audit.inspect("ths_valori",json.dumps(values),require=self.sample.markers)
             self.audit.stage = "errore"
             try:
                 self.rpc("tools/call", name=path.READ, arguments=dict(analysisId=self.analysis,
@@ -125,6 +145,19 @@ class Pilot(path.Pilot):
             self.checkpoint()
             self.audit.stage = "ripresa"
 
+    def counts(self):
+        tool = "source.values.doubts.read"
+        require(tool in self.tools, "Conteggi assenti dal manifesto")
+        result = self.rpc("tools/call", name=tool, arguments=dict(view="SUMMARY"))
+        require(not result.get("isError"), "Conteggi rifiutati")
+        body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        require(body["next"]["action"] == "DONE" and body["notice"] is False
+                and isinstance(body["doubts"],list), "Riepilogo incompleto")
+        for item in body["doubts"]:
+            require(item.keys() <= {"valueCount","rowCount","sourceId","columnTitle"}, "Dettagli nei conteggi")
+        for item in [body,*body["doubts"]]:
+            require(all(type(item[k]) is int and item[k]>=0 for k in ("valueCount","rowCount")), "Conteggio invalido")
+
     def anonymous_read(self, suffix, statuses):
         self.anonymous.http.cookies.clear()
         try:
@@ -139,10 +172,10 @@ class Pilot(path.Pilot):
     def public_check(self):
         stage = self.audit.stage
         name = self.sample.name
-        if stage == "opendata":
+        if stage == "opendata" and not self.sample.restricted:
             require(len(self.distributions) == 3, "Distribuzioni assenti")
             return
-        active = stage == "lettori"
+        active = stage == "lettori" and not self.sample.restricted
         for suffix in ("", "catalogo.rdf", "catalogo.jsonld", "catalogo.ttl"):
             r = self.anonymous_read(suffix, (200,))
             if r is not None and (not r.content or (name in r.text) != active):
@@ -269,7 +302,7 @@ class Pilot(path.Pilot):
                 for kind in set(lines[1:-1]):
                     # OPEN may persist in the publication after THS approval.
                     # Withdrawal concerns anonymous and chatbot reachability.
-                    if module != "iam" and kind == "aperto" and STAGES.index(self.audit.stage) >= STAGES.index("pubblicazione"):
+                    if not self.sample.restricted and module != "iam" and kind == "aperto" and STAGES.index(self.audit.stage) >= STAGES.index("pubblicazione"):
                         continue
                     self.audit.issue("tabelle_"+module, kind, "FUGA")
                 self.audit.seen.add((self.audit.stage, "tabelle"))
@@ -325,17 +358,7 @@ class Pilot(path.Pilot):
                     self.audit.inspect("deposito", payload)
 
     def restart(self):
-        plan = load(self.root/"live/mcp.json")
-        rt = self.lab.instance.Docker(plan)
-        doc = rt.inspect(plan["container"])
-        cid = doc["Id"]
-        require(cid in self.containers and doc["Image"] == plan["ci"]["imageId"] and
-                doc["Config"]["Labels"]["ouf.install.plan"] == load(self.root/"mcp.approval")["stamp"],
-                "MCP estraneo")
-        self.lab.docker("restart", "--time", "15", cid, timeout=30)
-        self.retry(lambda: self.lab.health(self.root/"live", "mcp"))
-        current = rt.inspect(plan["container"])
-        require(current["Id"] == cid and current["State"]["StartedAt"] != doc["State"]["StartedAt"], "Riavvio")
+        path.restart_service(self, self.root, self.lab, "mcp", self.containers)
         # A fresh chat client has neither the previous cookies nor a cached login.
         self.chat = path.Lab(self.root, self.chat.site)
         self.chat.observe = self.observe
@@ -346,12 +369,13 @@ class Pilot(path.Pilot):
 
     def withdraw(self):
         practice = self.practice[1]
-        page = self.state(lambda p: p["state"].get("published"))
-        state = page["state"]
-        require(state["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Identita internet")
-        self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=str(uuid4()),
-                  baseHash=state["stateHash"], baseNumber=state["number"]))
-        self.state(lambda p: not p["state"].get("published"))
+        if not self.sample.restricted:
+            page = self.state(lambda p: p["state"].get("published"))
+            state = page["state"]
+            require(state["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Identita internet")
+            self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=str(uuid4()),
+                      baseHash=state["stateHash"], baseNumber=state["number"]))
+            self.state(lambda p: not p["state"].get("published"))
         view = self.get(path.DATA+"api/rows?practice="+practice)
         self.post(path.DATA+"api/withdraw", view, dict(practice=practice, commandId=str(uuid4()),
                   identity=view["identity"]))
@@ -371,8 +395,14 @@ class Pilot(path.Pilot):
         self.follow()
         self.restart()
         self.audit.stage = "opendata"
-        self.publish()
-        self.public()
+        if self.sample.restricted:
+            self.counts()
+            page = self.state(lambda p: True)
+            require(not page["state"].get("published") and not page.get("cardHash")
+                    and not any(c["open"] for c in page["form"]["columns"]), "Apertura pratica riservata")
+        else:
+            self.publish()
+            self.public()
         self.checkpoint()
         self.audit.stage = "lettori"
         try:
@@ -398,15 +428,16 @@ class Pilot(path.Pilot):
             self.checkpoint()
 
 
-def run(root, site, lab):
+def run(root, site, lab, *, restricted=False, deadline=None):
     failed = False
-    end = time.monotonic()+260
-    for fmt in ("csv", "xlsx"):
-        sample = Sample(fmt)
-        audit = Audit(fmt, sample.markers)
+    end = deadline if deadline is not None else time.monotonic()+260
+    formats = ("csv",) if restricted else ("csv","xlsx")
+    for fmt in formats:
+        sample = Sample(fmt, restricted=restricted, single=True)
+        audit = Audit(fmt, sample.markers, restricted=restricted)
         pilot = None
         try:
-            pilot = Pilot(root, site, lab, sample, audit, (end+time.monotonic())/2 if fmt == "csv" else end)
+            pilot = Pilot(root, site, lab, sample, audit, (end+time.monotonic())/2 if fmt == "csv" and not restricted else end)
             pilot.exercise()
         except Exception:
             audit.issue("percorso", "stato")
