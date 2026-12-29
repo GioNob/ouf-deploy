@@ -161,6 +161,8 @@ def m8_args(site, image, out):
     a = site["access"]
     return ["--network",site["postgres"]["network"],"--memory",str(site["recovery"]["m8"])+"m","--ip",a["m8Ip"],
         "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
+        # The image declares a volume here. Without this Docker keeps an anonymous one on disk.
+        "--tmpfs","/tmp:rw,nosuid,nodev,noexec,mode=1777",
         *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
         "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",image,"analysis-batch"]
 

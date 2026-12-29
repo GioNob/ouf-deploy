@@ -67,6 +67,188 @@ class Survey(unittest.TestCase):
         self.observe = observe.start()
         self.addCleanup(observe.stop)
 
+    def verified_inventory(self):
+        def decrypt(binary, identity, source, path, row):
+            raw = bytes(x ^ 17 for x in source.read_bytes().split(b"\n", 1)[1])
+            self.assertEqual((len(raw), sha(raw)), (row["plainBytes"], row["plainSha256"]))
+            path.write_bytes(raw)
+        with patch.object(old.reader, "decrypt", decrypt):
+            with old.reader.open_verified(self.f.output, self.f.entries, "dummy") as opened:
+                return json.loads(opened["docker-inventory"].read_bytes())
+
+    def test_decision_survives_growth_and_rotation_with_original_approval(self):
+        journal = self.f.source / "journal"
+        log = journal / "current.log"
+        log.write_text("start")
+        plan, digest = self.f.plan()
+        approval = self.f.root / "approved.txt"
+        approval.write_text(plan["inventory"]["report"] + "\nStima byte " + str(plan["estimatedBytes"]) +
+                            "\nPiano SHA256 " + digest + "\n", encoding="utf-8")
+        self.f.observation["databases"][0][2] += 50000
+        self.f.observation["etcdBytes"] += 500
+        self.f.observation["images"]["image-1"]["size"] += 200
+        self.live["gateway"]["routes"]["x"]["update_time"] = 100
+        (journal / "old.receipt").unlink()
+        log.write_text("start\nanother line")
+        receipt = journal / "second.receipt"
+        receipt.write_bytes(canonical({"schema": "ouf.example"}))
+        (journal / "other.log").write_text("extra")
+        fresh, second = self.f.plan()
+        self.assertEqual(second, digest)
+        self.assertNotEqual(plan["estimatedBytes"], fresh["estimatedBytes"])
+        self.assertNotEqual(plan["inventory"]["counts"], fresh["inventory"]["counts"])
+        with patch.object(old.writer, "custody"):
+            doc = old.writer.apply(self.f.host, self.cfg, self.f.entries, self.f.profile, old.COMMIT,
+                                   digest, approval=approval)
+        self.assertEqual(doc["families"], fresh["families"])
+        inv = self.verified_inventory()
+        self.assertEqual(inv["fileIndex"], fresh["files"])
+        self.assertEqual(inv["fileIndex"][str(log)]["sha256"], sha(log.read_bytes()))
+        self.assertIn(str(receipt), inv["fileIndex"])
+        members = doc["archives"]["host-files"]["members"]
+        self.assertEqual(members, survey.member_index(fresh["files"]))
+        self.assertNotIn(str(receipt), str(members))
+        members[sha(str(receipt).encode())] = "0"*64
+        (self.f.output / "manifest.json").write_bytes(canonical(doc))
+        with self.assertRaisesRegex(Held, "CENSUS_MISMATCH"):
+            self.verified_inventory()
+
+    def test_changed_decisions_name_objects_without_values(self):
+        obs = self.f.observation
+        self.cfg["survey"]["rules"][3][1] = "fixture-volume"
+        self.f.profile.write_bytes(canonical(self.cfg))
+        plan, digest = self.f.plan()
+        self.assertNotIn(old.SECRET, str(plan["decision"]))
+        container = dict(obs["containers"][0], name="nuovo-pg", cid="different")
+        obs["containers"].append(container)
+        obs["parameters"][container["name"]] = {}
+        obs["volumes"].append(["senza-regola", "local", "local", ""])
+        obs["databases"].append(["nuova_banca", True, 12])
+        obs["databases"].pop(2)
+        self.live["gateway"]["routes"]["x"]["plugins"]["limit-count"]["count"] += 1
+        self.live["keycloak"]["lab"]["enabled"] = False
+        obs["parameters"]["fixture-pg"]["Env"]["PASSWORD"] = "different-hidden-value"
+        with self.assertRaises(Held) as err:
+            self.f.apply(digest)
+        message = str(err.exception)
+        for item in ("nuovo-pg aggiunto", "senza-regola", "nuova_banca aggiunto", "template1 rimosso",
+                     "PASSWORD modificato", "limit-count/count modificato", "lab/enabled modificato"):
+            self.assertIn(item, message)
+        for value in (old.SECRET, "different-hidden-value"):
+            self.assertNotIn(value, message)
+        self.assertFalse(list(self.f.output.iterdir()))
+
+    def test_unparseable_config_and_container_identity_are_bound(self):
+        config = self.f.source / "gateway-file.json"
+        config.write_bytes(b"{bad")
+        _, digest = self.f.plan()
+        config.write_bytes(b"{new")
+        self.assertNotEqual(digest, self.f.plan()[1])
+        with self.assertRaisesRegex(Held, "gateway-file.json modificato"):
+            self.f.apply(digest)
+        config.write_bytes(b"{bad")
+        self.f.observation["containers"][0]["cid"] = "changed"
+        with self.assertRaisesRegex(Held, "contenitore .* modificato"):
+            self.f.apply(digest)
+
+    def test_resume_keeps_dump_counts_and_refreshes_incomplete_pair(self):
+        tables = {"example/public/"+k: 1 for k in live.IAM_TABLES}
+        self.live["keycloak"] = dict(mode="postgres", tables=tables, realms=["lab"])
+        _, digest = self.f.plan()
+        tables["example/public/client"] = 2
+        self.assertEqual(digest, self.f.plan()[1])
+        original = old.writer.produce
+
+        def fail(host, cfg, p, family, *args):
+            if family == "host-files":
+                raise OSError()
+            return original(host, cfg, p, family, *args)
+
+        def dump(args, sink):
+            if "pg_dump" in args:
+                for path, n in tables.items():
+                    sink.write(b"COPY public." + path.split("/")[-1].encode() + b" (id) FROM stdin;\n" +
+                               b"1\n" * n + b"\\.\n")
+                sink.write(b"-- PostgreSQL database dump complete\n")
+
+        with patch.object(old.writer, "produce", fail), patch.object(self.f.host, "stream", dump), \
+                self.assertRaises(OSError):
+            self.f.apply(digest)
+        partial = json.loads((self.f.output / "manifest.partial.json").read_bytes())
+        tables["example/public/client"] = 3
+        receipt = self.f.source / "journal" / "new.receipt"
+        receipt.write_bytes(self.raw)
+        self.f.observation["databases"][0][2] += 8000
+        with patch.object(self.f.host, "stream", side_effect=AssertionError):
+            doc = self.f.apply(digest)
+        self.assertEqual(doc["archives"]["postgres"], partial["archives"]["postgres"])
+        inv = self.verified_inventory()
+        self.assertEqual(inv["counts"]["keycloak.client"], 2)
+        self.assertIn(str(receipt), inv["fileIndex"])
+        self.live["keycloak"]["realms"] = ["other"]
+        with self.assertRaisesRegex(Held, "realm lab rimosso"):
+            self.f.apply(digest)
+
+    def test_copy_retries_and_never_commits_unstable_file(self):
+        path = self.f.source / "journal" / "old.receipt"
+        _, digest = self.f.plan()
+        original = old.writer.CheckedSource.read
+        changes = []
+
+        def changing(reader, size):
+            chunk = original(reader, size)
+            if chunk.startswith(self.raw) and len(changes) < survey.ATTEMPTS:
+                path.write_bytes(path.read_bytes() + b"x")
+                changes.append(True)
+            return chunk
+
+        # Only mutate the journal member, identified by its unique synthetic payload.
+        (self.f.source / "approvals" / "old.receipt").write_bytes(b"other")
+        with patch.object(old.writer.CheckedSource, "read", changing):
+            with self.assertRaisesRegex(Held, "instabile.*old.receipt"):
+                self.f.apply(digest)
+            self.assertEqual(len(changes), survey.ATTEMPTS)
+            self.assertFalse((self.f.output / "manifest.json").exists())
+            self.assertFalse((self.f.output / "host-files.age").exists())
+            changes.pop()
+            self.assertTrue(self.f.apply(digest)["complete"])
+        self.assertEqual(self.verified_inventory()["fileIndex"][str(path)]["sha256"], sha(path.read_bytes()))
+
+    def test_fresh_limits_prevent_publication(self):
+        _, digest = self.f.plan()
+        db = self.f.observation["databases"][0]
+        db[2] += 1024**3
+        with self.assertRaisesRegex(Held, "maxTotalGiB"):
+            self.f.apply(digest)
+        db[2] -= 1024**3
+        with patch.object(old.shutil, "disk_usage", return_value=old.SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(Held, "Spazio libero"):
+                self.f.apply(digest)
+        self.assertFalse(list(self.f.output.iterdir()))
+
+    def test_cli_status_reopens_private_decision(self):
+        cli = old.cli
+        args = old.SimpleNamespace(mode="plan", profile=self.f.profile, measure=False)
+        with patch.object(cli.sys, "flags", old.SimpleNamespace(isolated=1)), \
+                patch.object(cli.sys, "platform", "linux"), \
+                patch.object(cli.os, "geteuid", return_value=0, create=True), \
+                patch.object(cli.os, "setpriority", create=True), \
+                patch.object(cli.os, "PRIO_PROCESS", 0, create=True), patch.object(cli.os, "umask"), \
+                patch.object(cli, "custody"), patch.object(cli, "profile", return_value=self.cfg), \
+                patch.object(cli, "Host", side_effect=lambda cfg: copy.copy(self.f.host)), \
+                patch.dict(cli.os.environ, {"OUF_CAPTURE_COMMIT": old.COMMIT}):
+            report, code = cli.run(args)
+            self.assertEqual(code, 0)
+            args.plan_sha256 = report.splitlines()[-1].split()[-1]
+            ref = cli.reference_path(self.cfg, args.plan_sha256)
+            self.assertNotIn(old.SECRET, ref.read_text())
+            self.assertEqual(sha(ref.read_bytes()), args.plan_sha256)
+            self.assertFalse(list(self.f.output.iterdir()))
+            args.mode = "status"
+            self.live["gateway"]["routes"]["another"] = {"uri": "/new"}
+            with self.assertRaisesRegex(Held, "routes another"):
+                cli.run(args)
+
     def test_unknown_and_key_boundary(self):
         surprise = self.f.source / "sorpresa"
         surprise.write_text("test")
@@ -405,6 +587,21 @@ class Readers(unittest.TestCase):
 
 
 class MoreReaders(unittest.TestCase):
+    def test_iam_database_reads_realm_names(self):
+        host = old.SimpleNamespace(cfg={"survey": {"iamDatabase": "iam", "keycloak": {"mode": "postgres"}}})
+
+        def sql(host, cid, db, query):
+            if "FROM pg_tables" in query:
+                return [dict(schemaname="public", tablename="realm")]
+            if 'FROM "public"."realm"' in query:
+                return [{"n": 2}] if "count(*)" in query else [{"name": "lab"}, {"name": "master"}]
+            return []
+
+        with patch.object(live, "sql", sql):
+            data = live.databases(host, "fixture", {"databases": [["iam", True, 10]]}, None)
+        self.assertEqual(data["keycloak"]["realms"], ["lab", "master"])
+        self.assertEqual(data["keycloak"]["tables"], {"iam/public/realm": 2})
+
     def test_bad_etcd_resources_are_individually_identified(self):
         from base64 import b64encode
         from types import SimpleNamespace

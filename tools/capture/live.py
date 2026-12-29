@@ -292,7 +292,13 @@ def databases(host, cid, inv, classify, issue=fail):
                 if s.get("keycloak", {}).get("mode") == "postgres" and table in IAM_TABLES:
                     rows = query(f'SELECT count(*) AS n FROM "{schema}"."{table}"')
                     if rows:
-                        result.setdefault("keycloak", {"mode": "postgres", "tables": {}})["tables"][path] = rows[0]["n"]
+                        iam = result.setdefault("keycloak", {"mode": "postgres", "tables": {}})
+                        iam["tables"][path] = rows[0]["n"]
+                        if table == "realm":
+                            names = query(f'SELECT name FROM "{schema}"."realm" ORDER BY name')
+                            iam["realms"] = [r["name"] for r in names]
+                            if len(names) != rows[0]["n"]:
+                                issue(path, "Elenco realm incompleto", "Controllare la banca IAM")
                 continue
             cls, family = classify("table", path, 0)
             result["tables"][path] = cls

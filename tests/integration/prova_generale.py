@@ -824,16 +824,20 @@ def separation(root, site, label):
     require(sea.g.predecessor(site["access"]["storage"]) is None, "Archivio con predecessore")
     net, = json.loads(docker("network","inspect",root.name))
     require(net["Id"] == origin["networkId"] and net["Internal"], "Rete cambiata")
+    found = set()  # Report everything at once. One rehearsal costs half an hour.
     for cid in net["Containers"]:
         networks, mounts = json.loads(docker("inspect","-f",
             '[{{json .NetworkSettings.Networks}},{{json .Mounts}}]',cid))
         who = net["Containers"][cid]["Name"].removeprefix(root.name+"-")
-        require(set(networks) == {root.name}, "Altra rete "+who)
+        if set(networks) != {root.name}:
+            found.add("Altra rete "+who)
         for m in mounts:
             if m["Type"] == "volume":
-                require(m.get("Name") == site["postgres"]["volume"], "Volume estraneo "+who+" "+m["Destination"].replace("/", " "))
-            else:
-                require(not Path(m["Source"]).is_relative_to(root/"old"), "Accesso origine "+who)
+                if m.get("Name") != site["postgres"]["volume"]:
+                    found.add("Volume estraneo "+who+" "+m["Destination"].replace("/", " "))
+            elif Path(m["Source"]).is_relative_to(root/"old"):
+                found.add("Accesso origine "+who)
+    require(not found, " ".join(sorted(found)))
 
 
 def verified_authority(root, site):

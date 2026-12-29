@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 from .apply import sync_dir
-from .contract import MIB, digest_file, read_json, registry, require
+from .contract import Held, MIB, digest_file, read_json, registry, require
 from .verify import check_manifest, verify
 
 OPTIONS = ["-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no"]
@@ -52,8 +52,19 @@ def ssh(dest, *args):
 
 
 def remote(dest, mode, *args):
-    return ssh(dest, "OUF_CAPTURE_PROFILE="+safe(dest["profile"]),
-               "OUF_PYTHON="+safe(dest["python"]), "bash", safe(dest["launcher"]), mode, *args)
+    try:
+        return ssh(dest, "OUF_CAPTURE_PROFILE="+safe(dest["profile"]),
+                   "OUF_PYTHON="+safe(dest["python"]), "bash", safe(dest["launcher"]), mode, *args)
+    except subprocess.CalledProcessError as error:
+        if mode in ("status", "apply"):
+            try:
+                result = json.loads(error.output)
+            except (TypeError, ValueError):
+                result = {}
+            if (isinstance(result, dict) and result.get("status") == "HELD" and
+                    str(result.get("reason")).startswith("Piano cambiato o bloccato\n")):
+                raise Held(result["reason"]) from None
+        raise
 
 
 def pull(profile, mode, digest=None):
@@ -84,7 +95,6 @@ def pull(profile, mode, digest=None):
             # A held plan deliberately exits 1. Keep its redacted inventory visible.
             message = error.output.decode(errors="replace").strip()
             if message.startswith("Solo sul server"):
-                from .contract import Held
                 raise Held(message) from None
             raise
     require(re.fullmatch("[0-9a-f]{64}", digest or ""), "PLAN_DIGEST")

@@ -52,6 +52,11 @@ def check_manifest(document, entries):
         require(kinds <= allowed.get(name, {"docker-image"}), "FAMILY_BINDING")
         if name == "postgres":
             require("iam-realm" in kinds, "IAM_DATABASE_REQUIRED")
+        if v2 and name == "host-files" and "members" in row:
+            members = row["members"]
+            require(isinstance(members, dict) and len(members) == counts["files"] and
+                    all(HASH.fullmatch(ref) and HASH.fullmatch(value) for ref, value in members.items()),
+                    "INVALID_FILE_INDEX")
         require(all(type(row[k]) is int and row[k] > 0 for k in ("plainBytes", "cipherBytes"))
                 and all(HASH.fullmatch(row[k]) for k in ("plainSha256", "cipherSha256")), "ARCHIVE_CONTRACT")
         covered.update(ids)

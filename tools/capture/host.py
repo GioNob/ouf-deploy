@@ -65,6 +65,7 @@ class Host:
     def __init__(self, cfg):
         self.cfg = cfg
         self.direct_etcd = set()
+        self.reviewed_decisions = {}
 
     def boot_id(self):
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()

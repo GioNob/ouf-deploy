@@ -11,7 +11,7 @@ import tarfile
 
 from . import live
 from .contract import CHUNK, GIB, MIB, Held, canonical, custody, read_json, require, sha
-from .plan import file_state
+from .plan import file_ref, file_state
 
 FILE_REQUIRED = {"approvazioni", "rilasci", "profili", "autorizzazioni", "proxy", "gateway-file",
                  "certificati", "unita", "timer", "sudoers", "temi", "provider"}
@@ -223,6 +223,9 @@ def compare(s, data, files, issue=live.fail, cached=None):
     rows = []
     for origin, family, obj in [("effettivo", k, v) for k, v in data.items()] + files:
         for name, value in leaves(obj):
+            if (origin == "effettivo" and family == "keycloak" and obj.get("mode") == "postgres"
+                    and name.startswith("/tables/")):
+                continue  # IAM row counts only belong to the census and PostgreSQL archive.
             key = family + name
             status = "solo sul server" if family in s["sources"] else "sorgente non disponibile"
             if key in sources:
@@ -248,9 +251,22 @@ def compare(s, data, files, issue=live.fail, cached=None):
     return rows
 
 
+HEADING = "Solo sul server o diverso dai sorgenti (confronto limitato alle fonti disponibili)"
+
+
+def approval_digest(text):
+    lines = text.rstrip("\n").splitlines()
+    require(lines and lines[0] in (HEADING, "Solo sul server") and
+            sum(line.startswith("Piano SHA256 ") for line in lines) == 1 and
+            not any(line.startswith("BLOCC") for line in lines), "APPROVED_PLAN_REQUIRED")
+    match = re.fullmatch("Piano SHA256 ([0-9a-f]{64})", lines[-1])
+    require(match, "APPROVED_PLAN_REQUIRED")
+    return match[1]
+
+
 def render(inv):
     params = inv["parametersList"]
-    lines = ["Solo sul server o diverso dai sorgenti (confronto limitato alle fonti disponibili)"]
+    lines = [HEADING]
     for known in (False, True):
         if known:
             lines.append("Riprodotto dall'installatore")
@@ -274,6 +290,111 @@ def render(inv):
     lines.append("Conteggi letti " + json.dumps(inv["counts"], sort_keys=True))
     lines.append("Azioni GitHub: solo nomi. I valori segreti non sono leggibili.")
     return "\n".join(lines)
+
+
+def decision(plan, cfg):
+    """Only these named facts authorize a survey run. Never print their values or hashes."""
+    inv, site = plan["inventory"], cfg["survey"]
+    facts = {}
+
+    def bind(kind, name, *values):
+        # Labels are for diagnostics only. Even two redacted names must remain distinct.
+        key = kind + " " + label(name)
+        facts.setdefault(key, []).append(sha(canonical([name, *values])))
+
+    for key in ("version", "commit", "bootId", "profileSha256", "registerSha256"):
+        bind("piano", key, plan[key])
+    bind("piano", "destinazione", cfg["outputDir"], site["destination"])
+    bind("piano", "ambito", inv["scope"], inv["run"], inv.get("etcdMode"))
+    for root in site["roots"]:
+        bind("radice", root)
+    for name, family in plan["families"].items():
+        bind("archivio", name, family["ids"])
+    for c in inv["containers"]:
+        bind("contenitore", c["name"], c["cid"], c["image"], c["mounts"], c.get("networks", {}))
+    for name, driver, scope, mount in inv["volumes"]:
+        bind("volume", name, driver, scope, mount)
+    for nid, name, driver, ipam in inv["networks"]:
+        bind("rete", name, nid, driver, ipam)
+    for name, image in inv["images"].items():
+        bind("immagine", name, image["digests"], image.get("tags", []))
+    for db, connect, _ in inv["databases"]:
+        bind("banca", db, connect)
+
+    data = inv["live"]
+    iam = data.get("keycloak", {})
+    sql_iam = iam.get("mode") == "postgres"
+    if sql_iam:
+        for path in iam.get("tables", {}):
+            bind("tabella IAM", path)
+    for realm in iam.get("realms", []) if sql_iam else iam:
+        bind("realm", realm)
+    for unit in data.get("services", {}):
+        bind("unità", unit)
+    for kind, group in data.get("gateway", {}).items():
+        for resource in group if isinstance(group, dict) else ():
+            bind("risorsa " + label(kind), resource)
+    for name, cls in data.get("tables", {}).items():
+        bind("tabella", name, cls)
+    for item in inv["items"]:
+        kind, name, cls = item["kind"], item["name"], item["class"]
+        if kind == "file":
+            # Ordinary data and evidence instances are covered by the ordered profile rules.
+            if cls in ("prova", "dati", "ricreabile", "escluso per regola") and item["reason"] != "D072":
+                continue
+            row = inv["fileIndex"].get(name, {})
+            bind("file", name, cls, item["reason"], row.get("sha256"), row.get("link"))
+        else:
+            bind("classe " + kind, name, cls, item["reason"])
+    for issue in inv["issues"]:
+        if issue["blocking"] or issue["reason"].startswith("D072"):
+            bind("blocco" if issue["blocking"] else "esclusione",
+                 issue["object"], issue["reason"], issue["action"])
+
+    for row in inv["parametersList"]:
+        family, path, origin = row["component"], row["name"], row["origin"]
+        if origin == "effettivo":
+            # IAM table values are row counts. SQL evidence records are payload.
+            if family == "keycloak" and sql_iam:
+                continue
+            parts = path.split("/")
+            table = parts[1].replace("~1", "/").replace("~0", "~") if len(parts) > 1 else ""
+            if data.get("tables", {}).get(table) == "prova" and family != "tables":
+                continue
+            if family == "gateway" and len(parts) == 4 and parts[-1] in ("create_time", "update_time"):
+                continue
+            if family == "container" and len(parts) == 3 and parts[-1] == "State":
+                continue
+        key = family + path if origin == "effettivo" else origin + path
+        bind("parametro", key, family, origin, row["value"], row["source"], row["default"])
+    return {key: sorted(values) for key, values in facts.items()}
+
+
+def check_decision(plan, digest, expected, reference):
+    if digest == expected and not plan["reasons"]:
+        return
+    before, after = reference, plan["decision"]
+    changes = []
+    if digest != expected:
+        if before is not None and sha(canonical(before)) == expected:
+            for name in sorted(before.keys() | after.keys()):
+                if before.get(name) != after.get(name):
+                    action = "aggiunto" if name not in before else "rimosso" if name not in after else "modificato"
+                    changes.append(f"{name} {action}")
+        else:
+            changes.append("Riferimento approvato non disponibile per il confronto. Ripetere il piano.")
+    for problem in plan["inventory"]["issues"]:
+        if problem["blocking"]:
+            changes.append(f'{problem["object"]} | {problem["reason"]} | {problem["action"]}')
+    raise Held("Piano cambiato o bloccato\n" + "\n".join(changes))
+
+
+class SourceChanged(Held):
+    def __init__(self, path):
+        super().__init__("File instabile durante la lettura " + label(str(path)))
+
+
+ATTEMPTS = 3
 
 
 def build(host, cfg, entries, profile_path, commit, inv):
@@ -324,9 +445,13 @@ def build(host, cfg, entries, profile_path, commit, inv):
             add(kind, name, size, UNKNOWN, "nessuna regola nel profilo per " + kind)
         return UNKNOWN, ""
 
-    def visit(p, binding=None):
+    def visit(p, binding=None, *, listed=False):
         try:
             inspect(p, binding)
+        except FileNotFoundError:
+            if listed:
+                raise SourceChanged(p) from None
+            issue(p, "Percorso illeggibile", "Controllare presenza e permessi")
         except OSError:
             issue(p, "Percorso illeggibile", "Controllare presenza e permessi")
 
@@ -348,7 +473,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
         size = state[3]
         if stat.S_ISDIR(info.st_mode):
             for child in sorted(p.iterdir()):
-                visit(child, binding)
+                visit(child, binding, listed=True)
             files[str(p)] = dict(state=state, link="", family="directory")
             return
         if p.suffix.lower() in (".key", ".p12", ".pfx", ".jks") or (
@@ -385,15 +510,19 @@ def build(host, cfg, entries, profile_path, commit, inv):
             content = bytearray()
             private = False
             with source_file(p) as stream:
-                require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
-                while chunk := stream.read(CHUNK):
+                if file_state(os.fstat(stream.fileno())) != state:
+                    raise SourceChanged(p)
+                remaining = size
+                while remaining and (chunk := stream.read(min(remaining, CHUNK))):
+                    remaining -= len(chunk)
                     window = previous + chunk
                     private |= bool(live.PEM.search(window) or RAW_KEY.search(window))
                     previous = chunk[-128:]
                     digest.update(chunk)
                     if cls != "dati" and size <= 16 * MIB:
                         content.extend(chunk)
-                require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
+                if remaining or file_state(os.fstat(stream.fileno())) != state:
+                    raise SourceChanged(p)
             row["sha256"] = digest.hexdigest()
             value = None
             if cls != "dati" and not private:
@@ -448,8 +577,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
                             current.update(group)
                     except (Held, TypeError, ValueError, AttributeError, KeyError):
                         issue(p, "Formato gateway non confrontabile", "Verificare i file conservati", False)
-            if size or cls == "configurazione":
-                file_counts[family] = file_counts.get(family, 0) + 1
+            file_counts[family] = file_counts.get(family, 0) + 1
         files[str(p)] = row
 
     def children(directory):
@@ -534,7 +662,8 @@ def build(host, cfg, entries, profile_path, commit, inv):
             "dump logico" if saved else "modello non connettibile" if not connect else "solo configurazioni")
     if not any(n == s["iamDatabase"] and c for n, c, _ in inv["databases"]):
         issue(s["iamDatabase"], "Banca IAM non disponibile", "Controllare iamDatabase e accesso PostgreSQL")
-    require(set(inv["parameters"]) == {c["name"] for c in inv["containers"]}, "CONTAINER_CENSUS")
+    for name in sorted(set(inv["parameters"]) ^ {c["name"] for c in inv["containers"]}):
+        issue(name, "Parametri e contenitori non corrispondono", "Ripetere il censimento Docker")
     inv.update(scope=s["scope"], run=s["run"], live=data, items=items, warnings=warnings, issues=issues,
                counts={**live_counts, **{"file."+k: v for k, v in file_counts.items()}},
                fileIndex=files, parametersList=compare(s, {**data, "container": inv["parameters"]}, params, issue, cached))
@@ -543,7 +672,10 @@ def build(host, cfg, entries, profile_path, commit, inv):
 
     def family(name, ids, size, **totals):
         families[name] = dict(ids=ids, estimate=size, counts=totals)
-    family("postgres", ["capture.postgres", "capture.iam"], pg_bytes, databases=pg_count)
+    iam_counts = {}
+    if data.get("keycloak", {}).get("mode") == "postgres":
+        iam_counts = {"keycloak." + k: live_counts["keycloak." + k] for k in live.IAM_TABLES}
+    family("postgres", ["capture.postgres", "capture.iam"], pg_bytes, databases=pg_count, **iam_counts)
     if full and not inv.get("etcdMode"):
         family("etcd", ["capture.etcd"], inv["etcdBytes"], snapshots=1)
     family("docker-inventory", ["capture.docker"], len(canonical(inv)),
@@ -558,13 +690,34 @@ def build(host, cfg, entries, profile_path, commit, inv):
     resuming = any((output / name).exists() for name in ("manifest.partial.json", "manifest.json"))
     if not resuming and shutil.disk_usage(output if output.exists() else output.parent).free < cfg["minFreeMiB"] * MIB + total:
         issue(output, "Spazio libero insufficiente", "Liberare spazio o selezionare una destinazione diversa")
-    if total > cfg["maxTotalGiB"] * GIB:
+    if not resuming and total > cfg["maxTotalGiB"] * GIB:
         issue("maxTotalGiB", "Stima superiore al limite", "Verificare spazio e limite totale")
     inv["report"] = render(inv)
     plan = dict(version="2", commit=commit, bootId=host.boot_id(), profileSha256=sha(canonical(cfg)),
                 registerSha256=sha(canonical(entries)), inventory=inv, files=files, localImages=local,
                 families=families, excluded=[], reasons=sorted(reasons), unclassified=unknown, estimatedBytes=total)
-    return plan, sha(canonical(plan))
+    plan["decision"] = decision(plan, cfg)
+    return plan, sha(canonical(plan["decision"]))
+
+
+def resume_inventory(plan, pg_counts):
+    """A retained dump owns its COPY counts, even when the file census is newer."""
+    inv = plan["inventory"]
+    iam = inv["live"]["keycloak"]
+    if iam.get("mode") == "postgres":
+        for path in iam["tables"]:
+            key = "keycloak." + path.rsplit("/", 1)[1]
+            iam["tables"][path] = inv["counts"][key] = pg_counts[key]
+        for item in inv["items"]:
+            if item["kind"] == "famiglia" and item["name"] == "keycloak":
+                item["bytes"] = len(canonical(iam))
+        inv["report"] = render(inv)
+        plan["families"]["docker-inventory"]["estimate"] = len(canonical(inv))
+
+
+def member_index(files):
+    """Public manifest references. Names and raw content digests stay in encrypted fileIndex."""
+    return {file_ref(name): sha(canonical([name, row])) for name, row in files.items()}
 
 
 def reconcile(inv, opened, doc):
@@ -581,14 +734,23 @@ def reconcile(inv, opened, doc):
             require(item["name"] in inv["fileIndex"], "MISSING_FILE")
     for name in ("postgres", "host-files", "docker-inventory"):
         require(name in opened, "MISSING_ARCHIVE")
+    for key, n in doc["archives"]["postgres"]["counts"].items():
+        if key.startswith("keycloak."):
+            require(expected.get(key) == n, "IAM_DUMP_CHANGED_OR_INCOMPLETE")
     index = inv["fileIndex"]
+    members = doc["archives"]["host-files"].get("members")
+    if members is not None:
+        require(members == member_index(index), "CENSUS_MISMATCH")
     require(inv["report"] == render(inv) and inv["scope"] == doc["scope"] and inv["run"] == doc["run"],
             "REPORT_CHANGED")
     with tarfile.open(opened["host-files"], "r:") as tar:
         seen = set()
         for m in tar:
             row = index["/" + m.name] if "/" + m.name in index else index[m.name.replace("/", os.sep)]
-            require(m.name not in seen and m.size == row["state"][3] and m.linkname == row["link"],
+            mode = row["state"][0]
+            require(m.name not in seen and m.size == row["state"][3] and m.linkname == row["link"]
+                    and m.isfile() == stat.S_ISREG(mode) and m.isdir() == stat.S_ISDIR(mode)
+                    and m.issym() == stat.S_ISLNK(mode),
                     "CENSUS_MISMATCH")
             seen.add(m.name)
             if m.isfile():
