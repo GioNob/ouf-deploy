@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.collaudo import checks, main, readers
-from tools.collaudo.report import BAD, UNKNOWN, Report, display
+from tools.collaudo.report import BAD, OK, UNKNOWN, Report, display
 from tools.module_release.contract import digest
 from tools.site_profile import access
 from tools.storage.generation import policy
@@ -22,6 +22,7 @@ class Site:
     def __init__(self):
         a = dict(privateHost="private.test", privatePort=1, exchangeHost="exchange.test",
                  m8Host="state.test", m8Port=2, certificates={"test": {}})
+        a["eligibleFrom"] = "2020-01-01T00:00:00Z"
         roles = dict(amministratore="one", guest="two")
         self.site = dict(access=a, authorization=dict(roles=roles), tenant="A", audience="app",
                          iamHost="id.test", iamPort=443, domain="example.test", gatewayPort=443, realm="site")
@@ -29,11 +30,11 @@ class Site:
         self.batch = dict(modules={"m": dict(migration={})}, inventories={"m": dict(final={})},
                           receipts={"m": dict(system="S", roleOid=1, databaseOid=2, planSha256="P")})
         grant = dict(grantId="g", tenantId="A", capabilityId="read", validFrom="2020-01-01T00:00:00Z",
-                     validUntil="2099-01-01T00:00:00Z", constraints=dict(externalRoleRef="one"))
+                     validUntil="UNTIL_REVOKED", constraints=dict(externalRoleRef="one"))
         caps = [dict(capabilityId=k) for k in ("read", "write")]
         registrations = [dict(ownerRef="m", descriptor=c) for c in caps]
-        bundle = dict(bundleId="b", version=1, capabilities=caps, grants=[grant])
-        catalogue = dict(assignments=[], roles=[])
+        bundle = dict(bundleId="b", version=1, publishedAt=a["eligibleFrom"], capabilities=caps, grants=[grant])
+        catalogue = dict(assignments=[dict(validFrom=grant["validFrom"], validUntil=grant["validUntil"])], roles=[])
         card = dict(arguments=dict(entries=[dict(operation="REPLACE_ROLES", roleCatalogue=catalogue)]), members=[])
         plan = dict(tenant="A", issuer=issuer, audience="app", bundle=bundle, roles=roles,
                     target={}, registrations=registrations, proposals=[card])
@@ -120,6 +121,37 @@ class Audit(unittest.TestCase):
         self.assertEqual(doc["copertura"]["senzaGrant"], 3)
         self.src.snapshot["registered"].append(dict(ownerRef="m", descriptor={"capabilityId":"NEVER_RENDER"}))
         self.drift("capacità mancante o in più")
+
+    def test_unwanted_deadline_even_if_plan_matches(self):
+        plan = self.src.document("authorization.json")
+        for item, active in ((plan["bundle"]["grants"][0], self.src.snapshot["policy"]["grants"][0]),
+                             (plan["proposals"][0]["arguments"]["entries"][0]["roleCatalogue"]["assignments"][0],
+                              self.src.snapshot["catalogues"][0]["payload"]["assignments"][0])):
+            for value in ("2099-01-01T00:00:00Z", None, "", "never"):
+                item["validUntil"] = active["validUntil"] = value
+                self.drift("termine inatteso")
+            del item["validUntil"], active["validUntil"]
+            self.drift("termine inatteso")
+            item["validUntil"] = active["validUntil"] = "UNTIL_REVOKED"
+
+    def test_permission_revocation_needs_a_live_control(self):
+        from tools.collaudo.prove_access import Access, Probe
+        for after, control, result in ((403, 200, OK), (200, 200, BAD), (401, 200, UNKNOWN),
+                                       (403, 403, UNKNOWN), (None, 200, UNKNOWN)):
+            access = Access.__new__(Access)
+            access.report = Report("prova")
+            access.plan = dict(tenant="A")
+            access.users = {"role": "control"}
+            access.people = Mock()
+            access.people.create.return_value = "test"
+            access.people.token.side_effect = lambda name, *_: name
+            access.people.document.side_effect = TimeoutError
+            access.patience = lambda action, *args: action(*args)
+            probe = Probe("MCP", "human", frozenset(), Mock(side_effect=[200, after, control]))
+            access.closing(probe, "role")
+            access.people.revoke_role.assert_called_once_with("test", "role")
+            self.assertEqual([r["esito"] for r in access.report.rows if r["punto"] == "revoca del permesso di prova"],
+                             [result])
 
     def test_grant_not_removed(self):
         grants = self.src.snapshot["policy"]["grants"]

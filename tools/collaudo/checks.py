@@ -1,5 +1,4 @@
 """Confronti D-213. Gli indici in uscita seguono l'ordine lessicografico del piano."""
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -68,10 +67,14 @@ def policy(src, report):
         report.add(1, "policy ACTIVE", BAD, "capacità o grant diversi, riconciliare la policy pubblicata")
     else:
         report.add(1, "policy ACTIVE", OK)
-    now = datetime.now(timezone.utc)
-    report.compare(1, "validità grant", all(
-        datetime.fromisoformat(g["validFrom"]) <= now < datetime.fromisoformat(g["validUntil"]) for g in expected),
-        "finestra di validità non corrente, verificare orologio e pubblicazione")
+    try:
+        observed, = snapshot["catalogues"]
+        start = auth.validity(plan, active["grants"] + observed["payload"]["assignments"])
+        valid = start == site["access"]["eligibleFrom"] and expiry.instant(start) <= time.time()
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    report.compare(1, "permessi e assegnazioni fino a revoca", valid,
+                   "data di installazione diversa o termine inatteso, verificare piano e pubblicazione")
 
     def pairs(grants):
         return {(g.get("constraints", {}).get("externalRoleRef"), g["capabilityId"]) for g in grants

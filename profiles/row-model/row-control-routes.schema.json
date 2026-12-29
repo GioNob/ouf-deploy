@@ -127,10 +127,11 @@
             },
             "required": [
               "gatewayCertificateSha256",
-              "fetchScope",
-              "policyUntil"
+              "fetchScope"
             ],
-            "maxProperties": 14
+            "if": {"properties": {"sourceId": {"const": "$CSV"}}},
+            "then": {"not": {"required": ["policyUntil"]}, "maxProperties": 13},
+            "else": {"required": ["policyUntil"], "maxProperties": 14}
           },
           {
             "properties": {

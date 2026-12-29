@@ -31,6 +31,12 @@ certificati presentati. Servono gli strumenti locali dell'installazione,
 compresi OpenSSL, il runtime dei servizi e i relativi permessi di lettura.
 Durante un cambio di generazione ripetere la lettura dopo la stabilizzazione.
 
+Per D-244 il confronto iniziale verifica `validFrom` all'istante dell'installazione e
+`validUntil` uguale a `UNTIL_REVOKED` per servizi, amministratori e ruoli, comprese
+proposte, assegnazioni e permessi effettivi. Una data anche futura è una differenza
+rispetto alla distinta iniziale. Per la sorveglianza delle pubblicazioni successive
+usare [l'osservatore A5](OUF_A5_SERVIZI.md).
+
 **prova** esegue prima gli stessi confronti di `leggi`, poi le prove di rifiuto
 descritte sotto. Crea utenti temporanei in IAM e li toglie alla fine, anche dopo
 un errore, Ctrl+C, la chiusura della sessione SSH o un arresto ordinato. Dura
@@ -52,6 +58,11 @@ porte, banche e chiavi vengono dalla distinta e dai contratti.
 | Database | Per ogni ruolo accesso alle altre banche, privilegi e proprietari di ogni oggetto, tentativi di lettura, scrittura e creazione fuori dallo schema | I ruoli inerti, senza login e senza membri, sono contati in `copertura.grantRuoliInerti` |
 | Deposito e reti | Lettura e scrittura con la chiave di un altro modulo, chiave errata, porte in ascolto sull'host e nei contenitori | Porte interne ai contenitori senza dichiarazione. Per etcd si prova l’isolamento della rete, senza attestare autenticazione |
 | Segreti | Impronte dei valori installati e di quelli della prova cercate in registri, righe di comando e configurazione dei contenitori | Memoria dei processi e copie di sicurezza |
+
+Per provare la revoca, il collaudo esegue una lettura consentita, toglie il ruolo
+all'utente di prova e ripete la lettura con un nuovo accesso. Occorrono un rifiuto
+per permessi insufficienti (403) e la stessa lettura riuscita per un secondo titolare.
+La prova riguarda il permesso conferito dal ruolo IAM. La politica condivisa resta invariata.
 
 I token non validi usano una chiave generata sul momento e cancellata subito.
 La chiave di IAM non viene letta. Un token già emesso resta valido fino alla sua

@@ -1,5 +1,5 @@
 """Construct the D-213 inputs used by both the rehearsal and the offline delivery."""
-from datetime import timedelta, timezone
+from datetime import timezone
 import ipaddress
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import zipfile
 
 from tools.module_release import contract
 from tools.row_model_profiles import load, require
-from tools.site_profile import access, d213, expiry, foundation
+from tools.site_profile import access, d213, foundation
 from tools.site_profile.d213 import MODULES
 
 REPO = Path(__file__).resolve().parents[2]
@@ -112,17 +112,11 @@ def jdk_profile(image, home, base):
     return row
 
 
-def period(start):
-    """One UTC window for grants, assignments and PREFLIGHT."""
-    require(start.utcoffset() is not None, "Data di concessione senza fuso")
-    start = start.astimezone(timezone.utc).replace(microsecond=0)
-    def stamp(value):
-        return value.isoformat().replace("+00:00", "Z")
-    return dict(eligibleFrom=stamp(start), policyUntil=stamp(start + timedelta(days=expiry.CSV_DAYS)))
-
-
 def issue(site, start):
-    return dict(site, access=site["access"] | period(start))
+    """Stamp the destination once. This instant also identifies CSV practices."""
+    require(start.utcoffset() is not None, "Data di concessione senza fuso")
+    stamp = start.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return dict(site, access=dict(site["access"], eligibleFrom=stamp))
 
 
 def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, settings):
@@ -165,7 +159,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+zone,
         exchangeHost="exchange."+zone, privatePort=8443, m8Ip=ip(41), m8Port=9443,
         m8Host="batch."+zone, statePort=8444, timeoutSeconds=3, installationId=prefix,
-        eligibleFrom=None, policyUntil=None, schemaVersion="s1", policyVersion="p1",
+        eligibleFrom=None, schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081, ip=ip(42), uid=11235,
                      image=cfg["control"], sources=settings.get("nativeSources", {})),
         openData=data, reviewOffice=settings["reviewOffice"],

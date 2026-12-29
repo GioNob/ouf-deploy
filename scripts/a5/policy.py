@@ -1,6 +1,4 @@
 """Read the installed CSV policy. Only the redacted projection leaves the reader."""
-from copy import deepcopy
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -15,58 +13,87 @@ if __name__ == "__main__":
 
 from tools.cert_autorenew.adapters import save
 from tools.module_release import contract, instance
-from tools.row_model_profiles import require
-from tools.site_profile import access, authorization_step as step, expiry, first_site, foundation
+from tools.row_model_profiles import H, require
+from tools.site_profile.authorization import UNTIL_REVOKED, role_grant_id
+from tools.site_profile import access, authorization_step as step, expiry, foundation
+
+
+class Difference(ValueError):
+    """Only fixed, non-sensitive reasons may leave the reader."""
+
+
+def check(ok, reason):
+    if not ok:
+        raise Difference(reason)
+
+
+def check_roles(tenant, catalogue, grants):
+    """A removed assignment must not leave a derived permission in the active bundle."""
+    roles = {r["roleId"]: r["permissions"] for r in catalogue["roles"]}
+    allowed = {role_grant_id(tenant, a["assignmentId"], p["capabilityId"]): (a, p["capabilityId"])
+               for a in catalogue["assignments"] for p in roles[a["roleId"]]}
+    for grant in grants:
+        if grant["grantId"].startswith("ouf-role:"):
+            check(grant["grantId"] in allowed, "Permesso rimasto dopo la revoca del ruolo")
+            assignment, cap = allowed[grant["grantId"]]
+            check(grant["capabilityId"] == cap and grant["validUntil"] == assignment["validUntil"]
+                  and grant["validFrom"] == assignment["validFrom"]
+                  and (grant.get("constraints") or {}).get("externalRoleRef") == assignment.get("externalRoleRef"),
+                  "Permesso diverso dalla sua assegnazione")
 
 
 def observe(plan, snapshot, routes, now):
     expected = access.installed_policy(plan)
-    require(expected["target"] and all(snapshot[k] == v for k, v in expected.items())
-            and snapshot["complete"] is True
-            and 0 <= now - expiry.instant(snapshot["completedAt"]) <= 36 * 3600,
-            "Politica diversa o lettura non aggiornata")
-    start, end = step.validity(plan)
-    require(expiry.instant(start) <= now and expiry.instant(snapshot["until"]) == expiry.instant(end),
-            "Termine diverso")
-    step.check_policy(plan, snapshot["active"], expected["version"])
+    check(expected["target"] and snapshot["target"] == expected["target"], "Banca dati diversa")
+    check(0 <= now - expiry.instant(snapshot["completedAt"]) <= 36 * 3600, "Lettura non aggiornata")
+    active = snapshot["active"]
+    version = snapshot["version"]
+    check(active and snapshot["closed"] is True and type(version) is int and version >= expected["version"]
+          and active["version"] == version == snapshot["latest"]
+          and active["bundleId"] == snapshot["bundle"] == expected["bundle"], "Politica attiva assente o diversa")
+    check(H(active) == "sha256:" + snapshot["contentHash"].removeprefix("sha256:"),
+          "Impronta della politica attiva diversa")
+    check(contract.digest(routes) == plan["routesSha256"], "Rotte CSV diverse")
+    check(len(snapshot["bindings"]) == len(snapshot["roles"]) == 1, "Designazione o catalogo dei ruoli mancanti")
+    binding, = snapshot["bindings"]
+    roles, = snapshot["roles"]
+    catalogue = roles["payload"]
+    check(binding["tenant"] == roles["tenant"] == plan["tenant"]
+          and binding["issuer"] == catalogue["issuer"] == plan["issuer"]
+          and type(binding["revision"]) is int and binding["revision"] >= 0
+          and (binding["role"] == plan["roles"]["amministratore"] or binding["revision"] > 0),
+          "Designazione o catalogo dei ruoli diverso")
     card, = plan["proposals"]
-    catalogue, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
-    require(step.compact(snapshot["roles"]) == [dict(tenant=plan["tenant"], payload=catalogue)]
-            and snapshot["bindings"] == [dict(tenant=plan["tenant"], issuer=plan["issuer"],
-                    role=plan["roles"]["amministratore"], revision=0)],
-            "Ruoli, designazione o termine diversi")
-    until = end
-    require(contract.digest(routes) == plan["routesSha256"]
-            and [r["policyUntil"] for r in routes if r["operation"] == "PREFLIGHT"] == [until],
-            "Rotte diverse")
-    row = dict(until=until, level=expiry.threshold(expiry.instant(until) - now))
-    expiry.policy_notice(row, now)
-    if "review" in row:
-        row["review"].update(preparedAt=snapshot["completedAt"],
-                             baseRef=expected["bundle"]+":"+str(expected["version"]),
-                             planSha256=contract.digest(plan), until=until, roles=expected["assignments"],
-                             services=sum("servicePrincipalId" in g for g in snapshot["active"]["grants"]))
-    return dict(expected, completedAt=snapshot["completedAt"], complete=True, until=until,
-                review=row.get("review"))
+    grants = active["grants"]
+    check(len({g["grantId"] for g in grants}) == len(grants)
+          and all(g["tenantId"] == plan["tenant"] for g in grants), "Permesso duplicato o di altro ente")
+    capabilities = {c["capabilityId"] for c in active["capabilities"]}
+    check(len(capabilities) == len(active["capabilities"]) and all(g["capabilityId"] in capabilities for g in grants),
+          "Capacità duplicata o mancante")
+    check_roles(plan["tenant"], catalogue, grants)
 
-
-def candidate(card, plan, snapshot, routes, at):
-    """Disabled preview for the owner. Recheck the locked base at concession time.
-    Never submit this through INSTALL_CSV_POLICY or replay bootstrap.
-    """
-    current = observe(plan, snapshot, routes, at)["review"]
-    require(card and current and expiry.instant(snapshot["completedAt"]) == at
-            and 0 <= at - expiry.instant(card["preparedAt"]) < 8 * 3600
-            and card == dict(current, preparedAt=card["preparedAt"]), "Decisione da riesaminare")
-    window = first_site.period(datetime.fromtimestamp(at, timezone.utc))
-    policy, roles, routes = deepcopy((snapshot["active"], snapshot["roles"], routes))
-    policy.update(version=policy["version"]+1, publishedAt=window["eligibleFrom"])
-    for item in policy["grants"] + roles[0]["payload"]["assignments"]:
-        item.update(validFrom=window["eligibleFrom"], validUntil=window["policyUntil"])
-    for route in routes:
-        if route["operation"] == "PREFLIGHT":
-            route["policyUntil"] = window["policyUntil"]
-    return dict(enabled=False, ifMatch=card["baseRef"], policy=policy, roles=roles, routes=routes)
+    def services(items):
+        return {g["grantId"]: {k: v for k, v in g.items() if k not in ("validFrom", "validUntil")}
+                for g in step.compact(items) if "servicePrincipalId" in g}
+    check(services(grants) == services(plan["bundle"]["grants"] + card["members"]),
+          "Permesso tecnico revocato o identità di servizio diversa")
+    if version == expected["version"]:
+        step.check_policy(plan, active, version)
+        original, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
+        check(step.compact(catalogue) == original, "Assegnazioni iniziali diverse")
+    # Read temporary terms only from the active publication, never from a previous grant.
+    assignments = catalogue["assignments"]
+    temporary = set()
+    for item in grants + assignments:
+        start, end = expiry.instant(item["validFrom"]), item.get("validUntil")
+        if end != UNTIL_REVOKED:
+            check(isinstance(end, str) and re.fullmatch(
+                  r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", end)
+                  and start < expiry.instant(end), "Termine del permesso non valido")
+            temporary.add(end)
+    return dict(target=expected["target"], bundle=expected["bundle"], version=version,
+                grants=len(grants), assignments=len(assignments), completedAt=snapshot["completedAt"],
+                temporary=sorted(temporary, key=expiry.instant))
 
 
 def read(source):
@@ -81,7 +108,7 @@ def read(source):
     role = source["role"]
     require(re.fullmatch("[a-z_][a-z0-9_]{0,62}", role) and role != "postgres", "Ruolo diverso")
     result = subprocess.run([*instance.local(peer, cid), "-d", target["database"],
-                             "-v", "role="+role, "-v", "verify_policy=1"],
+                             "-v", "role="+role],
                             input=b'SET SESSION AUTHORIZATION :"role";\n'+sql, capture_output=True, timeout=30)
     if result.returncode == 3:
         raise ValueError("Verificare il contratto della lettura")
@@ -95,19 +122,20 @@ def refresh(source, journal):
     try:
         snapshot = read(source)
         plan = json.loads(expiry.read(journal.parent/"servizi/live/authorization.json"))
-        require(contract.digest(plan) == source["plan"] and
+        check(contract.digest(plan) == source["plan"] and
                 access.installed_policy(plan) == source["expected"]["policy"], "Piano diverso")
         now = time.time()
         routes = json.loads(expiry.read(journal.parent/"rotte.json"))["routes"]
         value = observe(plan, snapshot, routes, now)
     except (OSError, subprocess.SubprocessError):
-        value = dict(state="WAIT")
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError, contract.Held):
-        value = dict(state="REVIEW")
+        value = dict(state="WAIT", reason="Lettura della politica temporaneamente indisponibile")
+    except Difference as error:
+        value = dict(state="REVIEW", reason=str(error))
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, contract.Held):
+        value = dict(state="REVIEW", reason="Politica, ruoli o profilo illeggibili o incoerenti")
     if "state" in value:
         save(status, value)
-        print("Permessi CSV in attesa di verifica" if value["state"] == "WAIT" else
-              "Permessi CSV modificati. Verificare revoche, ruoli e banca dati.")
+        print(value["reason"])
         return 75 if value["state"] == "WAIT" else 2
     save(status.with_name("verified.json"), value)
     save(status, value)
@@ -127,7 +155,7 @@ def unit(root, code, batch):
     require(inv["root"] == str(root) and inv["policy"] == access.installed_policy(plan)
             and inv["policy"]["target"] and re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root))
             and re.fullmatch(r"/[A-Za-z0-9_./-]+", str(code)), "Profilo installato diverso")
-    binding = dict(generation=inv["generation"], until=inv["policyUntil"], policy=inv["policy"])
+    binding = dict(generation=inv["generation"], policy=inv["policy"])
     source = dict(expected=binding, plan=contract.digest(plan), role=batch["receipts"]["onboarding"]["role"],
                   instance=dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
     foundation.put(journal/"policy-source.json", json.dumps(source, sort_keys=True).encode())

@@ -10,6 +10,7 @@ from tools.row_model_profiles import fields, load, require
 from . import access, evidence
 from .generate import _json, _write
 
+UNTIL_REVOKED = "UNTIL_REVOKED"
 ADMIN = "authorization.policy.admin"
 BOOT = "authorization.bootstrap"
 # Aggregate, workload and producer checks all use the same tenant decision.
@@ -244,25 +245,31 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def validity(plan):
-    """No entry or expanded member may outlive the reviewed installation window."""
+def role_grant_id(tenant, assignment, capability):
+    return "ouf-role:" + sha(tenant)[:16] + ":" + sha(assignment + "\n" + capability)
+
+
+def validity(plan, observed=()):
+    """Check all installation grants, including proposal inputs and expanded roles."""
     bundle = plan["bundle"]
     card, = plan["proposals"]
     items = bundle["grants"] + card["members"]
+    items.extend(observed)
     for entry in card["arguments"]["entries"]:
         if entry["operation"] == "REPLACE_ROLES":
             items.extend(entry["roleCatalogue"]["assignments"])
         else:
             items.append(entry["grant"])
-    period = bundle["publishedAt"], bundle["grants"][0]["validUntil"]
-    require(all((g["validFrom"], g["validUntil"]) == period for g in items), "Validità CSV discordante")
-    return period
+    start = bundle["publishedAt"]
+    require(start and all(g.get("validFrom") == start and g.get("validUntil") == UNTIL_REVOKED for g in items),
+            "Permesso diverso dalla concessione fino a revoca")
+    return start
 
 
 def compile_policy(site, plan):
     a, tenant, roles = site["access"], site["tenant"], plan["roles"]
-    require(a["eligibleFrom"] and a["policyUntil"], "Concedere i permessi sulla destinazione")
-    dates = dict(validFrom=a["eligibleFrom"], validUntil=a["policyUntil"])
+    require(a["eligibleFrom"], "Concedere i permessi sulla destinazione")
+    dates = dict(validFrom=a["eligibleFrom"], validUntil=UNTIL_REVOKED)
     bundle_id = "d213-" + digest([a["installationId"], tenant, plan["issuer"]])[:24]
 
     def grant(key, cap, client=None, **constraints):
@@ -322,7 +329,7 @@ def compile_policy(site, plan):
                                        permissions=[dict(capabilityId=c) for c in caps.split()]))
         catalogue["assignments"].append(dict(assignmentId=key, roleId=key, externalRoleRef=roles[key], **dates))
         for cap in caps.split():
-            gid = "ouf-role:" + sha(tenant)[:16] + ":" + sha(key + "\n" + cap)
+            gid = role_grant_id(tenant, key, cap)
             members.append(grant(gid, cap, externalRoleRef=roles[key]))
     step("Assegna i ruoli dell'ente per le pratiche CSV.", members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
 

@@ -97,7 +97,7 @@ def load_images(folder, site, data):
 
 def issue_site(site, path, now):
     """The kit is timeless. A resume must reproduce the exact installed bytes."""
-    require(site["access"]["eligibleFrom"] is None and site["access"]["policyUntil"] is None,
+    require(site["access"]["eligibleFrom"] is None and "policyUntil" not in site["access"],
             "La consegna contiene permessi già datati")
     if os.path.lexists(path):
         m.checked_file(path, mode=0o600)

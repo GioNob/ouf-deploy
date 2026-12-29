@@ -303,20 +303,20 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             control.observed(self.tmp, control.FRESH)
 
-    def test_old_kit_and_resume_keep_one_installation_window(self):
+    def test_old_kit_and_resume_keep_installation_date(self):
         data = self.data
         start = datetime.fromisoformat(data["created"]) + timedelta(days=120)
         raw = kit.render(self.p, self.folder, data)["ingressi/sito.json"]
         self.assertEqual(raw, kit.render(self.p, self.folder, dict(data, created=start.isoformat()))["ingressi/sito.json"])
         site = kit.m.parse(raw)
         self.assertIsNone(site["access"]["eligibleFrom"])
-        self.assertIsNone(site["access"]["policyUntil"])
+        self.assertNotIn("policyUntil", site["access"])
         target = self.tmp/"sito.json"
         destinazione.issue_site(site, target, start)
         installed = kit.read(target)
         a = installed["access"]
         self.assertEqual(datetime.fromisoformat(a["eligibleFrom"]), start)
-        self.assertEqual(datetime.fromisoformat(a["policyUntil"]), start+timedelta(days=90))
+        self.assertNotIn("policyUntil", a)
         with patch.object(kit.m, "checked_file"):
             destinazione.issue_site(site, target, start + timedelta(days=91))
             self.assertEqual(kit.read(target), installed)
