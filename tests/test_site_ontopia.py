@@ -121,7 +121,7 @@ class Delivery(unittest.TestCase):
         def run(cmd, cwd, **_):
             self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
             if cmd[0] == "/java":
-                self.assertIn("-Xmx512m", cmd)
+                self.assertEqual(cmd[1:1+len(ontopia.JVM)], list(ontopia.JVM))
                 self.assertIn("-Dd213.required=true", cmd)
                 self.assertEqual(load(cwd/"required.json"), self.policy["terms"])
             return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
