@@ -29,13 +29,19 @@ def github(resource):
     raise RuntimeError("GitHub non disponibile")
 
 
+def public(repo):
+    full = "GioNob/" + repo
+    info = github(full)
+    if info.get("full_name") == full and info.get("private") is False and info.get("visibility") == "public":
+        return info
+
+
 def capture(root, repo, commit):
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo) or not re.fullmatch("[0-9a-f]{40}", commit):
         return
     full = "GioNob/" + repo
-    info = github(full)
-    if (info.get("full_name") != full or info.get("private") is not False
-            or info.get("visibility") != "public"):
+    info = public(repo)
+    if not info:
         return
     remote = github(full + "/git/commits/" + commit)
     tree = remote.get("tree", {}).get("sha")

@@ -19,9 +19,11 @@ def validate(manifest):
     if hasattr(__loader__, "archive"):
         with zipfile.ZipFile(__loader__.archive) as app:
             lock = json.loads(app.read(collect.LOCK))
+            seaweed = json.loads(app.read(lock["seaweed"]))
     else:
         lock = json.loads((collect.ROOT / collect.LOCK).read_bytes())
-    store.require(manifest["plan"]["lock"] == lock, "Prova generale diversa")
+        seaweed = json.loads((collect.ROOT / lock["seaweed"]).read_bytes())
+    store.require(manifest["plan"]["lock"] == lock and manifest["plan"]["seaweed"] == seaweed, "Prova generale diversa")
 
 
 def main():
@@ -55,6 +57,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except store.Wait as error:
+        print("Attesa", error, file=sys.stderr)
+        sys.exit(75)
     except Exception as error:
         if isinstance(error, store.Invalid):
             reason = str(error)

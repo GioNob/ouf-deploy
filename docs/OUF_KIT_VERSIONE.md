@@ -57,12 +57,21 @@ deduplicazione opera sui file interi, senza riscrivere gli archivi qualificati.
 | `deploy-sources` | Codice Deploy selezionato e procedure A5, ripristinati in `deploy` |
 | `data/ontopia` | Snapshot controllato, licenza e sorgenti delle etichette quando presenti |
 
-`registra` interroga GitHub senza credenziali per visibilità pubblica e commit fissato.
-Se GitHub non risponde riprova dopo 2 e 8 secondi, poi si riprende nella stessa cartella.
-Da `proofs/<modulo>/git.json` si ricalcolano offline commit, alberi e blob regolari.
-Solo byte identici passano con questa prova, anche dentro archivi annidati.
-Restano controllati `installation`, dati del sito, file generati, contenuti LFS espansi
-e fine riga modificati. Link, sottomoduli e archivi generati da GitHub non fanno prova.
+`registra` interroga GitHub senza credenziali e verifica il commit del checkout.
+Alla ripresa ricontrolla la visibilità anche per i gruppi già raccolti. Se GitHub
+o un registro non risponde, il codice 75 indica attesa. Ripetere `registra` sullo
+stesso runner con la stessa directory di lavoro.
+
+Il filtro usa le prove Git in `proofs/<modulo>/git.json` e le impronte degli ZIP
+originali fissate dalla prova generale e dal lock SeaweedFS. Per immagini e
+dipendenze conserva in `proofs/<modulo>/registry.json` l'origine verificata senza
+credenziali e l'impronta del file. Il digest del registro, l'ID locale e la somma
+del TAR esportato identificano passaggi distinti. Go ricrea i sorgenti dei moduli
+dalla cache dei download. Una discordanza delle impronte ferma il kit.
+
+Solo i file pubblici verificati passano interi senza ispezione. Il filtro controlla
+i contenuti privati, i file generati, il bundle Gateway e i profili, anche negli
+archivi. `chiudi` e `verifica` ricontrollano le prove locali senza interrogare le origini.
 
 Le schede in `tools/release_kit/build.py` descrivono i comandi e le cache.
 Ogni registrazione parte da cache dedicate vuote. Per Semantic e Onboarding

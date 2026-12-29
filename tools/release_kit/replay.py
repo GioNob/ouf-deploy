@@ -7,8 +7,8 @@ import socket
 import tempfile
 import zipfile
 
-from . import build
-from .store import encode, location, read, require, restore
+from . import build, proof
+from .store import encode, identity, location, read, require, restore
 
 
 def specs(plan):
@@ -32,6 +32,13 @@ def complete(manifest):
                 deploy + "tools/site_profile/d213.py", deploy + lock["seaweed"],
                 "images/postgres.tar", "images/apisix.tar", "images/keycloak.tar"}
     require(required <= names, "Installazione incompleta")
+    delivery = {r["name"]: r for r in rows if r["module"] == "installation"}
+    for path, (repo, rev, pin) in proof.deliveries(plan):
+        require(path in delivery, "Pacchetto mancante " + path)
+        row = delivery[path]
+        identity((row["origin"], row["commit"], row["sha256"]) == (repo, rev, pin), row)
+        if pin != lock["sha256"]["evidence"]:
+            require(row.get("imageId"), "Immagine mancante " + path)
     for name in build.RECIPES:
         own = [r for r in rows if r["module"] == name]
         require(all(r["commit"] == lock["runs"][name][1] for r in own), "Commit incoerente " + name)
@@ -41,9 +48,6 @@ def complete(manifest):
         for _, kind, _ in build.RECIPES[name]:
             require(any(r["name"].startswith(f"dependencies/{name}/{kind}/") for r in own),
                     "Dipendenze mancanti " + name + "/" + kind)
-        key = "m8" if name == "gateway" else name
-        require(any(r.get("imageId") and r["sha256"] == lock["sha256"][key] for r in rows),
-                "Pacchetto mancante " + key)
         require(any(name in r.get("users", []) and "pinned" in r for r in rows), "Base mancante " + name)
 
 

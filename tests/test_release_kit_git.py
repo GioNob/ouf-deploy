@@ -3,22 +3,25 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
-from tools.release_kit import collect, gitproof, store
+from tools.release_kit import collect, gitproof, proof, replay, safety, store
 
 
 CONTENT = b"CI=fixture\n"
 
 
-def archive(data):
+def archive(data, name="renamed"):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:
-        out.writestr("renamed", data)
+        out.writestr(name, data)
     return buffer.getvalue()
 
 
@@ -129,10 +132,97 @@ class GitProof(unittest.TestCase):
         with self.assertRaisesRegex(store.Invalid, "Albero Git"):
             self.record()
 
+    def deliveries(self):
+        def tar(files):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode="w") as archive:
+                for name in files:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(CONTENT)
+                    archive.addfile(info, io.BytesIO(CONTENT))
+            return out.getvalue()
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        image = tar(["etc/openssl.cnf"])
+        sea = archive(tar(["usr/bin/weed"]), "runtime.docker.tar")
+        mcp = archive(tar([f"src/{i}.go" for i in range(5)]), "sources.tar")
+        evidence = archive(b"evidence")
+        self.plan = dict(deploy=self.rev, lock=dict(runs=dict(mcp=["demo", self.rev]),
+                         sha256=dict(mcp=sha(mcp), evidence=sha(evidence))),
+                         seaweed=dict(producerCommit=self.rev, producerArtifact=dict(digest="sha256:" + sha(sea))))
+        self.specs = replay.specs(self.plan)
+        self.containers = []
+
+        def capture(entry, folder):
+            f = folder / "data"
+            if entry.module == "images":
+                receipts = {}
+                for i in range(3):
+                    name = f"images/base-{i}.tar"
+                    self.containers.append(name)
+                    f.write_bytes(image)
+                    entry.add(f, name, origin="demo", pinned="demo@sha256:" + sha(b"manifest"), imageId="id")
+                    receipts[name] = proof.binding(entry.rows[-1], sha(image))
+                collect.evidence(entry, folder, "registry", store.encode(receipts))
+                return
+            collect.source_proof(entry, folder, self.repo)
+            if entry.module == "installation":
+                for name, (repo, rev, digest) in proof.deliveries(self.plan):
+                    self.containers.append(name)
+                    f.write_bytes({sha(data): data for data in (sea, mcp, evidence)}[digest])
+                    entry.add(f, name, origin=repo, commit=rev)
+            else:
+                f.write_bytes(b"ok")
+                entry.add(f, "verification/mcp/out")
+
+        deploy = dict(self.info, full_name="GioNob/ouf-deploy")
+        with patch.object(gitproof, "github", side_effect=[deploy, self.remote, self.info, self.remote]):
+            store.record(self.work, self.plan, self.specs, capture)
+
+    def test_nine_hits_skip_whole_public_containers_offline_and_reject_one_changed_byte(self):
+        dest = self.root / "kit"
+        with patch.object(safety, "findings", wraps=safety.findings) as inspect:
+            self.deliveries()
+            with patch.object(gitproof, "github", side_effect=AssertionError):
+                store.close(self.work, dest, self.specs, lambda m: None)
+                manifest = store.read(dest, lambda m: None)
+            self.assertTrue(set(self.containers).isdisjoint(c.args[1] for c in inspect.call_args_list))
+        # Positive control: the same inputs produce exactly nine findings without provenance.
+        containers = [r for r in manifest["files"] if r["name"] in self.containers]
+        with self.assertRaises(store.Invalid) as unproven:
+            store.audit(dest, containers, self.plan)
+        self.assertEqual(str(unproven.exception).count("regola=ambiente_ci"), 9)
+        row = next(r for r in containers if r["name"] == "installation/seaweed.zip")
+        data = bytearray((dest / store.location(row)).read_bytes())
+        data[10] ^= 1
+        row["sha256"] = hashlib.sha256(data).hexdigest()
+        (dest / store.location(row)).write_bytes(data)
+        with self.assertRaisesRegex(store.Invalid, "seaweed.zip regola=integrita"):
+            store.audit(dest, manifest["files"], self.plan)
+
+    def test_cli_wait_then_resume_with_repository_now_private(self):
+        self.deliveries()
+        (self.root / "ci.json").write_bytes(b"{}")
+        script = collect.ROOT / "scripts/ouf-kit.py"
+        with patch.object(collect, "plan", return_value=self.plan), patch.object(collect, "CI", self.root), \
+                patch.object(collect, "git", return_value=""), patch.object(sys, "path", list(sys.path)), \
+                patch.object(sys, "argv", [str(script), "registra", "--lavoro", str(self.work)]):
+            with patch.object(gitproof, "github", side_effect=RuntimeError), self.assertRaises(SystemExit) as wait:
+                runpy.run_path(str(script), run_name="__main__")
+            self.assertEqual(wait.exception.code, 75)
+            private = dict(self.info, private=True, visibility="private")
+            deploy = dict(self.info, full_name="GioNob/ouf-deploy")
+            with patch.object(gitproof, "github", side_effect=[deploy, private]), self.assertRaises(store.Invalid) as error:
+                collect.register(self.work, replay.specs)
+            self.assertIn("src/4.go", str(error.exception))
+            self.assertNotIn("weed", str(error.exception))
+
     def test_wait_and_resume(self):
         with patch.object(gitproof.http.client, "HTTPSConnection") as conn, patch.object(gitproof.time, "sleep") as wait:
             conn.return_value.request.side_effect = TimeoutError
-            with self.assertRaisesRegex(store.Invalid, "riprendere"):
+            with self.assertRaisesRegex(store.Wait, "riprendere"):
                 store.record(self.work, self.plan, self.specs, self.capture)
             self.assertEqual(wait.call_count, 2)
         self.assertFalse((self.work / "demo.pending.json").exists())

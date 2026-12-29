@@ -1,18 +1,19 @@
 """Connected side only. Reuse the rehearsal, D-213 and the image family of A5."""
-import email
+import base64
 from functools import cache
 import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
-import tarfile
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import build, gitproof, proof
-from .store import encode, files, require, sha, record, Invalid
+from . import build, gitproof, proof, safety
+from .store import encode, files, require, record, identity, Wait
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = Path("/lab/ci")
@@ -28,7 +29,7 @@ def git(root, *args):
 def bootstrap(dest):
     with zipfile.ZipFile(dest, "x") as app:
         modules = ("__init__", "build", "collect", "gitproof", "proof", "replay", "safety", "store")
-        for path in [ROOT / "scripts/ouf-kit.py", ROOT / LOCK,
+        for path in [ROOT / "scripts/ouf-kit.py", ROOT / LOCK, ROOT / json.loads((ROOT / LOCK).read_bytes())["seaweed"],
                      *(ROOT / "tools/release_kit" / (n + ".py") for n in modules)]:
             name = "__main__.py" if path.name == "ouf-kit.py" else path.relative_to(ROOT).as_posix()
             app.writestr(zipfile.ZipInfo(name), path.read_bytes())
@@ -36,8 +37,9 @@ def bootstrap(dest):
 
 
 def plan():
+    lock = json.loads((ROOT / LOCK).read_bytes())
     return dict(schema="ouf.release-kit.v1", deploy=git(ROOT, "rev-parse", "HEAD"),
-                lock=json.loads((ROOT / LOCK).read_bytes()), differences=[])
+                lock=lock, seaweed=json.loads((ROOT / lock["seaweed"]).read_bytes()), differences=[])
 
 
 def checkout(cfg, name, rev):
@@ -61,64 +63,51 @@ def evidence(entry, tmp, name, data):
         entry.add(path, key, "verifica")
 
 
+def github_wait(module):
+    return Wait(f"modulo={module} file=git.json regola=origine motivo=GitHub non disponibile, riprendere con registra")
+
+
 def source_proof(entry, tmp, root):
     try:
         doc = gitproof.capture(root, entry.origin, entry.commit)
     except RuntimeError as error:
-        raise Invalid("GitHub non disponibile, riprendere con registra nella stessa cartella") from error
+        raise github_wait(entry.module) from error
     if doc:
         require(gitproof.verify(doc, entry.origin, entry.commit), "Albero Git discordante")
         evidence(entry, tmp, "git", encode(doc))
 
 
-def registry_proof(entry, tmp, pin, saved):
-    """Fetch exact registry bytes. Never infer a manifest digest from docker-save."""
-    ref, _, digest = pin.partition("@")
-    key = proof.sha_id(digest)
-    if not key:
-        return False
-    for level in range(2):
-        try:
-            data = build.run("docker", "buildx", "imagetools", "inspect", "--raw",
-                             ref + "@sha256:" + key).stdout
-        except subprocess.CalledProcessError:
+def public_image(pin, tmp, name):
+    """No client credentials. Verify the raw registry digest, never a layer or a tag."""
+    require(re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", pin), "Immagine non fissata")
+    config = tmp / "anonymous"
+    config.mkdir(exist_ok=True)
+    try:
+        raw = build.run("docker", "buildx", "imagetools", "inspect", "--raw", pin,
+                        env={"DOCKER_CONFIG": str(config)}, stderr=subprocess.PIPE).stdout
+    except subprocess.CalledProcessError as error:
+        if re.search(rb"(?i)unauthorized|access denied|insufficient.scope|401 Unauthorized", error.stderr or b""):
             return False
-        if hashlib.sha256(data).hexdigest() != key:
-            data = data.removesuffix(b"\n")
-        if hashlib.sha256(data).hexdigest() != key:
-            return False
-        evidence(entry, tmp, key, data)
-        manifest = proof.json_object(data)
-        if "manifests" not in manifest:
-            break
-        key = proof.platform_manifest(manifest)
-        if not key or level:
-            return False
-    config = proof.sha_id(manifest.get("config", {}).get("digest"))
-    if not config:
-        return False
-    # Legacy save exports uncompressed layer.tar. Recover its diff IDs only
-    # from a config authenticated by the public registry manifest.
-    with tarfile.open(saved, "r|*") as archive:
-        for member in archive:
-            if member.isfile() and member.name in ("blobs/sha256/" + config, config + ".json"):
-                with archive.extractfile(member) as stream:
-                    data = stream.read()
-                if hashlib.sha256(data).hexdigest() == config:
-                    evidence(entry, tmp, config, data)
-                break
+        raise Wait(f"modulo=images file={name} regola=origine motivo=registro non disponibile, riprendere") from None
+    expected = pin.split("@sha256:")[1]
+    identity(any(hashlib.sha256(data).hexdigest() == expected for data in (raw, raw.removesuffix(b"\n"))),
+             dict(module="images", name=name))
     return True
 
 
-def archive(entry, tmp, role, image, origin, users, phase, **extra):
+def archive(entry, tmp, receipts, role, image, origin, users, phase, **extra):
     from capture.apply import produce
     path = tmp / (role + ".tar")
+    name = "images/" + path.name
+    public = public_image(extra["pinned"], tmp, name)
     with path.open("xb") as out:
         produce(ImageStream(), {}, {"localImages": [image]}, "images-1", out, None, None)
-    entry.add(path, "images/" + path.name, phase, imageId=image, origin=origin, users=sorted(users), **extra)
-    proven = registry_proof(entry, tmp, extra["pinned"], path)
+    entry.add(path, name, phase, imageId=image, origin=origin, users=sorted(users), **extra)
+    if public:
+        # Docker save is a local serialization of the ID resolved from this exact pin.
+        row = entry.rows[-1]
+        receipts[name] = proof.binding(row, row["sha256"])
     path.unlink()
-    return proven
 
 
 def images(entry, tmp, cfg, lock):
@@ -131,9 +120,14 @@ def images(entry, tmp, cfg, lock):
                      if module == "gateway" else ["Dockerfile"]):
             for ref in build.bases(src / path):
                 refs.setdefault(ref, set()).add(module)
-    pins = {}
+    receipts = {}
     for i, (ref, users) in enumerate(sorted(refs.items())):
-        build.docker("pull", "--platform=linux/amd64", ref)
+        try:
+            build.docker("pull", "--platform=linux/amd64", ref, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            if re.search(rb"(?i)timeout|unavailable|connection|lookup|429|5\d\d |unexpected EOF", error.stderr or b""):
+                raise Wait(f"modulo=images file=base-{i}.tar regola=origine motivo=registro non disponibile, riprendere") from None
+            raise
         fmt = "{{json .RepoDigests}}"
         repo = ref.split("@")[0].split(":")[0]
         if "@" in ref:
@@ -144,13 +138,12 @@ def images(entry, tmp, cfg, lock):
                 "docker.io/").removeprefix("library/") == repo}
             pinned = ref + "@" + digest
         ident = build.docker("image", "inspect", "-f", "{{.Id}}", pinned)
-        if archive(entry, tmp, "base-" + str(i), ident, ref, users, "costruzione", pinned=pinned,
-                   version=ref.split("@")[0].partition(":")[2] or None):
-            pins[ref] = pinned
-    evidence(entry, tmp, "bases", encode(pins))
+        archive(entry, tmp, receipts, "base-" + str(i), ident, ref, users, "costruzione", pinned=pinned,
+                version=ref.split("@")[0].partition(":")[2] or None)
     for name, ref in proof.public_images(lock).items():
         require(build.docker("image", "inspect", "-f", "{{.Id}}", ref) == cfg[name], "Immagine diversa " + name)
-        archive(entry, tmp, name, cfg[name], ref, ["d213"], "esercizio", pinned=ref)
+        archive(entry, tmp, receipts, name, cfg[name], ref, ["d213"], "esercizio", pinned=ref)
+    evidence(entry, tmp, "registry", encode(receipts))
 
 
 def installation(entry, tmp, cfg, lock):
@@ -161,22 +154,26 @@ def installation(entry, tmp, cfg, lock):
     stage = tmp / "d213"
     lab.collect(stage, CI, cfg)
     entry.tree(stage, "installation/d213", "installazione")
-    for module, (_, rev, *_) in lock["runs"].items():
-        row = cfg["gateway"] if module == "gateway" else cfg["modules"][module]
-        require(row["ci"]["sourceCommit"] == rev, "Commit D-213 " + module)
-        key = "m8" if module == "gateway" else module
-        pin = sha(CI / (key + ".zip"))
-        require(pin == lock["sha256"][key], "Pacchetto qualificato diverso " + key)
-        if key == "m8":
-            entry.add(CI / "m8.zip", "installation/m8.zip", "esercizio", imageId=cfg["m8"], commit=rev,
-                      origin=lock["runs"][module][0])
-        else:
-            package, = [r for r in entry.rows if r["name"].endswith("/" + pin + ".zip")]
-            package.update(imageId=row["ci"]["imageId"], origin=lock["runs"][module][0], commit=rev, users=[module])
+    inbox = {r["name"]: r for r in entry.rows}
     sea = lab.load(ROOT / lock["seaweed"])
-    require("sha256:" + sha(CI / "seaweed.zip") == sea["producerArtifact"]["digest"], "Archivio SeaweedFS")
-    entry.add(CI / "seaweed.zip", "installation/seaweed.zip", "esercizio", imageId=cfg["weed"],
-              origin=lock["seaweed"], version=sea["version"], commit=sea["producerCommit"])
+    for name, (repo, rev, pin) in proof.deliveries(dict(lock=lock, seaweed=sea)):
+        if name in ("installation/m8.zip", "installation/seaweed.zip"):
+            key = "m8" if name.endswith("/m8.zip") else "weed"
+            entry.add(CI / Path(name).name, name, "esercizio", imageId=cfg[key],
+                      version=sea["version"] if key == "weed" else None)
+            package = entry.rows[-1]
+        else:
+            package = inbox[name]
+        package.update(origin=repo, commit=rev)
+        identity(package["sha256"] == pin, package)
+    for module, (repo, rev, run, *_) in lock["runs"].items():
+        ci = (cfg["gateway"] if module == "gateway" else cfg["modules"][module])["ci"]
+        require((ci["repository"], ci["sourceCommit"], ci["runId"]) == ("GioNob/" + repo, rev, run),
+                "Provenienza D-213 " + module)
+        if module != "gateway":
+            package = inbox[f'installation/d213/new/inbox/{ci["zipSha256"]}.zip']
+            identity(package["sha256"] == lock["sha256"][module], package)
+            package.update(imageId=ci["imageId"], users=[module])
     repo, rev = lock["ontopia"]
     snapshot = Path(cfg["snapshot"])
     policy = lab.ontopia.inventory(snapshot)
@@ -194,39 +191,66 @@ def installation(entry, tmp, cfg, lock):
             entry.add(ROOT / name, "deploy-sources/" + name, "installazione")
 
 
-def npm_metadata(lock):
-    return {key: dict(version=p.get("version"), license=p.get("license"), origin=p["resolved"])
-            for key, _, _, p in proof.npm_sums(lock.read_bytes())}
-
-
 @cache
-def central_digest(rel):
-    """Hash a second, anonymous HTTPS response. No Maven settings, redirects or cache sidecars."""
-    if not proof.maven_artifact(rel):
-        return None
-    connection = http.client.HTTPSConnection("repo.maven.apache.org", timeout=20)
+def anonymous(url, *, metadata=False):
+    """Independent registry response, without user settings, cookies or credentials."""
+    target = urlsplit(url)
+    connection = http.client.HTTPSConnection(target.hostname, timeout=30)
     try:
-        connection.request("GET", "/maven2/" + rel)
+        connection.request("GET", target.path + ("?" + target.query if target.query else ""))
         with connection.getresponse() as response:
-            if response.status == 200 and response.length is not None:
-                result = hashlib.file_digest(response, "sha256").hexdigest()
-                if response.length == 0:
-                    return result
-    except (OSError, http.client.HTTPException):
-        pass  # An unavailable proof leaves this file subject to inspection.
+            if response.status in (401, 403, 404) and not response.getheader("Retry-After"):
+                return None
+            if response.status == 302 and target.hostname == "proxy.golang.org":
+                location = response.getheader("Location", "")
+                if location.startswith("https://storage.googleapis.com/"):
+                    return anonymous(location)
+            if response.status == 200:
+                if metadata:
+                    return json.loads(response.read())["urls"]
+                digest = hashlib.file_digest(response, "sha256").hexdigest()
+                if response.length == 0 or response.chunked:
+                    return digest
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        pass
     finally:
         connection.close()
+    raise TimeoutError
+
+
+def npm_metadata(lock):
+    packages = {}
+    for p in json.loads(lock.read_bytes())["packages"].values():
+        url = p.get("resolved", "")
+        algo, _, value = p.get("integrity", "").partition("-")
+        if algo in ("sha256", "sha384", "sha512") and re.fullmatch(r"https://registry\.npmjs\.org/[\w./@%+-]+", url):
+            key = base64.b64decode(value, validate=True).hex()
+            packages[f"_cacache/content-v2/{algo}/{key[:2]}/{key[2:4]}/{key[4:]}"] = dict(
+                version=p.get("version"), license=p.get("license"), origin=url)
+    return packages
+
+
+def registry_digest(kind, rel, row, lock):
+    if kind == "maven" and row.get("repository") == "central" and re.fullmatch(
+            r"(?:[\w][\w.+-]*/){3,}[\w][\w.+-]*\.(jar|pom)", rel):
+        row["origin"] = "https://repo.maven.apache.org/maven2/" + rel
+        if rel in lock.get("maven", {}):
+            identity(row["sha256"] == lock["maven"][rel], row)
+    elif kind == "go" and re.fullmatch(r"cache/download/(?:[!\w][!\w.+~-]*/)+@v/[!\w.+~-]+\.(zip|mod)", rel):
+        row["origin"] = "https://proxy.golang.org/" + rel.removeprefix("cache/download/")
+    elif kind == "wheels" and re.fullmatch(r"[\w.]+-[\w.+!]+-[\w.-]+\.whl", rel):
+        package, version, _ = rel.split("-", 2)
+        row.update(origin=f"https://pypi.org/pypi/{package}/{version}/json", version=version)
+        files = anonymous(row["origin"], metadata=True)
+        if files is not None:
+            return next((f["digests"]["sha256"] for f in files if f["filename"] == rel), None)
+        return None
+    elif kind != "npm" or not row["origin"].startswith("https://registry.npmjs.org/"):
+        return None
+    return anonymous(row["origin"])
 
 
 def dependency(path, kind):
-    if kind == "wheels" and path.suffix == ".whl":
-        try:
-            with zipfile.ZipFile(path) as wheel:
-                meta, = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
-                msg = email.message_from_bytes(wheel.read(meta))
-                return dict(version=msg.get("Version"), license=msg.get("License-Expression") or msg.get("License"))
-        except (ValueError, zipfile.BadZipFile):
-            return {}  # Inspection still runs even when package metadata is unavailable.
     if kind == "maven" and path.suffix in (".pom", ".jar"):
         pom = path.with_suffix(".pom")
         licenses = []
@@ -261,22 +285,27 @@ def module(entry, tmp, cfg, work, lock):
     if product.suffix == ".jar":
         version = ET.parse(product.parents[1] / "pom.xml").findtext("./{*}version")
     entry.add(product, "verification/" + name + "/" + product.name, "verifica", version=version)
-    central = {}
+    receipts = {}
     for _, kind, _ in build.steps(name, tmp / "src"):
         directory = tmp / "cache" / kind
         packages = npm_metadata(tmp / "src/tooling/package-lock.json") if kind == "npm" else {}
-        for p in files(directory):
+        # Go reconstructs the expanded module tree offline from its download cache.
+        for p in files(directory / "cache/download" if kind == "go" else directory):
             rel = p.relative_to(directory).as_posix()
             meta = packages.get(rel) or dependency(p, kind)
             meta.setdefault("origin", kind + ":" + rel)
             entry.add(p, f"dependencies/{name}/{kind}/{rel}", **meta)
-            if (kind == "maven" and meta.get("repository") == "central"
-                    and proof.maven_artifact(rel) and rel not in lock.get("maven", {})):
-                expected = central_digest(rel)
-                if expected:
-                    central[rel] = expected
-    if central:
-        evidence(entry, tmp, "central", encode(central))
+            row = entry.rows[-1]
+            try:
+                expected = registry_digest(kind, rel, row, lock)
+            except TimeoutError:
+                raise Wait(f"modulo={name} file={safety.label(row['name'])} regola=origine "
+                           "motivo=registro non disponibile, riprendere") from None
+            if expected:
+                identity(row["sha256"] == expected, row)
+                receipts[row["name"]] = proof.binding(row, expected)
+    if receipts:
+        evidence(entry, tmp, "registry", encode(receipts))
 
 
 def register(work, specs, repeat=None):
@@ -292,4 +321,13 @@ def register(work, specs, repeat=None):
         else:
             module(entry, tmp, cfg, work, selection["lock"])
 
-    record(work, selection, specs(selection), capture, repeat)
+    groups = specs(selection)
+    private = set()
+    for name, (_, repo) in groups.items():
+        if name != "images" and any((work / (name + suffix)).exists() for suffix in (".json", ".pending.json")):
+            try:
+                if not gitproof.public(repo):
+                    private.add(repo)
+            except RuntimeError as error:
+                raise github_wait(name) from error
+    record(work, selection, groups, capture, repeat, private=private)

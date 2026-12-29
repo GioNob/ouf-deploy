@@ -12,7 +12,6 @@ import tempfile
 import zipfile
 import zlib
 
-from .gitproof import blob_id
 
 SENSITIVE = re.compile(
     rb"(?P<chiave>-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+[A-Za-z0-9+/]{20})"
@@ -88,23 +87,6 @@ def scan(stream, name=""):
     return result
 
 
-def public_layer(stream, layers):
-    """Match the actual bytes, including older docker-save uncompressed tars."""
-    raw, expanded = layers
-    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    stream.seek(0)
-    if digest in raw or digest in expanded:
-        return True
-    if expanded and stream.read(2) == b"\x1f\x8b":
-        stream.seek(0)
-        with gzip.GzipFile(fileobj=stream, mode="rb") as data:
-            digest = hashlib.file_digest(data, "sha256").hexdigest()
-        stream.seek(0)
-        return digest in expanded
-    stream.seek(0)
-    return False
-
-
 def local_extra(stream, info):
     # ZipInfo.extra is from the central directory. The local header can differ.
     stream.seek(info.header_offset)
@@ -132,37 +114,26 @@ def extra_rules(data):
     return result
 
 
-def inspect_member(child, name, size, layers, trail, members, git_blobs=None, *, layer=False, blob=False):
-    # The length only avoids unnecessary copies. A name, CRC or advertised
-    # digest never proves a payload. Buffer one member, spilling to disk.
-    candidates = members.get(size) if members else None
-    git_candidates = git_blobs.get(size) if git_blobs else None
+def inspect_member(child, name, size, trail, known, *, blob=False):
+    # A generated archive can embed a whole public dependency unchanged.
+    candidates = known.get(size) if known else None
     with io.BufferedReader(child) as reader:
         zipped = reader.peek(4)[:4] in (b"PK\x03\x04", b"PK\x05\x06")
-        if not (candidates or git_candidates or layer or zipped or name.lower().endswith(ZIP)):
-            yield from inspect(reader, name, layers, trail, members=members, git_blobs=git_blobs)
+        if not (candidates or blob or zipped or name.lower().endswith(ZIP)):
+            yield from inspect(reader, name, trail, known)
             return
         with tempfile.SpooledTemporaryFile(max_size=4 << 20) as tmp:
             shutil.copyfileobj(reader, tmp)
-            actual = tmp.tell()
             tmp.seek(0)
-            if git_candidates and actual == size:
-                if blob_id(tmp, actual) in git_candidates:
-                    return
-                tmp.seek(0)
-            if candidates:
-                if hashlib.file_digest(tmp, "sha256").hexdigest() in candidates:
-                    return
-                tmp.seek(0)
-            if layer and public_layer(tmp, layers):
+            if candidates and hashlib.file_digest(tmp, "sha256").hexdigest() in candidates:
                 return
+            tmp.seek(0)
             nested = "layer.tar" if blob and tarfile.is_tarfile(tmp) else name
             tmp.seek(0)
-            yield from inspect(tmp, nested, layers, trail, members=members, zipped=zipped, git_blobs=git_blobs)
+            yield from inspect(tmp, nested, trail, known, zipped=zipped)
 
 
-def inspect(stream, name, layers=((), ()), trail=(), *, proven_members=False, members=None, zipped=False,
-            git_blobs=None):
+def inspect(stream, name, trail=(), known=None, *, zipped=False):
     base = PurePosixPath(name).name.lower()
     if base in DENY or base.endswith((".p12", ".pfx", ".key", ".env")):
         yield trail, "nome-riservato"
@@ -173,7 +144,6 @@ def inspect(stream, name, layers=((), ()), trail=(), *, proven_members=False, me
             stream.seek(0)
         if zipped or base.endswith(ZIP):
             with zipfile.ZipFile(stream) as archive:
-                # Go h1 authenticates the entry names and payloads, not ZIP comments.
                 for rule in sorted(rules(archive.comment)):
                     yield trail + ("ZIP",), rule
                 for info in archive.infolist():
@@ -185,10 +155,10 @@ def inspect(stream, name, layers=((), ()), trail=(), *, proven_members=False, me
                             yield sub, rule
                         if stat.S_ISLNK(info.external_attr >> 16):
                             yield sub, "link"
-                        elif not proven_members and (not info.is_dir() or info.file_size):
+                        elif not info.is_dir() or info.file_size:
                             with archive.open(info) as child:
                                 yield from inspect_member(child, info.filename, info.file_size,
-                                                          layers, sub, members, git_blobs)
+                                                          sub, known)
                     except ARCHIVE_ERRORS:
                         # The next ZIP member is independently addressable.
                         yield sub, "archivio-illeggibile"
@@ -199,10 +169,8 @@ def inspect(stream, name, layers=((), ()), trail=(), *, proven_members=False, me
                         continue
                     sub = trail + (member.name,)
                     blob = member.name.startswith("blobs/sha256/")
-                    layer = blob or member.name.endswith("/layer.tar") or member.name == "layer.tar"
                     with archive.extractfile(member) as child:
-                        yield from inspect_member(child, member.name, member.size, layers, sub,
-                                                  members, git_blobs, layer=layer, blob=blob)
+                        yield from inspect_member(child, member.name, member.size, sub, known, blob=blob)
         else:
             for rule in sorted(scan(stream, name)):
                 yield trail, rule
@@ -210,9 +178,9 @@ def inspect(stream, name, layers=((), ()), trail=(), *, proven_members=False, me
         yield trail, "archivio-illeggibile"
 
 
-def findings(path, name, layers=((), ()), *, proven_members=False, members=None, git_blobs=None):
+def findings(path, name, known=None):
     with path.open("rb") as stream:
-        yield from inspect(stream, name, layers, proven_members=proven_members, members=members, git_blobs=git_blobs)
+        yield from inspect(stream, name, known=known)
 
 
 def check_file(path, name):
