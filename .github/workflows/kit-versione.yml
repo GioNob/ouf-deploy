@@ -4,7 +4,8 @@ on:
   # A change to the kit itself must prove a real offline rebuild.
   push:
     branches-ignore: [main]
-    paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml']
+    paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml',
+            'tests/integration/prova_ci.py', 'scripts/a5/artifacts.py', 'tools/module_release/provenance.py']
 permissions: {}
 jobs:
   registra:
