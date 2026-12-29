@@ -77,7 +77,8 @@ class Expiry(unittest.TestCase):
         ends = ["2026-01-08T00:00:00Z", "2026-02-01T00:00:00Z"]
         cfg = dict(root="/site", storageRoot="/storage", storageTls="config/tls",
                    caSha256="a", postgresSha256="b", generation="new", policyUntil=ends[0])
-        profile = dict(inventory=cfg, certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
+        profile = dict(inventory=cfg, rows={k: {} for k in expiry.R3_ROLES},
+                       certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
                        for k in "mcp iam postgres public gateway authorization m8 udp ingestion semantic onboarding".split()})
         def dates(path, *args, **kwargs):
             if path.name == "chain":
@@ -85,7 +86,8 @@ class Expiry(unittest.TestCase):
             return iter([expiry.instant(ends[int(path.name == "ca.pem")])])
         storage = dict(status="OK", served=dict(leafNotAfter=ends[0], caNotAfter=ends[1]))
         r3 = dict(status="OK", leafDates=ends, lastRenewal="RITORNO", renewalAt="2025-12-31T00:00:00Z")
-        with patch.object(expiry, "dates", side_effect=dates), patch.object(
+        with patch("tools.cert_autorenew.identity.future", return_value=False), \
+                patch.object(expiry, "dates", side_effect=dates), patch.object(
                 expiry, "fresh", side_effect=[storage, r3]), patch.object(expiry, "policy", return_value=now):
             rows = expiry.observe(profile, now, {})
         self.assertEqual(len(rows), len(expiry.IMPACT)+2)
@@ -100,7 +102,8 @@ class Expiry(unittest.TestCase):
     def test_read_failure_and_recovery(self):
         cfg = dict(root="/site", storageRoot="/storage", storageTls="config/tls",
                    caSha256="a", postgresSha256="b", generation="new", policyUntil="2027-01-01T00:00:00Z")
-        profile = dict(inventory=cfg, certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
+        profile = dict(inventory=cfg, rows={k: {} for k in expiry.R3_ROLES},
+                       certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
                        for k in "mcp iam postgres public gateway authorization m8 udp ingestion semantic onboarding".split()})
         with patch.object(expiry, "read", side_effect=OSError("private")):
             items = expiry.observe(profile, 0, {})

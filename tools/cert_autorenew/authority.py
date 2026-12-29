@@ -233,17 +233,25 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
             return
         if phase != CREATE and digest(expiry.read(new)) != tx["new"]:
             raise ValueError("Successore inatteso")
-        if ("new" in tx and phase not in (FINISH, DISCARD, *model.TERMINAL)
-                and (tx["end"] <= now or future(new, time.time()))):
-            # An expired, unfinished successor cannot sign. Keep all public
-            # anchors through the next barrier, retire only its unusable key.
+        # A leaf must end strictly before its issuer. Include staged lifetimes
+        # even if settings have changed since the interrupted issuance.
+        if "new" in tx and phase not in (model.REPLACE, FINISH, DISCARD, *model.TERMINAL):
+            days = max(max(config[k]["days"], tx["completed"].get(k, {}).get("days", 0))
+                       for k in leaves)
+            if tx["end"] <= now + days*DAY or future(new, now):
+                # Commit before retiring the key. A clock correction after
+                # a lost reply must still resume the replacement.
+                flow.move(tx, model.REPLACE)
+                checkpoint()
+                phase = model.REPLACE
+        if phase == model.REPLACE:
             adapters.atomic(folder/(tx["new"]+".pem"), expiry.read(new))
             custody(folder, tx, "revert")
             tx.setdefault("expired", []).append(tx.pop("new"))
             tx.setdefault("priorPins", []).append(tx.pop("dual"))
             tx.update(attempt=os.urandom(32).hex(), forwardOnly=True, sealed=False)
             tx.pop("until", None)
-            flow.move(tx, model.maintenance(phase, signer_expired=True, previous_expired=True))
+            flow.move(tx, CREATE)
             checkpoint()
             phase = CREATE
         if phase == HOLD and any(items.get(k, {}).get("phase") not in (None, m.OK, m.DONE) for k in leaves):

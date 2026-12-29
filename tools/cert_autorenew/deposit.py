@@ -19,9 +19,15 @@ from common import need, file, private_dir, sync_dir
 from main import atomic_json, read_json, utc_now, metadata, WINDOW_NAME
 
 
-def observed():
+def validity():
     leaf, ca = (file(site.TARGETS[name][0]).read_bytes() for name in ("server.pem", "ca.pem"))
-    return certs.fingerprint(leaf), certs.dates(leaf)[1], certs.dates(ca)[1]
+    leaf_start, leaf_end = certs.dates(leaf)
+    ca_start, ca_end = certs.dates(ca)
+    return (certs.fingerprint(leaf), leaf_end, ca_end), leaf_start, ca_start
+
+
+def observed():
+    return validity()[0]
 
 
 def prepare(window, authority, signing=None, days=None):
@@ -55,10 +61,12 @@ def cycle(ctx, result, profile_hash, pending, timing):
         atomic_json(pending, tx, 0o600)
 
     if tx is None:
-        before = observed()
+        before, leaf_start, ca_start = validity()
         result["observedBefore"] = metadata(*before)
-        authority = timing["renewCA"] or before[2].timestamp()-epoch <= site.CA_THRESHOLD*86400
-        if not authority and not timing["force"] and before[1].timestamp()-epoch > site.LEAF_THRESHOLD*86400:
+        authority = (timing["renewCA"] or ca_start > now
+                     or before[2].timestamp()-epoch <= site.CA_THRESHOLD*86400)
+        if (not authority and not timing["force"] and leaf_start <= now
+                and before[1].timestamp()-epoch > site.LEAF_THRESHOLD*86400):
             result.update(status="OK", reason=None, served=result["observedBefore"])
             return
         window = Path(tempfile.mkdtemp(prefix="rotation-", dir=site.WORK))

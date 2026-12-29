@@ -195,9 +195,13 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         phase = ca.get("phase", OK)
         if returning and role == request and state.get("rollover"):
             raise ValueError("Ritorno gestito dal passaggio CA")
-        previous = (row["adapter"] == "internal" and not ca.get("forwardOnly")
+        # forwardOnly bars rollback. Before the first switch the old
+        # issuer is still trusted for ordinary renewals during dual staging.
+        previous = (row["adapter"] == "internal"
                     and model.ordinary_days(phase, now, ca.get("oldEnd", 0), cfg["days"],
                                             switched=ca.get("switched"), sealed=ca.get("sealed")))
+        if previous and authority.future(directory/"previous.pem", now):
+            previous = 0
         if row["adapter"] == "internal" and phase not in (OK, DONE, authority.HOLD) and not previous:
             continue
         if request and request != role:
@@ -368,7 +372,7 @@ def main(argv=None):
             raise ValueError("Prima emissione gestita dal custode")
     if args.action == "stato":
         print(expiry.read(root/"scadenze.json").decode())
-        return expiry.summary(root/"scadenze.json", time.time())
+        return expiry.summary(root/"scadenze.json", time.time(), table["rows"])
     import fcntl
     root.mkdir(mode=0o700, exist_ok=True)
     if root.resolve() != root or root.stat().st_uid or root.stat().st_mode & 0o077:

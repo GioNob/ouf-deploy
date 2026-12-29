@@ -3,6 +3,7 @@ A recipient can wait indefinitely. Waiting never holds the execution lock betwee
 """
 from typing import NamedTuple
 
+REPLACE = "replace-successor"
 CREATE, PRODUCE, TRUST, DUAL = "create", "produce", "trust", "verify-dual"
 DELIVER, ACK, HOLD, PROVE = "switch", "verify", "overlap", "prove"
 REMOVE, SINGLE, FINISH, DONE = "publish-single", "verify-single", "destroy", "finished"
