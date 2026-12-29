@@ -318,9 +318,11 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
         deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
-        nginx_config=dict(worker_processes=1, envs=list(keys),
+        nginx_config=dict(worker_processes=1,
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    if keys:  # APISIX refuses to start with an empty list.
+        config["nginx_config"]["envs"] = list(keys)
     if private:
         # Legacy module clients send a bearer token without a TLS identity. Keep their former
         # second hop on the private Gateway, reachable only from the fixed module addresses.
@@ -347,7 +349,7 @@ server {{
         proxy_ssl_server_name on;
         proxy_ssl_certificate /lab/gateway.pem;
         proxy_ssl_certificate_key /lab/gateway.key;
-        proxy_pass https://localhost:{a["privatePort"]};
+        proxy_pass https://127.0.0.1:{a["privatePort"]};
     }}
 }}"""
     if ingress:
