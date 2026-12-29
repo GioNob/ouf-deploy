@@ -53,7 +53,12 @@ def probe(generation, role):
 
 
 def separate(root, previous, *, resume=False):
-    check(previous and root.is_absolute() and ".." not in root.parts, "PREVIOUS_INVENTORY_REQUIRED")
+    check(previous, "PREVIOUS_INVENTORY_REQUIRED")
+    check_paths(root, previous, resume=resume)
+
+
+def check_paths(root, previous, *, resume):
+    check(root.is_absolute() and ".." not in root.parts, "SYMLINK_OR_INVALID_PATH")
     for path in (root, *previous):
         check(path.is_absolute() and ".." not in path.parts and path.resolve() == path
               and not any(p.is_symlink() for p in (path, *path.parents)), "SYMLINK_OR_INVALID_PATH")
@@ -164,29 +169,49 @@ def renewal(cfg, root):
     return data
 
 
+def predecessor(cfg):
+    value = cfg.get("previous")
+    check(isinstance(value, dict), "PREVIOUS_INVENTORY_REQUIRED")
+    if value.keys() == {"absent"} and value["absent"] is True:
+        return None
+    fields = {"paths", "identities", "names", "hosts", "ips", "buckets"}
+    check(value.keys() == fields | {"generation"} and component(value["generation"])
+          and all(isinstance(value[k], list) and value[k]
+                  and all(isinstance(v, str) and v for v in value[k]) for k in fields),
+          "PREVIOUS_INVENTORY_REQUIRED")
+    return value
+
+
+def verify_empty(root):
+    # Dedicated engine, before the first database, IAM or module. Include stopped containers.
+    check(not os.path.lexists(root) and not docker("ps", "-aq", "--no-trunc")
+          and not docker("volume", "ls", "-q"), "HOST_NOT_EMPTY")
+    check(not any(p.is_dir() and (p / "owner.json").exists() for p in root.parent.iterdir()),
+          "HOST_NOT_EMPTY")
+
+
 def validate(cfg, path=None):
     path = path or site.path
     root = path(cfg["root"])
     check(re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root)) and not str(root).startswith("//"), "UNSAFE_ROOT")
     component(cfg["generation"])
     ids = {component(cfg["identities"][r]) for r in (*ROLES, "bootstrap")}
-    check(len(ids) == 3 and cfg["previous"]["identities"]
-          and ids.isdisjoint(cfg["previous"]["identities"]), "SHARED_IDENTITY")
+    old = predecessor(cfg)
+    check(len(ids) == 3 and (old is None or ids.isdisjoint(old["identities"])), "SHARED_IDENTITY")
     check(component(cfg["writeProbe"]) != component(cfg["deniedProbe"]), "PROBE_COLLISION")
     data = renewal(cfg, root)
     bindings(cfg, root, path)
-    old = cfg["previous"]
     names = [data["server"]["name"], *(data["clients"][r]["name"] for r in ROLES)]
     buckets = [data["clients"][r]["bucket"] for r in ROLES]
-    check(old["names"] and old["buckets"] and old["paths"] and old["hosts"] and old["ips"],
-          "PREVIOUS_INVENTORY_REQUIRED")
-    check(len(set(buckets)) == 2 and not set(buckets).intersection(old["buckets"])
+    check(len(set(buckets)) == 2 and (old is None or set(buckets).isdisjoint(old["buckets"]))
           and all(re.fullmatch("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", b) for b in buckets),
           "SHARED_OR_INVALID_BUCKET")
-    check(not {n.lower() for n in names + [data["host"]]}.intersection(
-              n.lower() for n in old["names"] + old["hosts"])
-          and str(ipaddress.IPv4Address(cfg["ip"])) not in old["ips"]
-          and cfg["generation"] != old["generation"], "SHARED_GENERATION_IDENTITY")
+    ip = str(ipaddress.IPv4Address(cfg["ip"]))
+    if old is not None:
+        check(not {n.lower() for n in names + [data["host"]]}.intersection(
+                  n.lower() for n in old["names"] + old["hosts"])
+              and ip not in old["ips"] and cfg["generation"] != old["generation"],
+              "SHARED_GENERATION_IDENTITY")
     for key in ("bindIp", "advertiseIp"):
         ipaddress.IPv4Address(cfg[key])
     for key in ("memoryBytes", "pids", "tmpBytes", "volumeMB", "maxVolumes", "cpus", "timeout"):
@@ -479,19 +504,25 @@ def apply(cfg):
     fd = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        previous = [Path(p) for p in cfg["previous"]["paths"]]
-        separate(root, previous, resume=True)
+        old = predecessor(cfg)
+        previous = [Path(p) for p in old["paths"]] if old else []
+        check_paths(root, previous, resume=True)
         inventory(root, previous)
         if root.exists():
             common.private_dir(root)
         resume = (root / "owner.json").is_file()
         if not resume:
-            separate(root, previous)
+            if old is None:
+                verify_empty(root)
+            else:
+                separate(root, previous)
             inventory(root, peers(cfg))
             with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
                 stage = Path(tmp) / "generation"
                 stage.mkdir(mode=0o700)
                 provision(cfg, stage, root)
+                if old is None:
+                    verify_empty(root)
                 stage.rename(root)
                 common.sync_dir(root.parent)
         import main as job

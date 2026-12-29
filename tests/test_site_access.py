@@ -346,11 +346,18 @@ class Access(unittest.TestCase):
     def test_from_empty_without_gateway_history(self):
         self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
         del self.a["previousGateway"]
+        self.a["storage"]["previous"] = {"absent": True}
         batch = self.build()
+        self.assertEqual(load(self.stage/"storage.json")["previous"], {"absent": True})
         self.assertEqual(load(self.stage/"gateway-return.json"), {"resources":[]})
         self.assertTrue(all(row["restore"] is None for row in load(self.stage/"gateway-inverse.json")))
         self.assertNotIn("semanticR3", batch)
         self.assertIn("install", batch["modules"]["semantic"])
+
+    def test_storage_absence_incompatible_with_predecessors(self):
+        self.a["storage"]["previous"] = {"absent": True}
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            self.build()
 
     def test_batch(self):
         batch = self.build()

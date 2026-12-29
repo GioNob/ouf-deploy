@@ -26,6 +26,7 @@ from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia, renew
 from tools.site_profile.recovery import DEFAULTS, check_memory, limits
 from tools.analysis_mandate_deploy import fresh
+from scripts.a5 import machine
 import seaweed_generation as sea
 import site_access
 import prova_postgres
@@ -286,33 +287,18 @@ def certificates(root, site, pg_uid):
     base = root/"new"
     pki = root/"pki"
     certificate_inputs(site, pg_uid)
+    cfg = dict(paths=dict(root=str(base)), generation=root.name)
     if not pki.exists():
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            work = Path(tmp)/"pki"
-            work.mkdir(mode=0o700)
-            ca = work/"ca.pem"
-            run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
-                "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
-                "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash",
-                "-keyout", work/"ca.key", "-out", ca)
-            run("keytool", "-importcert", "-noprompt", "-alias", "lab", "-file", ca, "-storepass", "changeit",
-                "-storetype", "PKCS12", "-keystore", work/"truststore")
-            work.rename(pki)
+        machine.publish_directory(pki, lambda d: machine.build_authority(cfg, d))
+    machine.verify_authority(cfg, pki)
     for name in ("ca.pem", "truststore"):
         data = (pki/name).read_bytes()
         put(base/name, data, mode=0o444)
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
-    key(base/"fingerprint", binary=True)
     (base/"clients").mkdir(exist_ok=True)
-    for role in site["access"]["clients"]:
-        key(base/"clients"/role)
-        (base/"clients"/role).chmod(0o400)
-    for dest, role, owner in (("mcp-client","mcp","mcp"), ("onboarding-private-value","ths","onboarding")):
-        put(base/dest, (base/"clients"/role).read_bytes(), MODULES[owner][0])
-    key(base/"mcp-fingerprint", MODULES["mcp"][0])
-    if not (base/"udp-private-value").exists():
-        put(base/"udp-private-value", base64.b64encode(secrets.token_bytes(32)), MODULES["udp"][0])
+    for name, (raw, gid) in machine.materials(site["access"]["iamKind"], existing=base).items():
+        put(base/name, raw, gid, 0o440 if gid else 0o400)
 
 
 def network(name, subnet, label):
@@ -341,7 +327,7 @@ def schema_proof(root, cfg):
     save(inbox/"proof-input.json", dict(modules=dict(mcp=row)))
     path = root/"schema.json"
     if not path.exists():
-        env = dict(os.environ, OUF_D213_SITE=str(inbox/"proof-input.json"),
+        env = dict(os.environ, OUF_D213_EMPTY="1", OUF_D213_SITE=str(inbox/"proof-input.json"),
                    OUF_SQL_HISTORY=str(root),
                    OUF_SQL_DIRECTORIES=json.dumps(sql_directories(cfg)), POSTGIS_IMAGE=cfg["postgres"])
         out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
@@ -353,8 +339,8 @@ def schema_proof(root, cfg):
 
 
 def prepare(root, cfg, label):
-    base, old = root/"new", root/"old"
-    old.mkdir(exist_ok=True)
+    base = root/"new"
+    sea.g.verify_empty(base / root.name)
     (base/"journal").mkdir(exist_ok=True)
     prefix = root.name
     subnet = ipaddress.IPv4Network(cfg.get("subnet", "172.29.232.0/24"))
@@ -369,51 +355,18 @@ def prepare(root, cfg, label):
                 docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
-    prior = prefix+"-old"
-    oldnet, = (n for n in subnet.supernet().subnets() if n != subnet)
-    network(prior, str(oldnet), label)
-    volume = prior+"-data"
-    if not docker("volume","ls","-q","--filter","name=^"+volume+"$"):
-        docker("volume", "create", "--label", label, volume)
-    require(docker("volume", "inspect", "-f", '{{index .Labels "ouf.lab"}}', volume) == label.split("=")[1],
-            "Volume estraneo")
-    cid = container(label, prior+"-pg", ["--network", prior, "--memory", "512m", "--user", "postgres",
-        "--mount", "type=volume,src="+volume+",dst=/var/lib/postgresql/data",
-        "--entrypoint", "sh", pg, "-ec", 'd=/var/lib/postgresql/data/origin; '
-        'if [ ! -f "$d/PG_VERSION" ]; then initdb -D "$d" --auth-local=peer --auth-host=reject; fi; '
-        'exec postgres -D "$d" -c listen_addresses='])
-    if docker("inspect", "-f", "{{.Image}}", cid) != pg:
-        raise ValueError("Origine diversa")
-    docker("exec", cid, "pg_isready", "-U", "postgres")
-    # Seed only our disposable fixture, before freezing its identity.
-    for role in MODULES:
-        run(*instance.local(dict(dockerSocket=SOCKET),cid), "-d", "postgres", data=(
-            f"SELECT 'CREATE DATABASE old_{role} TEMPLATE template0' WHERE NOT EXISTS "
-            f"(SELECT FROM pg_database WHERE datname='old_{role}') \\gexec\n").encode())
-    origin = dict(sourceCid=cid, sourceSystem=instance.system_id(dict(dockerSocket=SOCKET), cid),
-                  image=pg, volume=volume, networkId=net, paths=[str(old)], modules={})
+    origin = dict(image=pg, networkId=net)
     site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
                 observer="lab_reader", attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
                 domain="api."+prefix+".test", realm="lab", tenant="lab", audience="ouf-api", gatewayPort=443,
                 iamHost="iam."+prefix+".test", iamPort=8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=prefix, subnet=str(subnet), volume=prefix+"-data",
                               memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
-    before = sea.fixture(old, "previous", ip(60), weed, {}, {})
-    storage = sea.fixture(base, prefix, ip(61), weed, {}, sea.inventory(before))
-    storage["previous"]["paths"] = [str(old)]
+    storage = sea.fixture(base, prefix, ip(61), weed, {}, {"absent": True})
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
     renewal = storage["renewal"]
     renewal.update(network=prefix, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
     for i, (name, row) in enumerate(cfg["modules"].items(), 1):
-        previous = prior+"-"+name
-        oldip = str(oldnet[10+i])
-        # Inert reservations, no application entrypoint, no connection to the previous PG.
-        identity = container(label, previous, ["--network", prior,
-                             "--ip", oldip, "--memory", "128m",
-                             "--entrypoint", "/bin/false", pg], start=False)
-        oldrow = dict(container=previous, ip=oldip, database="old_"+name, imageId=pg,
-                      configSha256=contract.digest([identity, prior]), historySha256=contract.digest([]))
-        origin["modules"][name] = oldrow
         m = site["modules"][name] = dict(row, database="new_"+name, role="app_"+name,
                 container=prefix+"-"+name, ip=ip(20+i), port=8080, tmpMiB=64)
         if name == "mcp":
@@ -452,19 +405,16 @@ def prepare(root, cfg, label):
                                 amministratore="admin-lab", lettore="lettore", scadenza="scadenza"))
     urls = access.origins(site)
     a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
-    certificates(root, site, int(docker("exec", cid, "id", "-u", "postgres")))
-    previous = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
+    pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
+                    "--entrypoint", "id", pg, "-u", "postgres")
+    certificates(root, site, int(pg_uid))
+    computed = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
     with zipfile.ZipFile(base/"inbox"/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
         placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
     values = gateway_defaults(placeholders) | a["gateway"]["values"]
-    missing = placeholders - previous.keys() - values.keys()
+    missing = placeholders - computed.keys() - values.keys()
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)
-    for service, role in access.SERVICES.items():
-        if role in MODULES:
-            previous["services.bindings."+service] = origin["modules"][role]["container"]
-    previous.pop("gateway.publicMcpChallenge")
-    a["previousGateway"] = dict(ci=cfg["gateway"]["ci"], values=values | previous)
     mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
     for path in [mirror, *mirror.rglob("*")]:
         os.chown(path, 0, MODULES["semantic"][0])
@@ -560,7 +510,7 @@ runpy.run_path(str(program), run_name="__main__")
     for name in units:
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
-        data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
+        data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/issuer.key"))
         data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
                             b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
         data = data.replace(f"-/etc/ouf/{root.name} ".encode(), b"-"+os.fsencode(root/"pki")+b" ")
@@ -763,6 +713,8 @@ def measure(table, role, entry):
 
 def databases(root, cfg):
     draft = root/"draft"
+    # First writer on the dedicated engine. Re-entry checks the same storage owner.
+    expect(sea.g.run(load(draft/"storage.json")), "READY")
     install_code(code_root(root))
     install_tls(root, draft)
     directory = root/"new/postgres-tls"
@@ -862,20 +814,17 @@ def provision(root, site, cfg, out):
             name = role+".properties"
             put(base/name, (out/name).read_bytes(), uid)
         if role in ("onboarding","udp","ingestion"):
-            key(dest/"owner", uid)
+            put(dest/"owner", (base/(role+"-owner")).read_bytes(), uid)
         if role == "onboarding":
             put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
             put(dest/"issuer.pem", (root/"issuer.pem").read_bytes(), uid)
             put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
-            key(dest/"cursors", uid)
+            put(dest/"cursors", (base/"cursors").read_bytes(), uid)
         if role == "semantic":
             for name in ("semanticReadKey","semanticDiscoveryKey"):
                 put(dest/name, (folder/name).read_bytes(), uid)
             for name in ("catalogo.json","rilascio.json"):
                 put(base/name, (out/name).read_bytes(), uid)
-            key(base/"csv-semantic", uid, binary=True)
-            key(base/"semantic-proposal", uid)
-            put(base/"client-semantic", (base/"clients/semantic").read_bytes(), uid)
     (base/"sql").mkdir(exist_ok=True)
     for file in (out/"sql").glob("*.sql"):
         put(base/"sql"/file.name, file.read_bytes())
@@ -1196,18 +1145,16 @@ def readiness(root, out):
 
 def separation(root, site, label):
     origin = site["origin"]
-    require(instance.system_id(site, origin["sourceCid"]) == origin["sourceSystem"], "Origine cambiata")
-    names = {m["container"] for m in origin["modules"].values()}
-    for name in names:
-        require(docker("inspect","-f",'{{.State.Running}} {{index .Config.Labels "ouf.lab"}}',name)
-                == "false "+label.split("=")[1], "Predecessore attivo o estraneo")
+    require(origin.keys() == {"image", "networkId"} and
+            sea.g.predecessor(site["access"]["storage"]) is None, "Origine non vuota")
     net, = json.loads(docker("network","inspect",root.name))
     require(net["Id"] == origin["networkId"] and net["Internal"], "Rete cambiata")
     for cid in net["Containers"]:
         networks, mounts = json.loads(docker("inspect","-f",
             '[{{json .NetworkSettings.Networks}},{{json .Mounts}}]',cid))
-        require(set(networks) == {root.name} and all(m.get("Name") != origin["volume"] and
-                not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
+        require(set(networks) == {root.name} and all(
+            m.get("Name") == site["postgres"]["volume"] if m["Type"] == "volume" else
+            not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
 
 
 def verified_authority(root, site):

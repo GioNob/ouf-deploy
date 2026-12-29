@@ -440,7 +440,7 @@ public class Start {
                 packaged = json.loads((Path(history)/f"{module}-history.json").read_bytes()) if history else None
                 inventories[module] = java_sql(module, directories[module], packaged)
             self.module = "postgres"
-            self.round_trip(inventories)
+            self.round_trip(inventories, fresh=os.getenv("OUF_D213_EMPTY") == "1")
         except Exception as exc:
             print(prova_postgres.diagnostic(self.module, exc), file=sys.stderr, flush=True)
             raise RuntimeError("PostgreSQL proof failed") from None
@@ -494,7 +494,7 @@ public class Start {
                 self.assertEqual(receipt["postgresCid"], peer["postgresCid"])
             self.assertEqual(instance.system_id(profile, profile["sourceCid"]), peer["sourceSystem"])
 
-    def round_trip(self, inventories=None, *, executor=False, rotate=False):
+    def round_trip(self, inventories=None, *, executor=False, rotate=False, fresh=False):
         try:
             docker("info", "--format", "{{.ServerVersion}}")
         except subprocess.CalledProcessError:
@@ -508,27 +508,34 @@ public class Start {
         net = docker("network", "create", "--internal", name)
         self.addCleanup(docker, "network", "rm", net)
         subnet = json.loads(docker("network", "inspect", net))[0]["IPAM"]["Config"][0]["Subnet"]
-        old = docker("run", "-d", "--pull=never", "--network", name, "--user", "postgres",
-                     "--name", name + "-old", "--entrypoint", "sh", image, "-ec",
-                     "initdb -D /tmp/origin --auth-local=peer --auth-host=reject; "
-                     "exec postgres -D /tmp/origin -c listen_addresses=''")
-        self.addCleanup(docker, "rm", "-fv", old)
-        for _ in range(60):
-            ready = subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
-            if ready.returncode == 0:
-                break
-            if ready.returncode not in (1, 2):
-                ready.check_returncode()
-            time.sleep(1)
+        if fresh:
+            self.assertIsNotNone(inventories)
+            old = None
+            uid = docker("run", "--pull=never", "--network=none", "--rm", "--entrypoint", "id",
+                         image, "-u", "postgres")
         else:
-            raise prova_postgres.NotReady()
-        # Seed only the disposable fixture, before taking the original snapshot.
-        docker("exec", "-i", old, "psql", "-Xwq", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
-               "-v", "VERBOSITY=verbose", "-f", "-",
-               data=(HISTORY.replace("17,true", "21,true") + (
-                   "CREATE SCHEMA ouf_sem; CREATE TABLE ouf_sem.flyway_schema_history AS "
-                   "SELECT * FROM public.flyway_schema_history;" if os.getenv("SEMANTIC_JAR") else "")).encode())
+            old = docker("run", "-d", "--pull=never", "--network", name, "--user", "postgres",
+                         "--name", name + "-old", "--entrypoint", "sh", image, "-ec",
+                         "initdb -D /tmp/origin --auth-local=peer --auth-host=reject; "
+                         "exec postgres -D /tmp/origin -c listen_addresses=''")
+            self.addCleanup(docker, "rm", "-fv", old)
+            for _ in range(60):
+                ready = subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
+                if ready.returncode == 0:
+                    break
+                if ready.returncode not in (1, 2):
+                    ready.check_returncode()
+                time.sleep(1)
+            else:
+                raise prova_postgres.NotReady()
+            # Seed only the disposable fixture, before taking the original snapshot.
+            docker("exec", "-i", old, "psql", "-Xwq", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+                   "-v", "VERBOSITY=verbose", "-f", "-",
+                   data=(HISTORY.replace("17,true", "21,true") + (
+                       "CREATE SCHEMA ouf_sem; CREATE TABLE ouf_sem.flyway_schema_history AS "
+                       "SELECT * FROM public.flyway_schema_history;" if os.getenv("SEMANTIC_JAR") else "")).encode())
+            uid = docker("exec", old, "id", "-u", "postgres")
         target = name + "-new"
         cert, key = root / "server.crt", root / "server.key"
         subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
@@ -537,10 +544,12 @@ public class Start {
         # The rehearsal inherits umask 077. postgres must read the public bind as its own UID.
         cert.chmod(0o444)
         key.chmod(0o600)
-        os.chown(key, int(docker("exec", old, "id", "-u", "postgres")), -1)
+        os.chown(key, int(uid), -1)
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
                        network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
                        sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
+        if fresh:
+            profile["initialImage"] = image
         if rotate:
             from types import SimpleNamespace
             from tools.cert_autorenew import adapters, issue
@@ -624,9 +633,13 @@ public class Start {
             self.module = "mcp"
             rows, schema = self.mcp_round_trip(db, cid, inventories["mcp"], client, target)
             self.module = "postgres"
-            self.assertEqual(docker("exec", "-i", old, "psql", "-XwqAt", "-d", "postgres",
-                                    "-v", "VERBOSITY=verbose", "-v", "ON_ERROR_STOP=1", "-f", "-",
-                                    data=b"SELECT checksum FROM flyway_schema_history;"), "21")
+            if fresh:
+                self.assertIsNone(peer["sourceCid"])
+                self.assertIsNone(peer["sourceSystem"])
+            else:
+                self.assertEqual(docker("exec", "-i", old, "psql", "-XwqAt", "-d", "postgres",
+                                        "-v", "VERBOSITY=verbose", "-v", "ON_ERROR_STOP=1", "-f", "-",
+                                        data=b"SELECT checksum FROM flyway_schema_history;"), "21")
             if source := os.getenv("OUF_D213_SITE"):
                 self.module = "mcp"
                 # Emit only after migration, ACL and preserved-origin checks. No journal or secrets.

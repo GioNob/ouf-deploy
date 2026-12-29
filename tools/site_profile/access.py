@@ -325,12 +325,15 @@ def spaces(site, uids):
     from tools.storage import generation as storage
     cfg = site["access"]["storage"]
     root = storage.validate(cfg, frame_spec.path)
+    old = storage.predecessor(cfg)
+    require(old is not None or site["origin"].keys() == {"image", "networkId"},
+            "Storage dichiarato assente ma sono presenti predecessori")
     require(cfg["renewal"]["clients"].keys() == set(storage.ROLES)
             and cfg["renewal"]["clients"]["onboarding"]["credentialFiles"][0]["env"] ==
             "OUF_ONBOARDING_STAGING_ACCESS_KEY_FILE", "Storage credentials order")
     require(root.parent == frame_spec.path(site["root"]) and cfg["modules"] == uids
             and cfg["renewal"]["network"] == site["postgres"]["network"]
-            and frame_spec.disjoint(root, [frame_spec.path(p) for p in cfg["previous"]["paths"]]),
+            and (old is None or frame_spec.disjoint(root, [frame_spec.path(p) for p in old["paths"]])),
             "Storage root, network or UID")
     mounts = storage.bindings(cfg, root, frame_spec.path)
     env = defaultdict(dict)
