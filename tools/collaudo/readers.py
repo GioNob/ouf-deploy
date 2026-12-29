@@ -174,8 +174,7 @@ class Installed:
                "istanza SQL diversa, verificare la generazione")
         acl = self.sql(module, ACL)
         pg = self.site["postgres"]
-        pairs = {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()}
-        expected = instance.hba_rules(dict(pg, databaseRoles=pairs))+"\n"
+        expected = instance.hba_rules(dict(pg, **d213.database_access(self.site)))+"\n"
         expect(acl.pop("hba") == d213.sha(expected.encode()) and acl.pop("hbaValid") is True,
                "pg_hba diverso dal profilo o non valido, controllare le coppie banca e ruolo")
         return facts, acl
@@ -287,6 +286,17 @@ class Installed:
             if not evidence.readonly(mounts, spec):
                 return False
         if role in self.batch["modules"]:
+            storage = self.site["access"]["storage"]
+            if role in ("onboarding", "udp"):
+                private = storage["renewal"]["network"]
+                expected.add(private)
+                binding = d213.storage_endpoint(storage, role, self.site["modules"][role]["container"])
+                other = networks.get(private, {})
+                if (other.get("NetworkID") != storage["networkId"] or other.get("IPAddress") != binding["ipv4"]
+                        or not set(binding["aliases"]) <= set(other.get("Aliases") or [])):
+                    return False
+            if self.batch["modules"][role]["networks"].keys() != expected:
+                return False
             wanted = self.batch["modules"][role]["networks"][inv["network"]]
             if not set(wanted["aliases"]) <= set(net.get("Aliases") or []):
                 return False
@@ -383,6 +393,10 @@ class Installed:
         name = self.batch["recovery"]["services"][role]["name"]
         return runtime.docker(dict(socket=self.site["dockerSocket"]), *args, name)
 
+    def isolated_storage(self):
+        from .storage_network import check
+        return check(self, self.document("storage.json"))
+
     def isolated_etcd(self):
         services = self.batch["recovery"]["services"]
         network = services["etcd"]["network"]
@@ -417,8 +431,7 @@ class Installed:
         if "iam" in services:
             host["iam"] = self.site["iamPort"]
         cfg = self.document("storage.json")
-        services.setdefault("storage", set()).update(
-            [cfg["renewal"]["port"], *(cfg[k] for k in ("master", "volume", "filer"))])
+        services.setdefault("storage", set()).add(cfg["renewal"]["port"])
         return dict(host=host, services=services)
 
     def listeners(self, role=None):

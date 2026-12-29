@@ -909,7 +909,9 @@ class Contracts(unittest.TestCase):
                 if "--format" in a:
                     self.fail("v2 must project each container from a single inspection")
                 return json.dumps([dict(SizeRw=0, Id=a[-1], Name="/"+a[-1], Image="main", Config=dict(Env=["EXTRA=one"], MacAddress="legacy"),
-                    HostConfig=dict(Additional=2), NetworkSettings=dict(Networks={}), Mounts=[],
+                    HostConfig=dict(Additional=2), NetworkSettings=dict(Networks={
+                        n: dict(IPAddress="", Aliases=["old"], IPAMConfig=dict(IPv4Address=ip))
+                        for n, ip in (("apps", "10.1.0.2"), ("files", "10.2.0.2"))}), Mounts=[],
                     Path="application", Args=[], State=dict(Status="exited"))])
             if "psql" in a:
                 return '[["meta",true,1]]'
@@ -917,6 +919,8 @@ class Contracts(unittest.TestCase):
         host.read = read
         inv = host.inventory()
         self.assertIn("unused", inv["images"])
+        stopped = next(row for row in inv["containers"] if row["name"] == "old")
+        self.assertEqual(stopped["networks"], {"apps": ["10.1.0.2", ["old"]], "files": ["10.2.0.2", ["old"]]})
         self.assertEqual(inv["parameters"]["old"]["Config"], {"Env": {"EXTRA": ["one"]}})
         self.assertEqual(inv["parameters"]["old"]["HostConfig"]["Additional"], 2)
 

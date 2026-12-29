@@ -121,7 +121,7 @@ def verify_install(parent, profile, body):
     need(digest(body["generation"]) == digest(pair), "WINDOW_DESTINATION_DRIFT")
     preconditions = dict(absent=[profile["container"], profile["install"]["failedName"]], pending=False,
                          bindingsFree=True, bindCustody=body["preconditions"]["bindCustody"], previousIsolations=[],
-                         networks={k: {"NetworkID": receipt["networkId"]} for k in profile["networks"]})
+                         networks=contract.install_networks(batch, profile, receipt))
     expected = dict(public_output.run_fields(), operation="module-install", module=module,
                     profileSha256=public_output.binding("profile", profile), ci=install.public_ci(profile["ci"]),
                     artifact=body["artifact"], review=install.summary(profile), preconditions=preconditions,

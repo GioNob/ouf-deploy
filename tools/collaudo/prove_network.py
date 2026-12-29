@@ -93,6 +93,10 @@ def ports(src, report, patience):
                        "ascolto non dichiarato fuori dall'interfaccia locale")
         if not extra:
             report.add(6, "porte dell'host non dichiarate", OK)
+    if "storage" in declared["services"]:
+        with report.reading(6, "rete privata deposito"):
+            report.compare(6, "rete privata deposito", patience(src.isolated_storage),
+                           "controllare membri, porte e raggiungibilita S3 dai servizi")
     if "etcd" in declared["services"]:
         with report.reading(6, "rete dedicata etcd"):
             report.compare(6, "rete dedicata etcd", patience(src.isolated_etcd),

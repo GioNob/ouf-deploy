@@ -515,6 +515,19 @@ class PowerTests(unittest.TestCase):
         self.assertLessEqual(self.now, self.cfg["runSeconds"])
         self.system.change.assert_not_called()
 
+    def test_storage_network_survives_power_cycle(self):
+        row = self.docker.rows["demo-udp"]
+        binding = dict(live="10.8.0.63", static="10.8.0.63")
+        row["networks"]["files"] = binding
+        self.run_cycle("stop")
+        binding["live"] = None
+        del row["networks"]["files"]
+        with self.assertRaises(Held):
+            self.run_cycle("start")
+        row["networks"]["files"] = binding
+        self.run_cycle("start")
+        self.assertEqual(binding["live"], "10.8.0.63")
+
     def test_stable_network_only_and_oom(self):
         self.run_cycle("stop")
         row = self.docker.rows["demo-udp"]

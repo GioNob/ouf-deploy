@@ -250,7 +250,8 @@ class Host:
         require(all(s[k] == c[k] for k in ("domain","iamHost")) and s["root"] == str(self.root)
                 and a["iamKind"] == c["iamKind"] and storage["generation"] == c["generation"]
                 and a["installationId"] == c["generation"] and pg["network"] == net
-                and pg["subnet"] == c["networks"][net] and storage["renewal"]["network"] == net
+                and pg["subnet"] == c["networks"][net] and storage["subnet"] == c["networks"][storage["renewal"]["network"]]
+                and storage["networkId"] == self.machine_done["reti"][storage["renewal"]["network"]]
                 and s["origin"].keys() == {"image","networkId"}
                 and s["origin"]["networkId"] == self.machine_done["reti"][net]
                 and storage["previous"] == {"absent":True} and storage["previous"]["absent"] is True
@@ -275,6 +276,11 @@ class Host:
 
     def networks(self):
         cfg, c, site = self.cfg, self.c, self.site
+        storage = site["access"]["storage"]
+        deposit = storage["renewal"]["network"]
+        etcd = site["recovery"]["etcd"]["network"]
+        require(len({c["network"], etcd, deposit}) == len(c["networks"]) == 3
+                and c["networks"][deposit] == storage["subnet"], "Separare le tre reti interne")
         for name, subnet in c["networks"].items():
             net, = json.loads(self.docker("network","inspect",name))
             members = set()
@@ -283,18 +289,25 @@ class Host:
                 require(contract.digest(draft) == self.state["done"]["distinta"], "Verificare il pin D-213")
                 for role, item in draft["recovery"]["services"].items():
                     if name == item.get("network", c["network"]) or (
-                            role == "gateway" and name == site["recovery"]["etcd"]["network"]):
+                            role == "gateway" and name == etcd) or (
+                            role in ("onboarding", "udp") and name == deposit):
                         members.add(item["name"])
             require(m.inspect_network(net, name, subnet, self.owner, members=members) == self.machine_done["reti"][name],
                     "Rete sostituita "+name)
-        etcd = site["recovery"]["etcd"]["network"]
-        require(etcd != c["network"], "Riservare una rete interna a etcd e Gateway")
+
         from tools.site_profile.evidence import profiles
-        ips = [*(r["ip"] for r in profiles(site).values()), site["access"]["storage"]["ip"], site["access"]["m8Ip"], site["access"]["control"]["ip"],
+        ips = [*(r["ip"] for r in profiles(site).values()), site["access"]["m8Ip"], site["access"]["control"]["ip"],
                *(row["ip"] for row in site["modules"].values()), *filter(None,cfg["addresses"].values())]
+        private = [storage["ip"], *(d213.storage_endpoint(storage, role, row["name"])["ipv4"]
+                                    for role, row in storage["renewal"]["clients"].items())]
+        ips.extend(private)
+        if c["iamKind"] == "keycloak-ouf":
+            require(cfg["addresses"]["iam"] == d213.database_access(site)["databaseClients"]["iam"],
+                    "Indirizzo IAM diverso dal profilo PostgreSQL")
         require(len(set(ips)) == len(ips), "Separare gli indirizzi dei servizi")
         for ip in ips:
-            subnet = ipaddress.ip_network(c["networks"][etcd if ip == cfg["addresses"]["etcd"] else c["network"]])
+            network = deposit if ip in private else etcd if ip == cfg["addresses"]["etcd"] else c["network"]
+            subnet = ipaddress.ip_network(c["networks"][network])
             require(ipaddress.ip_address(ip) in subnet and ip not in (str(subnet[0]),str(subnet[1]),str(subnet[-1])),
                     "Scegliere indirizzi liberi nelle reti preparate")
 
@@ -402,6 +415,8 @@ class Host:
     def storage(self):
         from tools.storage import generation
         generation.validate(self.site["access"]["storage"], m.frame_spec.path)
+        for binary in (generation.BUSYBOX, generation.PROXY):
+            trusted(binary)
 
     def listeners(self):
         a = self.site["access"]

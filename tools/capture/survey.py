@@ -324,8 +324,8 @@ def decision(plan, cfg):
         bind("contenitore", c["name"], c["cid"], c["image"], c["mounts"], c.get("networks", {}))
     for name, driver, scope, mount in inv["volumes"]:
         bind("volume", name, driver, scope, mount)
-    for nid, name, driver, ipam in inv["networks"]:
-        bind("rete", name, nid, driver, ipam)
+    for nid, name, driver, ipam, *isolation in inv["networks"]:
+        bind("rete", name, nid, driver, ipam, *isolation)
     for name, image in inv["images"].items():
         bind("immagine", name, image["digests"], image.get("tags", []))
     for db, connect, _ in inv["databases"]:

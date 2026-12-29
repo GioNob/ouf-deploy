@@ -1,6 +1,6 @@
 """Plan or reconcile a fresh PostgreSQL 17 peer under the installation lock."""
 import argparse
-from ipaddress import IPv4Network
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -205,9 +205,17 @@ def hba_rules(p):
         matches(r"[a-z][a-z0-9_]*", module) and isinstance(pair, list) and len(pair) == 2
         and all(matches(r"[a-z_][a-z0-9_]{0,62}", name)
                 and name not in ("postgres", "template0", "template1", "all")
-                for name in pair) and not pair[1].startswith(("ouf_read_", "read_"))
+                for name in pair) and not pair[1].startswith(("ouf_read_", "read_", "evidence_"))
         for module, pair in pairs.items())
         and all(len(set(column)) == len(pairs) for column in zip(*pairs.values())), "INVALID_DATABASE_ROLES")
+    clients = p.get("databaseClients")
+    subnet = IPv4Network(p["subnet"])
+    if clients is not None:
+        require(isinstance(clients, dict) and pairs and pairs.keys() <= clients.keys()
+                and clients.keys() - pairs.keys() <= {"evidence_"+k for k in ("udp", "ingestion") if k in pairs}
+                and all(isinstance(v, str) and IPv4Address(v) in subnet and
+                        IPv4Address(v) not in (subnet[0], subnet[1], subnet[-1]) for v in clients.values())
+                and len(set(clients.values())) == len(clients), "INVALID_DATABASE_ROLES")
     for module, (db, role) in sorted(pairs.items()):
         # Temporary observers still require an explicit, time-limited login and CONNECT.
         users = [f'"{role}"']
@@ -217,14 +225,21 @@ def hba_rules(p):
             users.append('"read_csv"')
         if module in ("onboarding", "semantic"):
             users.append('/^ouf_read_[a-f0-9]{32}$')
-        rules.append(f'hostssl "{db}" {",".join(users)} {IPv4Network(p["subnet"])} scram-sha-256')
+        if clients is not None:
+            rules.append(f'hostssl "{db}" {users.pop(0)} {clients[module]}/32 scram-sha-256')
+            reader = "evidence_"+module
+            if reader in clients:
+                rules.append(f'hostssl "{db}" "{reader}" {clients[reader]}/32 scram-sha-256')
+        if users:
+            source = subnet if clients is None else str(subnet[1])+"/32"
+            rules.append(f'hostssl "{db}" {",".join(users)} {source} scram-sha-256')
     rules.append("host all all all reject")
     return "\n".join(rules)
 
 
 def validate_profile(p, path=Path):
     fresh = p.get("sourceCid") is None
-    require(set(p) - {"databaseRoles"} == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
+    require(set(p) - {"databaseRoles", "databaseClients"} == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
                        "memoryMiB", "sharedBuffersMiB", "maxConnections", "certFile", "keyFile"}
             and all(matches(r"[a-z][a-z0-9_.-]{1,62}", p[k]) for k in ("container", "volume", "network"))
             and (matches("sha256:" + SHA, p["initialImage"]) if fresh else matches(SHA, p["sourceCid"]))

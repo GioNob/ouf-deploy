@@ -241,10 +241,11 @@ def render(p, folder, data):
     c = dict(generation=gen, previous=dict(absent=True), dnsName=p["dnsName"], address=p["address"],
              domain="api."+p["zone"], iamHost="iam."+p["zone"], iamKind="keycloak-ouf",
              custodian=p["custode"], runnerAccount=p["runnerAccount"], paths=paths, network=net,
-             networks={net:p["subnet"], aux:p["etcdSubnet"]},
+             networks={net:p["subnet"], aux:p["etcdSubnet"], gen+"-s3":p["storageSubnet"]},
              **{k:data[k] for k in ("packages","docker","containerd","python")})
     m.validate(c)
-    cfg = dict(control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"], subnet=p["subnet"], weed=data["images"]["weed"],
+    cfg = dict(control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"],
+               subnet=p["subnet"], storageSubnet=p["storageSubnet"], weed=data["images"]["weed"],
                recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),

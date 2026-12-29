@@ -542,7 +542,7 @@ class Readers(unittest.TestCase):
         with patch.object(self.src, "document", docs.get), patch("subprocess.run") as run:
             run.return_value.stdout = b"port 2222\naddressfamily any\n"
             self.assertEqual(self.src.declared_ports(), dict(host=dict(ssh=2222, public=443, iam=8443),
-                             services=dict(iam={8080}, storage={1, 2, 3, 4}, udp={9443})))
+                             services=dict(iam={8080}, storage={4}, udp={9443})))
         table = """  sl  local_address rem_address st
    0: 0100007F:1F90 00000000:0000 0A x
    1: 00000000:0016 00000000:0000 0A x

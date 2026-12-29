@@ -162,12 +162,17 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
         reserved = p["install"]["failedName"].lower()
         require(reserved not in used["container"], name + " — nome di isolamento occupato")
         used["container"].add(reserved)
+        networks = {instance_plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])}
+        storage = site.get("access", {}).get("storage", {})
+        if "subnet" in storage and name in ("onboarding", "udp"):
+            from tools.site_profile.d213 import storage_endpoint
+            networks[storage["renewal"]["network"]] = storage_endpoint(storage, name, row["container"])
         require(db == dict(module=name, journal=instance_plan["journal"],
                            instanceSha256=contract.digest(instance_plan),
                            role=row["role"], database=row["database"], source=None, ip=row["ip"])
                 and p["module"] == name and p["journal"] == db["journal"] and p["container"] == row["container"]
                 and g["database"] == db["database"] and g["role"] == db["role"]
-                and p["networks"] == {instance_plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])}
+                and p["networks"] == networks
                 and g["previousWritablePaths"] == old.get("paths", []), name + " — banca o rete discordante")
         binding = p["migration"].get("flyway") or p["migration"]["database"]
         host, role, database = instance_plan["container"], db["role"], db["database"]
@@ -213,7 +218,7 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
 
 def separate_return(batch, approved, proof):
     """Compare independently pinned observations, including the complete first-install configuration."""
-    from tools.module_release.contract import digest as stamp, matches, ordinary_batch, SHA
+    from tools.module_release.contract import digest as stamp, install_networks, matches, ordinary_batch, SHA
     from tools.module_release.install_operation import public_ci, summary
 
     require(ordinary_batch(batch), "Distinta R3 obsoleta. Rigenerare per module-install.")
@@ -261,7 +266,7 @@ def separate_return(batch, approved, proof):
                 and plan["preconditions"]["absent"] == [p["container"], p["install"]["failedName"]]
                 and plan["preconditions"]["bindingsFree"] is True and plan["preconditions"]["pending"] is False
                 and matches(SHA, plan["profileSha256"]) and matches(SHA, plan["requestSha256"])
-                and plan["preconditions"]["networks"] == {batch["instance"]["network"]: {"NetworkID": db["networkId"]}}, name + " — piano di installazione discordante")
+                and plan["preconditions"]["networks"] == install_networks(batch, p, db), name + " — piano di installazione discordante")
         require(receipt == dict(status="READY", operation="module-install", cid=receipt["cid"],
                                 imageId=p["ci"]["imageId"], frameSha256=receipt["frameSha256"],
                                 planSha256=stamp(plan), readyHttp=p["readiness"]["acceptStatus"][0])

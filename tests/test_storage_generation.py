@@ -135,8 +135,10 @@ class Generation(unittest.TestCase):
                 cmd = create[create.index(server["image"]) + 1:]
             response = [cid, "/" + server["name"], server["image"], "10001:10001", {g.LABEL: "fixture"},
                         cmd, [dict(Type="bind", Source=str(root / cfg["dataDir"]), Destination="/data", RW=True),
-                              dict(Type="bind", Source="config", Destination="/config", RW=False)],
-                        {"test": dict(IPAMConfig=dict(IPv4Address=cfg["ip"]), Aliases=["new"])}, False, {}]
+                              dict(Type="bind", Source="config", Destination="/config", RW=False),
+                              dict(Type="bind", Source=g.BUSYBOX, Destination="/busybox", RW=False),
+                              dict(Type="bind", Source=g.PROXY, Destination="/docker-proxy", RW=False)],
+                        {"test": dict(IPAMConfig=dict(IPv4Address=cfg["ip"]), Aliases=["new"])}, False, {}, False, ["/busybox"]]
             with patch.object(g, "docker", side_effect=[cid, g.encode(response), "ok"]) as engine, \
                  patch.object(g, "publish") as publish:
                 self.assertEqual(g.launch(cfg, root, owner), cid)

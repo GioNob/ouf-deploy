@@ -149,6 +149,8 @@ def install(folder):
     for path in (folder/"inbox").iterdir():
         copy(path, root/"inbox"/path.name)
     load_images(folder, site, data)
+    storage = site["access"]["storage"]
+    storage["networkId"] = owner.state["done"]["reti"][storage["renewal"]["network"]]
     issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))
     return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
 

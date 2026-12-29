@@ -245,6 +245,22 @@ class Delivery(unittest.TestCase):
                 grants()
             actors.clear()
 
+    def test_storage_network(self):
+        docs = kit.render(self.p, self.folder, self.data)
+        machine = kit.m.parse(docs["macchina.json"])
+        site = kit.m.parse(docs["ingressi/sito.json"])
+        storage = site["access"]["storage"]
+        name = storage["renewal"]["network"]
+        self.assertEqual(machine["networks"][name], self.p["storageSubnet"])
+        self.assertEqual(set(machine["networks"]), {machine["network"], site["recovery"]["etcd"]["network"], name})
+        self.assertEqual(len(machine["networks"]), 3)
+        self.assertNotIn("networkId", storage)
+        self.assertEqual(storage["bindIp"], "127.0.0.1")
+        self.assertEqual(set(storage["renewal"]["clients"]), {"onboarding", "udp"})
+        for key in ("subnet", "etcdSubnet"):
+            with self.assertRaises(kit.m.Stop):
+                kit.render(dict(self.p, storageSubnet=self.p[key]), self.folder, self.data)
+
     def test_control_lifecycle(self):
         import json
         import sqlite3
