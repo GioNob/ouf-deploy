@@ -240,7 +240,7 @@ def local_hosts(c, site, services):
     names = {c["dnsName"]:address, c["domain"]:address, c["iamHost"]:address,
              access["privateHost"]:services["addresses"]["gateway"],
              access["exchangeHost"]:services["addresses"]["gateway"], access["m8Host"]:access["m8Ip"]}
-    if "caddy" in site["recovery"]:
+    if "caddy" in site.get("recovery", {}):
         names[c["domain"]] = services["addresses"]["public"]
         names[c["iamHost"]] = services["addresses"]["iam"]
     require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
@@ -308,7 +308,7 @@ def render(p, folder, data):
              addresses=dict(gateway=str(ip[11]), public=str(ip[12]), iam=str(ip[13]),
                             etcd=str(ipaddress.IPv4Network(p["etcdSubnet"])[10])))
     s["iam"].update(callback=p["callback"], admin=p["admin"])
-    if "caddy" in site["recovery"]:
+    if "caddy" in site.get("recovery", {}):
         s["tls"] = settings | dict(ambiente=p["ambiente"])
         s["addresses"]["caddy"] = str(ip[14])
     if p["runner"]:
@@ -320,7 +320,7 @@ def render(p, folder, data):
     require(not errors, "\n".join(errors))
     docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
             "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
-    if "caddy" in site["recovery"]:
+    if "caddy" in site.get("recovery", {}):
         docs["ingressi/firewall.json"] = tls.firewall(p["address"])
     return {k:encode(v) for k,v in docs.items()} | {"LEGGIMI.md":README.encode(),
             "ingressi/hosts":local_hosts(c, site, s),

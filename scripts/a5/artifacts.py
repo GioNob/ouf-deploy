@@ -45,9 +45,20 @@ def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
             raise prova_postgres.failure(result.stderr)
         if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
             raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
+        if Path(args[0]).name == "mvn":
+            maven(result.stdout.decode(errors="replace"))
         print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
         raise TimeoutError
     return result.stdout.decode().strip()
+
+
+def maven(text):
+    """Only an unreachable repository is a wait. A red build of public sources says why and stops here."""
+    rows = [line.strip()[:300] for line in text.splitlines() if "ERROR" in line or "FAILURE" in line]
+    for line in rows[:15]:
+        print(line, flush=True)
+    if not re.search(r"Could not (?:transfer|resolve|find)|Connection|timed out|Unknown host", "\n".join(rows)):
+        raise ValueError("mvn: "+(rows[0] if rows else "nessun motivo"))
 
 
 def docker(*args, **kw):
