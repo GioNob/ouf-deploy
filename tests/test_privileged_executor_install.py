@@ -142,6 +142,80 @@ class Bootstrap(unittest.TestCase):
                 return result
             stack.enter_context(patch.object(Path, "stat", stat))
 
+    def test_d213_delivers_only_ordinary_executor(self):
+        inst = self.inst
+        cfg = json.loads(self.path.read_bytes())
+        cfg = {k:cfg[k] for k in ("runner","repository","repositoryId","environmentId","reviewerIds",
+                                    "branch","commit","environment","socket","fingerprintKeyFile","gateway")}
+        draft = self.path.with_name("draft.json")
+        journal = self.path.parent/"journal"
+        draft.write_text(json.dumps(dict(status="DRAFT", instance=dict(journal=str(journal)),
+                                         modules=dict(semantic=dict(install={})),
+                                         inventories=dict(semantic=dict(artifact={})))))
+        self.private_paths.add(draft)
+        cfg.update(runnerName="fixture-runner", modules={}, d213=dict(path=str(draft), sha256=inst.sha(draft.read_bytes())))
+        self.path.write_text(json.dumps(cfg))
+        files = inst.inspect(self.path)
+        self.assertEqual(inst.journals(files[inst.ROOT/"profile.json"][0]), {journal})
+        lib = inst.ROOT/"lib"
+        for path, (raw, _) in files.items():
+            if path.is_relative_to(lib):
+                self.assertNotIn("r3", path.name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+        self.assertNotIn(lib/"pipeline.py", files)
+        subprocess.run([sys.executable, "-I", "-B", "-c",
+            "import sys,runpy;sys.path.insert(0,sys.argv[1]);import d213;runpy.run_path(sys.argv[2])",
+            str(lib), str(ROOT/"scripts/ouf-a2-executor")], check=True)
+        self.path.write_text(json.dumps(dict(cfg, runbooks={})))
+        with self.assertRaisesRegex(ValueError, "R3"):
+            inst.inspect(self.path)
+
+    def test_existing_executor_retained_before_ordinary_install(self):
+        self.install_fixture()
+        inst = self.inst
+        renewal = inst.ROOT/"lib/r3_cert/r3.py"
+        renewal.parent.mkdir(exist_ok=True)
+        renewal.write_bytes(b"fixture")
+        inventory = inst.ROOT/"managed-files.json"
+        inventory.write_text(json.dumps(sorted(set(json.loads(inventory.read_bytes())) | {"lib/r3_cert/r3.py"})))
+        previous = inst.ROOT/"profile.json"
+        legacy = json.loads(previous.read_bytes())
+        legacy["semanticT2Base"] = dict(releases={"history":{}})
+        previous.write_text(json.dumps(legacy))
+        cfg = {k:legacy[k] for k in ("runner","repository","repositoryId","environmentId","reviewerIds",
+                                    "branch","commit","environment","socket","fingerprintKeyFile","gateway")}
+        draft = self.path.with_name("draft.json")
+        draft.write_text(json.dumps(dict(status="DRAFT", instance=dict(journal=str(self.path.parent/"journal")),
+                                         modules=dict(semantic=dict(install={})),
+                                         inventories=dict(semantic=dict(artifact={})))))
+        self.private_paths.add(draft)
+        cfg.update(runnerName="fixture-runner", modules={}, d213=dict(path=str(draft), sha256=inst.sha(draft.read_bytes())))
+        self.path.write_text(json.dumps(cfg))
+        files = inst.inspect(self.path)
+        active = inst.ROOT/"state"/"forward-stage"
+        active.touch()
+        with self.assertRaisesRegex(ValueError, "RUN_ACTIVE"):
+            inst.manifest(files)
+        active.unlink()
+        plan = inst.manifest(files)
+        self.assertIn("preserve", plan[str(previous)])
+        self.assertEqual(plan[str(renewal)]["action"], "unchanged")
+        self.assertEqual(inst.manifest(files), plan)
+        inst.install(files, plan)
+        saved = json.loads((inst.ROOT/"pre-d213.json").read_bytes())
+        self.assertEqual(json.loads(bytes.fromhex(saved[str(previous)]["content"])), legacy)
+        self.assertIn(str(inst.ROOT/"lib"/"pipeline.py"), saved)
+        self.assertFalse((inst.ROOT/"lib"/"pipeline.py").exists())
+        self.assertEqual(json.loads(previous.read_bytes()), cfg)
+        self.assertEqual(renewal.read_bytes(), b"fixture")
+        self.assertEqual(json.loads((renewal.parent/"profile.json").read_bytes()), legacy)
+        self.assertTrue((renewal.parent/"pipeline.py").is_file())
+        self.assertTrue((renewal.parent/"runbooks.py").is_file())
+        self.assertTrue(all(Path(r["path"]).is_file() for r in legacy["runbooks"].values()))
+        self.assertTrue(all(v["action"] == "unchanged" for v in inst.manifest(inst.inspect(self.path)).values()))
+        self.assertTrue(all(v["action"] == "unchanged" for v in inst.manifest(files).values()))
+
     def test_complete_duplicate_profile_key_precedes_invalid_delta(self):
         self.path.write_bytes(b'{"modules":{"mcp":{"configDelta":{},"configDelta":null}}}')
         with self.assertRaisesRegex(ValueError, "^DUPLICATE_PROFILE_KEY$"):
@@ -457,6 +531,79 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SEMANTIC_ROW_MODEL_DRIFT"):
             self.inst.inspect(self.path)
 
+    def generation_wrappers(self, site, books, pin):
+        delivery = site.parent / "new-delivery"
+        delivery.mkdir()
+        books["delivery"] = str(delivery)
+        raw = b"new manifest"
+        (delivery / "SHA256SUMS").write_bytes(raw)
+        template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
+        wrappers = {}
+        roles = {}
+        artifact = "d"*40
+        for n in (46, 47):
+            for op in ("issue", "upgrade"):
+                name = f"r3-{op}-v{n}.sh"
+                wrapper = pin["release_wrapper"](template, "c"*40, self.inst.sha(raw), op, n)
+                wrappers[name] = self.artifacts[f"{artifact}:ops/vps/{name}"] = wrapper
+                roles[f"{op}-{n}"] = artifact
+        for op in ("start", "stop", "probe"):
+            roles[op + "-47"] = artifact
+
+        def git(repo, action, flag, value):
+            return b"commit" if flag == "-t" else self.artifacts.get(value, ("C=" + "f"*40 + "\n").encode())
+
+        def render(*args):
+            return wrappers, {"SHA256SUMS": raw}
+
+        return roles, git, render, artifact, wrappers, template, delivery, raw
+
+    def test_separate_generation_retirement_and_reinstall(self):
+        cfg, _ = self.retirement_profile(45)
+        pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+        profile = self.inst.ROOT / "profile.json"
+        draft = json.loads(profile.read_bytes())
+        base = cfg["semanticT2Base"]
+        books = base["releases"]["45"]
+        site = Path(books["site"]["path"])
+        roles, git, render, *_ = self.generation_wrappers(site, books, pin)
+        old_image = draft["nextSuccessorImage"]["ci"]["imageId"]
+        draft["nextSuccessorImage"] = cfg["nextSuccessorImage"]
+        source = draft["modules"]["onboarding"]
+        binding = dict(postgresCid="d"*64, socket="/run/postgresql", schema="ouf_sem", database="semantic",
+                       effectiveDatasource="profile-env", userEnv="OUF_SEM_DB_USER", urlEnv="OUF_SEM_DB_URL",
+                       passwordEnv="OUF_SEM_DB_PASSWORD")
+        draft["queue"]["container"] = binding["postgresCid"]
+        draft["originalProfile"]["containerName"] = "semantic"
+        module = draft["modules"]["semantic"] = dict(source, module="semantic", oldImage=old_image,
+            container=draft["originalProfile"]["containerName"], ci=cfg["nextSuccessorImage"]["ci"],
+            migration=dict(mode="spring-flyway", flyway=binding, rollbackCompatible=False),
+            semanticFrameSha256="7"*64, semanticMigrationsSha256="8"*64,
+            readiness=dict(path="/actuator/health/readiness", port=8080, attempts=2, functionsPath=None,
+                           acceptStatus=[200], jsonStatus="UP"),
+            generation=dict(mode="new", database="fresh", role="writer", observer="reader", bootstrapSha256="2"*64,
+                            environment=dict(OUF_SEM_DB_URL="jdbc:postgresql://new/fresh", OUF_SEM_DB_USER="writer")))
+        pins = dict(profileSha256=self.inst.sha(json.dumps(module, sort_keys=True, separators=(",", ":")).encode()),
+                    receiptSha256="4"*64, targetSha256="5"*64)
+        data = dict(json.loads(site.read_bytes()), schema="ouf.semantic-provider-r3-t2-book-site.v6",
+                    originalCid="e"*64, generation=pins)
+        site.write_text(json.dumps(data))
+        books["site"]["sha256"] = self.inst.sha(site.read_bytes())
+        def select(current):
+            return pin["pins"](ROOT, current, roles, cfg["commit"], origin=45, release_books=books,
+                               retire_return=base["retiredReturn46"])
+        with patch.dict(pin["pins"].__globals__, git=git, reviewed_delivery=render):
+            desired = select(draft)
+            self.assertEqual(select(desired), desired)
+            with patch.dict(module, semanticFrameSha256="9"*64), self.assertRaises(pin["Held"]):
+                select(draft)
+        with patch.object(self.inst, "reviewed_delivery", side_effect=render):
+            self.path.write_text(json.dumps(desired))
+            files = self.inst.inspect(self.path)
+            self.assertIn("generationReplacement", self.inst.manifest(files)[str(profile)]["semanticT2Retirement"])
+            profile.write_bytes(files[profile][0])
+            self.inst.inspect(self.path)
+
     def test_row_model_retirement_and_reinstall(self):
         cfg, state = self.retirement_profile(45)
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
@@ -495,30 +642,7 @@ class Bootstrap(unittest.TestCase):
         model["qualificationSha256"] = self.inst.sha(qualification.read_bytes())
         site.write_text(json.dumps(data))
         books["site"]["sha256"] = self.inst.sha(site.read_bytes())
-        delivery = site.parent / "new-delivery"
-        delivery.mkdir()
-        books["delivery"] = str(delivery)
-        raw = b"new manifest"
-        (delivery / "SHA256SUMS").write_bytes(raw)
-        template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
-        wrappers = {}
-        roles = {}
-        artifact = "d"*40
-        for n in (46, 47):
-            for op in ("issue", "upgrade"):
-                name = f"r3-{op}-v{n}.sh"
-                wrapper = pin["release_wrapper"](template, "c"*40, self.inst.sha(raw), op, n)
-                wrappers[name] = self.artifacts[f"{artifact}:ops/vps/{name}"] = wrapper
-                roles[f"{op}-{n}"] = artifact
-        for op in ("start", "stop", "probe"):
-            roles[op + "-47"] = artifact
-
-        def git(repo, action, flag, value):
-            return b"commit" if flag == "-t" else self.artifacts.get(value, ("C=" + "f"*40 + "\n").encode())
-
-        def render(*args):
-            return wrappers, {"SHA256SUMS": raw}
-
+        roles, git, render, artifact, wrappers, template, delivery, raw = self.generation_wrappers(site, books, pin)
         pins = pin["pins"]
         with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
             def select():

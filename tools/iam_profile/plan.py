@@ -117,3 +117,62 @@ def gate(profile, snapshot, supplied_receipt):
         return {"status": "HELD", "code": str(exc)}
     return {"status": "VERIFIED", "profileSha256": expected["profileSha256"]}
 
+
+def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, redirect):
+    """Compare individual additive facts. Never overwrite an existing mapper or client."""
+    require(kind in ("keycloak-ouf", "existing-iam"), "IAM_KIND")
+    if observed.get("status") == "RETRY":
+        raise TimeoutError
+    exact(observed, ("issuer", "facts"), "IAM_SNAPSHOT")
+    current = observed["facts"]
+    require(observed["issuer"] == issuer and isinstance(current, dict), "IAM_ISSUER")
+    changes = []
+    proposed = {}
+
+    def add(key, value, why):
+        if key in current:
+            require(current[key] == value, "IAM_CONFLICT")
+        else:
+            if key in proposed:
+                require(proposed[key] == value, "IAM_CONFLICT")
+                return
+            proposed[key] = value
+            changes.append(dict(row(key, "create", None, digest(value)), value=value, reason=why))
+
+    for role, name in sorted(clients.items()):
+        human = role in ("human", "ths")
+        root = "client/" + name + "/"
+        if role == "human" and root + "flow" not in current:
+            raise TimeoutError
+        if role == "human":
+            require(current.get(root + "flow") == "authorization_code", "HUMAN_CLIENT_REQUIRED")
+        add(root + "flow", "authorization_code" if human else "client_credentials", role)
+        if role == "identity":
+            add(root + "role/realm-management/view-users", True, "Rilettura IAM da Authorization")
+            add(root + "fullScopeAllowed", False, "Limita i ruoli del client identità")
+            add(root + "scope-mapping/realm-management/view-users", True, "Lettura utente e ruoli effettivi")
+            add(root + "claim/resource_access.realm-management.roles", "client-roles:realm-management",
+                "Ruoli di gestione nello scope del client identità")
+            continue
+        add(root + "audience/" + audience, True, "Verifica aud sui servizi")
+        for claim, value in (("tenant_id", tenant), ("ouf_actor_type", "SERVICE")):
+            add(root + "claim/" + claim, "attribute:" + claim if human else "constant:" + value,
+                "Ambito ente e tipo attore")
+        if human:
+            add(root + "claim/externalRoleRefs", "realm-roles", "Rilettura ruoli M8")
+            add(root + "claim/auth_time", "session:AUTH_TIME", "Freschezza della sessione")
+        if role == "ths":
+            add(root + "pkce", "S256", "Sessione THS")
+            add(root + "redirect/" + redirect, True, "Ritorno OAuth THS")
+        if role == "mcp":
+            add(root + "claim/ouf_subject", "constant:workload:" + name, "Soggetto MCP")
+        for scope in sorted(scopes.get(role, ())):
+            require(scope not in ("*", "offline_access") and re.fullmatch(r"[a-zA-Z0-9_.:-]+", scope),
+                    "IAM_SCOPE")
+            add("scope/" + scope, "openid-connect", "Scope richiesto da " + role)
+            if current.get(root + "default/" + scope) is True:
+                require(human, "SERVICE_DEFAULT_SCOPE")
+                continue
+            add(root + "optional/" + scope, True, "Richiesta esplicita di " + role)
+    result = dict(kind=kind, issuer=issuer, observedSha256=digest(observed), additions=changes)
+    return dict(result, approvalSha256=digest(result))

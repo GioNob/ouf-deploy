@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from .profile import HEX, Held, custody, require
+from .profile import HEX, Held, custody, require, safe_socket, supervised_gate
 
 # A header followed by one record per endpoint. IPAMConfig survives stop.
 INSPECT = (
@@ -23,6 +23,7 @@ INSPECT = (
     '{{with index $e "IPAMConfig"}}{{json (index . "IPv4Address")}}{{else}}null{{end}}]{{end}}'
 )
 
+MEMORY_INSPECT = INSPECT.replace("null{{end}}]", "null{{end}},{{json .HostConfig.Memory}}]", 1)
 GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .State.StartedAt}},'
                 '{{json .State.Pid}},{{json .Image}},{{json .Config.Entrypoint}},{{json .Config.Cmd}}]')
 BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")
@@ -48,7 +49,7 @@ def pid1_state(pid, gate):
     expected = [os.fsencode(arg) for arg in gate["command"]] + [b""]
     if argv == [os.fsencode(arg) for arg in gate["entrypoint"]] + expected:
         caught = int(status["SigCgt"], 16) & (1 << (signal.SIGUSR1 - 1))
-        return "armed" if caught else "arming"
+        return supervised_gate.pid1_state(proc, gate) if supervised_gate.is_supervised(gate["entrypoint"]) else "armed" if caught else "arming"
     if argv == expected:
         command = gate["command"][0]
         exe = (proc / "exe").readlink()
@@ -73,7 +74,7 @@ class Docker:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             require(digest == binding["sha256"], "DOCKER_HASH_CHANGED")
             self.identity = identity
-        custody(self.cfg["dockerSocket"], stat.S_ISSOCK)
+        custody(safe_socket(self.cfg["dockerSocket"]), stat.S_ISSOCK)
 
     def command(self, *args, deadline=None):
         signal_command = (len(args) == 3 and args[:2] == ("kill", "--signal=USR1")
@@ -102,10 +103,12 @@ class Docker:
 
     def inspect(self, cid, deadline=None):
         require(HEX.fullmatch(cid), "INVALID_CID")
-        lines = self.command("inspect", "--type", "container", "--format", INSPECT, cid,
+        lines = self.command("inspect", "--type", "container", "--format",
+                             MEMORY_INSPECT if "recovery" in self.cfg else INSPECT, cid,
                              deadline=deadline).splitlines()
         try:
             header, *networks = (json.loads(line) for line in lines)
+            limits = {"memory": header.pop()} if "recovery" in self.cfg else {}
             found, name, status, running, restarting, since, policy, health = header
             policy_name, retry_count = policy
             require(found == cid and isinstance(name, str) and name.startswith("/")
@@ -119,7 +122,7 @@ class Docker:
                     for k, v in (("live", live), ("static", static))}
             return dict(cid=cid, name=name[1:], status=status, running=running, restarting=restarting,
                         startedAt=since, restartPolicy=dict(name=policy_name, maximumRetryCount=retry_count),
-                        health=health, networks=endpoints)
+                        health=health, networks=endpoints, **limits)
         except (TypeError, ValueError):
             raise Held("INSPECT_INVALID") from None
 
@@ -151,6 +154,13 @@ class Docker:
         raw = self.command("inspect", "--type", "container", "--format", GATE_INSPECT, cid)
         found, name, _, _, _, image, entry, cmd = json.loads(raw)
         return dict(Id=found, Name=name, Image=image, Config=dict(Entrypoint=entry, Cmd=cmd))
+
+    def install_frame(self, cid):
+        require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
+        # No environment or credentials are needed to identify the installed generation.
+        fmt = ('[{{json .Id}},{{json (index .Config.Labels "ouf.install.plan")}},'
+               '{{json .Mounts}},{{json .NetworkSettings.Networks}}]')
+        return json.loads(self.command("inspect", "--type", "container", "--format", fmt, cid))
 
     def release_frame(self, cid):
         # The compact journal owns the other fields of the API 1.44 snapshot.

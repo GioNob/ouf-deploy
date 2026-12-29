@@ -665,12 +665,13 @@ class GatedRestartTests(unittest.TestCase):
         self.assertEqual(signals, [self.engine.rows[n]["cid"] for n in ("sample-0", "sample-1")])
         self.assertEqual(self.engine.changes, [("start", "sample-0"), ("start", "sample-1")])
 
-    def test_interruptions_resume_or_hold_without_repeating_effects(self):
+    def test_interruptions_resume_without_repeating_effects(self):
         class Interrupted(BaseException):
             pass
 
-        for mode, action, cuts in (("apply", "start", ("change", "signal", "verified")),
-                                   ("boot", "start", ("change", "signal", "verified")),
+        starts = ("starting", "change", "armed", "signal", "sent", "verified")
+        for mode, action, cuts in (("apply", "start", starts),
+                                   ("boot", "start", starts),
                                    ("apply", "stop", ("change", "verified"))):
             for cut in cuts:
                 with self.subTest(mode=mode, action=action, cut=cut):
@@ -683,10 +684,12 @@ class GatedRestartTests(unittest.TestCase):
                         engine.trace.clear()
                         engine.changes.clear()
                         obj, method = {"change": (engine, "change"), "signal": (engine, "command"),
-                                       "verified": (ctrl, "level")}[cut]
+                                       "verified": (ctrl, "level")}.get(cut, (os, "replace"))
                         original = getattr(obj, method)
                         def interrupt(*args, **kwargs):
                             result = original(*args, **kwargs)
+                            if method == "replace" and json.loads(Path(args[1]).read_bytes()).get("phase") != cut:
+                                return result
                             if cut != "signal" or args[0] == "kill":
                                 raise Interrupted
                             return result
@@ -700,23 +703,48 @@ class GatedRestartTests(unittest.TestCase):
                             invoke(ctrl, boot)
                         resumed = Controller(ctrl.cfg, ctrl.profile_hash, engine, clock=ctrl.clock,
                                              sleep=ctrl.sleep, tcp=ctrl.tcp)
+                        # The boot claim and gate intent survive the controller. A fresh
+                        # process can finish that operation, but cannot repeat a success.
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            result = invoke(resumed, boot)
+                        self.assertEqual(result["status"], "SUCCEEDED", result)
                         if mode == "boot":
                             self.assertEqual(invoke(resumed, boot)["reason"], "BOOT_ALREADY_ATTEMPTED")
-                        with contextlib.redirect_stderr(io.StringIO()):
-                            result = invoke(resumed, str(uuid.uuid4()))
-                        if action == "start" and cut == "change":
-                            self.assertEqual((result["status"], result["gateReason"], result["container"]),
-                                             ("HELD", "GATE_START_NOT_OWNED", "sample-0"))
-                            self.assertTrue(result["plan"]["steps"][0]["observation"]["running"])
-                        else:
-                            self.assertEqual(result["status"], "SUCCEEDED", result)
-                            if action == "start":
-                                self.assertIn(("GET", "/sample/ready"), engine.trace)
+                        if action == "start":
+                            self.assertIn(("GET", "/sample/ready"), engine.trace)
                         self.assertTrue(all(engine.changes.count(change) == 1 for change in engine.changes))
                         self.assertEqual(engine.trace.count(("USR1", "sample-0")),
-                                         int(action == "start" and cut != "change"))
+                                         int(action == "start"))
                     finally:
                         fixture.doCleanups()
+
+    def test_gate_requires_exact_start_and_epoch(self):
+        row = self.engine.rows["sample-0"]
+        row.update(status="running", running=True)
+        self.assertEqual(self.start()["gateReason"], "GATE_START_NOT_OWNED")
+        row.update(status="exited", running=False)
+        command = self.engine.command
+        def interrupt(*args, **kwargs):
+            if args[0] == "kill":
+                raise KeyboardInterrupt
+            return command(*args, **kwargs)
+        with patch.object(self.engine, "command", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.start()
+        self.reopen_controller()
+        for key in ("cid", "startedAt"):
+            with self.subTest(key=key), patch.dict(row, {key:"a"*64}):
+                self.assertEqual(self.start()["status"], "HELD")
+        with patch.object(self.ctrl, "profile_hash", "f"*64):
+            self.assertEqual(self.start()["status"], "HELD")
+        path = Path(self.ctrl.cfg["receipts"]) / ("gate-"+row["cid"]+".state")
+        original = path.read_bytes()
+        for change in (dict(planSha256="e"*64), dict(pid=999), dict(phase="sent")):
+            path.write_bytes(canonical(json.loads(original) | change))
+            self.assertEqual(self.start()["gateReason"], "GATE_START_NOT_OWNED")
+        path.write_bytes(original)
+        self.assertNotIn(("USR1", "sample-0"), self.engine.trace)
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_new_container_stays_with_upgrade_owner(self):
         self.engine.rows["sample-0"]["status"] = "created"

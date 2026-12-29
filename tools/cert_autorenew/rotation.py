@@ -85,6 +85,8 @@ def backups(window, state):
     backup = window / "backup"
     backup.mkdir(mode=0o700)
     for name, (path, uid) in site.TARGETS.items():
+        if name == "issuer.key" and name not in state["new"]:
+            continue
         os.link(path, backup / name, follow_symlinks=False)
         need(frame(backup / name, uid, target_mode(name)) == state["old"][name], "BACKUP_FILE_DRIFT")
     sync_dir(backup)

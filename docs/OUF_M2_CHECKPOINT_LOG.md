@@ -1794,3 +1794,35 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 26 dicembre 2026 · Task 565 · Open data
+
+Verificate le due impronte del contratto. Preparato il profilo spento.
+Confrontati i sei file della generazione sintetica senza sezione con la
+base 80952587. Provati il fascicolo e le letture anonime su server locale.
+Nessuna operazione sul sito.
+
+## 26 dicembre 2026 · Task 674 · Generazione nuova
+
+Aggiunte la preparazione separata di ruolo e database e la verifica delle
+due identità al rilascio. Provati con doppi locali avvio da zero, interruzione
+e ritorno per Java e MCP. Nessuna creazione reale o modifica sul sito.
+
+## 26 dicembre 2026 · Task 674 · Review indipendente
+
+Riprodotti i dodici difetti con prove locali prima delle correzioni.
+Il bootstrap vincola la creazione alla sessione e al modulo. Il rilascio
+verifica la ricevuta, l'isolamento PostgreSQL, i bind, i log e la connessione
+dal candidato. A2 ricontrolla la storia prima di confermare READY e conserva
+il puntatore in caso di annullamento. Provata la ripresa dopo l'uscita di
+Flyway. Nessuna prova su PostgreSQL, Docker o VPS reali. Restano le
+[qualifiche dell'ambiente isolato](OUF_MODULE_RELEASE.md#esclusività-postgresql).
+
+## 26 dicembre 2026 · Task 682 · PostgreSQL separato
+
+La [procedura corrente](OUF_MODULE_RELEASE.md#generazione-nuova) sostituisce la
+riserva HBA condivisa del task 674. Aggiunti piano e applicazione dell'istanza,
+bootstrap vincolato alla ricevuta, preparazione amministrativa e controlli
+della storia su entrambi i CID. Provate localmente la ripresa della prima
+installazione e la risposta CREATE tardiva. [Prova Docker](../tests/integration/test_postgres_generation.py)
+da eseguire su Linux. Nessun accesso al sito.

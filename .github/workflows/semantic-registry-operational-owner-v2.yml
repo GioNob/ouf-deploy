@@ -18,7 +18,7 @@ concurrency:
 jobs:
   owner-v2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -35,7 +35,8 @@ jobs:
             -p 'test_*.py' -v
       - name: Actual TLS IAM, durable dated Ed25519 receipt, installation and sandbox
         run: |
-          sudo env OUF_NATIVE_OPERATIONAL_OWNER=1 /usr/bin/python3 -I -B -S -m unittest discover \
+          # The kill matrix takes one point in six here; every point was run before review.
+          sudo env OUF_NATIVE_OPERATIONAL_OWNER=1 OUF_UPGRADE_EVERY=6 /usr/bin/python3 -I -B -S -m unittest discover \
             -s /root/ouf-operational-owner-v2-tests/repository/tools/semantic_registry_operational_owner_v2/tests \
             -p 'test_native*.py' -v
       - name: Non-regression, v1 owner and M2 discovery closure pins

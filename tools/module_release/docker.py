@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 from .contract import ENTRY, Held, candidate_command, require, verify_labels
 from .postgres import database_snapshot
-
+from . import supervised_gate
 
 PROBE = """
 import http.client, sys
@@ -130,11 +130,18 @@ class Docker:
     def inspect(self, identity, *, missing=False):
         return self.api("GET", "/containers/" + quote(identity, safe="") + "/json", missing=missing)
 
-    def load(self, archive, package):
-        self.api("POST", "/images/load?quiet=1", archive=archive)
-        image = self.api("GET", "/images/" + quote(package["imageTag"], safe="") + "/json")
-        require(image["Id"] == self.p["ci"]["imageId"], "LOADED_IMAGE_CHANGED")
+    def load(self, archive, package, *, guard=None):
+        from .operation import before_effect
+        path = "/images/" + quote(package["imageTag"], safe="") + "/json"
+        image = self.api("GET", path, missing=True)
         ci = self.p["ci"]
+        if image is None:
+            image = self.api("GET", "/images/" + quote(ci["imageId"], safe="") + "/json", missing=True)
+        if image is None:
+            (guard or before_effect)()
+            self.api("POST", "/images/load?quiet=1", archive=archive)
+            image = self.api("GET", path)
+        require(image["Id"] == ci["imageId"], "LOADED_IMAGE_CHANGED")
         verify_labels(image["Config"].get("Labels") or {}, ci["repository"], package["testedCommit"],
                       optional=ci.get("publisherFormat") == "acquisition-mcp")
 
@@ -143,10 +150,10 @@ class Docker:
         require(image["Id"] == image_id, "LOADED_IMAGE_CHANGED")
         return image["Config"]
 
-    def database(self, old, *, batch_return=False):
-        binding = self.p["migration"]["database"]
+    def database(self, old, *, batch_return=False, binding=None):
+        binding = binding or self.p["migration"]["database"]
         return database_snapshot(self.p["dockerSocket"], binding, old, self.inspect(binding["postgresCid"]),
-                                 batch_return=batch_return)
+                                 batch_return=batch_return, observer=self.database_observer(old))
 
     def stop(self, cid):
         self.api("POST", "/containers/" + cid + "/stop?t=20")
@@ -168,14 +175,14 @@ class Docker:
 
     def process(self, doc, gated):
         command = self.p["gate"]["command"]
-        if "candidate" in self.p and (self.is_candidate(doc) if "configDelta" in self.p else doc["Image"] == self.p["ci"]["imageId"]):
+        if "candidate" in self.p and (self.is_candidate(doc) if {"configDelta", "resilience", "generation"} & set(self.p) else doc["Image"] == self.p["ci"]["imageId"]):
             command = candidate_command(command, self.p["candidate"])
-        pid = doc["State"]["Pid"]
+        pid, entry = doc["State"]["Pid"], (doc.get("Config") or {}).get("Entrypoint") or ENTRY
         if not doc["State"]["Running"] or pid <= 0:
             return False
-        root = Path("/proc", str(pid))
+        root = supervised_gate.observed_process(Path("/proc", str(pid)), entry, command, gated)
         try:
-            expected_argv = ENTRY + command if gated else command
+            expected_argv = entry + command if gated else command
             if (root / "cmdline").read_bytes() != b"\0".join(arg.encode() for arg in expected_argv) + b"\0":
                 return False
             if not gated:
@@ -196,6 +203,8 @@ class Docker:
         obj = self.api("POST", "/containers/" + cid + "/exec", {"Cmd": command, "AttachStdout": False,
                                                                "AttachStderr": False, "Tty": False})
         path = "/exec/" + obj["Id"]
+        from .operation import before_effect
+        before_effect()
         self.api("POST", path + "/start", {"Detach": True, "Tty": False})
         for _ in range(self.p["readiness"]["attempts"]):
             status = self.api("GET", path + "/json")
@@ -206,7 +215,7 @@ class Docker:
             time.sleep(1)
         raise Held("MIGRATION_TIMEOUT")
 
-    def probe(self, doc):
+    def probe(self, doc, path=None):
         r = self.p["readiness"]
         program = PROBE
         options = {}
@@ -216,7 +225,7 @@ class Docker:
             # and peer coordinates cross stdin; OpenSSL opens the files locally.
             options["input"] = json.dumps(r["tls"]).encode("ascii")
         args = [self.p["nsenter"], "--target", str(doc["State"]["Pid"]), "--net", sys.executable,
-                "-I", "-S", "-B", "-c", program, str(r["port"]), r["path"]]
+                "-I", "-S", "-B", "-c", program, str(r["port"]), path or r["path"]]
         try:
             run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options)
         except subprocess.TimeoutExpired:
@@ -259,3 +268,8 @@ class Docker:
     def owned_containers(self, label, value):
         filters = quote(json.dumps({"label": [label + "=" + value]}), safe="")
         return {item["Id"] for item in self.api("GET", "/containers/json?all=1&filters=" + filters)}
+
+    def database_observer(self, doc):
+        if "generation" in self.p and self.is_candidate(doc):
+            return "postgres"
+        return None

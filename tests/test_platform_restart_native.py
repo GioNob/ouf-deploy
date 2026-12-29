@@ -25,6 +25,7 @@ from tools.platform_restart.profile import canonical, load_profile, sha
 # A local scratch image serves TCP and runs its own Docker health probe. No pull or registry.
 SERVER = r"""
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,18 @@ static void shutdown_server(int sig) { (void)sig; _exit(0); }
 int main(int argc, char **argv) {
     const char *port = getenv("PORT");
     if (!port) return 1;
+    if (argc == 2 && !strcmp(argv[1], "loop")) return 3;
+    if (argc == 2 && !strcmp(argv[1], "once") && access("/once", F_OK)) {
+        close(creat("/once", 0600));
+        return 3;
+    }
+    if (argc == 2 && !strcmp(argv[1], "oom") && access("/once", F_OK)) {
+        if (close(creat("/once", 0600))) return 8;
+        volatile char *data = malloc(128 * 1024 * 1024);
+        if (!data) return 9;
+        for (int i = 0; i < 128 * 1024 * 1024; i += 4096) data[i] = 1;
+        return 10;
+    }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 2;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(port))};
@@ -89,7 +102,7 @@ class NativeRestart(unittest.TestCase):
         busybox = Path(shutil.which("busybox") or "/usr/lib/initramfs-tools/bin/busybox")
         shutil.copyfile(busybox, fs / "bin/busybox")
         (fs / "bin/busybox").chmod(0o755)
-        for applet in ("sh", "sleep"):
+        for applet in ("sh", "sleep", "date"):
             (fs / "bin" / applet).symlink_to("/bin/busybox")
         # Ubuntu also ships a dynamically linked busybox. Include its local loader and libraries.
         ldd = subprocess.run(["ldd", str(busybox)], capture_output=True, text=True, check=False)
@@ -146,6 +159,62 @@ class NativeRestart(unittest.TestCase):
         subnet = os.environ.get("OUF_TEST_SUBNETS", "192.0.2.0/28").split(",")[0]
         net_id = docker("network", "create", "--internal", "--subnet", subnet, net)
         self.addCleanup(docker, "network", "rm", net_id)
+        # A real cgroup victim and a child that repeatedly exits. Docker may not
+        # restart PID 1, even after an explicit stop followed by a fresh start.
+        from tools.module_release import supervised_gate
+        for failure in ("oom", "loop"):
+            app = ["/fixture", failure]
+            trial = create(prefix + "-" + failure, dict(Image=image, Entrypoint=supervised_gate.ENTRY, Cmd=app,
+                           HostConfig=dict(NetworkMode="none", Memory=32<<20, MemorySwap=32<<20,
+                                           RestartPolicy=dict(Name="no"))))
+            probe = ReleaseDocker(dict(dockerSocket=str(sock), gate=dict(command=app)))
+            rt.start(trial)
+            until = time.monotonic() + 30
+            while not probe.process(rt.inspect(trial), gated=True):
+                self.assertLess(time.monotonic(), until)
+                time.sleep(.1)
+            epoch = rt.inspect(trial)["State"]["StartedAt"]
+            rt.signal(trial)
+            while True:
+                lines = subprocess.check_output([binary, "--host", "unix://" + str(sock), "logs", trial],
+                                                stderr=subprocess.STDOUT, timeout=5)
+                if failure == "oom":
+                    if b"application exit 137" in lines and probe.process(rt.inspect(trial), gated=False):
+                        break
+                elif all(f"application exit 3, restart in {n}s".encode() in lines for n in (1, 2, 4)):
+                    break
+                self.assertLess(time.monotonic(), until, lines)
+                time.sleep(.2)
+            doc = rt.inspect(trial)
+            self.assertEqual((doc["RestartCount"], doc["State"]["StartedAt"]), (0, epoch))
+            docker("stop", "--time", "5", trial)
+            self.assertFalse(rt.inspect(trial)["State"]["Running"])
+            rt.start(trial)
+            time.sleep(2)
+            self.assertTrue(probe.process(rt.inspect(trial), gated=True))
+            docker("stop", "--time", "5", trial)
+        from tools.platform_restart import recovery
+        external = prefix + "-external"
+        failed = create(external, dict(Image=image, Cmd=["once"], HostConfig=dict(
+            NetworkMode="none", Memory=32<<20, MemorySwap=32<<20, RestartPolicy=dict(Name="no"))))
+        rt.start(failed)
+        self.assertEqual(docker("wait", failed), "3")
+        time.sleep(4)
+        parked = {n:docker("inspect","--format","{{.Id}}",n) for n in cfg["governedElsewhere"]}
+        local = dict(cfg, generation=dict(active={external:failed}, retained=parked),
+                     recovery=dict(reserveMiB=32, memoryBytes={external:32<<20}),
+                     levels=[dict(timeoutSeconds=10, containers=[dict(containerName=external,
+                                  readiness=dict(type="running", stableSeconds=1))])])
+        ctl = Controller(local, sha(canonical(local)), Docker(local))
+        status = dict(services={})
+        recovery.tick(ctl, status, int(time.time()))
+        self.assertTrue(rt.inspect(failed)["State"]["Running"], status)
+        docker("stop", "--time", "5", failed)
+        time.sleep(4)
+        recovery.tick(ctl, status, int(time.time()))
+        self.assertFalse(rt.inspect(failed)["State"]["Running"])
+        self.assertTrue(all(not rt.inspect(x)["State"]["Running"] for x in parked.values()))
+
         old_cid = create(name, dict(Image=previous_image, Entrypoint=entry, Cmd=command, HostConfig=dict(NetworkMode=net)))
         old = release_for_fixture(old_cid)
         create_request = frame.request(old, image)

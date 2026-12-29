@@ -519,6 +519,14 @@
         "unitPatterns": [
           "ouf-authority-mandate-renewal.service",
           "ouf-authority-mandate-renewal.timer",
+          "ouf-certificati.service",
+          "ouf-certificati.timer",
+          "ouf-certificati@.service",
+          "ouf-tls@.service",
+          "ouf-prova-tls@.service",
+          "ouf-certificati-storage.service",
+          "ouf-r3-cert-renewal.service",
+          "ouf-r3-cert-renewal.timer",
           "ouf-seaweedfs-cert-renewal.service",
           "ouf-seaweedfs-cert-renewal.timer"
         ],
@@ -526,6 +534,7 @@
           "/etc/systemd/system",
           "/etc/ouf/authority-mandate-renewal",
           "/var/lib/ouf-authority-mandate-renewal",
+          "/var/lib/ouf-r3-cert-renewal",
           "/opt/ouf-seaweedfs-cert-renewal",
           "/var/lib/ouf-seaweedfs-cert-renewal"
         ]

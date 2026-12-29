@@ -1,0 +1,356 @@
+"""D-213. Compile only. Publication and each THS decision belong to the designated human."""
+import hashlib
+import re
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from tools.iam_profile.plan import csv_additions
+from tools.module_release.contract import digest
+from tools.row_model_profiles import fields, load, require
+from . import access
+from .generate import _json, _write
+
+ADMIN = "authorization.policy.admin"
+BOOT = "authorization.bootstrap"
+FIRST = ("authorization.permissions.read", "authorization.permissions.propose")
+THS_ONLY = {"codelist.doubt.read", "codelist.doubt.decide"}
+ROLES = {
+    "titolare": ("Titolare CSV", "Carica, verifica e consulta il proprio elenco",
+                 "Serve per preparare righe, chiavi, colonne e significati.", """
+        ouf.managed-source.file.upload ouf.managed-source.file.profile ouf.managed-source.preview
+        ouf.managed-source.onboarding.create ouf.managed-source.onboarding.read
+        ouf.managed-source.onboarding.review.prepare ouf.source.analysis.table-review.read
+        ouf.source.analysis.table-review.patch ouf.source.analysis.table-review.submit
+        ouf.source.analysis.table-review.confirm ouf.semantic.search ouf.semantic.search.batch
+        ouf.semantic.consultation.read ouf.semantic.discovery ouf.semantic.discovery.status
+        ouf.semantic.discovery.candidates ouf.semantic.discovery.row-classes ouf.semantic.discovery.assess
+        ouf.semantic.discovery.adopt
+        ouf.semantic.propose ouf.semantic.proposal.read ouf.semantic.review.prepare ouf.semantic.approval.request
+        ouf.semantic.review ouf.semantic.approve ouf.semantic.publish ouf.onboarding.ths-links.semantic-review
+        urban.object.search urban.object.read urban.object.related_search urban.relationship.read codelist.doubt.count"""),
+    "vocabolari": ("Responsabile vocabolari", "Vede e decide i casi dubbi in THS",
+                    "La chat riceve solo i conteggi.", "codelist.doubt.count codelist.doubt.read codelist.doubt.decide"),
+    "openData": ("Responsabile open data", "Conferma la pratica e decide la pubblicazione in THS",
+                 "Oggi deve essere il titolare della pratica.", "ouf.onboarding.configuration.write"),
+    "scadenza": ("Responsabile scadenze", "Cambia il termine di conservazione dei file",
+                 "Il termine vale per l'ente.", "ouf.managed-source.file.expiry.manage"),
+    "amministratore": ("Amministratore", "Legge, propone e conferma i permessi",
+                       "La prima pubblicazione registra il ruolo designato.", "authorization.proposal.read"),
+    "lettore": ("Lettore", "Cerca e consulta i significati",
+                "Può consultare il catalogo senza modifiche.", "ouf.semantic.search ouf.semantic.consultation.read"),
+}
+
+# The two readers of the policy endpoint authenticated by scope alone need no extra grant.
+CONFIG = "ouf.onboarding.configuration.read"
+FILE = "ouf.object-storage.content.read"
+ROW = "ouf.semantic.row-model.read"
+ART = "ouf.semantic.codelist.artifact.read"
+BASE = [
+    ("ingestion", "ouf.semantic.read", None, None),
+    ("ingestion", CONFIG, "published-configuration", "ONBOARDING"),
+    ("ingestion", "datalake.write", "ingestion-intake", "UDP"),
+    ("ingestion", "udp.candidate.write", "ingestion-intake", "UDP"),
+    ("ingestion", FILE, None, None),
+    ("ingestion", "ouf.ingestion.configuration.attest", None, None),
+    ("udp", "ouf.semantic.read", None, None),
+    ("udp", CONFIG, None, None),
+    ("onboarding", FILE, None, None),
+    ("semantic", access.POLICY, None, None),
+    ("mcp", access.POLICY, None, None),
+]
+STABLE = [
+    *((caller, ROW, "semantic.row-model", "SEMANTIC") for caller in ("onboarding", "ingestion", "udp")),
+    ("ingestion", "ouf.udp.lot.ingestion.head.read", "ingestion-intake", "UDP"),
+    ("ingestion", "ouf.udp.lot-outcome.write", "ingestion-intake", "UDP"),
+    ("semantic", "ouf.onboarding.row-model.invalidate", "source", None),
+    *((caller, ART, "semantic.row-model", "SEMANTIC") for caller in ("ingestion", "udp")),
+]
+# CsvDraftRule and CsvExecutionRule. Independent of the routes being checked.
+DRAFT = [
+    ("assess", "onboarding", "ouf.semantic.row-model.assess"),
+    ("pin", "semantic", "ouf.onboarding.row-model.pin.read"),
+    ("owner", "mcp", "ouf.onboarding.row-model.pin.read"),
+    ("evidence", "semantic", "ouf.onboarding.row-model.evidence.read"),
+    ("attest", "semantic", "ouf.onboarding.row-model.attest"),
+]
+OUTBOUND = {
+    "onboarding": """ouf.ingestion.lot-preflight.write ouf.ingestion.mapping.check
+        ouf.ingestion.onboarding.decisions.write ouf.ingestion.onboarding.withdrawals.write
+        ouf.udp.mapping.check ouf.udp.onboarding.decisions.write ouf.udp.onboarding.withdrawals.write
+        ouf.udp.onboarding.visibility.write ouf.udp.lot.onboarding.install
+        ouf.udp.lot.onboarding.installed.read ouf.udp.lot.onboarding.head.read
+        ouf.udp.onboarding.open-data.write""".split(),
+    "authorization": """ouf.ingestion.authorization.decisions.write ouf.udp.authorization.decisions.write
+        ouf.udp.lot.authorization.installed.read ouf.udp.lot.authorization.head.read""".split(),
+}
+CANDIDATE = "ouf.onboarding.lot-candidate.read"
+PUBLISHED = {CONFIG, "ouf.onboarding.mapping-evidence.read", "ouf.onboarding.lot-outcome.write"}
+READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
+           "ingestion": [CONFIG, CANDIDATE, FILE, "ouf.onboarding.mapping-evidence.read",
+                         "ouf.onboarding.lot-outcome.write", "ouf.onboarding.lot-grant.request",
+                         "ouf.onboarding.ingestion-decision.read", "ouf.authorization.ingestion-decision.read"]}
+EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
+
+
+def catalogue(onboarding, mcp, gateway, certificates=False):
+    entries = {}
+
+    def add(owner, cap, operation, actor, scope=None):
+        descriptor = dict(capabilityId=cap, operation=operation, requiredScope=scope or cap, allowedActors=[actor])
+        entry = dict(ownerRef=owner, descriptor=descriptor)
+        require(entries.setdefault(cap, entry) == entry, "Collisione capability " + cap)
+
+    extra = ("certificate-settings-capabilities",) if certificates else ()
+    for name in (*extra, "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
+                 "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
+                 "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
+                 "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search"):
+        for item in load(onboarding / "catalogue" / (name + ".json")):
+            fields(item, "ownerRef descriptor")
+            d = item["descriptor"]
+            fields(d, "capabilityId operation requiredScope allowedActors")
+            actor, = d["allowedActors"]
+            add(item["ownerRef"], d["capabilityId"], d["operation"], actor, d["requiredScope"])
+    # AuthorizationCapabilities.java uses EXECUTE for the admin decision, not the HTTP verb.
+    add("authorization", ADMIN, "EXECUTE", "HUMAN")
+    add("authorization", access.POLICY, "READ", "SERVICE")
+    manifest = _json((mcp / "internal/manifest/capabilities.json").read_bytes(), "MCP")
+    for item in manifest["capabilities"]:
+        cap = item["requiredAuthorizationCapability"]
+        if cap == item["capabilityId"] and cap in human_ids():
+            require(item["publicationState"] == "ACTIVE" and "HUMAN" in item.get("allowedActors", ["HUMAN"]),
+                    "MCP non attivo " + cap)
+            if cap not in entries:
+                add(item["owner"], cap, item["operationClass"], "HUMAN", item.get("requiredScope"))
+            else:
+                descriptor = entries[cap]["descriptor"]
+                require(descriptor["operation"] == item["operationClass"]
+                        and item.get("requiredScope", descriptor["requiredScope"]) == descriptor["requiredScope"],
+                        "Operazione MCP discordante " + cap)
+    # Closed projection of the simple, block-form Gateway descriptors. Reject other forms.
+    for cap in ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read"):
+        raw = (gateway / "ouf-config/capabilities" / (cap + ".yaml")).read_text(encoding="utf-8")
+        def scalar(key):
+            value, = re.findall(r"^  " + key + r": ([\w.-]+)$", raw, re.M)
+            return value
+        require(scalar("id") == cap and scalar("status") == "ACTIVE", "Gateway capability")
+        if cap == "ouf.semantic.consultation.read":
+            require(scalar("scope") == "ouf.semantic.read", "Scope consultazione Gateway")
+        else:
+            require(scalar("owner") == "udp" and scalar("scope") == cap, "Gateway UDP")
+            add("udp", cap, scalar("operationType"), "SERVICE" if cap.endswith(".write") else "HUMAN")
+    # UDP CsvLinks also checks this read when displaying linked objects.
+    add("udp", "urban.relationship.read", "READ", "HUMAN")
+    return entries
+
+
+def human_ids():
+    return {ADMIN, *FIRST, *(cap for *_, caps in ROLES.values() for cap in caps.split())}
+
+
+def prepare(site, onboarding, mcp, gateway):
+    fields(site["authorization"], "roles")
+    roles = site["authorization"]["roles"]
+    fields(roles, " ".join(ROLES))
+    require(all(re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", role) and not role.startswith("default-roles-")
+                and role not in ("offline_access", "uma_authorization")
+                for role in roles.values()) and len(set(roles.values())) == 5
+            and roles["openData"] == roles["titolare"] and site["access"]["operatorRole"] not in roles.values(),
+            "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
+    certificates = "certificateSettings" in site["access"]
+    entries = catalogue(onboarding, mcp, gateway, certificates)
+    humans = human_ids()
+    services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
+    if certificates:
+        humans.add(access.MANAGE)
+        services.add(access.READ)
+        for cap, operation in ((access.MANAGE, "COMMAND"), (access.READ, "READ")):
+            require(cap in entries, "Capability mancante " + cap)
+            entry = entries[cap]
+            require(entry["ownerRef"] == "onboarding" and entry["descriptor"]["requiredScope"] == cap
+                    and entry["descriptor"]["operation"] == operation, "Certificate capability")
+    for cap in sorted(services | humans):
+        require(cap in entries, "Capability mancante " + cap)
+        desc = entries[cap]["descriptor"]
+        service = cap in services
+        require(desc["allowedActors"] == ["SERVICE" if service else "HUMAN"], "Attore " + cap)
+        if service:
+            require(desc["operation"] == ("READ" if cap.endswith(".read") else "COMMAND")
+                    and desc["requiredScope"] == ("ouf.internal.object-storage.read" if cap == FILE else cap),
+                    "Contratto di servizio " + cap)
+    a = site["access"]
+    matrix = load(gateway / "contracts/ouf.codelist-exchange.v1/routes.json")
+    require(matrix["routes"] and digest(matrix) == a["exchangeSha256"],
+            "Matrice degli scambi discordante")
+    scopes = {entries[k]["descriptor"]["requiredScope"] for k in human_ids()} | {"mcp.connect", "ouf.semantic.read"}
+    scopes -= THS_ONLY
+    require(set(a["humanScopes"]) <= scopes, "Scope HUMAN estraneo")
+    site = dict(site, access=dict(a, humanScopes=sorted(scopes)))
+    schema = load(onboarding / "contracts/row-control-routes.schema.json")
+    rules = schema["properties"]["routes"]["items"]["then"]["oneOf"]
+    keys = ("operation", "producer", "recipient", "scope")
+    contract = []
+    for rule in rules:
+        props = rule["properties"]
+        row = {k: props[k]["const"] for k in keys}
+        # Optional features, off in the installer until qualified (see access.controls).
+        if row["operation"] not in ("CUSTODY", "CSV_VERSION"):
+            contract.append(dict(row, path=props["url"]["pattern"].removesuffix("$")))
+    generated = access.controls(site, access.origins(site))["routes"]
+    projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
+    require(sorted(map(digest, projected)) == sorted(map(digest, contract)), "Contratto rotte Onboarding")
+    issuer = access.origins(site)["issuer"]
+    bootstrap = {"ouf.authorization.bootstrap." + k: v for k, v in
+                 (("admin-issuer", issuer), ("admin-tenant", site["tenant"]),
+                  ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
+    return site, dict(bootstrap=bootstrap, issuer=issuer, tenant=site["tenant"], clients=a["clients"],
+                      registrations=[entries[k] for k in sorted(services | humans)], operations=contract,
+                      temporaryScope=BOOT, iamKind=a["iamKind"], roles=roles)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def compile_policy(site, plan):
+    a, tenant, roles = site["access"], site["tenant"], plan["roles"]
+    dates = dict(validFrom=a["eligibleFrom"], validUntil=a["policyUntil"])
+    bundle_id = "d213-" + digest([a["installationId"], tenant, plan["issuer"]])[:24]
+
+    def grant(key, cap, client=None, **constraints):
+        result = dict(grantId=key, capabilityId=cap, tenantId=tenant, **dates)
+        if client:
+            result["servicePrincipalId"] = plan["clients"][client]
+        if constraints:
+            result["constraints"] = dict(effect="ALLOW", **constraints)
+        return result
+
+    def service(row):
+        client, cap, resource, module = row
+        constraints = dict(resourceType=resource) if resource else {}
+        if module:
+            constraints["resourceAttributes"] = {"module": module}
+        return grant("d213-" + client + "-" + cap, cap, client, **constraints)
+
+    grants = [service(row) for row in BASE]
+    if "certificateSettings" in a:
+        grants.append(service(("certificates", access.READ, None, None)))
+    # Preserve the initial grants. Admin authority comes from the protected binding.
+    grants.extend(grant("d213-" + cap, cap, externalRoleRef=roles["amministratore"]) for cap in FIRST)
+    plan["bundle"] = dict(bundleId=bundle_id, version=1, publishedAt=dates["validFrom"],
+                          capabilities=[v["descriptor"] for v in plan["registrations"]], grants=grants)
+    plan["bundleSha256"] = digest(plan["bundle"])
+    entries, grants = [], []
+
+    def step(reason, members, **change):
+        change["reason"] = reason
+        entries.append(change)
+        grants.extend(members)
+
+    catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
+    table = plan["table"] = []
+    members = []
+    for key, (title, action, why, caps) in ROLES.items():
+        if key == "amministratore" and "certificateSettings" in a:
+            caps += " " + access.MANAGE
+            action += " e modifica i tempi dei certificati"
+        table.append(dict(ruolo=title, keycloak=roles[key], azione=action, motivo=why))
+        catalogue["roles"].append(dict(roleId=key, displayName=title,
+                                       permissions=[dict(capabilityId=c) for c in caps.split()]))
+        catalogue["assignments"].append(dict(assignmentId=key, roleId=key, externalRoleRef=roles[key], **dates))
+        for cap in caps.split():
+            gid = "ouf-role:" + sha(tenant)[:16] + ":" + sha(key + "\n" + cap)
+            members.append(grant(gid, cap, externalRoleRef=roles[key]))
+    step("Assegna i ruoli dell'ente per le pratiche CSV.", members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
+
+    def stable(row):
+        item = service(row)
+        step(f"Consenti a {row[0]} l'operazione {row[1]} sulla risorsa {row[2]} per i CSV.",
+             [item], operation="UPSERT", grantId=item["grantId"], grant=item)
+
+    for row in STABLE[:3]:
+        stable(row)
+    for name, state, group, reason in (
+        ("csv-draft-v2", "DRAFT", DRAFT, "Verifica significati e prove della bozza CSV."),
+        ("csv-execution-v2", "APPROVED", EXECUTION, "Esegui i CSV approvati, inclusi visibilità e open data.")):
+        # java.util.UUID.nameUUIDFromBytes, only for matching server-generated member IDs.
+        prefix = name + ":" + str(UUID(bytes=hashlib.md5(tenant.encode(), usedforsecurity=False).digest(), version=3)) + ":"
+        members = []
+        for suffix, client, cap in group:
+            resource = ("semantic.row-model" if suffix == "assess" else
+                        "published-configuration" if cap in PUBLISHED else "source")
+            members.append(grant(prefix + suffix, cap, client, resourceType=resource,
+                                 resourceAttributes=dict(sourceMode="CSV", sourceState=state)))
+        step(reason, members, operation="UPSERT", grantId=name, grant=dict(members[0], grantId=name))
+    for row in STABLE[3:]:
+        stable(row)
+    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV.", entries=entries)
+    plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
+    plan["confirmations"] = 1
+    plan["publicOrigin"] = access.origins(site)["public"]
+
+
+def finish(site, ctx, staging, plan):
+    compile_policy(site, plan)
+    receipt = site.get("bootstrapReceipts", {}).get("onboarding")
+    plan["target"] = None
+    if receipt:
+        plan["target"] = dict(database=receipt["database"], databaseOid=str(receipt["databaseOid"]),
+                              roleOid=str(receipt["roleOid"]), marker="module-bootstrap/"+receipt["planSha256"])
+    routes = load(staging / "rotte.json")["routes"]
+    check_routes(plan, routes)
+    plan["routesSha256"] = digest(routes)
+    plan["exchangeSha256"] = site["access"]["exchangeSha256"]
+    # access.tokens sees the labelled callers. MCP also uses private delegated
+    # routes with no ouf-caller, and some service grants predate those labels.
+    scopes = {k: set(v) for k, v in ctx["scopes"].items()}
+    scopes["mcp"].update(("ouf.semantic.discovery", "ouf.semantic.consultation.read"))
+    descriptors = {d["capabilityId"]: d for d in plan["bundle"]["capabilities"]}
+    for role, cap, *_ in BASE + STABLE:
+        scopes[role].add(descriptors[cap]["requiredScope"])
+    for _, role, cap in DRAFT + EXECUTION:
+        scopes[role].add(descriptors[cap]["requiredScope"])
+    require(all(BOOT not in values for values in scopes.values()), "Bootstrap permanente")
+    check_exchange(ctx["exchange"], scopes, descriptors)
+    plan["scopes"] = {role: sorted(values) for role, values in scopes.items()}
+    # Add only what is still missing after the existing access plan.
+    observed = site["access"]["observation"]
+    facts = dict(observed["facts"])
+    for change in load(staging / "iam-additions.json")["additions"]:
+        facts[change["path"]] = change["value"]
+    plan["iamAfterAccess"] = csv_additions(plan["iamKind"], plan["issuer"], dict(observed, facts=facts),
+        plan["clients"], scopes, site["audience"], plan["tenant"], ctx["urls"]["public"]+"/login/oauth2/code/ouf-ths")
+    plan["audience"] = site["audience"]
+    _write(staging / "authorization.json", plan)
+
+
+def check_exchange(exchange, scopes, descriptors):
+    # Transport-only scopes (including probes) are not grants in Authorization.
+    transport = {
+        "onboarding": {"ouf.ingestion.codelist.first-lot", "ouf.ingestion.codelist.first-lot.probe",
+                       "ouf.semantic.row-model.assess.probe"},
+        "udp": {"ouf.ingestion.codelist.recheck", "ouf.ingestion.codelist.recheck.probe"},
+        "ingestion": {prefix + suffix for prefix in ("ouf.onboarding.codelist.mandate",
+                      "ouf.source.codelist.snapshot", "ouf.udp.codelist.original") for suffix in (".read", ".probe")},
+        "mcp": {"ouf.source.api.prepare", "ouf.source.api.read", "ouf.managed-source.onboarding.create",
+                "ouf.managed-source.onboarding.read", "ouf.managed-source.onboarding.review.prepare"},
+    }
+    permitted = {(role, descriptors[cap]["requiredScope"]) for _, role, cap in DRAFT + EXECUTION}
+    permitted.update((role, cap) for role, cap, *_ in STABLE)
+    permitted.update((role, scope) for role, values in transport.items() for scope in values)
+    for name, row in exchange.items():
+        role, scope = access.CALLERS[row["from"]], row["scope"]
+        require((role, scope) in permitted and (row["method"] == "HEAD" or scope in scopes[role]),
+                "Scambio senza permesso " + name)
+
+
+def check_routes(plan, routes):
+    actual = [(r["clientId"], r["scope"]) for r in routes]
+    card, = plan["proposals"]
+    callers = {plan["clients"][k] for k in OUTBOUND}
+    expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in card["members"]
+                if g["grantId"].startswith("csv-execution-v2:") and g["servicePrincipalId"] in callers]
+    require(len(actual) == len(set(actual)) and sorted(actual) == sorted(expected), "Rotte e permessi CSV discordanti")
+    for r in routes:
+        require(r["tenant"] == plan["tenant"] and r["sourceId"] == "$CSV"
+                and r["clientId"] == plan["clients"][r["producer"].lower()], "Produttore CSV")

@@ -192,6 +192,61 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(doc["NetworkSettings"]["Networks"], {})
         self.assertEqual(doc["Mounts"][0]["Source"], "/srv/fixture/data")
 
+    def test_return_during_restart_before_final_witness(self):
+        for phase in ("starting", "armed", "admitted"):
+            with self.subTest(phase=phase):
+                case = InstallTest()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                stamp = case.plan()
+                self.assertEqual(case.apply(stamp)["status"], "READY")
+                root = case.root/stamp
+                doc = case.rt.docs[fixture.OLD]
+                gate = dict(imageId=doc["Image"], entrypoint=doc["Config"]["Entrypoint"], command=doc["Config"]["Cmd"])
+                intent = dict(phase="starting" if phase == "starting" else "armed", cid=fixture.OLD, planSha256=stamp,
+                              containerName=case.p["container"], previousStartedAt=doc["State"]["StartedAt"],
+                              profileSha256="a"*64, gateSha256=install.digest(gate))
+                if phase != "starting":
+                    intent.update(startedAt="second", pid=234)
+                doc["State"].update(StartedAt="second", Pid=234)
+                case.rt.gates.add(fixture.OLD)
+                path = root/("gate-"+fixture.OLD+".state")
+                with patch.object(install, "RESTART_RECEIPTS", root), patch.object(install, "restart_custody"):
+                    for bad in (dict(planSha256="d"*64), dict(cid="c"*64), dict(previousStartedAt="second"),
+                                dict(gateSha256="f"*64), dict(pid=333)):
+                        path.write_text(json.dumps(intent | bad))
+                        self.assertEqual(install.rollback(case.p, stamp, case.rt)["reason"], "GENERATION_CHANGED")
+                    path.write_text(json.dumps(intent))
+                    if phase == "admitted":
+                        case.rt.gates.remove(fixture.OLD)
+                        operation.record(root, "restart-"+stamp+".json",
+                                         dict(cid=fixture.OLD, planSha256=stamp, startedAt="second", pid=234))
+                    # Resume isolation even when the process supplying the gate proof has stopped.
+                    stop = case.rt.stop
+                    def interrupt(cid):
+                        stop(cid)
+                        raise KeyboardInterrupt
+                    with patch.object(case.rt, "stop", interrupt), self.assertRaises(KeyboardInterrupt):
+                        install.rollback(case.p, stamp, case.rt)
+                    case.assert_parked(stamp)
+
+    def test_return_requires_restart_witness_for_exact_epoch(self):
+        stamp = self.plan()
+        self.assertEqual(self.apply(stamp)["status"], "READY")
+        doc = self.rt.docs[fixture.OLD]
+        doc["State"].update(StartedAt="second", Pid=234)
+        self.assertEqual(install.rollback(self.p, stamp, self.rt)["reason"], "GENERATION_CHANGED")
+        root = self.root/stamp
+        witness = dict(cid=fixture.OLD, planSha256=stamp, startedAt="second", pid=234)
+        self.enterContext(patch.object(install, "RESTART_RECEIPTS", root))
+        self.enterContext(patch.object(install, "restart_custody"))
+        filename = "restart-"+stamp+".json"
+        operation.record(root, filename, dict(witness, pid=233))
+        self.assertEqual(install.rollback(self.p, stamp, self.rt)["reason"], "GENERATION_CHANGED")
+        (root/filename).unlink()
+        operation.record(root, filename, witness)
+        self.assert_parked(stamp)
+
     def test_never_started_returns(self):
         self.assert_parked(self.interrupt("before-start"))
         self.assertNotIn("signal:1", self.rt.events)
@@ -272,6 +327,20 @@ class InstallTest(unittest.TestCase):
         parked = self.rt.inspect(self.p["install"]["failedName"])
         self.assertFalse(parked["State"]["Running"])
         self.assertEqual(sorted(m["Destination"] for m in parked["Mounts"]), ["/data", "/settings"])
+        self.assertEqual(self.rt.events.count("signal:1"), 1)
+
+    def test_timeout_during_last_gate_check_leaves_signal_unsent(self):
+        stamp = self.plan()
+        prepare = install.prepare_signal
+
+        def timeout(*args):
+            with patch.object(self.rt, "inspect", side_effect=TimeoutError):
+                prepare(*args)
+
+        with patch.object(install, "prepare_signal", timeout):
+            self.assertEqual(self.apply(stamp)["status"], "RETRY")
+        self.assertFalse((self.root / stamp / "signal.json").exists())
+        self.assertEqual(self.apply(stamp)["status"], "READY")
         self.assertEqual(self.rt.events.count("signal:1"), 1)
 
     def test_signal_claim_without_delivery_does_not_signal_again(self):

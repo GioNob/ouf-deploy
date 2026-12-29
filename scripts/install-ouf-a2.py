@@ -21,20 +21,25 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
+LIB += ("d213", "apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
-def library_sources():
+def library_sources(*, ordinary=False):
+    shared = {"mandate", "store", "queue_inventory", "module_operation", "module_receipt", "gateway_policy",
+              "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "d213",
+              "apisix_runtime_key", "vertical_mock_admin"}
     for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
                                ("semantic_provider_r3", ("semantic_identity_v25",))):
         for module in modules:
+            if ordinary and module not in shared:
+                continue
             name = f"{module}.py"
             yield name, f"tools/{directory}/{name}"
-    for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+    for name in (("discovery-queue.sql",) if ordinary else ("discovery-queue.sql", "source-api-rate-quota.sql")):
         yield name, f"tools/privileged_executor/{name}"
-    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    release_modules = ("__init__ contract docker flyway frame generation bootstrap instance mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta dossier reviewed public_output fingerprints resilience supervised_gate")
     for module in release_modules.split():
         name = f"module_release/{module}.py"
         yield name, f"tools/{name}"
@@ -119,60 +124,28 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def inspect(profile, *, initial=False):
-    safe(profile)
-    check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
-    raw = profile.read_bytes()
-    cfg = json.loads(raw, object_pairs_hook=None if initial else unique_keys)
-    if not initial:
-        check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
-        required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
-                    "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
-                    "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-        optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
-                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
-        check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
-              and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
-        check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
-        check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"] and all(
-            Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal", "socket")), "INSTALL_PROFILE_BINDINGS")
-        queue = cfg["queue"]
-        required_queue = {"container", "socket", "role", "database", "subjectTenants"}
-        check(set(queue) in (required_queue, required_queue | {"proof", "proofWaitSeconds"})
-              and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", queue[k]) for k in ("container", "role", "database"))
-              and re.fullmatch(r"/[A-Za-z0-9_./-]+", queue["socket"]) and ".." not in Path(queue["socket"]).parts
-              and isinstance(queue["subjectTenants"], dict)
-              and all(isinstance(v, str) and v for v in queue["subjectTenants"].values()), "QUEUE_PROFILE")
-        if "proof" in queue:
-            proof = queue["proof"]
-            check(type(queue["proofWaitSeconds"]) is int and queue["proofWaitSeconds"] > 0
-                  and set(proof) == {"subject","keyHash","fingerprint","provider","uri"}
-                  and proof["subject"] in queue["subjectTenants"] and all(isinstance(v,str) and v for v in proof.values())
-                  and all(re.fullmatch("[0-9a-f]{64}", proof[k]) for k in ("keyHash","fingerprint")),
-                  "WORKER_PROOF_PROFILE")
-        check(set(cfg["probe"]) == {"C_R3_INPUTS","C_R3_INPUTS_SHA256","C_INSTALLATION_PROFILE",
-                                    "C_INSTALLATION_PROFILE_SHA256"}, "PROBE_BINDINGS")
-        import pwd
-        check(re.fullmatch("[a-z_][a-z0-9_-]{0,30}", user := cfg["runner"]) and pwd.getpwnam(user).pw_uid != 0, "RUNNER_ACCOUNT")
-        check(isinstance(cfg.get("runnerName", user), str) and cfg.get("runnerName", user).strip(), "RUNNER_NAME")
-        check(cfg["environment"] == "ouf-vps-privileged" and isinstance(cfg["reviewerIds"], list)
-              and cfg["reviewerIds"] and all(type(i) is int and i > 0 for i in cfg["reviewerIds"]), "REVIEW_POLICY")
-    commit = cfg["deployCommit" if initial else "commit"]
-    check(re.fullmatch("[0-9a-f]{40}", commit), "COMMIT_REQUIRED")
-    safe(REPO)
-    safe(metadata := REPO / ".git")
-    check(metadata.is_dir(), "ROOT_OWNED_CLONE_REQUIRED")
-    def git(*args):
-        return subprocess.check_output(["/usr/bin/git", "-C", str(REPO), *args], stderr=subprocess.DEVNULL,
-                                       env={"PATH": "/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"})
-    check(git("rev-parse", "HEAD").strip() == commit.encode("ascii"), "CHECKOUT_COMMIT_DRIFT")
-    def blob(name): return git("cat-file", "blob", commit + ":" + name)
-    safe(installer := Path(__file__).absolute())
-    check(installer.read_bytes() == blob("scripts/install-ouf-a2.py"), "BOOTSTRAP_DRIFT")
-    if initial: return blob("tools/privileged_executor/bootstrap.py"), raw
-    files = {ROOT / "lock": (b"", 0o600),
-             ENTRY: (blob("scripts/ouf-a2-executor"), 0o755),
-             RULE: (f'{user} ALL=(root) NOPASSWD: NOSETENV: {ENTRY} ""\n'.encode(), 0o440)}
+def legacy_bindings(cfg, common):
+    required = common | {"installRoot", "leaseJournal", "roleCids", "roleTables", "originalProfile",
+                         "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue"}
+    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks",
+                "r3RenewalWaitSeconds", "r3ObservationSeconds"}
+    check(required <= set(cfg) <= required | optional and type(cfg["readinessPort"]) is int
+          and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
+    check(all(Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal")), "INSTALL_PROFILE_BINDINGS")
+    check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
+    queue = cfg["queue"]
+    required_queue = {"container", "socket", "role", "database", "subjectTenants"}
+    check(set(queue) == required_queue
+          and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", queue[k]) for k in ("container", "role", "database"))
+          and re.fullmatch(r"/[A-Za-z0-9_./-]+", queue["socket"]) and ".." not in Path(queue["socket"]).parts
+          and isinstance(queue["subjectTenants"], dict)
+          and all(isinstance(v, str) and v for v in queue["subjectTenants"].values()), "QUEUE_PROFILE")
+    check(set(cfg["probe"]) == {"C_R3_INPUTS","C_R3_INPUTS_SHA256","C_INSTALLATION_PROFILE",
+                                "C_INSTALLATION_PROFILE_SHA256"}, "PROBE_BINDINGS")
+
+
+def legacy_books(cfg, files, blob, git):
     ops = ("start", "stop", "issue", "upgrade", "probe")
     roles = set(cfg["runbooks"])
     last = max((int(role.removeprefix("start-")) for role in roles
@@ -195,7 +168,7 @@ def inspect(profile, *, initial=False):
               and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
-        if "rowModel" in cfg.get("semantic", {}):
+        if "rowModel" in cfg.get("semantic", {}) or "generation" in cfg["modules"].get("semantic", {}):
             # The shared wrapper keeps its bytes. The new site changes its role.
             # Reproduce the displaced pins from the installation or archived proof.
             old = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
@@ -254,20 +227,98 @@ def inspect(profile, *, initial=False):
         book = ROOT / "books" / role
         spec["path"] = str(book)
         files[book] = (raw_book, 0o600)
+    check(len({cfg["retainedName"], cfg["failedName"], cfg["originalProfile"]["containerName"]}) == 3
+          and len(set(cfg["roleCids"])) == len(set(cfg["roleTables"])) == 2, "INSTALLATION_IDENTITIES")
+    if "nextSuccessorImage" in cfg:
+        check(all(f"{cfg['retainedName']}-v{head}" not in (cfg["failedName"], cfg["originalProfile"]["containerName"])
+                  for head in (28, *range(29, last - 1))),
+              "INSTALLATION_IDENTITIES")
+
+
+def inspect(profile, *, initial=False):
+    safe(profile)
+    check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
+    raw = profile.read_bytes()
+    cfg = json.loads(raw, object_pairs_hook=None if initial else unique_keys)
+    if not initial:
+        check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
+        ordinary = "d213" in cfg or "d213Gateway" in cfg
+        common = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
+                  "environment", "socket", "modules"}
+        check(common <= set(cfg) and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
+              and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
+              and Path(cfg["socket"]).is_absolute(), "INSTALL_PROFILE_FIELDS")
+        if ordinary:
+            check(set(cfg) <= common | {"gateway", "runnerName", "fingerprintKeyFile", "d213", "d213Gateway"},
+                  "OBSOLETE_R3_PROFILE_REGENERATE")
+            check(("d213" in cfg) != ("d213Gateway" in cfg) and {"gateway", "fingerprintKeyFile"} <= cfg.keys(),
+                  "D213_PROFILE_REQUIRED")
+        else:
+            legacy_bindings(cfg, common)
+        import pwd
+        check(re.fullmatch("[a-z_][a-z0-9_-]{0,30}", user := cfg["runner"]) and pwd.getpwnam(user).pw_uid != 0, "RUNNER_ACCOUNT")
+        check(isinstance(cfg.get("runnerName", user), str) and cfg.get("runnerName", user).strip(), "RUNNER_NAME")
+        check(cfg["environment"] == "ouf-vps-privileged" and isinstance(cfg["reviewerIds"], list)
+              and cfg["reviewerIds"] and all(type(i) is int and i > 0 for i in cfg["reviewerIds"]), "REVIEW_POLICY")
+    commit = cfg["deployCommit" if initial else "commit"]
+    check(re.fullmatch("[0-9a-f]{40}", commit), "COMMIT_REQUIRED")
+    safe(REPO)
+    safe(metadata := REPO / ".git")
+    check(metadata.is_dir(), "ROOT_OWNED_CLONE_REQUIRED")
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "-C", str(REPO), *args], stderr=subprocess.DEVNULL,
+                                       env={"PATH": "/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"})
+    check(git("rev-parse", "HEAD").strip() == commit.encode("ascii"), "CHECKOUT_COMMIT_DRIFT")
+    def blob(name): return git("cat-file", "blob", commit + ":" + name)
+    safe(installer := Path(__file__).absolute())
+    check(installer.read_bytes() == blob("scripts/install-ouf-a2.py"), "BOOTSTRAP_DRIFT")
+    if initial: return blob("tools/privileged_executor/bootstrap.py"), raw
+    files = {ROOT / "lock": (b"", 0o600),
+             ENTRY: (blob("scripts/ouf-a2-executor"), 0o755),
+             RULE: (f'{user} ALL=(root) NOPASSWD: NOSETENV: {ENTRY} ""\n'.encode(), 0o440)}
+    if not ordinary:
+        legacy_books(cfg, files, blob, git)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
-    files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
+    files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources(ordinary=ordinary)})
     renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
     for directory, names in (
             ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
             ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
-            ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
+            ("tools/cert_autorenew", ("main.py", "deposit.py", "flow.py", "model.py", "ack.py", "change.py", "rotation.py", "common.py", "certs.py",
                                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
                                      "TlsProbe.class"))):
         files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
+    if "semanticT2Base" in cfg:
+        tls = ROOT / "lib" / "r3_cert"
+        for name in ("r3.py", "model.py", "flow.py", "ack.py", "main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py", "TlsProbe.class"):
+            files[tls / name] = (blob("tools/cert_autorenew/" + name), 0o600)
+        files[tls / "renewable_tls.py"] = (blob("tools/semantic_provider_r3/renewable_tls.py"), 0o600)
+        for unit in ("ouf-r3-cert-renewal.service", "ouf-r3-cert-renewal.timer"):
+            files[tls / unit] = (blob("ops/systemd/" + unit), 0o600)
     package = ROOT / "lib" / "module_release"
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    if ordinary:
+        check(contract.matches(contract.NAME, cfg.get("runnerName")), "D213_RUNNER_NAME_REQUIRED")
+    if "d213Gateway" in cfg:
+        projection = cfg["d213Gateway"]
+        check("gateway" in cfg and set(projection) - {"catalogue"} == {"sourceSha256", "zipSha256", "path", "sha256"}
+              and all(re.fullmatch("[0-9a-f]{64}", projection[k]) for k in ("sourceSha256", "zipSha256", "sha256")),
+              "D213_GATEWAY_BINDING")
+        if "catalogue" in projection:
+            pin = projection["catalogue"]
+            check(set(pin) == {"template", "frame", "tenant", "mirror", "commit", "base", "destination", "policy", "search"}
+                  and set(pin["search"]) == {"kind", "intent", "iri"}
+                  and pin["search"]["kind"] in ("CLASS", "PROPERTY")
+                  and all(isinstance(v, str) and v for v in pin["search"].values())
+                  and all(re.fullmatch("[0-9a-f]{64}", pin[k]) for k in ("template", "frame", "mirror", "destination", "policy"))
+                  and re.fullmatch("sha256:[0-9a-f]{64}", pin["base"]) and re.fullmatch("[0-9a-f]{40}", pin["commit"])
+                  and isinstance(pin["tenant"], str) and pin["tenant"], "D213_CATALOGUE_BINDING")
+        book_file({k: projection[k] for k in ("path", "sha256")}, "D213_GATEWAY")
+    if "d213" in cfg:
+        draft_journal(cfg)
     check("sourceApiQuota" not in cfg or (isinstance(quota := cfg["sourceApiQuota"], dict) and quota.keys() == {*QUOTA_DB_FIELDS.values(), "adapterRole"}
           and contract.valid_semantic_database({key: quota[field] for key, field in QUOTA_DB_FIELDS.items()})
           and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
@@ -285,7 +336,15 @@ def inspect(profile, *, initial=False):
         dns = types.ModuleType("semantic_dns_policy")
         exec(compile(files[ROOT / "lib/semantic_dns_policy.py"][0], "semantic_dns_policy.py", "exec"), dns.__dict__)
         dns.profile_binding(cfg)
-    check(isinstance(cfg["modules"], dict) and "onboarding" in cfg["modules"], "MODULE_PROFILE_REQUIRED")
+    check(isinstance(cfg["modules"], dict), "MODULE_PROFILE_REQUIRED")
+    if ordinary:
+        expected = {"onboarding", "udp", "ingestion", "semantic"}
+        modules = cfg["modules"]
+        check(not modules if "d213" in cfg else
+              set(modules) in (expected, expected | {"mcp"}) and "catalogue" in cfg["d213Gateway"]
+              and all("install" in m and "generation" in m for m in modules.values()), "D213_MODULES_REQUIRED")
+    else:
+        check("onboarding" in cfg["modules"], "MODULE_PROFILE_REQUIRED")
     if any("install" in profile or "configDelta" in profile for profile in cfg["modules"].values()):
         # Resolve relative imports exclusively from the same pinned Git blobs.
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,12 +375,6 @@ def inspect(profile, *, initial=False):
             safe(journal)
             check(journal.is_dir() and stat.S_IMODE(journal.stat().st_mode) == 0o700, "PRIVATE_MODULE_JOURNAL")
         safe(Path(module_profile["nsenter"]))
-    check(len({cfg["retainedName"], cfg["failedName"], cfg["originalProfile"]["containerName"]}) == 3
-          and len(set(cfg["roleCids"])) == len(set(cfg["roleTables"])) == 2, "INSTALLATION_IDENTITIES")
-    if "nextSuccessorImage" in cfg:
-        check(all(f"{cfg['retainedName']}-v{head}" not in (cfg["failedName"], cfg["originalProfile"]["containerName"])
-                  for head in (28, *range(29, last - 1))),
-              "INSTALLATION_IDENTITIES")
     # Older installers delivered these same lib/books paths without an inventory.
     # Adopt only the reviewed paths on the first upgrade, never scan the tree.
     owned = sorted(p.relative_to(ROOT).as_posix() for p in files
@@ -347,13 +400,68 @@ def fingerprint(data, mode):
     return {"sha256": sha(data), "mode": oct(mode)}
 
 
+def draft_journal(cfg):
+    binding = cfg["d213"]
+    book_file(binding, "D213_BINDING")
+    draft = json.loads(Path(binding["path"]).read_bytes(), object_pairs_hook=unique_keys)
+    check("semanticR3" not in draft and "install" in draft["modules"]["semantic"]
+          and "r3" not in draft["inventories"]["semantic"]["artifact"], "OBSOLETE_R3_BATCH_REGENERATE")
+    journal = Path(draft["instance"]["journal"])
+    check(draft["status"] == "DRAFT" and journal.name == "journal" and journal.is_absolute(),
+          "D213_JOURNAL_REQUIRED")
+    safe(journal.parent)
+    if os.path.lexists(journal):
+        safe(journal)
+        check(journal.is_dir() and stat.S_IMODE(journal.stat().st_mode) == 0o700, "PRIVATE_MODULE_JOURNAL")
+    return journal
+
+
 def journals(profile_bytes):
-    return {Path(m["journal"]) for m in json.loads(profile_bytes).get("modules", {}).values()}
+    cfg = json.loads(profile_bytes)
+    result = {Path(m["journal"]) for m in cfg.get("modules", {}).values()}
+    if "d213" in cfg:
+        result.add(draft_journal(cfg))
+    return result
+
+
+def retain_renewal(files, paths, profile, inventory, previous):
+    """Keep the former timer self-contained until retirement, outside the ordinary import path."""
+    tls = ROOT/"lib/r3_cert"
+    if tls/"r3.py" not in previous:
+        return
+    retained = {p for p in previous if p.parent == tls}
+    for path in retained:
+        check(existing(path), "PREVIOUS_RENEWAL_REQUIRED")
+        files[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    if tls/"profile.json" not in retained:
+        check(existing(profile), "PREVIOUS_RENEWAL_REQUIRED")
+        files[tls/"profile.json"] = (profile.read_bytes(), 0o600)
+        # r3.py imports only these two functions from pipeline. Keep its old policy
+        # and reviewed runbooks private without installing a second A2 entrypoint.
+        files[tls/"pipeline.py"] = (b'from store import complete_policy as policy, prepare_entry_environment\n'
+                                     b'def complete_policy(root): return policy(root / "lib/r3_cert")\n', 0o600)
+        for name in ("runbooks.py", "r3_namespace_recovery.py", "semantic_identity_v25.py"):
+            source = ROOT/"lib"/name
+            check(source in previous and existing(source), "PREVIOUS_RENEWAL_REQUIRED")
+            files[tls/name] = (source.read_bytes(), 0o600)
+    legacy = json.loads(files[tls/"profile.json"][0])
+    for role, book in legacy["runbooks"].items():
+        path = ROOT/"books"/role
+        check(path.parent == ROOT/"books" and path in previous and str(path) == book["path"]
+              and existing(path) and sha(path.read_bytes()) == book["sha256"], "PREVIOUS_RENEWAL_REQUIRED")
+        files[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        retained.add(path)
+    retained.update(p for p in files if p.parent == tls)
+    paths.update(retained)
+    owned = set(json.loads(files[inventory][0]))
+    owned.update(p.relative_to(ROOT).as_posix() for p in retained)
+    files[inventory] = (json.dumps(sorted(owned)).encode(), 0o600)
 
 
 def manifest(files, *, qualify=None):
     inventory = ROOT / "managed-files.json"
     paths = set(files)
+    names = []
     if existing(inventory):
         names = json.loads(inventory.read_bytes())
         check(isinstance(names, list), "INVALID_INSTALL_INVENTORY")
@@ -363,14 +471,24 @@ def manifest(files, *, qualify=None):
                   and rel.as_posix() == name and ".." not in rel.parts, "INVALID_INSTALL_INVENTORY")
             paths.add(ROOT / rel)
     profile = ROOT / "profile.json"
+    current = json.loads(files[profile][0])
     new_journals = journals(files[profile][0])
     protected = {ROOT / "state"} | new_journals
     previous = profile.read_bytes() if existing(profile) else None
     protected.update(journals(previous) if previous is not None else ())
-    # A profile without T2 doesn't load the transition helper in inspect().
-    if previous and "semanticT2Base" not in json.loads(files[profile][0]):
-        check(not json.loads(previous).get("semanticT2Base", {}).get("releases"),
-              "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
+    # Keep a complete, private return copy before replacing the old executor.
+    # No command or library is loaded from this archive by the new installer.
+    prior = json.loads(previous) if previous else {}
+    preserve = "d213" in current and "runbooks" in prior
+    if preserve:
+        check(not any(os.path.lexists(ROOT / "state" / name) for name in
+                      ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_T2_RETIREMENT_RUN_ACTIVE")
+        check(existing(inventory) and all(existing(ROOT / name) for name in names),
+              "PREVIOUS_INVENTORY_REQUIRED")
+    elif "semanticT2Base" not in current:
+        check(not prior.get("semanticT2Base", {}).get("releases"), "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
+    if "d213" in current or "d213Gateway" in current:
+        retain_renewal(files, paths, profile, inventory, {ROOT/name for name in names})
     check(all(d.exists() or not any(p in d.parents for p in protected) for d in new_journals), "PROTECTED_INSTALL_STATE")
     helper = types.ModuleType("release_fingerprints")
     exec(files[ROOT / "lib/module_release/fingerprints.py"][0], helper.__dict__)
@@ -390,6 +508,10 @@ def manifest(files, *, qualify=None):
         else:
             action = "replace"
         spec[str(path)] = {"action": action, "before": before, "after": after}
+    if preserve:
+        spec[str(profile)]["preserve"] = "pre-d213.json"
+    if "d213" in current or "d213Gateway" in current:
+        return spec
     return getattr(sys.modules.get("semantic_t2_install_books"), "review_profile_transition", lambda spec, *_: spec)(spec, profile, previous, files[profile][0], installation_lock, qualify)
 
 
@@ -417,18 +539,40 @@ def visudo(*args):
     subprocess.run(["/usr/sbin/visudo", "-c", *args], check=True, stdout=subprocess.DEVNULL)
 
 
+def preserve_executor(spec, cleanup):
+    destination = ROOT / "pre-d213.json"
+    entries = {}
+    for name, row in spec.items():
+        path = Path(name)
+        if row["before"] is not None:
+            check(existing(path) and (path in (ENTRY, RULE) or path.is_relative_to(ROOT)), "PREVIOUS_FILE_REQUIRED")
+            entries[name] = dict(mode=stat.S_IMODE(path.stat().st_mode), content=path.read_bytes().hex())
+    raw = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+    if not existing(destination):
+        staged = stage(destination, raw, 0o600, cleanup)
+        os.link(staged, destination)
+        staged.unlink()
+        sync_dir(ROOT)
+    check(stat.S_IMODE(destination.stat().st_mode) == 0o600 and destination.read_bytes() == raw,
+          "PREVIOUS_ARCHIVE_DRIFT")
+
+
 def install(files, spec, *, directories=None, readback=None, root_action=None):
     changed = [Path(p) for p, row in spec.items() if row["action"] != "unchanged"]
     changed.sort(key=lambda p: p == RULE)
     visudo()
     with ExitStack() as cleanup:
+        if spec.get(str(ROOT / "profile.json"), {}).get("preserve"):
+            preserve_executor(spec, cleanup)
         staged = {}
         if RULE in changed:
             staged[RULE] = stage(RULE, *files[RULE], cleanup)
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+        tls = ROOT / "lib/r3_cert"
+        tls_dirs = (tls,) if tls / "r3.py" in files else ()
+        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", *tls_dirs, ROOT / "books",
                                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if root_action == "create" or (root_action is None and not directory.exists()):
                 directory.mkdir(mode=0o700)
@@ -490,20 +634,66 @@ def installation_lock(*, nonblocking=False):
         os.close(fd)
 
 
+def finish_recovery(profile):
+    """Last D-213 step. Stage the reviewed source only, never import from the batch."""
+    safe(profile)
+    safe(ROOT / "profile.json")
+    policy = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
+    commit = policy["commit"]
+    check(re.fullmatch("[0-9a-f]{40}", commit) and policy == json.loads(profile.read_bytes(), object_pairs_hook=unique_keys)
+          and "d213Gateway" in policy, "INSTALL_PROFILE_DRIFT")
+    safe(REPO)
+    safe(REPO / ".git")
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "--no-replace-objects", "-C", str(REPO), *args],
+            env={"PATH": "/usr/bin:/bin", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""})
+    check(git("rev-parse", "HEAD").strip() == commit.encode()
+          and git("cat-file", "blob", commit + ":scripts/install-ouf-a2.py") == Path(__file__).read_bytes(),
+          "BOOTSTRAP_DRIFT")
+    with tempfile.TemporaryDirectory() as work:
+        paths = ["scripts/platform-restart.py", "ops/vps/systemd/ouf-platform-start.service",
+                 "config/site-profile/profile.schema.json", "tools/row_model_profiles/__init__.py"]
+        for package, modules in {
+            "site_profile": "__init__ schema recovery window",
+            "module_release": "__init__ contract frame public_output fingerprints supervised_gate",
+            "platform_restart": "__init__ profile controller docker identity recovery install",
+        }.items():
+            paths.extend(f"tools/{package}/{module}.py" for module in modules.split())
+        for name in paths:
+            target = Path(work) / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git("cat-file", "blob", commit + ":" + name))
+        sys.path.insert(0, work)
+        try:
+            from tools.site_profile import recovery
+            try:
+                recovery.finish(profile.parent)
+            except (recovery.profile.Held, recovery.install.Held) as error:
+                raise ValueError(str(error)) from None
+        finally:
+            sys.path.remove(work)
+    print("OUF_RECOVERY_ENABLED")
+
+
 def main(argv=None) -> None:
     class Arguments(argparse.ArgumentParser):
         def error(self, message): raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
     cli = Arguments(description=__doc__, allow_abbrev=False)
-    cli.add_argument("mode", choices=("bootstrap", "plan", "apply"))
+    cli.add_argument("mode", choices=("bootstrap", "plan", "apply", "finish"))
     cli.add_argument("profile", type=Path)
     cli.add_argument("--profile-kind", choices=("initial", "promotion", "complete"), default="complete")
     cli.add_argument("--operation")
     cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
     args = cli.parse_args(argv)
-    check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
+    check(args.mode in ("plan", "finish") or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
+    if args.mode == "finish":
+        check(args.profile_kind == "complete" and args.profile.name == "a2.json" and not
+              (args.operation or args.target_id or args.plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
+        finish_recovery(args.profile)
+        return
     if args.profile_kind == "promotion":
         check(args.mode in ("plan", "apply") and args.operation and args.target_id,
               "INSTALL_ARGUMENTS_REQUIRED")

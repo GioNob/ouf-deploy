@@ -1,0 +1,107 @@
+name: D-213 PostgreSQL
+on:
+  workflow_dispatch:
+    inputs:
+      until:
+        description: Scadenza UTC della distinta, come nel preflight (AAAA-MM-GGThh:mm:ssZ)
+        type: string
+        required: true
+env:
+  WINDOW_END: ${{ inputs.until }}
+permissions: {}
+concurrency:
+  group: ouf-vps-privileged-operations
+  cancel-in-progress: false
+jobs:
+  intent:
+    if: github.ref_protected && github.ref_name == github.event.repository.default_branch && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.intent.outputs.digest }}
+    steps:
+      - id: intent
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os
+          e = os.environ
+          scope = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"], operation="d213-databases", until=e["WINDOW_END"])
+          with open(e["GITHUB_OUTPUT"], "a") as out:
+              print("digest=" + hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), file=out)
+          PY
+  plan:
+    needs: intent
+    name: plan ${{ needs.intent.outputs.digest }}
+    runs-on: &host [self-hosted, Linux, X64, ouf-vps-test]
+    permissions: &read {contents: read, actions: read, deployments: read}
+    timeout-minutes: 10
+    env:
+      PHASE: plan
+      DIGEST: ${{ needs.intent.outputs.digest }}
+    outputs: &outputs
+      digest: ${{ steps.call.outputs.digest }}
+    steps: &steps
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: call
+        env:
+          REVIEW_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 -I -B - <<'PY'
+          import json, os, re, runpy
+          e = os.environ
+          req = dict(run=e["GITHUB_RUN_ID"], attempt="1", commit=e["GITHUB_SHA"],
+                     operation="d213-databases", until=e["WINDOW_END"], phase=e["PHASE"], digest=e["DIGEST"])
+          result = runpy.run_path(".github/scripts/release_review.py")["module_call"](req)
+          expected = {"plan": "PLANNED", "apply": "READY", "bootstrap": "CREATED"}
+          if result["status"] != expected[req["phase"]] or not re.fullmatch("[0-9a-f]{64}", result["digest"]):
+              raise SystemExit("INVALID_EXECUTOR_RESPONSE")
+          with open(e["GITHUB_STEP_SUMMARY"], "a") as out:
+              if req["phase"] == "plan":
+                  facts = ["Creare PostgreSQL separato e cinque banche vuote. Conservare i vecchi dati.",
+                           "Installare Onboarding, attivare il Gateway privato, poi installare Semantic, UDP, Ingestion e MCP.",
+                           "Sono inclusi immagini, configurazioni e migrazioni della distinta " + result["batchSha256"],
+                           "Impronta del trasporto " + result["transportSha256"],
+                           "Verificare deposito, artefatti e provenienza. Salvare ogni banca prima delle migrazioni.",
+                           "Verificare SQL e ricerca locale. Apertura con approvazione separata. Rifiuta se qualcosa cambia.",
+                           "Revisione " + req["commit"] + " - Scadenza UTC " + result["until"]]
+                  if result["detachPredecessor"]:
+                      facts.append("Prima dei moduli distaccare la guardia precedente solo a ruoli fermi, lease chiusa, nft vuoto e copia verificata.")
+                  if result.get("gatewaySha256"):
+                      facts.extend(["Gateway AVVIO privato, senza chatbot, THS completa o Internet.",
+                                    "Fotografia APISIX e proiezione AVVIO " + result["gatewaySha256"]])
+                  runpy.run_path(".github/scripts/release_review.py")["approval"](out, "apply", result["digest"], facts)
+              else:
+                  print(json.dumps(result, sort_keys=True), file=out)
+          with open(e["GITHUB_OUTPUT"], "a") as out:
+              print("digest=" + result["digest"], file=out)
+          PY
+  review_apply:
+    needs: plan
+    name: review apply ${{ needs.plan.outputs.digest }}
+    environment: ouf-vps-privileged
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Review recorded"
+  apply:
+    needs: [plan, review_apply]
+    name: apply ${{ needs.plan.outputs.digest }}
+    runs-on: *host
+    permissions: *read
+    timeout-minutes: 30
+    env:
+      PHASE: apply
+      DIGEST: ${{ needs.plan.outputs.digest }}
+    outputs: *outputs
+    steps: *steps
+  bootstrap:
+    needs: apply
+    name: bootstrap ${{ needs.apply.outputs.digest }}
+    runs-on: *host
+    permissions: *read
+    timeout-minutes: 40
+    env:
+      PHASE: bootstrap
+      DIGEST: ${{ needs.apply.outputs.digest }}
+    steps: *steps

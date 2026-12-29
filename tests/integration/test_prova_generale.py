@@ -1,0 +1,743 @@
+"""Offline only. No engine, network, PKI or credentials."""
+from pathlib import Path
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import prova_generale as lab
+
+
+class PostgresProof(unittest.TestCase):
+    def test_inventory_matches_packaged_history_including_checksums(self):
+        import test_postgres_generation as pg
+        with tempfile.TemporaryDirectory() as folder:
+            for version in range(4, 127):
+                (Path(folder) / f"V{version}__example.sql").write_bytes(b"SELECT 1;")
+            _, rows, _ = pg.java_sql("onboarding", [folder])
+            self.assertEqual((len(rows), rows[-1]["version"]), (123, "126"))
+            self.assertEqual(pg.java_sql("onboarding", [folder], rows)[1], rows)
+            (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 2;")
+            with self.assertRaises(ValueError) as error:
+                pg.java_sql("onboarding", [folder], rows)
+            self.assertIn("onboarding V125", lab.prova_postgres.diagnostic("onboarding", error.exception))
+            with self.assertRaises(ValueError):
+                pg.java_sql("onboarding", [folder], rows[:-1])
+            (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 1;")
+            (Path(folder) / "V127__future.sql").write_bytes(b"SELECT 1;")
+            future = rows + [dict(rows[-1], version="127", script="V127__future.sql")]
+            self.assertEqual(pg.java_sql("onboarding", [folder], future)[1], future)
+
+    def check_failure(self, stderr, expected):
+        result = subprocess.CompletedProcess([], 1, b"PRIVATE", stderr)
+        output = io.StringIO()
+        with patch.object(lab.subprocess, "run", return_value=result) as invoke, contextlib.redirect_stdout(output):
+            with self.assertRaises(expected) as caught:
+                lab.run(lab.sys.executable, "-B", lab.HERE/"test_postgres_generation.py",
+                        "SeparatePostgres.test_real_migrations")
+            lab.position(caught.exception)
+        invoke.assert_called_once()
+        self.assertNotIn("PRIVATE", output.getvalue() + str(caught.exception))
+        return output.getvalue()
+
+    def test_statement_error_stops_and_exports_only_location_and_code(self):
+        exc = subprocess.CalledProcessError(3, ["PRIVATE"], stderr=(
+            b"psql:<stdin>:17: ERROR:  23505: PRIVATE\nDETAIL: PRIVATE\n"
+            b"psql: error: connection to PRIVATE failed: Connection refused\n"))
+        exc.migration_version = "124"
+        record = lab.prova_postgres.diagnostic("onboarding", exc)
+        self.assertEqual(record, "PostgreSQL onboarding V124 SQL 17 CalledProcessError SQLSTATE 23505 STOP")
+        output = self.check_failure(record.encode() + b"\nPRIVATE", ValueError)
+        self.assertIn("Motivo " + record, output)
+
+    def test_mcp_transaction_locates_script_even_before_ledger_insert(self):
+        scripts = ["SELECT 1;\n", "SELECT\n PRIVATE;\n"]
+        prefix = ("BEGIN;\n" + scripts[0] + "\nINSERT INTO ledger DEFAULT VALUES;\n" + scripts[1]).encode()
+        stderr = b"psql:<stdin>:6: ERROR:  42703: PRIVATE"
+        for sql in (prefix, prefix + b"\nCOMMIT;"):
+            self.assertEqual(lab.prova_postgres.mcp_version(stderr, sql, scripts), 2)
+        self.assertIsNone(lab.prova_postgres.mcp_version(stderr.replace(b":6:", b":4:"), prefix, scripts))
+
+    def test_failed_launch_does_not_retry_or_print_arguments(self):
+        for error in (PermissionError("PRIVATE"), subprocess.TimeoutExpired(["PRIVATE"], 1200)):
+            with patch.object(lab.subprocess, "run", side_effect=error), self.assertRaises(ValueError) as caught:
+                lab.run(lab.sys.executable, "-B", lab.HERE/"test_postgres_generation.py")
+            self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_wait_only_for_recognised_startup_and_connection_failures(self):
+        for error in (b"psql: error: connection to PRIVATE failed: Connection refused",
+                      b"psql: error: connection to PRIVATE failed: FATAL:  the database system is starting up",
+                      b"psql:<stdin>:2: FATAL:  57P03: PRIVATE",
+                      b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"):
+            exc = subprocess.CalledProcessError(2, ["PRIVATE"], stderr=error)
+            record = lab.prova_postgres.diagnostic("mcp", exc)
+            self.assertIn("Motivo " + record, self.check_failure(record.encode(), TimeoutError))
+
+    def test_unknown_and_malformed_fail_closed(self):
+        for exc in (AssertionError("PRIVATE"), ValueError("PRIVATE"), PermissionError("PRIVATE"),
+                    subprocess.CalledProcessError(1, ["PRIVATE"], stderr=b"FATAL:  28P01: PRIVATE")):
+            record = lab.prova_postgres.diagnostic("mcp", exc)
+            self.assertIn(type(exc).__name__, self.check_failure(record.encode(), ValueError))
+        for raw in (b"PRIVATE", b"PostgreSQL PRIVATE SQL 2 ValueError SQLSTATE 08001 RETRY", b""):
+            self.check_failure(raw, ValueError)
+
+
+class Rehearsal(unittest.TestCase):
+    def test_timer_without_r3(self):
+        self.check_timer({"storage":"storage-ca"})
+
+    def test_timer_waits_for_both_delegates_before_advancing_clock(self):
+        self.check_timer({"storage":"storage-ca", "r3-provider":"r3-ca"})
+
+    def check_timer(self, owners):
+        from tools.cert_autorenew import authority, manager
+        base = self.root/"new"
+        base.mkdir()
+        rows = {k:dict(adapter="authority", days=365, advance=120, overlapDays=91,
+                       files=[dict(path=str(base/k))]) for k in ("ca", *owners.values())}
+        for role, issuer in owners.items():
+            adapter = role.split("-")[0]
+            rows[issuer].update(adapter=adapter, authority=issuer, names=[])
+            rows[role] = dict(adapter=adapter, authority=issuer, names=["fixture"], days=90, advance=30)
+        table = dict(inventory=dict(generation=self.root.name, root=str(base), caSha256="initial"), rows=rows)
+        (base/"tls.json").write_text(json.dumps(table))
+        for key in owners.values():
+            (base/key).write_bytes(b"old")
+        (self.root/"owner").write_text('"fixture"')
+        states = dict(ca=dict(phase=authority.HOLD, old="initial", latest=1, until=2))
+        for key in owners:
+            states[key] = dict(phase=manager.DONE, force=False, renewCA=False)
+        clock = self.root/"overlap-observed.json"
+        with patch.object(lab, "transaction", side_effect=lambda root, role:states[role]), \
+                patch.object(lab, "docker", return_value="fixture") as engine, patch.object(lab, "run") as timer:
+            for key, issuer in owners.items():
+                with self.assertRaises(TimeoutError):
+                    lab.rotate_authority(self.root)
+                self.assertFalse(clock.exists())
+                states[key]["caPhase"] = "overlap"
+                (base/issuer).write_bytes(b"new")
+            with self.assertRaises(TimeoutError):
+                lab.rotate_authority(self.root)
+            self.assertTrue(clock.exists())
+            self.assertEqual(set(lab.load(base/"certificate-settings.json")["rows"]), {"ca", *owners.values()})
+            if "r3-provider" not in owners:
+                engine.assert_not_called()
+            timer.assert_any_call("systemctl", "start", "ouf-certificati.timer")
+            (base/"ca.pem").write_bytes(b"new")
+            states["ca"].update(phase=manager.DONE, result="RINNOVATO", new=lab.d213.sha(b"new"))
+            for key in owners:
+                states[key]["caPhase"] = "finished"
+            lab.rotate_authority(self.root)
+            timer.assert_called_with("systemctl", "stop", "ouf-certificati.timer")
+            states["storage"]["caPhase"] = "overlap"
+            with self.assertRaises(ValueError):
+                lab.verified_delegates(self.root, table)
+
+    def test_renewal_uses_workflow_budget_and_shutdown_stops_its_timer(self):
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn("$step != rinnova", script)
+        (self.root/"authority-start.json").touch()
+        with patch.object(lab, "stop_label"), patch.object(lab, "run") as run:
+            lab.stop(self.root, "fixture")
+        run.assert_any_call("systemctl", "stop", "ouf-certificati.timer")
+        run.assert_any_call("systemctl", "stop", "ouf-certificati.service")
+
+    def test_permessi_window_and_refresh(self):
+        workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
+        minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn(f"[[ $step == permessi ]] && limit={minutes*60}", script)
+        main = Path(lab.__file__).read_text().split('elif args.step == "permessi":')[1]
+        self.assertLess(main.index('install(root,out,name)'), main.index('refresh(out)'))
+        self.assertLess(main.index('refresh(out)'), main.index('permissions(root,site,out,prepare_after'))
+
+    def test_missing_approved_producer_stops_before_refresh(self):
+        lab.save(self.root/"d213.json", dict(access=dict(files={
+            "tokens-authorization.json":"a"*64, "tokens-ingestion.json":"b"*64})))
+        lab.save(self.root/"tokens-authorization.json", {})
+        with patch.object(lab.renew, "main", return_value=0) as renew, self.assertRaises(ValueError):
+            lab.refresh(self.root)
+        renew.assert_not_called()
+
+    def test_initial_observation_retries_without_a_supervisor(self):
+        from tools.cert_autorenew import manager
+        (self.root/"new").mkdir()
+        lab.save(self.root/"new/tls.json", dict(rows={"semantic":dict(adapter="internal")}))
+        state = dict(initial=True, phase=manager.WAIT, reason="MissingAck")
+        with patch.object(lab, "transaction", return_value=state), \
+                patch.object(lab, "certificate_command", return_value=state), \
+                self.assertRaisesRegex(TimeoutError, "^TLS_INITIAL_PENDING$"):
+            lab.rotate(self.root)
+
+    def test_no_fabricated_rejection_for_postgres(self):
+        source = Path(lab.__file__).read_text()
+        self.assertNotIn("fail_once(root)", source)
+        self.assertNotIn('"status":"rejected"', source)
+        self.assertIn('"ritorna"', source)
+
+    def test_lab_truststore_for_semantic_and_ingestion(self):
+        expected = {"-Djavax.net.ssl.trustStore=/trust/cacerts",
+                    "-Djavax.net.ssl.trustStoreType=PKCS12",
+                    "-Djavax.net.ssl.trustStorePassword=changeit"}
+        site = dict(root="/new", iamHost="iam.lab.test", iamPort=8443, realm="lab",
+                    domain="lab.test", gatewayPort=443, audience="lab", tenant="lab",
+                    files={"ca.pem":"a"*64, "truststore":"b"*64},
+                    origin=dict(modules={"semantic":{"database":"old"}}, sourceCid="old", sourceSystem="old"))
+        ctx = dict(urls={"public":"https://lab.test"}, env={"ingestion":{}, "semantic":{}})
+        with self.subTest("semantic"), patch("tools.site_profile.csv_config.properties", return_value={}):
+            binds = []
+            env = lab.d213.application(site, "semantic", {"port":8080}, self.root, binds, ctx)
+            self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
+            self.assertEqual(env["JDK_JAVA_OPTIONS"], "")
+            self.assertEqual(set(env["_JAVA_OPTIONS"].split()), expected)
+        with self.subTest("ingestion"), patch("tools.site_profile.csv_config.properties", return_value={}):
+            binds = []
+            env = lab.d213.application(site, "ingestion", {"port":8443}, self.root, binds, ctx)
+            self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
+            self.assertEqual(env["JDK_JAVA_OPTIONS"], "")
+            self.assertEqual(set(env["_JAVA_OPTIONS"].split()), expected)
+
+    def test_startup_failure_uses_last_trace_and_only_closed_identifiers(self):
+        import prova_ci as ci
+        stamp = "2026-01-02T03:04:05.000000000Z "
+        trace = ("Error creating bean with name 'codelistStorageWorker': PRIVATE\n"
+                 "Caused by: org.springframework.beans.factory.BeanCreationException: "
+                 "Error creating bean with name 'mappingInstallation': /PRIVATE\n"
+                 "Caused by: java.lang.IllegalArgumentException: ING_MAPPING_BUNDLE_INVALID")
+        first = stamp + json.dumps(dict(stack_trace=trace))
+        result = ci.safe_logs(first, "ingestion")
+        self.assertEqual(result["startupFailure"], dict(bean="mappingInstallation",
+            rootClass="java.lang.IllegalArgumentException", code="ING_MAPPING_BUNDLE_INVALID"))
+        for kind, code in (("NoSuchFileException","MISSING"), ("AccessDeniedException","DENIED")):
+            message = "ING_MAPPING_TOKEN_DIRECTORY_" + code
+            last = trace.replace("ING_MAPPING_BUNDLE_INVALID", message) + f"\nCaused by: java.nio.file.{kind}: /PRIVATE"
+            logs = ci.safe_logs("\n".join([first, stamp+json.dumps(dict(stack_trace=last)),
+                "{}", "[]", "{", '{"stack_trace":123}', "CONFIGURATION_INVALID function=PRIVATE",
+                "Error creating bean with name 'PRIVATE'", "Caused by: PRIVATE"]), "ingestion")
+            self.assertEqual(logs["startupFailure"], dict(bean="mappingInstallation",
+                rootClass="java.nio.file."+kind, code=message))
+            self.assertNotIn("PRIVATE", str(logs))
+            self.assertIn("mappingInstallation", logs["beans"])
+            self.assertIn("java.nio.file."+kind, logs["causes"])
+
+    def test_startup_failure_plain_and_json_for_all_roles(self):
+        import prova_ci as ci
+        trace = ("Error creating bean with name 'flywayInitializer'\n"
+                 "\tat org.example.PRIVATE.start(PRIVATE.java:42)\n"
+                 "Caused by: PRIVATE: ING_MAPPING_BUNDLE_INVALID /PRIVATE")
+        for role in lab.MODULES:
+            for raw in (json.dumps(dict(stack_trace=trace)), "\n".join(
+                    "2026-01-02T03:04:05Z "+line for line in trace.splitlines())):
+                logs = ci.safe_logs(raw, role)
+                self.assertEqual(logs["startupFailure"], dict(bean="flywayInitializer",
+                                 rootClass="UNKNOWN", code="UNKNOWN"))
+                self.assertNotIn("PRIVATE", str(logs))
+        self.assertIsNone(ci.safe_logs(trace.replace("flywayInitializer", "PRIVATE"))["startupFailure"])
+
+    def test_mcp_startup_failure_never_exports_error_detail(self):
+        import prova_ci as ci
+        line = json.dumps(dict(level="ERROR", msg="batch mandate installation failed", error="PRIVATE"))
+        logs = ci.safe_logs(line, "mcp")
+        self.assertEqual(logs["startupFailure"], dict(bean="batchMandate", rootClass="UNKNOWN",
+                                                     code="MCP_BATCH_MANDATE_INSTALLATION_FAILED"))
+        self.assertNotIn("PRIVATE", str(logs))
+        self.assertIsNone(ci.safe_logs(line, "gateway")["startupFailure"])
+        self.assertIsNone(ci.safe_logs(line.replace("failed", "failed PRIVATE"), "mcp")["startupFailure"])
+
+    def test_truststore_diagnostic_never_exports_options(self):
+        import prova_ci as ci
+        prefix = "NOTE: Picked up JDK_JAVA_OPTIONS: "
+        path = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+        logs = ci.safe_logs(prefix + path + " -Dprivate=synthetic")
+        self.assertEqual(logs["labTruststore"], dict(path=True, pkcs12=False, password=False))
+        self.assertNotIn("synthetic", str(logs))
+        self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
+                         dict(path=True, pkcs12=True, password=True))
+        self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+        storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
+        self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])
+        vm = prefix + "\nPicked up _JAVA_OPTIONS: " + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertEqual(ci.safe_logs(vm, "udp")["labTruststore"], dict(path=True, pkcs12=True, password=True))
+
+    def test_hosted(self):
+        source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
+        self.assertIn("runs-on: ubuntu-24.04", source)
+        self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
+        steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(lab.STEPS[-4:], ["rinnova", "controlla", "percorso", "spegni"])
+        simulation = source.index("operations simulate")
+        self.assertLess(steps[-2], simulation)
+        self.assertLess(simulation, steps[-1])
+
+    def test_a_wait_names_its_code_and_never_a_path(self):
+        with self.assertRaises(TimeoutError) as caught:
+            lab.expect(dict(status="RETRY", reason="READINESS_NOT_UP"), "READY")
+        for exc, line in ((caught.exception, "Motivo READINESS_NOT_UP"),
+                          (TimeoutError(110, "timed out", "/private/x"), "Motivo "), (OSError("/private/x"), "Motivo ")):
+            with patch("builtins.print") as said:
+                lab.position(exc)
+            self.assertEqual(said.call_args.args, ("Motivo", line[7:]))
+
+    def test_readiness_keeps_fixed_codes_only(self):
+        raw = b'{"status":"OUT_OF_SERVICE","db":{"details":{"IAM":"WAITING","url":"https://private.example","n":"Rossi"}}}'
+        runtime = Mock(**{"inspect.return_value":{}, "process.return_value":True, "probe.return_value":(503, raw)})
+        (self.root/"udp.json").write_text(json.dumps(dict(container="new-udp", readiness=dict(path="/r", functionsPath=None))))
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            self.assertEqual(lab.readiness(self.root, self.root),
+                [dict(module="udp", process=True, path=dict(http=503, codes=["IAM=WAITING", "status=OUT_OF_SERVICE"]))])
+
+    def test_readiness_names_failed_component_only(self):
+        raw = b'{"status":"DOWN","components":{"db":{"status":"DOWN","details":{"secret":"PRIVATE"}},"readinessState":{"status":"UP"},"privateName":{"status":"DOWN"}}}'
+        runtime = Mock(**{"inspect.return_value":{}, "process.return_value":True, "probe.return_value":(503, raw)})
+        (self.root/"udp.json").write_text(json.dumps(dict(container="new-udp", readiness=dict(path="/r"))))
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            row, = lab.readiness(self.root, self.root)
+        self.assertEqual(row["path"]["notReady"], ["db"])
+        self.assertNotIn("private", str(row).lower())
+        for component in ("startup", "discoveryFrame", "ingestionReadiness", "readinessState"):
+            part = dict(status="OUT_OF_SERVICE", details=dict(reason="PRIVATE"))
+            raw = json.dumps(dict(components={component:part})).encode()
+            self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], [component])
+        raw = b'{"components":{"ingestionReadiness":{"status":"DOWN","details":{"reason":"INGESTION_IAM_UNAVAILABLE"}}}}'
+        self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], ["IAM", "ingestionReadiness"])
+
+    def test_process_diagnostic_and_exact_java_command(self):
+        from tools.module_release import docker, supervised_gate as gate, operation
+        parent, child = self.root/"42", self.root/"57"
+        (parent/"task/42").mkdir(parents=True)
+        child.mkdir()
+        (parent/"status").write_text(f"SigCgt: {gate.TERM:x}\n")
+        (parent/"task/42/children").write_text("57")
+        command = ["java", "-jar", "/app/app.jar"]
+        actual = ["/opt/java/openjdk/bin/java", *command[1:]]
+        doc = dict(Id="test", State=dict(Pid=42, Running=True), Config=dict(Entrypoint=gate.ENTRY))
+        p = dict(gate=dict(command=command), container="test", readiness=dict(path="/r", acceptStatus=[200], jsonStatus="UP"))
+        rt = docker.Docker(p)
+        (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + command))
+        (child/"cmdline").write_bytes(gate.command_line(actual))
+        (self.root/"udp.json").write_text(json.dumps(p))
+        with patch.object(lab.instance, "Docker", return_value=rt), patch.object(rt, "inspect", return_value=doc), \
+                patch.object(rt, "probe", return_value=(200, b'{"status":"UP"}')) as probe, \
+                patch.object(docker, "Path", return_value=parent), patch.object(lab, "Path", return_value=parent), \
+                patch.object(docker.os, "readlink", return_value=actual[0]), patch.object(operation, "snapshot", return_value="same"):
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+            probe.assert_not_called()
+            row, = lab.readiness(self.root, self.root)
+            self.assertEqual(row["processFailure"], "JAVA_LAUNCHER_PATH")
+            self.assertEqual(row["processDifference"], dict(argument=0, category="PATH"))
+            for args, index, category in (
+                (["java", "-Dprivate=PRIVATE", "-Dmore=PRIVATE", *command[1:]], 1, "EXTRA_OPTION"),
+                (["java", command[2]], 1, "MISSING_OPTION"),
+                (["java", "-jar", "/PRIVATE"], 2, "PATH"),
+                (["java", "-PRIVATE", command[2]], 1, "OPTION"),
+                (["/bin/sh", "-c", "PRIVATE"], 0, "SHELL"),
+                (command + ["PRIVATE"], 3, "EXTRA_ARGUMENT"),
+            ):
+                with self.subTest(category=category):
+                    (child/"cmdline").write_bytes(gate.command_line(args))
+                    row, = lab.readiness(self.root, self.root)
+                    self.assertFalse(row["process"])
+                    self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                    self.assertEqual(row["processDifference"], dict(argument=index, category=category))
+                    self.assertNotIn("PRIVATE", str(row))
+            p["gate"]["command"] = actual
+            (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + actual))
+            (self.root/"udp.json").write_text(json.dumps(p))
+            options = lab.access.java_truststore("/storage/PRIVATE").split()
+            (child/"cmdline").write_bytes(gate.command_line([actual[0], *options, *actual[1:]]))
+            for _ in range(2):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+                row, = lab.readiness(self.root, self.root)
+                self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                self.assertEqual(row["processDifference"], dict(argument=1, category="EXTRA_OPTION",
+                                                                 optionGroup="TRUSTSTORE"))
+                self.assertNotIn("PRIVATE", str(row))
+            (child/"cmdline").write_bytes(gate.command_line(actual))
+            self.assertEqual(operation.ready_status(rt, doc, p["readiness"]), 200)
+            with patch.object(docker.os, "readlink", return_value="/other/java"):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+            (child/"cmdline").write_bytes(gate.command_line(actual + ["extra"]))
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+
+    def test_chatbot_diagnostic_uses_installed_live_profile(self):
+        for folder in ("created", "live"):
+            (self.root/folder).mkdir()
+            (self.root/folder/"mcp.json").write_text(json.dumps(dict(container=folder, readiness={})))
+        runtime = Mock(**{"process.return_value": True})
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            self.assertEqual(lab.readiness(self.root, self.root/"created"), [dict(module="mcp", process=True)])
+        runtime.inspect.assert_called_once_with("live")
+
+    def test_m8_direct_launch(self):
+        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"), recovery=lab.DEFAULTS)
+        with patch.object(lab, "load", return_value=dict(uid=11234, root="/m8")), \
+                patch.object(lab, "container") as start:
+            lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
+        args = start.call_args.args[2]
+        self.assertEqual(args[-2:], ["image", "analysis-batch"])
+        self.assertNotIn("--entrypoint", args)
+
+    def test_measurement_excludes_wait(self):
+        with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:
+            with lab.phase(18) as waits:
+                waits[0] = 3000000
+        out.assert_called_once_with("Misura", 18, 6, 3, flush=True)
+
+    def test_download_and_public_logs(self):
+        import prova_ci as ci
+        self.assertEqual(ci.http_exit(429), 75)
+        self.assertEqual(ci.http_exit(502), 75)
+        self.assertEqual(ci.http_exit(410), 2)
+        logs = ci.safe_logs("ERROR Bearer synthetic\npassword=synthetic\n")
+        self.assertEqual(logs["counts"], {"ERROR": 1})
+        self.assertNotIn("synthetic", str(logs))
+        with self.assertRaises(ValueError):
+            ci.pin("udp", "a"*64, "b"*64)
+
+    def test_position_names_our_code_and_hides_values(self):
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for reason in ("CI_PROVENANCE_CHANGED", "valore "+"a1"*20):
+                try:
+                    lab.require(False, reason)
+                except ValueError as exc:
+                    lab.position(exc)
+        self.assertRegex(out.getvalue(), r"Posizione test_prova_generale\.py \d+ ValueError")
+        self.assertIn("Motivo CI_PROVENANCE_CHANGED", out.getvalue())
+        self.assertIn("omesso", out.getvalue())
+        self.assertNotIn("a1a1", out.getvalue())
+
+    def test_download_resume(self):
+        import prova_ci as ci
+        self.enterContext(patch.object(ci, "CI", self.root))
+        sha = lab.d213.sha(b"qualified")
+        artifact = dict(name="image-1", id=2, expires_at="2027-01-01T00:00:00Z",
+                        expired=False, digest="sha256:"+sha)
+        request = self.enterContext(patch.object(ci, "request"))
+        request.side_effect = lambda url, path: path.write_bytes(b"partial")
+        with self.assertRaises(ValueError):
+            ci.download("owner/repo", 1, artifact, "udp", None)
+        self.assertFalse((self.root/"udp.zip").exists())
+        request.side_effect = lambda url, path: path.write_bytes(b"qualified")
+        for _ in range(2):
+            ci.download("owner/repo", 1, artifact, "udp", sha)
+        self.assertEqual(request.call_count, 2)
+        with self.assertRaises(SystemExit) as caught:
+            ci.download("owner/repo", 1, dict(artifact, expired=True), "udp", sha)
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_iam_can_read_group_mount(self):
+        import prova_iam
+        site = dict(iamHost="iam.lab.test", iamPort=8443)
+        (self.root/"new/clients").mkdir(parents=True)
+        self.enterContext(patch.object(prova_iam, "realm", return_value={}))
+        self.enterContext(patch.object(lab, "addresses", return_value={site["iamHost"]:"192.0.2.1"}))
+        self.enterContext(patch.object(lab.os, "chown", create=True))
+        self.enterContext(patch.object(lab, "tls"))
+        start = self.enterContext(patch.object(lab, "container", side_effect=TimeoutError))
+        with self.assertRaises(TimeoutError):
+            lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
+        args = start.call_args.args[2]
+        self.assertEqual(args[args.index("--group-add")+1], "1000")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_bad_zip_never_published(self):
+        source = self.root / "artifact"
+        source.write_bytes(b"bad")
+        dest = self.root / "zip"
+        with self.assertRaises(ValueError):
+            lab.copy_pin(source, dest, lab.d213.sha(b"expected"))
+        self.assertFalse(dest.exists())
+
+    def test_same_bytes_or_refuse(self):
+        dest = self.root / "pin"
+        lab.put(dest, b"a")
+        lab.put(dest, b"a")
+        with self.assertRaises(ValueError):
+            lab.put(dest, b"b")
+        self.assertEqual(dest.read_bytes(), b"a")
+
+    def test_resume_same_approval(self):
+        runner = Mock()
+        runner.plan.return_value = dict(status="PLANNED", planSha256="a"*64)
+        runner.apply.side_effect = [dict(status="RETRY"), dict(status="READY")]
+        with self.assertRaises(TimeoutError):
+            lab.apply(self.root, "pg", runner, {}, "READY")
+        lab.apply(self.root, "pg", runner, {}, "READY")
+        runner.plan.assert_called_once()
+        self.assertEqual(runner.apply.call_args_list[0], runner.apply.call_args_list[1])
+        with self.assertRaises(ValueError):
+            lab.apply(self.root, "pg", runner, {"changed": True}, "READY")
+
+    def test_foreign_container_never_stopped(self):
+        with patch.object(lab, "docker", return_value="") as docker:
+            lab.stop_label("ouf.lab=abc")
+        self.assertEqual(docker.call_count, 1)
+        self.assertIn("label=ouf.lab=abc", docker.call_args.args)
+
+    def test_wrong_lab(self):
+        with self.assertRaises(ValueError):
+            lab.lab_root("../bank")
+
+    def test_compose(self):
+        import hashlib
+        import json
+        import shutil
+        import sys
+        import zipfile
+        sys.path.insert(0, str(lab.HERE.parent))
+        try:
+            from test_site_access import synthetic, package
+            from test_site_generation import script
+        finally:
+            sys.path.pop(0)
+        source = self.root/"input"
+        source.mkdir()
+        site = synthetic(source)
+        root = self.root/"ouf-lab-abc"
+        root.mkdir()
+        data = site["access"]
+        image = "sha256:"+"b"*64
+        cfg = dict(modules={}, gateway=data["gateway"], sources=dict.fromkeys((*lab.MODULES,"gateway"),str(source)),
+                   postgres=image, keycloak=image, apisix=image, m8=image, snapshot=str(source),
+                   applications=dict(onboarding="Onboarding",udp="Udp"))
+        for name, row in {**site["modules"],"gateway":data["gateway"]}.items():
+            ci = row["ci"]
+            shutil.copyfile(source/(ci["zipSha256"]+".zip"), source/(name+".zip"))
+            if name != "gateway":
+                cfg["modules"][name] = dict(ci=ci,memoryMiB=512)
+        mcp = site["modules"]["mcp"]
+        cfg["modules"]["mcp"]["evidenceSha256"] = mcp["evidenceSha256"]
+        shutil.copyfile(source/(mcp["evidenceSha256"]+".zip"),source/"evidence.zip")
+        matrix = source/"contracts/ouf.codelist-exchange.v1/routes.json"
+        matrix.parent.mkdir(parents=True)
+        shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
+        lab.save(source/"policy.json",{})
+        self.enterContext(patch.object(lab.bootstrap,"MCP_INVENTORY",hashlib.sha256(
+            b"".join(hashlib.sha256(script(i)).digest() for i in range(1,39))).hexdigest()))
+        commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
+                       [data["gateway"]["ci"]["sourceCommit"]])
+        self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
+        lab.collect(root,source,cfg)
+        inbox = root/"new/inbox"
+        proof = mcp["schemaProofSha256"]+".json"
+        shutil.copyfile(source/proof,inbox/proof)
+        def certs(root, generated, uid):
+            for name in site["files"]:
+                shutil.copyfile(source/name,inbox/name)
+            generated.update(files=site["files"])
+            lab.certificate_inputs(generated, uid)
+        def engine(*args):
+            if args[0]=="image":
+                return args[-1]
+            if args[0]=="volume":
+                return "abc"
+            return image if args[0]=="inspect" else "999"
+        for name, value in dict(network="a"*64, container="e"*64,schema_proof=mcp["schemaProofSha256"]).items():
+            self.enterContext(patch.object(lab,name,return_value=value))
+        self.enterContext(patch.object(lab,"docker",side_effect=engine))
+        self.enterContext(patch.object(lab,"certificates",side_effect=certs))
+        self.enterContext(patch.object(lab.instance,"system_id",return_value="81"))
+        self.enterContext(patch.object(lab.instance.Docker,"load"))
+        self.enterContext(patch.object(lab.sea,"jdk_profile",side_effect=lambda image,*a:dict(image=image,java="/jdk/java",
+             keytool="/jdk/keytool",cacerts="/jdk/cacerts",keytoolSha256="a"*64,cacertsSha256="b"*64,trustedEntries=10)))
+        mirror=root/"mirror"
+        mirror.mkdir()
+        self.enterContext(patch.object(lab.ontopia,"stage",return_value=mirror))
+        self.enterContext(patch.object(lab.os,"chown",create=True))
+        generated = lab.prepare(root,cfg,"ouf.lab=abc")
+        self.assertEqual(generated,lab.load(inbox/"sito.json"))
+        # Synthetic routes are literal. Rebind the fixture to the generated listeners.
+        a = generated["access"]
+        self.assertTrue(a["openData"]["includeTerritorial"])
+        example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
+        self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
+        with zipfile.ZipFile(source/"gateway.zip") as z:
+            routes = json.loads(z.read("bundle.json"))["resources"]
+        for r in routes:
+            body=r["body"]
+            for field in ("privateHost","exchangeHost"):
+                if body["host"]==data[field]:
+                    body["host"]=a[field]
+            if body["host"]==site["domain"]:
+                body["host"]=generated["domain"]
+            node, = body["upstream"]["nodes"]
+            role=next(k for k,v in site["modules"].items() if v["container"]==node["host"])
+            node["host"]=generated["modules"][role]["container"]
+        a["gateway"]=package(inbox,routes,"c")
+        generated.pop("authorization")
+        a["catalogHash"]=data["catalogHash"]
+        self.assertNotIn("semanticR3", generated)
+        out=root/"out"
+        out.mkdir()
+        if lab.os.name == "nt":
+            generated=json.loads(json.dumps(generated).replace(
+                json.dumps(str(root))[1:-1],"/var/lib/"+root.name).replace(
+                json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
+        package_image = lab.contract.package
+        def temurin(*args, **kwargs):
+            result = package_image(*args, **kwargs)
+            if "image_defaults" in kwargs:
+                kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
+            return result
+        with patch.object(lab.contract, "package", side_effect=temurin):
+            batch=lab.d213.build(generated,inbox,out)
+        for role in ("udp", "ingestion"):
+            self.assertEqual(batch["modules"][role]["gate"]["command"],
+                             ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+        for role in ("semantic", "ingestion", "udp"):
+            props = (out/(role+".properties")).read_text().splitlines()
+            base = "spring.ssl.bundle.pem.ingresso."
+            self.assertIn(base + f"keystore.certificate=file:/config/{role}.pem", props)
+            self.assertIn(base + f"keystore.private-key=file:/config/{role}.key", props)
+            self.assertIn(base + "reload-on-update=true", props)
+        self.assertIn("ouf.udp.open-data.catalog-territorial=true", (out/"udp.properties").read_text())
+        self.assertEqual("DRAFT",batch["status"])
+        rows = lab.load(out/"tls.json")["rows"]
+        units = lab.tls_units(batch["access"]["files"], rows)
+        self.assertIn("ouf-certificati-storage.service", units)
+        self.assertIn("ouf-certificati.timer", units)
+        self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
+        self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
+        self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
+        self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
+        for role, value in a["pins"].items():
+            self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
+        self.assertEqual(5,len(batch["modules"]))
+        renewal = generated["access"]["storage"]["renewal"]
+        self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
+
+    @unittest.skipIf(lab.os.name == "nt", "Permessi Linux")
+    def test_code_readable_by_issuer(self):
+        from tools.cert_autorenew import adapters
+        home = self.root/"home"
+        program = Path("tools/cert_autorenew/issue.py")
+        (home/program).parent.mkdir(parents=True)
+        (home/program).write_text("pass")
+        (home/program).chmod(0o600)
+        home.chmod(0o700)
+        self.assertTrue(adapters.closed_to_issuer(home/program))
+        for path in (self.root, *self.root.parents):
+            if not path.stat().st_mode & 0o001:
+                path.chmod(path.stat().st_mode | 0o001)
+        target = self.root/"code"
+        lab.install_code(target, home)
+        lab.install_code(target, home)
+        self.assertFalse(adapters.closed_to_issuer(target/program))
+
+    def test_journal_times(self):
+        journal = self.root/"giornale.json"
+        journal.write_text('{"last":1.5,"items":{"mcp":{"phase":"LIVE","started":1.25}}}')
+        with patch.object(lab, "Path") as path:
+            path.return_value.__truediv__.return_value.__truediv__.return_value = journal
+            self.assertEqual("LIVE", lab.transaction(self.root, "mcp")["phase"])
+            self.assertEqual({}, lab.transaction(self.root, "udp"))
+
+    def test_rotate_resume(self):
+        from contextlib import nullcontext
+        from tools.cert_autorenew import identity, manager, runtime
+        (self.root/"new").mkdir()
+        rows = {r:dict(adapter="internal", certificate=r) for r in ("mcp", "postgres")}
+        lab.save(self.root/"new/tls.json", dict(rows=rows))
+        leaves = dict.fromkeys(rows, "first")
+        states = {r:dict(phase=manager.DONE, initial=True, result="RINNOVATO") for r in rows}
+        calls = []
+        def change(root, role, *args, returning=False):
+            calls.append(role)
+            previous = leaves[role]
+            self.assertEqual(returning, previous == "next")
+            if role == "postgres" and len(calls) == 2:
+                raise TimeoutError
+            if not returning:
+                leaves[role] = "next"
+            else:
+                leaves[role] = states[role]["old"]
+            states[role] = dict(phase=manager.DONE, old="first", new="next",
+                                result="RITORNO" if returning else "RINNOVATO")
+            return states[role]
+        self.enterContext(patch.object(lab, "transaction", side_effect=lambda root, role:states[role]))
+        self.enterContext(patch.object(lab, "certificate_command", side_effect=change))
+        self.enterContext(patch.object(lab, "measure", side_effect=lambda table, role, entry:nullcontext(entry.update(seconds=0.25))))
+        self.enterContext(patch.object(identity, "fingerprint", side_effect=lambda path:leaves[path.name]))
+        self.enterContext(patch.object(runtime, "ready", side_effect=lambda table, role, seconds:leaves[role]))
+        with self.assertRaises(TimeoutError):
+            lab.rotate(self.root)
+        lab.rotate(self.root)
+        lab.rotate(self.root)
+        self.assertEqual(calls, ["mcp", "postgres", "postgres", "postgres"])
+        self.assertEqual(leaves, dict(mcp="next", postgres="first"))
+        self.assertTrue(all(entry["done"] for entry in json.loads((self.root/"rinnova.json").read_bytes()).values()))
+
+    def test_gateway_values_are_derived(self):
+        params = lab.gateway_defaults({"gateway.rateLimits.api.count","gateway.rateLimits.api.key",
+            "gateway.semanticReadOwnerKeyEnv","gateway.rowModel.exchangeHost"})
+        self.assertIsInstance(params["gateway.rateLimits.api.count"], int)
+        self.assertEqual("READ_OWNER_KEY",params["gateway.semanticReadOwnerKeyEnv"])
+        self.assertNotIn("gateway.rowModel.exchangeHost",params)
+
+    def test_lab_iam_only_planned_scopes(self):
+        from prova_iam import realm, step
+        clients = dict(human="chatbot", identity="users", onboarding="onboarding", ths="ths")
+        observed = {"client/chatbot/flow":"authorization_code"}
+        site = dict(tenant="lab", realm="lab", access=dict(observation=dict(facts=observed)))
+        scopes = dict(human=["mcp.connect"], onboarding=["ouf.x"], ths=["profile"])
+        issuer = "https://iam.lab.test/realms/lab"
+        delta = lab.access.plan.csv_additions("keycloak-ouf",issuer,dict(issuer=issuer,facts=observed),
+            clients,{k:set(v) for k,v in scopes.items()},"api","lab","https://api.lab.test/return")
+        lab.save(self.root/"iam-additions.json",delta)
+        plan = dict(tenant="lab", audience="api",clients=clients,roles=dict(amministratore="admin-lab"),
+                    scopes=scopes,iamAfterAccess=dict(additions=[]))
+        lab.save(self.root/"authorization.json",plan)
+        result = realm(site,self.root,lambda k:"synthetic")
+        rows = {r["clientId"]:r for r in result["clients"]}
+        self.assertEqual(["mcp.connect",step.BOOT],rows["chatbot"]["optionalClientScopes"])
+        self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
+        self.assertFalse(any(c["directAccessGrantsEnabled"] for c in rows.values()))
+        self.assertEqual(["service-account-users"],[u["username"] for u in result["users"] if u.get("clientRoles")])
+        self.assertFalse(rows["users"]["fullScopeAllowed"])
+        self.assertEqual(result["clientScopeMappings"], {
+            "realm-management":[dict(client="users", roles=["view-users"])]})
+        mappers = [(name,m["config"]) for name,c in rows.items() for m in c.get("protocolMappers",[])
+                   if m["protocolMapper"] == "oidc-usermodel-client-role-mapper"]
+        (name, config), = mappers
+        self.assertEqual((name, config["usermodel.clientRoleMapping.clientId"]), ("users", "realm-management"))
+        self.assertEqual(config["claim.name"], "resource_access.realm-management.roles")
+        self.assertEqual(config["access.token.claim"], "true")
+
+    def test_retry_held_io_and_refuse_acl(self):
+        with self.assertRaises(TimeoutError):
+            lab.expect(dict(status="HELD",reason="ENGINE_REQUEST_FAILED"), "READY")
+        with self.assertRaises(ValueError):
+            lab.expect(dict(status="HELD",reason="BOOTSTRAP_ACL_CHANGED"), "READY")
+
+    def test_disconnect_observer_on_interruption(self):
+        peer = dict(planSha256="a"*64, system="42", postgresCid="b"*64, container="pg",
+                    dockerSocket=lab.SOCKET, journal="/journal")
+        lab.save(self.root/"d213.json",dict(instanceReceipt=peer,receipts=dict(onboarding=dict(database="new_onboarding"))))
+        self.enterContext(patch.object(lab.instance,"approved",return_value=peer))
+        self.enterContext(patch.object(lab.instance,"system_id",return_value="42"))
+        self.enterContext(patch.object(lab,"docker",return_value="192.0.2.1"))
+        self.enterContext(patch.object(lab,"key",return_value=b"synthetic"))
+        self.enterContext(patch.dict(lab.os.environ,{}))
+        sql = self.enterContext(patch.object(lab,"run"))
+        with self.assertRaises(TimeoutError), lab.reader(self.root,self.root,"onboarding"):
+            raise TimeoutError
+        grant, revoke = [call.kwargs["data"] for call in sql.call_args_list]
+        self.assertIn(b"GRANT CONNECT ON DATABASE new_onboarding TO read_onboarding",grant)
+        self.assertIn(b"REVOKE CONNECT ON DATABASE new_onboarding FROM read_onboarding",revoke)
+        self.assertNotIn(b"GRANT ALL",grant)
+
+    def test_spegnimento(self):
+        self.enterContext(patch.object(lab,"docker",side_effect=["a"*64,""]))
+        lab.stop_label("ouf.lab=abc")
+        self.assertEqual(lab.docker.call_args.args,("stop","--time","40","a"*64))

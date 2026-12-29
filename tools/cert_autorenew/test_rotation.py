@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import ssl
 import unittest
@@ -30,6 +31,13 @@ def setUpModule():
 
 
 class RotationTest(unittest.TestCase):
+    def test_leaf_backup_does_not_link_issuer(self):
+        with TemporaryDirectory() as temp, patch.object(rotation, "frame", return_value=[1]), \
+                patch.object(rotation, "sync_dir"), patch.object(rotation.os, "link") as link:
+            state = dict(old={name: [1] for name in site.TARGETS}, new={"server.pem": [1]})
+            rotation.backups(Path(temp), state)
+            self.assertNotIn("issuer.key", [c.args[0].name for c in link.call_args_list])
+
     def test_target_modes_and_ownership(self):
         for name, mode in (("server.key", 0o600), ("server.pem", 0o600),
                            ("ca.pem", 0o600), ("onboarding.p12", 0o400),
@@ -137,6 +145,29 @@ class StartupTest(unittest.TestCase):
         with patch.multiple(probes, get=get, tls=tls, sleep=self.sleep, monotonic=lambda: self.time):
             return probes.accept(self.ctx, Path("ca.pem"), "old", set(), **kwargs)
 
+    def test_java_store_requires_each_active_anchor_even_at_first_boot(self):
+        import stores
+        pem = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+        other = pem.replace(b"YQ==", b"Yg==")
+        listing = b"Your keystore contains 1 entry\nAlias name: lab\nEntry type: trustedCertEntry\n"+pem
+        with TemporaryDirectory() as tmp, patch("common.run", return_value=Mock(stdout=listing)):
+            path = Path(tmp).resolve()/"store"
+            path.touch()
+            stores.check_anchors(path, pem)
+            for bundle in (other, pem+other, b""):
+                with self.assertRaises(Held):
+                    stores.check_anchors(path, bundle)
+
+    def test_spring_structured_log_requires_current_start_message(self):
+        since = "2026-12-06T12:21:00.1Z"
+        row = dict(cid="fixture", application="UdpApplication")
+        line = b' {"message":"Started UdpApplication in 5.2 seconds","level":"INFO"}'
+        with patch.object(change, "docker", return_value=Mock(stderr=b"")) as logs:
+            logs.return_value.stdout = b"2026-12-06T12:21:00.01Z"+line+b"\n"+since.encode()+line.replace(b"message", b"error")
+            self.assertIsNone(change.started_log(row, since, None))
+            logs.return_value.stdout = since.encode()+line
+            self.assertEqual(change.started_log(row, since, None), dict(application="UdpApplication", time=since))
+
     def test_transient_failures_retry_only_pending_probes(self):
         for use_jvm in (False, True):
             with self.subTest(use_jvm=use_jvm):
@@ -186,7 +217,7 @@ class StartupTest(unittest.TestCase):
                          [row["cid"] for row in site.CLIENTS])
 
     def run_gated_change(self, rollback_failure=None, ungated=(), already_open=(), restart_errors=None,
-                         read_errors=()):
+                         read_errors=(), gate=change.GATED_ENTRYPOINT):
         clients = {row["cid"]: row["name"] for row in site.CLIENTS}
         generations, released, ready, restarting = {}, {}, set(), set()
         restart_errors = restart_errors or {}
@@ -217,7 +248,7 @@ class StartupTest(unittest.TestCase):
                 failures_left.remove(read)
                 raise Held(label + "_EXIT_1")
             if command == "inspect":
-                entry = change.GATED_ENTRYPOINT if gated else ["/opt/java/openjdk/bin/java"]
+                entry = gate if gated else ["/opt/java/openjdk/bin/java"]
                 if cid in restarting:
                     restarting.remove(cid)
                     return SimpleNamespace(stdout=json.dumps([entry, False, 0, since]).encode())
@@ -286,6 +317,21 @@ class StartupTest(unittest.TestCase):
             self.assertEqual(record, dict(client=client, reason=None, gateOpened=True, javaStarted=True,
                                           startedLogLine={"application": APPLICATIONS[client],
                                                           "time": f"2026-12-06T12:21:00.{generation}Z"}))
+
+    def test_supervised_gate_is_reopened_in_change_and_rollback(self):
+        path = Path(__file__).resolve().parents[1] / "module_release/supervised_gate.py"
+        spec = importlib.util.spec_from_file_location("supervised_gate", path)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        result, signals, _, records = self.run_gated_change(gate=gate.ENTRY)
+        self.assertEqual(result, ("ROLLED_BACK", "POST_CHANGE_PROBE_FAILED"))
+        self.assertEqual(signals, [(name, number) for number in (1, 2) for name in APPLICATIONS])
+        self.assertTrue(all(row["gateOpened"] and row["javaStarted"] and row["startedLogLine"] for row in records))
+        for entry in ([*gate.ENTRY[:2], gate.GATE + " ", gate.ENTRY[3]], ["/bin/bash", *gate.ENTRY[1:]], gate.ENTRY + ["x"]):
+            answer = SimpleNamespace(stdout=json.dumps([entry, True, 7, "2026-12-06T12:21:00.1Z"]).encode())
+            with self.subTest(entry=entry), patch.object(change, "docker", return_value=answer), \
+                    self.assertRaisesRegex(Held, "CLIENT_GATE_ENTRYPOINT_UNPROVEN"):
+                change.startup_frame({"cid": "client"}, None)
 
     def test_ungated_client_waits_for_start_without_usr1(self):
         result, signals, _, records = self.run_gated_change(ungated=("udp",))

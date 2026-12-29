@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tools.analysis_mandate_deploy import authority_absence as absence, profile as d104
 from tools.row_model_profiles import H, ROOT, load
-from tools.row_model_profiles import profile, release, selection, exchange
+from tools.row_model_profiles import __main__ as command, profile, release, selection, exchange, vectors, visibility
 from tools.row_model_profiles.__main__ import integrated
 
 NOW = "2026-01-02T00:00:00Z"
@@ -21,6 +21,13 @@ UNITS_PIN = "sha256:8215edef7b1b9b935974089db657dca9c8f9117bd98ac3c7a715ddad5d45
 
 def save(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def bundle(rows):
+    return dict(resources=[dict(kind="routes", body=dict(
+        uri=row["uri"], methods=["POST"], labels={"ouf-exposure": "internal"},
+        upstream=dict(scheme="https", retries=0),
+        plugins={"openid-connect": dict(required_scopes=[row["scope"]])})) for row in rows])
 
 
 def references(config):
@@ -347,7 +354,7 @@ class Profiles(unittest.TestCase):
         params = {}
         for owner, bindings in self.matrix.items():
             for name in bindings.values():
-                if name in profile.switches(self.matrix):
+                if name in profile.switches(self.matrix) or name in (*visibility.OPTIONAL, *profile.NEXT.values()):
                     continue
                 value = name
                 if name.endswith(("_FILE", "_PATH", ".directory", "-directory")):
@@ -368,7 +375,9 @@ class Profiles(unittest.TestCase):
         params["OUF_ONB_ROW_MODEL_V2_UNITS_HASH"] = UNITS_PIN
         params["OUF_UDP_TENANT_ID"] = params["ouf.ingestion.activation.tenant-id"] = "synthetic"
         params["OUF_UDP_ONBOARDING_WORKLOAD"] = params["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"]
+        params["OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT"] = params["OUF_UDP_ONBOARDING_WORKLOAD"]
         params["OUF_UDP_INGESTION_WORKLOAD"] = params["OUF_ONB_ROW_MODEL_INGESTION_CLIENT"]
+        params["ouf.udp.mapping-reader"] = params["OUF_ONB_ROW_MODEL_UDP_CLIENT"]
         prefix = "ouf.ingestion.mapping-bundle."
         params[prefix+"withdrawal-client"] = params["OUF_UDP_ONBOARDING_WORKLOAD"]
         for name in ("client", "gateway"):
@@ -379,7 +388,9 @@ class Profiles(unittest.TestCase):
                              existing={}, publicManifestHash=H("public"), edges=edges, created=NOW, bound=[],
                              catalog=dict(d["semantic-view"], releaseHash=H(d["release"])), candidateHash=pin,
                              checksums=[H("checksum")], observedAt=NOW,
-                             selectionHash=H(d["approval32"]), parametersHash=H(params))
+                             selectionHash=H(d["approval32"]), parametersHash=H(params),
+                             visibilityHash=H(load(visibility.SETTINGS)))
+        d["visibility"] = load(visibility.SETTINGS)
         d["observed"] = dict(events=events, order=order, bindings=self.matrix, switches={}, gateway={},
                              delta=profile.render(self.config, self.matrix, self.refs, {}, {}), parameters=params,
                              bundle=dict(options=[], publicManifestHash=H("public"), grant=False, privateOnly=True))
@@ -396,6 +407,116 @@ class Profiles(unittest.TestCase):
         d["qualification"] = {}
         save(self.root / "qualification.json", {})
         return H(d["approved"])
+
+    def test_integrated_open_data(self):
+        self.export()
+        approved = self.data["approved"]
+        example = load(vectors.DIRECTORY / "open-data-settings.example.json")
+        settings = example["openData"]
+
+        def check(**changes):
+            proposal = dict(approved, openData=settings | changes)
+            save(self.root / "approved.json", proposal)
+            integrated(self.root, H(proposal))
+
+        with self.assertRaisesRegex(ValueError, "QUALIFICATION_REQUIRED"):
+            check()
+        with self.assertRaisesRegex(visibility.Refused, "stableRowIds"):
+            check(switches=dict(settings["switches"], semantic=True))
+        with self.assertRaisesRegex(visibility.Refused, "udp"):
+            check(stableRowIds=True, switches=dict(settings["switches"], semantic=True, gateway=True))
+        with self.assertRaisesRegex(visibility.Refused, "ipaCode"):
+            check(ipaCode="")
+
+    def test_integrated_open_data_reaches_the_gateway_bundle(self):
+        """A complete qualification, with the earlier receipts taken as good."""
+        self.export()
+        settings = load(vectors.DIRECTORY / "open-data-settings.example.json")["openData"]
+        planned = dict(settings, stableRowIds=True,
+                       switches=dict(settings["switches"], semantic=True, udp=True, gateway=True))
+        channels = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]
+        private = [row for row in channels if "open-data" not in row["uri"].split("/")]
+        public = bundle(private)
+        public["resources"].append(dict(kind="routes", body=dict(name="public-open-data", uri="/opendata/*")))
+        evidence = {name: {} for name in (
+            "routes identities origin recovery trustedOrigin udpReplicas flyway semanticReplicas csv").split()}
+        evidence["rotation"] = dict(previous=None, steps=None)
+
+        def check(package, *section):
+            quality = dict(evidence, packageHash=H(package))
+            approved = dict(self.data["approved"], qualificationHash=H(quality))
+            if section:
+                approved["openData"], = section
+            for name, value in {"approved": approved, "qualification": quality, "exchange-bundle": package,
+                                "receipts": {}}.items():
+                save(self.root / (name + ".json"), value)
+            integrated(self.root, H(approved))
+
+        for name in ("control", "recovery", "flyway", "csv_before_page", "rotation", "installation"):
+            mocked = patch.object(command, name)
+            step = mocked.start()
+            self.addCleanup(mocked.stop)
+        step.side_effect = ValueError("AFTER_PACKAGE")
+        with self.assertRaisesRegex(visibility.Refused, "openData.path"):
+            check(bundle(channels), planned)
+        complete = bundle(channels)
+        complete["resources"].append(dict(kind="routes", body={
+            "name": "public-open-data", "uri": "/opendata/*", "labels": {"ouf-file-stem": "dati"},
+            "vars": [["uri", "~~", "^/opendata/(?:catalogo)"]]}))
+        for name, value in (("path", "/altro"), ("fileStem", "altro")):
+            # The command prints the reason only for Refused.
+            with self.assertRaisesRegex(visibility.Refused, "openData." + name):
+                profile.packaged(complete, channels, open_data=dict(
+                    planned, **{"path": "/opendata", "fileStem": "dati", name: value}))
+        for package, section in [(bundle(private), ()), (bundle(private), (settings,)),
+                                 (complete, (planned,))]:
+            with self.assertRaisesRegex(ValueError, "AFTER_PACKAGE"):
+                check(package, *section)
+        with self.assertRaisesRegex(ValueError, "MISSING_EXCHANGE_ROUTE"):
+            check(bundle(private), planned)
+        early = dict(planned, switches=dict(planned["switches"], gateway=False))
+        for package in (bundle(channels), public):
+            for section in ((), (settings,), (early,)):
+                with self.assertRaisesRegex(visibility.Refused, "openData.switches.gateway"):
+                    check(package, *section)
+
+    def test_integrated_refuses_a_wrong_visibility_combination(self):
+        """The dossier stops before the approval, without anybody running another command."""
+        self.export()
+        d = self.data
+        on = {name: "true" for name, value in d["visibility"].items() if value == "false"}
+        channels = load(vectors.DIRECTORY / "row-model-exchange.json")["channels"]
+        udp = "OUF_UDP_VISIBILITY_ENABLED"
+
+        def held(changes, rows=None):
+            """Same dossier with other planned settings, consistently pinned."""
+            values = d["visibility"] | changes
+            approved = dict(d["approved"], visibilityHash=H(values))
+            save(self.root / "visibility.json", values)
+            save(self.root / "approved.json", approved)
+            served = self.root / "exchange-bundle.json"
+            served.unlink(missing_ok=True)
+            if rows is not None:
+                save(served, bundle(rows))
+            with self.assertRaises(SystemExit) as stop, patch(
+                    "sys.argv", ["x", "integrated", str(self.root), "--approval-hash", H(approved)]):
+                command.main()
+            return str(stop.exception)
+
+        passed = "HELD / QUALIFICATION_REQUIRED"
+        self.assertEqual(held({}), passed)
+        self.assertEqual(held(on, channels), passed)
+        self.assertIn("UDP_VISIBILITY_OFF: "+udp, held(on | {udp: "false"}, channels))
+        self.assertIn("ONBOARDING_PAGE_OFF: ouf.authorization.ths.enabled",
+                      held(on | {"ouf.authorization.ths.enabled": "false"}, channels))
+        self.assertIn("PERMITS_NOT_BEFORE_DIFFERENT", held(on | {"OUF_UDP_PERMITS_NOT_BEFORE": NOW}, channels))
+        self.assertIn("GATEWAY_BUNDLE_WITHOUT_VISIBILITY: "+udp, held(on, channels[:43]))
+        self.assertEqual(held(on), "HELD / INVALID OR INCOMPLETE INPUT")
+        # The planned settings are the approved ones.
+        held({})
+        save(self.root / "visibility.json", d["visibility"] | on)
+        self.assertRaisesRegex(ValueError, "PARAMETER_DRIFT", integrated, self.root,
+                               H(load(self.root / "approved.json")))
 
     def test_integrated_export_doubles(self):
         pin = self.export()

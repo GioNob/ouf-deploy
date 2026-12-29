@@ -47,7 +47,7 @@ def private_frame(doc):
 
 
 def begin(profile, old, defaults):
-    _context.get()["private"] = private_profile(profile) or private_frame(old) or private_config(defaults)
+    _context.get()["private"] = "generation" in profile or private_profile(profile) or private_frame(old) or private_config(defaults)
 
 
 def observed_binding(name, doc, value):

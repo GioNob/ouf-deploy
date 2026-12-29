@@ -1,0 +1,18 @@
+{
+  "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2": "false",
+  "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE": "false",
+  "OUF_GATEWAY_INCLUDE_PUBLISHED_DATA": "false",
+  "OUF_UDP_DEFERRED_VISIBILITY_ENABLED": "false",
+  "ouf.udp.published-data.enabled": "false",
+  "OUF_UDP_VISIBILITY_ENABLED": "false",
+  "OUF_UDP_PERMITS_NOT_BEFORE": "",
+  "OUF_ONB_ROW_MODEL_ENABLED": "false",
+  "OUF_ONB_ROW_MODEL_V2_ENABLED": "false",
+  "OUF_ONB_ROW_MODEL_CSV_COLUMN_ACCESS_V1": "false",
+  "OUF_ONB_ROW_CONTROL_ENABLED": "false",
+  "ouf.authorization.ths.enabled": "false",
+  "ouf.onboarding.published-data.enabled": "false",
+  "OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED": "false",
+  "OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE": "1970-01-01T00:00:00Z",
+  "OUF_DISPLAY_TIME_ZONE": ""
+}

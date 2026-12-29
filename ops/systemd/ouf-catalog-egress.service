@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh optional catalog egress
+ConditionPathExists=/opt/ouf-catalog-egress/config.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/ouf-catalog-egress/fence.py refresh
+TimeoutStartSec=45
+UMask=0022

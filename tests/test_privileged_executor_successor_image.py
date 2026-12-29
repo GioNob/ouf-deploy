@@ -37,10 +37,15 @@ class SemanticArtifact(unittest.TestCase):
                   base=dict(repo=repo))
         self.get = {"/actions/runs/42": self.run, "/actions/artifacts/19": self.obj,
                     f"/pulls/{ci['pullRequest']}": pr, "/git/commits/" + TESTED: self.tree}.__getitem__
+        self.loaded = False
+        self.enterContext(patch("store.trusted", side_effect=lambda path, **kw: Path(path)))
         def engine(method, path, **kw):
+            if kw.get("missing") and not self.loaded:
+                return None
             if method == "POST":
                 self.assertEqual(path, "/images/load?quiet=1")
                 self.assertEqual(kw["archive"].read(), self.blob)
+                self.loaded = True
                 return None
             return {"Id": ci["imageId"], "Config": {"Labels": {"org.opencontainers.image.revision": TESTED,
                     "org.opencontainers.image.source": "https://github.com/" + ci["repository"]}}}
@@ -69,7 +74,7 @@ class SemanticArtifact(unittest.TestCase):
         self.assertIn(result["ci"]["imageId"], result["verifiedImageIds"])
         self.assertEqual(result["newMigrations"], ["V13__adoption.sql"])
         self.assertEqual(result["migrations"], ["V12__previous.sql", "V13__adoption.sql"])
-        self.assertEqual(self.engine.call_count, 2)
+        self.assertEqual(self.engine.call_count, 4)
         self.assertTrue((self.journal.path / "load-image.receipt").exists())
 
     def test_ci_membership_and_tested_tree_before_load(self):
@@ -104,8 +109,48 @@ class SemanticArtifact(unittest.TestCase):
                     self.run_plan()
         self.engine.assert_not_called()
 
+    def test_existing_image(self):
+        image = self.run_plan()
+        self.engine.reset_mock()
+        Docker({"ci": image["ci"]}).load(None, image)
+        self.assertEqual([c.args[0] for c in self.engine.call_args_list], ["GET"])
+
+    def test_load_resume(self):
+        image = self.run_plan()
+        (self.journal.path / "load-image.receipt").unlink()
+        self.engine.reset_mock()
+        self.assertEqual(self.run_plan(), image)
+        self.assertEqual([c.args[0] for c in self.engine.call_args_list], ["GET"])
+
+    def test_load_resume_changed_labels(self):
+        image = self.run_plan()
+        (self.journal.path / "load-image.receipt").unlink()
+        self.engine.side_effect = [dict(Id=image["ci"]["imageId"], Config=dict(Labels={}))]
+        with self.assertRaisesRegex(Held, "IMAGE_LABELS_CHANGED"):
+            self.run_plan()
+        self.assertFalse((self.journal.path / "load-image.receipt").exists())
+
+    def test_resume_untagged_image_by_id_only(self):
+        image = self.run_plan()
+        (self.journal.path / "load-image.receipt").unlink()
+        inspect = self.engine.side_effect
+        self.engine.reset_mock()
+        image_path = "/images/" + image["ci"]["imageId"].replace(":", "%3A") + "/json"
+        def by_id(method, path, **kwargs):
+            self.assertEqual(method, "GET")
+            return inspect(method, path, **kwargs) if path == image_path else None
+        self.engine.side_effect = by_id
+        self.assertEqual(self.run_plan(), image)
+        self.assertEqual(self.engine.call_count, 2)
+
+    def test_untagged_image_still_requires_labels(self):
+        self.engine.side_effect = [None, dict(Id=self.spec["ci"]["imageId"], Config=dict(Labels={}))]
+        with self.assertRaisesRegex(Held, "IMAGE_LABELS_CHANGED"):
+            self.run_plan()
+        self.assertTrue(all(c.args[0] == "GET" for c in self.engine.call_args_list))
+
     def test_loaded_image_drift(self):
-        self.engine.side_effect = [None, {"Id": "sha256:" + "9"*64, "Config": {"Labels": {}}}]
+        self.engine.side_effect = [None, None, None, {"Id": "sha256:" + "9"*64, "Config": {"Labels": {}}}]
         with self.assertRaisesRegex(Held, "LOADED_IMAGE_CHANGED"):
             self.run_plan()
         self.assertFalse((self.journal.path / "load-image.receipt").exists())

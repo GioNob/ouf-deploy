@@ -1,0 +1,14 @@
+{
+  "person": [
+    "https://w3id.org/italia/onto/CPV/Person",
+    "http://xmlns.com/foaf/0.1/Person"
+  ],
+  "organization": [
+    "https://w3id.org/italia/onto/COV/Organization",
+    "http://xmlns.com/foaf/0.1/Organization"
+  ],
+  "address": [
+    "https://w3id.org/italia/onto/CLV/Address",
+    "https://w3id.org/italia/onto/CLV/Geometry"
+  ]
+}

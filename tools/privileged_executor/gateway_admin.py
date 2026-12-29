@@ -119,14 +119,39 @@ def node_hosts(resource):
         raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
-def check_upstreams(profile, semantic_profile, identity, resources):
-    local, external = {}, set()
+def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=None):
+    local, external, required = {}, set(), set()
+    # Resolve shared services/upstreams from every live route. Orphans remain
+    # mandatory. A disabled reference cannot override an enabled reference.
+    referenced = set()
+    index = {(r["kind"], r["id"]): r for r in resources}
+    for route in resources:
+        if route["kind"] != "routes":
+            continue
+        active = route["body"].get("status", 1) != 0
+        sources = [route]
+        for kind, field in (("services", "service_id"), ("upstreams", "upstream_id")):
+            for source in list(sources):
+                if field in source["body"]:
+                    key = (kind, str(source["body"][field]))
+                    referenced.add(key)
+                    if active:
+                        required.add(key)
+                    if key in index:
+                        sources.append(index[key])
+        if active:
+            required.add(("routes", route["id"]))
+    mandatory = set()
     for resource in resources:
+        key = resource["kind"], resource["id"]
         for host in node_hosts(resource):
             if "." in host:
-                external.add((resource["kind"], resource["id"]))
+                external.add(key)
             else:
                 local.setdefault(host, resource)
+                if key in required or (key[0] != "routes" and key not in referenced):
+                    mandatory.add(host)
+                    local[host] = resource
     if not local:
         return external
 
@@ -136,11 +161,24 @@ def check_upstreams(profile, semantic_profile, identity, resources):
     for host, resource in local.items():
         candidates = owners.get(host, {})
         if not candidates:
-            raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            if deferred is None:
+                raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            # A present container on the wrong network is not an absent peer.
+            peer = engine.inspect(host, missing=True)
+            if peer and peer["State"]["Running"]:
+                raise upstream_error("GATEWAY_UPSTREAM_MISMATCH", resource)
+            if host in mandatory or peer:
+                raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
+            deferred.append(host)
+            continue
         if len(candidates) != 1:
             raise upstream_error("GATEWAY_UPSTREAM_AMBIGUOUS", resource)
         if isinstance(semantic, str) and host == semantic.removesuffix(".").lower():
             check_semantic_owner(engine, semantic_profile.get("containerName"), candidates, resource)
+        elif deferred is not None:
+            peer = engine.inspect(host, missing=True)
+            if not peer or peer["Name"] != "/" + host or peer["Id"] not in candidates:
+                raise upstream_error("GATEWAY_UPSTREAM_MISMATCH", resource)
     return external
 
 
@@ -186,12 +224,16 @@ class Admin:
     def __init__(self, host, port, base, key, guard):
         self.host, self.port, self.base = host, port, base
         self.key, self.guard = key, guard
+        self.before_write = None
 
     def _request(self, method, path, body=None):
         self.guard()
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
-            conn.request(method, path, None if body is None else canonical(body),
+            payload = None if body is None else canonical(body)
+            if method in ("PUT", "DELETE") and self.before_write:
+                self.before_write()
+            conn.request(method, path, payload,
                          {"X-API-KEY": self.key, "Content-Type": "application/json"})
             response = conn.getresponse()
             data = response.read(LIMIT + 1)
@@ -201,7 +243,7 @@ class Admin:
         finally:
             conn.close()
 
-    def request(self, method, row, body=None):
+    def request(self, method, row, body=None, *, raw=False):
         kind, ident = row["kind"], row["id"]
         need(kind in KINDS and matches(ID, ident) and ident not in (".", ".."), "GATEWAY_RESOURCE_PATH")
         status, data = self._request(method, f"{self.base}/{kind}/{ident}", body)
@@ -217,7 +259,10 @@ class Admin:
         doc = json.loads(data)
         need(doc["key"].endswith(f"/{kind}/{ident}") and type(doc["value"]) is dict, "GATEWAY_ADMIN_RESOURCE")
         value = doc["value"].copy()
-        need(str(value.pop("id", ident)) == ident, "GATEWAY_ADMIN_ID")
+        need(str(value.get("id", ident)) == ident, "GATEWAY_ADMIN_ID")
+        if raw:
+            return value
+        value.pop("id", None)
         for field in ("create_time", "update_time"):
             value.pop(field, None)
         return value
@@ -254,6 +299,9 @@ class Admin:
 
     def get(self, row):
         return self.request("GET", row)
+
+    def get_raw(self, row):
+        return self.request("GET", row, raw=True)
 
     def write(self, row, body):
         if body is None:

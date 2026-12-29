@@ -18,22 +18,37 @@ if __name__ == "__main__":
 sys.path.insert(0, str(ROOT / "lib"))
 from mandate import Held, authorize, github_reader, need, validate
 from store import trusted
-from pipeline import Cutover, adopt_cli, complete_policy, install_cert_renewal, prepare_entry_environment
+from store import complete_policy, install_cert_renewal, prepare_entry_environment
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import dispatch_gateway
 from vertical_mock_admin import OPERATION, VerticalMockAdmin
-from source_api_quota import execute as quota
+
+
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
+    if (req.get("phase") in ("rollback", "return") or req.get("direction") in ("return", "compensate")
+            and req.get("phase") != "plan") and (state / "d213-active").exists():
+        from store import save
+        save(state / "d213-active", None, replace=True)
+    if req.get("operation") == "d213-databases":
+        import d213
+        return d213.execute(cfg, state, req, review)
     if req.get("operation") in ("module-install", "seaweedfs-cert-renewal"):
         return ModuleInstall(cfg, state, req).execute(review) if req["operation"] == "module-install" else install_cert_renewal(req, review, ROOT, trusted)
     if req.get("operation") == "semantic-database-migration":
+        from pipeline import Cutover
         return Cutover(cfg, state, req).database_operation(review)
     if req.get("operation") == "module-release":
         return ModuleRelease(cfg, state, req).execute(review)
     if req.get("operation") in ("gateway-release", "apisix-runtime-key"):
         return dispatch_gateway(cfg, state, req, review, token)
-    return quota(cfg, state, req, review) if req.get("operation") == "source-api-quota" else (VerticalMockAdmin(cfg, req) if req.get("operation") == OPERATION else Cutover(cfg, state, req, source_get)).execute(review)
+    if req.get("operation") == "source-api-quota":
+        from source_api_quota import execute
+        return execute(cfg, state, req, review)
+    if req.get("operation") == OPERATION:
+        return VerticalMockAdmin(cfg, req).execute(review)
+    from pipeline import Cutover
+    return Cutover(cfg, state, req, source_get).execute(review)
 
 
 def main():
@@ -42,6 +57,7 @@ def main():
     prepare_entry_environment()
     # The runner sudoers rule permits only the argument-free dispatch.
     if len(sys.argv) != 1:
+        from pipeline import adopt_cli
         return adopt_cli(ROOT, sys.argv[1:])
     cfg = complete_policy(ROOT)
     raw = sys.stdin.buffer.read(8193)

@@ -1,19 +1,23 @@
 """Select the Semantic T2 peer over an authenticated R3 publication."""
 
 from copy import deepcopy
-from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, row_commitment, row_environment, row_projection
+from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, generation_commitment, row_commitment, row_environment, row_projection
 from pathlib import PurePosixPath
 import re
 
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_operation import authorization as A
 from . import adapter_transition as D115, semantic_identity_v25 as S
+from . import renewable_tls
 
 
 INPUT = 'semanticT2'
 SNAPSHOT = 'semanticOrigin/'
 RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v2'
 ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v5'
+GENERATION_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v6'
+TLS_RELEASE = 'ouf.semantic-provider-r3-tls.v1'
+RELEASES = (RELEASE, ROW_RELEASE, GENERATION_RELEASE, TLS_RELEASE)
 ACTIVATION_BASE = 40
 RUNTIME = 'runtime-configuration.json'
 SUPERVISOR = 'supervisor/configuration.json'
@@ -91,7 +95,7 @@ def origin_pair(base):
 
 def selection(raw, document):
     value = document(raw)
-    if value.get('schema') in (RELEASE, ROW_RELEASE):
+    if value.get('schema') in RELEASES:
         return release_selection(value)
     D115.exact(value, 'schema sequence base originalProfile originalCid selectedCid', DRIFT)
     require(value['schema'] == 'ouf.semantic-provider-r3-semantic-t2.v1'
@@ -106,8 +110,19 @@ def selection(raw, document):
 
 def release_selection(value):
     row = value['schema'] == ROW_RELEASE
-    require(row or value['schema'] == RELEASE, DRIFT)
+    separate = value['schema'] == GENERATION_RELEASE
+    tls_only = value['schema'] == TLS_RELEASE
+    require(value['schema'] in RELEASES, DRIFT)
     extra = ' rowModel direction role siteSha256' if row else ''
+    if separate or tls_only:
+        extra = ' siteSha256 renewal'
+        if separate:
+            extra += ' generation'
+            generation_commitment(value.get('generation'), require)
+        pins = value.get('renewal')
+        require(type(pins) is dict and pins.keys() == {'ca', 'routes'}
+                and all(D115.hashed(pin) for pin in pins.values()), DRIFT)
+        require(D115.hashed(value.get('siteSha256')), DRIFT)
     if row and 'allocationSha256' in value:
         require(D115.hashed(value['allocationSha256']), DRIFT)
         extra += ' allocationSha256'
@@ -115,7 +130,7 @@ def release_selection(value):
                'forwardAuthorization forwardProfile' + extra, DRIFT)
     base = A.validate(canonical(value['base']))
     forward, returning = origin_pair(base)
-    require(row or base['sequence'] not in LEGACY_EXCLUDED, DRIFT)
+    require(row or separate or tls_only or base['sequence'] not in LEGACY_EXCLUDED, DRIFT)
     sequence = value['sequence']
     require(type(sequence) is int and sequence in (forward, returning), DRIFT)
     original = S.semantic_profile(value['originalProfile'])
@@ -130,14 +145,14 @@ def release_selection(value):
     provider = {row['containerId'] for row in base['roles'].values()}
     require(all(D115.hashed(value[key]) and value[key] not in provider
                 for key in ('originalCid', 'selectedCid'))
-            and (value['selectedCid'] == value['originalCid']) == (sequence == returning), PEER)
+            and (value['selectedCid'] == value['originalCid']) == (tls_only or sequence == returning), PEER)
     if sequence == forward:
         require(value['forwardAuthorization'] is None and value['forwardProfile'] is None, DRIFT)
     else:
         prior = A.validate(canonical(value['forwardAuthorization']))
         require(prior['sequence'] == forward and prior['supersedes'] == sha(canonical(base)), DRIFT)
         retained_authorization(base, prior)
-        check_profile(original, S.semantic_profile(value['forwardProfile']), returning=False,
+        check_profile(original, S.semantic_profile(value['forwardProfile']), returning=tls_only,
                       model=value.get('rowModel'), allocation=value.get('allocationSha256'))
     return value
 
@@ -210,7 +225,7 @@ def check_head(raw, document, previous, sequence, supersedes):
     base = requested['base']
     require(sequence == requested['sequence'] and previous['decision'] == 'OPERATE'
             and previous['sequence'] == sequence - 1 and sha(canonical(previous)) == supersedes, DRIFT)
-    if requested['schema'] in (RELEASE, ROW_RELEASE):
+    if requested['schema'] in RELEASES:
         expected = requested['forwardAuthorization'] or base
         require(canonical(previous) == canonical(expected), DRIFT)
     elif sequence == 41:
@@ -223,7 +238,7 @@ def check_head(raw, document, previous, sequence, supersedes):
 
 def compose(composer, inputs, version, sequence, supersedes, document):
     selected = selection(inputs['files'][INPUT], document)
-    if selected['schema'] in (RELEASE, ROW_RELEASE):
+    if selected['schema'] in RELEASES:
         return compose_release(inputs, selected, version, sequence, supersedes, document)
     base = selected['base']
     require(version == sequence == selected['sequence'] and D115.hashed(supersedes)
@@ -326,7 +341,17 @@ def publication(root, base, load, document):
     return docs
 
 
-def successor(docs, root, base, sequence, supersedes, issued, original, profile, document):
+def tls_policies(docs, document):
+    return {role: document(docs[f'documents/{role}/frame-policy.json'])
+            for role in ('adapter', 'southbound')}
+
+
+def tls_origin(docs, document):
+    from .compose import OBSERVER_V2
+    return renewable_tls.origin(tls_policies(docs, document), docs['source/' + OBSERVER_V2])
+
+
+def successor(docs, root, base, sequence, supersedes, issued, original, profile, document, renewal=None):
     old, new = (f'{root}/versions/{number}' for number in (base['sequence'], sequence))
     documents = docs.copy()
 
@@ -365,6 +390,10 @@ def successor(docs, root, base, sequence, supersedes, issued, original, profile,
                   *cfg['leaseQuiesce'].values(), *cfg['admissionConfigurations'].values()):
         rebase(bound, 'path')
     cfg['leaseQuiesce']['configuration']['sha256'] = put(SUPERVISOR, sup)
+    if renewal is not None:
+        from .compose import OBSERVER_V2
+        observer = 'source/' + OBSERVER_V2
+        documents[observer] = renewable_tls.observer(docs[observer], tls_policies(docs, document), renewal)
     roles = deepcopy(base['roles'])
     for role, row in roles.items():
         name = f'broker/{role}.json'
@@ -380,6 +409,10 @@ def successor(docs, root, base, sequence, supersedes, issued, original, profile,
             broker['transportBinding']['sha256'] = row['transportSha256'] = transport_sha
             broker['preparerTemplate']['sha256'] = sha(
                 documents['documents/southbound/preparer-template.json'])
+        if renewal is not None:
+            source = broker['creationFrameObserverBinding']['source']
+            require(source == {'path': new + '/' + observer, 'sha256': sha(docs[observer])}, DRIFT)
+            source['sha256'] = sha(documents[observer])
         digest = put(name, broker)
         cfg['admissionConfigurations'][row['containerId']]['sha256'] = digest
         row['admissionConfigurationSha256'] = digest
@@ -409,14 +442,16 @@ def compose_release(inputs, selected, version, sequence, supersedes, document):
     docs = publication(root, base, lambda name, _: files[SNAPSHOT + name], document)
     declared = {key.removeprefix(SNAPSHOT) for key in files if key.startswith(SNAPSHOT)}
     require(declared == docs.keys(), DRIFT)
-    check_profile(original, profile, returning=previous is not base, model=selected.get('rowModel'),
+    check_profile(original, profile, returning=previous is not base or selected['schema'] == TLS_RELEASE,
+                  model=selected.get('rowModel'),
                   allocation=selected.get('allocationSha256'))
     if previous is not base:
         forward, _ = successor(docs, root, base, previous['sequence'], previous['supersedes'],
-                               previous['issuedAt'], original, selected['forwardProfile'], document)
+                               previous['issuedAt'], original, selected['forwardProfile'], document,
+                               selected.get('renewal'))
         require(forward == canonical(previous), DRIFT)
     raw, emitted = successor(docs, root, base, sequence, supersedes, settings['issuedAt'],
-                             original, profile, document)
+                             original, profile, document, selected.get('renewal'))
     documents = {f'versions/{version}/{name}': content for name, content in emitted.items()}
     folders = {str(parent) for name in documents for parent in PurePosixPath(name).parents
                if str(parent) != '.'}
@@ -439,6 +474,16 @@ def observe(composed, raw, document):
     first, frame = S.semantic_observe(ingress['profile'], ingress['commands'])
     second, _ = S.semantic_observe(ingress['profile'], ingress['commands'])
     require(frame['Id'] == value['selectedCid'] and first == second, PEER)
+    if value['schema'] == GENERATION_RELEASE and value['selectedCid'] != value['originalCid']:
+        require(S.semantic_configuration(row_projection(frame)) == value['generation']['targetSha256'], PEER)
+    if 'renewal' in value and value['forwardAuthorization'] is None:
+        docs = {name.removeprefix(f"versions/{value['sequence']}/"): content
+                for name, content in composed['documents'].items()}
+        from .compose import OBSERVER_V2
+        observer = 'source/' + OBSERVER_V2
+        # A newly emitted observer cannot vouch for a changed historical file.
+        original = docs[observer] if sha(docs[observer]) == composed['inputHashes'][SNAPSHOT + observer] else None
+        require(renewable_tls.origin(tls_policies(docs, document), original) == value['renewal'], DRIFT)
     if value.get('direction') == 'forward':
         check_row_target(frame, value['rowModel'])
     return first

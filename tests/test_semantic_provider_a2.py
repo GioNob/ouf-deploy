@@ -299,6 +299,7 @@ class A2Tests(unittest.TestCase):
         output = []
         with patch.object(m, "arguments", return_value=self.args), \
              patch.object(m, "helpers", return_value=(self.cutover, self.rollout)), \
+             patch.object(sys, "flags", Mock(wraps=sys.flags, isolated=1)), \
              patch.object(os, "geteuid", return_value=0, create=True), \
              patch.object(os, "write", side_effect=lambda fd, raw: output.append(bytes(raw)) or len(raw)):
             code = m.main()

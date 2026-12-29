@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import threading
 
-from .contract import CHUNK, GIB, MIB, VERSION, canonical, digest_file, profile, read_json, require
+from .contract import Held, custody, CHUNK, GIB, MIB, VERSION, canonical, digest_file, profile, read_json, require
 from .host import SNAPSHOT, SNAP_DIR
 from .plan import file_state, make_plan
 
@@ -58,6 +58,17 @@ def source_file(path):
         os.close(fd)
 
 
+class CheckedSource:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        chunk = self.stream.read(size)
+        self.digest.update(chunk)
+        return chunk
+
+
 def pack_files(plan, sink):
     with tarfile.open(fileobj=sink, mode="w|", format=tarfile.PAX_FORMAT) as archive:
         for filename, row in plan["files"].items():
@@ -71,7 +82,12 @@ def pack_files(plan, sink):
             if stat.S_ISREG(mode):
                 with source_file(path) as stream:
                     require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
-                    archive.addfile(info, stream)
+                    if "sha256" in row:
+                        checked = CheckedSource(stream)
+                        archive.addfile(info, checked)
+                        require(checked.digest.hexdigest() == row["sha256"], "SOURCE_CHANGED")
+                    else:
+                        archive.addfile(info, stream)
                     require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
             else:
                 info.type = tarfile.DIRTYPE if stat.S_ISDIR(mode) else tarfile.SYMTYPE
@@ -84,6 +100,8 @@ def container_id(plan, name):
 
 
 def produce(host, cfg, plan, family, sink, remaining, digest):
+    if "survey" in cfg and (family == "etcd" or family.startswith("images-")):
+        sink = KeyGuard(sink)
     if family == "host-files":
         pack_files(plan, sink)
     elif family == "docker-inventory":
@@ -91,6 +109,33 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
     elif family == "postgres":
         pg = cfg["postgres"]
         command = ["exec", container_id(plan, pg["container"])]
+        if "survey" in cfg:
+            from .live import DumpFilter
+            filtered_sql = DumpFilter(sink)
+            host.stream([*command, "pg_dumpall", "-w", "--globals-only", "--no-role-passwords",
+                         "-U", pg["user"], "-l", pg["database"]], filtered_sql)
+            filtered_sql.finish()
+            s = cfg["survey"]
+            for name, connect, _ in plan["inventory"]["databases"]:
+                if not connect or s["scope"] == "essenziale" and name != s["iamDatabase"]:
+                    continue
+                iam = plan["inventory"]["live"]["keycloak"]
+                expected = iam["tables"] if name == s["iamDatabase"] and iam.get("mode") == "postgres" else {}
+                filtered_sql = DumpFilter(sink, expected)
+                excludes = []
+                for key, cls in plan["inventory"]["live"].get("tables", {}).items():
+                    if cls in ("ricreabile", "escluso per regola"):
+                        db, schema, table = key.split("/")
+                        if db == name:
+                            excludes.append(f'--exclude-table-data="{schema}"."{table}"')
+                create = ["--create"] if name not in ("postgres", "template1") else []
+                if not create:
+                    filtered_sql.write(("\\connect " + name + "\n").encode())
+                host.stream([*command, "pg_dump", "--no-password", *create, "-U", pg["user"],
+                             *excludes, "--dbname", name], filtered_sql)
+                filtered_sql.finish()
+            sink.write(b"\n-- PostgreSQL database cluster dump complete\n")
+            return
         filtered = {}
         for rule in pg["omitTableData"]:
             filtered.setdefault(rule["database"], []).append(
@@ -109,6 +154,19 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
     else:
         image = plan["localImages"][int(family.split("-")[1]) - 1]
         host.stream(["image", "save", image], sink)
+
+
+class KeyGuard:
+    """Check opaque streams for recognizable private key material before encryption."""
+    def __init__(self, sink):
+        self.sink = sink
+        self.tail = b""
+
+    def write(self, data):
+        from .live import PEM
+        require(not PEM.search(self.tail + data), "D072_OPAQUE_PRIVATE_KEY")
+        self.tail = data[-128:] if len(data) >= 128 else (self.tail + data)[-128:]
+        return self.sink.write(data)
 
 
 class MeasuredWriter:
@@ -181,8 +239,10 @@ def recover_snapshot(host, partial, journal):
         publish(partial, journal)
 
 
-def apply(host, cfg, entries, profile_path, commit, expected):
+def apply(host, cfg, entries, profile_path, commit, expected, *, approval=None):
     output = Path(cfg["outputDir"])
+    if "survey" in cfg and not output.exists():
+        output.mkdir(mode=0o700)
     with host.lock(output):
         require(cfg == profile(profile_path, entries), "PROFILE_CHANGED")
         final, partial = output / "manifest.json", output / "manifest.partial.json"
@@ -193,9 +253,22 @@ def apply(host, cfg, entries, profile_path, commit, expected):
             # Even a drifted plan must release its plaintext before denying another capture.
             recover_snapshot(host, partial, previous)
         plan, digest = make_plan(host, cfg, entries, profile_path, commit)
+        if plan["reasons"] and "survey" in cfg:
+            raise Held(plan["inventory"]["report"] + "\nBLOCCATO " + ", ".join(plan["reasons"]))
         require(not plan["reasons"], next(iter(plan["reasons"]), "CAPTURE_HELD"))
         require(digest == expected, "PLAN_CHANGED")
+        if approval:
+            custody(approval)
+            require(approval.read_text(encoding="utf-8").rstrip("\n") ==
+                    plan["inventory"]["report"] + "\nStima byte " + str(plan["estimatedBytes"]) +
+                    "\nPiano SHA256 " + digest, "APPROVED_REPORT_CHANGED")
         work = output / ".capture-work"
+        if "survey" in cfg and not (partial.exists() or final.exists()):
+            if cfg["survey"]["destination"]["mode"] == "ssh":
+                from .transfer import preflight
+                preflight(cfg, plan["estimatedBytes"])
+            require(shutil.disk_usage(output).free >= cfg["minFreeMiB"] * MIB + plan["estimatedBytes"],
+                    "CAPTURE_FREE_SPACE")
         present = final.exists() or partial.exists()
         if present:
             journal = read_json(final if final.exists() else partial)
@@ -208,6 +281,11 @@ def apply(host, cfg, entries, profile_path, commit, expected):
                 planSha256=digest, registerSha256=plan["registerSha256"], bootId=plan["bootId"],
                 utc=datetime.now(timezone.utc).isoformat(), families=plan["families"],
                 excluded=plan["excluded"], archives={}, cleanupEvents=[], complete=False)
+            if "survey" in cfg:
+                journal.update(schema="ouf.capture-manifest.v2", version="2", scope=cfg["survey"]["scope"],
+                               run=cfg["survey"]["run"])
+                if plan["inventory"].get("etcdMode"):
+                    journal["etcdMode"] = plan["inventory"]["etcdMode"]
             publish(partial, journal)
         for name, row in journal["archives"].items():
             require(name in plan["families"], "CHECKPOINT_CHANGED")
@@ -218,6 +296,9 @@ def apply(host, cfg, entries, profile_path, commit, expected):
             require(journal["complete"] and journal["archives"].keys() == plan["families"].keys(),
                     "INCOMPLETE_MANIFEST")
             return journal
+        if "survey" in cfg:
+            todo = sum(f["estimate"] for key, f in plan["families"].items() if key not in journal["archives"])
+            require(shutil.disk_usage(output).free >= cfg["minFreeMiB"] * MIB + todo, "CAPTURE_FREE_SPACE")
         work.mkdir(mode=0o700, exist_ok=True)
         require(not work.is_symlink() and work.is_dir(), "INVALID_WORK_DIR")
         etcd_cid = container_id(plan, cfg["etcd"]["container"])

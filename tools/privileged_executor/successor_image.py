@@ -42,7 +42,8 @@ def admit(cfg, journal, source_get, *, row_archive=None):
             approved = {"ci": ci, **facts, "newMigrations": added}
             archive.seek(0)
             runtime = Docker({"dockerSocket": cfg["socket"], "ci": ci})
-            journal.effect("load-image", approved, lambda: runtime.load(archive, facts))
+            effect = journal.resume_verified if (journal.path / "load-image.claim").exists() else journal.effect
+            effect("load-image", approved, lambda: runtime.load(archive, facts, guard=journal.guard))
             return approved
     except ReleaseHeld as exc:
         raise Held(str(exc)) from None
@@ -54,6 +55,12 @@ def migration_review(plan, stage):
         return None
     if "databaseMigration" in stage:
         return digest({"mode": "governed-sql", "stage": digest(stage), "plan": digest(plan)})
+    if image and "semanticGeneration" in plan:
+        if "committedFrom" in plan:
+            return None
+        need(stage.get("generationReview"), "SEMANTIC_GENERATION_REVIEW_REQUIRED")
+        return digest({"mode": "spring-flyway", "stage": digest(stage), "plan": digest(plan),
+                       "inventory": image["migrations"]})
     if image and image["newMigrations"]:
         return digest({"mode": "spring-flyway", "stage": digest(stage), "plan": digest(plan),
                        "imageId": image["ci"]["imageId"], "newMigrations": image["newMigrations"]})

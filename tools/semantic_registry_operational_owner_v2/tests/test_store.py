@@ -66,6 +66,21 @@ finally:s.close()
             for changes in ({'cumulativeAttempts':320},{'priorControlledAttempts':0},{'policyHash':'c'*64}):
                 with self.assertRaisesRegex(c.Denied,'CANNOT_RESET_HISTORY'):self.store.cas(row,dict(row,version=1,**changes))
         self.assertEqual((self.root/'state.json').read_bytes(),before)
+    def test_damaged_content_is_set_aside_and_replaced_but_wrong_custody_is_refused(self):
+        path=self.root/'state.json';good=self.store.read()
+        for raw in (b'',b'{"half":',b'[]',b'\xff',path.read_bytes()+b'\n'):
+            path.write_bytes(raw)
+            with self.assertRaises(c.LedgerUnusable):self.store.read()
+            with self.store.invocation():self.store.rebuild(good)
+            self.assertEqual(self.store.read(),good);self.assertEqual((self.root/'state-damaged.json').read_bytes(),raw)
+        path.unlink()
+        with self.store.invocation():self.store.rebuild(good)
+        path.chmod(0o644)
+        with self.assertRaises(c.Denied) as caught:self.store.read()
+        self.assertNotIsInstance(caught.exception,c.LedgerUnusable)
+    def test_unfinished_write_of_a_killed_owner_is_removed(self):
+        left=self.root/('.state-'+'a'*32);left.write_bytes(b'{"half":');other=self.root/'other';other.write_bytes(b'')
+        with self.store.invocation():self.assertFalse(left.exists());self.assertTrue(other.exists())
     def test_no_initializer_or_implicit_lock_creation(self):
         (self.root/'cas.lock').unlink()
         with self.store.invocation():

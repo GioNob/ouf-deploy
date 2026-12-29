@@ -110,18 +110,18 @@ def database_target(binding, old, pg, *, batch_return=False):
     return url, role, name
 
 
-def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None):
+def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None, observer=None):
     url, role, name = database_target(binding, old, pg, batch_return=batch_return)
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
-            "-U", role, "-d", name]
+            "-U", observer or role, "-d", name]
     if sql is None:
         sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
         if batch_return:
             # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
             sql += "SET LOCAL row_security=off;\n"
         sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
-    result = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
+    result = subprocess.run(socket_user(args, observer), input=sql.encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and len(result.stdout) <= 4 << 20, "DATABASE_READ_FAILED")
     return json.loads(result.stdout)
@@ -161,3 +161,102 @@ def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
     require(now["databaseOid"] == baseline["databaseOid"] and now["history"][:len(before)] == before
             and added == items and set(baseline["schema"]) <= set(now["schema"])
             and digest(now["schema"]) == migration["targetSchemaSha256"], "DATABASE_CHANGED")
+
+
+# Pin the set of object identities immediately after approved administrative
+# preparation. PostGIS and 032 are part of that baseline, never blanket exemptions.
+INVENTORY = """
+SELECT encode(sha256(convert_to(coalesce(string_agg(item, ',' ORDER BY item COLLATE "C"), ''), 'UTF8')), 'hex')
+FROM (
+ SELECT DISTINCT classid::text || '/' || objid::text AS item FROM pg_depend WHERE objid>=16384
+ UNION SELECT 'lo/' || oid::text FROM pg_largeobject_metadata
+) objects
+"""
+
+GENERATION_SQL = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object(
+ 'system',(SELECT system_identifier::text FROM pg_control_system()),
+ 'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+ 'marker',shobj_description(r.oid,'pg_authid'),
+ 'extensions',(SELECT coalesce(json_object_agg(e.extname,n.nspname),'{}'::json)
+                FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                WHERE e.extname<>'plpgsql' OR n.nspname<>'pg_catalog'),
+ 'exclusive', d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreatedb
+     AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+     AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+     AND NOT EXISTS (SELECT FROM aclexplode(coalesce(d.datacl,acldefault('d',d.datdba)))
+                     WHERE privilege_type='CONNECT' AND grantee<>r.oid),
+ 'empty', shobj_description(d.oid,'pg_database')=('inventory/' || (""" + INVENTORY + """)))
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+ORIGIN_SQL = """
+BEGIN READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('system',(SELECT system_identifier::text FROM pg_control_system()),
+                         'databaseOid',d.oid::text, 'roleOid',r.oid::text)
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def generation_facts(rt, binding, target, port, *, source=False):
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i",
+            binding["postgresCid"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
+            "-h", binding["socket"], "-p", str(port), "-v", "role=" + target["role"],
+            "-U", target["observer"], "-d", target["database"]]
+    if not source:
+        args = socket_user(args, target["observer"])
+    result = subprocess.run(args, input=(ORIGIN_SQL if source else GENERATION_SQL).encode(), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "DATABASE_READ_FAILED")
+    return json.loads(result.stdout)
+
+
+APPLICATION_SQL = """
+BEGIN READ ONLY;
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('database',current_database(), 'role',current_user,
+       'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+       'marker',shobj_description(r.oid,'pg_authid'), 'ip',host(inet_client_addr()))
+FROM pg_database d JOIN pg_roles r ON r.rolname=current_user
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def application_identity(p, candidate, url, address):
+    """Use the gated netns, the approved peer IP and the application's credentials."""
+    g = p["generation"]
+    db = p["migration"].get("flyway")
+    from .generation import environment
+    password = (environment(p)[db["passwordEnv"]] if db
+                else unquote(url.password or ""))
+    env = {"PGHOSTADDR": address, "PGSSLMODE": "verify-full", "PGSSLROOTCERT": "system",
+           "PGCONNECT_TIMEOUT": "5", "PGPASSFILE": "/dev/null"}
+    if password:
+        env["PGPASSWORD"] = password
+    args = [p["nsenter"], "--target", str(candidate["State"]["Pid"]), "--net", "/usr/bin/psql",
+            "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", url.hostname, "-p", str(url.port or 5432),
+            "-U", g["role"], "-d", g["database"]]
+    result = subprocess.run(args, input=APPLICATION_SQL.encode(), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "APPLICATION_CONNECTION_UNPROVEN")
+    return json.loads(result.stdout)
+
+
+def socket_user(args, observer):
+    # The new instance only admits administrative peer authentication locally.
+    return args[:5] + ["-u", "postgres"] + args[5:] if observer == "postgres" else args

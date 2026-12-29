@@ -44,6 +44,26 @@ class RunbookPaths(unittest.TestCase):
             if not hasattr(os, flag):
                 self.enterContext(patch.object(os, flag, 0, create=True))
 
+    def test_scoped_restart_uses_pinned_operate(self):
+        book = runbooks.Books(self.config, self.root)
+        obs = dict(authorization=dict(sequence=45, decision="OPERATE"))
+        row = dict(status="PLAN_READY", lastObservation=obs, action="restart-one",
+                   role="adapter", planSha256=STAMP, observation=obs)
+        with patch.object(book, "binding", return_value=BOOKS/"r3-operate.sh") as binding, \
+                patch.object(book, "invoke") as invoke:
+            invoke.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(row).encode())
+            book.call("start", 45, restart_role="adapter")
+            binding.assert_called_with("start", 45)
+            env = invoke.call_args.args[2]
+            self.assertEqual((env["AZIONE"], env["RUOLO"]), ("restart-one", "adapter"))
+            with self.assertRaises(runbooks.Held):
+                book.call("start", 45, restart_role="southbound")
+            with self.assertRaises(runbooks.Held):
+                book.call("stop", 45, restart_role="adapter")
+            invoke.return_value.stdout = json.dumps(dict(row,
+                status="SEMANTIC_PROVIDER_R3_RESTARTED_WITHOUT_SIGNATURE")).encode()
+            book.call("start", 45, STAMP, restart_role="adapter")
+
     def test_v38_uses_the_v37_checks_and_signature(self):
         for op in ("issue", "upgrade"):
             with self.subTest(op=op):

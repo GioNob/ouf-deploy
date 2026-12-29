@@ -38,6 +38,9 @@
       "ouf.onboarding.row-model.semantic-client": "OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT",
       "ouf.onboarding.row-model.ingestion-client": "OUF_ONB_ROW_MODEL_INGESTION_CLIENT",
       "ouf.onboarding.row-model.udp-client": "OUF_ONB_ROW_MODEL_UDP_CLIENT",
+      "ouf.onboarding.row-model.ingestion-next-client": "OUF_ONB_ROW_MODEL_INGESTION_NEXT_CLIENT",
+      "ouf.onboarding.row-model.udp-next-client": "OUF_ONB_ROW_MODEL_UDP_NEXT_CLIENT",
+      "ouf.onboarding.row-model.workload-client": "OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT",
       "ouf.onboarding.row-model.catalog-url": "OUF_ONB_ROW_MODEL_CATALOG_URL",
       "ouf.onboarding.row-model.assess-url": "OUF_ONB_ROW_MODEL_ASSESS_URL",
       "ouf.onboarding.row-model.codelist-url": "OUF_ONB_ROW_MODEL_CODELIST_URL",
@@ -47,7 +50,9 @@
       "ouf.onboarding.row-model.units-hash": "OUF_ONB_ROW_MODEL_V2_UNITS_HASH",
       "ouf.onboarding.row-control.enabled": "OUF_ONB_ROW_CONTROL_ENABLED",
       "ouf.onboarding.row-control.routes-file": "OUF_ONB_ROW_CONTROL_ROUTES_FILE",
-      "ouf.onboarding.row-control.poll-ms": "OUF_ONB_ROW_CONTROL_POLL_MS"
+      "ouf.onboarding.row-control.poll-ms": "OUF_ONB_ROW_CONTROL_POLL_MS",
+      "ouf.onboarding.row-model.visibility-enabled": "OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED",
+      "ouf.onboarding.row-model.permits-not-before": "OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE"
     },
     "mcp": {
       "OUF_ANALYSIS_ROW_MODEL_ENABLED": "OUF_ANALYSIS_ROW_MODEL_ENABLED",
@@ -56,7 +61,8 @@
       "OUF_ANALYSIS_RUN_ENABLED": "OUF_ANALYSIS_RUN_ENABLED",
       "OUF_ANALYSIS_TABLE_CATALOG_HASH": "OUF_ANALYSIS_TABLE_CATALOG_HASH",
       "OUF_ANALYSIS_ROW_MODEL_V2_UNITS": "OUF_ANALYSIS_ROW_MODEL_V2_UNITS",
-      "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH": "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH"
+      "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH": "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH",
+      "OUF_DISPLAY_TIME_ZONE": "OUF_DISPLAY_TIME_ZONE"
     },
     "ingestion": {
       "ouf.ingestion.mapping-bundle.enabled": "ouf.ingestion.mapping-bundle.enabled",
@@ -79,6 +85,8 @@
     },
     "udp": {
       "ouf.udp.deferred-visibility.enabled": "OUF_UDP_DEFERRED_VISIBILITY_ENABLED",
+      "ouf.udp.visibility.enabled": "OUF_UDP_VISIBILITY_ENABLED",
+      "ouf.udp.permits-not-before": "OUF_UDP_PERMITS_NOT_BEFORE",
       "ouf.udp.materialization-recovery.enabled": "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED",
       "ouf.udp.historical-contracts.catalog-path": "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH",
       "ouf.udp.iam.enabled": "OUF_UDP_IAM_ENABLED",
@@ -87,6 +95,7 @@
       "ouf.udp.onboarding-workload": "OUF_UDP_ONBOARDING_WORKLOAD",
       "ouf.udp.authorization-workload": "OUF_UDP_AUTHORIZATION_WORKLOAD",
       "ouf.udp.ingestion-workload": "OUF_UDP_INGESTION_WORKLOAD",
+      "ouf.udp.mapping-reader": "ouf.udp.mapping-reader",
       "ouf.udp.lake.tenant-id": "OUF_UDP_TENANT_ID",
       "spring.flyway.locations": "SPRING_FLYWAY_LOCATIONS"
     },
@@ -97,7 +106,8 @@
       "--include-source-api-conversation": "OUF_GATEWAY_INCLUDE_SOURCE_API_CONVERSATION",
       "--include-schema-change": "OUF_GATEWAY_INCLUDE_SCHEMA_CHANGE",
       "--include-handoff-outcome-read": "OUF_GATEWAY_INCLUDE_HANDOFF_OUTCOME_READ",
-      "--include-row-model-exchange": "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE"
+      "--include-row-model-exchange": "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE",
+      "--publishedData": "OUF_GATEWAY_INCLUDE_PUBLISHED_DATA"
     }
   },
   "installationRefs": {

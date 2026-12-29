@@ -40,6 +40,18 @@ def validate_profile_options(profile, *, check=require):
         check(not delta_has_inline_secret(profile), INLINE_SECRET)
     if "readyReturn" in profile:
         check(type(profile["readyReturn"]) is bool, "INVALID_READY_RETURN")
+    if "generation" in profile:
+        ready = profile.get("readiness")
+        module = profile.get("module")
+        check(isinstance(ready, dict) and "functionsPath" in ready, "FUNCTIONS_DECLARATION_REQUIRED")
+        path = ready["functionsPath"]
+        if module == "mcp":
+            check(path is None and ready.get("path") == "/health/ready"
+                  and ready.get("acceptStatus") == [204] and "jsonStatus" not in ready, "INVALID_READINESS")
+        else:
+            check(ready.get("path") == "/actuator/health/readiness" and ready.get("acceptStatus") == [200]
+                  and ready.get("jsonStatus") == "UP" and (path == "/actuator/health/functions"
+                  or (module != "onboarding" and path is None)), "INVALID_READINESS")
     validate_migration_command(profile, check=check)
 
 
@@ -47,7 +59,7 @@ def reviewed(profile):
     if not isinstance(profile, Mapping):
         return False
     migration = profile.get("migration")
-    return "configDelta" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
+    return "generation" in profile or "configDelta" in profile or "resilience" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
             and migration.get("mode") == "none" and not {"database", "flyway"}.intersection(migration))
 
 
