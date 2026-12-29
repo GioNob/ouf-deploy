@@ -12,7 +12,7 @@ import zipfile
 
 from tools.module_release import contract, provenance
 from tools.row_model_profiles import load, require
-from tools.site_profile import d213, ontopia
+from tools.site_profile import d213, endpoints, evidence, ontopia
 from tools.site_profile.d213 import MODULES
 from tools.site_profile.first_site import sql_directories, SOCKET
 from tools.site_profile.foundation import put
@@ -76,6 +76,41 @@ def copy_pin(source, dest, pin):
         target.rename(dest)
 
 
+def publisher_inputs():
+    from tools.site_profile.first_site import publisher_template
+    modules, gateway = publisher_template()
+    return dict(modules=modules, gateway=gateway, snapshot="/lab/snapshot",
+                sources={k:"/lab/"+k for k in LOCK["runs"]})
+
+
+def control_inventory(cfg):
+    return dict(image=cfg["control"], endpoints=cfg["controlHandlers"])
+
+
+def reader_inventory(module, content):
+    spec = evidence.PROFILES[module+"-acquisition-reader"]
+    try:
+        handlers = endpoints.inventory(module, content, {})
+    except ValueError as exc:
+        raise ValueError(f"{module} - verificare {spec.main} e avvio del lettore") from exc
+    require((spec.role, "POST", spec.endpoint) in handlers,
+            module+" - manca POST "+spec.endpoint)
+
+
+def gateway_inventory(bundle):
+    from tools.privileged_executor.gateway_policy import ROUTES
+    routes = {r["id"]:r["body"] for r in bundle["resources"] if r["kind"] == "routes"}
+    require(routes and all((body.get("labels") or {}).get("ouf-exposure") in ("public", "internal")
+                           for body in routes.values()), "Gateway - manca ouf-exposure public/internal sulle rotte")
+    names = {p["name"] for p in bundle["placeholders"]}
+    for name, route in ROUTES.items():
+        if route.service in evidence.PROFILES:
+            require(name in routes and routes[name]["labels"]["ouf-exposure"] == "internal",
+                    "Gateway - manca rotta interna "+route.service)
+            require({"services.bindings."+route.service, "services.ports."+route.service} <= names,
+                    "Gateway - manca destinazione "+route.service)
+
+
 def collect(root, source, cfg, run=run):
     inbox = root/"new/inbox"
     inbox.mkdir(parents=True, exist_ok=True)
@@ -95,6 +130,7 @@ def collect(root, source, cfg, run=run):
                 require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
                 bundle = json.loads(z.read("bundle.json"))
                 require(bundle["sourceCommit"] == ci["sourceCommit"], "Commit Gateway")
+                gateway_inventory(bundle)
                 names = {p["name"] for p in bundle["placeholders"]}
                 require("gateway.managedUploadMediaTypes" not in names or
                         "gateway.managedUploadMediaTypes" in row["values"], "Manca gateway.managedUploadMediaTypes")
@@ -106,7 +142,10 @@ def collect(root, source, cfg, run=run):
             jar = MODULES[name][-1]
             if jar:
                 loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
-                history = d213.java_rows(archive, jar, loc, facts.get("migrations"))
+                inspect = None
+                if name+"-acquisition-reader" in evidence.PROFILES:
+                    inspect = lambda content: reader_inventory(name, content)
+                history = d213.java_rows(archive, jar, loc, facts.get("migrations"), inspect)
                 save(root/(name+"-history.json"), history)
             else:
                 pin = row["evidenceSha256"]
@@ -405,6 +444,9 @@ def fetch_publishers(cfg, token, *, hosted=False):
             bundle(cfg)
         media_types(cfg)
         control_image(cfg)
+        etcd = "quay.io/coreos/etcd:v3.5.21"
+        docker("pull", "--platform=linux/amd64", etcd, timeout=300)
+        cfg["etcd"] = docker("image", "inspect", "-f", "{{.Id}}", etcd)
         storage(cfg)
         snapshot(cfg)
         save(CI/"ci.json", cfg)

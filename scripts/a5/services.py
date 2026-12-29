@@ -35,6 +35,18 @@ STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", 
          "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio")
 
 
+def materials(host, external=False):
+    from tools.site_profile import control
+    from scripts.a5 import evidence
+    gateway = Path(host.cfg["sources"]["gateway"])
+    base.provision(host.root, host.work/"issuer.pem" if external else None, gateway, host.draft, host.issue)
+    control.prepare(host.site, gateway, host.work, host.issue)
+    evidence.prepare(host, load(host.draft/"d213.json"))
+    timers = sorted(p.name for p in host.draft.glob("ouf-*-tokens-*.timer"))
+    require(timers, "Controllare i produttori dei token")
+    return timers
+
+
 def steps(host):
     return EXTERNAL_STEPS if getattr(host, "c", {}).get("iamKind") == "existing-iam" else STEPS
 
@@ -572,7 +584,7 @@ class Host:
         draft = self.draft
         files = load(draft/"d213.json")["access"]["files"]
         rows = load(draft/"tls.json")["rows"]
-        units = base.tls_units(files, rows)
+        units = set(base.tls_units(files, rows)) | base.token_units(files)
         lib = Path("/usr/libexec/ouf")
         lib.mkdir(mode=0o755, exist_ok=True)
         targets = {UNITS/name:(draft/name).read_bytes() for name in units}
@@ -580,9 +592,7 @@ class Host:
         for name in files:
             if re.fullmatch("prova-tls-[a-z0-9-]+",name):
                 targets[lib/name] = (draft/name).read_bytes()
-            if re.fullmatch("ouf-[a-z0-9-]+-tokens-[a-z0-9-]+[.](service|timer)",name):
-                targets[UNITS/name] = (draft/name).read_bytes()
-            if re.fullmatch("tokens-[a-z0-9-]+.json",name) or name == "tls.json":
+            if re.fullmatch(r"tokens-[a-z0-9-]+\.json",name) or name == "tls.json":
                 base.put(self.root/name,(draft/name).read_bytes())
         install_units(targets)
         for role in ("postgres","gateway","public","iam"):
@@ -710,14 +720,7 @@ class Host:
             return proof
         if step == "materiali":
             external = self.c["iamKind"] == "existing-iam"
-            base.provision(self.root, self.work/"issuer.pem" if external else None,
-                           Path(self.cfg["sources"]["gateway"]), self.draft, self.issue)
-            from tools.site_profile import control
-            control.prepare(self.site, Path(self.cfg["sources"]["gateway"]), self.work, self.issue)
-            from scripts.a5 import evidence
-            evidence.prepare(self, load(self.draft/"d213.json"))
-            timers = sorted(p.name for p in self.draft.glob("ouf-*-tokens-*.timer"))
-            require(timers, "Controllare i produttori dei token")
+            timers = materials(self, external)
             if external:
                 self.activate_tokens(timers)
             return timers

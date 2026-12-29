@@ -173,7 +173,7 @@ class Generation(unittest.TestCase):
             (self.site["origin"], "paths", ["/srv/new/stato/giornale"], "condiviso"),
             (self.site["instanceReceipt"], "system", "81", "Server"),
             (self.site["bootstrapReceipts"]["udp"], "role", "other", "bootstrap"),
-            (self.site["modules"]["udp"], "database", "old_udp", "occupato"),
+            (self.site["modules"]["udp"], "database", "old_udp", "Server o ricevuta PostgreSQL discordante"),
         ]:
             with self.subTest(key=key), patch.dict(obj, {key: wrong}), self.assertRaisesRegex(ValueError, reason):
                 self.build()

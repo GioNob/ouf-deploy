@@ -433,6 +433,15 @@ def check_delivery(site, folder, policy, sources):
         _compose(projected, folder, Path(tmp), site["access"], sources, None, None, folder, None)
 
 
+def database_roles(site):
+    pairs = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
+    if site.get("access", {}).get("iamKind") == "keycloak-ouf" and site["origin"].get("sourceCid") is None:
+        from .keycloak import DATABASE, ROLE
+        pairs["iam"] = [DATABASE, ROLE]
+        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
+    return pairs
+
+
 def _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
              semantic_service, inbox, baseline):
     if original_access and "certificateSettings" in site["access"]:
@@ -472,11 +481,7 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
-    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
-    if "access" in site and pg["sourceCid"] is None and site["access"].get("iamKind") == "keycloak-ouf":
-        from .keycloak import DATABASE, ROLE
-        pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
-        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
+    pg["databaseRoles"] = database_roles(site)
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)

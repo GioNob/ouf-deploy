@@ -92,6 +92,11 @@ def delegates(rows):
     return owners
 
 
+def token_units(files):
+    return {name for name in files
+            if re.fullmatch(r"ouf-[a-z0-9-]+-tokens-[a-z0-9-]+[.](service|timer)", name)}
+
+
 def tls_units(files, rows):
     units = ["ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
              "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service", "ouf-certificati.timer"]
@@ -344,6 +349,8 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
         peers = list(site["modules"].values())
         if "ip" in a["control"]:
             peers.append(a["control"])
+            from .evidence import profiles
+            peers.extend(profiles(site).values())
         allow = "".join(f'allow {IPv4Address(row["ip"])};\n' for row in peers)
         config["nginx_config"]["http_configuration_snippet"] += f"""
 server {{

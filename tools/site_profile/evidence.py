@@ -57,7 +57,7 @@ def properties(site, ctx, role):
         "spring.datasource.username": "evidence_"+p.module,
         "spring.datasource.hikari.read-only": "true", "spring.flyway.enabled": "false",
         "spring.sql.init.mode": "never", "ouf."+p.module+".execution.enabled": "false",
-        "ouf.authorization.registry-url": ctx["urls"]["public"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
+        "ouf.authorization.registry-url": ctx["urls"]["services"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
         "ouf.authorization.registry-token-file": "/tokens/"+role+"/policy"})
     if p.journal:
         props["ouf.ingestion.mapping-bundle.directory"] = a["storage"]["spaces"][p.journal]["target"]

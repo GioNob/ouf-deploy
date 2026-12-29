@@ -4,6 +4,7 @@ import csv
 import gzip
 import hashlib
 import io
+from pathlib import Path
 import json
 import unittest
 import zipfile
@@ -218,11 +219,75 @@ class IntegrationTests(unittest.TestCase):
         p.restart = lambda: (positive("ths_righe"),capture())
         p.publish = lambda: positive("anteprima")
         p.public = p.withdraw = p.after_withdrawal = Mock()
-        p.root, p.lab = None, Mock()
+        p.root, p.lab, p.batch = None, Mock(), {}
+        p.reader_routes = Mock()
         with patch.object(check.path, "receipts", side_effect=lambda *a, **k: k["observe"](b'{"count":24}')):
             p.exercise()
         self.assertEqual(p.audit.finish(), [])
         self.assertTrue(p.rpc.call_args.kwargs["expect_error"])
+
+    def test_reader_labels_and_observations(self):
+        import prova_generale as lab
+        from tools.module_release.contract import digest
+        p = self.pilot()
+        p.root = Path("unused")
+        p.chat = SimpleNamespace(site={})
+        p.batch = dict(readers={role:dict(args=[role]) for role in lab.READERS})
+        receipts = {role:dict(cid=role) for role in lab.READERS}
+        plan = digest(["ouf.lab=lab", {}])
+        labels = {role:{"ouf.lab":"lab", "ouf.a5.services":digest([plan, role, [role]])} for role in lab.READERS}
+        with patch.object(check, "load", side_effect=lambda path: receipts if path.name=="lettori.json" else "lab"):
+            p.reader_labels(labels)
+            labels.pop(next(iter(labels)))
+            with self.assertRaises(KeyError):
+                p.reader_labels(labels)
+        p.audit.stage = "lettori"
+        row = dict(ip="192.0.2.5", port=8080, container="reader", endpoint="/read", module="udp")
+        with patch.object(lab.endpoints, "request", side_effect=[
+                (200,b'{"status":"UP"}'), (403,p.sample.markers["cella"].encode())]) as probe:
+            lab.evidence.check_reader(row, None, lambda body:p.audit.inspect("lettori",body))
+        self.assertEqual(probe.call_args.args[-1], "POST")
+        self.assertIn(("csv","lettori","lettori","cella","FUGA"), p.audit.issues)
+
+    def test_live_reader_route_labels_and_denial(self):
+        from tools.privileged_executor.gateway_policy import ROUTES
+        from tools.site_profile.evidence import PROFILES
+        p = self.pilot()
+        p.root = Path("unused")
+        p.audit.stage = "lettori"
+        clients = {k:"client-"+k for k in PROFILES}
+        p.chat = SimpleNamespace(site=dict(access=dict(clients=clients)))
+        p.anonymous = Mock()
+        p.anonymous.send.return_value.status_code = 404
+        rows = {name:dict(labels={"ouf-exposure":"internal"}) for name, spec in ROUTES.items()
+                if spec.service in PROFILES}
+        labels = {"ouf-"+role+"-workload": client for role, client in clients.items()}
+        rows["mcp-authorization-policy-bundle-read"] = dict(labels=labels)
+        with patch("tools.collaudo.readers.Installed") as installed:
+            installed.return_value.routes.return_value = rows
+            p.reader_routes()
+            self.assertEqual(p.anonymous.send.call_count, len(PROFILES))
+            p.anonymous.send.return_value.status_code = 403
+            with self.assertRaises(ValueError):
+                p.reader_routes()
+            p.anonymous.send.return_value.status_code = 404
+            labels[next(iter(labels))] = p.sample.markers["cella"]
+            with self.assertRaises(ValueError):
+                p.reader_routes()
+            self.assertIn(("csv","lettori","etichette","cella","FUGA"), p.audit.issues)
+
+    def test_iam_has_no_publication_exception(self):
+        from tools.site_profile import keycloak
+        p = self.pilot()
+        p.audit.stage = "lettori"
+        p.batch = dict(instanceReceipt=dict(postgresCid="pg", system="42",
+                       databaseRoles=dict(iam=[keycloak.DATABASE, keycloak.ROLE])))
+        p.lab = Mock(MODULES={})
+        p.lab.instance.system_id.return_value = "42"
+        p.lab.instance.local.return_value = ["psql"]
+        p.lab.run.return_value = "1\naperto\nEND"
+        p.tables()
+        self.assertIn(("csv","lettori","tabelle_iam","aperto","FUGA"), p.audit.issues)
 
     def test_all_containers_both_streams_missing_and_error(self):
         p = self.pilot()

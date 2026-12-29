@@ -147,9 +147,8 @@ def collect(commit, use_runner):
         time.sleep(1)
     else:
         raise TimeoutError
-    modules, gateway = first_site.publisher_template()
-    cfg = dict(modules=modules, gateway=gateway, snapshot="/lab/snapshot",
-               sources={k:"/lab/"+k for k in ci.LOCK["runs"]})
+    cfg = ci.publisher_inputs()
+    modules, gateway = cfg["modules"], cfg["gateway"]
     ci.fetch_publishers(cfg,token, hosted=use_runner)
     del token
     work = Path("/lab/proof")
@@ -170,9 +169,6 @@ def collect(commit, use_runner):
         with tempfile.TemporaryDirectory() as tmp:
             jdk[name] = first_site.jdk_profile(modules[name]["ci"]["imageId"],"/opt/java/openjdk",Path(tmp))
     print("Esportazione immagini e sorgenti", flush=True)
-    etcd = "quay.io/coreos/etcd:v3.5.21"
-    ci.docker("pull","--platform=linux/amd64",etcd,timeout=300)
-    cfg["etcd"] = ci.docker("image","inspect","-f","{{.Id}}",etcd)
     images = export/"immagini"
     images.mkdir()
     for role in kit.IMAGES:
@@ -188,7 +184,7 @@ def collect(commit, use_runner):
             dest = sources/role/part
             dest.parent.mkdir(parents=True, exist_ok=True)
             if part == "control-endpoints.json":
-                kit.save(dest, kit.encode(dict(image=cfg["control"], endpoints=cfg["controlHandlers"])))
+                kit.save(dest, kit.encode(ci.control_inventory(cfg)))
                 continue
             require(src.is_file() and not src.is_symlink(), "Sorgente mancante "+part)
             shutil.copyfile(src,dest)

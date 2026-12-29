@@ -205,12 +205,14 @@ def hba_rules(p):
         matches(r"[a-z][a-z0-9_]*", module) and isinstance(pair, list) and len(pair) == 2
         and all(matches(r"[a-z_][a-z0-9_]{0,62}", name)
                 and name not in ("postgres", "template0", "template1", "all")
-                for name in pair) and not pair[1].startswith(("ouf_read_", "read_"))
+                for name in pair) and not pair[1].startswith(("ouf_read_", "read_", "evidence_"))
         for module, pair in pairs.items())
         and all(len(set(column)) == len(pairs) for column in zip(*pairs.values())), "INVALID_DATABASE_ROLES")
     for module, (db, role) in sorted(pairs.items()):
         # Temporary observers still require an explicit, time-limited login and CONNECT.
         users = [f'"{role}"']
+        if module in ("udp", "ingestion"):
+            users.append('"evidence_'+module+'"')
         if module in ("semantic", "onboarding", "udp", "ingestion"):
             users.append('"read_'+module+'"')
         if module == "onboarding":

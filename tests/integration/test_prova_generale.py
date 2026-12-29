@@ -145,6 +145,21 @@ class Rehearsal(unittest.TestCase):
         run.assert_any_call("systemctl", "stop", "ouf-certificati.timer")
         run.assert_any_call("systemctl", "stop", "ouf-certificati.service")
 
+    def test_workflow_budgets_include_shutdown(self):
+        import yaml
+        doc = yaml.safe_load((lab.REPO/".github/workflows/prova-generale.yml").read_bytes())
+        job = doc["jobs"]["laboratorio"]
+        self.assertEqual(job["timeout-minutes"], 180)
+        self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale"})
+        for branch in ("tls", "funzionale"):
+            steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or
+                     s["if"] == f"matrix.prova == '{branch}'"]
+            names = [s.get("name") for s in steps]
+            self.assertEqual("rinnova" in names, branch=="tls")
+            self.assertEqual("percorso" in names and "sentinelle" in names, branch=="funzionale")
+            self.assertTrue({"controlla","spegni"} <= set(names))
+            self.assertLessEqual(sum(s["timeout-minutes"] for s in steps), job["timeout-minutes"])
+
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
         script = (lab.HERE/"prova_step.sh").read_text()
@@ -167,7 +182,8 @@ class Rehearsal(unittest.TestCase):
     def test_initial_observation_retries_without_a_supervisor(self):
         from tools.cert_autorenew import manager
         (self.root/"new").mkdir()
-        lab.save(self.root/"new/tls.json", dict(rows={"semantic":dict(adapter="internal")}))
+        rows = {r:dict(adapter="internal") for r in ("semantic", "postgres", "iam", *lab.READERS)}
+        lab.save(self.root/"new/tls.json", dict(rows=rows, inventory=dict(iamPostgres=True)))
         state = dict(initial=True, phase=manager.WAIT, reason="MissingAck")
         with patch.object(lab, "transaction", return_value=state), \
                 patch.object(lab, "certificate_command", return_value=state), \
@@ -439,12 +455,10 @@ class Rehearsal(unittest.TestCase):
         runtime.inspect.assert_called_once_with("live")
 
     def test_m8_direct_launch(self):
-        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"), recovery=lab.DEFAULTS,
+        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"), recovery=dict(m8=256),
                     postgres=dict(network="moduli"))
-        with patch.object(lab.foundation, "load", return_value=dict(uid=11234, root="/m8")), \
-                patch.object(lab, "container") as start:
-            lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
-        args = start.call_args.args[2]
+        with patch.object(lab.foundation, "load", return_value=dict(uid=11234, root="/m8")):
+            args = lab.foundation.m8_args(site, "image", self.root)
         self.assertEqual(args[-2:], ["image", "analysis-batch"])
         self.assertEqual(args[args.index("--network")+1], "moduli")
         self.assertNotIn("--entrypoint", args)
@@ -510,23 +524,51 @@ class Rehearsal(unittest.TestCase):
         def prepared(site, peer, work, ip, image, admin, doc):
             return keycloak.arguments(site, ip, image, work/"keycloak.conf", work/"realm.json")
         self.enterContext(patch.object(keycloak, "prepare", side_effect=prepared))
-        self.enterContext(patch.object(prova_iam, "realm", return_value={}))
-        self.enterContext(patch.object(lab, "addresses", return_value={site["iamHost"]:"192.0.2.1"}))
-        self.enterContext(patch.object(lab.os, "chown", create=True))
-        self.enterContext(patch.object(lab, "tls"))
-        start = self.enterContext(patch.object(lab, "container", side_effect=TimeoutError))
+        service = lab.Laboratory.__new__(lab.Laboratory)
+        service.h = Mock(created=self.root, c=dict(iamKind="keycloak-ouf"),
+                         cfg=dict(iam=dict(admin="lab", callback=prova_iam.RETURN)))
+        service.s, service.root, service.work = site, self.root/"new", self.root
+        service.ips, service.images = dict(iam="192.0.2.13"), dict(keycloak="image")
+        service.realm = Mock(return_value={})
+        service.start = Mock(side_effect=TimeoutError)
         with self.assertRaises(TimeoutError):
-            lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
-        args = start.call_args.args[2]
+            service.iam(None)
+        args = service.start.call_args.args[1]
         self.assertEqual(args[args.index("--group-add")+1], "1000")
         self.assertIn("--db=postgres", args)
         self.assertIn("--cache=local", args)
         self.assertNotIn("--env-file", args)
 
     def setUp(self):
+        self.enterContext(patch.object(lab.os, "fchown", create=True))
+        self.enterContext(patch.object(lab.os, "chown", create=True))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_old_publishers_stop_before_fetch(self):
+        import prova_ci
+        runs = dict(udp=["repo","7e84d418"+"1"*32], ingestion=["repo","2c10c1fe"+"2"*32],
+                    gateway=["repo","4ab925b"+"3"*33])
+        with patch.dict(lab.artifacts.LOCK, runs=runs), patch.object(lab.artifacts, "fetch_publishers") as fetch, \
+                contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as exc:
+            prova_ci.collect()
+        self.assertEqual(exc.exception.code, 2)
+        fetch.assert_not_called()
+        for spec in lab.READERS.values():
+            self.assertIn(spec.main, log.getvalue())
+        self.assertIn("ouf-exposure", log.getvalue())
+
+    def test_collected_bytes_required_even_for_new_commit(self):
+        import zipfile
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w"):
+            pass
+        for spec in lab.READERS.values():
+            with self.assertRaisesRegex(ValueError, spec.main):
+                lab.artifacts.reader_inventory(spec.module, raw.getvalue())
+        with self.assertRaisesRegex(ValueError, "ouf-exposure"):
+            lab.artifacts.gateway_inventory(dict(resources=[dict(kind="routes", id="route", body={})]))
 
     def test_bad_zip_never_published(self):
         source = self.root / "artifact"
@@ -579,7 +621,7 @@ class Rehearsal(unittest.TestCase):
             from test_site_generation import script
         finally:
             sys.path.pop(0)
-        from tools.site_profile import endpoints, evidence
+        from tools.site_profile import authorization, continuity, endpoints, evidence
         source = self.root/"input"
         source.mkdir()
         site = synthetic(source)
@@ -589,7 +631,7 @@ class Rehearsal(unittest.TestCase):
         data["gateway"] = publisher(source, site)
         image = "sha256:"+"b"*64
         cfg = dict(modules={}, gateway=data["gateway"], sources=dict.fromkeys((*lab.MODULES,"gateway"),str(source)),
-                   postgres=image, keycloak=image, apisix=image, control=image, m8=image, snapshot=str(source),
+                   postgres=image, keycloak=image, apisix=image, control=image, controlHandlers=[], etcd=image, m8=image, snapshot=str(source),
                    applications=dict(onboarding="Onboarding",udp="Udp"))
         for name, row in {**site["modules"],"gateway":data["gateway"]}.items():
             ci = row["ci"]
@@ -608,6 +650,15 @@ class Rehearsal(unittest.TestCase):
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
+        def inventory(module, content, mains):
+            # Synthetic migration jars have no Java bytecode. The bytecode parser is tested in test_a5_evidence.
+            found = set()
+            for p in evidence.PROFILES.values():
+                if p.module == module:
+                    mains[module] = "example."+p.main
+                    found.add((p.role, "POST", p.endpoint))
+            return found
+        self.enterContext(patch.object(endpoints, "inventory", side_effect=inventory))
         lab.collect(root,source,cfg)
         inbox = root/"new/inbox"
         proof = mcp["schemaProofSha256"]+".json"
@@ -623,7 +674,7 @@ class Rehearsal(unittest.TestCase):
             if args[0]=="volume":
                 return "abc"
             return image if args[0]=="inspect" else "999"
-        for name, value in dict(network="a"*64, container="e"*64,schema_proof=mcp["schemaProofSha256"]).items():
+        for name, value in dict(network="a"*64, schema_proof=mcp["schemaProofSha256"]).items():
             self.enterContext(patch.object(lab,name,return_value=value))
         self.enterContext(patch.object(lab,"docker",side_effect=engine))
         self.enterContext(patch.object(lab.sea.g, "docker", return_value=""))
@@ -642,30 +693,36 @@ class Rehearsal(unittest.TestCase):
         self.assertTrue(a["openData"]["includeTerritorial"])
         example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
         self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
-        generated.pop("authorization")
-        # The readers need the plan of the permissions, compiled in test_a5_evidence.
-        self.enterContext(patch.object(evidence, "profiles", return_value={}))
+        # Only the external module catalogues and the Go sources are absent.
+        def permissions(site, *sources):
+            clients = site["access"]["clients"]
+            caps = {cap for _,cap,*_ in authorization.BASE + authorization.STABLE}
+            caps.update(cap for _,_,cap in authorization.DRAFT + authorization.EXECUTION)
+            return site, dict(bootstrap={}, issuer=lab.access.origins(site)["issuer"],
+                              tenant=site["tenant"], clients=clients, iamKind="keycloak-ouf",
+                              roles=site["authorization"]["roles"],
+                              registrations=[dict(descriptor=dict(capabilityId=k, requiredScope=k))
+                                             for k in sorted(caps)])
+        self.enterContext(patch.object(authorization, "prepare", side_effect=permissions))
+        self.enterContext(patch.object(authorization, "check_exchange"))
+        self.enterContext(patch.object(continuity, "check"))
+        self.assertEqual(lab.load(source/"control-endpoints.json"), dict(image=image, endpoints=[]))
         a["catalogHash"]=data["catalogHash"]
         self.assertNotIn("semanticR3", generated)
         out=root/"out"
         out.mkdir()
-        if lab.os.name == "nt":
-            generated=json.loads(json.dumps(generated).replace(
-                json.dumps(str(root))[1:-1],"/var/lib/"+root.name).replace(
-                json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
+        # Model the absolute Linux destination independently of the temporary host directory.
+        for path, target in ((root, "/var/lib/"+root.name), (lab.REPO, "/srv/deploy")):
+            generated = json.loads(json.dumps(generated).replace(json.dumps(str(path))[1:-1],target)
+                                   .replace("\\\\","/"))
         package_image = lab.contract.package
         def temurin(*args, **kwargs):
             result = package_image(*args, **kwargs)
             if "image_defaults" in kwargs:
                 kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
             return result
-        def inventory(module, content, mains):
-            # The entry points of the real images are read in test_a5_evidence and in the rehearsal.
-            mains.update({p.module:"example."+p.main for p in evidence.PROFILES.values() if p.module == module})
-            return set()
-        with patch.object(lab.contract, "package", side_effect=temurin), \
-             patch.object(endpoints, "inventory", side_effect=inventory):
-            batch=lab.d213.build(generated,inbox,out)
+        with patch.object(lab.contract, "package", side_effect=temurin):
+            batch=lab.d213.build(generated,inbox,out,(source,source,source))
         for role in ("udp", "ingestion"):
             self.assertEqual(batch["modules"][role]["gate"]["command"],
                              ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
@@ -692,12 +749,71 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
         self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
         self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
-        self.assertEqual(12, sum(row["adapter"] == "internal" for row in rows.values()))
+        self.assertEqual(set(batch["readers"]), set(evidence.PROFILES))
+        self.assertTrue(lab.load(out/"tls.json")["inventory"]["iamPostgres"])
+        hba = lab.instance.hba_rules(batch["instance"])
+        self.assertIn('hostssl "ouf_iam" "ouf_keycloak"', hba)
+        self.assertNotIn("hostssl all all", hba)
+        addresses = set(lab.addresses(generated).values())
+        self.assertNotIn(a["control"]["ip"], addresses)
+        for role, reader in batch["readers"].items():
+            self.assertNotIn(reader["ip"], addresses)
+            self.assertEqual(rows[role]["adapter"], "internal")
+            self.assertEqual(docker[role]["name"], reader["container"])
+            module = reader["module"]
+            line, = [line for line in hba.splitlines() if '"evidence_'+module+'"' in line]
+            self.assertTrue(line.startswith(f'hostssl "new_{module}" "app_{module}",'))
+            self.assertIn(lab.access.origins(generated)["services"]+"/internal/", (out/(role+".properties")).read_text())
+        self.assertEqual(14, sum(row["adapter"] == "internal" for row in rows.values()))
+        producers = lab.foundation.token_units(batch["access"]["files"])
+        for role in lab.READERS:
+            self.assertIn(f"ouf-{root.name}-tokens-{role}.timer", producers)
+        lab.save(out/"d213.json", batch)
+        self.check_publication(root, generated, cfg, out)
+
         for role, value in a["pins"].items():
             self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
         self.assertEqual(5,len(batch["modules"]))
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
+
+    def check_publication(self, root, site, cfg, out):
+        import sys
+        from tools.site_profile import keycloak
+        endpoint = lab.Laboratory(root, site, cfg, "ouf.lab=abc")
+        self.assertEqual(endpoint.h.c["iamKind"], "keycloak-ouf")
+        endpoint.h.created.mkdir()
+        peer = dict(postgresCid="pg")
+        lab.save(endpoint.h.created/"d213.json", dict(instanceReceipt=peer))
+        with patch.object(endpoint, "realm", return_value={}), patch.object(endpoint, "start", return_value="iam"), \
+                patch.object(lab.endpoints, "issuer_key", return_value=b"fixture"), \
+                patch.object(keycloak, "prepare", return_value=[]), patch.object(keycloak, "verify") as verify:
+            self.assertEqual(endpoint.iam(None), "iam")
+            verify.assert_called_once_with(site, peer)
+
+        lab.save(root/"gateway.cid", "gateway")
+        active = {}
+        admin = Mock()
+        admin.get.side_effect = lambda row: active.get(row["id"])
+        admin.write.side_effect = lambda row, body: active.update({row["id"]:body})
+        admin.list_routes.return_value = active
+        tools = lab.REPO/"tools"
+        with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]), \
+                patch("gateway_admin.connect", side_effect=lambda profile:contextlib.nullcontext((admin, dict(cid="gateway")))), \
+                patch("gateway_operation.publish_ingress") as relay:
+            for stage in ("AVVIO", "APERTO"):
+                lab.publish(root, site, out, stage)
+                public = {row["id"] for row in relay.call_args.args[1]}
+                self.assertEqual(public, {k for k, body in active.items()
+                                          if body["labels"]["ouf-exposure"] == "public" and body["status"]})
+                self.assertEqual("public-open-data" in public, stage == "APERTO")
+                for role in lab.READERS:
+                    rows = [r for r in active.values() if r.get("upstream", {}).get("nodes", [{}])[0].get("host")
+                            == site["access"]["installationId"]+"-"+role]
+                    self.assertTrue(rows)
+                    for row in rows:
+                        self.assertEqual(row["labels"]["ouf-exposure"], "internal")
+                        self.assertEqual(row["status"], int(stage == "APERTO"))
 
     @unittest.skipIf(lab.os.name == "nt", "Permessi Linux")
     def test_code_readable_by_issuer(self):
@@ -709,13 +825,16 @@ class Rehearsal(unittest.TestCase):
         (home/program).chmod(0o600)
         home.chmod(0o700)
         self.assertTrue(adapters.closed_to_issuer(home/program))
-        for path in (self.root, *self.root.parents):
-            if not path.stat().st_mode & 0o001:
-                path.chmod(path.stat().st_mode | 0o001)
+        self.root.chmod(0o711)
         target = self.root/"code"
         lab.install_code(target, home)
         lab.install_code(target, home)
-        self.assertFalse(adapters.closed_to_issuer(target/program))
+        # Ancestors of the test directory belong to the runner, never chmod them.
+        for parent in (target, (target/program).parent, (target/program).parent.parent):
+            self.assertTrue(parent.stat().st_mode & 0o001)
+        self.assertTrue((target/program).stat().st_mode & 0o004)
+        self.assertEqual(adapters.closed_to_issuer(target/program),
+                         any(not p.stat().st_mode & 0o001 for p in self.root.parents))
 
     def test_journal_times(self):
         journal = self.root/"giornale.json"
@@ -725,12 +844,26 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual("LIVE", lab.transaction(self.root, "mcp")["phase"])
             self.assertEqual({}, lab.transaction(self.root, "udp"))
 
+    def test_reader_renewal_binds_both_trust_files(self):
+        from tools.cert_autorenew import runtime
+        for role in lab.READERS:
+            app = dict(mount="/config")
+            table = dict(inventory=dict(root=str(self.root), docker={role:app}, caSha256=lab.d213.sha(b"ca")),
+                         rows={role:{}})
+            with patch.object(runtime, "inspect", return_value=("cid", 12, None, {"/config":str(self.root/role)})), \
+                    patch.object(runtime, "read", return_value=b"ca"), patch.object(runtime, "docker", return_value="[0,0,12]"), \
+                    patch.object(runtime.ack, "epoch") as epoch:
+                runtime.sample(table, role, trust_only=True)
+            files = epoch.call_args.args[2]
+            self.assertIn((self.root/"ca.pem", "/home/ouf/.postgresql/root.crt"), files)
+            self.assertIn((self.root/"truststore", "/trust/cacerts"), files)
+
     def test_rotate_resume(self):
         from contextlib import nullcontext
         from tools.cert_autorenew import identity, manager, runtime
         (self.root/"new").mkdir()
-        rows = {r:dict(adapter="internal", certificate=r) for r in ("mcp", "postgres")}
-        lab.save(self.root/"new/tls.json", dict(rows=rows))
+        rows = {r:dict(adapter="internal", certificate=r) for r in ("mcp", "postgres", "iam", *lab.READERS)}
+        lab.save(self.root/"new/tls.json", dict(rows=rows, inventory=dict(iamPostgres=True)))
         leaves = dict.fromkeys(rows, "first")
         states = {r:dict(phase=manager.DONE, initial=True, result="RINNOVATO") for r in rows}
         calls = []
@@ -738,7 +871,7 @@ class Rehearsal(unittest.TestCase):
             calls.append(role)
             previous = leaves[role]
             self.assertEqual(returning, previous == "next")
-            if role == "postgres" and len(calls) == 2:
+            if role == "postgres" and calls.count(role) == 1:
                 raise TimeoutError
             if not returning:
                 leaves[role] = "next"
@@ -756,8 +889,10 @@ class Rehearsal(unittest.TestCase):
             lab.rotate(self.root)
         lab.rotate(self.root)
         lab.rotate(self.root)
-        self.assertEqual(calls, ["mcp", "postgres", "postgres", "postgres"])
-        self.assertEqual(leaves, dict(mcp="next", postgres="first"))
+        expected = sorted(rows)
+        expected.insert(expected.index("postgres"), "postgres")
+        self.assertEqual(calls, [*expected, "postgres"])
+        self.assertEqual(leaves, dict(dict.fromkeys(rows, "next"), postgres="first"))
         self.assertTrue(all(entry["done"] for entry in json.loads((self.root/"rinnova.json").read_bytes()).values()))
 
     def test_gateway_values_are_derived(self):
@@ -768,7 +903,7 @@ class Rehearsal(unittest.TestCase):
         self.assertNotIn("gateway.rowModel.exchangeHost",params)
 
     def test_lab_iam_only_planned_scopes(self):
-        from prova_iam import realm, step
+        from prova_iam import RETURN, step
         clients = dict(human="chatbot", identity="users", onboarding="onboarding", ths="ths")
         observed = {"client/chatbot/flow":"authorization_code"}
         site = dict(tenant="lab", realm="lab", access=dict(observation=dict(facts=observed)))
@@ -780,7 +915,7 @@ class Rehearsal(unittest.TestCase):
         plan = dict(tenant="lab", audience="api",clients=clients,roles=dict(amministratore="admin-lab"),
                     scopes=scopes,iamAfterAccess=dict(additions=[]))
         lab.save(self.root/"authorization.json",plan)
-        result = realm(site,self.root,lambda k:"synthetic")
+        result = lab.foundation.realm(site,self.root,lambda k:"synthetic", RETURN)
         rows = {r["clientId"]:r for r in result["clients"]}
         self.assertEqual(["mcp.connect",step.BOOT],rows["chatbot"]["optionalClientScopes"])
         self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
@@ -817,6 +952,8 @@ class Rehearsal(unittest.TestCase):
         grant, revoke = [call.kwargs["data"] for call in sql.call_args_list]
         self.assertIn(b"GRANT CONNECT ON DATABASE new_onboarding TO read_onboarding",grant)
         self.assertIn(b"REVOKE CONNECT ON DATABASE new_onboarding FROM read_onboarding",revoke)
+        self.assertIn(b"NOLOGIN PASSWORD NULL", revoke)
+        self.assertIn(b"VALID UNTIL", grant)
         self.assertNotIn(b"GRANT ALL",grant)
 
     def test_spegnimento(self):

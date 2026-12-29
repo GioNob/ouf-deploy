@@ -30,6 +30,7 @@ PIN = "a"*64
 
 class Lab(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(os, "fchown", create=True))
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def test_synthetic_round_trip_and_vote_barrier(self):
