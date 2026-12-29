@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import traceback
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -794,6 +795,10 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
     except Stop as exc:
         print("Fermo.",exc,file=sys.stderr)
     except Exception as exc:
+        # The message may quote a value. Our own file, line and error type never do.
+        for frame in traceback.extract_tb(exc.__traceback__):
+            if Path(frame.filename).is_relative_to(Path(__file__).resolve().parents[2]):
+                print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__,file=sys.stderr)
         print("Controllare input e permessi della fase corrente.",type(exc).__name__,file=sys.stderr)
     return 2
 

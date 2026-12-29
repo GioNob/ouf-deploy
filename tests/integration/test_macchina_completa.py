@@ -267,6 +267,8 @@ class Lab(unittest.TestCase):
         failed = guest.diagnostics(["Fase catalogo", "Fermo. Verificare i permessi del lettore "+marker])
         self.assertEqual(bench.diagnosis(json.dumps(failed))["motivo"], "accesso SQL del lettore rifiutato")
         self.assertNotIn(marker,json.dumps(failed))
+        where = ["Posizione services.py 565 KeyError", "Posizione /etc/"+marker+" 1 KeyError", "Posizione a.py 1 "+marker+"=x"]
+        self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(where)))["giornale"], where[:1])
         path = self.work/"public.zip"
         with zipfile.ZipFile(path,"w") as archive:
             archive.writestr("nested/.env",b"synthetic")

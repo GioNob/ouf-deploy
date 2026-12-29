@@ -373,6 +373,9 @@ def check(small, restart, root, nonce):
     return 0
 
 
+POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
+
+
 def diagnostics(lines):
     rules = (("Fermo. Verificare reti A5", "rete"), ("Fermo. Reti diverse", "rete"),
              ("Fermo. Verificare motore", "motore"), ("Fermo. Caricare e verificare", "immagine"),
@@ -396,6 +399,8 @@ def diagnostics(lines):
             result["phase"] = line.split()[1]
             result["reason"] = "fase"
             result["log"].append("fase:"+result["phase"])
+        if re.fullmatch(POSITION, line):
+            result["log"].append(line)
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
                 result["reason"] = code
