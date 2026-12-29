@@ -38,7 +38,7 @@ class Network(unittest.TestCase):
         self.sockets = {("tcp", ipaddress.ip_address("127.0.0.1"), p) for p in (19332, 18082, 18882)}
         self.sockets.add(("tcp", ipaddress.ip_address("10.8.0.61"), 9002))
         self.src = SimpleNamespace(batch=self.batch, site=dict(postgres=dict(network="apps"), dockerSocket="local"),
-            listeners=lambda role:self.sockets, identifiers=lambda:set(self.members)|self.extra.keys(),
+            listeners=lambda role:self.sockets, identifiers=lambda:{cid.encode() for cid in {*self.members, *self.extra}},
             service=lambda role,*args:json.dumps(self.frames[role]))
         self.enterContext(patch.object(network.runtime, "docker", side_effect=lambda inv,*args:
                                json.dumps(self.bridge if args[0]=="network" else self.extra[args[-1]])))

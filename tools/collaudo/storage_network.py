@@ -63,7 +63,7 @@ def check(src, cfg):
             or [s["Subnet"] for s in subnets] != [cfg["subnet"]] or len(members) != 3):
         return refuse(f"rete diversa da quella dichiarata: {snapshot[1:]}")
     # Network inspect omits reservations of stopped containers.
-    for cid in src.identifiers() - members.keys():
+    for cid in {raw.decode() for raw in src.identifiers()} - members.keys():
         if private in inspect("inspect", "--type", "container", "-f", "{{json .NetworkSettings.Networks}}", cid):
             return refuse(f"un servizio spento occupa la rete: {cid[:12]}")
 
