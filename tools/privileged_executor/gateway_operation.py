@@ -174,7 +174,7 @@ def uninstalled_services(root):
     # Only the initial generation may lack these peers. Never infer installation
     # from DNS failure or downgrade an active route during an outage.
     missing = set()
-    if not (root / "completed-forward").is_file():
+    if not (root / "module-semantic.installed").is_file():
         missing.add("ouf-semantic-registry")
     if not (root / "module-udp.installed").is_file():
         missing.update(("ouf-udp-object-resolution", "udp-acquisition-reader"))
@@ -251,39 +251,57 @@ def private_gateway(root, cfg, head):
     return parent
 
 
-def semantic_parent(root, cfg, head):
-    private_gateway(root, cfg, head)
-    tip = read(root / "completed-forward")
-    need(not tip.get("restored") and not any((root / k).exists() for k in
-         ("forward", "forward-stage", "return", "return-stage")), "SEMANTIC_NOT_ACTIVE")
-    stage = root / tip["run"]
-    archive = read(stage / "closed-forward")
-    result = read(stage / "result")
-    need(archive["result"] == digest(result) and digest(archive) == tip["archive"]
-         and result["worker"] == "on" and result["readiness"] == "UP" and result["probe"] == "C_PROBE_PASSED"
-         and result["ingress"] == "VERIFIED", "WORKER_PROOF_DRIFT")
-    origin = archive["pointers"]["forward"]
-    plan = read(root / origin["run"] / "plan")
-    need(digest(plan) == origin["plan"] and "semanticGeneration" in plan
-         and plan["sequence"] == archive["head"], "WORKER_PROOF_DRIFT")
+def installed_semantic(root, cfg, head):
+    from d213 import gateway_descendant, previous_steps, verify_retirement
+    from module_release import install_operation as install, public_output
+    window = read(root / "d213-active")
+    need(window and (root / "module-semantic.installed").is_file(), "SEMANTIC_NOT_ACTIVE")
+    parent = root / window["run"]
+    proposal = read(parent / "plan")
+    need(window["digest"] == digest(proposal) and read(parent / "approvals") == ["apply"],
+         "PARENT_MANDATE_DRIFT")
+    verify_retirement(parent, proposal)
+    binding = read(parent / "gateway.binding")
+    base = dict(cfg, modules={k:v for k,v in cfg["modules"].items() if k != "mcp"})
+    need(digest(base) == binding["profile"], "PARENT_MANDATE_DRIFT")
+    gateway_descendant(root, cfg, head, binding["head"])
+    previous_steps(root, parent, "mcp", cfg)
+    tip = read(root / "module-semantic.installed")
+    run = root / tip["run"]
+    plan = read(run / "plan")["plan"]
+    profile = cfg["modules"]["semantic"]
+    result = read(run / "apply.result")
+    receipt = read(parent / "bootstrap.result")["bootstrapReceipts"]["semantic"]
+    with public_output.scope(profile, key_path=cfg.get("fingerprintKeyFile")):
+        public_output.use_plan(plan)
+        need(plan["profileSha256"] == public_output.binding("profile", profile), "WORKER_PROOF_DRIFT")
+    need(plan["module"] == "semantic" and plan["operation"] == "module-install"
+         and plan["generation"]["destination"]["bootstrapReceiptSha256"] == digest(receipt)
+         and result["readyHttp"] == 200 and result["imageId"] == profile["ci"]["imageId"],
+         "WORKER_PROOF_DRIFT")
+    live = install.engine(profile).inspect(profile["container"])
+    need(live["Id"] == result["cid"] and live["State"]["Running"]
+         and install.snapshot(live) == result["frameSha256"], "WORKER_PROOF_DRIFT")
     return plan
 
 
 def verified_catalogue(root, cfg, head):
-    from semantic_database import generation_queue
-    plan = semantic_parent(root, cfg, head)
+    from queue_inventory import Queue
+    private_gateway(root, cfg, head)
     need("mcp" in cfg["modules"], "MCP_WORKER_PROOF_PENDING")
-    queue = generation_queue(cfg, plan["semanticGeneration"])
-    base = copy.deepcopy(cfg)
-    mcp = base["modules"].pop("mcp")
+    plan = installed_semantic(root, cfg, head)
+    target = plan["generation"]["destination"]
+    queue = Queue(dict(container=target["postgresCid"], database=target["database"],
+                       role=target["role"], socket="/var/run/postgresql"), cfg["socket"], peer=True)
+    mcp = copy.deepcopy(cfg["modules"]["mcp"])
     pin = cfg["d213Gateway"].get("catalogue")
-    need(pin and plan["profileSha256"] == digest(base), "PARENT_MANDATE_DRIFT")
+    need(pin, "PARENT_MANDATE_DRIFT")
     entries = [e for e in mcp["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
     need(len(entries) == 1, "MCP_CATALOGUE_DRIFT")
     live = entries[0]["value"]
     entries[0]["value"] = pin["base"]
     need(digest(mcp) == pin["template"], "MCP_PROFILE_DRIFT")
-    queue.catalogue(pin, live, plan["semanticGeneration"]["destination"]["databaseOid"])
+    queue.catalogue(pin, live, target["databaseOid"])
     return plan, queue, pin
 
 
@@ -291,13 +309,20 @@ def opening_proof(root, cfg, head):
     from module_operation import installed_worker
     from semantic_database import active_frame
     plan, queue, pin = verified_catalogue(root, cfg, head)
-    tip = read(root / "completed-forward")
-    pair = plan["semanticGeneration"]
+    tip = read(root / "module-semantic.installed")
+    pair = plan["generation"]
     frame = active_frame(queue, pair["destination"]["databaseOid"], quiescent=False)
-    need(frame["digest"] == pair["targetFrame"] == cfg["modules"]["semantic"]["semanticFrameSha256"],
-         "SEMANTIC_DISCOVERY_FRAME_DRIFT")
+    need(frame["digest"] == pin["frame"], "SEMANTIC_DISCOVERY_FRAME_DRIFT")
     return dict(semantic=tip, maintenance=installed_worker(root, cfg), profileSha256=digest(cfg),
                 frame=frame, discoverySha256=queue.worker(pin, frame))
+
+
+def catalogue_pending(error):
+    from module_release.generation import transient
+    import subprocess
+    return (transient(error) or isinstance(error, Held) and str(error) == "MCP_WORKER_PROOF_PENDING"
+            or isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
+            and isinstance(error.cmd, list) and "psql" in error.cmd)
 
 
 def unavailable(exc, window=False):
@@ -384,6 +409,8 @@ class GatewayRelease:
         self.projection = cfg.get("d213Gateway")
         self.cfg = cfg
         self.semantic_profile = cfg.get("originalProfile", {})
+        if "semantic" in cfg.get("modules", {}) and "d213Gateway" in cfg:
+            self.semantic_profile = dict(containerName=cfg["modules"]["semantic"]["container"])
         self.req = req
         self.strict = bool(self.projection) or "windowRun" in req
         self.root = root
@@ -611,8 +638,7 @@ class GatewayRelease:
         try:
             return opening_proof(self.root, self.cfg, parent)
         except Exception as error:
-            from pipeline import transient_generation
-            if transient_generation(error):
+            if catalogue_pending(error):
                 raise Held("MCP_WORKER_PROOF_PENDING") from None
             raise
 

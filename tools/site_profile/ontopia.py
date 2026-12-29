@@ -236,7 +236,7 @@ def main(argv=None):
             root = Path(site["root"])
             require(root.is_absolute() and root.is_dir() and root.resolve() == root
                     and all(not root.is_relative_to(p) and not Path(p).is_relative_to(root)
-                            for p in site["origin"]["paths"]), "Radice nuova separata richiesta")
+                            for p in site["origin"].get("paths", [])), "Radice nuova separata richiesta")
             print(stage(source, root, policy))
         else:
             print(json.dumps(inventory(source), sort_keys=True))

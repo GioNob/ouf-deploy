@@ -240,8 +240,6 @@ def collect(root, source, cfg):
                 loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
                 history = d213.java_rows(archive, jar, loc, facts.get("migrations"))
                 save(root/(name+"-history.json"), history)
-                if name == "semantic":
-                    save(root/"migrations.json", facts["migrations"])
             else:
                 pin = row["evidenceSha256"]
                 require(contract.matches(contract.SHA, pin), name)
@@ -399,9 +397,9 @@ def prepare(root, cfg, label):
     renewal.update(network=prefix, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
     for i, (name, row) in enumerate(cfg["modules"].items(), 1):
         previous = prior+"-"+name
-        oldip = ip(10+i) if name == "semantic" else str(oldnet[10+i])
+        oldip = str(oldnet[10+i])
         # Inert reservations, no application entrypoint, no connection to the previous PG.
-        identity = container(label, previous, ["--network", prefix if name=="semantic" else prior,
+        identity = container(label, previous, ["--network", prior,
                              "--ip", oldip, "--memory", "128m",
                              "--entrypoint", "/bin/false", pg], start=False)
         oldrow = dict(container=previous, ip=oldip, database="old_"+name, imageId=pg,
@@ -413,11 +411,6 @@ def prepare(root, cfg, label):
             m["schemaProofSha256"] = proof
         else:
             m["maxRamPercentage"] = 75
-        if name == "semantic":
-            m.update(container=previous, ip=oldip)
-            site["semanticR3"] = dict(originalCid=identity, queueRole="queue_reader", rowRoles=False,
-                networks={prefix:dict(ipv4=oldip, aliases=[previous])}, targetSha256=contract.digest(m),
-                predecessorMigrations=load(root/"migrations.json")[:1])
         if name in sea.g.ROLES:
             p = dict(ci=row["ci"], inbox=str(base/"inbox"), dockerSocket=SOCKET)
             with tempfile.TemporaryFile() as archive:
@@ -531,7 +524,7 @@ def transaction(root, role):
 def certificate_command(root, role, *options):
     result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
                             timeout=600, capture_output=True)
-    # The global expiry view includes R3 and policy observations absent from this lab.
+    # Policy observations are absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
     if result.returncode:
         for line in result.stdout.decode("utf-8", "replace").splitlines()[-4:]:
@@ -846,54 +839,6 @@ def start_m8(root, site, cfg, out, label):
         "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",cfg["m8"],"analysis-batch"])
 
 
-def semantic(root, site, out, label):
-    """Lab first boot only. 729 replaces this adapter with signed semantic-a2-cutover."""
-    p = load(out/"semantic.json")
-    batch = load(out/"d213.json")
-    require(batch["status"] == "CREATED", "Ricevute mancanti")
-    origin = site["origin"]
-    generation.approved_target(p, dict(database=origin["modules"]["semantic"]["database"],
-        postgresCid=origin["sourceCid"], system=origin["sourceSystem"]))
-    with tempfile.TemporaryFile() as archive:
-        facts = contract.package(p, archive, migrations_field="flywayMigrations")
-        archive.seek(0)
-        instance.Docker(p).load(archive, facts)
-    base = root/"new"
-    from tools.module_release import resilience, supervised_gate
-    env = generation.environment(p)
-    env.update(resilience.environment(p["resilience"], p["gate"]["command"]))
-    env["JDK_JAVA_OPTIONS"] = "-Djavax.net.ssl.trustStore=/trust/cacerts"
-    put(root/"semantic.env", "".join(k+"="+v+"\n" for k,v in env.items()).encode())
-    mounts = dict(batch["ontopia"]["readOnly"])
-    mounts.update({"ca.pem":"/home/ouf/.postgresql/root.crt","truststore":"/trust/cacerts"})
-    for member in ("csv-semantic","client-semantic","semantic-proposal"):
-        mounts[member] = "/private/"+member
-    for b in sea.g.bindings(site["access"]["storage"], Path(site["access"]["storage"]["root"]))["semantic"]:
-        mounts[b["source"]] = b["target"]
-    # Preserve the inert reservation by CID. Never rename a candidate on resume.
-    old = site["semanticR3"]["originalCid"]
-    if docker("inspect","-f",'{{index .Config.Labels "ouf.lab"}}',old) != label.split("=")[1]:
-        raise ValueError("Origine Semantic estranea")
-    if docker("inspect","-f","{{.Name}}",old) == "/"+p["container"]:
-        docker("rename",old,p["retainedName"])
-    command = p["gate"]["command"]
-    cid = container(label, p["container"], ["--network",root.name,"--ip",p["networks"][root.name]["ipv4"],
-        "--read-only","--cap-drop=ALL","--tmpfs","/tmp:rw,noexec,nosuid,size=64m,mode=1777","--memory",
-        str(p["resilience"]["memory"]["limitBytes"]),"--env-file",str(root/"semantic.env"),
-        *(arg for name,target in mounts.items() for arg in mount(base/name,target)),
-        "--entrypoint",supervised_gate.ENTRY[0],p["ci"]["imageId"],*supervised_gate.ENTRY[1:],*command])
-    rt = instance.Docker(p)
-    for _ in range(site["attempts"]):
-        doc = rt.inspect(cid)
-        if rt.process(doc, gated=False):
-            return
-        if rt.process(doc, gated=True):
-            rt.signal(cid)
-            return
-        rt.pause()
-    raise TimeoutError
-
-
 def install(root, out, name):
     p = load(out/(name+".json"))
     result = apply(root, name, install_operation, p, "READY")
@@ -1045,8 +990,6 @@ def separation(root, site, label):
     origin = site["origin"]
     require(instance.system_id(site, origin["sourceCid"]) == origin["sourceSystem"], "Origine cambiata")
     names = {m["container"] for m in origin["modules"].values()}
-    names.remove(origin["modules"]["semantic"]["container"])
-    names.add(load(root/"created/semantic.json")["retainedName"])
     for name in names:
         require(docker("inspect","-f",'{{.State.Running}} {{index .Config.Labels "ouf.lab"}}',name)
                 == "false "+label.split("=")[1], "Predecessore attivo o estraneo")
@@ -1104,7 +1047,7 @@ def check(root, site, cfg, label):
 
 
 def stop(root, label):
-    for name in ("mcp","ingestion","udp","onboarding"):
+    for name in reversed(MODULES):
         path = root/(name+".approval")
         if path.exists():
             stop_label("ouf.install.plan="+load(path)["stamp"])
@@ -1178,7 +1121,7 @@ def main():
             with phase(12):
                 permissions(root,site,out,initial=True)
             with phase(13):
-                semantic(root,site,out,label)
+                install(root,out,"semantic")
             with phase(14):
                 for name in ("udp","ingestion"):
                     install(root,out,name)

@@ -66,7 +66,7 @@ def limits(spec):
                 memoryBytes={s["name"]: s["memoryBytes"] for s in spec["services"].values()})
 
 
-def compile_profile(batch, state, binary, docker_factory=Docker, *, r3=()):
+def compile_profile(batch, state, binary, docker_factory=Docker):
     flow = window.window(batch, state)
     require(flow["steps"][-2]["done"] and batch["ontopia"]["phase"] == "ACKED", "Apertura incompleta")
     spec = batch["recovery"]
@@ -79,12 +79,13 @@ def compile_profile(batch, state, binary, docker_factory=Docker, *, r3=()):
                recovery=memory, levels=[])
     docker = docker_factory(cfg)
     origin = batch["origin"]
-    previous = docker.inspect(origin["sourceCid"])
-    retained = {previous["name"]: previous["cid"]}
-    sem = window.semantic_receipt(batch, state)
-    plan = window.load(sem / "plan")
-    for role, row in origin["modules"].items():
-        old = plan["retainedName"] if role == "semantic" else row["container"]
+    retained = {}
+    if "sourceCid" in origin:
+        previous = docker.inspect(origin["sourceCid"])
+        require(previous["cid"] == origin["sourceCid"], "Origine PostgreSQL discordante")
+        retained[previous["name"]] = previous["cid"]
+    for row in origin.get("modules", {}).values():
+        old = row["container"]
         require(old not in retained, "Predecessore ambiguo")
         retained[old] = None
     names = set(memory["memoryBytes"])
@@ -94,7 +95,6 @@ def compile_profile(batch, state, binary, docker_factory=Docker, *, r3=()):
         require(not row["running"] and not row["restarting"] and row["restartPolicy"]["name"] == "no"
                 and retained[name] in (None, row["cid"]), "Versione precedente non recintata")
         retained[name] = row["cid"]
-    require(retained[plan["retainedName"]] == plan["old"], "Origine Semantic discordante")
     roles, active = {}, {}
     for group in profile.ORDER:
         items = []
@@ -118,10 +118,7 @@ def compile_profile(batch, state, binary, docker_factory=Docker, *, r3=()):
             items.append(dict(containerName=name, readiness=ready))
         if items:
             cfg["levels"].append(dict(timeoutSeconds=300, containers=items))
-    peers = [docker.inspect(cid) for cid in r3]
-    require(set(r3).isdisjoint(active.values()) and set(r3).isdisjoint(retained.values())
-            and all(peer["restartPolicy"]["name"] == "no" for peer in peers), "Identità R3 discordanti")
-    cfg.update(governedElsewhere=sorted([*retained, *(peer["name"] for peer in peers)]),
+    cfg.update(governedElsewhere=sorted(retained),
                generation=dict(strategy="D-213", roles=roles, active=active, retained=retained))
     result = window.boot_profile(batch, state, cfg)
     require(result["generation"]["active"] == active, "CID diverso dalle ricevute")
@@ -202,9 +199,7 @@ def finish(folder):
     with (STATE / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         binary = "/usr/bin/docker"
-        require(len(set(policy["roleCids"])) == 2, "Coppia R3 incompleta")
-        cfg = compile_profile(batch, state, dict(path=binary, sha256=install.filehash(binary)),
-                              r3=policy["roleCids"])
+        cfg = compile_profile(batch, state, dict(path=binary, sha256=install.filehash(binary)))
         raw = profile.canonical(cfg)
         source = STATE / "profile.json"
         install.publish(source, raw, 0o600)

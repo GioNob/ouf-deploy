@@ -22,12 +22,19 @@ class Pipeline(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         batch = f.build()
-        batch.update(ontopia=dict(phase="BASE", policy={}), access=dict(files={}, gatewayCI=dict(
+        batch.update(ontopia=dict(phase="BASE", policy={}, frame="a"*64), access=dict(files={}, gatewayCI=dict(
             runId=1, pullRequest=2, sourceCommit="a"*40, artifactId=3)))
         state = f.root / "state"
         state.mkdir()
         flow = window.window(batch, state)
         rows = operations.plan(batch, state)["steps"]
+        self.assertIn("detach_guard", str(rows[8]["commands"]))
+        self.assertIn("restore", rows[8]["return"])
+        summary = Path(".github/workflows/d213-databases.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Firma R3", summary)
+        self.assertIn("detachPredecessor", summary)
+        fresh = dict(batch, origin={k:batch["origin"][k] for k in ("image", "networkId")})
+        self.assertNotIn("detach_guard", str(operations.plan(fresh, state)))
         available = set()
         reviews = []
 
@@ -91,7 +98,8 @@ class Pipeline(unittest.TestCase):
             save(state/run/"apply.review", dict(request=dict(windowRun="17", run=run, module=module, digest=stamp)))
             save(state/"17"/(module+".plan"), dict(run=run, digest=stamp))
             data = dict(planSha256=stamp, cid="1"*64, frameSha256="2"*64)
-            save(state/run/"apply.result", dict(data, status="READY", imageId=p["ci"]["imageId"], readyHttp=204))
+            save(state/run/"apply.result", dict(data, status="READY", imageId=p["ci"]["imageId"],
+                                                 readyHttp=p["readiness"]["acceptStatus"][0]))
             if module == "mcp":
                 save(state/run/"maintenance.proof", dict(data, status="SUCCEEDED"))
 
@@ -124,7 +132,7 @@ class Pipeline(unittest.TestCase):
                                                         bootstrapReceipts=batch["receipts"]))
             elif number in (10, 14, 16):
                 if number == 16:
-                    self.assertTrue({"udp", "ingestion", "sign"} <= available)
+                    self.assertTrue({"udp", "ingestion", "semantic"} <= available)
                     self.assertIn("--semantic-service", commands[1])
                     self.assertIn('"$BATCH/a2.json"', commands[1])
                     self.assertIn("catalogo vivo", window.window(batch, state)["next"]["step"])
@@ -138,7 +146,7 @@ class Pipeline(unittest.TestCase):
                 save(state/"17/gateway-AVVIO.run", dict(run="80"))
                 save(state/"80/gateway.plan.held", dict(reason="GATEWAY_WINDOW_DRIFT_SEPARATE_REVIEW_REQUIRED"))
                 fallback = window.window(batch, state)
-                self.assertEqual(fallback["githubApprovals"], 4)
+                self.assertEqual(fallback["githubApprovals"], 3)
                 self.assertNotIn("window_run", fallback["next"]["inputs"])
                 (state/"80/gateway.plan.held").unlink()
                 save(state/"gateway-head", dict(status="PENDING", phase="apply", run="80"))
@@ -170,27 +178,10 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("private", available)
                 self.assertIn("--active", commands[-1])
             elif number == 13:
-                jobs = advance("semantic-a2-cutover.yml", direction="forward")
-                self.assertTrue({"apply", "migrate", "sign"} <= set(jobs))
-                self.assertNotIn("proof", jobs)
-                available.update(jobs)
-                stage = state/"71"
-                plan = dict(semanticGeneration=dict(destination=dict(
-                    bootstrapReceiptSha256=contract.digest(batch["receipts"]["semantic"]))))
-                result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED")
-                archive = dict(pointers=dict(forward=dict(run="71", plan=contract.digest(plan))),
-                               result=contract.digest(result))
-                tip = dict(run="71", archive=contract.digest(archive))
-                save(state/"17/semantic.run", dict(run="71", gateway=head))
-                save(stage/"approvals", ["sign"])
-                save(stage/"sign.review", dict(request=dict(windowRun="17", phase="sign", digest="b"*64)))
-                save(stage/"migrate.complete", dict(migration="c"*64))
-                save(stage/"migrate.review", dict(request=dict(windowRun="17", phase="migrate", digest="c"*64)))
-                save(stage/"stage", dict(issue=dict(planSha256="b"*64)))
-                save(stage/"plan", plan)
-                save(stage/"result", result)
-                save(stage/"closed-forward", archive)
-                save(state/"completed-forward", tip)
+                self.assertIn("apply", advance("module-install.yml", module="semantic"))
+                install("semantic", "71")
+                available.add("semantic")
+                tip = json.loads((state/"module-semantic.installed").read_bytes())
             elif number == 15:
                 self.assertNotIn("mcp", available)
                 self.assertIn("--active", commands[0])
@@ -199,7 +190,7 @@ class Pipeline(unittest.TestCase):
             elif number == 18:
                 mcp = state/json.loads((state/"module-mcp.installed").read_bytes())["run"]
                 proof = dict(semantic=tip, discoverySha256="a"*64, profileSha256="b"*64,
-                    frame=dict(generation=0, digest=batch["modules"]["semantic"]["semanticFrameSha256"]),
+                    frame=dict(generation=0, digest=batch["ontopia"]["frame"]),
                     maintenance=contract.digest(json.loads((mcp/"maintenance.proof").read_bytes())))
                 row = operations.plan(batch, state)["steps"][17]
                 self.assertIn("apply", advance("gateway-release.yml", action="open-chatbot"))
@@ -217,12 +208,12 @@ class Pipeline(unittest.TestCase):
                 self.assertIn("Internet", row["change"])
             elif number == 20:
                 self.assertIn("--proof", commands[0])
-        self.assertEqual(len(reviews), 3)
-        self.assertEqual(reviews.count("review_sign"), 1)
+        self.assertEqual(len(reviews), 2)
+        self.assertNotIn("review_sign", reviews)
         self.assertNotIn("review_migrate", reviews)
         self.assertEqual(window.window(batch, state)["githubApprovals"], len(reviews))
         self.assertIn("review_apply", dispatch("module-install.yml", dict(module="udp")))
-        self.assertEqual(len(reviews), 4)
+        self.assertEqual(len(reviews), 3)
         self.assertIn("review_apply", dispatch("gateway-release.yml", dict(action="release")))
         self.assertIn("review_return", dispatch("gateway-release.yml", dict(action="return")))
         self.assertIn("review", dispatch(flow["transportWorkflow"], dict(source_run="1", source_artifact="2")))
@@ -252,7 +243,7 @@ class Pipeline(unittest.TestCase):
         state.mkdir()
         plan = operations.plan(batch, state)
         self.assertEqual([s["number"] for s in plan["steps"]], list(range(1, 21)))
-        self.assertEqual(plan["github"], dict(before=7, after=3))
+        self.assertEqual(plan["github"], dict(before=4, after=2))
         for row in plan["steps"]:
             for key in ("owner", "change", "commands", "gate", "receipt", "return", "resume"):
                 self.assertTrue(row[key])
@@ -269,8 +260,6 @@ class Pipeline(unittest.TestCase):
         batch = f.complete()
         batch["ontopia"] = dict(phase="ACKED", policy={})
         for k, profile in batch["modules"].items():
-            if k == "semantic":
-                continue
             stamp = contract.digest(k)
             approval = dict(stamp=stamp, profile=contract.digest(profile))
             result = dict(status="READY", planSha256=stamp, imageId=profile["ci"]["imageId"],
@@ -285,7 +274,7 @@ class Pipeline(unittest.TestCase):
         result = replay()
         self.assertEqual(result, replay())
         self.assertNotIn("192.0.2", json.dumps(result))
-        self.assertEqual(result["steps"][12]["status"], "LAB_ONLY")
+        self.assertEqual(result["steps"][12]["status"], "READY")
         self.assertEqual(result["steps"][17]["machineMs"], 42)
         self.assertEqual(result["steps"][17]["waitMs"], 9)
         self.assertIsNone(result["steps"][19]["machineMs"])
@@ -411,14 +400,10 @@ class Pipeline(unittest.TestCase):
             path.write_text(json.dumps(data), encoding="utf-8")
             return path
         a2 = save(folder/"a2.json", {})
-        site["semanticR3"]["book"] = dict.fromkeys(
-            ("baseInputs", "baseAuthorization", "authorityProfile", "docker", "systemctl"),
-            dict(path=str(a2), sha256=operations.ontopia.file_hash(a2)))
         auth = dict(f.plan, iamAfterAccess=dict(additions=[]))
         path = save(folder/"authorization.json", auth)
         batch["access"]["files"][path.name] = operations.ontopia.file_hash(path)
         save(folder/"instance.json", batch["instance"])
-        save(folder/"semantic-r3.json", batch["inventories"]["semantic"]["artifact"]["r3"])
         for k in d213.MODULES:
             save(folder/("bootstrap-"+k+".json"), batch["databases"][k])
             if k != "mcp":
@@ -452,7 +437,7 @@ class Pipeline(unittest.TestCase):
                        operations.receipt(batch, root, folder=folder),
                        operations.receipt(batch, root, folder=folder, lab=root)):
             self.assertEqual(result["thsPermissions"], 1)
-            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 7)
+            self.assertEqual(result["technicalMinimum"] - result["iamApprovals"], 6)
             self.assertNotIn("logout", str(result.get("blockers")))
         with patch.object(operations, "load", side_effect=TimeoutError), patch("builtins.print"):
             self.assertEqual(operations.main(["receipt",str(folder),str(root)]), 75)
@@ -494,7 +479,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(window.window(final, state)["next"]["step"], "Gateway AVVIO")
         self.assertNotIn("worker_proof", window.window(final, state)["steps"][5]["inputs"])
         self.assertEqual(window.window(final, state, returning=True)["next"]["inputs"]["return_plan"], stamp)
-        self.assertEqual(window.window(draft, state)["githubApprovals"], 3)
+        self.assertEqual(window.window(draft, state)["githubApprovals"], 2)
         (f.root / "site.json").write_text(json.dumps(site))
         self.assertEqual(d213.main([str(f.root / "site.json"), str(f.root / "out"), "--database-state", str(state)]), 0)
         self.assertEqual(json.loads((f.root / "out/d213.json").read_bytes()), final)
@@ -508,12 +493,7 @@ class Pipeline(unittest.TestCase):
         f.setUp()
         f.build()
         final = f.complete()
-        (f.root / "semantic-site-v6.json").write_text("{}")
-        r3 = dict(nextSuccessorImage="i", semanticDatabase="d", retainedName="r", failedName="f", readinessPort=1,
-                  queue=dict(subjectTenants={}))
-        final["inventories"]["semantic"]["artifact"]["r3"] = r3
-        base = dict(socket=final["instance"]["dockerSocket"], modules={}, queue=dict(subjectTenants={"a": "b"}, proof={}),
-                    semanticT2Base=dict(releases={"1": dict(generationReplacement={})}))
+        base = dict(socket=final["instance"]["dockerSocket"], modules={})
         state = f.root / "state"
         state.mkdir()
         for phase, chatbot in (("BASE", False), ("ACKED", True)):
@@ -528,7 +508,7 @@ class Pipeline(unittest.TestCase):
         final["access"] = dict(files={"gateway.json": "1"*64})
         (f.root/"gateway-materialized.json").write_text("{}")
         delivery = final["ontopia"] = dict(phase="BASE", policy=policy, tenant="city", destinationSha256="d"*64,
-            frame=final["modules"]["semantic"]["semanticFrameSha256"], catalogHash=release["catalogHash"])
+            frame="a"*64, catalogHash=release["catalogHash"])
         entry = dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value=delivery["catalogHash"])
         final["modules"]["mcp"]["install"]["env"].append(entry)
         first = d213.executor_profile(base, final, f.root, f.root)
@@ -638,6 +618,12 @@ class Pipeline(unittest.TestCase):
                     reader.worker(pin, frame)
 
     def test_window_one_review_and_same_run_retry(self):
+        self.ordinary_window(fresh=False)
+
+    def test_fresh_window_has_no_retirement_dependency(self):
+        self.ordinary_window(fresh=True)
+
+    def ordinary_window(self, *, fresh):
         import copy
         import hashlib
         from unittest.mock import Mock
@@ -653,11 +639,12 @@ class Pipeline(unittest.TestCase):
             case.setUp()
         self.enterContext(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
         state, cfg = github.state, github.cfg
+        if fresh:
+            f.site["origin"] = {k:f.site["origin"][k] for k in ("image","networkId")}
         draft, final = f.build(), f.complete()
         draft["access"] = dict(files={"gateway.json": "d"*64, "gateway-return.json": "e"*64},
                                gatewayCI=dict(runId=1, pullRequest=2, sourceCommit="a"*40, artifactId=3, zipSha256="b"*64))
         self.enterContext(patch("gateway_operation.window_snapshot", return_value=dict(projection="d"*64)))
-        cfg["queue"] = dict(subjectTenants={"test": "test"})
         source = f.root / "batch"
         source.write_bytes(mandate.canonical(draft))
         cfg["d213"] = dict(path=str(source), sha256=mandate.digest(draft))
@@ -693,7 +680,10 @@ class Pipeline(unittest.TestCase):
                     executor.execute(cfg, state, req, review)
                 with self.subTest("no DDL"):
                     sql.assert_not_called()
-            stamp = executor.execute(cfg, state, req, review)["digest"]
+            result = executor.execute(cfg, state, req, review)
+            stamp = result["digest"]
+            if phase == "plan":
+                self.assertEqual(result["detachPredecessor"], not fresh)
             if phase == "apply":
                 with self.subTest("apply reply lost"), patch.dict(github.run, run_attempt=2), \
                         patch.object(executor.instance, "apply", side_effect=AssertionError("replayed")):
@@ -725,6 +715,14 @@ class Pipeline(unittest.TestCase):
                                     github.env, parent, []])
             review = mandate.authorize(request, cfg, get, state)
             return ModuleInstall(cfg, state, request).execute(review)
+        if "modules" in draft["origin"]:
+            with self.assertRaisesRegex(mandate.Held, "PREDECESSOR_NOT_DETACHED"):
+                invoke(req)
+            work = state/"123/guard-retirement"
+            work.mkdir()
+            saved = dict(evidence=dict(window=mandate.digest(store.read(state/"123/plan"))))
+            store.save(work/"backup.json", saved)
+            store.save(work/"detached.json", dict(plan=mandate.digest(saved)))
         body = fixtures.install_plan(final["modules"]["onboarding"], final, f.root)
         self.enterContext(patch.object(install, "engine"))
         self.enterContext(patch.object(install.public_output, "fingerprint", return_value="1"*64))
@@ -780,7 +778,7 @@ class Pipeline(unittest.TestCase):
                 with patch("time.time", return_value=5000000000), patch.object(install, "confirm"), \
                         patch.object(install, "record"), patch.object(install, "read", return_value={}), \
                         patch("module_release.generation.review", return_value=dict(mode="dedicated")), \
-                        patch("module_release.generation.complete_dedicated"):
+                        patch("module_release.generation.backup_empty"), patch("module_release.generation.complete_dedicated"):
                     if effect == "create":
                         install.dispatch_create(p, rt, {})
                     elif effect == "start":
@@ -822,12 +820,12 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(store.read(state/"module-onboarding.installed")["run"], "124")
             with self.subTest("ready reply lost"):
                 self.assertEqual(invoke(req, 7)["receipt"], ready)
-        self.semantic_chain(f, github, final, parent)
+        self.semantic_chain(f, github, final, parent, invoke)
         store.save(state/"d213-active", None, replace=True)
         with self.assertRaisesRegex(mandate.Held, "WINDOW_CLOSED"):
             invoke(req)
 
-    def semantic_chain(self, f, github, final, parent):
+    def semantic_chain(self, f, github, final, parent, invoke):
         import copy
         import d213 as executor
         import pipeline
@@ -835,25 +833,15 @@ class Pipeline(unittest.TestCase):
         from test_privileged_executor import store
         from unittest.mock import Mock
         state, cfg = github.state, github.cfg
-        r3 = final["inventories"]["semantic"]["artifact"]["r3"]
-        for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
-            cfg[key] = r3[key]
-        cfg["queue"] = dict(r3["queue"], subjectTenants=cfg["queue"]["subjectTenants"])
-        site = f.root / "site"
-        site.write_bytes(mandate.canonical(r3["site"]))
-        cfg["semanticT2Base"] = dict(releases={"51": dict(site=dict(path=str(site), sha256=mandate.digest(r3["site"])))})
+        # Before publication the ordinary A2 profile does not include MCP.
+        deferred = cfg["modules"].pop("mcp")
         cfg["gateway"] = {}
         cfg["d213Gateway"] = dict(sha256="d"*64, zipSha256="b"*64)
-        req = dict(run="126", windowRun="123", attempt="1", direction="forward", queue="empty",
-                   release="next", commit=cfg["commit"], phase="plan")
+        req = dict(operation="module-install", module="semantic", schema="ouf.module-install.v1",
+                   run="126", windowRun="123", attempt="1", commit=cfg["commit"], phase="plan")
         req["digest"] = mandate.intent(req)
-        def authorize(approvals=(), attempt=1):
-            run = dict(github.run, path=mandate.WORKFLOW, id=126, actor=dict(id=7),
-                       created_at="2026-01-01T11:00:00Z", run_attempt=attempt)
-            job = dict(status="in_progress", runner_name="vps", name=req["phase"]+" "+req["digest"])
-            get = Mock(side_effect=[run, dict(jobs=[job]), dict(protected=True, commit=dict(sha=cfg["commit"])),
-                                    github.env, parent, approvals])
-            return mandate.authorize(req, cfg, get, state)
+        def authorize():
+            return invoke(req)
         stamp = mandate.digest(store.read(state/"124/plan")["plan"])
         journal = f.root/stamp
         self.enterContext(patch.object(executor, "Path", return_value=f.root))
@@ -912,78 +900,52 @@ class Pipeline(unittest.TestCase):
         for path, obj in (("gateway-head", head), ("125/gateway.snapshot", snapshot),
                           ("125/gateway.apply.result", head)):
             store.save(state/path, obj)
-        with patch.dict(cfg["queue"], database="other"), self.assertRaisesRegex(mandate.Held, "WINDOW_SEMANTIC"):
+        with patch.dict(cfg["modules"]["semantic"]["generation"], role="other"), self.assertRaisesRegex(mandate.Held, "WINDOW_PROFILE"):
             authorize()
         with patch.dict(parent, actor=dict(id=8)), self.assertRaisesRegex(mandate.Held, "WINDOW_RUN"):
             authorize()
-        plan = copy.deepcopy(fixtures.return_proof(final, f.root)["semantic"]["plan"])
-        plan.update(queue=[], head=51, sequence=52, request=dict(Env=[]), intent=mandate.intent(req), profileSha256=mandate.digest(cfg))
-        stage = dict(parent=mandate.digest(plan), issue=dict(planSha256="f"*64), cid="1"*64,
-                     generationReview=pipeline.database.full_inventory(final["inventories"]["semantic"]["history"]),
-                     profile=dict(image=plan["successorImage"]["ci"]["imageId"]))
-        cut = object.__new__(pipeline.Cutover)
-        cut.root, cut.cfg, cut.path, cut.req = state, cfg, state/"126", req
-        cut.window_guard, cut.forward, cut.next_release = None, True, True
-        cut.initial = Mock(return_value=plan)
-        cut.bind_return = cut.verify_migration_recovery = cut.migration_guard = Mock()
-        cut.prepare_stage = Mock(return_value=stage)
-        cut.queue = Mock()
-        cut.queue.snapshot.return_value = []
-        with patch.object(cut, "initial", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            cut.execute(authorize())
-        planned = cut.execute(authorize(attempt=2))
-        self.assertEqual(cut.execute(authorize(attempt=3)), planned)
-        cut.initial.assert_called_once()
-        req.update(phase="apply", digest=planned["digest"])
-        for obj, change in ((plan, dict(queue=[1])), (plan["successorImage"], dict(migrations=[])),
-                            (plan["successorImage"]["ci"], dict(imageId="wrong")),
-                            (plan["semanticGeneration"]["destination"], dict(databaseOid="99"))):
-            with patch.dict(obj, **change), self.assertRaisesRegex(mandate.Held, "WINDOW_SEMANTIC"):
-                executor.semantic_plan(plan, final, final["receipts"]["semantic"], r3["site"])
-        with patch.object(cut, "prepare_stage", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            cut.execute(authorize())
-        prepared = cut.execute(authorize(attempt=2))
-        self.assertEqual(cut.execute(authorize(attempt=3)), prepared)
-        cut.prepare_stage.assert_called_once()
-        req.update(phase="migrate", digest=prepared["digest"])
-        store.save(cut.path/"stage", dict(stage, generationReview={}), replace=True)
-        with self.assertRaisesRegex(mandate.Held, "WINDOW_SQL"):
-            authorize()
-        store.save(cut.path/"stage", stage, replace=True)
-        with patch.object(pipeline, "gated_drain_proof", return_value=dict(generationReview=stage["generationReview"])):
-            with patch.object(cut.queue, "snapshot", return_value=[1]), self.assertRaisesRegex(mandate.Held, "QUEUE"):
-                pipeline.verify_window_migration(cut, plan, stage)
-            with patch.object(cut, "migration_guard", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-                cut.execute(authorize())
-            migrated = cut.execute(authorize(attempt=2))
-            self.assertEqual(cut.execute(authorize(attempt=3)), migrated)
-            req.update(phase="sign", digest=migrated["digest"])
-        self.assertEqual(store.read(cut.path/"approvals"), [])
-        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN"):
-            executor.derive(cfg, state, req, {}, None)
-        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN"):
-            authorize()
-        self.assertEqual(store.read(cut.path/"approvals"), [])
-        with patch.dict(req, digest="1"*64), self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
-            authorize(github.reviews)
-        authorize(github.reviews)
-        self.assertEqual(store.read(cut.path/"approvals"), ["sign"])
-        with self.assertRaises(mandate.Held):
-            authorize(github.reviews)
-        cut.finish = Mock(side_effect=KeyboardInterrupt)
-        cut.close_forward = Mock()
-        with self.assertRaises(KeyboardInterrupt):
-            cut.execute(authorize(github.reviews, attempt=2))
-        cut.finish.side_effect = None
-        cut.finish.return_value = dict(readiness="UP", worker="on", ingress="VERIFIED", probe="C_PROBE_PASSED")
-        signed = cut.execute(authorize(github.reviews, attempt=3))
-        self.assertEqual(cut.execute(authorize(github.reviews, attempt=4)), signed)
-        cut.close_forward.assert_called_once()
-        self.assertEqual(store.read(cut.path/"approvals"), ["sign"])
-        archive = dict(head=52, result=mandate.digest(store.read(cut.path/"result")),
-                       pointers=dict(forward=dict(run="126", plan=mandate.digest(plan))))
-        store.save(cut.path/"closed-forward", archive)
-        store.save(state/"completed-forward", dict(run="126", archive=mandate.digest(archive)))
+        from module_release import install_operation as install
+        plan = fixtures.install_plan(final["modules"]["semantic"], final, f.root)
+        digest = mandate.digest(plan)
+        candidate = dict(status="READY", operation="module-install", cid="e"*64, planSha256=digest,
+                         imageId=final["modules"]["semantic"]["ci"]["imageId"], frameSha256="f"*64, readyHttp=200)
+        install.plan.return_value = dict(status="PLANNED", plan=plan, planSha256=digest)
+        self.assertEqual(authorize()["digest"], digest)
+        req.update(phase="apply", digest=digest)
+        install.apply.return_value = candidate
+        install.engine.return_value.inspect.return_value = dict(Id=candidate["cid"], State=dict(Running=True))
+        with patch.object(install, "snapshot", return_value=candidate["frameSha256"]):
+            self.assertEqual(authorize()["receipt"], candidate)
+        self.assertEqual(store.read(state/"126/approvals"), [])
+        self.assertEqual(store.read(state/"module-semantic.installed")["planSha256"], digest)
+        (f.root/digest).mkdir()
+        store.save(f.root/digest/"receipt.json", candidate)
+        store.save(f.root/digest/"plan.json", plan)
+        # The opening must refer to the same live ordinary installation.
+        import gateway_operation
+        cfg["modules"]["mcp"] = deferred
+        bound = store.read(state/"123/gateway.binding")["head"]
+        with patch.object(install, "snapshot", return_value=candidate["frameSha256"]), \
+                patch.object(executor, "previous_steps", wraps=executor.previous_steps) as earlier:
+            with self.assertRaisesRegex(mandate.Held, "WINDOW_ORDER"):
+                gateway_operation.installed_semantic(state, cfg, bound)
+            earlier.side_effect = lambda state, parent, module, cfg: None
+            self.assertEqual(gateway_operation.installed_semantic(state, cfg, bound), plan)
+            if "modules" in final["origin"]:
+                work = state/"123/guard-retirement"
+                marker = work/"restoring.json"
+                store.save(marker, store.read(work/"detached.json"))
+                try:
+                    with self.assertRaisesRegex(mandate.Held, "PREDECESSOR_NOT_DETACHED"):
+                        gateway_operation.installed_semantic(state, cfg, bound)
+                finally:
+                    marker.unlink()
+            with patch.dict(install.engine.return_value.inspect.return_value, Id="c"*64), \
+                    self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+                gateway_operation.installed_semantic(state, cfg, bound)
+            with patch.dict(cfg["modules"]["semantic"]["generation"], role="changed"), \
+                    self.assertRaisesRegex(mandate.Held, "PARENT_MANDATE_DRIFT"):
+                gateway_operation.installed_semantic(state, cfg, bound)
         udp = dict(operation="module-install", module="udp", windowRun="123", run="128",
                    phase="plan", commit=cfg["commit"], attempt="1")
         udp["digest"] = mandate.intent(udp)
@@ -1033,7 +995,7 @@ class Pipeline(unittest.TestCase):
         for profile in cfg["modules"].values():
             if "fingerprintKeyFile" in profile:
                 cfg["fingerprintKeyFile"] = profile.pop("fingerprintKeyFile")
-        for module in ("onboarding", "udp", "ingestion", "mcp"):
+        for module in d213.MODULES:
             receipt = final["receipts"][module]
             profile = cfg["modules"][module]
             executor.verify_profile(draft, cfg, module, receipt)
@@ -1153,11 +1115,21 @@ class Pipeline(unittest.TestCase):
         req["digest"] = mandate.intent(req)
         mandate.validate(req, dict(commit=req["commit"], d213={"path": "/x", "sha256": "a"*64}))
 
+    def test_ordinary_install_cannot_skip_window(self):
+        cfg = dict(commit="a"*40, modules=dict(semantic=dict(install={})), d213Gateway={})
+        req = dict(run="124", attempt="1", commit=cfg["commit"], operation="module-install", module="semantic",
+                   schema="ouf.module-install.v1", phase="plan")
+        with self.assertRaisesRegex(mandate.Held, "WINDOW_REQUIRED"):
+            mandate.validate(dict(req, digest=mandate.intent(req)), cfg)
+        req.update(phase="rollback", digest="b"*64)
+        mandate.validate(req, cfg)
+
     def test_semantic_window_scope(self):
         cfg = dict(commit="a"*40, modules=dict(semantic=dict(generation=dict(mode="new"))))
         req = dict(run="124", attempt="1", commit=cfg["commit"], direction="forward", release="next",
                    queue="empty", windowRun="123", phase="plan")
-        mandate.validate(dict(req, digest=mandate.intent(req)), cfg)
+        with self.assertRaises(mandate.Held):
+            mandate.validate(dict(req, digest=mandate.intent(req)), cfg)
         for change in (dict(queue="inventory"), dict(direction="return"), dict(direction="compensate"),
                        dict(release="a2"), dict(windowRun="124"), dict(commit="b"*40)):
             other = dict(req, **change)
@@ -1227,9 +1199,7 @@ class Pipeline(unittest.TestCase):
         for role in roles:
             item = dict(containerName=role, readiness=dict(type="healthy"))
             if role in d213.MODULES:
-                identity = dict(source="semantic-a2", executorRoot="/opt/a2")
-                if role != "semantic":
-                    identity.update(source="module-install", module=role, journalRoot="/new")
+                identity = dict(source="module-install", module=role, executorRoot="/opt/a2", journalRoot="/new")
                 item["gate"] = dict(identity=identity, entrypoint=contract.ENTRY)
                 item["readiness"] = dict(type="actuator", port=8080, address="127.0.0.1", path="/health",
                                          acceptStatus=[200], timeoutSeconds=1, budgetSeconds=2)

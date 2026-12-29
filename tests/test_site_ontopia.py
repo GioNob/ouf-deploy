@@ -152,8 +152,9 @@ class Delivery(unittest.TestCase):
             site = synthetic(self.root)
         with self.assertRaises(ValueError):
             ontopia.initial(site, self.policy)
-        del site["access"]["catalogHash"], site["semanticR3"]["semanticFrameSha256"]
-        self.enterContext(patch.object(ontopia, "snapshot", return_value=self.mirror))
+        del site["access"]["catalogHash"]
+        from pathlib import PurePosixPath
+        self.enterContext(patch.object(ontopia, "snapshot", return_value=PurePosixPath(site["root"], "ontopia", self.mirror.name)))
         calculate = self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
         original = d213.application
 
@@ -179,7 +180,13 @@ class Delivery(unittest.TestCase):
             self.assertNotIn("/private/policy", properties)
             for key, value in dict(self.policy["search"], tenant=site["tenant"]).items():
                 self.assertIn(f"ouf.semantic.discovery.selfcheck.{key}={value}\n", properties)
-            self.assertEqual("1"*64, batch["modules"]["semantic"]["semanticFrameSha256"])
+            self.assertEqual("1"*64, batch["ontopia"]["frame"])
+            mounts = {b["target"]: b for b in batch["modules"]["semantic"]["install"]["binds"]}
+            self.assertEqual(mounts[d213.SPRING]["sha256"], d213.sha((out/"semantic.properties").read_bytes()))
+            for target in batch["ontopia"]["readOnly"].values():
+                self.assertIn(mounts[target]["mode"], ("ro", "dirRo"))
+            for key in ("csv-semantic", "client-semantic", "semantic-proposal"):
+                self.assertEqual(mounts["/private/"+key]["mode"], "ro")
             self.assertEqual(H(load(out/"catalogo.json")), load(out/"rilascio.json")["catalogHash"])
             raw = (out/"semantic.properties").read_text()
             for item in ("source-policy=MIRROR_ONLY", "schema-gov.enabled=false", "live-catalog=true",

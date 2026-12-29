@@ -229,7 +229,7 @@ class Rehearsal(unittest.TestCase):
         a["gateway"]=package(inbox,routes,"c")
         generated.pop("authorization")
         a["catalogHash"]=data["catalogHash"]
-        generated["semanticR3"]["semanticFrameSha256"]="c"*64
+        self.assertNotIn("semanticR3", generated)
         out=root/"out"
         out.mkdir()
         if lab.os.name == "nt":

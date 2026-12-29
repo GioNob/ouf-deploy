@@ -60,12 +60,14 @@ jobs:
           with open(e["GITHUB_STEP_SUMMARY"], "a") as out:
               if req["phase"] == "plan":
                   facts = ["Creare PostgreSQL separato e cinque banche vuote. Conservare i vecchi dati.",
-                           "Installare Onboarding, poi dopo Gateway privato e Semantic installare UDP, Ingestion e MCP.",
+                           "Installare Onboarding, attivare il Gateway privato, poi installare Semantic, UDP, Ingestion e MCP.",
                            "Sono inclusi immagini, configurazioni e migrazioni della distinta " + result["batchSha256"],
                            "Impronta del trasporto " + result["transportSha256"],
-                           "Verificare deposito, artefatti e provenienza. Solo andata Semantic a coda vuota sulla nuova banca.",
-                           "Preparazione e verifica SQL incluse. Firma R3 e apertura separate. Rifiuta se qualcosa cambia.",
+                           "Verificare deposito, artefatti e provenienza. Salvare ogni banca prima delle migrazioni.",
+                           "Verificare SQL e ricerca locale. Apertura con approvazione separata. Rifiuta se qualcosa cambia.",
                            "Revisione " + req["commit"] + " - Scadenza UTC " + result["until"]]
+                  if result["detachPredecessor"]:
+                      facts.append("Prima dei moduli distaccare la guardia precedente solo a ruoli fermi, lease chiusa, nft vuoto e copia verificata.")
                   if result.get("gatewaySha256"):
                       facts.extend(["Gateway AVVIO privato, senza chatbot, THS completa o Internet.",
                                     "Fotografia APISIX e proiezione AVVIO " + result["gatewaySha256"]])

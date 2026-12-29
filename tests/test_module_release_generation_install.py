@@ -1,4 +1,5 @@
 """First installation on the separate instance."""
+from contextlib import ExitStack
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,47 @@ from module_generation_matrix import interrupt as effect_cut, matrix, Reads
 @matrix("install_dedicated")
 @matrix("uninstall")
 class FirstInstall(unittest.TestCase):
+    def test_backup_before_migration_and_interrupted_return(self):
+        from tools.module_release import generation, install_operation as install
+        from tools.module_release.contract import digest
+        from unittest.mock import Mock
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            p = dict(generation=dict(previousWritablePaths=[]), dockerSocket="/fixture",
+                     migration=dict(mode="spring-flyway"))
+            dest = dict(postgresCid="a"*64, system="1", database="fresh", role="writer", databaseOid="42")
+            plan = dict(generation=dict(destination=dest))
+            operation.record(root, "plan.json", plan)
+            proof = dict(mode="spring-flyway", historySha256=digest(["sql"]))
+            calls = []
+            def run(args, **kw):
+                calls.append(args)
+                if "pg_dump" in args:
+                    kw["stdout"].write(b"PGDMPfixture")
+                else:
+                    self.assertIn("pg_restore", args)
+                    self.assertEqual(kw["stdin"].read(), b"PGDMPfixture")
+                return Mock(returncode=0)
+            rt = Mock()
+            rt.process.return_value = True
+            signal = dict(generation="g")
+            with patch.object(generation, "review", return_value=proof), patch("subprocess.run", side_effect=run):
+                with patch("subprocess.run", return_value=Mock(returncode=1)), self.assertRaises(install.GateFailure):
+                    install.prepare_signal(p, rt, root, Mock(), signal)
+                self.assertFalse((root/"install-migration.json").exists())
+                self.assertFalse((root/"before-migration.json").exists())
+                rt.signal.assert_not_called()
+                install.prepare_signal(p, rt, root, Mock(), signal)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("--role=writer", calls[0])
+                install.prepare_signal(p, rt, root, Mock(), signal)
+                self.assertEqual(len(calls), 2)
+                (root/"before-migration.dump").write_bytes(b"changed")
+                with self.assertRaises(install.GateFailure):
+                    install.prepare_signal(p, rt, root, Mock(), signal)
+                rt.signal.assert_not_called()
+
     def test_transient_history(self):
         self.first_install("transient")
 
@@ -57,17 +99,49 @@ class FirstInstall(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.first_install(marker + ".json")
 
+    def test_semantic_from_empty_and_existing_then_return(self):
+        for origin in ("empty", "previous"):
+            with self.subTest(origin=origin):
+                self.first_install("semantic-"+origin)
+
+    def test_semantic_bad_archive_stays_closed_and_returns(self):
+        self.first_install("semantic-bad-backup")
+
     def first_install(self, cut, boundary=None):
         import test_module_install as first
         from tools.module_release import install_operation as install
 
-        with generations() as (p, previous, facts, target, _):
+        with generations() as (p, previous, facts, target, _), ExitStack() as effects:
             p["install"] = first.setup_profile(p["journal"])["install"]
             p["install"]["binds"] = []
             p["install"]["env"] = []
             p["networks"] = {"example-net": {"ipv4": "192.0.2.2", "aliases": ["example-service"]}}
             del p["oldImage"]
             p["migration"]["flyway"]["database"] = "fresh"
+            if cut.startswith("semantic-"):
+                from test_module_release import artifact
+                from tools.module_release import contract
+                from unittest.mock import Mock
+                p["module"] = "semantic"
+                p["gate"]["command"] = ["java", "-jar", "/app/app.jar"]
+                db = p["migration"]["flyway"]
+                db.update(schema="public", urlEnv="OUF_SEM_DB_URL", userEnv="OUF_SEM_DB_USER",
+                          passwordEnv="OUF_SEM_DB_PASSWORD")
+                db.pop("locations", None)
+                p["generation"].update(previousWritablePaths=[] if cut == "semantic-empty" else ["/srv/old"],
+                    environment={db["urlEnv"]:"jdbc:postgresql://nextpg/fresh", db["userEnv"]:"writer"})
+                p["ci"].update(repository="fixture/ouf-semantic-registry", manifestSchema=contract.SEMANTIC_SCHEMA,
+                               artifactPrefix="semantic-registry-governed-image")
+                previous.blob = artifact(p, Path(p["inbox"]), qualifiedInCiOnly=True, targetApplyAuthorized=False,
+                    humanBudgetGranted=False, releaseAcceptance=False,
+                    flywayMigrations=[dict(name=f"V{i}__fixture.sql", sha256="d"*64) for i in (1,2)])
+                def backup(args, **kw):
+                    if "pg_dump" in args:
+                        kw["stdout"].write(b"PGDMPfixture")
+                        return Mock(returncode=0)
+                    self.assertIn("pg_restore", args)
+                    return Mock(returncode=int(cut == "semantic-bad-backup"))
+                effects.enter_context(patch("subprocess.run", side_effect=backup))
             provision(p, facts)
             if cut == "functions":
                 p["readiness"]["functionsPath"] = "/actuator/health/functions"
@@ -81,7 +155,10 @@ class FirstInstall(unittest.TestCase):
                 signal(cid)
                 target.extend(flyway.reviewed_inventory(rt.inspect(cid), p["migration"]["flyway"]))
                 facts["empty"] = False
-                facts["extensions"]["pgcrypto"] = "ouf_udp"
+                if p["module"] == "semantic":
+                    facts["extensions"].update(pgcrypto="public", pg_trgm="public")
+                else:
+                    facts["extensions"]["pgcrypto"] = "ouf_udp"
                 if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow", "functions"):
                     raise KeyboardInterrupt
 
@@ -101,6 +178,13 @@ class FirstInstall(unittest.TestCase):
             self.assertEqual(planned["status"], "PLANNED", planned)
             self.assertIsNone(planned["plan"]["generation"]["origin"])
             stamp = planned["planSha256"]
+            if cut == "semantic-bad-backup":
+                result = install.apply(p, stamp, rt)
+                self.assertEqual(result.get("rollback"), "ROLLED_BACK", result)
+                self.assertNotIn("signal:1", rt.events)
+                self.assertFalse(target)
+                self.assertFalse(rt.docs[OLD]["State"]["Running"])
+                return
             if boundary:
                 row, when, returning = boundary
                 command, phase, effect, expected, restored = row

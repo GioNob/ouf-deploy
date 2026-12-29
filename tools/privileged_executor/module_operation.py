@@ -111,12 +111,11 @@ class ModuleInstall:
             from d213 import active
             parent = path.parent / req["windowRun"]
             if req["module"] == "mcp":
-                from gateway_operation import verified_catalogue
-                from pipeline import transient_generation
+                from gateway_operation import verified_catalogue, catalogue_pending
                 try:
                     verified_catalogue(path.parent, self.cfg, read(path.parent / "gateway-head"))
                 except Exception as error:
-                    if not transient_generation(error):
+                    if not catalogue_pending(error):
                         raise
                     pending = dict(status="RETRY", reason="CATALOGUE_PENDING", digest=req["digest"], sameRun=True)
                     save(path / (phase + ".retry"), pending, replace=True)

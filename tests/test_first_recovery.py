@@ -49,6 +49,27 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.ctl.run("boot","start",boot_id=boot)["reason"], "BOOT_ALREADY_ATTEMPTED")
         self.assertEqual(self.engine.changes, [("start", n) for n in self.names])
 
+    def test_restart_semantic_ignores_absent_or_broken_old_guard(self):
+        docker = Mock(cfg={"dockerSocket":"/fixture", "recovery":{}})
+        cmd = ["java", "-jar", "/app/app.jar"]
+        gate = dict(entrypoint=supervised_gate.ENTRY, identity=dict(
+            source="module-install", module="semantic", executorRoot=str(self.root)))
+        row = dict(cid="b"*64)
+        docker.release_launch.return_value = dict(Id=row["cid"], Name="/fixture", Image="sha256:"+"a"*64,
+                                                  Config=dict(Entrypoint=gate["entrypoint"], Cmd=cmd))
+        policy = dict(modules=dict(semantic=dict(dockerSocket="/fixture")))
+        with patch.object(identity, "custody"), patch.object(identity, "read_head", return_value={"status":"APPLIED"}), \
+                patch.object(identity, "read", return_value=policy), \
+                patch.object(identity, "install_gate", return_value=(gate["entrypoint"], cmd)) as ordinary, \
+                patch.object(identity, "semantic_gate", side_effect=AssertionError("legacy gate accessed")):
+            for failure in (FileNotFoundError, ValueError):
+                with self.subTest(failure=failure), patch("tools.semantic_lease_kernel_migration.boot_dispatcher.sealed_receipt",
+                                                        side_effect=failure) as guard:
+                    result = identity.resolve(gate, "fixture", row, docker, {})
+                    self.assertEqual(result["command"], cmd)
+                    guard.assert_not_called()
+            self.assertEqual(ordinary.call_count, 2)
+
     def test_memory_reserve_and_docker_policy(self):
         self.cfg["recovery"]["reserveMiB"] += 1
         self.assertEqual(self.ctl.run("boot","start",boot_id=str(uuid.uuid4()))["reason"], "HOST_MEMORY_INSUFFICIENT")
@@ -140,7 +161,7 @@ class Recovery(unittest.TestCase):
         roles = [r for group in profile.ORDER for r in group]
         services = {r:dict(name=r, memoryBytes=64<<20, port=443, network="apps") for r in roles}
         modules = {r:dict(container=r, journal="/srv/new", resilience=dict(restart=True),
-                          retainedName="old-semantic", readiness=dict(port=8080,path="/ready",acceptStatus=[200]))
+                          readiness=dict(port=8080,path="/ready",acceptStatus=[200]))
                    for r in profile.GATED}
         prior = {"old-"+r for r in modules} | {"old-pg"}
         rows = {r:dict(name=r, cid=f"{i:064x}", running=r not in prior, restarting=False,
@@ -152,23 +173,23 @@ class Recovery(unittest.TestCase):
                      instanceReceipt=dict(postgresCid=rows["postgres"]["cid"]),
                      origin=dict(sourceCid=rows["old-pg"]["cid"],
                                  modules={r:dict(container="old-"+r) for r in modules}))
-        plan = dict(old=rows["old-semantic"]["cid"], retainedName="old-semantic",
-                    request=dict(Entrypoint=supervised_gate.ENTRY))
         engine = Mock()
         engine.inventory.return_value = list(rows.values())
-        peers = {f"{i:064x}":dict(name=f"r3-{i}", restartPolicy=dict(name="no")) for i in (99,100)}
-        engine.inspect.side_effect = lambda cid:peers.get(cid, rows["old-pg"])
-        self.enterContext(patch.object(window, "semantic_receipt", return_value=Path("/state/1")))
+        engine.inspect.return_value = rows["old-pg"]
         self.enterContext(patch.object(window, "install_receipt", side_effect=lambda b,s,m:rows[m]))
-        self.enterContext(patch.object(window, "load", side_effect=lambda p:plan if p.name=="plan" else rows["semantic"]))
         self.enterContext(patch.object(window, "window", return_value=dict(steps=[dict(done=True)]*3)))
         cfg = site.compile_profile(batch, Path("/opt/a2/state"), dict(path="/usr/bin/docker", sha256="a"*64),
-                                   lambda _:engine, r3=list(peers))
+                                   lambda _:engine)
         items = [m for level in cfg["levels"] for m in level["containers"]]
         self.assertEqual([m["containerName"] for m in items], roles)
         self.assertEqual([m["gate"]["entrypoint"] for m in items if "gate" in m], [supervised_gate.ENTRY]*5)
         self.assertEqual(set(cfg["generation"]["retained"]), prior)
-        self.assertEqual(set(cfg["governedElsewhere"]) - prior, {"r3-99", "r3-100"})
+        self.assertEqual(set(cfg["governedElsewhere"]), prior)
+        self.assertTrue(all(m["gate"]["identity"]["source"] == "module-install" for m in items if "gate" in m))
+        engine.inspect.side_effect = AssertionError("no predecessor or guard")
+        batch["origin"] = {}
+        empty = site.compile_profile(batch, Path("/opt/a2/state"), cfg["docker"], lambda _:engine)
+        self.assertEqual(empty["generation"]["retained"], {})
         self.assertIn("platform_restart/recovery.py", zipfile.ZipFile(io.BytesIO(install.archive(recovery=True))).namelist())
 
     def test_only_successful_start_receipt_goes_to_enable(self):

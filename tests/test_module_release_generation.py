@@ -31,10 +31,13 @@ def interruption(effect, when):
     return interrupted
 
 
-def instance_profile(root, socket="/fixture"):
+def instance_profile(root, socket="/fixture", *, fresh=False):
     from tools.module_release.contract import digest
     plan = dict(sourceCid="3"*64, sourceSystem="123", dockerSocket=socket, container="nextpg",
                 operation="postgres-instance", networkId="1"*64)
+    if fresh:
+        image = "sha256:" + "b"*64
+        plan.update(sourceCid=None, sourceSystem=None, image=image, initialImage=image)
     stamp = digest(plan)
     directory = Path(root) / ("instance-" + stamp)
     directory.mkdir(exist_ok=True)
@@ -53,7 +56,8 @@ def provision(p, facts, rt=None):
     source = None if "install" in p else ("old" if p["module"] == "mcp" else p["module"])
     profile = dict(module=p["module"], source=source, role="writer", database="fresh",
                    ip=next(iter(p["networks"].values()))["ipv4"])
-    profile["instanceSha256"], peer = instance_profile(p["journal"], p["dockerSocket"])
+    profile["instanceSha256"], peer = instance_profile(p["journal"], p["dockerSocket"],
+                                                    fresh=p["generation"].get("previousWritablePaths") == [])
     facts.update(system="456", extensions={"postgis": "public"} if p["module"] == "udp" else {})
     body = bootstrap.proposal(profile, peer)
     stamp = digest(body)

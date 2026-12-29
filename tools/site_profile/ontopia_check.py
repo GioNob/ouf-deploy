@@ -266,7 +266,7 @@ def verify(args):
         require(receipt["module"] == role and receipt["database"] == target["database"]
                 and receipt["role"] == target["role"] and receipt["planSha256"] == target["bootstrapSha256"]
                 and receipt["system"] == batch["instanceReceipt"]["system"]
-                and receipt["system"] != batch["origin"]["sourceSystem"], "Ricevuta fuori generazione")
+                and receipt["system"] != batch["origin"].get("sourceSystem"), "Ricevuta fuori generazione")
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=receipts)
     params = dict(tenant=site["tenant"], source=args.source, bundle=args.bundle)
     observed = None

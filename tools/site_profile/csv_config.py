@@ -65,7 +65,7 @@ def properties(site, ctx, role):
     if role != "onboarding":
         root["ouf.authorization.registry-token-file"] = tokens + "policy"
     if role == "semantic":
-        # D-180 adds the Semantic properties. R3 inherits these directory mounts.
+        # Additional local catalogue properties are bound after JAR verification.
         return flatten(root)
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":

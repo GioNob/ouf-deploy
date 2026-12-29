@@ -476,6 +476,9 @@ def apply(p, stamp, runtime=None):
             require(package(p, image_defaults=defaults) == saved["artifact"], "ARTIFACT_CHANGED")
             if (root / "receipt.json").exists():
                 receipt = read(root, "receipt.json")
+                if "previousWritablePaths" in p.get("generation", {}):
+                    from .generation import verify_backup
+                    verify_backup(root, saved)
                 req = approved_create(p, root, saved, defaults)
                 binding = {"cid": receipt["cid"], "generation": receipt["frameSha256"]}
                 require(receipt["planSha256"] == stamp and receipt["cid"] == read(root, "created.json")["cid"]
@@ -515,6 +518,9 @@ def apply(p, stamp, runtime=None):
             verify_creation(p, rt, root, body, req, defaults, cid)
             confirm(root, "created.json", {"cid": cid})
         try:
+            if "previousWritablePaths" in p.get("generation", {}) and (root/"install-migration.json").exists():
+                from .generation import verify_backup
+                verify_backup(root, body)
             result = finish(p, rt, root, req, defaults, body["preconditions"]["networks"], cid)
         except operation.SignalRetry as exc:
             return {"status": "RETRY", "reason": reason(exc), "planSha256": stamp}
@@ -648,7 +654,7 @@ def installation_plan(p, rt, plan, request, defaults, resume):
         from .generation import plan_binding
         previous = [frame_spec.path(path) for path in p["generation"].get("previousWritablePaths", [])]
         shared = [m["Source"] for m in request["HostConfig"]["Mounts"] if not m.get("ReadOnly")
-                  and (not previous or not frame_spec.disjoint(frame_spec.path(m["Source"]), previous))]
+                  and ("previousWritablePaths" not in p["generation"] or not frame_spec.disjoint(frame_spec.path(m["Source"]), previous))]
         require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
         if "flyway" in p["migration"]:
             from .contract import jar_name
@@ -667,6 +673,11 @@ def prepare_signal(p, rt, root, live, signal):
         from .generation import atomic_mcp, complete_dedicated, dispatch_once, review, transient
         plan = read(root, "plan.json")
         try:
+            if "previousWritablePaths" in p["generation"]:
+                from .generation import backup_empty
+                if not (root / "install-migration.json").exists():
+                    review(p, rt, None, live(), plan)
+                backup_empty(p, root, plan)
             if not (root / "install-migration.json").exists():
                 proof = review(p, rt, None, live(), plan)
                 if proof["mode"] == "dedicated":

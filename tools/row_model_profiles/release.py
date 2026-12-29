@@ -117,12 +117,12 @@ def rotation(previous, candidate, steps):
 
 
 def separate(site, instance_plan, peer, databases, profiles, inventories, receipts):
-    """D-213. R3 retains the Semantic identity and binds its Flyway source separately."""
+    """D-213. Validate all modules against the same isolated destination."""
     from tools.module_release import bootstrap, contract, frame_spec, generation
 
     old = site["origin"]
-    require(instance_plan["volume"] != old["volume"] and instance_plan["sourceSystem"] == old["sourceSystem"]
-            and instance_plan["sourceCid"] == old["sourceCid"] and instance_plan["image"] == old["image"]
+    require(instance_plan["volume"] != old.get("volume") and instance_plan["sourceSystem"] == old.get("sourceSystem")
+            and instance_plan["sourceCid"] == old.get("sourceCid") and instance_plan["image"] == old["image"]
             and instance_plan["networkId"] == old["networkId"], "Server o volume PostgreSQL discordante")
     if peer is not None:
         require(peer == dict(instance_plan, status="READY", planSha256=contract.digest(instance_plan),
@@ -133,14 +133,16 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
     else:
         require(not receipts, "Manca ricevuta istanza — DBA")
     names = set(site["modules"])
-    require(names == set(profiles) == set(databases) == set(inventories) == set(old["modules"])
+    fresh = "modules" not in old
+    require(names == set(profiles) == set(databases) == set(inventories)
+            and (not fresh and names == set(old["modules"]) or fresh and set(old) == {"image", "networkId"})
             and receipts.keys() <= names, "Copertura delle banche discordante")
-    previous = [frame_spec.path(v) for v in old["paths"]]
-    require(previous and frame_spec.disjoint(frame_spec.path(site["root"]), previous),
+    previous = [frame_spec.path(v) for v in old.get("paths", [])]
+    require((fresh or previous) and frame_spec.disjoint(frame_spec.path(site["root"]), previous),
             "Percorso condiviso con la versione precedente")
     used = {"container": {instance_plan["container"]}, "ip": set(),
             "role": {site["observer"]}, "database": set()}
-    for item in old["modules"].values():
+    for item in old.get("modules", {}).values():
         for key in ("container", "ip", "database"):
             if key != "database":
                 require(item[key].lower() not in used[key], "Identità di origine già occupata")
@@ -153,28 +155,20 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
     for name in sorted(names):
         p, db, row = profiles[name], databases[name], site["modules"][name]
         g, ci = p["generation"], p["ci"]
-        semantic = name == "semantic"
-        source = old["modules"][name] if semantic else None
         for key, taken in used.items():
-            if semantic and key in ("container", "ip"):
-                require(row[key] == source[key], "Identità Semantic R3 discordante")
-                continue
             value = row[key].lower()
             require(value not in taken, name + " — " + key + " già occupato")
             taken.add(value)
-        for reserved in ([p["failedName"], p["retainedName"]] if semantic else [p["install"]["failedName"]]):
-            require(reserved.lower() not in used["container"], name + " — nome di isolamento occupato")
-            used["container"].add(reserved.lower())
+        reserved = p["install"]["failedName"].lower()
+        require(reserved not in used["container"], name + " — nome di isolamento occupato")
+        used["container"].add(reserved)
         require(db == dict(module=name, journal=instance_plan["journal"],
                            instanceSha256=contract.digest(instance_plan),
-                           role=row["role"], database=row["database"], source=source and source["database"], ip=row["ip"])
+                           role=row["role"], database=row["database"], source=None, ip=row["ip"])
                 and p["module"] == name and p["journal"] == db["journal"] and p["container"] == row["container"]
                 and g["database"] == db["database"] and g["role"] == db["role"]
-                and (p["networks"] == site["semanticR3"]["networks"]
-                     and p["networks"][instance_plan["network"]]["ipv4"] == db["ip"]
-                     and p["oldImage"] == source["imageId"] and "install" not in p if semantic else
-                     p["networks"] == {instance_plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])}
-                     and g["previousWritablePaths"] == old["paths"]), name + " — banca o rete discordante")
+                and p["networks"] == {instance_plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])}
+                and g["previousWritablePaths"] == old.get("paths", []), name + " — banca o rete discordante")
         binding = p["migration"].get("flyway") or p["migration"]["database"]
         host, role, database = instance_plan["container"], db["role"], db["database"]
         destination = f"{host}/{database}?sslmode=verify-full"
@@ -182,16 +176,14 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
                     {binding["urlEnv"]: "jdbc:postgresql://" + destination, binding["userEnv"]: role})
         require(g["mode"] == "new" and g["observer"] == site["observer"] and g["environment"] == expected
                 and p["dockerSocket"] == instance_plan["dockerSocket"], name + " — connessione discordante")
-        require(binding["postgresCid"] == (old["sourceCid"] if semantic else peer and peer["postgresCid"])
-                and binding["database"] == (source["database"] if semantic else db["database"]),
+        require(binding["postgresCid"] == (peer and peer["postgresCid"]) and binding["database"] == db["database"],
                 name + " — destinazione discordante")
         require(ci["imageId"] in inventories[name]["artifact"]["verifiedImageIds"]
-                and ci == ({k: row["ci"][k] for k in contract.CI_COORDINATES} if semantic else row["ci"])
-                and ci["imageId"] != old["modules"][name]["imageId"],
+                and ci == row["ci"] and (fresh or ci["imageId"] != old["modules"][name]["imageId"]),
                 name + " — immagine discordante")
         require(inventories[name]["profileSha256"] == contract.digest(p),
                 name + " — configurazione o montaggi discordanti")
-        for mount in ([] if semantic else p["install"]["binds"]):
+        for mount in p["install"]["binds"]:
             path = frame_spec.path(mount["source"])
             require(frame_spec.disjoint(path, previous + writable), name + " — montaggio condiviso")
             if mount["mode"] == "rw":
@@ -221,15 +213,16 @@ def separate(site, instance_plan, peer, databases, profiles, inventories, receip
 
 def separate_return(batch, approved, proof):
     """Compare independently pinned observations, including the complete first-install configuration."""
-    from tools.module_release.contract import digest as stamp, matches, SHA
+    from tools.module_release.contract import digest as stamp, matches, ordinary_batch, SHA
     from tools.module_release.install_operation import public_ci, summary
 
+    require(ordinary_batch(batch), "Distinta R3 obsoleta. Rigenerare per module-install.")
     require(approved.keys() == {"batchSha256", "observations"}, "Approvazione incompleta")
     require(batch["status"] == "CREATED" and approved["batchSha256"] == stamp(batch),
             "Distinta o ricevute delle banche discordanti")
     modules = batch["modules"]
     require(proof.keys() == modules.keys() == approved["observations"].keys(), "Fascicolo incompleto")
-    seen = {batch["origin"]["sourceCid"], batch["instanceReceipt"]["postgresCid"]}
+    seen = {batch["origin"].get("sourceCid"), batch["instanceReceipt"]["postgresCid"]}
     for name, p in modules.items():
         obs = proof[name]
         if obs.get("status") == "RETRY":
@@ -237,49 +230,16 @@ def separate_return(batch, approved, proof):
         require(set(obs) == {"plan", "receipt", "candidate", "return"}, name + " — osservazione incompleta")
         require(stamp(obs) == approved["observations"][name], name + " — impronta osservazione discordante")
         plan, receipt = obs["plan"], obs["receipt"]
-        old = batch["origin"]["modules"][name]
+        old = batch["origin"].get("modules", {}).get(name)
         db = batch["receipts"][name]
         inventory = batch["inventories"][name]
         require(stamp(p) == inventory["profileSha256"], name + " — configurazione discordante")
         endpoint = p["networks"][batch["instance"]["network"]]
         for key, value in (("container", p["container"]), ("ip", endpoint["ipv4"])):
-            owners = {k for k, item in batch["origin"]["modules"].items() if item[key].lower() == value.lower()}
-            require(owners == ({"semantic"} if name == "semantic" else set()), name + " — identità discordante")
+            owners = {k for k, item in batch["origin"].get("modules", {}).items() if item[key].lower() == value.lower()}
+            require(not owners, name + " — identità discordante")
         dest = {k: db[k] for k in ("postgresCid", "system", "database", "role", "databaseOid", "roleOid")}
         dest["bootstrapReceiptSha256"] = stamp(db)
-        if name == "semantic":
-            r3 = inventory["artifact"]["r3"]
-            site = r3["site"]
-            pair = plan["semanticGeneration"]
-            require(plan["old"] == site["originalCid"] and plan["successorImage"]["ci"] == p["ci"]
-                    and plan["successorImage"]["migrations"] == inventory["artifact"]["migrations"]
-                    and pair["mode"] == "new" and pair["migrationMode"] == p["migration"]["mode"]
-                    and site["generation"]["profileSha256"] == stamp(p)
-                    and plan["original"]["configurationSha256"] == old["configSha256"]
-                    and plan["target"]["configurationSha256"] == site["generation"]["targetSha256"]
-                    and plan["original"]["image"] == old["imageId"] and plan["target"]["image"] == p["ci"]["imageId"]
-                    and pair["site"] == site["generation"] and pair["site"]["receiptSha256"] == stamp(db)
-                    and pair["targetFrame"] == p["semanticFrameSha256"] and pair["destination"] == dest
-                    and pair["origin"]["database"] == old["database"]
-                    and pair["origin"]["postgresCid"] == batch["origin"]["sourceCid"]
-                    and pair["origin"]["system"] == batch["origin"]["sourceSystem"]
-                    and p["container"] == old["container"] and p["oldImage"] == old["imageId"]
-                    and p["networks"][batch["instance"]["network"]]["ipv4"] == old["ip"],
-                    "Semantic — piano R3 discordante")
-            candidate = obs["candidate"]
-            require(receipt["ingress"] == "VERIFIED" and receipt["readiness"] == "UP"
-                    and receipt["probe"] == "C_PROBE_PASSED" and receipt["worker"] == "on"
-                    and matches(SHA, candidate["cid"]) and candidate["cid"] not in seen | {plan["old"]}
-                    and candidate == dict(destination=dest, cid=candidate["cid"], imageId=p["ci"]["imageId"],
-                                          networks=p["networks"], container=p["container"], configSha256=pair["site"]["targetSha256"],
-                                          frameSha256=pair["targetFrame"], historySha256=stamp(inventory["history"]),
-                                          extensions=inventory["final"], emptyBefore=True)
-                    and candidate["emptyBefore"] is True, "Semantic — osservazione R3 discordante")
-            seen.add(candidate["cid"])
-            require(obs["return"] == dict(old, cid=plan["old"], networks=p["networks"], paths=batch["origin"]["paths"],
-                                          postgresCid=batch["origin"]["sourceCid"], system=batch["origin"]["sourceSystem"],
-                                          status="READY", probe="C_PROBE_PASSED"), "Semantic — ritorno discordante")
-            continue
         pair = dict(mode="new", origin=None, destination=dest, migrationMode=p["migration"]["mode"])
         if name == "mcp":
             pair.update(migrationsSha256=stamp(inventory["history"]),
@@ -313,6 +273,7 @@ def separate_return(batch, approved, proof):
                                          binds=p["install"]["binds"], historySha256=stamp(inventory["history"]),
                                          extensions=inventory["final"], emptyBefore=True)
                 and obs["candidate"]["emptyBefore"] is True, name + " — configurazione, montaggi o storia discordanti")
-        require(obs["return"] == dict(old, paths=batch["origin"]["paths"], postgresCid=batch["origin"]["sourceCid"],
-                                      system=batch["origin"]["sourceSystem"], status="READY"),
-                name + " — ritorno alla banca precedente non provato")
+        expected = (dict(old, paths=batch["origin"]["paths"], postgresCid=batch["origin"]["sourceCid"],
+                         system=batch["origin"]["sourceSystem"], status="READY") if old else
+                    dict(status="ROLLED_BACK", cid=receipt["cid"], planSha256=receipt["planSha256"]))
+        require(obs["return"] == expected, name + " — ritorno non provato")

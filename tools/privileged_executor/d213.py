@@ -7,16 +7,17 @@ import re
 import time
 
 from mandate import Held, digest, hex64, intent, need
-from module_release import bootstrap, instance, operation
+from module_release import bootstrap, contract, instance, operation
 from module_release.operation import confirm
 from store import bound, read, save
 
 MODULES = ("onboarding", "udp", "ingestion", "semantic", "mcp")
-ORDER = ("apply", "bootstrap", "onboarding", "gateway-AVVIO", "semantic-R3", "udp", "ingestion", "mcp")
+ORDER = ("apply", "bootstrap", "onboarding", "gateway-AVVIO", "semantic", "udp", "ingestion", "mcp")
 ORDINARY = tuple(name for name in ORDER if name in MODULES)
 # These rules are part of the reviewed digest. The protected commit fixes the calculators.
 RULES = {
-    "semantic": "next forward empty, separate CREATED database, full Flyway inventory before independent sign",
+    "install": "module-install, separate CREATED database, verified backup, complete migration inventory and READY",
+    "predecessor": "existing site only, verified detachment in this window before the first module",
     "postgresCid": "instance.apply READY, exact instancePlan",
     "system": "READY, distinct sourceSystem",
     "databaseOid": "bootstrap CREATED, unique per instance",
@@ -70,7 +71,8 @@ def target(cfg):
 def proposal_for(cfg, req, batch, gateway=None):
     proposal = dict(batchSha256=digest(batch), request=dict(req, phase="plan", digest=intent(req)),
                 instanceSha256=digest(batch["instancePlan"]), target=target(cfg), draft=cfg["d213"],
-                subjects=digest(cfg.get("queue", {}).get("subjectTenants")), order=list(ORDER), bootstrapOrder=list(MODULES), rules=RULES)
+                order=list(ORDER), bootstrapOrder=list(MODULES), rules=RULES,
+                detachPredecessor="modules" in batch["origin"])
     if gateway is not None:
         proposal["gateway"] = gateway
     return proposal
@@ -82,12 +84,14 @@ def verify_profile(batch, cfg, module, receipt):
     migration = expected["migration"]
     migration["database" if module == "mcp" else "flyway"]["postgresCid"] = receipt["postgresCid"]
     need(expected.pop("fingerprintKeyFile") == cfg.get("fingerprintKeyFile"), "WINDOW_PROFILE_DRIFT")
+    if "ontopia" in batch and module == "semantic":
+        need(cfg["d213Gateway"]["catalogue"]["frame"] == batch["ontopia"]["frame"], "WINDOW_CATALOGUE_DRIFT")
     if module == "mcp" and "ontopia" in batch:
         delivery = batch["ontopia"]
         policy = delivery["policy"]
         pin = dict(template=digest(expected), tenant=delivery["tenant"], mirror=policy["manifestSha256"],
                    search=policy["search"], commit=policy["commit"], base=delivery["catalogHash"],
-                   destination=delivery["destinationSha256"], policy=digest(policy))
+                   frame=delivery["frame"], destination=delivery["destinationSha256"], policy=digest(policy))
         need(cfg["d213Gateway"].get("catalogue") == pin, "WINDOW_CATALOGUE_DRIFT")
         def entry(profile):
             rows = [r for r in profile["install"]["env"] if r["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
@@ -124,7 +128,7 @@ def verify_install(parent, profile, body):
 
 
 def previous_steps(state, parent, module, cfg):
-    for name in ORDER[:ORDER.index("semantic-R3" if module == "semantic" else module)]:
+    for name in ORDER[:ORDER.index(module)]:
         if name not in ORDINARY:
             continue
         slot = parent / (name + ".run")
@@ -149,6 +153,7 @@ def active(state, parent, proposal):
 
 
 def verify_transport(batch):
+    need(contract.ordinary_batch(batch), "OBSOLETE_R3_BATCH_REGENERATE")
     transport = batch["transport"]
     need(set(transport["modules"]) == set(MODULES), "WINDOW_TRANSPORT_DRIFT")
     for module, row in transport["modules"].items():
@@ -193,48 +198,26 @@ def gateway_descendant(state, cfg, head, original):
         head = current["parent"]
 
 
-def semantic_inputs(cfg, batch, receipt):
-    inventory = batch["inventories"]["semantic"]
-    r3 = inventory["artifact"]["r3"]
-    site = copy.deepcopy(r3["site"])
-    profile = cfg["modules"]["semantic"]
-    site["generation"].update(profileSha256=digest(profile), receiptSha256=digest(receipt))
-    releases = cfg["semanticT2Base"]["releases"]
-    actual = json.loads(bound(releases[max(releases, key=int)]["site"]).read_bytes())
-    need(actual == site and profile["generation"]["mode"] == "new"
-         and all(cfg[k] == r3[k] for k in ("nextSuccessorImage", "semanticDatabase", "retainedName",
-                                           "failedName", "readinessPort"))
-         and cfg["queue"] == dict(r3["queue"], subjectTenants=cfg["queue"]["subjectTenants"])
-         and cfg["queue"]["subjectTenants"], "WINDOW_SEMANTIC_DRIFT")
-    return site
-
-
-def semantic_plan(plan, batch, receipt, site):
-    pair = plan.get("semanticGeneration", {})
-    image = plan.get("successorImage", {})
-    inventory = batch["inventories"]["semantic"]
-    destination = {k: receipt[k] for k in ("postgresCid", "system", "database", "databaseOid", "role", "roleOid")}
-    destination["bootstrapReceiptSha256"] = digest(receipt)
-    need(plan.get("queue") == [] and plan.get("old") == site["originalCid"]
-         and not plan.get("archivedFailure")
-         and not {"resume", "beforeCreate", "createdFrom", "committedFrom", "migrationRecovery", "rowModel"}.intersection(plan)
-         and pair.get("mode") == "new" and pair.get("migrationMode") == "spring-flyway"
-         and pair.get("targetFrame") == batch["modules"]["semantic"]["semanticFrameSha256"]
-         and pair.get("site") == site["generation"] and pair.get("destination") == destination
-         and pair["origin"]["system"] != receipt["system"] and pair["origin"]["postgresCid"] != receipt["postgresCid"]
-         and image.get("ci") == batch["modules"]["semantic"]["ci"]
-         and image.get("migrations") == inventory["artifact"]["migrations"], "WINDOW_SEMANTIC_DRIFT")
-
-
 def derive(cfg, state, req, run, get):
-    need(req["phase"] in ("plan", "apply", "migrate"), "EXACT_HUMAN_REVIEW_REQUIRED")
+    need(req["phase"] in ("plan", "apply") and "direction" not in req, "EXACT_HUMAN_REVIEW_REQUIRED")
     return window_parent(cfg, state, req, run, get)
+
+
+def verify_retirement(parent, proposal):
+    if not proposal["detachPredecessor"]:
+        return
+    work = parent / "guard-retirement"
+    need((work/"detached.json").is_file() and (work/"backup.json").is_file()
+         and not (work/"restoring.json").exists() and not (work/"restored.json").exists(), "PREDECESSOR_NOT_DETACHED")
+    saved = read(work/"backup.json")
+    need(saved["evidence"]["window"] == digest(proposal)
+         and read(work/"detached.json") == dict(plan=digest(saved)), "DETACH_RECEIPT_DRIFT")
 
 
 def window_parent(cfg, state, req, run, get):
     parent = state / req["windowRun"]
     gateway_step = req.get("operation") == "gateway-release"
-    module = "gateway-AVVIO" if gateway_step else "semantic" if "direction" in req else req["module"]
+    module = "gateway-AVVIO" if gateway_step else req["module"]
     need((parent / "bootstrap.result").is_file(), "WINDOW_ORDER")
     proposal = read(parent / "plan")
     active(state, parent, proposal)
@@ -264,14 +247,10 @@ def window_parent(cfg, state, req, run, get):
         body = bootstrap.proposal(batch["databases"][name], peer)
         need(body == group["plans"][name] and receipt == dict(body, status="CREATED", planSha256=digest(body),
              roleOid=receipt["roleOid"], databaseOid=receipt["databaseOid"]), "WINDOW_DATABASE_DRIFT")
-        if name == "semantic":
-            expected = copy.deepcopy(batch["modules"][name])
-            expected["generation"]["bootstrapSha256"] = receipt["planSha256"]
-            need(digest(cfg["modules"][name]) == digest(expected), "WINDOW_PROFILE_DRIFT")
-        elif name != "mcp" or module == "mcp":
+        if name != "mcp" or module == "mcp":
             verify_profile(batch, cfg, name, receipt)
-    if module != "semantic":
-        previous_steps(state, parent, module, cfg)
+    verify_retirement(parent, proposal)
+    previous_steps(state, parent, module, cfg)
     if gateway_step:
         ci = batch["access"]["gatewayCI"]
         pin = cfg["d213Gateway"]
@@ -281,7 +260,7 @@ def window_parent(cfg, state, req, run, get):
              and pin["zipSha256"] == ci["zipSha256"]
              and all(req[k] == str(ci[v]) for k, v in (("sourceRun", "runId"), ("sourcePr", "pullRequest"),
                      ("sourceCommit", "sourceCommit"), ("artifact", "artifactId"))), "WINDOW_GATEWAY_SCOPE")
-    elif module == "semantic":
+    elif module == ORDER[ORDER.index("gateway-AVVIO") + 1]:
         from gateway_operation import private_gateway
         need((state / "gateway-head").is_file(), "WINDOW_ORDER")
         gateway = read(state / "gateway-head")
@@ -295,49 +274,19 @@ def window_parent(cfg, state, req, run, get):
         need(snapshot.get("onboarding") == gateway_onboarding(state, cfg)
              and approvals in ([], ["apply"])
              and cfg["d213Gateway"]["sha256"] == batch["access"]["files"]["gateway.json"], "WINDOW_ORDER")
-        receipt = records["bootstrapReceipts"]["semantic"]
-        site = semantic_inputs(cfg, batch, receipt)
-        if req["phase"] != "plan":
-            path = state / req["run"]
-            need((path / "plan").is_file(), "WINDOW_ORDER")
-            plan = read(path / "plan")
-            need(plan["intent"] == intent(req) and plan["profileSha256"] == digest(cfg), "WINDOW_PLAN_DRIFT")
-            semantic_plan(plan, batch, receipt, site)
-            if req["phase"] in ("migrate", "sign"):
-                from semantic_database import full_inventory
-                need((path / "stage").is_file(), "WINDOW_ORDER")
-                stage = read(path / "stage")
-                need(stage["parent"] == digest(plan) and stage["issue"] and "databaseMigration" not in stage
-                     and stage["profile"]["image"] == plan["successorImage"]["ci"]["imageId"]
-                     and stage.get("generationReview") == full_inventory(batch["inventories"]["semantic"]["history"]),
-                     "WINDOW_SQL_DRIFT")
+        # Pin the private gateway independently of the ordinary module claim.
+        confirm(parent, "gateway.binding", dict(head=gateway, profile=digest(cfg)))
     elif module != "onboarding":
-        need((state / "gateway-head").is_file() and (state / "completed-forward").is_file(), "WINDOW_ORDER")
-        from gateway_operation import semantic_parent
-        head = read(state / "gateway-head")
-        plan = semantic_parent(state, cfg, head)
-        need((parent / "semantic.run").is_file(), "WINDOW_ORDER")
-        sem = read(parent / "semantic.run")
-        directory = state / sem["run"]
-        gateway_descendant(state, cfg, head, sem["gateway"])
-        need(sem["window"] == digest(proposal)
-             and read(state / "completed-forward")["run"] == sem["run"]
-             and read(directory / "sign.retry")["status"] == "COMPLETE"
-             and read(directory / "approvals") == ["sign"] and read(directory / "plan") == plan
-             and read(directory / "sign.review")["request"]["windowRun"] == parent.name
-             and plan["semanticGeneration"]["destination"]["bootstrapReceiptSha256"] ==
-             digest(records["bootstrapReceipts"]["semantic"]), "WINDOW_SEMANTIC_DRIFT")
+        need((state / "gateway-head").is_file(), "WINDOW_ORDER")
+        gateway_descendant(state, cfg, read(state / "gateway-head"), read(parent / "gateway.binding")["head"])
     slot = parent / (module + ".run")
     claim = dict(run=req["run"], window=digest(proposal), databases=digest(records), intent=intent(req))
-    if module == "semantic":
-        claim["gateway"] = gateway
     if slot.exists():
         need(read(slot) == claim, "WINDOW_RUN_DRIFT")
     else:
         need(req["phase"] == "plan" and not (state / req["run"]).exists(), "WINDOW_ORDER")
         save(slot, claim)
-    if req["phase"] != "sign":
-        return digest(dict(claim=claim, request=req))
+    return digest(dict(claim=claim, request=req))
 
 
 class Waiting(Exception):
@@ -360,8 +309,7 @@ def execute(cfg, state, req, review):
     directory = state / req["run"]
     phase = req["phase"]
     stamp = digest(batch)
-    if "modules" in batch:
-        verify_transport(batch)
+    verify_transport(batch)
     pg, plan, db = batch["instance"], batch["instancePlan"], batch["databases"]
     need(batch["strategy"] == "D-213" and batch["status"] == "DRAFT"
          and not batch["instanceReceipt"] and not batch["receipts"] and set(db) == set(MODULES)
@@ -387,7 +335,7 @@ def execute(cfg, state, req, review):
             checked(instance.plan(pg), "PLANNED", plan)
             confirm(directory, "plan", proposal)
             return dict(status="PLANNED", digest=digest(proposal), batchSha256=stamp,
-                        instanceSha256=digest(plan), until=req["until"],
+                        instanceSha256=digest(plan), until=req["until"], detachPredecessor=proposal["detachPredecessor"],
                         transportSha256=digest(batch.get("transport")), gatewaySha256=digest(photo) if photo else None)
         need(read(directory / "plan") == proposal, "DATABASE_PARENT_DRIFT")
         if phase == "apply":

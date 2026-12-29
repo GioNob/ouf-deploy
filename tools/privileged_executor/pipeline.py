@@ -20,7 +20,7 @@ from semantic_t2_install_books import GENERATION_SITE, ROW_SITE, generation_site
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
-from store import Journal, read, save, trusted
+from store import Journal, read, save, trusted, complete_policy, install_cert_renewal, prepare_entry_environment
 from successor_image import admit, inventory, live_manifest, migration_review
 import semantic_discovery_drain as discovery
 
@@ -3199,20 +3199,6 @@ def recovery_stop_readback(self, head, *, observe_stopped=False):
     return Books(self.cfg, home, guard=self.window_guard).call("stop", head, observe_stopped=observe_stopped)
 
 
-def install_cert_renewal(req, review, root, trusted_book):
-    import subprocess
-
-    commit = req["commit"]
-    book = trusted_book(root / "books" / "seaweedfs-cert-renewal" / commit
-                        / "seaweedfs-cert-renewal-install.sh", private=True)
-    result = subprocess.run(["/usr/bin/bash", str(book), commit], stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=480)
-    status = "SEAWEEDFS_CERT_RENEWAL_INSTALLED"
-    need(result.returncode == 0 and result.stdout.splitlines()[-1:] == [f"{status} {commit}".encode()],
-         "CERT_RENEWAL_INSTALL_UNPROVEN")
-    return dict(status=status, commit=commit, digest=req["digest"], review=review)
-
-
 def base_stage(self, archive):
     key = "return-stage" if "restoredImage" in archive else "forward-stage"
     return self.root / archive["pointers"][key]["run"]
@@ -3400,21 +3386,6 @@ def checked_stage_direction(self, plan, version):
 def copy_probe_source(reader, books):
     reader.probe_source = books.probe_source
     reader.probe_inputs = books.probe_inputs
-
-
-def complete_policy(root):
-    """The shared installation lock protects this check even before the operation lock."""
-    cfg = store.read(root / "profile.json")
-    need("contract" not in cfg and not any(root.glob("a2-initial-*"))
-         and not any(root.glob("a2-capabilities-*")), "COMPLETE_INSTALLATION_REQUIRED")
-    return cfg
-
-
-def prepare_entry_environment():
-    os.umask(0o077)
-    os.chdir("/")
-    os.environ.clear()
-    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
 
 
 def adopt_cli(root, args):

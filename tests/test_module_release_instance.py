@@ -35,6 +35,8 @@ class Engine:
             raise KeyboardInterrupt
 
     def api(self, method, path, body=None, **kw):
+        if path.startswith("/images/"):
+            return {"Id":self.image}
         if path == "/containers/json?all=1":
             return [{"Id": "3"*64}] + ([{"Id": self.doc["Id"]}] if self.doc else [])
         if path.startswith("/networks/"):
@@ -79,6 +81,20 @@ class Instance(unittest.TestCase):
         self.assertEqual(self.rt.events, [])
         self.assertEqual(result["plan"]["image"], self.rt.image)
         return result["planSha256"]
+
+    def test_no_origin(self):
+        self.p.update(sourceCid=None, initialImage=self.rt.image)
+        stamp = self.plan()
+        self.rt.image = "sha256:" + "f"*64
+        self.assertEqual(instance.apply(self.p, stamp, self.rt)["reason"], "POSTGRES_CHANGED")
+        self.assertEqual(self.rt.events, [])
+        self.rt.image = self.p["initialImage"]
+        result = instance.apply(self.p, stamp, self.rt)
+        self.assertEqual(result["status"], "READY", result)
+        self.assertIsNone(result["sourceSystem"])
+        instance.system_id.reset_mock()
+        bootstrap.check_source(result)
+        instance.system_id.assert_not_called()
 
     def test_repeated_abandonment_stops_before_creation(self):
         stamp = self.plan()

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-from tools.module_release.contract import digest, matches, SHA, ENTRY
+from tools.module_release.contract import digest, matches, ordinary_batch, SHA
 from tools.module_release import supervised_gate
 from tools.platform_restart import profile as restart
 from tools.row_model_profiles import load, require
@@ -52,39 +52,9 @@ def install_receipt(batch, state, module):
     return result
 
 
-def semantic_receipt(batch, state, window_run=None):
-    path = state / "completed-forward"
-    if not path.is_file() or any((state / key).exists() for key in ("forward", "forward-stage", "return", "return-stage")):
-        return None
-    tip = load(path)
-    if tip.get("restored"):
-        return None
-    run = run_path(state, tip["run"])
-    archive = load(run / "closed-forward")
-    result = load(run / "result")
-    require(digest(archive) == tip["archive"] and digest(result) == archive["result"]
-            and result["readiness"] == "UP" and result["worker"] == "on"
-            and result["probe"] == "C_PROBE_PASSED" and result["ingress"] == "VERIFIED", "Chiusura R3 discordante")
-    origin = archive["pointers"]["forward"]
-    plan = load(run_path(state, origin["run"]) / "plan")
-    if "semanticGeneration" not in plan:
-        return None
-    require(digest(plan) == origin["plan"] and plan["semanticGeneration"]["destination"]["bootstrapReceiptSha256"]
-            == digest(batch["receipts"]["semantic"]), "Banca R3 discordante")
-    if window_run:
-        parent = run_path(state, window_run)
-        request = load(run / "sign.review")["request"]
-        migration = load(run / "migrate.complete")["migration"]
-        require(origin["run"] == run.name == load(parent / "semantic.run")["run"]
-                and load(run / "approvals") == ["sign"] and request["windowRun"] == window_run
-                and request["phase"] == "sign" and request["digest"] == load(run / "stage")["issue"]["planSha256"]
-                and matches(SHA, migration) and load(run / "migrate.review")["request"] ==
-                dict(request, phase="migrate", digest=migration), "Discendenza Semantic discordante")
-    return run
-
-
 def window(batch, state, *, returning=False, routes=None):
     require(batch["strategy"] == "D-213" and set(batch["modules"]) == set(MODULES), "Distinta D-213 richiesta")
+    require(ordinary_batch(batch), "Distinta R3 obsoleta. Rigenerare per module-install.")
     steps = []
     reverse = []
     def add(step, owner, workflow, approvals, done, inputs=None):
@@ -129,37 +99,27 @@ def window(batch, state, *, returning=False, routes=None):
     add("PostgreSQL separato", "DBA", db, 1, instance, dict(until=os.environ.get("END", "$END")))
     add("Cinque bootstrap", "DBA", db, 0, created)
     add("Rigenerare le schede e installare A2", "gestore", "tools.site_profile.d213 --database-state", 0, ready)
-    sem = semantic_receipt(batch, state, window_run) if ready else None
     for module in ("onboarding", "semantic", "udp", "ingestion", "mcp"):
         if module == "mcp" and "ontopia" in batch:
             add("Leggere il catalogo vivo, rigenerare e reinstallare A2", "gestore",
                 "tools.site_profile.d213 --semantic-service", 0, ready and batch["ontopia"]["phase"] == "ACKED")
-        if module == "semantic":
-            semantic = "semantic-a2-cutover.yml"
-            add("Semantic R3, migrazione e firma", "custode R3", semantic, 1, sem is not None,
-                dict(release="next", direction="forward", queue="empty", window_run=window_run or "$WINDOW_RUN"))
-            if window_run and not sem and (state / window_run / "semantic.run").is_file():
-                steps[-1]["run"] = run_path(state, load(state / window_run / "semantic.run")["run"]).name
-            if sem:
-                back("Ritorno Semantic R3", "custode R3", semantic, dict(release="next", direction="return", queue="empty"))
-        else:
-            row = install_receipt(batch, state, module) if ready else None
-            logical = module
-            if routes:
-                keys = [k for host in routes["hosts"] for k, v in host["instances"].items() if v == module]
-                require(len(keys) == 1, "ID logico del modulo ambiguo")
-                logical = keys[0]
-            votes = 0
-            if row:
-                installed = run_path(state, load(state / ("module-" + module + ".installed"))["run"])
-                votes = len(load(installed / "approvals"))
-            add(module, "gestore modulo", "module-install.yml", votes, row is not None,
-                dict(module=logical, window_run=window_run or "$WINDOW_RUN"))
-            if window_run and not row and (state / window_run / (module + ".run")).is_file():
-                steps[-1]["run"] = run_path(state, load(state / window_run / (module + ".run"))["run"]).name
-            if row:
-                back("Isolare " + module, "gestore modulo", "module-install.yml",
-                     dict(module=logical, return_plan=row["planSha256"]))
+        row = install_receipt(batch, state, module) if ready else None
+        logical = module
+        if routes:
+            keys = [k for host in routes["hosts"] for k, v in host["instances"].items() if v == module]
+            require(len(keys) == 1, "ID logico del modulo ambiguo")
+            logical = keys[0]
+        votes = 0
+        if row:
+            installed = run_path(state, load(state / ("module-" + module + ".installed"))["run"])
+            votes = len(load(installed / "approvals"))
+        add(module, "gestore modulo", "module-install.yml", votes, row is not None,
+            dict(module=logical, window_run=window_run or "$WINDOW_RUN"))
+        if window_run and not row and (state / window_run / (module + ".run")).is_file():
+            steps[-1]["run"] = run_path(state, load(state / window_run / (module + ".run"))["run"]).name
+        if row:
+            back("Isolare " + module, "gestore modulo", "module-install.yml",
+                 dict(module=logical, return_plan=row["planSha256"]))
     head = state / "gateway-head"
     applied = opened = False
     gateway_pending = None
@@ -186,8 +146,7 @@ def window(batch, state, *, returning=False, routes=None):
         back("Tornare ad AVVIO con THS permessi" if opened else "Ripristinare Gateway", "gestore Gateway",
              "gateway-release.yml", dict(action="return", releaseRun=gateway["run"], receipt=gateway["digest"]))
     if returning:
-        require(not any((state / k).exists() for k in ("return", "return-stage", "forward", "forward-stage"))
-                and (not head.exists() or (load(head) or {}).get("status") != "PENDING"), "Transazione aperta")
+        require(not head.exists() or (load(head) or {}).get("status") != "PENDING", "Transazione aperta")
         return dict(next=reverse[0] if reverse else None, openingAuthorized=False,
                     prerequisite="Bloccare ingressi e isolare i writer. Rileggere dopo ogni ritorno.")
     gateway_votes = 0
@@ -215,14 +174,14 @@ def window(batch, state, *, returning=False, routes=None):
         None if gateway_pending else inputs)
     if gateway_pending:
         steps[-1]["run"] = gateway_pending
-    steps.insert(4, steps.pop())  # Private Gateway precedes policy publication and R3.
-    ready_to_open = sem and all(row["done"] for row in steps)
+    steps.insert(4, steps.pop())
+    ready_to_open = all(row["done"] for row in steps)
     if opened:
         maintenance = run_path(state, load(state / "module-mcp.installed")["run"])
         proof = plan["opening"]
-        require(ready_to_open and proof["semantic"] == load(state / "completed-forward")
+        require(ready_to_open and proof["semantic"] == load(state / "module-semantic.installed")
                 and proof["maintenance"] == digest(load(maintenance / "maintenance.proof"))
-                and proof["frame"]["digest"] == batch["modules"]["semantic"]["semanticFrameSha256"]
+                and proof["frame"]["digest"] == batch["ontopia"]["frame"]
                 and type(proof["frame"]["generation"]) is int and proof["frame"]["generation"] >= 0
                 and matches(SHA, proof["profileSha256"]) and matches(SHA, proof["discoverySha256"])
                 and load(run / "approvals") == ["apply"], "Prova interna Semantic discordante")
@@ -239,7 +198,7 @@ def window(batch, state, *, returning=False, routes=None):
         if gateway_pending and gateway_phase == "apply":
             upcoming["resume"] += ". Se la finestra è scaduta, avviare release senza window_run con approvazione propria"
     votes = sum(row["approvals"] for row in steps)
-    absorbed = ("transport", "semantic.apply", "semantic.migrate") + (() if gateway_votes else ("gateway.AVVIO",))
+    absorbed = ("transport",) + (() if gateway_votes else ("gateway.AVVIO",))
     return dict(steps=steps, next=upcoming, a2Approvals=votes, previousApprovals=votes + len(absorbed),
                 transportWorkflow="mcp-release-artifact-transport.yml", transportApprovals=0, githubApprovals=votes,
                 openingAuthorized=False)
@@ -253,31 +212,23 @@ def boot_profile(batch, state, template):
     g = cfg["generation"]
     roles = g["roles"]
     roles["postgres"] = batch["instance"]["container"]
-    require(batch["origin"]["sourceCid"] in g["retained"].values(), "PostgreSQL precedente non recintato")
+    origin = batch["origin"]
+    require(origin.get("sourceCid") in g["retained"].values() if "modules" in origin else not g["retained"],
+            "PostgreSQL precedente non recintato")
     active = g["active"]
     active[roles["postgres"]] = batch["instanceReceipt"]["postgresCid"]
     levels = {item["containerName"]: item for level in cfg["levels"] for item in level["containers"]}
     for module, p in batch["modules"].items():
         name = roles[module] = p["container"]
         member = levels[name]
-        old = batch["origin"]["modules"][module]["container"]
-        identity = dict(executorRoot=state.parent.as_posix())
-        if module == "semantic":
-            run = semantic_receipt(batch, state)
-            require(run and window(batch, state)["steps"][-3]["done"], "Sonda R3 mancante")
-            active[name] = load(run / "stage")["cid"]
-            old = load(run / "plan").get("retainedName", p["retainedName"])
-            identity.update(source="semantic-a2")
-            entry = load(run / "plan")["request"]["Entrypoint"]
-        else:
-            row = install_receipt(batch, state, module)
-            require(row, "Ricevuta modulo mancante")
-            active[name] = row["cid"]
-            identity.update(source="module-install", module=module, journalRoot=p["journal"])
-            entry = supervised_gate.ENTRY if p.get("resilience", {}).get("restart") else ENTRY
-        if p.get("resilience", {}).get("restart"):
-            require(entry == supervised_gate.ENTRY, "Guardiano assente")
-        require(old in g["retained"], "Predecessore non recintato")
+        row = install_receipt(batch, state, module)
+        require(row, "Ricevuta modulo mancante")
+        active[name] = row["cid"]
+        identity = dict(executorRoot=state.parent.as_posix(), source="module-install", module=module, journalRoot=p["journal"])
+        require(p["resilience"]["restart"], "Guardiano assente")
+        entry = supervised_gate.ENTRY
+        if "modules" in origin:
+            require(origin["modules"][module]["container"] in g["retained"], "Predecessore non recintato")
         member["gate"] = dict(identity=identity, entrypoint=entry)
         ready = p["readiness"]
         timing = {k: member["readiness"][k] for k in ("timeoutSeconds", "budgetSeconds")}

@@ -29,7 +29,7 @@ MODULES = {
 }
 STATE = {"udp": ["indice"], "ingestion": ["giornale", "autorita"]}
 SECRETS = ("postgres.key", "fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy", "udp-policy", "ingestion-policy")
-ACCESS_SECRETS = ("fingerprint", "mcp-client", "mcp-fingerprint", "semantic-policy",
+ACCESS_SECRETS = ("fingerprint", "mcp-client", "mcp-fingerprint",
                   "onboarding-private-value", "udp-private-value", "identity", "cursors", "gateway-oidc",
                   "onboarding-owner", "udp-owner", "ingestion-owner", "semantic-proposal", "csv-semantic",
                   "client-onboarding", "client-authorization", "client-ingestion", "client-udp", "client-semantic")
@@ -41,7 +41,8 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inputs(site, folder, inbox=None, *, calculate_frame=False):
+def inputs(site, folder, inbox=None):
+    require({"r3", "semanticR3"}.isdisjoint(site), "Distinta R3 obsoleta. Rigenerare senza R3.")
     errors = []
 
     def need(obj, names, prefix="", owner="gestore del sito"):
@@ -54,19 +55,19 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
     need(site, required)
     need(site.get("postgres"), "container volume network subnet memoryMiB sharedBuffersMiB maxConnections".split(),
          "postgres.", "DBA")
-    need(site.get("origin"), "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
+    origin = site.get("origin", {})
+    require(isinstance(origin, dict), "Origine non valida")
+    empty = origin.keys() == {"image", "networkId"}
+    if not empty:
+        need(origin, "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
-                                              "approved", "returnProof", "semanticR3", "access", "authorization", "recovery"}, "Campi della distinta non ammessi")
-    need(site.get("semanticR3"), "originalCid networks queueRole targetSha256 predecessorMigrations rowRoles".split()
-         + ([] if calculate_frame else ["semanticFrameSha256"]),
-         "semanticR3.", "gestore R3 e DBA")
-    if site.get("semanticR3", {}).get("rowRoles"):
-        need(site["semanticR3"], ["previousRowImage"], "semanticR3.", "gestore R3")
+                                              "approved", "returnProof", "access", "authorization", "recovery"}, "Campi della distinta non ammessi")
     for module in MODULES:
         row = site.get("modules", {}).get(module, {})
         common = "container ip port database role memoryMiB tmpMiB".split()
         need(row, common, module + ".")
         options = {"evidenceSha256", "schemaProofSha256"} if module == "mcp" else {"maxRamPercentage"}
+        require("r3" not in row and "semanticR3" not in row, "Distinta R3 obsoleta. Rigenerare.")
         require(row.keys() <= {"ci", *common} | options, module + " — opzione o configurazione non ammessa")
         if module != "mcp":
             need(row, ["maxRamPercentage"], module + ".")
@@ -76,8 +77,9 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
         names = (contract.MCP_CI_COORDINATES + ("transportSha256",) if module == "mcp"
                  else contract.CI_COORDINATES + ("artifactPrefix",))
         need(ci, names, module + ".ci.", "CI")
-        need(site.get("origin", {}).get("modules", {}).get(module, {}),
-             "database imageId historySha256 configSha256 container ip".split(), "origin." + module + ".", "gestore")
+        if not empty:
+            need(origin.get("modules", {}).get(module, {}),
+                 "database imageId historySha256 configSha256 container ip".split(), "origin." + module + ".", "gestore")
         for key, pin, suffix in (("immagine", ci.get("zipSha256"), ".zip"),
                                  ("SQL", row.get("evidenceSha256"), ".zip"),
                                  ("schema", row.get("schemaProofSha256"), ".json")):
@@ -103,13 +105,13 @@ def inputs(site, folder, inbox=None, *, calculate_frame=False):
     require(set(site["files"]) == set(public) and set(site["postgres"]) == {
         "container", "volume", "network", "subnet", "memoryMiB", "sharedBuffersMiB", "maxConnections"
     }, "Campi dei file o di PostgreSQL non ammessi")
-    require(set(site["origin"]) == {"sourceCid", "sourceSystem", "image", "networkId", "volume", "paths", "modules"}
+    require(empty or set(origin) == {"sourceCid", "sourceSystem", "image", "networkId", "volume", "paths", "modules"}
             and all(set(m) == {"database", "imageId", "historySha256", "configSha256", "container", "ip"}
                     for m in site["origin"]["modules"].values()), "Campi origine non ammessi")
-    require(set(site["modules"]) == set(MODULES) == set(site["origin"]["modules"]), "Moduli discordanti")
+    require(set(site["modules"]) == set(MODULES) and (empty or set(origin["modules"]) == set(MODULES)), "Moduli discordanti")
     require(isinstance(site["secrets"], list) and sorted(site["secrets"]) == sorted(secrets),
             "Attesi solo nomi dei segreti del custode")
-    for item in site["origin"]["modules"].values():
+    for item in origin.get("modules", {}).values():
         require(matches(contract.NAME, item["container"]) and matches(r"[a-z_][a-z0-9_]{0,62}", item["database"])
                 and str(ipaddress.IPv4Address(item["ip"])) == item["ip"], "Identità modulo precedente — gestore")
     for name in public:
@@ -231,7 +233,7 @@ def application(site, module, row, staging, binds, ctx=None):
     # PgJDBC verify-full uses user.home/.postgresql/root.crt. No DB setting in the file.
     home = "onboarding" if module == "onboarding" else "ouf"
     mount("ca.pem", f"/home/{home}/.postgresql/root.crt", ca)
-    if not ctx or module == "ingestion":
+    if not ctx or module in ("ingestion", "semantic"):
         mount("truststore", "/trust/cacerts", site["files"]["truststore"])
     iam = "ouf.iam" if module in ("semantic", "onboarding") else f"ouf.{module}.iam"
     props = {"server.port": row["port"], iam + ".enabled": "true", iam + ".issuer": issuer,
@@ -253,6 +255,9 @@ def application(site, module, row, staging, binds, ctx=None):
     if ctx:
         props.update(csv_config.properties(site, ctx, module))
         env.update(ctx["env"][module])
+        if module == "semantic":
+            for member in ("csv-semantic", "client-semantic", "semantic-proposal"):
+                mount(member, "/private/" + member)
         if module == "onboarding":
             mount("rotte.json", "/csv/rotte.json", sha((staging / "rotte.json").read_bytes()))
         if module in ("onboarding", "udp"):
@@ -316,10 +321,6 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
             if "JDK_JAVA_OPTIONS" in env:
                 command = ["java", "-jar", "/app/" + jar]
-            if module == "semantic":
-                # The inherited gate is fixed by semantic.prepare.
-                command = ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/application.jar"]
-                memory["maxRamPercentage"] = 75
             key = "OUF_" + prefix + "_DB_"
             binding.update(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
                            effectiveDatasource="profile-env")
@@ -327,6 +328,15 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
                 binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
             rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"),
                              facts.get("migrations"), inspect_jar)
+            if inspect_jar:
+                for bind in binds:
+                    if bind["target"] == SPRING:
+                        bind["sha256"] = sha((staging / (module + ".properties")).read_bytes())
+                for file in ("catalogo.json", "rilascio.json"):
+                    binds.append(dict(source=root+"/"+file, target="/catalogo/"+file, mode="ro",
+                                      sha256=sha((staging/file).read_bytes())))
+                snapshot = ctx["mirror"]["snapshot"]
+                binds.append(dict(source=snapshot, target=snapshot, mode="dirRo"))
             binding["expectedTail"] = [dict(version=r["version"], checksum=r["checksum"]) for r in rows]
             migration = dict(mode="spring-flyway", rollbackCompatible=False, flyway=binding)
             db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
@@ -340,7 +350,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             db_env = dict(MCP_DATABASE_URL=f"postgresql://{db['role']}@{host}/{db['database']}?sslmode=verify-full")
     proposal = peer and bootstrap.proposal(db, peer)
     gen = dict(mode="new", database=db["database"], role=db["role"], observer=site["observer"],
-               bootstrapSha256=peer and digest(proposal), environment=db_env, previousWritablePaths=site["origin"]["paths"])
+               bootstrapSha256=peer and digest(proposal), environment=db_env, previousWritablePaths=site["origin"].get("paths", []))
     install = dict(user=user, failedName=row["container"] + "-failed", readonlyRootfs=True,
                    bindRoots=[root], binds=binds, env=[dict(name=k, value=v) for k, v in env.items()],
                    tmpfs=[dict(target="/tmp", options=f"rw,nosuid,nodev,noexec,size={row['tmpMiB']}m,mode=1777")])
@@ -352,95 +362,12 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
              networks={plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])},
              readiness=ready, migration=migration, resilience=dict(restart=True, memory=memory))
     if module == "semantic":
-        r3, old = site["semanticR3"], site["origin"]["modules"][module]
-        require(r3.keys() <= set("originalCid networks queueRole semanticFrameSha256 targetSha256 predecessorMigrations rowRoles previousRowImage book".split())
-                and type(r3["rowRoles"]) is bool and r3["rowRoles"] == ("previousRowImage" in r3)
-                and all(net.keys() == {"ipv4", "aliases"} for net in r3["networks"].values())
-                and matches(SHA, r3["originalCid"]) and matches(SHA, r3["targetSha256"])
-                and matches(r"[a-z_][a-z0-9_]{0,62}", r3["queueRole"])
-                and r3["queueRole"] not in ("postgres", db["role"])
-                and not r3["queueRole"].startswith("pg_"), "Identità Semantic R3 — gestore e DBA")
         require(ci["repository"].endswith("/ouf-semantic-registry")
-                and ci["artifactPrefix"] == "semantic-registry-governed-image", "Publisher Semantic R3 — CI")
-        del p["install"], p["fingerprintKeyFile"], gen["previousWritablePaths"]
-        binding.update(postgresCid=site["origin"]["sourceCid"], database=old["database"])
-        p.update(schema="ouf.module-release.v1", networks=r3["networks"], oldImage=old["imageId"],
-                 retainedName=old["container"] + "-retained", failedName=install["failedName"],
-                 ci={k: ci[k] for k in contract.CI_COORDINATES}, semanticFrameSha256=r3["semanticFrameSha256"],
-                 semanticMigrationsSha256=digest(sorted(facts["migrations"], key=lambda m: m["name"])))
-        if "previousRowImage" in r3:
-            prior = r3["previousRowImage"]
-            require(prior.keys() == {"ci", "inbox", "migrationsField", "predecessorMigrations"}
-                    and prior["ci"].keys() == set(contract.CI_COORDINATES)
-                    and prior["migrationsField"] == "flywayMigrations"
-                    and isinstance(prior["predecessorMigrations"], list), "previousRowImage — gestore R3")
-            frame_spec.path(prior["inbox"])
-            contract.validate_ci(prior["ci"])
-            p["previousRowImage"] = prior
-        facts["r3"] = admit_semantic(p, r3, old, rows, facts["migrations"], site.get("bootstrapReceipts", {}).get(module))
-        projected = generation.project_environment(p, "offline")
-        request = dict(Cmd=command, Entrypoint=[], Env=[k + "=" + v for k, v in projected.items()])
-        frame.merge_image(request, defaults)
-        generation.check_application_config(p, request, projected)
-        flyway.datasource(generation.target_binding(p, dict(database=db["database"], postgresCid=None)),
-                          request, predecessor=False)
-    else:
-        admit(p, defaults, plan["networkId"])
-        facts.pop("migrations", None)
+                and ci["artifactPrefix"] == "semantic-registry-governed-image", "Publisher Semantic — CI")
+        require(all(r["version"] == str(i) for i, r in enumerate(rows, 1)), "Inventario Semantic discordante")
+    admit(p, defaults, plan["networkId"])
+    facts.pop("migrations", None)
     return p, rows, facts
-
-
-def admit_semantic(p, r3, old, rows, manifest, receipt):
-    # A2 is also installed as flat Python modules. Use its own admission functions.
-    tools = Path(__file__).resolve().parents[1]
-    sys.path[:0] = [str(tools / "privileged_executor"), str(tools)]
-    try:
-        import mandate
-        import semantic_database as database
-        import semantic_t2_install_books as books
-        import successor_image
-        from module_release.contract import Held
-        queue = dict(container=p["migration"]["flyway"]["postgresCid"], database=old["database"],
-                     socket="/var/run/postgresql", role=r3["queueRole"], subjectTenants={})
-        spec = dict(ci=p["ci"], inbox=p["inbox"], migrationsField="flywayMigrations",
-                    predecessorMigrations=r3["predecessorMigrations"])
-        cfg = dict(socket=p["dockerSocket"], queue=queue, originalProfile=dict(containerName=old["container"]),
-                   nextSuccessorImage=spec, modules=dict(semantic=p))
-        site = dict(schema=books.GENERATION_SITE, image=p["ci"]["imageId"], originalCid=r3["originalCid"],
-                    generation=dict(profileSha256=books.digest(p), receiptSha256=receipt and books.digest(receipt),
-                                    targetSha256=r3["targetSha256"]))
-        # Only public bindings. Do not open the authority profile, chain or site files.
-        if "book" in r3:
-            book = r3["book"]
-            pins = {"baseInputs", "baseAuthorization", "authorityProfile", "docker", "systemctl"}
-            require(book.keys() == pins | {"wrapper", "custody"}, "Book R3 incompleto — gestore")
-            for key in pins:
-                ref = book[key]
-                require(ref.keys() == ({"path", "sha256", "socket"} if key == "docker" else {"path", "sha256"})
-                        and matches(SHA, ref["sha256"]), "Riferimento book R3 — gestore")
-                frame_spec.path(ref["path"])
-            for key in ("wrapper", "custody"):
-                frame_spec.path(book[key])
-            require(book["docker"]["socket"] == "unix://" + cfg["socket"], "Socket R3 discordante")
-            site.update(book)
-        try:
-            if p["generation"]["bootstrapSha256"] is None:
-                cfg["modules"]["semantic"] = dict(p, generation=dict(p["generation"], bootstrapSha256="0"*64))
-            database.generation_profile(cfg)
-            database.full_inventory(rows)
-            require(successor_image.inventory(spec["predecessorMigrations"]) <= successor_image.inventory(manifest),
-                    "Inventario predecessore R3 discordante")
-            if receipt:
-                books.generation_site(site, p, mandate.need)
-        except (Held, mandate.Held) as exc:
-            raise ValueError(f"Semantic R3 — contratto rifiutato ({exc})") from None
-        db = dict(postgresCid=queue["container"], socket=queue["socket"], database=old["database"],
-                  user=queue["role"], schema="ouf_sem")
-        require(contract.valid_semantic_database(db), "Semantic — banca di origine non valida")
-        return dict(queue=queue, semanticDatabase=db, nextSuccessorImage=spec, site=site,
-                    retainedName=p["retainedName"], failedName=p["failedName"], readinessPort=p["readiness"]["port"])
-    finally:
-        del sys.path[:2]
 
 
 def admit(p, defaults, network_id):
@@ -477,9 +404,8 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
         from . import ontopia
-        require("semanticFrameSha256" not in site.get("semanticR3", {}), "Omettere i digest derivati")
         site = ontopia.initial(site, ontopia_policy)
-    inputs(site, folder, inbox, calculate_frame=bool(ontopia_policy))
+    inputs(site, folder, inbox)
     if original_access and "certificateSettings" in site["access"]:
         a = site["access"]
         option = a.pop("certificateSettings")
@@ -505,19 +431,21 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     for path in (root, site["dockerSocket"], site["nsenter"]):
         frame_spec.path(path)
     require(matches(SHA, old["networkId"]) and matches(contract.IMAGE, old["image"])
-            and matches(r"[1-9][0-9]*", old["sourceSystem"]), "Identità origine — gestore")
+            and ("sourceSystem" not in old or matches(r"[1-9][0-9]*", old["sourceSystem"])), "Identità origine — gestore")
     require(matches(r"[a-z_][a-z0-9_]{0,62}", site["observer"]) and site["observer"] != "postgres"
             and not site["observer"].startswith("pg_"), "Osservatore dedicato richiesto — DBA")
-    require(matches(contract.NAME, old["volume"]), "Nome volume precedente — gestore")
-    require(isinstance(old["paths"], list) and all(isinstance(v, str) for v in old["paths"]),
+    require("volume" not in old or matches(contract.NAME, old["volume"]), "Nome volume precedente — gestore")
+    require(isinstance(old.get("paths", []), list) and all(isinstance(v, str) for v in old.get("paths", [])),
             "Percorsi della versione precedente richiesti — gestore")
     pg = dict(site["postgres"], journal=root + "/journal", dockerSocket=site["dockerSocket"],
-              sourceCid=old["sourceCid"], certFile=root + "/postgres.crt", keyFile=root + "/postgres.key")
+              sourceCid=old.get("sourceCid"), certFile=root + "/postgres.crt", keyFile=root + "/postgres.key")
+    if pg["sourceCid"] is None:
+        pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
-    plan = instance.instance_plan(pg, old["image"], old["networkId"], old["sourceSystem"], None)
+    plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)
     observed = site.get("instanceReceipt")
     receipts = site.get("bootstrapReceipts", {})
     if any(v.get("status") == "RETRY" for v in [observed or {}, *receipts.values()]):
@@ -538,7 +466,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
 
     def inspect_semantic(content):
         delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service, baseline=baseline))
-        site["semanticR3"]["semanticFrameSha256"] = delivery["frame"]
+        ctx["mirror"] = delivery
         site["access"]["catalogHash"] = delivery["catalogHash"]
 
     for module in MODULES:
@@ -549,8 +477,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         require(all(type(row[k]) is int and row[k] > 0 for k in ("memoryMiB", "port", "tmpMiB"))
                 and row["tmpMiB"] <= row["memoryMiB"] and type(site["attempts"]) is int,
                 module + " — porte o limiti non validi")
-        source = old["modules"][module]["database"] if module == "semantic" else None
-        db = dict(module=module, database=row["database"], role=row["role"], source=source,
+        db = dict(module=module, database=row["database"], role=row["role"], source=None,
                   journal=pg["journal"], instanceSha256=digest(plan), ip=row["ip"])
         require(not db["role"].startswith("pg_"), module + " — ruolo riservato")
         bootstrap.validate_profile(db, PurePosixPath)
@@ -607,14 +534,26 @@ def database_result(state, draft):
     return found[0]
 
 
+def require_current(batch):
+    require(contract.ordinary_batch(batch),
+            "Distinta R3 obsoleta. Rigenerare la distinta per module-install.")
+
+
 def executor_profile(base, batch, staging, destination):
+    require_current(batch)
+    require(not (base.keys() & {"semanticT2Base", "runbooks", "probe", "roleCids", "roleTables", "queue",
+                                "leaseJournal", "semanticDatabase", "originalProfile", "nextSuccessorImage"}),
+            "Profilo A2 R3 obsoleto. Preparare una base senza R3.")
     cfg = copy.deepcopy(base)
+    cfg.setdefault("modules", {})
+    key = batch["modules"]["semantic"]["fingerprintKeyFile"]
+    require(cfg.setdefault("fingerprintKeyFile", key) == key, "Riferimento fingerprint A2 discordante")
     require(cfg["socket"] == batch["instance"]["dockerSocket"], "Socket A2 discordante")
     if batch["status"] == "DRAFT":
+        require(not cfg["modules"] and "d213Gateway" not in cfg, "La base iniziale A2 richiede modules vuoto")
         cfg["d213"] = dict(path=str(destination / "d213.json"), sha256=sha((staging / "d213.json").read_bytes()))
     else:
-        require(batch["status"] == "CREATED" and (staging / "semantic-site-v6.json").is_file(),
-                "Servono cinque ricevute e il book R3")
+        require(batch["status"] == "CREATED", "Servono cinque ricevute")
         cfg.pop("d213", None)
         # A2 accepts a single key reference at the top level. Keep standalone
         # module files intact and never replace the custodian's existing binding.
@@ -638,11 +577,10 @@ def executor_profile(base, batch, staging, destination):
                 manifest, initial = base_catalogue(delivery["tenant"], policy["manifestSha256"])
                 template = copy.deepcopy(modules["mcp"])
                 entry, = [e for e in template["install"]["env"] if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"]
-                require(entry["value"] == delivery["catalogHash"] and
-                        delivery["frame"] == cfg["modules"]["semantic"]["semanticFrameSha256"],
+                require(entry["value"] == delivery["catalogHash"] and matches(SHA, delivery["frame"]),
                         "Catalogo o frame discordante")
                 entry["value"] = initial["catalogHash"]
-                cfg["d213Gateway"]["catalogue"] = dict(template=digest(template), tenant=delivery["tenant"],
+                cfg["d213Gateway"]["catalogue"] = dict(template=digest(template), frame=delivery["frame"], tenant=delivery["tenant"],
                     mirror=policy["manifestSha256"], search=policy["search"], commit=policy["commit"], base=initial["catalogHash"],
                     destination=delivery["destinationSha256"], policy=digest(policy))
                 if delivery["phase"] == "ACKED":
@@ -655,18 +593,6 @@ def executor_profile(base, batch, staging, destination):
                 else:
                     require(delivery["phase"] == "BASE" and initial["catalogHash"] == delivery["catalogHash"],
                             "Fase catalogo inattesa")
-        r3 = batch["inventories"]["semantic"]["artifact"]["r3"]
-        for key in ("nextSuccessorImage", "semanticDatabase", "retainedName", "failedName", "readinessPort"):
-            cfg[key] = r3[key]
-        cfg["queue"].pop("proof", None)
-        cfg["queue"].pop("proofWaitSeconds", None)
-        require(cfg["queue"]["subjectTenants"], "Manca il perimetro della coda R3")
-        cfg["queue"].update({k: v for k, v in r3["queue"].items() if k != "subjectTenants"})
-        releases = cfg["semanticT2Base"]["releases"]
-        latest = releases[max(releases, key=int)]
-        require("generationReplacement" in latest, "Coppia R3 non preparata")
-        latest["site"] = dict(path=str(destination / "semantic-site-v6.json"),
-                              sha256=sha((staging / "semantic-site-v6.json").read_bytes()))
     return cfg
 
 
@@ -710,10 +636,6 @@ def main(argv=None, *, baseline_frame=None):
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
             _write(staging / "instance.json", batch["instance"])
-            r3 = batch["inventories"]["semantic"]["artifact"]["r3"]
-            _write(staging / "semantic-r3.json", r3)
-            if "book" in site["semanticR3"] and "semantic" in batch["receipts"]:
-                _write(staging / "semantic-site-v6.json", r3["site"])
             for module in MODULES:
                 if module != "mcp" or not args.ontopia or args.semantic_service:
                     _write(staging / (module + ".json"), batch["modules"][module])
@@ -747,14 +669,6 @@ def main(argv=None, *, baseline_frame=None):
         pending = sorted(batch["modules"].keys() - batch["receipts"].keys())
         if pending:
             print("Attesa ricevute A2 per", ", ".join(pending))
-        if "book" not in site["semanticR3"]:
-            print("Manca semanticR3.book — gestore R3 (baseInputs, baseAuthorization, authorityProfile,"
-                  " wrapper, custody, docker, systemctl). Sito v6 parziale.")
-        print("R3 — mancano verifica della testa autenticata, coppia libera e riscontro del profilo precedente"
-              " (gestore R3), firme (custode).")
-        print("Semantic eredita i montaggi dal predecessore. Gestore R3 — verificare configurazione, fiducia TLS,"
-              " subjectTenants e prova worker prima della consegna.")
-        print("Il custode ha dichiarato i nomi dei segreti", ", ".join(sorted(site["secrets"])))
         if "returnProof" in site:
             print("Confronto delle ricevute e del ritorno superato.")
         return 0

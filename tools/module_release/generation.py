@@ -1,5 +1,7 @@
 """New database on a dedicated PostgreSQL instance. Caller owns the installation lock."""
 import json
+import os
+import tempfile
 from pathlib import Path
 import subprocess
 from urllib.parse import unquote, urlsplit
@@ -115,6 +117,9 @@ def approved_target(p, source):
     peer = instance.approved(dict(instanceSha256=body["instanceSha256"], journal=p["journal"]))
     require(peer["dockerSocket"] == p["dockerSocket"] and peer["postgresCid"] == body["postgresCid"]
             and all(peer[k] == body[k] for k in ("system", "sourceSystem", "networkId")), "INSTANCE_RECEIPT_MISMATCH")
+    if g.get("previousWritablePaths") == []:
+        require(peer["sourceCid"] is None and peer["sourceSystem"] is None
+                and peer["initialImage"] == peer["image"], "WRITABLE_INVENTORY_REQUIRED")
     if source:
         require(source["system"] != peer["system"], "SAME_POSTGRES_INSTANCE")
         require(source["postgresCid"] == peer["sourceCid"] and source["system"] == peer["sourceSystem"],
@@ -268,6 +273,53 @@ def verify_empty(p, rt, old, plan, candidate, *, probe=False):
     pair = plan["generation"]
     target = destination(p, rt, old, candidate, pair["origin"], empty=True, probe=probe)
     require(target == pair["destination"], "DESTINATION_CHANGED")
+
+
+def backup_empty(p, root, plan):
+    """Preserve the exact freshly bootstrapped database, including extensions, before any DDL."""
+    target = plan["generation"]["destination"]
+    path = root / "before-migration.dump"
+    receipt = "before-migration.json"
+    if not (root / receipt).exists():
+        require(not (root / "install-migration.json").exists(), "MIGRATION_BACKUP_REQUIRED")
+        command = ["/usr/bin/docker", "--host", "unix://" + p["dockerSocket"], "exec", "-i", "-u",
+                   "postgres", target["postgresCid"]]
+        with tempfile.NamedTemporaryFile(dir=root, delete=False, buffering=0) as out:
+            tmp = Path(out.name)
+            try:
+                op.before_effect()
+                result = subprocess.run(command + ["pg_dump", "-w", "-Fc", "-h", "/var/run/postgresql",
+                                        "--role=" + target["role"], "-d", target["database"]],
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, timeout=120)
+                out.flush()
+                os.fsync(out.fileno())
+                out.seek(0)
+                require(not result.returncode and out.read(5) == b"PGDMP", "MIGRATION_BACKUP_FAILED")
+                out.seek(0)
+                check = subprocess.run(command + ["pg_restore", "--file=/dev/null"], stdin=out,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                require(not check.returncode, "MIGRATION_BACKUP_INVALID")
+                out.seek(0)
+                pin = contract.checksum(out)
+                out.close()
+                op.before_effect()
+                os.replace(tmp, path)
+                op.sync_dir(root)
+                op.record(root, receipt, dict(planSha256=digest(plan), destination=target, sha256=pin))
+            finally:
+                out.close()
+                tmp.unlink(missing_ok=True)
+    verify_backup(root, plan)
+
+
+def verify_backup(root, plan):
+    target = plan["generation"]["destination"]
+    receipt = "before-migration.json"
+    path = root / "before-migration.dump"
+    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1, "MIGRATION_BACKUP_REQUIRED")
+    with path.open("rb") as stream:
+        require(op.read(root, receipt) == dict(planSha256=digest(plan), destination=target,
+                                               sha256=contract.checksum(stream)), "MIGRATION_BACKUP_DRIFT")
 
 
 def review(p, rt, old, candidate, plan):

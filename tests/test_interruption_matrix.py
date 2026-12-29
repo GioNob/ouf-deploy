@@ -588,7 +588,11 @@ def d213_scenario(trace):
         peer = dict(plan, status="READY", planSha256=stamp, postgresCid="2"*64, system="82")
         databases = {m: dict(pg, module=m, instanceSha256=stamp, role="app_"+m, database="db_"+m,
                              source=None, ip="192.0.2."+str(i)) for i, m in enumerate(d213.MODULES, 1)}
+        modules = {m:dict(container=m, inbox="/fixture", install={}, ci={}) for m in d213.MODULES}
+        transport = dict(inbox="/fixture", modules={m:dict(destination=m, ci={}) for m in modules})
         batch = dict(strategy="D-213", status="DRAFT", instanceReceipt=None, receipts={}, instance=pg,
+                     origin=dict(modules={}), modules=modules, transport=transport,
+                     inventories={m:dict(artifact={}) for m in modules},
                      instancePlan=plan, databases=databases)
         source = root / "batch"
         source.write_bytes(mandate.canonical(batch))

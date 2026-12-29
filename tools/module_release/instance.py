@@ -84,10 +84,12 @@ ROLLBACK;"""
 
 
 def validate_profile(p, path=Path):
-    require(set(p) == {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
+    fresh = p.get("sourceCid") is None
+    require(set(p) == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
                        "memoryMiB", "sharedBuffersMiB", "maxConnections", "certFile", "keyFile"}
             and all(matches(r"[a-z][a-z0-9_.-]{1,62}", p[k]) for k in ("container", "volume", "network"))
-            and matches(SHA, p["sourceCid"]) and str(IPv4Network(p["subnet"])) == p["subnet"]
+            and (matches("sha256:" + SHA, p["initialImage"]) if fresh else matches(SHA, p["sourceCid"]))
+            and str(IPv4Network(p["subnet"])) == p["subnet"]
             and all(type(p[k]) is int for k in ("memoryMiB", "sharedBuffersMiB", "maxConnections"))
             and 16 <= p["sharedBuffersMiB"] <= p["memoryMiB"] // 2 and 5 <= p["maxConnections"] <= 10000
             and all(path(p[k]).is_absolute() and ".." not in path(p[k]).parts
@@ -99,14 +101,20 @@ def proposal(p, rt):
     validate_profile(p)
     require(Path(p["journal"]).is_dir()
             and all(Path(p[k]).is_file() for k in ("certFile", "keyFile")), "INVALID_INSTANCE_PROFILE")
-    src = rt.inspect(p["sourceCid"])
+    if p["sourceCid"] is None:
+        image = p["initialImage"]
+        require(rt.api("GET", "/images/" + image + "/json")["Id"] == image, "POSTGRES_CHANGED")
+        system = None
+    else:
+        src = rt.inspect(p["sourceCid"])
+        require(src["Id"] == p["sourceCid"] and src["State"]["Running"]
+                and matches("sha256:" + SHA, src["Image"]), "POSTGRES_CHANGED")
+        image, system = src["Image"], system_id(p, src["Id"])
     net = rt.api("GET", "/networks/" + p["network"])
-    require(src["Id"] == p["sourceCid"] and src["State"]["Running"]
-            and matches("sha256:" + SHA, src["Image"]), "POSTGRES_CHANGED")
     require(net["Name"] == p["network"] and net["Driver"] == "bridge" and matches(SHA, net["Id"])
             and [c["Subnet"] for c in net["IPAM"]["Config"] if ":" not in c["Subnet"]] == [p["subnet"]],
             "NETWORK_CHANGED")
-    return instance_plan(p, src["Image"], net["Id"], system_id(p, src["Id"]), journal_history)
+    return instance_plan(p, image, net["Id"], system, journal_history)
 
 
 def instance_plan(p, image, network_id, source_system, history):

@@ -178,6 +178,7 @@ def site_transport(site, inbox):
 
 def _site_transport(site, inbox):
     from tools.site_profile.d213 import MODULES
+    require("semanticR3" not in site, "OBSOLETE_R3_BATCH_REGENERATE")
     require(set(site["modules"]) == set(MODULES), "TRANSPORT_MODULES")
     receipts = {}
     for module in MODULES:

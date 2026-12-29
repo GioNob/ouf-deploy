@@ -126,3 +126,32 @@ class Journal:
             raise
         save(receipt, {"planSha256": stamp, "result": result})
         return result
+
+
+def install_cert_renewal(req, review, root, trusted_book):
+    import subprocess
+
+    commit = req["commit"]
+    book = trusted_book(root / "books" / "seaweedfs-cert-renewal" / commit
+                        / "seaweedfs-cert-renewal-install.sh", private=True)
+    result = subprocess.run(["/usr/bin/bash", str(book), commit], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=480)
+    status = "SEAWEEDFS_CERT_RENEWAL_INSTALLED"
+    need(result.returncode == 0 and result.stdout.splitlines()[-1:] == [f"{status} {commit}".encode()],
+         "CERT_RENEWAL_INSTALL_UNPROVEN")
+    return dict(status=status, commit=commit, digest=req["digest"], review=review)
+
+
+def complete_policy(root):
+    """The shared installation lock protects this check even before the operation lock."""
+    cfg = read(root / "profile.json")
+    need("contract" not in cfg and not any(root.glob("a2-initial-*"))
+         and not any(root.glob("a2-capabilities-*")), "COMPLETE_INSTALLATION_REQUIRED")
+    return cfg
+
+
+def prepare_entry_environment():
+    os.umask(0o077)
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")

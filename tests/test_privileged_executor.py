@@ -1765,11 +1765,8 @@ class Protocol(unittest.TestCase):
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
         self.assertEqual(" ".join(jobs["migrate"]["if"].split()),
             "${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.migration == 'true' && "
-            "((needs.review_migrate.result == 'success' && inputs.window_run == '') || "
-            "(inputs.window_run != '' && needs.review_migrate.result == 'skipped')) && " + full_cutover + " }}")
-        for phase in ("apply", "migrate"):
-            self.assertIn("inputs.window_run == ''", jobs["review_" + phase]["if"])
-        self.assertNotIn("window_run", jobs["review_sign"]["if"] + jobs["sign"]["if"])
+            "needs.review_migrate.result == 'success' && " + full_cutover + " }}")
+        self.assertNotIn("window_run", str(wf))
         self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate", "review_sign"])
         self.assertIn(full_cutover, jobs["sign"]["if"])
         for phase in mandate.PHASES:
@@ -1941,7 +1938,8 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(first.record("load-image.claim"), admitted)
                 admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
                 self.assertEqual(first.record("load-image.receipt"), admission_receipt)
-                self.assertEqual(image.engine.call_count, 3)
+                self.assertEqual([c.args[0] for c in image.engine.call_args_list],
+                                 ["GET", "GET", "POST", "GET"])
 
                 if outcome == "unattempted":
                     with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \

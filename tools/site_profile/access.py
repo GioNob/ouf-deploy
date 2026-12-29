@@ -1,7 +1,7 @@
 """D-213 offline access projection. Inputs are public contracts and references only."""
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import copy
 import hashlib
 import json
@@ -162,7 +162,7 @@ def transport(site, bundle):
 
 def gateway(site, folder, staging, urls, data):
     a = site["access"]
-    before = verified(folder, a["previousGateway"], {})
+    before = verified(folder, a["previousGateway"], {}) if "modules" in site["origin"] else dict(resources=[])
     materialized = verified(folder, a["gateway"], gateway_values(site, urls, data))
     _write(staging / "gateway-materialized.json", materialized)
     after = transport(site, materialized)
@@ -353,9 +353,11 @@ def prepare(site, folder, staging, uids):
     a = site["access"]
     cert = a.get("certificateSettings")
     fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
-           "statePort installationId timeoutSeconds catalogHash openData control gateway previousGateway "
+           "statePort installationId timeoutSeconds catalogHash openData control gateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
-           "operatorRole owner renewSeconds certificates codeRoot" + (" certificateSettings" if cert else ""))
+           "operatorRole owner renewSeconds certificates codeRoot"
+           + (" previousGateway" if "modules" in site["origin"] else "")
+           + (" certificateSettings" if cert else ""))
     urls = origins(site)
     for name in ("private", "exchange", "m8"):
         mandate.origin(urls[name], name)
@@ -460,7 +462,7 @@ def check(site, ctx, profiles, staging):
                 and row["tokenFile"] == "/tokens/" + caller + "/" + file, "Control credential drift")
     for role, producer in ctx["producers"].items():
         require(load(staging / ("tokens-" + role + ".json")) == producer, "Token producer drift")
-    for role in ("onboarding", "udp", "ingestion", "mcp"):
+    for role in profiles:
         section = profiles[role]["install"]
         require(all(m in section["binds"] for m in ctx["mounts"][role]), "Storage drift")
         env = {r["name"]: r["value"] for r in section["env"]}
@@ -479,9 +481,13 @@ def check(site, ctx, profiles, staging):
                         for m in section["binds"]), "Properties digest")
             actual = raw.splitlines()
             required = csv_config.properties(site, ctx, role)
+            if role == "semantic" and "mirror" in ctx:
+                from . import ontopia
+                mirror = ctx["mirror"]
+                required.update(ontopia.properties(site, ctx, PurePosixPath(mirror["snapshot"]), mirror["policy"]))
             require(len({line.partition(b"=")[0] for line in actual}) == len(actual)
                     and set(d213.properties_bytes(required).splitlines()) <= set(actual), "CSV properties drift")
-            identity = "ouf.iam." if role == "onboarding" else "ouf." + role + ".iam."
+            identity = "ouf.iam." if role in ("onboarding", "semantic") else "ouf." + role + ".iam."
             baseline = {identity+"issuer": origins(site)["issuer"], identity+"audience": site["audience"],
                         identity+"enabled": "true", "server.port": site["modules"][role]["port"]}
             if role == "onboarding":

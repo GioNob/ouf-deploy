@@ -30,6 +30,9 @@ class Approval(unittest.TestCase):
         command = next(step["run"] for step in steps if step.get("id") in ("intent", "call"))
         env = dict(GITHUB_RUN_ID="70", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="b" * 40,
                    DIGEST=STAMP, PHASE=phase, REVIEW_TOKEN=SECRET, RETENTION_PLAN="") | env
+        if workflow == "gateway-release" and phase == "intent":
+            env.pop("PHASE")
+            env.pop("DIGEST")
         with tempfile.TemporaryDirectory() as tmp, chdir(ROOT):
             summary, output = Path(tmp, "summary"), Path(tmp, "output")
             env.update(GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
@@ -82,6 +85,15 @@ class Approval(unittest.TestCase):
                 self.assertTrue(summary.getvalue().startswith("**Cosa approvi con il job apply**"))
                 self.assertIn("ULTIMA", summary.getvalue())
 
+    def test_batch_review_covers_only_the_chosen_site(self):
+        for existing in (True, False):
+            plan = dict(status="PLANNED", digest=STAMP, batchSha256="b"*64, transportSha256="c"*64,
+                        until="2099-01-01T00:00:00Z", detachPredecessor=existing, gatewaySha256="d"*64)
+            run = self.client("d213-databases", "plan", plan, WINDOW_END=plan["until"])
+            self.review(run, "apply", "Semantic", "Salvare ogni banca", "ricerca locale", "approvazione separata")
+            self.assertEqual("distaccare la guardia" in run[1], existing)
+            self.assertNotIn("Firma R3", run[1])
+
     def test_gateway_release_and_return(self):
         wf = "gateway-release"
         inputs = dict(action="release", sourceRun="11", sourcePr="7", artifact="12", sourceCommit="c"*40)
@@ -93,8 +105,12 @@ class Approval(unittest.TestCase):
         self.review(self.client(wf, "plan", result, DISPATCH_INPUTS=json.dumps(inputs), DIGEST=""), "apply",
                     "routes/a: nuova", "routes/b: modificata (upstream.nodes)", "routes/c: invariata")
         back = dict(action="return", releaseRun="65", receipt=STAMP)
-        self.review(self.client(wf, "intent", DISPATCH_INPUTS=json.dumps(back)), "return",
-                    "Ripristino dello snapshot del rilascio 65")
+        notices, _, intent = self.client(wf, "intent", DISPATCH_INPUTS=json.dumps(back))
+        self.assertEqual((notices, intent["phase"]), ([], "plan"))
+        snapshot = dict(status="PLANNED", digest=STAMP,
+                        returnChanges=[dict(kind="routes", id="a", action="delete")])
+        self.review(self.client(wf, "plan", snapshot, DISPATCH_INPUTS=json.dumps(back), DIGEST=intent["digest"]),
+                    "return", "Rilascio 65", "Ritorno allo snapshot originale", "routes/a da rimuovere")
         self.assertEqual(self.client(wf, "return", dict(digest=STAMP, status="RETURNED"),
                                      DISPATCH_INPUTS=json.dumps(back))[0], [])
 

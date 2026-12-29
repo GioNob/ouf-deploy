@@ -705,17 +705,16 @@ class Phases(unittest.TestCase):
         store.save(self.root / "gateway-head", head)
         stage = self.root / "81"
         stage.mkdir()
-        result = dict(worker="on", readiness="UP", probe="C_PROBE_PASSED", ingress="VERIFIED")
-        self.cfg.update(modules={"semantic": {"generation": {}, "semanticFrameSha256": "a"*64}}, queue={}, socket="fixture")
+        result = dict(status="READY", readyHttp=200, cid="b"*64)
+        self.cfg.update(modules={"semantic": {"generation": {}, "install": {}}}, socket="fixture")
         mcp = dict(install=dict(env=[dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value="base")]))
-        self.cfg["d213Gateway"]["catalogue"] = dict(template=digest(mcp), base="base", mirror="b"*64, tenant="city",
+        self.cfg["d213Gateway"]["catalogue"] = dict(frame="a"*64, template=digest(mcp), base="base", mirror="b"*64, tenant="city",
             search=dict(kind="CLASS", intent="Indirizzo", iri="https://w3id.org/italia/onto/CLV/Address"))
-        plan = dict(profileSha256=digest(self.cfg), sequence=5, semanticGeneration=dict(targetFrame="a"*64, destination=dict(databaseOid="42")))
-        archive = dict(result=digest(result), head=5, pointers=dict(forward=dict(run="81", plan=digest(plan))))
-        store.save(self.root / "completed-forward", dict(run="81", archive=digest(archive)))
-        store.save(stage / "closed-forward", archive)
-        store.save(stage / "result", result)
-        store.save(stage / "plan", plan)
+        plan = dict(generation=dict(destination=dict(databaseOid="42", database="fresh",
+                    role="semantic", postgresCid="a"*64)))
+        tip = dict(run="81", phase="apply", planSha256=digest(plan))
+        store.save(self.root / "module-semantic.installed", tip)
+        self.enterContext(patch.object(operation, "installed_semantic", return_value=plan))
         with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
             operation.opening_proof(self.root, self.cfg, head)
         from test_privileged_executor import queue
@@ -723,7 +722,7 @@ class Phases(unittest.TestCase):
         self.cfg["modules"]["mcp"] = mcp
         self.enterContext(patch("module_operation.installed_worker", return_value="b"*64))
         reader = queue.Queue({}, "fixture")
-        self.enterContext(patch("semantic_database.generation_queue", return_value=reader))
+        self.enterContext(patch("queue_inventory.Queue", return_value=reader))
         live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED"]
         frame = dict(oid="42", generation=0, digest="a"*64)
         rows = []
@@ -751,7 +750,7 @@ class Phases(unittest.TestCase):
             with self.assertRaisesRegex(mandate.Held, "SELFCHECK_" + cause):
                 observe()
             rows[0][index] = saved
-        for obj, key, value, reason in ((self.cfg, "socket", "changed", "PARENT_MANDATE_DRIFT"),
+        for obj, key, value, reason in ((self.cfg["d213Gateway"]["catalogue"], "frame", "changed", "FRAME_DRIFT"),
                                         (mcp, "image", "changed", "MCP_PROFILE_DRIFT"),
                                         (mcp["install"]["env"][0], "value", "wrong", "MCP_CATALOGUE_DRIFT")):
             with patch.dict(obj, {key: value}), self.assertRaisesRegex(mandate.Held, reason):
@@ -759,7 +758,7 @@ class Phases(unittest.TestCase):
         live[2] = "previous"
         with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
             operation.opening_proof(self.root, self.cfg, head)
-        store.save(stage / "result", dict(result, worker="off"), replace=True)
+        self.enterContext(patch.object(operation, "installed_semantic", side_effect=mandate.Held("WORKER_PROOF_DRIFT")))
         with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
             operation.opening_proof(self.root, self.cfg, head)
         self.assertFalse(self.admin.writes)

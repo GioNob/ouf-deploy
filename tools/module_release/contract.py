@@ -39,6 +39,18 @@ def digest(value):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def ordinary_batch(batch):
+    """The first-install contract never accepts a cutover profile or its materials."""
+    try:
+        profile = batch["modules"]["semantic"]
+        artifact = batch["inventories"]["semantic"]["artifact"]
+        return "install" in profile and all(
+            isinstance(row, dict) and {"r3", "semanticR3"}.isdisjoint(row)
+            for row in (batch, profile, artifact))
+    except (KeyError, TypeError):
+        return False
+
+
 def checksum(stream, copy_to=None):
     value = hashlib.sha256()
     while chunk := stream.read(1 << 20):
@@ -690,8 +702,7 @@ def validate_generation(p):
                                            for k in ("database", "role", "observer"))
             and g["observer"] != g["role"], "INVALID_GENERATION")
     if "previousWritablePaths" in g:
-        require("install" in p and isinstance(g["previousWritablePaths"], list)
-                and g["previousWritablePaths"], "WRITABLE_INVENTORY_REQUIRED")
+        require("install" in p and isinstance(g["previousWritablePaths"], list), "WRITABLE_INVENTORY_REQUIRED")
     java = "flyway" in m
     require((java and m["mode"] == "spring-flyway" and "database" not in m)
             or (not java and p["module"] == "mcp" and m["mode"] == "dedicated"

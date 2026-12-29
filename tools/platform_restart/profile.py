@@ -168,7 +168,7 @@ def validate_generation(cfg):
     roles, active, retained = g["roles"], g["active"], g["retained"]
     fields(roles, " ".join(role for group in ORDER for role in group if role not in OPTIONAL))
     require(g["strategy"] == "D-213" and type(active) is dict and type(retained) is dict
-            and retained and set(retained) <= set(cfg["governedElsewhere"]), "GENERATION_SCOPE")
+            and set(retained) <= set(cfg["governedElsewhere"]), "GENERATION_SCOPE")
     levels = {m["containerName"]: i for i, level in enumerate(cfg["levels"]) for m in level["containers"]}
     require(set(active) == levels.keys() and set(active).isdisjoint(retained)
             and all(isinstance(v, str) and HEX.fullmatch(v) for v in [*active.values(), *retained.values()])
@@ -187,8 +187,8 @@ def validate_generation(cfg):
             for module in GATED:
                 if item["containerName"] == roles[module]:
                     source = item.get("gate", {}).get("identity", {})
-                    require(source.get("source") == ("semantic-a2" if module == "semantic" else "module-install")
-                            and source.get("module", "semantic") == module, "GENERATION_GATE")
+                    require(source.get("source") == "module-install" and source.get("module") == module,
+                            "GENERATION_GATE")
 
 
 def load_profile(raw, expected):
@@ -213,7 +213,8 @@ def load_profile(raw, expected):
         integer(delay, 3600)
     require(delays == sorted(set(delays)), "INVALID_BACKOFF")
     excluded = cfg["governedElsewhere"]
-    require(type(excluded) is list and len(excluded) >= 2, "INVALID_EXCLUSIONS")
+    require(type(excluded) is list and (len(excluded) >= 2 or
+            not excluded and cfg.get("generation", {}).get("retained") == {}), "INVALID_EXCLUSIONS")
     for item in excluded:
         name(item)
     names = set(excluded)

@@ -151,8 +151,8 @@ class Access(unittest.TestCase):
         self.assertEqual(rows["storage"], dict(days=30, advance=10))
         self.assertEqual(rows["storage-ca"]["advance"], a["storage"]["renewal"]["caThresholdDays"])
         self.assertEqual(rows["semantic"], "managed")
-        self.assertEqual([rows["r3-provider"], rows["r3-southbound"]], ["managed"]*2)
-        self.assertTrue((self.stage/"ouf-r3-cert-renewal.service").is_file())
+        self.assertFalse(any(k.startswith("r3-") for k in rows))
+        self.assertFalse(list(self.stage.glob("*r3*.service")))
         self.assertEqual(props[prefix+"enabled"], "true")
         inv = table["inventory"]["certificateSettings"]
         binds = batch["modules"]["onboarding"]["install"]["binds"]
@@ -273,7 +273,6 @@ class Access(unittest.TestCase):
     def test_ordinary_tls_inventory(self):
         from tools.cert_autorenew.table import generate
         site = self.site
-        del site["semanticR3"]
         mounts, _ = access.spaces(site, {k: v[0] for k, v in d213.MODULES.items()})
         profiles = {k: dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
                             ci=row["ci"], readiness=dict(port=row["port"])) for k, row in site["modules"].items()}
@@ -331,6 +330,15 @@ class Access(unittest.TestCase):
         self.assertNotEqual(fingerprint(vectors/"primo.pem"), fingerprint(vectors/"rinnovato.pem"))
         self.assertEqual(*snapshots)
 
+    def test_from_empty_without_gateway_history(self):
+        self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
+        del self.a["previousGateway"]
+        batch = self.build()
+        self.assertEqual(load(self.stage/"gateway-return.json"), {"resources":[]})
+        self.assertTrue(all(row["restore"] is None for row in load(self.stage/"gateway-inverse.json")))
+        self.assertNotIn("semanticR3", batch)
+        self.assertIn("install", batch["modules"]["semantic"])
+
     def test_batch(self):
         batch = self.build()
         self.assertEqual(len(load(self.stage/"rotte.json")["routes"]), 16)
@@ -340,7 +348,7 @@ class Access(unittest.TestCase):
         self.assertEqual(m8["timeoutSeconds"], 3)
         self.assertIn("gateway-return.json", batch["access"]["files"])
         self.assertEqual(load(self.stage/"gateway.json")["resources"][1]["body"]["upstream"]["scheme"], "https")
-        for role in ("onboarding", "udp", "ingestion"):
+        for role in ("onboarding", "udp", "ingestion", "semantic"):
             ready = batch["modules"][role]["readiness"]
             self.assertEqual(ready["tls"]["serverName"], self.site["modules"][role]["container"])
         udp = batch["modules"]["udp"]["install"]

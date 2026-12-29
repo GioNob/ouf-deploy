@@ -142,6 +142,67 @@ class Bootstrap(unittest.TestCase):
                 return result
             stack.enter_context(patch.object(Path, "stat", stat))
 
+    def test_d213_delivers_only_ordinary_executor(self):
+        inst = self.inst
+        cfg = json.loads(self.path.read_bytes())
+        cfg = {k:cfg[k] for k in ("runner","repository","repositoryId","environmentId","reviewerIds",
+                                    "branch","commit","environment","socket","fingerprintKeyFile","gateway")}
+        draft = self.path.with_name("draft.json")
+        journal = self.path.parent/"journal"
+        draft.write_text(json.dumps(dict(status="DRAFT", instance=dict(journal=str(journal)),
+                                         modules=dict(semantic=dict(install={})),
+                                         inventories=dict(semantic=dict(artifact={})))))
+        self.private_paths.add(draft)
+        cfg.update(runnerName="fixture-runner", modules={}, d213=dict(path=str(draft), sha256=inst.sha(draft.read_bytes())))
+        self.path.write_text(json.dumps(cfg))
+        files = inst.inspect(self.path)
+        self.assertEqual(inst.journals(files[inst.ROOT/"profile.json"][0]), {journal})
+        lib = inst.ROOT/"lib"
+        for path, (raw, _) in files.items():
+            if path.is_relative_to(lib):
+                self.assertNotIn("r3", path.name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+        self.assertNotIn(lib/"pipeline.py", files)
+        subprocess.run([sys.executable, "-I", "-B", "-c",
+            "import sys,runpy;sys.path.insert(0,sys.argv[1]);import d213;runpy.run_path(sys.argv[2])",
+            str(lib), str(ROOT/"scripts/ouf-a2-executor")], check=True)
+        self.path.write_text(json.dumps(dict(cfg, runbooks={})))
+        with self.assertRaisesRegex(ValueError, "R3"):
+            inst.inspect(self.path)
+
+    def test_existing_executor_retained_before_ordinary_install(self):
+        self.install_fixture()
+        inst = self.inst
+        previous = inst.ROOT/"profile.json"
+        legacy = json.loads(previous.read_bytes())
+        legacy["semanticT2Base"] = dict(releases={"history":{}})
+        previous.write_text(json.dumps(legacy))
+        cfg = {k:legacy[k] for k in ("runner","repository","repositoryId","environmentId","reviewerIds",
+                                    "branch","commit","environment","socket","fingerprintKeyFile","gateway")}
+        draft = self.path.with_name("draft.json")
+        draft.write_text(json.dumps(dict(status="DRAFT", instance=dict(journal=str(self.path.parent/"journal")),
+                                         modules=dict(semantic=dict(install={})),
+                                         inventories=dict(semantic=dict(artifact={})))))
+        self.private_paths.add(draft)
+        cfg.update(runnerName="fixture-runner", modules={}, d213=dict(path=str(draft), sha256=inst.sha(draft.read_bytes())))
+        self.path.write_text(json.dumps(cfg))
+        files = inst.inspect(self.path)
+        active = inst.ROOT/"state"/"forward-stage"
+        active.touch()
+        with self.assertRaisesRegex(ValueError, "RUN_ACTIVE"):
+            inst.manifest(files)
+        active.unlink()
+        plan = inst.manifest(files)
+        self.assertIn("preserve", plan[str(previous)])
+        inst.install(files, plan)
+        saved = json.loads((inst.ROOT/"pre-d213.json").read_bytes())
+        self.assertEqual(json.loads(bytes.fromhex(saved[str(previous)]["content"])), legacy)
+        self.assertIn(str(inst.ROOT/"lib"/"pipeline.py"), saved)
+        self.assertFalse((inst.ROOT/"lib"/"pipeline.py").exists())
+        self.assertEqual(json.loads(previous.read_bytes()), cfg)
+        self.assertTrue(all(v["action"] == "unchanged" for v in inst.manifest(files).values()))
+
     def test_complete_duplicate_profile_key_precedes_invalid_delta(self):
         self.path.write_bytes(b'{"modules":{"mcp":{"configDelta":{},"configDelta":null}}}')
         with self.assertRaisesRegex(ValueError, "^DUPLICATE_PROFILE_KEY$"):

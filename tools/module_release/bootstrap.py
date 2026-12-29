@@ -57,7 +57,7 @@ def session(p, peer, marker, injected):
         yield injected
         return
     args = instance.local(peer, peer["postgresCid"]) + [
-        "-d", "postgres", "-v", "system=" + peer["system"], "-v", "source_system=" + peer["sourceSystem"],
+        "-d", "postgres", "-v", "system=" + peer["system"], "-v", "source_system=" + (peer["sourceSystem"] or ""),
         "-v", "role=" + p["role"], "-v", "db=" + p["database"], "-v", "marker=" + marker]
     # Noninteractive psql exits on connection loss. Never reconnect inside apply.
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -103,7 +103,10 @@ def session(p, peer, marker, injected):
 
 
 def check_source(peer):
-    require(instance.system_id(peer, peer["sourceCid"]) == peer["sourceSystem"], "ORIGIN_CHANGED")
+    if peer["sourceCid"] is None:
+        require(peer["sourceSystem"] is None and peer["initialImage"] == peer["image"], "ORIGIN_CHANGED")
+    else:
+        require(instance.system_id(peer, peer["sourceCid"]) == peer["sourceSystem"], "ORIGIN_CHANGED")
 
 
 def inspect(sql, peer):

@@ -37,6 +37,7 @@ FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
 # Only diagnostics in messages and reason fields have a volatile source line.
 _LOCATION = re.compile(
     rb'((?:"(?:reason|rollbackReason|releaseReason)"\s*:\s*"|^| cause=)'
+    rb'(?:FLYWAY_OUTCOME_UNCONFIRMED/)?'
     rb'(?:RELEASE_IO_OR_INPUT_ERROR/|A2_EVIDENCE_UNPROVEN/)[A-Za-z_]\w*@[\w.-]+:)[1-9]\d*(?=$|\s|")'
 )
 
@@ -728,6 +729,11 @@ class NoDeltaParity(ReleaseReferences):
     def test_DEP_58LO_03_only_reason_lines_are_volatile(self):
         row = b'{"reason":"RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:411","count":411}'
         self.assertEqual(parity(row), parity(row.replace(b':411"', b':432"')))
+        nested = row.replace(b"RELEASE_IO", b"FLYWAY_OUTCOME_UNCONFIRMED/RELEASE_IO")
+        self.assertEqual(parity(nested), parity(nested.replace(b':411"', b':432"')))
+        self.assertNotEqual(parity(nested), parity(row))
+        self.assertNotEqual(parity(nested), parity(nested.replace(b"operation.py", b"flyway.py")))
+        self.assertNotEqual(parity(nested), parity(nested.replace(b"411}", b"432}")))
         for old, new in ((b"OSError", b"KeyError"), (b"operation.py", b"contract.py"),
                          (b"411}", b"432}"), (b":411", b":bad"), (b",", b", ")):
             self.assertNotEqual(parity(row), parity(row.replace(old, new)))

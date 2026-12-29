@@ -2,9 +2,6 @@ name: Semantic A2 cutover
 on:
   workflow_dispatch:
     inputs:
-      window_run:
-        description: Run della distinta D-213 per la sola andata su banca separata
-        type: string
       release:
         description: "Transazione Semantic"
         type: choice
@@ -32,7 +29,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WINDOW_RUN: ${{ inputs.window_run }}
   RELEASE: ${{ inputs.release }}
   DIRECTION: ${{ inputs.direction }}
   QUEUE: ${{ inputs.queue }}
@@ -57,10 +53,6 @@ jobs:
                        direction=e["DIRECTION"], queue=e["QUEUE"])
           if e["RELEASE"] == "next":
               scope["release"] = "next"
-          if e.get("WINDOW_RUN"):
-              if (scope.get("release"), scope["direction"], scope["queue"]) != ("next", "forward", "empty") or not re.fullmatch("[1-9][0-9]{0,19}", e["WINDOW_RUN"]):
-                  raise SystemExit("Distinta non valida")
-              scope["windowRun"] = e["WINDOW_RUN"]
           failure_run = e.get("FAILURE_RUN", "")
           claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
           if scope["direction"] in ("compensate", "retry-probe"):
@@ -112,8 +104,6 @@ jobs:
               req["release"] = "next"
           if req["direction"] in ("compensate", "retry-probe"):
               req.update(failureRun=e["FAILURE_RUN"], claimSha256=e["FAILURE_CLAIM_SHA256"])
-          if e.get("WINDOW_RUN"):
-              req["windowRun"] = e["WINDOW_RUN"]
           result = runpy.run_path(".github/scripts/release_review.py")["module_call"](req, semantic=True)
           if result.get("status") == "RETURNED":
               raise SystemExit("Semantic ripristinato. Passaggio non completato.")
@@ -121,12 +111,8 @@ jobs:
           if not re.fullmatch("[0-9a-f]{64}", stamp):
               raise SystemExit("Risposta esecutore non valida")
           migration = "migrationCount" in result
-          if "windowRun" in req and req["phase"] == "apply" and not migration:
-              raise SystemExit("Migrazione Semantic mancante")
           next_phase = {"plan": "apply", "apply": "migrate" if migration else "sign", "migrate": "sign"}.get(req["phase"])
           if req["direction"] in ("compensate", "retry-probe") and req["phase"] == "apply":
-              next_phase = None
-          if "windowRun" in req and next_phase in ("apply", "migrate"):
               next_phase = None
           review = runpy.run_path(".github/scripts/semantic_review.py")
           context = json.loads(e.get("PLAN_REVIEW") or "{}")
@@ -139,7 +125,6 @@ jobs:
           PY
 
   review_apply:
-    if: inputs.window_run == ''
     name: review apply ${{ needs.plan.outputs.digest }}
     needs: plan
     runs-on: ubuntu-latest
@@ -153,8 +138,7 @@ jobs:
     needs: [plan, review_apply]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
-      ((needs.review_apply.result == 'success' && inputs.window_run == '') ||
-       (inputs.window_run != '' && needs.review_apply.result == 'skipped')) }}
+      needs.review_apply.result == 'success' }}
     runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 40
@@ -173,7 +157,7 @@ jobs:
   review_migrate:
     name: review migrate ${{ needs.apply.outputs.digest }}
     needs: apply
-    if: inputs.window_run == '' && (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.outputs.migration == 'true'
+    if: (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.outputs.migration == 'true'
     runs-on: ubuntu-latest
     permissions: {}
     environment: ouf-vps-privileged
@@ -185,8 +169,7 @@ jobs:
     needs: [apply, review_migrate]
     if: >-
       ${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.migration == 'true' &&
-      ((needs.review_migrate.result == 'success' && inputs.window_run == '') ||
-       (inputs.window_run != '' && needs.review_migrate.result == 'skipped')) &&
+      needs.review_migrate.result == 'success' &&
       (inputs.direction == 'forward' || inputs.direction == 'return') }}
     runs-on: *vps
     permissions: {contents: read, actions: read, deployments: read}

@@ -74,7 +74,6 @@ def plan(batch, state, routes=None, folder=None):
     modules = {s["step"]: s for s in steps}
     gateway = modules["Gateway AVVIO"]
     opening = steps[-2]
-    sem, = [s for s in steps if s["step"].startswith("Semantic R3")]
     rows = []
     def add(owner, change, commands, gate, receipt, back, resume, approval=None):
         rows.append(dict(number=len(rows)+1, owner=owner, change=change, commands=commands,
@@ -123,7 +122,9 @@ def plan(batch, state, routes=None, folder=None):
     add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0])],
         "READY, CID e sistema distinti", "apply.result", "Conservare istanza e volume isolati", retry,
         "GitHub, distinta per PostgreSQL separato, cinque banche vuote e installazioni di Onboarding, UDP, "
-        "Ingestion e MCP, deposito, Gateway AVVIO con fotografia APISIX e preparazione Semantic con verifica SQL a coda vuota. Conservare i vecchi dati. Verificare impronta e scadenza UTC nel job plan. "
+        "Ingestion, Semantic e MCP, deposito e Gateway AVVIO con fotografia APISIX. Conservare i vecchi dati. "
+        + ("Distacco della guardia al passo 9 con copia per il ritorno. " if "modules" in batch["origin"] else "")
+        + "Verificare impronta e scadenza UTC nel job plan. "
         "Istanza "+digest(batch["instancePlan"]))
     add("DBA", "Creare cinque banche vuote", [status, BUILD],
         "Cinque CREATED dello stesso run, rigenerare e installare A2", "bootstrap.result",
@@ -131,10 +132,16 @@ def plan(batch, state, routes=None, folder=None):
     add("gestore", "Recintare upload, automatismi e writer, mantenere revoche e ACK",
         [status], "Nessuna operazione ambigua, predecessori pronti per apply", "Riscontro isolamento",
         "Riaprire solo la linea verificata", "Rileggere code e writer prima di proseguire.")
-    add("custode R3", "Conservare origine e verificare coppia R3",
-        ['sha256sum "$BATCH/semantic-r3.json" "$BATCH/semantic-site-v6.json"'],
-        "Testa autenticata, coppia libera e ritorno qualificato", "Book e impronta origine",
-        "Conservare i book", "Rileggere i puntatori, mai riusare claim.")
+    if "modules" in batch["origin"]:
+        guard = 'python3 -B -m tools.site_profile.detach_guard '
+        add("gestore", "Distaccare la guardia g2 del sito precedente",
+            [guard+'plan "$BATCH" "$STATE" "$POWER"', guard+'apply "$BATCH" "$STATE" "$POWER" "$DETACH_SHA"'],
+            "Coppia ferma, lease BLOCKED o QUIESCED, autorizzazioni negate, nft vuoto e supervisore disabilitato",
+            "Copia verificata, dipendenze Docker rilette",
+            guard+'restore "$BATCH" "$STATE" "$POWER" "$DETACH_SHA"', "Riprendere solo con la stessa copia verificata.")
+    else:
+        add("gestore", "Verificare l'assenza di predecessori", [status],
+            "Istanza e volumi nuovi", "Ricevuta istanza", isolate, again)
     add("gestore moduli", "Installare Onboarding chiuso, differire gli altri a 13–15",
         [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore Gateway", "Abilitare Gateway AVVIO e percorso amministrativo",
@@ -145,11 +152,8 @@ def plan(batch, state, routes=None, folder=None):
         "policyRef e versione", "Tenere chiusi gli ingressi",
         "Rileggere la bozza e ACTIVE con authorization_step.",
         "HUMAN_PUBLISH, If-Match 0, "+(auth["bundleSha256"] if auth else "bundleSha256"))
-    add("custode R3", "Migrare Semantic e firmare andata", [dispatch(sem)],
-        "V55, frame, lease, sonda C e ingress verificati", "closed-forward e result",
-        "Dopo firma usare direction=return con coppia successiva. "+isolate,
-        "Verificare fase e claim. Difetto se occorre compensazione umana dopo guasto transitorio.",
-        "GitHub, sola firma e avvio R3 dopo verifica SQL. Verifica automatica al 18")
+    add("gestore moduli", "Installare Semantic e verificare la copia locale", [dispatch(modules["semantic"])],
+        "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
         [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
         "Due apply.result", isolate, retry)
@@ -174,7 +178,8 @@ def plan(batch, state, routes=None, folder=None):
         "Worker SUCCEEDED, ACK e lotto visibile", "gateway.plan.opening e outcomeHash",
         "Chiudere chatbot, conservare nuove scritture non visibili sul vecchio sistema",
         "Riaprire la stessa pratica. Difetto del banco se percorso interrotto richiede nuovo avvio.",
-        "GitHub, una conferma di apertura dopo la verifica interna di Semantic e pratica THS /trusted-human/onboarding/ su configurationHash e lockVersion")
+        ["GitHub, apertura dopo la verifica interna di Semantic",
+         "THS, pratica CSV /trusted-human/onboarding/ su configurationHash e lockVersion"])
     add("responsabile pubblicazione", "Controllare anteprima e decidere Internet",
         [status], "Pagina e formati pubblici senza campi esclusi", "commandId e stato ACTIVE",
         "Chiudere Internet, copie già scaricate non revocabili", "Rileggere stato e commandId prima di decidere.",
@@ -183,11 +188,12 @@ def plan(batch, state, routes=None, folder=None):
         [status+' --proof "$RETURN_PROOF" --review "$RETURN_REVIEW"',
          'python3.13 -I -B scripts/install-ouf-a2.py finish "$BATCH/a2.json"', 'ouf-stato'],
         "Ricevute complete e ritorno verificato", "Consuntivo e accettazione", isolate, again,
-        "Verbale sul digest del consuntivo")
+        None)
     count = flow["githubApprovals"]
     # One initial publication, one CSV confirmation and one Internet decision.
     decisions = ("publish", "csv", "internet")
-    known = count + auth["confirmations"] + len(decisions) + len(iam_pins) if auth and iam else None
+    iam_votes = int(bool(iam_pins))
+    known = count + auth["confirmations"] + len(decisions) + iam_votes if auth and iam else None
     blockers = []
     if "access" in batch:
         blockers.append("Verificare accesso riservato in AVVIO e isolamento degli ingressi")
@@ -207,7 +213,7 @@ def plan(batch, state, routes=None, folder=None):
             row["interactive"] = True
     return dict(batchSha256=digest(batch), transportSha256=digest(batch["transport"]), github=dict(before=flow["previousApprovals"], after=count),
                 blockers=blockers, thsPermissions=auth and auth["confirmations"], steps=rows, nextA2=upcoming,
-                iamApprovals=len(iam_pins) if iam and auth else None,
+                iamApprovals=iam_votes if iam and auth else None,
                 technicalMinimum=known,
                 semanticDecision=digest(batch["ontopia"]["policy"]) if "ontopia" in batch else None,
                 openingAuthorized=False)
@@ -272,6 +278,7 @@ def check_code_root(value):
 
 
 def preflight(args, batch):
+    d213.require_current(batch)
     require(digest(batch) == args.approved, "Distinta diversa dalla revisione")
     check_file(args.site, args.site_sha)
     check_file(args.batch/"a2.json", args.a2_sha)
@@ -286,21 +293,18 @@ def preflight(args, batch):
     require(batch["transport"] == d213.transport_inputs(site)
             and args.inbox.resolve(strict=True) == args.inbox == Path(batch["transport"]["inbox"]),
             "Trasporto discordante")
-    d213.inputs(site, root, args.inbox, calculate_frame=True)
+    d213.inputs(site, root, args.inbox)
     require(load(args.origin) == batch["origin"] == site["origin"] and digest(site["access"]) == batch["access"]["inputSha256"]
             and digest(site["authorization"]) == batch["authorizationSha256"], "Sito discordante")
     release.separate(site, batch["instancePlan"], batch["instanceReceipt"], batch["databases"],
                      batch["modules"], batch["inventories"], batch["receipts"])
-    book = site["semanticR3"]["book"]
-    for k in ("baseInputs", "baseAuthorization", "authorityProfile", "docker", "systemctl"):
-        require(matches(SHA, book[k]["sha256"]) and Path(book[k]["path"]).is_file(), "Riferimento R3 assente")
     ontopia.snapshot(site["root"], batch["ontopia"]["policy"])
     pins = {row["ci"]["zipSha256"] for row in batch["modules"].values()}
     pins.add(site["modules"]["mcp"]["evidenceSha256"])
     for pin in pins:
         require(matches(SHA, pin), "Pin artefatto")
         check_file(args.inbox/(pin+".zip"), pin)
-    for key in ("gateway", "previousGateway"):
+    for key in (("gateway", "previousGateway") if "modules" in batch["origin"] else ("gateway",)):
         pin = site["access"][key]["ci"]["zipSha256"]
         require(matches(SHA, pin), "Pin Gateway")
         check_file(root/(pin+".zip"), pin)
@@ -314,9 +318,7 @@ def preflight(args, batch):
     sql = args.batch.resolve()/"sql"
     require(not sql.is_symlink() and all(not f.is_symlink() for f in sql.glob("*.sql")), "Link SQL")
     d213.bootstrap.mcp_scripts(dict(sqlDirectory=str(sql), migrations=batch["inventories"]["mcp"]["history"]))
-    profiles = {"instance": batch["instance"], "semantic-r3": batch["inventories"]["semantic"]["artifact"]["r3"]}
-    if batch["status"] == "CREATED":
-        profiles["semantic-site-v6"] = profiles["semantic-r3"]["site"]
+    profiles = {"instance": batch["instance"]}
     profiles.update({"bootstrap-"+k:v for k,v in batch["databases"].items()})
     profiles.update({k:v for k,v in batch["modules"].items() if k != "mcp" or batch["ontopia"]["phase"] != "BASE"})
     for key, value in profiles.items():
@@ -387,7 +389,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
         require(peer == dict(batch["instancePlan"], status="READY", planSha256=digest(batch["instancePlan"]),
                              postgresCid=peer["postgresCid"], system=peer["system"])
                 and matches(SHA, peer["postgresCid"]) and matches(r"[1-9][0-9]*", peer["system"])
-                and peer["system"] != batch["origin"]["sourceSystem"] and peer["postgresCid"] != batch["origin"]["sourceCid"],
+                and peer["system"] != batch["origin"].get("sourceSystem") and peer["postgresCid"] != batch["origin"].get("sourceCid"),
                 "Istanza discordante")
         mark(6, "READY", peer)
     if batch["status"] == "CREATED":
@@ -422,13 +424,15 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
             require(len(runs) <= 1, "Giornale DB ambiguo")
             if runs:
                 job_times(rows, jobs, runs[0], 6, {"bootstrap":7})
-            sem = window.semantic_receipt(batch, state)
-            if sem:
-                job_times(rows, jobs, sem.name, 13)
-                if runs:
-                    mark(13, "MIGRATION_VERIFIED", load(sem/"migrate.complete"))
-                    mark(13, "SIGNED", load(sem/"sign.review")["request"]["digest"])
-                mark(13, "C_PROBE_PASSED", load(sem/"result"))
+                work = state/runs[0]/"guard-retirement"
+                if "modules" not in batch["origin"]:
+                    mark(9, "NO_PREDECESSOR", peer)
+                elif (work/"detached.json").exists() and not (work/"restoring.json").exists():
+                    saved = load(work/"backup.json")
+                    require(load(work/"detached.json") == dict(plan=digest(saved))
+                            and saved["evidence"]["window"] == digest(load(work.parent/"plan")),
+                            "Ricevuta distacco discordante")
+                    mark(9, "DETACHED", load(work/"detached.json"))
             if flow["steps"][4]["done"]:
                 gateway = load(state/"gateway-head")
                 opened = flow["steps"][-2]["done"]
@@ -438,7 +442,7 @@ def receipt(batch, state, *, lab=None, timings=None, proof=None, review=None, jo
                     gateway = load(state/gateway["run"]/"gateway.plan")["parent"]
                 mark(11, "AVVIO", gateway)
                 job_times(rows, jobs, gateway["run"], 11)
-        for k, n in (("onboarding",10), ("udp",14), ("ingestion",14), ("mcp",16)):
+        for k, n in (("onboarding",10), ("semantic",13), ("udp",14), ("ingestion",14), ("mcp",16)):
             if lab:
                 result = load(lab/(k+".receipt"))
                 approval = load(lab/(k+".approval"))
@@ -497,7 +501,7 @@ def measure(rows, lines, pin):
             row = rows[i-1]
             for k, value in (("machineMs", machine), ("waitMs", wait)):
                 row[k] = (row[k] or 0) + value
-    require(closed and all(rows[i-1]["machineMs"] is not None for i in (6,7,10,14,15,16,17,18,19)),
+    require(closed and all(rows[i-1]["machineMs"] is not None for i in (6,7,10,13,14,15,16,17,18,19)),
             "Giro incompleto")
     for row in rows:
         if row["machineMs"] is not None and row["status"] == "PLAN":

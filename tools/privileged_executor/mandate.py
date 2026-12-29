@@ -72,9 +72,12 @@ def module_workflow(module):
 
 def validate(req, policy):
     common = {"commit", "run", "attempt", "phase", "digest"}
-    if "generation" in policy.get("modules", {}).get("semantic", {}):
-        # The profile supplies DB bindings only. A generic module approval
-        # must never bypass the R3 pair or migrate the retained database.
+    semantic = policy.get("modules", {}).get("semantic", {})
+    if "install" in semantic or "d213" in policy or "d213Gateway" in policy:
+        need("direction" not in req and req.get("operation") != "semantic-database-migration",
+             "OBSOLETE_R3_REQUEST")
+    elif "generation" in semantic:
+        # Only the existing site's isolated cutover owner can act on its old profile.
         need(req.get("operation") != "semantic-database-migration"
              and not (req.get("operation") in ("module-release", "module-install")
                       and req.get("module") == "semantic"), "SEMANTIC_R3_REQUIRED")
@@ -90,6 +93,8 @@ def validate(req, policy):
              "MODULE_REQUEST_SCOPE")
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
+        if "d213Gateway" in policy and req.get("phase") != "rollback":
+            need("windowRun" in req, "WINDOW_REQUIRED")
         if "windowRun" in req:
             from d213 import ORDINARY
             need(req.get("module") in ORDINARY and req.get("phase") in ("plan", "apply")
@@ -128,13 +133,7 @@ def validate(req, policy):
             validate_request(req, common)
         else:
             fields = cutover_request_fields(req, common)
-            if "windowRun" in req:
-                need(req.get("direction") == "forward" and req.get("release") == "next"
-                     and req.get("queue") == "empty" and "confirmNoReturn" not in req
-                     and policy.get("modules", {}).get("semantic", {}).get("generation", {}).get("mode") == "new"
-                     and isinstance(req["windowRun"], str) and re.fullmatch("[1-9][0-9]{0,19}", req["windowRun"])
-                     and req["windowRun"] != req["run"], "WINDOW_REQUEST_SCOPE")
-                fields.add("windowRun")
+            need("windowRun" not in req, "WINDOW_REQUEST_SCOPE")
             need(set(req) == fields
                  and req["phase"] in PHASES
                  and req["direction"] in ("forward", "return", "compensate", PROBE_RETRY) and req["queue"] in ("empty", "inventory")
@@ -263,49 +262,6 @@ def semantic_retry(req, policy, directory, review, index):
     return True
 
 
-def semantic_window_review(directory, req, review, index, attempt):
-    from store import consume_approval, read, save
-    from successor_image import migration_review
-    phase = req["phase"]
-    prior = {"plan": None, "apply": "plan", "migrate": "apply", "sign": "migrate"}[phase]
-    following = {"plan": "apply", "apply": "migrate", "migrate": "sign"}.get(phase)
-    claim = {"request": req, "review": review}
-    record = directory / (phase + ".review")
-    pending = directory / (phase + ".retry")
-    ledger = read(directory / "approvals")
-    signing = phase == "sign"
-    need(index == int(signing), "EXACT_HUMAN_REVIEW_REQUIRED")
-    need(ledger == [] or (signing and ledger == ["sign"] and record.is_file()), "WINDOW_ALREADY_USED")
-    if prior:
-        need((directory / (prior + ".retry")).is_file(), "WINDOW_ORDER")
-        completed = read(directory / (prior + ".retry"))
-        need(completed["status"] == "COMPLETE" and completed["result"]["digest"] == req["digest"],
-             "WINDOW_ORDER")
-    if signing:
-        plan, stage = read(directory / "plan"), read(directory / "stage")
-        migration = migration_review(plan, stage)
-        need(migration and stage["parent"] == digest(plan) and stage["issue"]["planSha256"] == req["digest"]
-             and read(directory / "migrate.complete") == {"migration": migration}
-             and read(directory / "migrate.review")["request"] == dict(req, phase="migrate", digest=migration),
-             "MIGRATION_EFFECT_UNPROVEN")
-    if record.exists():
-        need(read(record) == claim and (not following or not (directory / (following + ".review")).exists()),
-             "WINDOW_ALREADY_USED")
-        if pending.exists():
-            row = read(pending)
-            need(row["review"] == review and row["digest"] == req["digest"]
-                 and (row["status"] == "RETRY" or row["status"] == "RUNNING" and attempt > row["attempt"]
-                      or attempt > 1 and row["status"] == "COMPLETE"),
-                 "WINDOW_ALREADY_USED")
-    else:
-        save(record, claim)
-    if signing and not ledger:
-        consume_approval(directory, phase, index)
-    if not pending.exists() or read(pending)["status"] != "COMPLETE":
-        save(pending, dict(status="RUNNING", attempt=attempt, digest=req["digest"], review=review), replace=True)
-    return review
-
-
 def authorize(req, policy, get, state):
     from store import begin_plan, consume_approval, save
 
@@ -342,12 +298,10 @@ def authorize(req, policy, get, state):
     gateway = req.get("operation") == "gateway-release" and "d213Gateway" in policy
     separate = databases or gateway or "generation" in policy.get("modules", {}).get(
         "semantic" if "direction" in req else req.get("module"), {})
-    window_semantic = "windowRun" in req and "direction" in req
-    derived = "windowRun" in req and phase != "sign"
+    derived = "windowRun" in req
     if attempt != 1:
         need(type(attempt) is int and attempt > 1 and separate and (any(directory.glob("*.retry"))
              or databases and (directory / "plan.review").is_file()
-             or window_semantic and (state / req["windowRun"] / "semantic.run").is_file()
              or derived and (directory / "plan.execution").is_file()
              or derived and installing and phase == "plan"
              and (state / req["windowRun"] / (req["module"] + ".run")).is_file()
@@ -396,9 +350,6 @@ def authorize(req, policy, get, state):
         from d213 import derive
         need(allowed and separate, "WINDOW_REQUEST_SCOPE")
         proof = derive(policy, state, req, run, get)
-    elif window_semantic:
-        from d213 import window_parent
-        window_parent(policy, state, req, run, get)
     if req["phase"] == "plan":
         need(allowed, "ENVIRONMENT_UNPROTECTED")
         review = digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
@@ -414,12 +365,6 @@ def authorize(req, policy, get, state):
             return proof
         if gateway and gateway_retry(directory, req, review, 0):
             return review
-        if window_semantic:
-            if not directory.exists():
-                begin_plan(directory)
-            elif not any(directory.iterdir()):
-                save(directory / "approvals", [])
-            return semantic_window_review(directory, req, review, 0, attempt)
         if semantic_retry(req, policy, state / req["run"], review, 0):
             return review
         if databases or (installing and separate):
@@ -493,8 +438,6 @@ def authorize(req, policy, get, state):
             consume_approval(directory, phase, index)
         need(read(directory / "approvals") == ["apply"], "DATABASE_REVIEW_DRIFT")
         return review
-    if window_semantic:
-        return semantic_window_review(directory, req, review if phase == "sign" else proof, index, attempt)
     if gateway and derived:
         from store import read
         need(index == 0 and read(directory / "approvals") == []
