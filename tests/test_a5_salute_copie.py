@@ -217,8 +217,9 @@ class Automatic(unittest.TestCase):
             (folder/"manifest.json").write_text(json.dumps(doc))
             self.assertEqual(site.copies(spec,now).level,1)
             with patch.multiple(backup,ROOT=root,ACK=root/"prelevata.json"), \
-                    patch.object(backup.cold,"manifest"), patch.object(backup.time,"time",return_value=now):
-                backup.acknowledge(run,backup.status()["pin"])
+                    patch.object(backup.cold,"manifest",return_value=dict(
+                        revision="a"*40,openingSha256=backup.sha(b"a"*64))), patch.object(backup.time,"time",return_value=now):
+                backup.acknowledge(run,backup.status()["pin"],"a"*64)
             self.assertEqual(site.copies(spec,now).level,0)
             (folder/"host-files.age").write_bytes(b"")
             with self.assertRaises(ValueError):

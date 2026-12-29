@@ -45,7 +45,7 @@ versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
 come riferimento locale. Il DNS della rete deve risolvere macchina, API e IAM.
 Il comando **python3 scripts/a5/consegna.py funzioni** elenca le decisioni.
 In parametri.json backupRecipient è la chiave pubblica age per il sito dedicato
-con Keycloak e runner locale. Senza chiave ouf-salute segnala le copie spente.
+con Keycloak, anche con runner registrato. Senza chiave ouf-salute segnala le copie spente.
 In parametri.json postgres accetta memoryMiB, sharedBuffersMiB e maxConnections.
 Il sito nel pacchetto contiene i minimi per la verifica offline. La destinazione
 calcola il piano effettivo prima di preparare la macchina. Predisporre DNS e

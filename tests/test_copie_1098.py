@@ -1,0 +1,381 @@
+"""Guasti riproducibili senza rete, servizi o privilegi."""
+from contextlib import contextmanager, ExitStack
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch, Mock
+
+from scripts.a5 import ripristina as cli, sito_freddo as host, machine
+from capture import cold
+from capture.contract import Held, digest_file, sha, canonical
+
+
+class Guasti(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.use = stack.enter_context
+        self.root = Path(self.use(tempfile.TemporaryDirectory()))
+        self.use(patch.multiple(cli, ROOT=self.root, ACK=self.root/"ack"))
+        self.use(patch.multiple(host, RESUME=self.root/"resume", JOURNAL=self.root/"journal",
+                                UNITS=self.root, STAGE=self.root/"stage"))
+        self.use(patch.object(host.recovery, "COPY_PAUSE", self.root/"pause"))
+        self.use(patch.object(host, "custody"))
+        self.use(patch.object(cli, "private_dir"))
+        self.use(patch.object(host.os, "sync", create=True))
+        self.info = dict(enabled=[host.BOOT,"ouf-guardian.timer"])
+        self.pin = "a"*64
+
+    def test_registered_runner(self):
+        from scripts.a5 import destinazione
+        key = "age1"+"x"*58
+        with patch.object(cli, "schedule") as schedule, patch.object(cli.subprocess, "run"):
+            destinazione.install_backup(dict(generation="test",iamKind="keycloak-ouf"),
+                                        dict(runner=dict(archive="runner.tgz"),backupRecipient=key))
+            schedule.assert_called_once_with(cli.automatic("test",key))
+        with patch.object(cold.subprocess, "Popen") as process:
+            process.return_value.__enter__.return_value.stdout.read.return_value = b""
+            process.return_value.__enter__.return_value.wait.return_value = 0
+            cold.pack(["/srv/test"],io.BytesIO())
+            self.assertIn("--exclude=srv/*/runner.token", process.call_args.args[0])
+
+    def test_manual_backup_with_registered_runner(self):
+        media = self.root/"media"
+        media.mkdir()
+        (media/"ingressi").mkdir()
+        cli.save(media/"macchina.json",dict(iamKind="keycloak-ouf",generation="test"))
+        cli.save(media/"servizi.json",dict(runner=dict(archive="runner.tgz")))
+        cli.save(media/"ingressi/a2Base.json",dict(commit="b"*40))
+        for name in ("runner.token","ca.pem","truststore","servizi/etcd-data/member/snap/db",
+                     "servizi/live/d213.json","store/data/file"):
+            (self.root/name).parent.mkdir(exist_ok=True,parents=True)
+            (self.root/name).touch()
+        (self.root/"inbox").mkdir()
+        cli.save(self.root/"inbox/sito.json",dict(access=dict(iamKind="keycloak-ouf",
+                 storage=dict(root=str(self.root/"store"),dataDir="data"))))
+        cfg = dict(generation="test",sample={},recipients=[],keep=3,minFreeMiB=0)
+        for obj, name, result in [
+                (host,"generation",self.root),(host,"private_dir",None),(host,"revision","b"*40),
+                (host,"roots",dict(paths=[str(media)])),(host,"transfer",{}),
+                (machine,"validate",None),(machine,"Host",SimpleNamespace(machine=self.pin)),
+                (machine,"accounts",dict(runner=[773,774])),(machine,"material_groups",[]),
+                (host,"catalogue",{}),(host.campione,"measure",{}),(host,"command","1 total"),
+                (host,"verify_site",None),(cold,"verify_archives",None)]:
+            self.use(patch.object(obj,name,return_value=result))
+        with patch.object(host,"stopped_copy",return_value=self.pin) as copy:
+            self.assertEqual(host.backup(cfg,self.root/"copy"),self.pin)
+            copy.assert_called_once()
+
+    def test_external_iam_does_not_invent_sixth_database(self):
+        units = [host.BOOT]
+        data = dict(generation="test",machine=dict(iamKind="existing-iam"),
+                    paths=host.selected("test",units),units=units,enabled=units,
+                    sample={},backup=dict(generation="test",sample=None),
+                    catalogue=dict(databases=["a","b","c","d","e"],images={"pg":"image"}),
+                    witnesses=dict.fromkeys(cli.CHECKS,self.pin))
+        host.inventory(data)
+        data["machine"]["iamKind"] = "keycloak-ouf"
+        with self.assertRaises(Held):
+            host.inventory(data)
+
+    def test_pending_resume_never_reenters_capture(self):
+        host.RESUME.touch()
+        with patch.object(cli,"locked"), patch.object(host,"resume") as resume, patch.object(cli,"save_site") as save:
+            cli.run(["salva"])
+            resume.assert_called_once()
+            save.assert_not_called()
+
+    def test_every_retained_cipher_checked(self):
+        for i in range(3):
+            self.folder(str(i).zfill(20))
+        with patch.object(cold,"verify_archives") as verify:
+            cli.integrity({},5)
+            self.assertEqual(verify.call_count,3)
+
+    def test_schedule_with_runner_checks_enabled_units(self):
+        from scripts.a5 import destinazione, services
+        self.use(patch.object(cli,"CONFIG",self.root/"profilo.json"))
+        self.use(patch.object(cli,"custody"))
+        self.use(patch.object(cli,"digest_file",return_value=self.pin))
+        self.use(patch.object(cli,"cipher"))
+        self.use(patch.object(cli,"config",side_effect=cli.read_json))
+        self.use(patch.object(cli.subprocess,"run"))
+        units = self.use(patch.object(services,"install_units"))
+        self.use(patch.object(services,"run",return_value="enabled"))
+        enabled = self.use(patch.object(services,"enabled"))
+        cfg = dict(runner=dict(archive="runner.tgz"),backupRecipient="age1"+"x"*58)
+        destinazione.install_backup(dict(generation="test"),cfg)
+        self.assertIn(host.UNITS/(cli.NAME+"-riaccendi.path"),units.call_args.args[0])
+        self.assertEqual([x.args[0] for x in enabled.call_args_list],
+                         [cli.NAME+"-riaccendi.path",cli.NAME+".timer",cli.NAME+"-controllo.timer"])
+        enabled.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            destinazione.install_backup(dict(generation="test"),cfg)
+
+    def test_notice_survives(self):
+        host.notice(self.root/"notice",True)
+        self.assertIn("ripristina", (self.root/"notice").read_text())
+        host.notice(self.root/"notice",False)
+        self.assertFalse((self.root/"notice").exists())
+
+    def test_closed_before_verification(self):
+        calls = self.use(patch.object(host,"command"))
+        self.use(patch.object(host,"read_json",return_value={}))
+        self.use(patch.object(host,"storage_identity"))
+        self.use(patch.object(machine,"runtime_args",return_value=["runtime"]))
+        self.use(patch.object(Path,"symlink_to"))
+        self.use(patch.object(Path,"is_symlink",return_value=True))
+        self.use(patch.object(os,"readlink",return_value=host.BOOT))
+        host.activate(dict(paths=dict(root="test",bundle="bundle")),self.info["enabled"])
+        self.assertFalse(any("enable" in c.args for c in calls.call_args_list))
+
+    def folder(self,name):
+        path = self.root/name
+        path.mkdir()
+        for item in ["manifest.json","host-files.age","docker-inventory.age"]:
+            (path/item).write_bytes(b"x")
+        return path
+
+    def test_public_pin_is_not_proof(self):
+        folder = self.folder("0"*20)
+        doc = dict(openingSha256=sha(self.pin.encode()))
+        with patch.object(cold,"manifest",return_value=doc):
+            with self.assertRaises(Held):
+                cli.acknowledge(folder.name,self.pin,"0"*64)
+            self.assertFalse(cli.ACK.exists())
+            cli.acknowledge(folder.name,self.pin,self.pin)
+            self.assertEqual(cli.read_json(cli.ACK)["folder"],folder.name)
+
+    def test_no_opening_no_retirement(self):
+        first = self.folder("0"*20)
+        cli.publish(self.folder(".in-corso"),dict(keep=1))
+        self.assertTrue(first.exists())
+        with patch.object(cold,"verify_archives"), self.assertRaisesRegex(Held,"OFFHOST_OVERDUE"):
+            cli.monitor()
+
+    def test_no_plain_archive(self):
+        data = dict(paths=["/srv/site"],run="test",origin=self.pin,opening=self.pin)
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw,mode="w") as archive:
+            archive.addfile(tarfile.TarInfo("srv/site"))
+        files = [canonical(data),raw.getvalue()]
+        doc = dict(data, openingSha256=sha(self.pin.encode()), archives={name:dict(plainBytes=len(body),plainSha256=sha(body),
+                   counts=dict(roots=1)) for name,body in zip(cold.FAMILIES,files)})
+        def process(*args,**kwargs):
+            child = Mock(stdout=io.BytesIO(files.pop(0)))
+            child.wait.return_value = 0
+            return context(child)
+        @contextmanager
+        def context(child):
+            yield child
+        self.use(patch.object(cold,"manifest",return_value=doc))
+        self.use(patch.object(cold,"valid_cipher"))
+        self.use(patch.object(cold.subprocess,"Popen",process))
+        with cold.opened(self.root,self.pin,None,work=self.root):
+            self.assertEqual(list(self.root.iterdir()),[])
+
+    def test_incompatible_before_journal(self):
+        self.use(patch.object(host,"inventory"))
+        self.use(patch.object(host,"digest_file",return_value=self.pin))
+        self.use(patch.object(machine,"runtime"))
+        begin = self.use(patch.object(cold,"begin",side_effect=AssertionError("journal")))
+        self.use(patch.object(host,"revision",create=True,return_value="a"*40))
+        with self.assertRaisesRegex(Held,"REVISION"):
+            host.restore(dict(generation="test",paths=[],revision="b"*40),None,self.pin,None)
+        begin.assert_not_called()
+
+    def test_partial_retirement(self):
+        protected = self.folder("0"*20)
+        cli.save(cli.ACK,dict(folder=protected.name,pin=digest_file(protected/"manifest.json")))
+        old = self.folder("1".zfill(20))
+        def crash(path):
+            (path/"host-files.age").unlink()
+            raise TimeoutError
+        with patch.object(cli.shutil,"rmtree",crash), self.assertRaises(TimeoutError):
+            cli.publish(self.folder(".in-corso"),dict(keep=1))
+        self.assertNotIn(old.name,cli.list_runs())
+        for i in range(4):
+            cli.discard_partial()
+            path = self.folder(".in-corso")
+            os.utime(path/"manifest.json",(10000000000+i,)*2)
+            cli.publish(path,dict(keep=1))
+        self.assertIn(protected.name,cli.list_runs())
+        self.assertEqual(len(cli.list_runs()),2)
+
+    def test_gate_persists_until_open(self):
+        rules = self.root/"rules"
+        drop = host.UNITS/"docker.service.d/90-ouf-ripristino.conf"
+        self.use(patch.object(host,"RULES",rules))
+        self.use(patch.object(host,"read_json",return_value=dict(gatewayPort=443,iamPort=8443,
+                                    access=dict(iamKind="keycloak-ouf"),recovery={})))
+        with patch.object(host,"command") as run:
+            for _ in range(2):
+                host.ingress(self.root,True)
+                self.assertIn("ExecStartPre",drop.read_text())
+                self.assertIn("prerouting",rules.read_text())
+                self.assertIn("8443",rules.read_text())
+            host.ingress(self.root,False)
+            self.assertFalse(drop.exists())
+            self.assertFalse(rules.exists())
+            self.assertIn("destroy table",run.call_args.args[1])
+
+    def test_files_before_stamp(self):
+        path = self.folder("0"*20)
+        with patch.object(cli.os,"fsync",side_effect=OSError), self.assertRaises(OSError):
+            cli.pc_archive(self.root,path,digest_file(path/"manifest.json"))
+        self.assertFalse((path/"verificata.sha256").exists())
+
+    def test_busy_hourly_deferred(self):
+        with patch.object(cli,"locked",side_effect=BlockingIOError):
+            for _ in range(2):
+                self.assertEqual(cli.main(["controlla"]),0)
+        unit = cli.units(Path("/opt/test"))[host.UNITS/(cli.NAME+"-controllo.service")]
+        self.assertNotIn(b"OnFailure",unit)
+
+    def test_daily_check(self):
+        path = self.folder("0"*20)
+        verify = self.use(patch.object(cold,"verify_archives"))
+        cli.integrity({},5)
+        cli.integrity({},3605)
+        self.assertEqual(verify.call_count,1)
+        cli.integrity({},86405)
+        self.assertEqual(verify.call_count,2)
+        (path/"manifest.json").write_bytes(b"y")
+        cli.integrity({},86406)
+        self.assertEqual(verify.call_count,3)
+
+    def test_same_size_corruption(self):
+        now = 300000
+        path = self.folder(f"{now*1000000:020d}")
+        cli.save(cli.ACK,dict(folder=path.name,pin=digest_file(path/"manifest.json"),when=now,captured=now))
+        doc = dict(archives={k:dict(cipherBytes=1,cipherSha256=sha(b"x")) for k in cold.FAMILIES})
+        self.use(patch.object(cold,"manifest",return_value=doc))
+        self.use(patch.object(cli.time,"time",return_value=now))
+        (path/"host-files.age").write_bytes(b"y")
+        with self.assertRaisesRegex(Held,"CIPHER_MISMATCH"):
+            cli.monitor()
+        self.assertFalse(cli.read_json(self.root/"integrita.json")["ok"])
+
+    def test_actual_mirror_bytes(self):
+        from tools.site_profile import ontopia_refresh as refresh
+        def snapshot(parent, byte):
+            path = self.root/parent/"temp"
+            path.mkdir(parents=True)
+            (path/"manifest.json").write_bytes(canonical(dict(commit="b"*40,formatVersion=2,
+                topConceptLinksPreserved=True,files={"x":"y"},artifactSha256=sha(byte),closureSha256=sha(byte))))
+            for name in ("resources.json","closure.json","LICENSE"):
+                (path/name).write_bytes(byte)
+            item = refresh.ontopia.inventory(path)
+            path.rename(path.parent/item["manifestSha256"])
+            return item
+        previous = snapshot("ontopia",b"1")
+        active = snapshot("ontopia-updates",b"2")
+        batch = dict(ontopia=dict(policy=dict(weekly={},manifestSha256=previous["manifestSha256"])))
+        service = dict(semanticService="semantic",runner={})
+        cli.save(self.root/"ontopia-updates/release.json",dict(service="semantic",local=False,
+                 binding=refresh.contract.digest(batch["ontopia"]),active=active,previous=previous))
+        with patch.object(refresh.ontopia,"weekly"):
+            self.assertEqual(host.mirror(self.root,batch,service)["active"],active)
+            (self.root/"ontopia-updates"/active["manifestSha256"]/"resources.json").write_bytes(b"3")
+            with self.assertRaisesRegex(ValueError,"resources"):
+                host.mirror(self.root,batch,service)
+
+    def test_current_mirror(self):
+        from tools.site_profile import ontopia_refresh as refresh
+        info = dict(services=dict(semanticService="semantic",runner={}))
+        batch = dict(ontopia=dict(policy=dict(weekly={})))
+        with patch.object(refresh.ontopia,"weekly"), patch.object(refresh.Update,"read",
+                side_effect=ValueError("resources")), self.assertRaisesRegex(ValueError,"resources"):
+            host.mirror(self.root,batch,info["services"])
+
+    def test_explicit_ids_and_conflict(self):
+        names = dict(runnerAccount="worker",custodian="owner")
+        cfg = dict(names, paths=dict(runner="worker-home",custodian="owner-home"))
+        ids = dict(runner=[773,774],custodian=[1773,1774])
+        missing = Mock(side_effect=KeyError)
+        self.use(patch.dict(sys.modules, pwd=SimpleNamespace(getpwnam=missing,getpwuid=missing),
+                            grp=SimpleNamespace(getgrnam=missing,getgrgid=lambda n: object() if n==1774 else missing())))
+        run = self.use(patch.object(machine,"run"))
+        with self.assertRaises(machine.Stop):
+            machine.accounts(cfg,True,apply=True,expected=ids)
+        run.assert_not_called()
+        sys.modules["grp"].getgrgid = missing
+        run.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            machine.accounts(cfg,True,apply=True,expected=ids)
+        self.assertIn("774",run.call_args.args)
+
+    def test_account_creation_after_interrupted_group(self):
+        users, groups = {}, {}
+        def lookup(rows, name):
+            if name not in rows:
+                raise KeyError
+            return rows[name]
+        pwd = SimpleNamespace(getpwnam=lambda k:lookup(users,k),getpwuid=lambda k:lookup(users,k))
+        grp = SimpleNamespace(getgrnam=lambda k:lookup(groups,k),getgrgid=lambda k:lookup(groups,k))
+        self.use(patch.dict(sys.modules,pwd=pwd,grp=grp))
+        self.use(patch.object(os,"getgrouplist",create=True,side_effect=lambda n,g:[g]))
+        self.use(patch.object(machine,"publish_directory",side_effect=lambda p,fn:p.mkdir()))
+        self.use(patch.object(machine,"private_directory"))
+        cfg = dict(runnerAccount="worker",custodian="owner",
+                   paths=dict(runner=str(self.root/"worker"),custodian=str(self.root/"owner")))
+        ids = dict(runner=[773,774],custodian=[1773,1774])
+        def execute(tool,*args):
+            name = args[-1]
+            gid = int(args[args.index("--gid")+1])
+            if tool == "groupadd":
+                self.assertNotIn(gid,groups)
+                groups[name] = groups[gid] = SimpleNamespace(gr_gid=gid,gr_name=name)
+                if name == "worker":
+                    raise InterruptedError
+            else:
+                uid = int(args[args.index("--uid")+1])
+                users[name] = users[uid] = SimpleNamespace(pw_name=name,pw_uid=uid,pw_gid=gid,
+                    pw_dir=str(args[args.index("--home-dir")+1]),pw_shell=args[args.index("--shell")+1])
+        self.use(patch.object(machine,"run",side_effect=execute))
+        with self.assertRaises(InterruptedError):
+            machine.accounts(cfg,True,apply=True,expected=ids)
+        self.assertEqual(machine.accounts(cfg,True,apply=True,expected=ids),ids)
+        self.assertEqual(machine.accounts(cfg,True),ids)
+
+    def test_services_reuse_original_plan_on_new_machine(self):
+        from scripts.a5 import services
+        c = dict(generation="test",paths=dict(root="site",bundle="bundle"))
+        origin = "a"*64
+        plan = machine.seed.digest(machine.seed.canonical([origin,c]))
+        state = dict(plan=plan,done=dict.fromkeys(machine.STEPS,True),pending=None)
+        receipt = dict(binding=[self.pin,sha(b"new"),[]],finished=True,transfer=dict(origin=origin,plan=plan))
+        marker = self.root/"state"
+        marker.touch()
+        host.JOURNAL.touch()
+        self.use(patch.multiple(machine,STATE=marker,RESTORE=host.JOURNAL))
+        self.use(patch.object(machine,"validate"))
+        self.use(patch.object(machine.seed,"private_record",side_effect=lambda p:state if p == marker else receipt))
+        owner = SimpleNamespace(c=c)
+        with patch.object(Path,"read_bytes",return_value=b"new"):
+            services.Host.machine(owner)
+            self.assertEqual(owner.owner,plan)
+            self.assertEqual(owner.machine_done,state["done"])
+        with patch.object(Path,"read_bytes",return_value=b"third"), self.assertRaises(machine.Stop):
+            services.Host.machine(owner)
+
+    def test_verified_transfer(self):
+        c = dict(generation="test")
+        old, new = "b"*64,"c"*64
+        plan = machine.seed.digest(machine.seed.canonical([old,c]))
+        receipt = dict(binding=[self.pin,new,[]],finished=True,transfer=dict(origin=old,plan=plan))
+        self.use(patch.object(machine.seed,"private_record",return_value=receipt))
+        self.use(patch.object(machine,"RESTORE",host.JOURNAL,create=True))
+        host.JOURNAL.touch()
+        self.assertEqual(machine.plan_origin(c,new,dict(plan=plan)),old)
+        with self.assertRaises(machine.Stop):
+            machine.plan_origin(c,"d"*64,dict(plan=plan))
+        receipt["finished"] = False
+        with self.assertRaises(machine.Stop):
+            machine.plan_origin(c,new,dict(plan=plan))

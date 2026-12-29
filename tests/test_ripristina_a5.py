@@ -28,13 +28,22 @@ class Site(unittest.TestCase):
         journal = self.tmp/"journal"
         target = self.tmp/"site"
         media = self.tmp/"media"
-        tar = self.tmp/"archive"
-        tar.touch()
+        tar = type("Archive", (), dict(size=1))()
         paths = list(map(str,[media,target]))
-        data = dict(generation="test",backup=dict(generation="test",sample={}),sample={},
+        fixture = dict(generation="test",iamKind="keycloak-ouf",paths=dict(root=str(target)))
+        data = dict(machine=fixture, executables=host.executables("test",fixture), revision="a"*40, transfer=dict(origin="b"*64),
+                    generation="test",backup=dict(generation="test",sample={}),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,self.pin),
                     catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"}),
                     units=[host.BOOT],enabled=[host.BOOT],paths=paths,account={})
+        self.use(patch.object(host,"executables",return_value=data["executables"]))
+        self.use(patch.object(host,"revision",return_value=data["revision"]))
+        self.use(patch.object(host,"transfer",return_value=data["transfer"]))
+        self.use(patch.object(host.os,"sync",create=True))
+        self.use(patch.object(host,"notice"))
+        self.use(patch.object(host,"command"))
+        self.use(patch.object(host.m,"account_ids"))
+        gate = self.use(patch.object(host,"ingress"))
         self.use(patch.object(host,"generation",return_value=target))
         self.use(patch.object(host,"selected",return_value=paths))
         self.use(patch.object(host,"digest_file",return_value=digest_file(machine)))
@@ -62,7 +71,9 @@ class Site(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 host.restore(data,tar,self.pin,lambda cfg:None)
             self.assertFalse(json.loads(journal.read_text())["finished"])
+            self.assertTrue(gate.call_args.args[1])
         host.restore(data,tar,self.pin,lambda cfg:None)
+        self.assertFalse(gate.call_args.args[1])
         self.assertEqual((unpack.call_count,activate.call_count,check.call_count),(1,2,2))
         with self.assertRaises(Held):
             host.restore(data,tar,self.pin,lambda cfg:None)
@@ -91,7 +102,7 @@ class Site(unittest.TestCase):
         self.use(patch.object(host,"resume"))
         self.use(patch("tools.platform_restart.identity.maintenance_lock"))
         seal = self.use(patch.object(host.cold,"seal"))
-        self.use(patch.object(host,"command",side_effect=["","running"]))
+        self.use(patch.object(host,"command",side_effect=["","","running"]))
         with self.assertRaises(Held):
             host.stopped_copy({},self.tmp,dict(enabled=[host.BOOT]))
         seal.assert_not_called()
@@ -117,14 +128,14 @@ class Site(unittest.TestCase):
             cli.fetch(*args)
         self.assertEqual(ssh.call_count,1)
         with patch.object(cli.cold,"opened") as opened:
-            opened.return_value.__enter__.return_value = ({},None)
+            opened.return_value.__enter__.return_value = (dict(opening=self.pin),None)
             with patch.object(host,"inventory",side_effect=Held("A5_DATABASES")), self.assertRaises(Held):
                 cli.fetch(*args)
             self.assertEqual(ssh.call_count,2)
             with patch.object(host,"inventory"):
                 self.assertEqual(cli.fetch(*args),info)
         self.assertTrue(opened.call_args.kwargs["off_host"])
-        self.assertEqual(ssh.call_args.args[-3:],("conferma",run,info["pin"]))
+        self.assertEqual(ssh.call_args.args[-4:],("conferma",run,info["pin"],self.pin))
 
     def test_pc_preserves_daily_and_previous_months(self):
         day = 86400*1000000
@@ -138,8 +149,8 @@ class Site(unittest.TestCase):
         run = "0"*20
         (self.tmp/run).mkdir()
         (self.tmp/run/"manifest.json").touch()
-        with patch.object(cli.cold,"manifest"):
-            cli.acknowledge(run,self.pin)
+        with patch.object(cli.cold,"manifest",return_value=dict(openingSha256=sha(self.pin.encode()))):
+            cli.acknowledge(run,self.pin,self.pin)
         with self.assertRaises(Held):
             cli.monitor()
 

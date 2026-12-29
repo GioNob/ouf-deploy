@@ -28,6 +28,7 @@ from tools.module_release import frame_spec
 from tools.site_profile.d213 import FIRST_SECRETS as ACCESS_SECRETS, MODULES
 
 STATE = Path("/var/lib/ouf-a5.json")
+RESTORE = Path("/var/lib/ouf-ripristino.json")
 STEPS = ("pacchetti", "utenti", "docker", "reti", "autorita", "materiali")
 PACKAGES = (*seed.PACKAGES, "ca-certificates", "iproute2", "iptables", "nftables", "diffutils", "busybox-static",
             "python3", "python3-yaml", "python3-requests", "python3-jsonschema", "age",
@@ -164,6 +165,21 @@ def inspect_network(net, name, subnet, owner, *, members=()):
             and [row["Subnet"] for row in net["IPAM"]["Config"]] == [subnet]
             and matches("[a-f0-9]{64}", net["Id"]), "Rete occupata o diversa da quella richiesta")
     return net["Id"]
+
+
+def plan_origin(c, current, state):
+    """Il piano storico resta valido solo sulla destinazione verificata del trasferimento."""
+    if state is None or not os.path.lexists(RESTORE):
+        return current
+    journal = seed.private_record(RESTORE)
+    pin, destination, _ = journal["binding"]
+    transfer = journal.get("transfer", {})
+    origin = transfer.get("origin")
+    require(journal["finished"] is True and destination == current and matches("[a-f0-9]{64}", pin)
+            and matches("[a-f0-9]{64}", origin)
+            and transfer["plan"] == state["plan"] == seed.digest(seed.canonical([origin,c])),
+            "Ricostruzione incompleta o trasferimento non valido")
+    return origin
 
 
 def converge(c, host, apply):
@@ -340,9 +356,32 @@ def install_packages(c, bundle):
         run(*apt(files), "-y")
 
 
-def accounts(c, started, apply=False):
+def account_ids(c, expected, resume):
+    """Controllare entrambi i nomi e tutti i numeri prima di creare il primo gruppo."""
     import pwd
     import grp
+    require(set(expected) == {"runner","custodian"} and all(
+        len(pair) == 2 and all(type(n) is int and 0 < n < 2**32-1 for n in pair)
+        for pair in expected.values()) and all(len(set(column)) == 2 for column in zip(*expected.values())),
+        "Identificativi account non validi")
+    for role, name in (("runner", c["runnerAccount"]), ("custodian", c["custodian"])):
+        uid, gid = expected[role]
+        require(gid not in {row[0] for row in MODULES.values()}, "GID riservato")
+        for lookup, key, attr, wanted in (
+                (pwd.getpwnam,name,"pw_uid",uid), (pwd.getpwuid,uid,"pw_name",name),
+                (grp.getgrnam,name,"gr_gid",gid), (grp.getgrgid,gid,"gr_name",name)):
+            try:
+                entry = lookup(key)
+            except KeyError:
+                continue
+            require(resume and getattr(entry,attr,None) == wanted, "UID o GID occupato per "+name)
+
+
+def accounts(c, started, apply=False, *, expected=None):
+    import pwd
+    import grp
+    if expected is not None:
+        account_ids(c, expected, started)
     result = {}
     for key, name, shell in (("runner", c["runnerAccount"], "/usr/sbin/nologin"),
                              ("custodian", c["custodian"], "/bin/bash")):
@@ -354,13 +393,16 @@ def accounts(c, started, apply=False):
             try:
                 grp.getgrnam(name)
             except KeyError:
-                pass
+                if apply and expected is not None:
+                    run("groupadd", "--gid", str(expected[key][1]), name)
             else:
-                raise Stop("Gruppo già presente per " + name)
+                require(expected is not None, "Gruppo già presente per " + name)
             if not apply:
                 continue
             flags = ["--system"] if key == "runner" else []
-            run("useradd", *flags, "--user-group", "--no-create-home", "--home-dir", home,
+            ids = ["--user-group"] if expected is None else [
+                "--uid", str(expected[key][0]), "--gid", str(expected[key][1])]
+            run("useradd", *flags, *ids, "--no-create-home", "--home-dir", home,
                 "--shell", shell, name)
             account = pwd.getpwnam(name)
         uid, gid = account.pw_uid, account.pw_gid
@@ -500,8 +542,9 @@ class Host:
         self.root = Path(c["paths"]["root"])
         self.bundle = Path(c["paths"]["bundle"])
         self.ca = Path(table.issuer_path(c["generation"])).parent
-        self.machine = seed.digest(Path("/etc/machine-id").read_bytes())
         self.state = seed.private_record(STATE) if os.path.lexists(STATE) else None
+        current = seed.digest(Path("/etc/machine-id").read_bytes())
+        self.machine = plan_origin(c, current, self.state)
 
     def preflight(self, state):
         self.progress = state

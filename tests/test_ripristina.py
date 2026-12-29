@@ -1,5 +1,6 @@
 from pathlib import Path
 import tarfile
+from unittest.mock import MagicMock
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -107,20 +108,25 @@ class Recovery(unittest.TestCase):
                 producer(out)
             return dict(plainSha256=digest_file(target), cipherSha256=digest_file(target),
                         plainBytes=target.stat().st_size, cipherBytes=target.stat().st_size)
-        def decrypt(age, identity, source, target, row):
-            target.write_bytes(source.read_bytes())
+        def process(args, **kw):
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout = Path(args[-1]).open("rb")
+            child.__exit__.side_effect = lambda *a: child.stdout.close()
+            child.wait.return_value = 0
+            return child
         src = self.root/"file"
         src.write_bytes(b"original")
         folder = self.root/"copy"
         def pack(out):
             with tarfile.open(fileobj=out, mode="w|") as archive:
                 archive.add(src, arcname="srv/a")
-        with patch.object(cold, "encrypt", encrypt), patch.object(cold, "decrypt", decrypt), \
+        with patch.object(cold, "encrypt", encrypt), patch.object(cold.subprocess, "Popen", process), \
                 patch.object(cold.Host, "origin", return_value=self.pin):
             pin = cold.seal(folder, dict(minFreeMiB=0), dict(paths=["/srv/a"]), pack)
             with cold.opened(folder, pin, src) as (data, path):
                 self.assertEqual(data["paths"], ["/srv/a"])
-                self.assertTrue(path.is_file())
+                self.assertGreater(path.size, 0)
             with self.assertRaises(Held), cold.opened(folder, "1"*64, src):
                 pass
             (folder/"host-files.age").write_bytes(b"broken")
