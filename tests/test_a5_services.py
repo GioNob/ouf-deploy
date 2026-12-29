@@ -206,9 +206,9 @@ class Services(unittest.TestCase):
         net = dict(IPAddress="10.8.0.4",NetworkID="a"*64,Aliases=[],IPAMConfig=dict(IPv4Address="10.8.0.4"))
         def inspect(running):
             return json.dumps([cid,"/test-a-iam","image","no",64<<20,{"test-net":net},running,{}])
-        host.docker.side_effect = [cid,inspect(False),cid,inspect(True)]
+        host.docker.side_effect = [cid,inspect(False),"exited 137",cid,inspect(True)]
         self.assertEqual(app.start("iam",args,"image",cid),cid)
-        self.assertEqual(host.docker.call_args_list[2].args,("start",cid))
+        self.assertEqual(host.docker.call_args_list[3].args,("start",cid))
         net["IPAddress"]="10.8.0.5"
         host.docker.side_effect = [cid,inspect(True)]
         with self.assertRaises(s.Stop):

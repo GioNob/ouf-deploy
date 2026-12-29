@@ -65,7 +65,10 @@ def diagnosis(value):
     return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
                 motivo=REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
-                                            if k in ROLES and v in CONTAINERS})
+                                            if k in ROLES and v in CONTAINERS},
+                spenti={k:[x for x in v if re.fullmatch("[ -~]{1,240}", x)
+                           and not re.search("[A-Za-z0-9+/=_-]{32}", x)][:7]
+                        for k,v in row.get("stopped", {}).items() if k in ROLES})
 
 
 def parser():
