@@ -13,7 +13,7 @@ import zipfile
 from tools.module_release import contract
 from tools.platform_restart.mirror import base, file_hash, inventory
 from tools.row_model_profiles import H as hash_json, fields, load, require
-from . import catalogues, d213
+from . import catalogues, d213, first_features
 from .csv_config import flatten
 from .generate import Invalid, _publish, _write
 
@@ -133,23 +133,23 @@ def properties(site, ctx, directory, policy):
                   pin_uri=urls["exchange"] + pin["path"], attest_uri=model+"attest",
                   invalidate_uri=model+"catalog-changed", token_endpoint=urls["issuer"]+"/protocol/openid-connect/token",
                   client_id=clients["semantic"], client_secret_file="/private/client-semantic")
-    row = dict(enabled=True, v2_enabled=True, remote_enabled=True, live_catalog=True,
-               csv_local_key_enabled=True, csv_key_file="/private/csv-semantic", csv_reader_proofs_v1=True,
-               families_enabled=True, codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True,
-               index_readers=clients["ingestion"]+","+clients["udp"], remote=remote)
-    providers = dict(source_policy="MIRROR_ONLY", schema_gov=dict(enabled=False),
-                     ontopia_mirror=dict(enabled=True, snapshot_directory=str(directory), manifest_sha256=directory.name,
+    row = dict(csv_key_file="/private/csv-semantic", index_readers=clients["ingestion"]+","+clients["udp"], remote=remote)
+    providers = dict(source_policy="MIRROR_ONLY", schema_gov=dict(enabled=first_features.enabled("external")),
+                     ontopia_mirror=dict(enabled=first_features.enabled("mirror"), snapshot_directory=str(directory),
+                                         manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
-    publication = dict(enabled=True, policy_ref="D-180")
+    providers["live"] = dict(gateway_auth=dict(enabled=first_features.enabled("external")))
+    publication = dict(policy_ref="D-180")
     workload = clients["mcp"]
     settings = flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
-                        providers=providers, row_model=row, column_meaning_enabled=True,
+                        providers=providers, row_model=row,
                         delegation=dict(key_file="/config/semanticReadKey", workload=workload),
                         discovery_delegation=dict(key_file="/config/semanticDiscoveryKey", workload=workload),
                         proposal_receipt=dict(key_file="/private/semantic-proposal", workload=workload,
                                               issuer=urls["issuer"], audience=site["audience"]),
-                        review_batch=dict(enabled=True), ontopia_publication=publication),
+                        ontopia_publication=publication),
                    "ouf.semantic.")
+    settings.update(flatten(first_features.switches("semantic"), "ouf.semantic."))
     if "weekly" in policy:
         # Spring reads this overlay once, before binding the provider and row-model beans.
         updates = directory.parent.parent / "ontopia-updates"

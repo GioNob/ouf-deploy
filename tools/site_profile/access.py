@@ -126,12 +126,18 @@ def check_scopes(scopes):
     return scopes
 
 
-def published(resources):
+def published(resources, *, source=False):
     endpoints = [r["body"] for r in resources if r["kind"] == "routes" and r["id"] == "public-mcp-endpoint"]
     require(len(endpoints) == 1 and endpoints[0].get("uri") == "/mcp", "Gateway public-mcp-endpoint")
     raw = endpoints[0].get("plugins", {}).get("openid-connect", {}).get("scope")
     require(isinstance(raw, str), "Gateway scope MCP")
-    return check_scopes(raw.split(" "))
+    scopes = raw.split(" ")
+    if source:
+        # Keep the publisher bytes intact for the executor. Narrow only the installed endpoint.
+        from .human import PROPOSALS
+        require(len(scopes) == len(set(scopes)), "Gateway scope MCP duplicato")
+        scopes = [s for s in scopes if s not in PROPOSALS.values()]
+    return check_scopes(scopes)
 
 
 def same_scopes(expected, actual, label):
@@ -174,7 +180,7 @@ def verified(folder, candidate, computed):
         else:
             require(CHALLENGE not in supplied, "Previous MCP metadata")
             return supplied
-        projected = oauth(supplied["gateway.issuerUrl"], public, published(resources))
+        projected = oauth(supplied["gateway.issuerUrl"], public, published(resources, source=True))
         for key in projected.keys() & supplied.keys():
             require(supplied[key] == projected[key], "Previous MCP metadata or challenge")
         return supplied | projected
@@ -219,7 +225,7 @@ def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
     from .foundation import ingress_rows
     ingress_rows(site, bundle["resources"])
-    scopes = published(bundle["resources"])
+    scopes = published(bundle["resources"], source=True)
     urls = origins(site)
     expected = oauth(urls["issuer"], urls["public"], scopes)
     projected = copy.deepcopy(bundle)
@@ -239,7 +245,9 @@ def transport(site, bundle):
                 "Gateway control identity")
         ids = [r["id"] for r in projected["resources"] if r["kind"] == "routes"]
         require(len(ids) == len(ROUTES) and set(ids) == ROUTES.keys(), "Gateway route inventory")
-        from . import csv_limits
+        from . import csv_limits, surfaces
+        surfaces.check_review_routes({r["id"]:r["body"] for r in projected["resources"] if r["kind"] == "routes"},
+                                     site["access"]["clients"]["ths"])
         csv_limits.gateway(projected["resources"], project=True)
     require((ctrl["container"], ctrl["port"]) not in destinations, "Control and module listener collision")
     destinations[ctrl["container"], ctrl["port"]] = "control"
@@ -253,6 +261,7 @@ def transport(site, bundle):
         if managed:
             require(body.get("status", 1) == 1, "Gateway route disabled")
         if r["id"] == "public-mcp-endpoint":
+            body["plugins"]["openid-connect"]["scope"] = " ".join(scopes)
             challenge = body["plugins"].get("response-rewrite", {}).get("headers", {}).get("set", {})
             require(challenge.get("WWW-Authenticate") == expected[CHALLENGE], "Gateway OAuth challenge")
         if "upstream" not in body:
@@ -327,14 +336,13 @@ def transport(site, bundle):
                     and body["plugins"].get("serverless-pre-function") and "openid-connect" not in body["plugins"]
                     for r in projected["resources"] for body in [r["body"]]), "THS Onboarding GET/POST")
     if managed:
-        from tools.privileged_executor.gateway_policy import KINDS, discovery_routes
+        from tools.privileged_executor.gateway_policy import KINDS
         decision, = [r["body"] for r in projected["resources"] if r["id"] == "semantic-human-decision"]
         oidc = decision["plugins"].get("openid-connect", {})
         require(oidc.get("required_scopes") in (["ouf.semantic.approve"], ["ouf.semantic.approve", "ouf.semantic.reject"]),
                 "semantic — scope di decisione non riconosciuto")
         # This shared route admits the designated reviewer. Semantic checks the actual choice per item.
         oidc["required_scopes"] = ["ouf.semantic.approve", "ouf.semantic.reject"]
-        projected["resources"].extend(discovery_routes(bundle["resources"], executor_values(site)))
         # The approval summary and the executor read kinds and ids in this order.
         projected["resources"].sort(key=lambda r: (KINDS.index(r["kind"]), r["id"]))
     return projected
@@ -344,7 +352,7 @@ def gateway(site, folder, staging, urls, data):
     a = site["access"]
     before = verified(folder, a["previousGateway"], {}) if "modules" in site["origin"] else dict(resources=[])
     materialized = verified(folder, a["gateway"], gateway_values(site, urls, data))
-    scopes = published(materialized["resources"])
+    scopes = published(materialized["resources"], source=True)
     same_scopes(scopes, a["humanScopes"], "Gateway e client chatbot")
     a["humanScopes"] = scopes
     _write(staging / "gateway-materialized.json", materialized)
@@ -586,6 +594,7 @@ def prepare(site, folder, staging, uids):
            "statePort installationId timeoutSeconds catalogHash openData control gateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
            "operatorRole owner renewSeconds certificates codeRoot"
+           + (" csvTerms" if "nativeMode" in a["control"] else "")
            + (" previousGateway" if "modules" in site["origin"] else "")
            + (" certificateSettings" if cert else ""))
     urls = origins(site)

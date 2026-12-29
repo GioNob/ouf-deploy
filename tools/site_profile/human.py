@@ -29,6 +29,9 @@ ADMIN = "authorization.policy.admin"
 REJECT = "ouf.semantic.reject"
 DISCOVERY = "ouf.semantic.discovery.operations."
 MATERIALIZE = "udp.materialization.retry"
+PROPOSALS = {"create": "ouf.semantic.propose", "validate": "ouf.semantic.review.prepare",
+             "review": "ouf.semantic.approval.request", "read": "ouf.semantic.proposal.read"}
+PROPOSAL_ROUTES = {"semantic-human-proposal-"+op: cap for op, cap in PROPOSALS.items()}
 WORKFLOW = "onboarding:ouf.workflow.ths.gateway-base-url"
 PICKER = "trusted-human-managed-file-picker"
 REVIEW = "trusted-human-onboarding-review"
@@ -46,9 +49,18 @@ PAGES = {
                                    ("trusted-human-managed-file-preview-get", "trusted-human-managed-file-actions-post"),
                                    (WORKFLOW,), transport=("ouf.managed-source.preview",)),
     "onboarding": Page("openData", "Pratica del titolare, conferma, modifiche, ripresa e tentativi", (WRITE,), (WRITE,),
-                       (REVIEW,), ("trusted-human-onboarding-approvals-get", "trusted-human-onboarding-approvals-post"),
+                       (REVIEW,), ("trusted-human-onboarding-approvals-get", "trusted-human-onboarding-approvals-post",
+                                   *PROPOSAL_ROUTES, "semantic-human-terms", "semantic-artifact-search"),
                        (WORKFLOW, "onboarding:ouf.onboarding.row-model.enabled",
-                        "onboarding:ouf.onboarding.row-model.v2-enabled", "onboarding:ouf.onboarding.csv-meaning-review-enabled")),
+                        "onboarding:ouf.onboarding.row-model.v2-enabled", "onboarding:ouf.onboarding.csv-meaning-review-enabled",
+                        *("onboarding:ouf.onboarding.csv-terms."+k for k in ("namespace", "owner-ref", "authority-ref"))),
+                       transport=(*PROPOSALS.values(), "ouf.semantic.search", "ouf.semantic.review")),
+    "onboarding/recoveries": Page("operatore", "Quarantene, ricerca, lavori UDP e mandati dell’ente",
+        ("ingestion.quarantine.read", DISCOVERY+"read", MATERIALIZE),
+        ("ouf.ingestion.quarantine.retry", DISCOVERY+"resume", MATERIALIZE), (REVIEW,),
+        (QUARANTINE+"list", JOB+"list", "semantic-discovery-operations-read",
+         "semantic-discovery-operations-resume", QUARANTINE+"retry", JOB+"review", JOB+"retry"),
+        (WORKFLOW, "udp:ouf.udp.materialization-recovery.enabled", "onboarding:ouf.authorization.analysis-mandate.enabled")),
     "semantic": Page("titolare", "Proposta singola o gruppo, anche con modifiche o rifiuto",
                      ("ouf.semantic.review",), ("ouf.semantic.approve", REJECT, "ouf.semantic.publish"),
                      ("trusted-human-semantic-review",), ("semantic-human-card", "semantic-human-decision", "semantic-human-publish"),
@@ -85,7 +97,8 @@ if first_features.enabled("tableReview"):
     PAGES["table-review"] = Page("titolare", "Revisione di una tabella della propria pratica",
         ("ouf.source.analysis.table-review.read",),
         tuple("ouf.source.analysis.table-review."+op for op in ("patch", "submit", "confirm")),
-        (REVIEW,), flags=(WORKFLOW, "onboarding:ouf.workflow.table-review.mcp-url"))
+        (REVIEW,), flags=(WORKFLOW, *("onboarding:ouf.workflow.table-review."+key
+                    for key in ("mcp-url", "semantic-context-url", "semantic-challenge-url"))))
 
 INTERNAL = {
     "quarantena": Page("operatore", "Voce in quarantena dell’ente, nuovo tentativo sulla versione letta",
@@ -105,7 +118,7 @@ INTERNAL = {
 }
 MATRIX = PAGES | INTERNAL
 OPERATOR = sorted({cap for row in MATRIX.values() if row.role == "operatore" for cap in row.read+row.decide})
-THS_ONLY = {*OPERATOR, RELEASE, REJECT, WRITE, ADMIN, MANAGE, RUN_LINK, SEM_LINK,
+THS_ONLY = {*OPERATOR, *PROPOSALS.values(), RELEASE, REJECT, WRITE, ADMIN, MANAGE, RUN_LINK, SEM_LINK,
             "ouf.managed-source.file.expiry.manage", "ouf.analysis.mandate.revoke",
             *("ouf.source.analysis.table-review."+op for op in ("read", "patch", "submit", "confirm")),
             "ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review",

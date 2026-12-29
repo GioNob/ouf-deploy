@@ -65,6 +65,9 @@ def properties(site, ctx, role):
         "ouf.authorization.registry-token-file": "/tokens/"+role+"/policy"})
     if p.journal:
         props["ouf.ingestion.mapping-bundle.directory"] = a["storage"]["spaces"][p.journal]["target"]
+    if p.module == "ingestion":
+        from . import first_features
+        props["ouf.ingestion.acquisition-reader"] = str(first_features.enabled("readers")).lower()
     if p.module == "udp":
         props["ouf.udp.lake.tenant-id"] = site["tenant"]
     return props

@@ -7,7 +7,7 @@ import zipfile
 
 from tools.module_release import contract
 from tools.row_model_profiles import load, require
-from tools.site_profile import access, d213, first_features, foundation, postgres
+from tools.site_profile import access, csv_config, d213, first_features, foundation, postgres
 from tools.site_profile.d213 import MODULES
 
 REPO = Path(__file__).resolve().parents[2]
@@ -181,6 +181,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         eligibleFrom=None, schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081, ip=ip(42), uid=11235,
                      image=cfg["control"], nativeMode=settings["nativeMode"], sources=settings["nativeSources"]),
+        csvTerms=csv_config.term_settings(site["domain"], settings.get("csvTerms", {})),
         openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
         m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
@@ -203,5 +204,5 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     if not cfg.get("offlineDelivery"):
         site["postgres"].update(postgres.target(site, settings.get("postgres", {}))["values"])
     bundle = access.verified(inbox, a["gateway"], computed)
-    a["humanScopes"] = access.published(bundle["resources"])
+    a["humanScopes"] = access.published(bundle["resources"], source=True)
     return site

@@ -56,6 +56,42 @@ class FirstSite(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "certificate-settings"):
             access.transport(s, bundle)
 
+    def test_csv_terms(self):
+        from tools.site_profile import csv_config
+        site = self.render()
+        terms = site["access"]["csvTerms"]
+        source = self.published(site)
+        self.assertEqual(site["access"]["humanScopes"], ["mcp.connect", "ouf.semantic.search"])
+        with self.assertRaisesRegex(ValueError, "Scope riservato"):
+            access.published(source["resources"])
+        projected = access.transport(site, source)
+        self.assertEqual(access.published(projected["resources"]), site["access"]["humanScopes"])
+        self.assertEqual(terms["namespace"], "https://"+site["domain"]+"/id/terms/")
+        self.assertIn(site["domain"], terms["owner-ref"])
+        self.assertIn(site["domain"], terms["authority-ref"])
+        own = dict(terms, namespace="https://terms.example/id#", **{"owner-ref":"urn:org:owner"})
+        self.assertEqual(self.render(csvTerms=own)["access"]["csvTerms"], own)
+        for key, value in (("namespace","not-absolute/"), ("namespace","https://terms.example/no-end"),
+                           ("namespace","https://user@terms.example/"), ("authority-ref","x\ny"),
+                           ("owner-ref",""), ("extra","no")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                csv_config.term_settings(site["domain"], {key:value})
+
+    def test_reject_wrong_ths_and_unprotected_recovery(self):
+        site = self.render()
+        for rid, target, key, wrong in (
+            ("semantic-human-proposal-review", "labels", "ouf-ths-client-id", site["access"]["clients"]["human"]),
+            ("r4a-ingestion-human-quarantine-list", "labels", "ouf-exposure", "public"),
+            ("r4a-udp-human-materialization-list", "oidc", "required_scopes", []),
+            ("semantic-discovery-operations-resume", "oidc", "ssl_verify", False),
+        ):
+            bundle = self.published(site)
+            body = next(r["body"] for r in bundle["resources"] if r["id"] == rid)
+            field = body["labels"] if target == "labels" else body["plugins"]["openid-connect"]
+            field[key] = wrong
+            with self.subTest(route=rid), self.assertRaises(ValueError):
+                access.transport(site, bundle)
+
     def test_human_recovery(self):
         s = self.render()
         a = s["access"]
@@ -162,13 +198,16 @@ class FirstSite(unittest.TestCase):
             if name in human.PAGES:
                 for verb, actions in zip(("GET","POST"),surfaces.ACTIONS[name]):
                     for action in ([""] if verb == "GET" else [])+actions.split():
+                        if name == "onboarding/recoveries":
+                            action = action.replace("/x", "/{id}")
                         handlers.add(("onboarding",verb,("/trusted-human/"+name+"/"+action).rstrip("/")))
             for rid in page.owners:
                 route = routes[rid]
-                spec = (surfaces.ROUTES | surfaces.DISCOVERY_ROUTES)[rid]
+                spec = surfaces.ROUTES[rid]
                 if name in human.INTERNAL:
                     route["labels"]["ouf-exposure"] = "internal"
-                route["plugins"]["openid-connect"] = dict(required_scopes=surfaces.SCOPES[rid])
+                if rid not in surfaces.NEW_SCOPES:
+                    route["plugins"]["openid-connect"] = dict(required_scopes=surfaces.SCOPES[rid])
                 handlers.add((access.SERVICES[spec.service],spec.methods,route["uri"].replace("*","{id:.+}")))
         result = {k:dict(permission=human.UPLOAD, roles=[plan["roles"]["titolare"]]) for k in surfaces.TOOLS}
         result["ouf.wait"] = dict(boundRead=["source.analysis.read"])

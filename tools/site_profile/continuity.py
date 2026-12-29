@@ -276,8 +276,14 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
             record["boundRead"] = sorted(v["toolName"] for v in tools if v["operationClass"] == "READ" and v != item)
             require(record["boundRead"], "Nessuna lettura delegabile")
             return record
-        permitted = roles(plan, permission, permission in authorization.DETAIL)
-        require(permitted and ("requiredScope" not in item or item["requiredScope"] in plan["scopes"]["human"]),
+        # These tools still appear in tools/list. Their scopes belong exclusively to THS.
+        client = "ths" if permission in authorization.human.PROPOSALS.values() else "human"
+        if client == "ths":
+            require(permission == "ouf."+name and permission not in plan["scopes"]["human"],
+                    "Comando riservato alla pagina "+name)
+            record["client"] = client
+        permitted = roles(plan, permission, permission in authorization.DETAIL, client=client)
+        require(permitted and ("requiredScope" not in item or item["requiredScope"] in plan["scopes"][client]),
                 "Permesso HUMAN "+permission)
         if owner == "mcp" and name.startswith("source.analysis."):
             require(cap == "ouf."+name and "registerAnalysisTool(" in kernel and '"'+name+'"' in analysis

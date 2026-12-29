@@ -45,8 +45,18 @@ def bundle(site, folder, checkout):
             "print(json.dumps(oauth_profile_values(json.loads(sys.argv[1]),{'requiredScope':'mcp.connect'},"
             "codelist_doubts=True,include_row_model=True,include_row_model_v2=True)))",
             json.dumps(dict(publicApiBaseUrl=urls["public"], issuerUrl=urls["issuer"]))], cwd=checkout)
-        scopes = access.published(load(out/"bundle.json")["resources"])
-        require(json.loads(from_gateway) == access.oauth(urls["issuer"], urls["public"], scopes), "OAuth contract")
+        resources = load(out/"bundle.json")["resources"]
+        scopes = access.published(resources, source=True)
+        original = json.loads(from_gateway)
+        metadata = json.loads(original[access.META])
+        advertised = metadata["scopes_supported"]
+        endpoint, = [r["body"] for r in resources if r["id"] == "public-mcp-endpoint"]
+        expected = access.oauth(urls["issuer"], urls["public"], scopes)
+        message = json.loads(expected[access.META])
+        message["scopes_supported"] = advertised
+        require(endpoint["plugins"]["openid-connect"]["scope"] == " ".join(advertised)
+                and metadata == message and original[access.CHALLENGE] == expected[access.CHALLENGE].replace(
+                    'scope="'+" ".join(scopes)+'"', 'scope="'+" ".join(advertised)+'"'), "OAuth contract")
         with zipfile.ZipFile(out/"bundle.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in ("bundle.json", "manifest.json", "SHA256SUMS"):
                 archive.writestr(zipfile.ZipInfo(name), (out/name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)

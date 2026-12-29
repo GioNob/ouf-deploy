@@ -12,8 +12,8 @@ from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
 from test_site_access import package, synthetic
-from tools.privileged_executor.gateway_policy import ROUTES, DISCOVERY_ROUTES
-from tools.site_profile import control
+from tools.privileged_executor.gateway_policy import ROUTES
+from tools.site_profile import control, human, surfaces
 
 
 def publisher(folder, site):
@@ -58,7 +58,7 @@ def publisher(folder, site):
             body["plugins"]["serverless-post-function"] = dict(functions=[
                 "if #length > 8 or tonumber(length) > 10485760 then return end"])
         if name == "public-mcp-endpoint":
-            body["plugins"]["openid-connect"] = dict(scope="mcp.connect ouf.semantic.search")
+            body["plugins"]["openid-connect"] = dict(scope="mcp.connect ouf.semantic.search "+" ".join(human.PROPOSALS.values()))
             body["plugins"]["response-rewrite"] = dict(headers=dict(set={
                 "WWW-Authenticate": ref("gateway.publicMcpChallenge")}))
             body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
@@ -80,6 +80,13 @@ def publisher(folder, site):
         if name.startswith("r4a-ingestion-human-quarantine-"):
             body["labels"]["ouf-exposure"] = "internal"
             body["plugins"]["openid-connect"] = dict(bearer_only=True, ssl_verify=True)
+            body["plugins"]["serverless-post-function"] = dict(functions=["HUMAN"])
+        if name in surfaces.NEW_SCOPES:
+            body["labels"]["ouf-exposure"] = "internal"
+            if name in human.PROPOSAL_ROUTES:
+                body["labels"]["ouf-ths-client-id"] = ref("iam.thsClientId")
+            body["plugins"]["openid-connect"] = dict(bearer_only=True, ssl_verify=True,
+                                                      required_scopes=[surfaces.NEW_SCOPES[name]])
             body["plugins"]["serverless-post-function"] = dict(functions=["HUMAN"])
         if name in kit.access.NATIVE:
             body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
@@ -265,7 +272,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(services["images"]["control"], site["access"]["control"]["image"])
         bundle = self.published(site)
         routes = kit.access.transport(site, bundle)["resources"]
-        self.assertEqual({r["id"] for r in routes if r["body"].get("status",1)}, set(ROUTES) | set(DISCOVERY_ROUTES))
+        self.assertEqual({r["id"] for r in routes if r["body"].get("status",1)}, set(ROUTES))
         for row in bundle["resources"]:
             if "upstream" in row["body"]:
                 peer, = row["body"]["upstream"]["nodes"]

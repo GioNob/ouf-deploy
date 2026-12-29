@@ -1,7 +1,7 @@
 """Cross the public selectors, MVC mappings, feature flags and proposed HUMAN roles."""
 import re
 
-from tools.privileged_executor.gateway_policy import ROUTES, DISCOVERY_ROUTES
+from tools.privileged_executor.gateway_policy import ROUTES
 from tools.row_model_profiles import require
 from . import access, csv_config, first_features, human as h
 from .generate import _write
@@ -44,8 +44,12 @@ ACTIONS = {
     "resolution": ("review.js review.css api/package", "api/package/confirm"),
     "authorization": ("permissions.js permissions.css session.js api/proposals/x api/permissions",
                       "api/proposals/x/confirm api/proposals/x/reject api/revocations"),
-    "onboarding": ("review.js review.css api/x api/x/values api/x/rows api/x/rows/list "
+    "onboarding/recoveries": ("recoveries.js recoveries.css api/quarantine api/discovery api/materialization "
+                              "api/mandates api/materialization/x",
+                              "api/quarantine/x api/discovery/x api/materialization/x api/mandates/x"),
+    "onboarding": ("review.js review.css api/x api/x/term-plan api/x/values api/x/rows api/x/rows/list "
                    "api/practices/x/rows api/practices/x/rows/list row-model/x/lots/y source-api/row-model/x/y",
+                   "api/x/term-plan api/x/term-plan/advance api/x/term-plan/decision "
                    "api/x/confirm api/x/reject api/x/changes api/x/activate api/x/resume api/x/budget "
                    "api/x/rows api/practices/x/rows api/x/access api/x/continue-visible api/x/meanings source-api/row-model/x/y"),
     "semantic": ("review.js review.css api/x", "api/x/decision api/x/publish"),
@@ -55,7 +59,16 @@ ACTIONS = {
     "codelist-doubts": ("review.js review.css api/page", "api/approve"),
     "onboarding/certificate-settings": ("settings.js settings.css api/settings", "api/preview api/settings"),
 }
+NEW_SCOPES = {
+    **h.PROPOSAL_ROUTES,
+    h.QUARANTINE+"list": "ingestion.quarantine.read",
+    h.JOB+"list": h.MATERIALIZE,
+    **{"semantic-discovery-operations-"+op: h.DISCOVERY+op for op in ("read", "resume")},
+}
 SCOPES = {
+    **{rid:[scope] for rid, scope in NEW_SCOPES.items()},
+    "semantic-human-terms": ["ouf.semantic.review"],
+    "semantic-artifact-search": ["ouf.semantic.search"],
     "trusted-human-managed-file-preview-get": ["ouf.managed-source.preview"],
     "trusted-human-managed-file-actions-post": [h.PROFILE],
     "trusted-human-managed-file-upload": [h.UPLOAD],
@@ -74,10 +87,21 @@ SCOPES = {
     h.QUARANTINE+"read": ["ingestion.quarantine.read"],
     h.QUARANTINE+"retry": ["ouf.ingestion.quarantine.retry"],
     h.JOB+"review": [h.MATERIALIZE], h.JOB+"retry": [h.MATERIALIZE],
-    "semantic-discovery-operations-read": [h.DISCOVERY+"read"],
-    "semantic-discovery-operations-resume": [h.DISCOVERY+"resume"],
     "row-model-catalog-changed-retry": ["ouf.semantic.row-model.retry"],
 }
+
+
+def check_review_routes(routes, client):
+    require(bool(client), "Client THS assente")
+    for rid, scope in NEW_SCOPES.items():
+        body = routes[rid]
+        labels, plugins = body.get("labels", {}), body.get("plugins", {})
+        oidc = plugins.get("openid-connect", {})
+        require(labels.get("ouf-exposure") == "internal" and oidc.get("required_scopes") == [scope]
+                and oidc.get("bearer_only") is True and oidc.get("ssl_verify") is True
+                and plugins.get("serverless-post-function", {}).get("functions")
+                and (rid not in h.PROPOSAL_ROUTES or labels.get("ouf-ths-client-id") == client),
+                "Protezione HUMAN o client THS discordante "+rid)
 
 
 def endpoint(handlers, target, verb, path):
@@ -107,6 +131,8 @@ def page_routes(name, routes, handlers):
     reads, writes = ACTIONS[name]
     for verb, actions in (("GET", ["", *reads.split()]), ("POST", writes.split())):
         for action in actions:
+            if name == "onboarding/recoveries":
+                action = action.replace("/x", "/00000000-0000-4000-8000-000000000001")
             path = prefix+action
             require(any(covers(routes[r], verb, path) for r in page.routes)
                     and endpoint(handlers, "onboarding", verb, path), name+" — percorso mancante "+verb+" "+path)
@@ -157,13 +183,17 @@ def check(site, staging, plan, routes, handlers, service, result):
     client = "spring.security.oauth2.client.registration.ouf-ths."
     require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
             and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")
-    expected = {"ouf.workflow.table-review.mcp-url":csv_config.table_review_url(site),
-                "ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
-                "ouf.managed-file-picker.gateway-upload-url":urls["public"]+"/api/managed-sources/v1/files",
-                "ouf.semantic.discovery-recovery.operator-role":plan["roles"]["operatore"],
-                "ouf.semantic.discovery-recovery.operations-tenant":plan["tenant"]}
-    specs = ROUTES | DISCOVERY_ROUTES
+    expected = {"ouf.workflow.table-review."+key:value
+                for key, value in csv_config.table_review_urls(urls["services"]).items()}
+    terms = csv_config.term_settings(site["domain"], site["access"]["csvTerms"])
+    expected.update({"ouf.onboarding.csv-terms."+k:v for k,v in terms.items()})
+    expected.update({
+        "ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
+        "ouf.managed-file-picker.gateway-upload-url":urls["public"]+"/api/managed-sources/v1/files",
+        "ouf.semantic.discovery-recovery.operator-role":plan["roles"]["operatore"],
+        "ouf.semantic.discovery-recovery.operations-tenant":plan["tenant"]})
     values = access.executor_values(site)
+    check_review_routes(routes, plan["clients"]["ths"])
     cards = {}
     for name, page in h.MATRIX.items():
         try:
@@ -175,7 +205,7 @@ def check(site, staging, plan, routes, handlers, service, result):
                 role, key = flag.split(":")
                 require(props[role].get(key) == expected.get(key, "true"), "servizio spento "+key)
             for rid in (*page.routes, *page.owners, "authorization-ths-login"):
-                body, spec = routes[rid], specs[rid]
+                body, spec = routes[rid], ROUTES[rid]
                 paths = first_features.review_paths() if rid == h.REVIEW else list(spec.paths)
                 target = access.SERVICES[spec.service]
                 service(target)

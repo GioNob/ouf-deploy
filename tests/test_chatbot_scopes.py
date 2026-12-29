@@ -137,7 +137,7 @@ class Connector(unittest.TestCase):
         obj = prove_access.Access.__new__(prove_access.Access)
         obj.declared = None
         obj.report = Report("prova")
-        scopes = [CONNECT, SEARCH, "ouf.semantic.propose"]
+        scopes = [CONNECT, SEARCH, "ouf.semantic.read"]
         metadata = access.oauth(ISSUER, PUBLIC, scopes)[access.META]
         obj.plan = dict(scopes=dict(human=scopes, ths=["codelist.doubt.decide"]))
         obj.public = Mock()
