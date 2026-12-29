@@ -140,6 +140,11 @@ class Route(NamedTuple):
 
 
 AVVIO, APERTO = Stage
+TABLE_REVIEW = "/api/internal/v1/mcp/table-review/"
+TABLE_SELECTORS = {
+    "ths-table-review-"+op: "^"+TABLE_REVIEW+r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"+suffix+"$"
+    for op, suffix in (("read", ""), ("patch", "/patch"), ("submit", "/submit"), ("confirm", "/confirm"))
+}
 PUBLIC = "gateway.publicApiHost"
 INTERNAL = "gateway.sourceApi.internalHost"
 EXCHANGE = "gateway.rowModel.exchangeHost"
@@ -315,7 +320,9 @@ ROUTES = {
     "trusted-human-onboarding-lifecycle-get": Route(APERTO, None, "GET", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
     "trusted-human-onboarding-lifecycle-post": Route(APERTO, None, "POST", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
     "trusted-human-onboarding-lifecycle-put": Route(APERTO, None, "PUT", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
-    "trusted-human-onboarding-review": Route(APERTO, None, "GET POST", ("/trusted-human/onboarding/*",), "ouf-onboarding"),
+    "trusted-human-onboarding-review": Route(APERTO, None, "GET POST", ("/trusted-human/onboarding/*", "/trusted-human/table-review/*"), "ouf-onboarding"),
+    **{rid: Route(APERTO, None, "GET" if rid == "ths-table-review-read" else "POST",
+                  (TABLE_REVIEW+"*",), "ouf-mcp-server") for rid in TABLE_SELECTORS},
     "trusted-human-onboarding-sources-get": Route(APERTO, None, "GET", ("/api/onboarding/v1/sources",), "ouf-onboarding"),
     "trusted-human-onboarding-sources-post": Route(APERTO, None, "POST", ("/api/onboarding/v1/sources",), "ouf-onboarding"),
     "trusted-human-open-data": Route(APERTO, None, "GET", ("/trusted-human/published-data/api/open-data",), "ouf-onboarding"),

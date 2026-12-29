@@ -148,7 +148,7 @@ def review_denials(session):
            "Scope della pagina mancante o offerto alla chat")
     for scope in sorted(reserved):
         session.patience(lambda: person.authorize(["mcp.connect", scope], session.users[NOBODY], reject=True))
-    session.report.add(1, "permessi dei significati, dubbi e recuperi negati alla chat", OK)
+    session.report.add(1, "permessi di tabelle, significati, dubbi e recuperi negati alla chat", OK)
 
 
 def review_routes(session):
@@ -195,6 +195,11 @@ def review_routes(session):
     for suffix in ("", "/advance", "/decision"):
         rejected(term+suffix)
     report.add(2, "piano dei significati e diniego senza CSRF", OK)
+    if "table-review" in human.PAGES:
+        table = person.public+"/trusted-human/table-review/api/"+challenge
+        for action in ("patch", "submit", "confirm", "semantic/decision"):
+            rejected(table+"/"+action)
+        report.add(2, "revisione tabelle negata senza CSRF", OK)
 
 
 def probe(session):
