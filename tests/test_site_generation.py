@@ -141,6 +141,11 @@ class Generation(unittest.TestCase):
                     self.build()
 
     def test_command(self):
+        from tools.site_profile import minima, first_site
+        from tools.module_release import protections
+        modules, _ = first_site.publisher_template()
+        for name, row in self.site["modules"].items():
+            row["memoryMiB"] = modules[name]["memoryMiB"]
         self.complete()
         path = self.root / "site.json"
         path.write_text(json.dumps(self.site))
@@ -154,11 +159,28 @@ class Generation(unittest.TestCase):
         for name, p in batch["modules"].items():
             install_contract.validate(p)
             self.assertEqual(d213.load(out / (name + ".json")), p)
+            memory = modules[name]["memoryMiB"] << 20
+            facts = dict(imageId="sha256:"+"a"*64, Config={},
+                         networks={k:dict(NetworkID="b"*64, ips=[], aliases=[]) for k in p["networks"]})
+            request = frame_spec.create_request(p, facts, "1"*64)
+            minima.compare(name, request["HostConfig"])
+            protections.verify(name, memory, request["HostConfig"])
             if name == "mcp":
                 self.assertEqual(len(list((out / "sql").glob("*.sql"))), 38)
                 continue
+            if name in generation.FILE_MODULES:
+                env = generation.project_environment(p, "synthetic-marker")
+                self.assertNotIn("synthetic-marker", json.dumps(env))
+                self.assertNotIn(p["migration"]["flyway"]["passwordEnv"], env)
+                self.assertNotIn("password", env["SPRING_APPLICATION_JSON"].lower())
+                mounts = p["install"]["binds"]
+                for target in generation.PASSWORD_TARGETS:
+                    with patch.dict(p["install"], binds=[b for b in mounts if b["target"] != target]):
+                        with self.assertRaises(contract.Held):
+                            generation.project_environment(p, "synthetic-marker")
             raw = (out / (name + ".properties")).read_bytes()
-            self.assertNotRegex(raw.decode(), "datasource|password|spring.config|jdbc:")
+            self.assertNotRegex(raw.decode().replace("spring.config.import=configtree:/database/", ""),
+                                "datasource|password|spring.config|jdbc:")
             mount, = [b for b in p["install"]["binds"] if b["target"] == "/app/config/application.properties"]
             self.assertEqual((mount["mode"], mount["sha256"]), ("ro", d213.sha(raw)))
             for key in ("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_DATASOURCE_URL", "SPRING_FLYWAY_URL"):
@@ -173,7 +195,7 @@ class Generation(unittest.TestCase):
             (self.site["origin"], "paths", ["/srv/new/stato/giornale"], "condiviso"),
             (self.site["instanceReceipt"], "system", "81", "Server"),
             (self.site["bootstrapReceipts"]["udp"], "role", "other", "bootstrap"),
-            (self.site["modules"]["udp"], "database", "old_udp", "occupato"),
+            (self.site["modules"]["udp"], "database", "old_udp", "Server o ricevuta PostgreSQL discordante"),
         ]:
             with self.subTest(key=key), patch.dict(obj, {key: wrong}), self.assertRaisesRegex(ValueError, reason):
                 self.build()
@@ -220,6 +242,7 @@ def install_plan(p, batch, root):
           patch.object(install.public_output, "fingerprint", return_value="1"*64),
           patch.object(frame_spec, "bind_facts", bind),
           patch.object(generation.instance, "password", return_value="offline"),
+          patch.object(generation, "check_database_file"),
           patch.object(generation, "approved_target", return_value=db),
           patch.object(generation.postgres, "generation_facts", return_value=observed),
           patch.object(generation.bootstrap, "mcp_scripts")):

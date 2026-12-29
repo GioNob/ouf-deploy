@@ -11,10 +11,46 @@ from .contract import SHA, digest, matches, require
 from .frame import merge_image, snapshot
 
 
+FILE_MODULES = ("ingestion", "onboarding", "udp")
+PASSWORD_TARGETS = tuple("/database/spring."+name+".password" for name in
+                         ("datasource", "datasource.hikari", "flyway"))
+
+
+def file_source(p):
+    if p.get("module") not in FILE_MODULES or "install" not in p:
+        return None
+    mounts = [row for row in p["install"].get("binds", []) if row["target"].startswith("/database/")]
+    if not mounts and not p["migration"]["flyway"].get("passwordFiles"):
+        return None
+    source = Path(p["journal"]).parent / (p["module"]+"-db")
+    require(len(mounts) == len(PASSWORD_TARGETS) and {row["target"] for row in mounts} == set(PASSWORD_TARGETS)
+            and all(row["mode"] == "ro" and Path(row["source"]) == source for row in mounts),
+            "DATABASE_FILES_REQUIRED")
+    return source
+
+
+def bootstrap_password(p):
+    return instance.password(Path(p["journal"]) / ("bootstrap-" + p["generation"]["bootstrapSha256"]))
+
+
 def environment(p, inherited=()):
-    g = p["generation"]
-    secret = instance.password(Path(p["journal"]) / ("bootstrap-" + g["bootstrapSha256"]))
+    if p.get("module") == "mcp" and "install" in p:
+        from .reprocessing import check_permit
+        check_permit(p)
+    secret = bootstrap_password(p)
+    check_database_file(p, secret)
     return project_environment(p, secret, inherited)
+
+
+def check_database_file(p, secret):
+    source = file_source(p)
+    if source:
+        import stat
+        info = source.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
+                and info.st_gid == int(p["install"]["user"].split(":")[0])
+                and stat.S_IMODE(info.st_mode) == 0o440 and source.read_bytes() == secret.encode("ascii"),
+                "DATABASE_FILE_CUSTODY")
 
 
 def project_environment(p, secret, inherited=()):
@@ -25,7 +61,8 @@ def project_environment(p, secret, inherited=()):
     if "sslmode=verify-full" not in env[key].split("?", 1)[-1].split("&"):
         env[key] += ("&" if "?" in env[key] else "?") + "sslmode=verify-full"
     if "flyway" in p["migration"]:
-        env[db["passwordEnv"]] = secret
+        if not file_source(p):
+            env[db["passwordEnv"]] = secret
         raw = dict(item.split("=", 1) for item in inherited if "=" in item).get("SPRING_APPLICATION_JSON", "{}")
         obj, _ = flyway.check_application_json(raw, db)
         require(isinstance(obj.setdefault("spring", {}), dict), "COMPETING_DATABASE_CONFIG")

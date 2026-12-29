@@ -27,6 +27,8 @@
   "operatorRole": "operator",
   "owner": "office",
   "publisher": "Editore di prova",
+  "rawRetentionDays": 90,
+  "reprocessing": {"enabled": false},
   "realm": "lab",
   "reviewOffice": "data",
   "runner": false,

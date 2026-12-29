@@ -211,6 +211,7 @@ class Rehearsal(unittest.TestCase):
         request = mini.module_request(data["inventory"], "a"*64)
         self.assertEqual(request["Entrypoint"], supervised_gate.ENTRY)
         self.assertEqual(request["Cmd"], mini.command("mcp"))
+        mini.minima.compare("mcp", request["HostConfig"])
         self.assertTrue(all(m["ReadOnly"] for m in request["HostConfig"]["Mounts"]))
         self.assertEqual(request["User"], "10005:10005")
         unit = (self.root/"ouf-prova-tls@.service").read_text()
@@ -442,7 +443,7 @@ class Rehearsal(unittest.TestCase):
         with patch.object(lab.foundation, "load", return_value=dict(uid=11234, root="/m8")), \
                 patch.object(lab, "container") as start:
             lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
-        args = start.call_args.args[2]
+        args = start.call_args.args[3]
         self.assertEqual(args[-2:], ["image", "analysis-batch"])
         self.assertEqual(args[args.index("--network")+1], "moduli")
         self.assertNotIn("--entrypoint", args)
@@ -501,7 +502,7 @@ class Rehearsal(unittest.TestCase):
         import prova_iam
         from tools.site_profile import keycloak
         site = dict(iamHost="iam.lab.test", iamPort=8443, root=str(self.root/"new"), realm="lab",
-                    recovery=dict(iam=1536), postgres=dict(container="lab-pg", network="lab"),
+                    recovery=dict(iam=2048), postgres=dict(container="lab-pg", network="lab"),
                     access=dict(certificates=dict(iam=dict(uid=1000))))
         (self.root/"new/clients").mkdir(parents=True)
         lab.save(self.root/"d213.json", dict(instanceReceipt={}))
@@ -515,7 +516,7 @@ class Rehearsal(unittest.TestCase):
         start = self.enterContext(patch.object(lab, "container", side_effect=TimeoutError))
         with self.assertRaises(TimeoutError):
             lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
-        args = start.call_args.args[2]
+        args = start.call_args.args[3]
         self.assertEqual(args[args.index("--group-add")+1], "1000")
         self.assertIn("--db=postgres", args)
         self.assertIn("--cache=local", args)
@@ -592,7 +593,7 @@ class Rehearsal(unittest.TestCase):
             ci = row["ci"]
             shutil.copyfile(source/(ci["zipSha256"]+".zip"), source/(name+".zip"))
             if name != "gateway":
-                cfg["modules"][name] = dict(ci=ci,memoryMiB=512)
+                cfg["modules"][name] = dict(ci=ci,memoryMiB=lab.first_site.publisher_template()[0][name]["memoryMiB"])
         mcp = site["modules"]["mcp"]
         cfg["modules"]["mcp"]["evidenceSha256"] = mcp["evidenceSha256"]
         shutil.copyfile(source/(mcp["evidenceSha256"]+".zip"),source/"evidence.zip")
@@ -605,6 +606,8 @@ class Rehearsal(unittest.TestCase):
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
+        (source/"csv_binding.go").write_text("const maxColumns = 1024")
+        (source/"RowModelRemoteConfiguration.java").write_text("int maxColumns = 1024;")
         lab.collect(root,source,cfg)
         inbox = root/"new/inbox"
         proof = mcp["schemaProofSha256"]+".json"
@@ -639,7 +642,7 @@ class Rehearsal(unittest.TestCase):
         self.assertTrue(a["openData"]["includeTerritorial"])
         example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
         self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
-        generated.pop("authorization")
+        # Keep the managed site, including reader roles.
         a["catalogHash"]=data["catalogHash"]
         self.assertNotIn("semanticR3", generated)
         out=root/"out"
@@ -655,7 +658,20 @@ class Rehearsal(unittest.TestCase):
                 kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
             return result
         with patch.object(lab.contract, "package", side_effect=temurin):
-            batch=lab.d213.build(generated,inbox,out)
+            from tools.site_profile import authorization, continuity, endpoints, evidence
+            def entrypoint(module, content, mains):
+                for reader in evidence.PROFILES.values():
+                    if module == reader.module:
+                        mains[module] = "fixture."+reader.main
+                return set()
+            # Synthetic archives have migrations only. The reader compiler,
+            # emitted properties, HBA and Engine plans below are the real ones.
+            control = source/"control-endpoints.json"
+            control.write_text(json.dumps(dict(image=image, endpoints=[])))
+            with (patch.object(authorization, "prepare", return_value=(generated, dict(bootstrap={}, target=None))),
+                  patch.object(authorization, "finish"), patch.object(endpoints, "inventory", entrypoint),
+                  patch.object(continuity, "check")):
+                batch=lab.d213.build(generated,inbox,out,[source]*3)
         for role in ("udp", "ingestion"):
             self.assertEqual(batch["modules"][role]["gate"]["command"],
                              ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
@@ -682,7 +698,7 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
         self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
         self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
-        self.assertEqual(12, sum(row["adapter"] == "internal" for row in rows.values()))
+        self.assertEqual(14, sum(row["adapter"] == "internal" for row in rows.values()))
         for role, value in a["pins"].items():
             self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
         self.assertEqual(5,len(batch["modules"]))

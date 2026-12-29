@@ -299,4 +299,7 @@ def resilient(spec, image_facts, request):
         return request
     from . import resilience  # The installer checks this grammar without the release modules.
     resilience.launch(spec, request, request["HostConfig"])
+    if "generation" in spec and "previousWritablePaths" in spec["generation"]:
+        from .protections import host
+        request["HostConfig"].update(host(spec["module"], request["HostConfig"]["Memory"]))
     return resilience.check_launch(spec, request, image_facts["Config"])

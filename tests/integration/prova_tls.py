@@ -15,10 +15,10 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from tools.cert_autorenew import adapters, authority, common, identity, manager, runtime, table
-from tools.module_release import supervised_gate
+from tools.module_release import protections, supervised_gate
 from tools.module_release.docker import Docker
-from tools.site_profile import renew
-from tools.site_profile.foundation import APISIX_START
+from tools.site_profile import minima, renew
+from tools.site_profile.foundation import APISIX_START, apisix_mounts
 
 
 # Only the two endpoints are stand-ins. They load their key and CA once.
@@ -110,7 +110,8 @@ def install(base, cleanup):
 
 def gateway(folder, row):
     import yaml
-    config = dict(apisix=dict(node_listen=[9080], enable_admin=False,
+    config = dict(apisix=dict(extra_lua_path="/usr/local/apisix/conf/?.lua", lua_module_hook="ouf_json_precision",
+                  node_listen=[9080], enable_admin=False,
                   ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem", listen=[dict(port=8443)])),
                   deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
                   nginx_config=dict(worker_processes=1))
@@ -119,7 +120,7 @@ def gateway(folder, row):
     routes = [dict(id="check", uri="/check", plugins={"mocking":dict(response_status=204)})]
     adapters.atomic(folder/"apisix.yaml", yaml.safe_dump(dict(routes=routes, ssls=[listener])).encode(), 636)
     runtime.update_apisix(row, "gateway")
-    # Same mode as a first installation: a copy made at start must not stop the next start.
+    # Same protected sources as the first installation.
     for name in ("config.yaml", "apisix.yaml"):
         (folder/name).chmod(0o440)
 
@@ -133,21 +134,23 @@ def module_request(inv, stamp):
               for name, dest in (("mcp", app["mount"]), ("ca.pem", "/trust/ca.pem"))]
     return dict(Image=app["imageId"], User="10005:10005", Labels={"ouf.install.plan":stamp},
                 Entrypoint=supervised_gate.ENTRY, Cmd=app["command"],
-                HostConfig=dict(NetworkMode=inv["network"], Mounts=mounts, ReadonlyRootfs=True, CapDrop=["ALL"]))
+                HostConfig=dict(NetworkMode=inv["network"], Mounts=mounts, ReadonlyRootfs=True,
+                                **protections.host("mcp", minima.LIMITS["mcp"][0] << 20)))
 
 
 def launch(cleanup, data, role, image):
     inv = data["inventory"]
     app = inv["docker"][role]
     folder = Path(inv["root"])/role
-    args = ["--name", app["name"], "--network", inv["network"], "--mount",
+    memory = minima.LIMITS[role][0] << 20
+    args = [*protections.cli(role, memory), "--name", app["name"], "--network", inv["network"], "--mount",
             f"type=bind,src={folder},dst={app['mount']},readonly"]
     if role == "gateway":
         gateway(folder, data["rows"][role])
-        args += ["--group-add", "636", "--env", "APISIX_STAND_ALONE=true", "--entrypoint", "/bin/sh",
+        args += [*apisix_mounts(folder, image), "--group-add", "636", "--env", "APISIX_STAND_ALONE=true", "--entrypoint", "/bin/sh",
                  image, "-ec", APISIX_START]
     elif role == "m8":
-        args += ["--user", f"{UID[role]}:{UID[role]}", "--read-only", "--cap-drop=ALL",
+        args += ["--user", f"{UID[role]}:{UID[role]}", "--read-only",
                  "--entrypoint", command(role)[0], image, *command(role)[1:]]
     if role == "mcp":
         stamp = authority.binding(app)
@@ -155,6 +158,7 @@ def launch(cleanup, data, role, image):
     else:
         cid = docker("create", "--pull=never", *args)
     cleanup.callback(docker, "rm", "-fv", cid)
+    protections.inspect(docker, role, memory, cid)
     docker("start", cid)
     if role == "mcp":
         deadline = time.monotonic()+15

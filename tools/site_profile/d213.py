@@ -61,7 +61,8 @@ def inputs(site, folder, inbox=None):
     if not empty:
         need(origin, "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
-                                              "approved", "returnProof", "access", "authorization", "recovery"}, "Campi della distinta non ammessi")
+                                              "approved", "returnProof", "access", "authorization", "recovery",
+                                              "rawRetentionDays", "reprocessing"}, "Campi della distinta non ammessi")
     for module in MODULES:
         row = site.get("modules", {}).get(module, {})
         common = "container ip port database role memoryMiB tmpMiB".split()
@@ -225,6 +226,8 @@ def application(site, module, row, staging, binds, ctx=None):
                     MCP_OIDC_CLIENT_SECRET_FILE=mount("mcp-client", "/private/client"),
                     MCP_FINGERPRINT_KEY_FILE=mount("mcp-fingerprint", "/private/fingerprint"),
                     OUF_ANALYSIS_RUN_ENABLED="false")
+        from tools.module_release import reprocessing
+        env.update(reprocessing.options(site, binds))
         if ctx:
             env.update(csv_config.mcp(site, ctx))
             env.update(ctx["env"][module])
@@ -245,6 +248,11 @@ def application(site, module, row, staging, binds, ctx=None):
         if not ctx:
             props["ouf.authorization.registry-token-file"] = mount(module + "-policy", "/private/policy")
     env = {}
+    if module in generation.FILE_MODULES:
+        for target in generation.PASSWORD_TARGETS:
+            mount(module+"-db", target)
+        if not ctx:
+            props["spring.config.import"] = "configtree:/database/"
     if module == "udp":
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
         env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
@@ -335,6 +343,8 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             key = "OUF_" + prefix + "_DB_"
             binding.update(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
                            effectiveDatasource="profile-env")
+            if module in generation.FILE_MODULES:
+                binding["passwordFiles"] = True
             if module == "udp":
                 binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
             rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"),
@@ -362,6 +372,9 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
     proposal = peer and bootstrap.proposal(db, peer)
     gen = dict(mode="new", database=db["database"], role=db["role"], observer=site["observer"],
                bootstrapSha256=peer and digest(proposal), environment=db_env, previousWritablePaths=site["origin"].get("paths", []))
+    if module == "mcp" and site.get("reprocessing", {}).get("enabled"):
+        gen["reprocessing"] = dict(installation=site["access"]["installationId"], tenant=site["tenant"],
+                                   option=site["reprocessing"])
     install = dict(user=user, failedName=row["container"] + "-failed", readonlyRootfs=True,
                    bindRoots=[root], binds=binds, env=[dict(name=k, value=v) for k, v in env.items()],
                    tmpfs=[dict(target="/tmp", options=f"rw,nosuid,nodev,noexec,size={row['tmpMiB']}m,mode=1777")])
@@ -433,6 +446,20 @@ def check_delivery(site, folder, policy, sources):
         _compose(projected, folder, Path(tmp), site["access"], sources, None, None, folder, None)
 
 
+def database_roles(site):
+    pg = {}
+    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
+    if "access" in site and site["origin"].get("sourceCid") is None and site["access"].get("iamKind") == "keycloak-ouf":
+        from .keycloak import DATABASE, ROLE
+        pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
+        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
+    if "access" in site:
+        from . import evidence
+        pg["evidenceRoles"] = {row["module"]: evidence.PROFILES[role].database_user
+                               for role, row in evidence.profiles(site).items()}
+    return pg
+
+
 def _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
              semantic_service, inbox, baseline):
     if original_access and "certificateSettings" in site["access"]:
@@ -472,11 +499,7 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
-    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
-    if "access" in site and pg["sourceCid"] is None and site["access"].get("iamKind") == "keycloak-ouf":
-        from .keycloak import DATABASE, ROLE
-        pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
-        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
+    pg.update(database_roles(site))
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)
@@ -551,7 +574,10 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         from .recovery import inventory
         extra["recovery"] = inventory(site, profiles, load(staging / "tls.json")["inventory"])
         if managed:
-            from . import continuity
+            from . import continuity, minima
+            minima.inventory(extra["recovery"], external_iam=site["access"]["iamKind"] == "existing-iam",
+                             bench="etcd" not in site["recovery"])
+            minima.applications(site, profiles, extra["readers"], staging, load(staging/"gateway.json"), pg)
             control = load(authorization_sources[2]/"control-endpoints.json")
             require(control["image"] == site["access"]["control"]["image"], "Endpoint controllo Gateway")
             handlers.update(("control", verb, path) for service, verb, path in control["endpoints"] if service == "control")

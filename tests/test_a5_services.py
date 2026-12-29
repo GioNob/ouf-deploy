@@ -112,12 +112,15 @@ class Services(unittest.TestCase):
         cid = "d"*64
         def docker(*args):
             calls.append(args)
+            if "{{json .HostConfig}}" in args:
+                return json.dumps(f.protections.host("control", 512 << 20))
             return cid if args[0] == "ps" else "false"
-        self.assertEqual(f.container(docker, "owner=test", "svc", ["--memory","32m","image"]), cid)
+        args = f.protections.cli("control", 512 << 20)+["image"]
+        self.assertEqual(f.container(docker, "owner=test", "svc", args, role="control"), cid)
         self.assertEqual(calls[-1], ("start", cid))
         self.assertNotIn("create", [c[0] for c in calls])
         with self.assertRaises(ValueError):
-            f.container(docker, "owner=test", "svc", [], expected="c"*64)
+            f.container(docker, "owner=test", "svc", args, expected="c"*64, role="control")
 
     def test_certificate_journal_keeps_clock_readings(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))/"giornale.json"
@@ -202,11 +205,11 @@ class Services(unittest.TestCase):
             cfg=dict(addresses={},images={}), c=example(), root=Path("root"),work=Path("work"),
             machine_done={"reti":{"test-net":"a"*64}},plan="a"*64,docker=Mock())
         app = endpoints.Services(host)
-        args = ["--network","test-net","--ip","10.8.0.4","--memory","64m","image"]
+        args = ["--network","test-net","--ip","10.8.0.4",*f.protections.cli("iam",64<<20),"image"]
         cid = "e"*64
         net = dict(IPAddress="10.8.0.4",NetworkID="a"*64,Aliases=[],IPAMConfig=dict(IPv4Address="10.8.0.4"))
         def inspect(running):
-            return json.dumps([cid,"/test-a-iam","image","no",64<<20,{"test-net":net},running,{}])
+            return json.dumps([cid,"/test-a-iam","image","no",f.protections.host("iam",64<<20),{"test-net":net},running,{}])
         host.docker.side_effect = [cid,inspect(False),"exited 137",cid,inspect(True)]
         self.assertEqual(app.start("iam",args,"image",cid),cid)
         self.assertEqual(host.docker.call_args_list[3].args,("start",cid))
@@ -225,14 +228,14 @@ class Services(unittest.TestCase):
         self.assertEqual(listener["client"]["ca"],"synthetic")
         self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])
         self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
-        self.assertNotIn("http", config["nginx_config"])
+        self.assertEqual(config["nginx_config"]["http"], {"client_max_body_size":"104857600"})
         # An empty list stops APISIX at startup: the ingress has no variables of its own.
         self.assertNotIn("envs", config["nginx_config"])
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],["KEY_A"])
         self.assertEqual(config["nginx_config"]["envs"], ["KEY_A"])
         # Without this every person would share the address, and the limits, of the ingress.
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
-        self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
+        self.assertEqual(config["nginx_config"]["http"], dict(client_max_body_size="104857600", real_ip_header="X-Forwarded-For",
                          real_ip_recursive="on", real_ip_from=["192.0.2.7/32", "127.0.0.1/32"]))
 
     def test_directories_reach_the_disk_before_their_name(self):
@@ -384,7 +387,7 @@ class ManagedKeycloak(unittest.TestCase):
         (self.root/"clients/master").write_text("a"*64)
         pg = dict(container="new-pg", network="apps", subnet="192.0.2.0/24")
         self.site = dict(root=str(self.root), postgres=pg, realm="test", iamHost="id.example.test",
-                         iamPort=8443, dockerSocket="/local", recovery=dict(iam=1536),
+                         iamPort=8443, dockerSocket="/local", recovery=dict(iam=2048),
                          access=dict(iamKind="keycloak-ouf", certificates=dict(iam=dict(uid=1000))))
         image = "sha256:"+"c"*64
         plan = dict(pg, operation="postgres-instance", sourceSystem=None, sourceCid=None, networkId="b"*64,
@@ -466,7 +469,7 @@ class ManagedKeycloak(unittest.TestCase):
         self.assertIn("--db=postgres", args)
         self.assertIn("--cache=local", args)
         self.assertIn("--db-pool-max-size=10", args)
-        self.assertIn("1536m", args)
+        self.assertEqual(args[args.index("--memory")+1], str(2048 << 20))
         self.assertIn("--db-url=jdbc:postgresql://new-pg:5432/ouf_iam?sslmode=verify-full&sslrootcert=/lab/ca.pem", args)
         self.assertIn("dst=/opt/keycloak/conf/keycloak.conf,readonly", " ".join(args))
         self.assertNotIn("dst=/opt/keycloak/data,", " ".join(args))

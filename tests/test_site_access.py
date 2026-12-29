@@ -361,7 +361,8 @@ class Access(unittest.TestCase):
         self.assertNotIn("semanticR3", batch)
         self.assertIn("install", batch["modules"]["semantic"])
 
-        self.assertNotIn("databaseRoles", batch["instance"])
+        self.assertEqual(batch["instance"]["databaseRoles"],
+                         {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()})
         self.assertNotIn("iamPostgres", load(self.stage/"tls.json")["inventory"])
 
     def test_managed_iam_from_empty(self):

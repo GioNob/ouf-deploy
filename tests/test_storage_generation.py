@@ -137,10 +137,12 @@ class Generation(unittest.TestCase):
                         cmd, [dict(Type="bind", Source=str(root / cfg["dataDir"]), Destination="/data", RW=True),
                               dict(Type="bind", Source="config", Destination="/config", RW=False)],
                         {"test": dict(IPAMConfig=dict(IPv4Address=cfg["ip"]), Aliases=["new"])}, False, {}]
-            with patch.object(g, "docker", side_effect=[cid, g.encode(response), "ok"]) as engine, \
+            from tools.module_release.protections import host
+            policy = g.encode(host("storage", cfg["memoryBytes"]))
+            with patch.object(g, "docker", side_effect=[cid, g.encode(response), policy, "ok"]) as engine, \
                  patch.object(g, "publish") as publish:
                 self.assertEqual(g.launch(cfg, root, owner), cid)
-                self.assertEqual([x.args[0] for x in engine.call_args_list], ["ps", "inspect", "start"])
+                self.assertEqual([x.args[0] for x in engine.call_args_list], ["ps", "inspect", "inspect", "start"])
                 publish.assert_called_once_with(root / "cid", cid.encode())
             response[4] = {g.LABEL: "foreign"}
             with patch.object(g, "docker", side_effect=[cid, g.encode(response)]):

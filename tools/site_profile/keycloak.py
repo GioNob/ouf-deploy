@@ -38,7 +38,7 @@ def arguments(site, ip, image, config, realm):
     url = ("jdbc:postgresql://"+pg["container"]+":5432/"+DATABASE+
            "?sslmode=verify-full&sslrootcert=/lab/ca.pem")
     return ["--network", pg["network"], "--ip", ip, "--network-alias", host,
-            "--memory", str(site["recovery"]["iam"])+"m", "--group-add", str(uid),
+            *foundation.protections.cli("iam", site["recovery"]["iam"] << 20), "--group-add", str(uid),
             *foundation.mount(Path(site["root"])/"iam", "/lab"),
             *foundation.mount(config, "/opt/keycloak/conf/keycloak.conf"),
             *foundation.mount(realm, "/opt/keycloak/data/import/"+site["realm"]+"-realm.json"),

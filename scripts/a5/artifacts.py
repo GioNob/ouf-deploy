@@ -119,6 +119,10 @@ def collect(root, source, cfg, run=run):
         require(run("git", "-C", checkout, "rev-parse", "HEAD") ==
                 (cfg["gateway"] if role == "gateway" else rows[role])["ci"]["sourceCommit"], "Checkout " + role)
         require(not run("git", "-C", checkout, "status", "--porcelain", "--untracked-files=no"), "Checkout modificato")
+    from tools.site_profile import csv_limits
+    for role, path in csv_limits.compiled_columns(cfg["sources"]).items():
+        checkout = Path(cfg["sources"][role])
+        run("git", "-C", checkout, "ls-files", "--error-unmatch", "--", path.relative_to(checkout))
     matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
     save(inbox/(contract.digest(matrix)+".json"), matrix)
     save(root/"policy.json", load(source/"policy.json"))

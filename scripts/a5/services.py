@@ -750,6 +750,7 @@ class Host:
             batch = self.compile(self.created)
             require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
                     "Verificare le cinque ricevute di bootstrap")
+            base.database_files(batch)
             service.postgres(batch["instanceReceipt"]["postgresCid"])
             if "catalogo" not in done and not (pending == "catalogo" and (self.live/"a2.json").exists()):
                 install_executor(self.created, self.work)
@@ -820,7 +821,14 @@ class Host:
         require(self.docker("inspect", "-f", "{{.Id}}", self.site["access"]["control"]["container"]) == receipt["cid"],
                 "Identità controllo Gateway cambiata")
         from scripts.a5 import evidence
-        evidence.verify(self, load(self.live/"d213.json"), self.state["done"]["lettori"])
+        from tools.site_profile import minima
+        batch = load(self.live/"d213.json")
+        evidence.verify(self, batch, self.state["done"]["lettori"])
+        spec = batch["recovery"]
+        minima.inventory(spec, external_iam=self.c["iamKind"] == "existing-iam")
+        for role, row in spec["services"].items():
+            host = base.protections.inspect(self.docker, role, row["memoryBytes"], row["name"])
+            minima.compare(role, host)
         for unit in receipt["collectors"]:
             run("systemctl", "is-active", unit, wait=True)
         control.observed(self.root, time.time())

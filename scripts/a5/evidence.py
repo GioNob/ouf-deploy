@@ -38,7 +38,7 @@ def binding(batch, module):
             and all(re.fullmatch("[1-9][0-9]*", str(rec[k])) for k in ("databaseOid", "roleOid")),
             "Ricevuta banca lettore")
     spec = evidence.PROFILES[module+"-acquisition-reader"]
-    return "evidence_"+module, "ouf-reader/"+contract.digest(rec), d213.MODULES[module][2], spec.tables
+    return spec.database_user, "ouf-reader/"+contract.digest(rec), d213.MODULES[module][2], spec.tables
 
 
 def predicate(batch, module):

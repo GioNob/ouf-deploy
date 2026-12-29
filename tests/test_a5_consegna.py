@@ -51,6 +51,12 @@ def publisher(folder, site):
             body["upstream"] = dict(nodes=[node], scheme="https")
         else:
             body["plugins"]["mocking"] = dict(response_example=ref("gateway.publicMcpMetadataJson"))
+        if name in ("trusted-human-managed-file-picker", "trusted-human-managed-file-upload",
+                    "mcp-managed-file-upload", "r4a-udp-runtime-lake-write"):
+            body["plugins"]["client-control"] = {"max_body_size": 10 << 20}
+        if name == "mcp-managed-file-upload":
+            body["plugins"]["serverless-post-function"] = dict(functions=[
+                "if #length > 8 or tonumber(length) > 10485760 then return end"])
         if name == "public-mcp-endpoint":
             body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
         if name == "public-open-data":
@@ -96,7 +102,7 @@ def fixture(folder, tmp):
         lock["sha256"][name] = ci["zipSha256"]
         if name != "gateway":
             ci["artifactPrefix"] = prefix
-            modules[name] = dict(ci=ci, memoryMiB=512)
+            modules[name] = dict(ci=ci, memoryMiB=kit.first_site.publisher_template()[0][name]["memoryMiB"])
     mcp = original["modules"]["mcp"]
     modules["mcp"]["evidenceSha256"] = lock["sha256"]["evidence"] = mcp["evidenceSha256"]
     for path in source.iterdir():
@@ -126,7 +132,10 @@ def fixture(folder, tmp):
                   schemes=[ontopia.CITIES], terms=[term], search=dict(kind="CLASS",intent="Address",iri=term))
     def package(name):
         return dict(version="1.2.3",sha256=put("pacchetti/"+name))
+    put("sorgenti/csv/mcp/csv_binding.go", b"const maxColumns = 1024")
+    put("sorgenti/csv/semantic/RowModelRemoteConfiguration.java", b"int maxColumns = 1024;")
     images = {k:"sha256:"+put("immagini/"+k+".tar",k.encode()) for k in kit.IMAGES}
+    images["apisix"] = kit.first_site.foundation.APISIX_IDS[0]
     clients = a["storage"]["renewal"]["clients"]
     jdk = {k:{n:v[n] for n in ("image","java","keytool","cacerts","keytoolSha256","cacertsSha256","trustedEntries")}
            for k,v in clients.items()}

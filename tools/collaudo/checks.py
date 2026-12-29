@@ -219,6 +219,17 @@ def tokens(src, report):
         report.add(5, "token", UNKNOWN, "nessun file di servizio verificabile")
 
 
+def containers(src, report):
+    from tools.module_release.contract import Held
+    from tools.site_profile import minima
+    try:
+        count = minima.installed(src)
+    except (ValueError, KeyError, TypeError, Held):
+        report.compare(7, "protezioni contenitori", False, "confrontare limiti, privilegi, registri e montaggi")
+    else:
+        report.compare(7, "protezioni contenitori", True, "", count)
+
+
 def storage(src, report):
     from tools.storage.generation import policy as s3_policy
     cfg = src.document("storage.json")
