@@ -3,35 +3,30 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 
 from . import identity
-from .profile import Held, canonical, require, supervised_gate
+from .profile import Held, require, save, supervised_gate
 
 WINDOW = 300
 ALARM = 3
+
+
+def retry_boot(report):
+    """Only transient failures release the lock for another systemd invocation."""
+    return (report.get("reason") in {
+        "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT",
+        "DOCKER_COMMAND_FAILED", "OBSERVATION_OR_IO_FAILED",
+    } or report.get("residual") == "executor-lock" or report.get("gateReason") in {
+        "HANDLER_NOT_ARMED", "GATE_VERIFICATION_TIMEOUT", "PROCESS_UNAVAILABLE",
+        "GATE_OBSERVATION_FAILED", "RUNNING_GENERATION_UNVERIFIED",
+    })
 
 
 def check_memory(limits):
     total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     require(sum(limits["memoryBytes"].values()) + (limits["reserveMiB"] << 20) <= total,
             "HOST_MEMORY_INSUFFICIENT")
-
-
-def save(path, state):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        out.write(canonical(state))
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(out.name, path)
-    if os.name != "posix":
-        return
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def request_stop(directory):

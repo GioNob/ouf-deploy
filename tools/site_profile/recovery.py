@@ -228,7 +228,7 @@ def finish(folder):
         args = SimpleNamespace(mode="plan", profile=str(source), profile_sha256=profile.sha(raw),
                                unit_dir=str(UNITS), systemctl="/usr/bin/systemctl", checksum="/usr/bin/sha256sum")
         commit = policy["commit"]
-        if not (DEST / "installation.json").exists() or not (UNITS / install.UNIT).exists():
+        if install.delivery_pending(DEST, UNITS):
             args.plan_sha256 = install.configure(args, DEST, commit)["planSha256"]
             args.mode = "apply"
             install.configure(args, DEST, commit)

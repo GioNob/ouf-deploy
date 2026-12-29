@@ -88,12 +88,15 @@ def main():
                         request_stop(args.receipts)
                     pending = list(Path(args.receipts).glob("stop-*.pending"))
                     monitor(ctl, "stop", current)
-                result = ctl.run(args.mode, action, args.plan_sha256, boot_id)
+                on_boot = None
+                if "recovery" in cfg and args.mode == "boot":
+                    on_boot = lambda: monitor(ctl, "start", current)
+                result = ctl.run(args.mode, action, args.plan_sha256, boot_id, on_boot_success=on_boot)
                 if "recovery" in cfg and action == "stop" and result["status"] == "SUCCEEDED":
                     for marker in pending:
                         os.replace(marker, Path(args.receipts)/"stopped")
                     os.fsync(fd)
-                if "recovery" in cfg and action == "start" and result["status"] == "SUCCEEDED":
+                if "recovery" in cfg and args.mode != "boot" and action == "start" and result["status"] == "SUCCEEDED":
                     monitor(ctl, "start", current)
         finally:
             os.close(fd)
@@ -101,6 +104,11 @@ def main():
         print("<3>PLATFORM_RESTART_CUSTODY_OR_IO_FAILED", file=sys.stderr)
         return 1
     print(canonical(result).decode())
+    if args.mode == "boot" and result["status"] == "HELD":
+        if result["reason"] in ("STOP_REQUESTED", "BOOT_ALREADY_ATTEMPTED"):
+            return 0
+        # Exit 2 inhibits automatic restart for a terminal refusal.
+        return 1 if result.get("deferred") or result["reason"] == "OPERATION_BUSY" else 2
     return int(result["status"] == "HELD")
 
 
