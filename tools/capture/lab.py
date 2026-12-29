@@ -79,9 +79,14 @@ def postgres(image, dump, inv):
                 require(int(rows) == n, "IAM_ROWS_CHANGED")
 
 
-def keycloak(image, kc, realms):
+def keycloak(image, kc, realms, target=None):
     require(re.fullmatch(r"/[A-Za-z0-9_./-]+", kc), "LAB_KC_PATH")
-    with fresh(image, ("--entrypoint", "sh", "--tmpfs", "/tmp:rw,mode=1777"),
+    mount = ()
+    if target is not None:
+        require(target.is_absolute() and target.resolve(strict=True) == target and target.is_dir()
+                and not any(target.iterdir()) and "," not in str(target), "EMPTY_IAM_DATA_REQUIRED")
+        mount = ("--mount", "type=bind,src=" + str(target) + ",dst=/opt/keycloak/data")
+    with fresh(image, (*mount, "--entrypoint", "sh", "--tmpfs", "/tmp:rw,mode=1777"),
                ("-c", "sleep 3600")) as cid:
         docker("exec", "-i", cid, "sh", "-c", "umask 077; cat >/tmp/import.json",
                raw=canonical(list(realms.values())))
@@ -89,6 +94,21 @@ def keycloak(image, kc, realms):
         docker("exec", cid, kc, "export", "--file", "/tmp/export.json", "--users", "realm_file")
         result = load(docker("exec", cid, "cat", "/tmp/export.json"))
         return {r["realm"]: realm_export(r) for r in result}
+
+
+def restore_iam(inv, target=None):
+    binding = inv["live"]["keycloak"]
+    require(binding["mode"] == "iam-data", "IAM_EXPORT_REQUIRED")
+    realms = inv["iamExport"]
+    restored = keycloak(binding["image"], "/opt/keycloak/bin/kc.sh", realms, target)
+
+    def access(rows):
+        return {name: dict(clients=sorted(c["clientId"] for c in r["clients"]),
+                           users={u["username"]: normal("keycloak", {k: u.get(k) for k in
+                                  ("enabled", "realmRoles", "clientRoles", "groups")})
+                                  for u in r.get("users", [])}) for name, r in rows.items()}
+
+    require(access(realms) == access(restored), "IAM_RESTORE_CHANGED")
 
 
 def gateway(image, prefix, data):
@@ -116,7 +136,10 @@ def replay(opened, cfg):
             docker("exec", cid, "etcdutl", "snapshot", "restore", "/snapshot", "--data-dir=/tmp/restored")
     data = inv["live"]
     routes = gateway(lab["etcd"], cfg["survey"]["gatewayPrefix"], data["gateway"])
-    if data["keycloak"].get("mode") == "postgres":
+    if data["keycloak"].get("mode") == "iam-data":
+        restore_iam(inv)
+        require(normal("gateway", data["gateway"]) == normal("gateway", routes), "GATEWAY_RESTORE_CHANGED")
+    elif data["keycloak"].get("mode") == "postgres":
         require(normal("gateway", data["gateway"]) == normal("gateway", routes), "GATEWAY_RESTORE_CHANGED")
     else:
         realms = keycloak(lab["keycloak"], lab["kc"], data["keycloak"])

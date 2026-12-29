@@ -67,6 +67,12 @@ class Host:
         self.direct_etcd = set()
         self.reviewed_decisions = {}
 
+    def origin(self, run):
+        from .contract import sha
+        machine = Path("/etc/machine-id").read_bytes().strip()
+        require(len(machine) == 32, "MACHINE_ID_REQUIRED")
+        return sha(run.encode() + machine)
+
     def boot_id(self):
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
@@ -117,7 +123,7 @@ class Host:
         parameters = {}
         for cid in self.ids("ps", "-a", "--no-trunc", "--format", "{{.ID}}"):
             if "survey" in self.cfg:
-                raw, = json.loads(self.read("container", "inspect", cid))
+                raw, = json.loads(self.read("container", "inspect", "--size", cid))
                 found, name, image, mounts = (raw[k] for k in ("Id", "Name", "Image", "Mounts"))
                 nets = raw["NetworkSettings"].get("Networks") or {}
                 endpoints = [(n, v.get("IPAddress"), v.get("Aliases")) for n, v in nets.items()]
@@ -131,6 +137,8 @@ class Host:
             containers.append(dict(cid=cid, name=name.lstrip("/"), image=image, mounts=mounts,
                 networks={n: [ip, aliases] for n, ip, aliases in endpoints}))
             if "survey" in self.cfg:
+                require(type(raw.get("SizeRw")) is int and raw["SizeRw"] >= 0, "LAYER_SIZE_REQUIRED")
+                containers[-1]["rwBytes"] = raw["SizeRw"]
                 config = raw["Config"]
                 env = {}
                 for pair in config.get("Env") or []:

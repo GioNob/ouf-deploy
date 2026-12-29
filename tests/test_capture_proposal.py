@@ -34,7 +34,7 @@ class Proposal(TestCase):
         from capture import proposal
         base = contract.read_json(contract.ROOT / "config/capture-profile-v2.example.json")
         seed = dict(outputRoot="/private", custodian="lab", recipients=["age1" + "q"*58],
-                    survey=dict(roots=["/site"], denied=["/keys"], gatewayPrefix="/apisix/",
+                    survey=dict(omissions={"file /keys": "D072"}, roots=["/site"], denied=["/keys"], gatewayPrefix="/apisix/",
                                 sources={"gateway": [], "keycloak": []},
                                 storage=base["survey"]["storage"], proxy=base["survey"]["proxy"]))
         inv = dict(containers=[dict(name=n, cid=n, mounts=[]) for n in ("pg", "etcd")],

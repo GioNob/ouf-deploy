@@ -10,18 +10,16 @@ profile=${OUF_CAPTURE_PROFILE:?absolute private capture profile}
 case "${1:-}" in
   propone) [[ $# == 1 ]]; args=(propone)
     if [[ -n ${OUF_CAPTURE_SEED:-} ]]; then args+=(--seed "$OUF_CAPTURE_SEED"); fi;;
-  published) [[ $# == 1 ]]; args=(published "$profile");;
+  published|changes) [[ $# == 1 ]]; args=("$1" "$profile");;
   apply) if [[ $# == 1 ]]; then args=(apply "$profile" --approved "${OUF_CAPTURE_APPROVED:?approved plan}")
     else [[ $# == 2 && $2 =~ ^[0-9a-f]{64}$ ]]; args=(apply "$profile" --plan-sha256 "$2"); fi;;
   plan) [[ $# == 1 ]]; args=(plan "$profile");;
   --measure) [[ $# == 1 ]]; args=(plan "$profile" --measure);;
   status) [[ $# == 2 && $2 =~ ^[0-9a-f]{64}$ ]]; args=("$1" "$profile" --plan-sha256 "$2");;
-  retire) [[ $# == 3 && $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^[0-9a-f]{64}$ ]]
-    args=(retire "$profile" --plan-sha256 "$2" --manifest-sha256 "$3");;
   *) exit 2;;
 esac
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-files=(scripts/capture.py tools/capture/{__init__,contract,host,plan,apply,verify,survey,live,transfer,lab,proposal}.py
+files=(scripts/capture.py tools/capture/{__init__,contract,host,plan,apply,verify,survey,live,transfer,lab,proposal,sources}.py
        tools/platform_restart/{__init__,profile}.py tools/privileged_executor/host-register.json
        config/capture-profile-v2.example.json
        contracts/{capture-profile,configuration-register}-v1.schema.json)

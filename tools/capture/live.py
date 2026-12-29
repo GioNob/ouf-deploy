@@ -1,6 +1,7 @@
 """Read-only adapters. No raw subprocess errors or HTTP bodies cross the CLI."""
 import base64
 import http.client
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import ssl
 import subprocess
 from urllib.parse import quote, urlsplit
 
-from .contract import Held, canonical, custody, require, unique
+from .contract import Held, canonical, custody, require, unique, sha
 from .host import ETCD_AUTH
 
 GATEWAY = ("routes", "services", "upstreams", "plugin_configs", "consumers",
@@ -81,20 +82,37 @@ def gateway_file(value):
     return result
 
 
-def etcd(host, cid, prefix, issue=fail):
+def etcd(host, cid, prefix, issue=fail, *, inventory=None, classify=None):
     require(prefix.startswith("/") and prefix.endswith("/") and prefix != "/", "ETCD_PREFIX")
+    selector = "" if inventory is not None else prefix
     if cid in getattr(host, "direct_etcd", ()):
-        obj = load(host.read("exec", cid, "etcdctl", "get", prefix, "--prefix", "-w", "json"))
+        obj = load(host.read("exec", cid, "etcdctl", "get", selector, "--prefix", "-w", "json"))
     else:
         obj = load(host.read("exec", cid, "sh", "-c",
-            ETCD_AUTH + 'exec etcdctl get "$1" --prefix -w json', "capture", prefix))
+            ETCD_AUTH + 'exec etcdctl get "$1" --prefix -w json', "capture", selector))
     rows = obj.get("kvs", [])
     require(not obj.get("more") and len(rows) == int(obj["count"]), "ETCD_PARTIAL")
     result = {}
     for index, pair in enumerate(rows):
         path = prefix + str(index)
         try:
-            path = base64.b64decode(pair["key"], validate=True).decode()
+            raw_key = base64.b64decode(pair["key"], validate=True)
+            if inventory is not None and not raw_key.startswith(prefix.encode()):
+                from .survey import RAW_KEY, FORBIDDEN
+                value = base64.b64decode(pair.get("value", ""), validate=True)
+                ref = sha(raw_key)
+                if (PEM.search(value) or RAW_KEY.search(value) or
+                        FORBIDDEN.search(raw_key.decode(errors="ignore"))):
+                    inventory["etcdMode"] = "logical-d072"
+                    issue(ref, "D072 chiave etcd esclusa", "Rigenerare in sede", False)
+                    continue
+                cls, _ = classify("etcd", ref, len(raw_key) + len(value))
+                if cls in ("configurazione", "dati", "prova"):
+                    inventory.setdefault("etcdExtra", {})[ref] = pair
+                elif "etcdMode" not in inventory:
+                    inventory["etcdMode"] = "logical"
+                continue
+            path = raw_key.decode()
             require(path.startswith(prefix), "ETCD_PATH")
             kind, _, key = path[len(prefix):].partition("/")
             value = base64.b64decode(pair.get("value", ""), validate=True)
@@ -195,9 +213,54 @@ def realms(binding):
     return result
 
 
+class CopyIndex:
+    """Fingerprint exactly the filtered COPY records, ignoring pg_dump's random restrict tokens."""
+    def __init__(self, files):
+        self.database = self.table = None
+        self.tables = {}
+        self.links = {}
+        for row in files.values():
+            for table, column, ref in row.get("links", []):
+                self.links.setdefault(table, {}).setdefault(column, set()).add(ref)
+
+    def line(self, row):
+        if self.table:
+            if row.rstrip(b"\r\n") == b"\\.":
+                self.tables[sha(self.table.encode())] = self.digest.hexdigest()
+                self.table = None
+                return
+            self.digest.update(row)
+            if self.columns:
+                values = row.rstrip(b"\r\n").split(b"\t")
+                for i, wanted in self.columns:
+                    if values[i] != b"\\N":
+                        wanted.discard(sha(values[i]))
+        elif row.startswith(b"-- ouf-database "):
+            self.database = row.split()[2].decode()
+        elif self.database and row.startswith(b"COPY ") and row.rstrip().endswith(b" FROM stdin;"):
+            name = row.split()[1].decode().replace('"', '').replace(".", "/")
+            self.table = self.database + "/" + name
+            require(sha(self.table.encode()) not in self.tables, "DUPLICATE_COPY")
+            self.digest = hashlib.sha256(row)
+            names = row.partition(b"(")[2].partition(b")")[0].decode().replace('"', '').split(", ")
+            self.columns = [(i, refs) for i, name in enumerate(names)
+                            if (refs := self.links.get(self.table, {}).get(name))]
+
+    def finish(self, tables, *, links=True):
+        require(not self.table, "PARTIAL_SQL")
+        for table, cls in tables.items():
+            if cls not in ("ricreabile", "escluso per regola", "partitioned"):
+                require(sha(table.encode()) in self.tables, "MISSING_TABLE_DATA")
+        if links:
+            require(not any(refs for cols in self.links.values() for refs in cols.values()), "RECEIPT_SQL_MISMATCH")
+        return self.tables
+
+
 class DumpFilter:
     """Preserve COPY syntax, remove Keycloak signing material even across pipe boundaries."""
-    def __init__(self, sink, tables=None):
+    def __init__(self, sink, tables=None, index=None, *, iam=False):
+        self.iam = iam
+        self.copy = index
         self.expected = {path.split("/", 1)[1]: n for path, n in (tables or {}).items()}
         self.observed = {}
         self.table = None
@@ -212,7 +275,7 @@ class DumpFilter:
             row = bytes(self.pending[start:end+1])
             start = end + 1
             if self.table:
-                if row.strip() == b"\\.":
+                if row.rstrip(b"\r\n") == b"\\.":
                     self.table = None
                 else:
                     self.observed[self.table] += 1
@@ -222,14 +285,18 @@ class DumpFilter:
                     self.table = table
                     self.observed[table] = 0
             if self.index is not None:
-                if row.strip() == b"\\.":
+                if row.rstrip(b"\r\n") == b"\\.":
                     self.index = None
                 elif PRIVATE.search(row.split(b"\t")[self.index].strip().decode()):
+                    # Outside the declared IAM dump a similarly named table needs explicit review.
+                    require(self.copy is None or self.iam, "D072_UNCLASSIFIED_COMPONENT")
                     continue
             elif re.match(rb'(?i)COPY (?:[^ ]+\.)?"?component_config"? ', row):
                 cols = row.split(b"(", 1)[1].split(b")", 1)[0].replace(b'"', b"").split(b", ")
                 self.index = [col.lower() for col in cols].index(b"name")
             require(not PEM.search(row), "D072_DUMP_PRIVATE_KEY")
+            if self.copy:
+                self.copy.line(row)
             self.sink.write(row)
         del self.pending[:start]
         return len(data)
@@ -279,13 +346,17 @@ def databases(host, cid, inv, classify, issue=fail):
             databases=query("SELECT datname,datacl FROM pg_database ORDER BY datname"))
         result["schemas"][db] = query("SELECT nspname,nspacl FROM pg_namespace "
                                       "WHERE nspname NOT LIKE 'pg_temp_%' ORDER BY nspname")
-        tables = query("SELECT schemaname,tablename FROM pg_tables WHERE schemaname NOT IN "
+        tables = query("SELECT schemaname,tablename, (SELECT relkind FROM pg_class WHERE oid = "
+                       "format('%I.%I',schemaname,tablename)::regclass) AS kind FROM pg_tables WHERE schemaname NOT IN "
                        "('pg_catalog','information_schema') ORDER BY 1,2")
         for t in tables:
             schema, table = t["schemaname"], t["tablename"]
             path = "/".join([db, schema, table])
             if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", x) for x in (schema, table)):
                 issue(path, "Identificatore SQL non supportato", "Verificare il nome nel catalogo")
+                continue
+            if t.get("kind") == "p":
+                result["tables"][path] = "partitioned"
                 continue
             if db == s["iamDatabase"]:
                 result["tables"][path] = "IAM"
@@ -345,7 +416,8 @@ def engine(host):
 def services(issue=fail):
     units = command("systemctl", "list-unit-files", "ouf-*", "docker.service",
                     "--no-legend", "--no-pager").splitlines()
-    properties = "ExecStart,ExecStartPre,ExecStartPost,Environment,EnvironmentFiles,User,Group," \
+    properties = "ExecStart,ExecStartPre,ExecStartPost,ExecStop,ExecReload,Environment,EnvironmentFiles,User,Group," \
+                 "WorkingDirectory,StateDirectory,ConfigurationDirectory,LogsDirectory," \
                  "Restart,RestartUSec,MemoryMax,CPUQuotaPerSecUSec,UnitFileState,FragmentPath,DropInPaths"
     result = {}
     for line in units:
@@ -383,7 +455,7 @@ def collect(host, inv, classify, issue=fail):
     result = {}
     readers = dict(
         postgres=lambda: databases(host, ids[cfg["postgres"]["container"]], inv, classify, issue),
-        gateway=lambda: etcd(host, cid, s["gatewayPrefix"], issue),
+        gateway=lambda: etcd(host, cid, s["gatewayPrefix"], issue, inventory=inv, classify=classify),
         etcd=lambda: load(host.read("exec", cid, *members))["members"],
         storage=lambda: api(s["storage"], s["storage"]["path"]),
         proxy=lambda: api(s["proxy"], s["proxy"]["path"]),
@@ -392,8 +464,13 @@ def collect(host, inv, classify, issue=fail):
         docker=lambda: engine(host),
         network=lambda: load(command("nft", "-s", "-j", "list", "ruleset"))["nftables"],
         actions=lambda: workflows(s["workflows"]))
-    if s["keycloak"].get("mode") != "postgres":
+    if s["keycloak"].get("mode") not in ("postgres", "iam-data"):
         readers["keycloak"] = lambda: realms(s["keycloak"])
+    if cid in getattr(host, "direct_etcd", ()):
+        try:
+            host.read("exec", cid, "sh", "-c", "command -v flock && command -v stat")
+        except Held:
+            inv["etcdMode"] = "logical"
     for name, read in readers.items():
         try:
             value = read()

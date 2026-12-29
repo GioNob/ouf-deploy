@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -22,13 +23,18 @@ def check_manifest(document, entries):
         require(document["scope"] in ("essenziale", "completo") and
                 re.fullmatch("[0-9a-f]{32}", document["run"]), "MANIFEST_SCOPE")
         if "etcdMode" in document:
-            require(document["scope"] == "completo" and document["etcdMode"] == "logical-d072"
+            require(document["scope"] == "completo" and document["etcdMode"] in ("logical-d072", "logical")
                     and "etcd" not in document["archives"], "MANIFEST_SCOPE")
             del base["etcd"]
         if document["scope"] == "essenziale":
             del base["etcd"]
             require(document["archives"].keys() == base.keys(), "MANIFEST_SCOPE")
-    require(document["schema"] == "ouf.capture-manifest.v" + document["version"] and document["complete"] is True
+    if document.get("sealed"):
+        require(v2 and document["scope"] == "completo" and document["sealed"] is True and
+                HASH.fullmatch(document["origin"]) and
+                document["complete"] is False and "members" in document["archives"]["host-files"], "MANIFEST_SCOPE")
+    require(document["schema"] == "ouf.capture-manifest.v" + document["version"]
+            and (document["complete"] is True or document.get("sealed") is True)
             and document["version"] in ("1", "2") and document["registerSha256"] == sha(canonical(entries))
             and HASH.fullmatch(document["planSha256"]), "MANIFEST_CONTRACT")
     rows, families = document["archives"], document["families"]
@@ -49,9 +55,12 @@ def check_manifest(document, entries):
         allowed = {"postgres": {"postgres-cluster", "iam-realm"},
                    "etcd": {"etcd-snapshot"}, "docker-inventory": {"docker-inventory", "docker-volume"},
                    "host-files": {"host-path", "systemd-unit"}}
+        if document.get("sealed"):
+            allowed["docker-inventory"].add("iam-realm")
         require(kinds <= allowed.get(name, {"docker-image"}), "FAMILY_BINDING")
         if name == "postgres":
-            require("iam-realm" in kinds, "IAM_DATABASE_REQUIRED")
+            embedded = bool(document.get("sealed") and "capture.iam" in rows["docker-inventory"]["ids"])
+            require(("iam-realm" in kinds) != embedded, "IAM_DATABASE_REQUIRED")
         if v2 and name == "host-files" and "members" in row:
             members = row["members"]
             require(isinstance(members, dict) and len(members) == counts["files"] and
@@ -188,7 +197,8 @@ def structure(name, path, counts):
 
 def decrypt(binary, identity, source, path, row):
     with subprocess.Popen([str(binary), "-d", "-i", str(identity), str(source)], stdin=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+                          stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=os.name == "posix",
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as child:
         size = 0
         digest = hashlib.sha256()
         try:

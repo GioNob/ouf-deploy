@@ -2,6 +2,7 @@
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ import threading
 from .contract import Held, custody, CHUNK, GIB, MIB, VERSION, canonical, digest_file, profile, read_json, require, sha
 from .host import SNAPSHOT, SNAP_DIR
 from .plan import file_state, make_plan
-from .survey import ATTEMPTS, SourceChanged, approval_digest, check_decision, member_index, resume_inventory
+from .survey import ATTEMPTS, SourceChanged, approval_digest, check_decision, member_index
 
 
 def sync_dir(directory):
@@ -76,7 +77,7 @@ def pack_files(plan, sink):
             path = Path(filename)
             state = row["state"]
             try:
-                pack_member(archive, path, row, state)
+                pack_member(archive, path, row, state, plan.get("payloads", {}).get(filename))
             except (Held, OSError) as exc:
                 if plan["version"] == "2" and (isinstance(exc, FileNotFoundError) or
                         str(exc) in ("SOURCE_CHANGED", "unexpected end of data")):
@@ -84,13 +85,17 @@ def pack_files(plan, sink):
                 raise
 
 
-def pack_member(archive, path, row, state):
-    require(file_state(path.lstat()) == state, "SOURCE_CHANGED")
+def pack_member(archive, path, row, state, payload=None):
+    if payload is None:
+        require(file_state(path.lstat()) == state, "SOURCE_CHANGED")
     mode, uid, gid, size, mtime, _ = state
     info = tarfile.TarInfo(path.as_posix().lstrip("/"))
     info.uid, info.gid, info.size = uid, gid, size
     info.mode, info.mtime = stat.S_IMODE(mode), mtime // 10**9
-    if stat.S_ISREG(mode):
+    if payload is not None:
+        require(row["sqlite"] and sha(payload) == row["sha256"], "SOURCE_CHANGED")
+        archive.addfile(info, io.BytesIO(payload))
+    elif stat.S_ISREG(mode):
         with source_file(path) as stream:
             require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
             if "sha256" in row:
@@ -118,23 +123,29 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
     if family == "host-files":
         pack_files(plan, sink)
     elif family == "docker-inventory":
-        sink.write(canonical(plan["inventory"]))
+        inv = plan["inventory"]
+        if inv.get("live", {}).get("keycloak", {}).get("mode") == "iam-data":
+            from .sources import export_iam
+            inv["iamExport"] = export_iam(host, inv["live"]["keycloak"])
+        sink.write(canonical(inv))
     elif family == "postgres":
         pg = cfg["postgres"]
         command = ["exec", container_id(plan, pg["container"])]
         if "survey" in cfg:
-            from .live import DumpFilter
+            from .live import CopyIndex, DumpFilter
+            index = CopyIndex(plan["files"])
             filtered_sql = DumpFilter(sink)
             host.stream([*command, "pg_dumpall", "-w", "--globals-only", "--no-role-passwords",
                          "-U", pg["user"], "-l", pg["database"]], filtered_sql)
             filtered_sql.finish()
             s = cfg["survey"]
             for name, connect, _ in plan["inventory"]["databases"]:
-                if not connect or s["scope"] == "essenziale" and name != s["iamDatabase"]:
+                if not connect:
                     continue
                 iam = plan["inventory"]["live"]["keycloak"]
                 expected = iam["tables"] if name == s["iamDatabase"] and iam.get("mode") == "postgres" else {}
-                filtered_sql = DumpFilter(sink, expected)
+                filtered_sql = DumpFilter(sink, expected, index, iam=name == s["iamDatabase"])
+                filtered_sql.write(("-- ouf-database " + name + "\n").encode())
                 excludes = []
                 for key, cls in plan["inventory"]["live"].get("tables", {}).items():
                     if cls in ("ricreabile", "escluso per regola"):
@@ -148,6 +159,8 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
                              *excludes, "--dbname", name], filtered_sql)
                 filtered_sql.finish()
             sink.write(b"\n-- PostgreSQL database cluster dump complete\n")
+            plan["copyIndex"] = index.finish(plan["inventory"]["live"].get("tables", {}), links=False)
+            plan["missingLinks"] = any(refs for cols in index.links.values() for refs in cols.values())
             return
         filtered = {}
         for rule in pg["omitTableData"]:
@@ -259,6 +272,52 @@ def recover_snapshot(host, partial, journal):
         publish(partial, journal)
 
 
+class Discard:
+    def write(self, data):
+        return len(data)
+
+
+def differences(before, after):
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
+def changes(host, cfg, entries, profile_path, commit, doc, *, current=None):
+    """Repeatable, read-only barrier. Never print data or identifiers from COPY rows."""
+    def read():
+        plan, digest = make_plan(host, cfg, entries, profile_path, commit, remember=False)
+        check_decision(plan, digest, doc["planSha256"],
+                       getattr(host, "reviewed_decisions", {}).get(doc["planSha256"]))
+        return plan
+
+    archives = doc["archives"]
+    if current is None:
+        current = read()
+    produce(host, cfg, current, "postgres", Discard(), 0, doc["planSha256"])
+    # Files last: a receipt may arrive during the PostgreSQL comparison itself.
+    plan = read()
+    result = {}
+    for kind, before, now in (
+            ("postgres", archives["postgres"]["tables"], current["copyIndex"]),
+            ("files", archives["host-files"]["members"], member_index(plan["files"])),
+            ("layers", archives["docker-inventory"]["layers"], layer_index(plan["inventory"])),
+            ("etcd", archives["docker-inventory"]["extra"], extra_index(plan["inventory"]))):
+        delta = differences(before, now)
+        if delta:
+            result[kind] = delta
+    if not result:
+        require(not current["missingLinks"], "RECEIPT_SQL_MISMATCH")
+    return result
+
+
+def layer_index(inv):
+    return {sha(canonical([container, path])): sha(canonical(row))
+            for container, layer in inv.get("layers", {}).items() for path, row in layer.items()}
+
+
+def extra_index(inv):
+    return {key: sha(canonical(pair)) for key, pair in inv.get("etcdExtra", {}).items()}
+
+
 def apply(host, cfg, entries, profile_path, commit, expected, *, approval=None):
     output = Path(cfg["outputDir"])
     if "survey" in cfg and not output.exists():
@@ -267,7 +326,9 @@ def apply(host, cfg, entries, profile_path, commit, expected, *, approval=None):
         for attempt in range(ATTEMPTS):
             try:
                 return capture(host, cfg, entries, profile_path, commit, expected, approval, output)
-            except SourceChanged:
+            except Held as exc:
+                if not isinstance(exc, SourceChanged) and str(exc) != "IAM_DUMP_CHANGED_OR_INCOMPLETE":
+                    raise
                 # A streaming tar cannot retract a member. Discard its uncommitted
                 # ciphertext and repeat the census and authorization under the lock.
                 if attempt + 1 == ATTEMPTS:
@@ -319,7 +380,8 @@ def capture(host, cfg, entries, profile_path, commit, expected, approval, output
             excluded=plan["excluded"], archives={}, cleanupEvents=[], complete=False)
         if "survey" in cfg:
             journal.update(schema="ouf.capture-manifest.v2", version="2", scope=cfg["survey"]["scope"],
-                           run=cfg["survey"]["run"])
+                           run=cfg["survey"]["run"], origin=host.origin(cfg["survey"]["run"]),
+                           custody="copia ancora solo sul server")
             if plan["inventory"].get("etcdMode"):
                 journal["etcdMode"] = plan["inventory"]["etcdMode"]
     for name, row in journal["archives"].items():
@@ -328,14 +390,15 @@ def capture(host, cfg, entries, profile_path, commit, expected, approval, output
                 "CHECKPOINT_CHANGED")
         valid_cipher(output / (name + ".age"), row)
     if final.exists():
-        require(journal["complete"] and journal["archives"].keys() == plan["families"].keys(),
+        require(journal.get("sealed" if survey else "complete") and journal["archives"].keys() == plan["families"].keys(),
                 "INCOMPLETE_MANIFEST")
         return journal
     if survey:
         done = journal["archives"]
         require("host-files" not in done or "docker-inventory" in done, "CHECKPOINT_CHANGED")
-        if "postgres" in done:
-            resume_inventory(plan, done["postgres"]["counts"])
+        if "postgres" in done and done["postgres"]["counts"] != plan["families"]["postgres"]["counts"]:
+            for key in ("postgres", "host-files", "docker-inventory"):
+                done.pop(key, None)
         # If both members are committed, their old census is self-contained.
         # Otherwise only reuse an inventory identical to the new plaintext.
         if "docker-inventory" in done and "host-files" not in done:
@@ -381,6 +444,11 @@ def capture(host, cfg, entries, profile_path, commit, expected, approval, output
                 publish(partial, journal)
             row = encrypt(host, cfg, staged,
                 lambda stream: produce(host, cfg, plan, name, stream, plain, digest), plain, cipher)
+            if survey and name == "postgres":
+                row["tables"] = plan["copyIndex"]
+            if survey and name == "docker-inventory":
+                row["layers"] = layer_index(plan["inventory"])
+                row["extra"] = extra_index(plan["inventory"])
             if survey and name == "host-files":
                 row["members"] = member_index(plan["files"])
             staged.replace(path)
@@ -389,7 +457,21 @@ def capture(host, cfg, entries, profile_path, commit, expected, approval, output
             if name == "etcd":
                 del journal["etcdPending"]
             publish(partial, journal)
-        journal["complete"] = True
+        if survey:
+            delta = changes(host, cfg, entries, profile_path, commit, journal, current=plan)
+            if delta:
+                redo = {"host-files", "docker-inventory"}
+                if "postgres" in delta:
+                    redo.add("postgres")
+                if "etcd" in delta:
+                    redo.add("etcd")
+                for key in redo:
+                    journal["archives"].pop(key, None)
+                publish(partial, journal)
+                raise SourceChanged("censimento finale")
+            journal["sealed"] = True
+        else:
+            journal["complete"] = True
         publish(partial, journal)
         partial.replace(final)
         sync_dir(output)

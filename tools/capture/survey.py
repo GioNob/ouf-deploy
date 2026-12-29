@@ -9,7 +9,7 @@ import stat
 import shutil
 import tarfile
 
-from . import live
+from . import live, sources
 from .contract import CHUNK, GIB, MIB, Held, canonical, custody, read_json, require, sha
 from .plan import file_ref, file_state
 
@@ -99,6 +99,10 @@ def counts(data, issue=live.fail):
     iam = data.get("keycloak") or {}
     if not isinstance(iam, dict):
         missing("keycloak")
+        return result
+    if iam.get("mode") == "iam-data":
+        if not iam.get("sha256") or not iam.get("bytes"):
+            missing("keycloak.h2")
         return result
     if iam.get("mode") == "postgres":
         tables = iam.get("tables", {})
@@ -306,7 +310,7 @@ def decision(plan, cfg):
         bind("piano", key, plan[key])
     bind("piano", "destinazione", cfg["outputDir"], site["destination"])
     bind("piano", "ambito", inv["scope"], inv["run"], inv.get("etcdMode"))
-    for root in site["roots"]:
+    for root in sorted(set(site["roots"]).union(inv["discovered"])):
         bind("radice", root)
     for name, family in plan["families"].items():
         bind("archivio", name, family["ids"])
@@ -340,7 +344,7 @@ def decision(plan, cfg):
         kind, name, cls = item["kind"], item["name"], item["class"]
         if kind == "file":
             # Ordinary data and evidence instances are covered by the ordered profile rules.
-            if cls in ("prova", "dati", "ricreabile", "escluso per regola") and item["reason"] != "D072":
+            if cls in ("prova", "dati") or item["reason"] == "SQLite backup":
                 continue
             row = inv["fileIndex"].get(name, {})
             bind("file", name, cls, item["reason"], row.get("sha256"), row.get("link"))
@@ -400,7 +404,10 @@ ATTEMPTS = 3
 def build(host, cfg, entries, profile_path, commit, inv):
     from .apply import source_file
     s = cfg["survey"]
-    full = s["scope"] == "completo"
+    require(s["scope"] == "completo", "COMPLETE_SCOPE_REQUIRED")
+    payloads = {}
+    small = s.get("smallMiB", 16) * MIB
+    omissions = s.get("omissions", {})
     items, unknown, warnings, files, params = [], [], [], {}, []
     reasons = set()
     issues = []
@@ -413,17 +420,21 @@ def build(host, cfg, entries, profile_path, commit, inv):
             reasons.add(reason)
 
     def excluded(obj):
-        if full and str(obj).startswith("gateway/"):
+        if str(obj).startswith("gateway/"):
             inv["etcdMode"] = "logical-d072"
         issue(obj, "D072 materiale di chiave privata escluso", "Rigenerare in sede", False)
 
     for name in inv.get("unavailable", []):
         issue(name, "Inventario indisponibile", "Controllare contenitore e accesso locale")
 
-    denied = [Path(p) for p in s["denied"]] + [profile_path]
+    denied = {Path(p): omissions.get("file " + p) for p in s["denied"]}
+    for p, why in denied.items():
+        if not why:
+            issue(p, "Esclusione senza motivo", "Compilare survey.omissions per file")
+    denied[profile_path] = "Profilo privato di cattura"
     for b in ("keycloak", "storage", "proxy"):
         if "tokenFile" in s.get(b, {}):
-            denied.append(Path(s[b]["tokenFile"]))
+            denied[Path(s[b]["tokenFile"])] = "D072 accesso temporaneo"
     output = Path(cfg["outputDir"])
     visited = set()
     file_counts = {}
@@ -439,8 +450,18 @@ def build(host, cfg, entries, profile_path, commit, inv):
     def classify(kind, name, size):
         for target, pattern, cls, family in s["rules"]:
             if target == kind and fnmatchcase(name.replace("\\", "/"), pattern):
-                add(kind, name, size, cls, family + (" fuori ambito" if cls == "dati" and not full else ""))
+                reason = family
+                if cls in ("ricreabile", "escluso per regola"):
+                    why = omissions.get(kind + " " + name)
+                    if not why:
+                        issue(name, "Esclusione senza motivo", "Compilare survey.omissions per " + kind)
+                    else:
+                        reason += " | " + why
+                add(kind, name, size, cls, reason)
                 return cls, family
+        if kind in ("layer", "etcd", "volume") and size <= small:
+            add(kind, name, size, "dati", "copia integrale entro soglia")
+            return "dati", kind
         if kind != "file":
             add(kind, name, size, UNKNOWN, "nessuna regola nel profilo per " + kind)
         return UNKNOWN, ""
@@ -462,9 +483,10 @@ def build(host, cfg, entries, profile_path, commit, inv):
         if not p.is_absolute() or ".." in p.parts or p.is_relative_to(output) or output.is_relative_to(p):
             issue(p, "Percorso non sicuro o sovrapposto alla destinazione", "Separare le radici e la destinazione")
             return
-        if any(p.is_relative_to(q) for q in denied):
-            add("file", str(p), 0, "escluso per regola", "custodia locale, rigenerare")
-            return
+        for q in (p, *p.parents):
+            if q in denied:
+                add("file", str(p), 0, "escluso per regola", denied[q] or "senza motivo")
+                return
         if any(q.is_symlink() for q in p.parents):
             issue(p, "Collegamento nel percorso", "Indicare la radice fisica")
             return
@@ -476,6 +498,15 @@ def build(host, cfg, entries, profile_path, commit, inv):
                 visit(child, binding, listed=True)
             files[str(p)] = dict(state=state, link="", family="directory")
             return
+        for suffix in ("-wal", "-shm", "-journal"):
+            if p.name.endswith(suffix):
+                main = p.with_name(p.name.removesuffix(suffix))
+                if main.is_file() and not main.is_symlink() and sources.sqlite_main(main):
+                    visit(main, binding)
+                    if str(main) not in payloads:
+                        issue(p, "SQLite senza backup", "Verificare il file principale")
+                    add("file", str(p), size, "ricreabile", "SQLite backup")
+                    return
         if p.suffix.lower() in (".key", ".p12", ".pfx", ".jks") or (
                 KEY.search(str(p)) and p.suffix.lower() in ("", ".der")):
             add("file", str(p), size, "escluso per regola", "D072")
@@ -489,7 +520,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
         # A previously unseen regular file can still be a private key.
         if cls == UNKNOWN and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or size > cfg["maxFileMiB"] * MIB):
             add("file", str(p), size, UNKNOWN, "Nessuna regola nel profilo per file")
-        if cls not in ("configurazione", "prova", UNKNOWN) and not (cls == "dati" and full):
+        if cls not in ("configurazione", "prova", "dati", UNKNOWN):
             return
         if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
             issue(p, "File speciale", "Classificare o escludere esplicitamente")
@@ -510,6 +541,18 @@ def build(host, cfg, entries, profile_path, commit, inv):
             content = bytearray()
             private = False
             with source_file(p) as stream:
+                if stream.read(16) == b"SQLite format 3\x00" and cls != UNKNOWN:
+                    raw = sources.sqlite_backup(p)
+                    require(os.path.samestat(p.lstat(), os.fstat(stream.fileno())), "SOURCE_CHANGED")
+                    require(len(raw) <= cfg["maxFileMiB"] * MIB, "SQLITE_LIMIT")
+                    require(not live.PEM.search(raw) and not RAW_KEY.search(raw), "D072_SQLITE")
+                    state[3] = len(raw)
+                    row.update(sqlite=True, sha256=sha(raw))
+                    payloads[str(p)] = raw
+                    files[str(p)] = row
+                    file_counts[family] = file_counts.get(family, 0) + 1
+                    return
+                stream.seek(0)
                 if file_state(os.fstat(stream.fileno())) != state:
                     raise SourceChanged(p)
                 remaining = size
@@ -554,6 +597,27 @@ def build(host, cfg, entries, profile_path, commit, inv):
                 items[-1].update({"class": "escluso per regola", "reason": "D072"})
                 excluded(p)
                 return
+            if cls == "prova":
+                from datetime import datetime
+                event = None
+                if isinstance(value, dict):
+                    for key in ("eventAt", "occurredAt", "decidedAt", "approvedAt", "revokedAt", "utc"):
+                        try:
+                            stamp = datetime.fromisoformat(value.get(key))
+                            if stamp.tzinfo:
+                                event = stamp.isoformat()
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                row.update(eventAt=event, fileTimeNs=state[4])
+            for pattern, field, table, column in s.get("links", []):
+                if fnmatchcase(p.as_posix(), pattern):
+                    token = row["sha256"] if field == "$sha256" else (
+                        value.get(field) if isinstance(value, dict) else None)
+                    if type(token) not in (str, int) or not str(token):
+                        issue(p, "Riferimento SQL mancante", "Controllare campo o impronta")
+                    else:
+                        row.setdefault("links", []).append([table, column, sha(str(token).encode())])
             if cls == "prova" and not size:
                 issue(p, "Prova vuota", "Verificare il documento originale")
             if family == "rilasci" and (p.name == "receipt.json" or p.suffix == ".receipt"):
@@ -587,6 +651,16 @@ def build(host, cfg, entries, profile_path, commit, inv):
             issue(directory, "Elenco unità illeggibile", "Controllare permessi e percorso")
             return []
 
+    data = live.collect(host, inv, classify, issue)
+    try:
+        binding = sources.iam_binding(inv, s)
+        if binding:
+            data["keycloak"] = binding
+            denied[Path(binding["path"]).parent] = "D072 H2 fisico sostituito da export IAM"
+            issue("iam-data", "D072 esportazione senza chiavi di firma", "Rigenerare in sede", False)
+    except (Held, OSError) as exc:
+        # Never visit an unqualified H2 store even under a broader root.
+        raise Held("IAM_DATA_CHECK_FAILED") from exc
     for d in host.unit_dirs:
         if d.is_dir():
             for child in children(d):
@@ -599,17 +673,32 @@ def build(host, cfg, entries, profile_path, commit, inv):
     if host.sudoers.is_dir():
         visit(host.sudoers, ("configurazione", "sudoers"))
     for name, driver, _, mount in inv["volumes"]:
-        cls, family = classify("volume", name, 0)
-        if cls in ("configurazione", "prova") or (full and cls == "dati"):
+        size = 0
+        if mount and driver == "local" and Path(mount).is_dir():
+            def failed(exc):
+                raise exc
+            for folder, _, names in os.walk(mount, onerror=failed):
+                size += sum((Path(folder) / f).lstat().st_size for f in names)
+        cls, family = classify("volume", name, size)
+        if cls in ("configurazione", "prova", "dati"):
             if driver != "local" or not mount:
                 issue(name, "Volume senza percorso locale", "Indicare una sorgente leggibile")
                 continue
             visit(Path(mount), (cls, family))
         elif mount:
-            denied.append(Path(mount))
-    for root in s["roots"]:
+            denied[Path(mount)] = omissions.get("volume " + name, "volume escluso")
+    roots = set(s["roots"])
+    discovered = sources.discover(data.get("services", {}), output)
+    inv["discovered"] = discovered
+    for root in sorted(roots.union(discovered)):
         visit(Path(root))
+    for path in denied:
+        if path not in visited and os.path.lexists(path):
+            visit(path)
     for c in inv["containers"]:
+        layer = sources.layer(host, c, cfg["maxFileMiB"] * MIB, classify, issue)
+        if layer is not None:
+            inv.setdefault("layers", {})[c["name"]] = layer
         add("container", c["name"], 0, "configurazione", "configurazione effettiva")
         for kind, source, dest, _ in c["mounts"]:
             if kind == "bind":
@@ -622,16 +711,16 @@ def build(host, cfg, entries, profile_path, commit, inv):
         add("rete", name, 0, "configurazione", "rete Docker")
     local = []
     for name, image in sorted(inv["images"].items()):
-        if not image["digests"] and full:
+        if not image["digests"]:
             local.append(name)
         add("immagine", name, image["size"], "ricreabile" if image["digests"] else "dati",
-            "digest registro" if image["digests"] else "locale" + ("" if full else " fuori ambito"))
-    data = live.collect(host, inv, classify, issue)
+            "digest registro" if image["digests"] else "locale")
     for name in sorted(data):
         data[name] = scrub(data[name], name, excluded)
     inv["parameters"] = scrub(inv["parameters"], "container", excluded)
     if inv.get("etcdMode"):
-        issue("etcd", "D072 snapshot escluso, conservata la proiezione APISIX filtrata",
+        issue("etcd", ("D072 " if inv["etcdMode"] == "logical-d072" else "") +
+              "Snapshot non disponibile, copia logica delle chiavi ammesse",
               "Rigenerare le chiavi e verificare altre utenze di etcd", False)
     live_counts = counts(data, issue)
     if isinstance(data.get("keycloak"), dict) and data["keycloak"].get("mode") == "postgres":
@@ -654,13 +743,13 @@ def build(host, cfg, entries, profile_path, commit, inv):
     pg_bytes = pg_count = 0
     for db, connect, size in inv["databases"]:
         iam = db == s["iamDatabase"]
-        saved = connect and (iam or full)
+        saved = connect
         if saved:
             pg_bytes += size
             pg_count += 1
         add("database", db, size, "configurazione" if iam else "dati",
-            "dump logico" if saved else "modello non connettibile" if not connect else "solo configurazioni")
-    if not any(n == s["iamDatabase"] and c for n, c, _ in inv["databases"]):
+            "dump logico" if saved else "modello non connettibile")
+    if s["iamDatabase"] and not any(n == s["iamDatabase"] and c for n, c, _ in inv["databases"]):
         issue(s["iamDatabase"], "Banca IAM non disponibile", "Controllare iamDatabase e accesso PostgreSQL")
     for name in sorted(set(inv["parameters"]) ^ {c["name"] for c in inv["containers"]}):
         issue(name, "Parametri e contenitori non corrispondono", "Ripetere il censimento Docker")
@@ -674,11 +763,13 @@ def build(host, cfg, entries, profile_path, commit, inv):
         families[name] = dict(ids=ids, estimate=size, counts=totals)
     iam_counts = {}
     if data.get("keycloak", {}).get("mode") == "postgres":
-        iam_counts = {"keycloak." + k: live_counts["keycloak." + k] for k in live.IAM_TABLES}
-    family("postgres", ["capture.postgres", "capture.iam"], pg_bytes, databases=pg_count, **iam_counts)
-    if full and not inv.get("etcdMode"):
+        iam_counts = {"keycloak." + k: live_counts.get("keycloak." + k, 0) for k in live.IAM_TABLES}
+    family("postgres", ["capture.postgres"] if binding else ["capture.postgres", "capture.iam"],
+           pg_bytes, databases=pg_count, **iam_counts)
+    if not inv.get("etcdMode"):
         family("etcd", ["capture.etcd"], inv["etcdBytes"], snapshots=1)
-    family("docker-inventory", ["capture.docker"], len(canonical(inv)),
+    family("docker-inventory", ["capture.docker", "capture.iam"] if binding else ["capture.docker"],
+           len(canonical(inv)) + (binding["bytes"] if binding else 0),
            containers=len(inv["containers"]), volumes=len(inv["volumes"]), localImages=len(local),
            parameters=len(inv["parametersList"]), items=len(items))
     for i, image in enumerate(local, 1):
@@ -696,23 +787,9 @@ def build(host, cfg, entries, profile_path, commit, inv):
     plan = dict(version="2", commit=commit, bootId=host.boot_id(), profileSha256=sha(canonical(cfg)),
                 registerSha256=sha(canonical(entries)), inventory=inv, files=files, localImages=local,
                 families=families, excluded=[], reasons=sorted(reasons), unclassified=unknown, estimatedBytes=total)
+    plan["payloads"] = payloads
     plan["decision"] = decision(plan, cfg)
     return plan, sha(canonical(plan["decision"]))
-
-
-def resume_inventory(plan, pg_counts):
-    """A retained dump owns its COPY counts, even when the file census is newer."""
-    inv = plan["inventory"]
-    iam = inv["live"]["keycloak"]
-    if iam.get("mode") == "postgres":
-        for path in iam["tables"]:
-            key = "keycloak." + path.rsplit("/", 1)[1]
-            iam["tables"][path] = inv["counts"][key] = pg_counts[key]
-        for item in inv["items"]:
-            if item["kind"] == "famiglia" and item["name"] == "keycloak":
-                item["bytes"] = len(canonical(iam))
-        inv["report"] = render(inv)
-        plan["families"]["docker-inventory"]["estimate"] = len(canonical(inv))
 
 
 def member_index(files):
@@ -723,7 +800,7 @@ def member_index(files):
 def reconcile(inv, opened, doc):
     require(not any(i["blocking"] for i in inv.get("issues", [])), "HELD_INVENTORY")
     require(doc.get("etcdMode") == inv.get("etcdMode"), "ETCD_MODE_CHANGED")
-    if inv.get("etcdMode"):
+    if inv.get("etcdMode") == "logical-d072":
         require(any(i["object"] == "etcd" and i["reason"].startswith("D072") for i in inv["issues"]),
                 "MISSING_ETCD_EXCLUSION")
     expected = counts(inv["live"])
@@ -738,6 +815,21 @@ def reconcile(inv, opened, doc):
         if key.startswith("keycloak."):
             require(expected.get(key) == n, "IAM_DUMP_CHANGED_OR_INCOMPLETE")
     index = inv["fileIndex"]
+    if doc.get("sealed"):
+        from .apply import extra_index, layer_index
+        require(layer_index(inv) == doc["archives"]["docker-inventory"]["layers"], "LAYER_INDEX_CHANGED")
+        copy = live.CopyIndex(index)
+        with opened["postgres"].open("rb") as stream:
+            for line in stream:
+                copy.line(line)
+        require(copy.finish(inv["live"].get("tables", {})) == doc["archives"]["postgres"]["tables"],
+                "SQL_INDEX_CHANGED")
+        require(extra_index(inv) == doc["archives"]["docker-inventory"]["extra"], "ETCD_INDEX_CHANGED")
+        embedded = inv["live"]["keycloak"].get("mode") == "iam-data"
+        require(embedded == ("capture.iam" in doc["archives"]["docker-inventory"]["ids"]), "IAM_BINDING")
+        if embedded:
+            require(inv.get("iamExport") and all(r.get("realm") == k and r.get("clients")
+                    for k, r in inv["iamExport"].items()), "IAM_EXPORT_MISSING")
     members = doc["archives"]["host-files"].get("members")
     if members is not None:
         require(members == member_index(index), "CENSUS_MISMATCH")

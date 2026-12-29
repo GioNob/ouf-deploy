@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from capture.apply import apply
 from capture.contract import Held, custody, profile, registry, require, digest_file, read_json
 from capture.host import Host
+from capture.transfer import SERVER, DOWNLOADED, open_copy
 from capture.plan import make_plan
 from capture.survey import check_decision, approval_digest
 from capture.verify import verify
@@ -36,6 +37,15 @@ def run(args):
     if args.mode == "pull":
         from capture.transfer import pull
         return pull(args.profile, args.action, args.plan_sha256), 0
+    if args.mode == "restore-iam":
+        from capture.lab import restore_iam
+        from capture.verify import open_verified
+        require(digest_file(args.folder / "manifest.json") == args.manifest_sha256, "SCP_MANIFEST")
+        with open_verified(args.folder, entries, args.identity, args.age) as opened:
+            restore_iam(read_json(opened["docker-inventory"]), args.target)
+        return dict(status="IAM ripristinato e riletto"), 0
+    if args.mode == "open":
+        return open_copy(args.folder, args.identity, args.age, args.manifest_sha256), 0
     if args.mode == "verify":
         if getattr(args, "lab_profile", None):
             from capture.lab import replay
@@ -46,7 +56,7 @@ def run(args):
             with open_verified(args.folder, entries, args.identity, args.age) as opened:
                 replay(opened, read_json(args.lab_profile))
             return dict(status="REPLAY_VERIFIED"), 0
-        status = "VERIFIED" if args.identity else "CIPHERTEXT_CHECKED"
+        status = "struttura verificata localmente" if args.identity else "cifrati verificati localmente"
         return dict(status=status, archives=verify(args.folder, entries, args.identity, args.age)), 0
     require(sys.platform == "linux" and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
@@ -68,20 +78,24 @@ def run(args):
     if args.mode == "published":
         require(cfg["survey"]["destination"]["mode"] == "pull", "NOT_PULL")
         doc = read_json(manifest)
-        require(doc["run"] == cfg["survey"]["run"] and doc["complete"], "OTHER_RUN")
+        require(doc["run"] == cfg["survey"]["run"] and doc.get("sealed"), "OTHER_RUN")
         verify(manifest.parent, entries)
-        return dict(status="COMPLETE", planSha256=doc["planSha256"], run=doc["run"],
+        return dict(status=SERVER, planSha256=doc["planSha256"], run=doc["run"],
                     outputDir=cfg["outputDir"], manifestSha256=digest_file(manifest)), 0
-    if args.mode == "retire":
-        from capture.transfer import cleanup
-        require(cfg["survey"]["destination"]["mode"] == "pull", "NOT_PULL")
-        cleanup(host, cfg, args.plan_sha256, args.manifest_sha256)
-        return dict(status="RETIRED"), 0
+    if args.mode == "changes":
+        from capture.apply import changes
+        with host.lock(manifest.parent):
+            verify(manifest.parent, entries)
+            doc = read_json(manifest)
+            require(doc.get("sealed") and doc["run"] == cfg["survey"]["run"], "OTHER_RUN")
+            delta = changes(host, cfg, entries, args.profile, commit, doc)
+            return dict(status="novità" if delta else "nulla di nuovo", changes=delta,
+                        manifestSha256=digest_file(manifest)), int(bool(delta))
     if args.mode == "status" and manifest.exists():
         doc = read_json(manifest)
         require(doc["planSha256"] == args.plan_sha256 and doc["run"] == cfg["survey"]["run"], "OTHER_RUN")
         verify(manifest.parent, entries)
-        return dict(status="COMPLETE", planSha256=args.plan_sha256, manifestSha256=digest_file(manifest)), 0
+        return dict(status=SERVER, planSha256=args.plan_sha256, manifestSha256=digest_file(manifest)), 0
     if args.mode == "apply":
         if getattr(args, "approved", None):
             require("survey" in cfg and not args.plan_sha256, "APPROVED_PLAN_REQUIRED")
@@ -96,13 +110,14 @@ def run(args):
         result = apply(host, cfg, entries, args.profile, commit, args.plan_sha256,
                        approval=getattr(args, "approved", None))
         if "survey" in cfg:
-            from capture.transfer import push, cleanup
+            from capture.transfer import push
             verify(manifest.parent, entries)
             checksum = digest_file(manifest)
             if cfg["survey"]["destination"]["mode"] == "ssh":
-                cleanup(host, cfg, args.plan_sha256, push(cfg, result))
-            return dict(status="COMPLETE", planSha256=args.plan_sha256, manifestSha256=checksum), 0
-        return dict(status="COMPLETE", planSha256=result["planSha256"], archives=sorted(result["archives"])), 0
+                require(push(cfg, result) == checksum, "DESTINATION_MISMATCH")
+                return dict(status=DOWNLOADED, manifestSha256=checksum), 0
+            return dict(status=SERVER, planSha256=args.plan_sha256, manifestSha256=checksum), 0
+        return dict(status=SERVER, planSha256=result["planSha256"], archives=sorted(result["archives"])), 0
     plan, digest = make_plan(host, cfg, entries, args.profile, commit, remember=False)
     if args.mode == "status":
         if "survey" in cfg:
@@ -134,13 +149,15 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="mode", required=True)
     command = sub.add_parser("propone")
     command.add_argument("--seed", type=Path)
+    command = sub.add_parser("changes")
+    command.add_argument("profile", type=Path)
     command = sub.add_parser("published")
     command.add_argument("profile", type=Path)
     command = sub.add_parser("pull")
     command.add_argument("profile", type=Path)
     command.add_argument("action", choices=("plan", "apply", "fetch", "verify"))
     command.add_argument("--plan-sha256")
-    for mode in ("plan", "apply", "status", "retire"):
+    for mode in ("plan", "apply", "status"):
         command = sub.add_parser(mode)
         command.add_argument("profile", type=Path)
         if mode == "plan":
@@ -151,8 +168,14 @@ def main(argv=None):
             source.add_argument("--plan-sha256")
         else:
             command.add_argument("--plan-sha256", required=True)
-        if mode == "retire":
-            command.add_argument("--manifest-sha256", required=True)
+    for mode in ("open", "restore-iam"):
+        command = sub.add_parser(mode)
+        command.add_argument("folder", type=Path)
+        command.add_argument("--age", default="age")
+        command.add_argument("--identity", type=Path, required=True)
+        command.add_argument("--manifest-sha256", required=True)
+        if mode == "restore-iam":
+            command.add_argument("--target", type=Path, required=True)
     command = sub.add_parser("verify")
     command.add_argument("folder", type=Path)
     command.add_argument("--identity", type=Path)

@@ -1,35 +1,38 @@
-"""Same ciphertext and final manifest on every transport. Only the source can retire a run."""
+"""Transport never retires the source. Only off-host opening closes custody."""
+import sys
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 
-from .apply import sync_dir
 from .contract import Held, MIB, digest_file, read_json, registry, require
 from .verify import check_manifest, verify
 
 OPTIONS = ["-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no"]
 
 
-def cleanup(host, cfg, digest, manifest_hash):
-    folder = Path(cfg["outputDir"])
-    s = cfg["survey"]
-    with host.lock(folder):
-        path = folder / "manifest.json"
-        if not any(folder.iterdir()):
-            return
-        require(s["destination"]["mode"] in ("pull", "ssh") and not path.is_symlink() and
-                digest_file(path) == manifest_hash, "DESTINATION_NOT_VERIFIED")
+SERVER = "copia ancora solo sul server"
+DOWNLOADED = "copia scaricata, non ancora aperta"
+OPENED = "copia aperta e verificata dal custode"
+
+
+def open_copy(folder, identity, age, checksum):
+    """The trusted pin is obtained independently of the files transferred."""
+    path = folder / "manifest.json"
+    try:
+        require(identity and age and not path.is_symlink() and digest_file(path) == checksum,
+                "SCP_MANIFEST")
         doc = read_json(path)
-        require(doc["planSha256"] == digest and doc["run"] == s["run"] == folder.name, "OWNER_CHANGED")
-        verify(folder, registry())
-        owned = {folder / (name + ".age") for name in doc["archives"]}
-        require(set(folder.iterdir()) == owned | {path}, "FOREIGN_FILE")
-        for item in owned:
-            item.unlink()
-        path.unlink()
-        sync_dir(folder)
+        require(doc.get("sealed") is True, "NEW_CAPTURE_REQUIRED")
+        if sys.platform == "linux":
+            from .host import Host
+            require(Host({}).origin(doc["run"]) != doc["origin"], "OFF_HOST_REQUIRED")
+        verify(folder, registry(), identity, age)
+        require(digest_file(path) == checksum, "SCP_MANIFEST")
+        return dict(status=OPENED, manifestSha256=checksum)
+    except Exception:
+        raise Held(DOWNLOADED) from None
 
 
 def safe(value):
@@ -74,7 +77,7 @@ def pull(profile, mode, digest=None):
     require(dest["mode"] == "pull", "PULL_PROFILE")
     if mode == "fetch":
         status = json.loads(remote(dest, "published"))
-        require(status["status"] == "COMPLETE", "REMOTE_STATE")
+        require(status["status"] == SERVER, "REMOTE_STATE")
         digest = status["planSha256"]
         s["run"], cfg["outputDir"] = status["run"], status["outputDir"]
     require(dest["mode"] == "pull" and re.fullmatch("[0-9a-f]{32}", s["run"]), "PULL_PROFILE")
@@ -86,8 +89,7 @@ def pull(profile, mode, digest=None):
     require(source.rsplit("/", 1)[-1] == s["run"], "RUN_PATH")
     if mode == "verify":
         require(read_json(folder / "manifest.json")["run"] == s["run"], "OTHER_RUN")
-        with_report = verify(folder, registry(), dest["identity"], dest["age"])
-        return dict(status="VERIFIED", archives=with_report)
+        return open_copy(folder, dest["identity"], dest["age"], dest["manifestSha256"])
     if mode == "plan":
         try:
             return remote(dest, "plan")
@@ -102,22 +104,16 @@ def pull(profile, mode, digest=None):
             not getattr(folder, "is_junction", lambda: False)(), "DESTINATION")
     folder.mkdir(mode=0o700, exist_ok=True)
     target = folder / "manifest.json"
-    if target.exists():
-        doc = read_json(target)
-        require(doc["run"] == s["run"] and doc["planSha256"] == digest, "OTHER_RUN")
-        verify(folder, registry(), dest["identity"], dest["age"])
-        if mode == "fetch":
-            require(digest_file(target) == status["manifestSha256"], "SCP_MANIFEST")
-        else:
-            remote(dest, "retire", digest, digest_file(target))
-        return dict(status="VERIFIED", planSha256=digest)
     if mode != "fetch":
         status = json.loads(remote(dest, "status", digest))
+    if target.exists():
+        require(status["status"] == SERVER and status["planSha256"] == digest, "REMOTE_STATE")
+        return open_copy(folder, dest["identity"], dest["age"], status["manifestSha256"])
     floor = cfg["minFreeMiB"] * MIB
-    if status["status"] != "COMPLETE":
+    if status["status"] != SERVER:
         require(shutil.disk_usage(folder).free >= floor + status["estimatedBytes"], "DESTINATION_SPACE")
         status = json.loads(remote(dest, "apply", digest))
-    require(status["status"] == "COMPLETE" and status["planSha256"] == digest, "REMOTE_STATE")
+    require(status["status"] == SERVER and status["planSha256"] == digest, "REMOTE_STATE")
 
     def get(name, expected):
         path = folder / name
@@ -146,10 +142,7 @@ def pull(profile, mode, digest=None):
     for key, row in doc["archives"].items():
         get(key+".age", row["cipherSha256"])
     manifest.replace(target)
-    checked = verify(folder, registry(), dest["identity"], dest["age"])
-    if mode != "fetch":
-        remote(dest, "retire", digest, digest_file(target))
-    return dict(status="VERIFIED", planSha256=digest, archives=checked)
+    return open_copy(folder, dest["identity"], dest["age"], status["manifestSha256"])
 
 
 def preflight(cfg, size):
