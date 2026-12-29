@@ -249,6 +249,8 @@ def application(site, module, row, staging, binds, ctx=None):
         props["ouf.udp.codelist-index-directory"] = "/stato/indice"
         env["SPRING_FLYWAY_LOCATIONS"] = "classpath:db/migration,classpath:db/lot"
     if module == "ingestion":
+        from .access import truststore_environment
+        env.update(truststore_environment(module, "/trust/cacerts"))
         props["ouf.ingestion.activation.tenant-id"] = site["tenant"]
         props["ouf.ingestion.mapping-bundle.directory"] = "/stato/giornale"
         props["ouf.ingestion.mapping-bundle.authority-directory"] = "/stato/autorita"
@@ -321,6 +323,14 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
             if "JDK_JAVA_OPTIONS" in env:
                 command = ["java", "-jar", "/app/" + jar]
+            if ctx and module in ("udp", "ingestion"):
+                # Pin argv[0] across a musl launcher re-exec. The supervisor
+                # checks both the exact child command and its executable.
+                homes = [v.removeprefix("JAVA_HOME=") for v in defaults.get("Env") or []
+                         if v.startswith("JAVA_HOME=")]
+                if homes:
+                    home, = homes
+                    command[0] = str(frame_spec.path(home) / "bin/java")
             key = "OUF_" + prefix + "_DB_"
             binding.update(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
                            effectiveDatasource="profile-env")

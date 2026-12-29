@@ -251,14 +251,23 @@ BEAN = re.compile(r"creating bean with name '([A-Za-z0-9_$.]{1,120})'")
 FUNCTION = re.compile(r"CONFIGURATION_INVALID function=([A-Z_]{1,40})")
 
 
-def safe_logs(lines):
+def safe_logs(lines, role=None):
     events = []
+    trust = None
     for line in lines.splitlines():
+        if "NOTE: Picked up JDK_JAVA_OPTIONS:" in line or "Picked up _JAVA_OPTIONS:" in line:
+            # Only the last launcher/VM notice. Never publish option values.
+            options = line.split()
+            store = "/storage/truststore.p12" if role in lab.sea.g.ROLES else "/trust/cacerts"
+            trust = dict(path=f"-Djavax.net.ssl.trustStore={store}" in options,
+                         pkcs12="-Djavax.net.ssl.trustStoreType=PKCS12" in options,
+                         password=any(o.startswith("-Djavax.net.ssl.trustStorePassword=")
+                                      and o.partition("=")[2] for o in options))
         codes = EVENT.findall(line)
         if codes:
             stamp = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
             events.append(dict(time=stamp[0] if stamp else None, codes=codes[:8]))
-    return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:],
+    return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:], labTruststore=trust,
                 causes=sorted(set(CAUSE.findall(lines)))[:20], beans=sorted(set(BEAN.findall(lines)))[:20],
                 functions=sorted(set(FUNCTION.findall(lines))))
 
@@ -277,7 +286,7 @@ def diagnostics():
                                   stderr=subprocess.STDOUT, timeout=15)
             rows.append(dict(cid=cid[:12], role=role, running=bool(state["Running"]), exit=int(state["ExitCode"]),
                              oom=bool(state["OOMKilled"]), restarts=int(restarts), logAvailable=not logs.returncode,
-                             logs=safe_logs(logs.stdout.decode(errors="replace"))))
+                             logs=safe_logs(logs.stdout.decode(errors="replace"), role)))
         except (OSError, subprocess.TimeoutExpired):
             rows.append(dict(cid=cid[:12], unavailable=True))
     try:

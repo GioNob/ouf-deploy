@@ -305,6 +305,22 @@ def m8(site, urls):
             mandate.mcp(values, True))
 
 
+def java_truststore(path):
+    # The protected PKCS12 needs its import password to load the trusted certificates.
+    return (f"-Djavax.net.ssl.trustStore={path} "
+            "-Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit")
+
+
+def truststore_environment(role, path):
+    options = java_truststore(path)
+    if role in ("udp", "ingestion"):
+        # On Alpine the launcher can re-exec with JDK_JAVA_OPTIONS in argv.
+        # Override the image default (resilience already supplies ExitOnOOM)
+        # and let HotSpot alone read the trust settings, after any re-exec.
+        return {"JDK_JAVA_OPTIONS": "", "_JAVA_OPTIONS": options}
+    return {"JDK_JAVA_OPTIONS": options}
+
+
 def spaces(site, uids):
     from tools.storage import generation as storage
     cfg = site["access"]["storage"]
@@ -341,8 +357,7 @@ def spaces(site, uids):
             store = storage.component(client["truststore"])
             require("/storage/" + store not in env[role].values(), "S3 truststore conflict")
             require(len(client["credentialFiles"]) == len(expected) and env[role].keys() == expected and len(set(env[role].values())) == len(expected), "S3 credentials")
-            env[role]["JDK_JAVA_OPTIONS"] = ("-Djavax.net.ssl.trustStore=/storage/" + store +
-                " -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit")
+            env[role].update(truststore_environment(role, "/storage/" + store))
     for key, target in dict(index="/stato/indice", exports="/tmp", journal="/stato/giornale",
                             authority="/stato/autorita").items():
         require(cfg["spaces"][key]["target"] == target, "Storage target")

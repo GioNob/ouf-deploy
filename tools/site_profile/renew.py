@@ -137,6 +137,12 @@ def main(path, expected, check_only=False):
             from tools.site_profile.expiry import monitor
             if "rows" in profile:
                 from tools.cert_autorenew import manager, settings
+                from tools.site_profile.expiry import read
+                journal = Path(os.environ["STATE_DIRECTORY"])/"giornale.json"
+                if journal.exists():
+                    log = json.loads(read(journal))
+                    inv = profile["inventory"]
+                    inv["caSha256"] = manager.authority.active_pin(log, inv)
                 profile = manager.view(profile, settings.resolve(profile["rows"], None))
             return monitor(profile, Path(os.environ["STATE_DIRECTORY"]), {})
         return 2

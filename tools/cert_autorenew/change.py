@@ -8,7 +8,7 @@ from time import monotonic, sleep
 from certs import fingerprint, verify
 from common import Held, docker, need, private_dir, reason
 from java_tls import java_pids
-from probes import STARTUP_SECONDS, accept, wait_listener
+from probes import STARTUP_SECONDS, accept, wait_listener, tls, get, await_startup
 from rotation import frame, opaque, replace, target_mode
 import site_profile as site
 from site_profile import inspect
@@ -167,6 +167,9 @@ def verify_backup(backup, state):
     private_dir(backup)
     for name, (path, uid) in site.TARGETS.items():
         mode = target_mode(name)
+        if name == "issuer.key" and name not in state["new"]:
+            need(frame(path, uid, mode) == state["old"][name], "ISSUER_DRIFT")
+            continue
         need(frame(backup / name, uid, mode) == state["old"][name],
              "BACKUP_FILE_DRIFT_" + name)
         live = frame(path, uid, mode)
@@ -205,10 +208,34 @@ def restore(ctx, window, state, backup):
     return None
 
 
+def publish_store(ctx, row, source, expected, ca, leaf, opaque_files, window):
+    name = row["label"] + ".p12"
+    path, uid = site.TARGETS[name]
+    inspect(row)  # Do not start a deliberately stopped client.
+    need(frame(source, uid, target_mode(name)) == expected, "PREPARED_FILE_DRIFT")
+    replace(source, path, window)
+    evidence = dict(gateOpened=False, javaStarted=False, startedLogLine=None)
+    need(not restart_container(ctx, row, evidence), "CLIENT_RESTART_FAILED")
+    need(await_startup(ctx, row["label"], [(tls, (row, ca, leaf, True)),
+         (get, (row, ca, leaf, opaque_files))]), "CLIENT_TRUST_FAILED")
+
+
 def change(ctx, window, state, backup):
     ctx.phase = "change"
     try:
+        if state.get("authority"):
+            ctx.phase = "dual trust"
+            for row in site.CLIENTS:
+                name = row["label"] + ".p12"
+                path, uid = site.TARGETS[name]
+                need(frame(path, uid, target_mode(name)) == state["old"][name], "LIVE_FILE_DRIFT")
+                publish_store(ctx, row, window/name, state["new"][name], backup/"ca.pem",
+                              state["previous"]["leafSha256"], opaque(state), window)
+            ctx.phase = "change"
+            inspect(site.SERVER)
         for name, prepared in state["new"].items():
+            if state.get("authority") and name.endswith(".p12"):
+                continue
             path, uid = site.TARGETS[name]
             need(frame(window / name, uid, target_mode(name)) == prepared, "PREPARED_FILE_DRIFT")
             need(frame(path, uid, target_mode(name)) == state["old"][name], "LIVE_FILE_DRIFT")
@@ -216,7 +243,11 @@ def change(ctx, window, state, backup):
             ctx.event("install file", file=name)
         leaf = state["next"]["leafSha256"]
         ca = window / "ca.pem"
-        failure = restart(ctx, listener=(ca, leaf))
+        if state.get("authority"):
+            failure = restart_container(ctx, site.SERVER)
+            need(not failure and wait_listener(ctx, ca, leaf), "SEAWEEDFS_LISTENER_FAILED")
+        else:
+            failure = restart(ctx, listener=(ca, leaf))
         need(failure is None, failure)
         need(accept(ctx, ca, leaf, opaque(state),
                     use_jvm=True, after_restart=True),

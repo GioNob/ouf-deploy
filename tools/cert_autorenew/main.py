@@ -2,22 +2,20 @@ import argparse
 import json
 import os
 import re
-import shutil
 import signal
 import stat
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile, mkdtemp
+from tempfile import NamedTemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
-from change import change, restore
 from common import Held, file, need, private_dir, reason, sync_dir
 from probes import served
-from rotation import backups, metadata, preflight, prepare
+from rotation import metadata, preflight
 
 STATE = Path("/var/lib/ouf-seaweedfs-cert-renewal")
 CONFIG = Path("/etc/ouf/seaweedfs-cert-renewal/site.json")
@@ -53,6 +51,7 @@ def atomic_json(path, data, mode):
             out.flush()
             os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
+            out.close()
             os.replace(staged, path)
             sync_dir(path.parent)
         finally:
@@ -95,67 +94,36 @@ def update_result(result, status, detail, observation=None):
     result.update(status=status, reason=detail, served=observation)
 
 
-def run_cycle(ctx, result, profile, pending, last_result, check):
+def run_cycle(ctx, result, profile, pending, check):
     profile_hash = site.configure(profile)
     timing = {}
     if os.environ.get("CREDENTIALS_DIRECTORY"):
         timing = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
+        if "authority" in timing:
+            cfg = timing["authority"]
+            site.CA_THRESHOLD, site.CA_DAYS = cfg["advance"], cfg["days"]
+            need(timing["days"] < cfg["overlapDays"] < site.CA_THRESHOLD < site.CA_DAYS <= 3650,
+                 "INVALID_CA_INTERVAL")
+            for row in site.CLIENTS:
+                if "siteCa" in row:
+                    row["siteCaSha256"] = timing["sitePin"]
         need(7 <= timing["advance"] < timing["days"] <= 90 and timing["days"] < site.CA_THRESHOLD,
              "INVALID_RENEWAL_INTERVAL")
         result["attempt"] = timing["attempt"]
         site.LEAF_THRESHOLD, site.LEAF_DAYS = timing["advance"], timing["days"]
-    transaction = read_json(pending)
-    if transaction is not None:
-        need(not check, "RETURN_PENDING")
-        run_id = transaction["runId"]
-        need(WINDOW_NAME.fullmatch(run_id) and transaction["profileSha256"] == profile_hash,
-             "RETURN_PROFILE_OR_WINDOW_DRIFT")
-        result["runId"] = run_id
-        window = site.WORK / run_id
-        private_dir(window)
-        # A terminal receipt can survive a kill between publication and removal of the marker.
-        if (last_result or {}).get("runId") == run_id and last_result.get("status") in (
-                "RINNOVATO", "RITORNO"):
-            result.update(last_result)
-            return window
-        site.bind_containers(transaction["containers"])
-        state = transaction["files"]
-        failure = restore(ctx, window, state, window / "backup")
-        need(failure is None, failure)
-        update_result(result, "RITORNO", "INTERRUPTED_ROTATION", state["previous"])
-        return window
-
-    containers = site.bind_containers()
-    ctx.phase = "served certificate"
-    observation = served()
-    result["observedBefore"] = metadata(*observation)
-    rotate, renew_ca = due(observation, utc_now(), site.LEAF_THRESHOLD, site.CA_THRESHOLD)
-    renew_ca = renew_ca or timing.get("renewCA", False)
-    rotate = rotate or renew_ca or timing.get("force", False)
-    if check or rotate:
-        state = preflight(ctx, observation)
-    if check or not rotate:
-        update_result(result, "OK", None, result["observedBefore"])
-        return None
-
-    window = Path(mkdtemp(prefix="rotation-", dir=site.WORK))
-    result["runId"] = window.name
-    prepare(ctx, window, state, renew_ca)
-    site.bind_containers(containers)
-    ctx.phase = "backup"
-    backup = backups(window, state)
-    atomic_json(pending, dict(runId=window.name, profileSha256=profile_hash,
-                             containers=containers, files=state), 0o600)
-    outcome, detail = change(ctx, window, state, backup)
-    if outcome == "CHANGED":
-        result["caRenewed"] = renew_ca
-        update_result(result, "RINNOVATO", None, state["next"])
-    elif outcome == "ROLLED_BACK":
-        update_result(result, "RITORNO", detail, state["previous"])
-    else:
-        update_result(result, "ERRORE", detail)
-        return None
-    return window
+    if check:
+        need(not pending.exists(), "RENEWAL_PENDING")
+        site.bind_containers()
+        observation = served()
+        preflight(ctx, observation)
+        update_result(result, "OK", None, metadata(*observation))
+        return
+    import deposit
+    timing.setdefault("retryMinutes", [15, 30, 60])
+    timing.setdefault("force", False)
+    timing.setdefault("renewCA", False)
+    timing.setdefault("authority", dict(overlapDays=site.LEAF_DAYS+1))
+    return deposit.cycle(ctx, result, profile_hash, pending, timing)
 
 
 def terminate(_signum, _frame):
@@ -197,8 +165,7 @@ def main():
             window = None
             try:
                 journal("start", check=args.check)
-                previous = read_json(status_file) if pending.exists() else None
-                window = run_cycle(ctx, result, args.config, pending, previous, args.check)
+                window = run_cycle(ctx, result, args.config, pending, args.check)
             except (Exception, KeyboardInterrupt) as exc:
                 update_result(result, "ERRORE", reason(exc))
             result.setdefault("completedAt", utc_now().isoformat())
@@ -208,10 +175,6 @@ def main():
                 if window is not None:
                     pending.unlink()
                     sync_dir(STATE)
-                    try:
-                        shutil.rmtree(window)
-                    except OSError:
-                        ctx.event("private workspace retained", reason="WORKSPACE_CLEANUP_FAILED")
             journal("result", **result)
         return 2 if result["status"] in ("RITORNO", "ERRORE") else 0
     except (Exception, KeyboardInterrupt) as exc:

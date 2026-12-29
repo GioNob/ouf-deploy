@@ -9,6 +9,94 @@ import prova_generale as lab
 
 
 class Rehearsal(unittest.TestCase):
+    def test_timer_waits_for_both_delegates_before_advancing_clock(self):
+        from tools.cert_autorenew import authority, manager
+        base = self.root/"new"
+        base.mkdir()
+        owners = {"storage":"storage-ca", "r3-provider":"r3-ca"}
+        rows = {k:dict(adapter="authority", days=365, advance=120, overlapDays=91,
+                       files=[dict(path=str(base/k))]) for k in ("ca", *owners.values())}
+        table = dict(inventory=dict(generation=self.root.name, root=str(base), caSha256="initial"), rows=rows)
+        (base/"tls.json").write_text(json.dumps(table))
+        for key in owners.values():
+            (base/key).write_bytes(b"old")
+        (self.root/"owner").write_text('"fixture"')
+        states = dict(ca=dict(phase=authority.HOLD, old="initial", latest=1, until=2))
+        for key in owners:
+            states[key] = dict(phase=manager.DONE, force=False, renewCA=False)
+        clock = self.root/"overlap-observed.json"
+        with patch.object(lab, "transaction", side_effect=lambda root, role:states[role]), \
+                patch.object(lab, "docker", return_value="fixture"), patch.object(lab, "run") as timer, \
+                patch.object(lab, "put"):
+            for key, issuer in owners.items():
+                with self.assertRaises(TimeoutError):
+                    lab.rotate_authority(self.root)
+                self.assertFalse(clock.exists())
+                states[key]["caPhase"] = "overlap"
+                (base/issuer).write_bytes(b"new")
+            with self.assertRaises(TimeoutError):
+                lab.rotate_authority(self.root)
+            self.assertTrue(clock.exists())
+            timer.assert_any_call("systemctl", "start", "ouf-certificati.timer")
+            (base/"ca.pem").write_bytes(b"new")
+            states["ca"].update(phase=manager.DONE, result="RINNOVATO", new=lab.d213.sha(b"new"))
+            for key in owners:
+                states[key]["caPhase"] = "finished"
+            lab.rotate_authority(self.root)
+            timer.assert_called_with("systemctl", "stop", "ouf-certificati.timer")
+            states["storage"]["caPhase"] = "overlap"
+            with self.assertRaises(ValueError):
+                lab.verified_delegates(self.root, table)
+
+    def test_permessi_window_and_refresh(self):
+        workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
+        minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn(f"[[ $step == permessi ]] && limit={minutes*60}", script)
+        main = Path(lab.__file__).read_text().split('elif args.step == "permessi":')[1]
+        self.assertLess(main.index('install(root,out,name)'), main.index('refresh(out)'))
+        self.assertLess(main.index('refresh(out)'), main.index('permissions(root,site,out,prepare_after'))
+
+    def test_lab_truststore_for_semantic_and_ingestion(self):
+        expected = {"-Djavax.net.ssl.trustStore=/trust/cacerts",
+                    "-Djavax.net.ssl.trustStoreType=PKCS12",
+                    "-Djavax.net.ssl.trustStorePassword=changeit"}
+        site = dict(root="/new", iamHost="iam.lab.test", iamPort=8443, realm="lab",
+                    domain="lab.test", gatewayPort=443, audience="lab", tenant="lab",
+                    files={"ca.pem":"a"*64, "truststore":"b"*64},
+                    origin=dict(modules={"semantic":{"database":"old"}}, sourceCid="old", sourceSystem="old"))
+        with self.subTest("semantic"), patch.object(lab, "load", side_effect=[{}, {"status":"CREATED"}]), \
+                patch.object(lab.generation, "approved_target"), patch.object(lab.contract, "package"), \
+                patch.object(lab.instance, "Docker"), patch.object(lab.generation, "environment", return_value={}), \
+                patch.object(lab, "put", side_effect=StopIteration) as write:
+            with self.assertRaises(StopIteration):
+                lab.semantic(self.root, site, self.root, "lab")
+            options = write.call_args.args[1].decode().removeprefix("JDK_JAVA_OPTIONS=")
+            self.assertEqual(set(options.split()), expected)
+        ctx = dict(urls={"public":"https://lab.test"}, env={"ingestion":{}})
+        with self.subTest("ingestion"), patch("tools.site_profile.csv_config.properties", return_value={}):
+            binds = []
+            env = lab.d213.application(site, "ingestion", {"port":8443}, self.root, binds, ctx)
+            self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
+            self.assertEqual(env["JDK_JAVA_OPTIONS"], "")
+            self.assertEqual(set(env["_JAVA_OPTIONS"].split()), expected)
+
+    def test_truststore_diagnostic_never_exports_options(self):
+        import prova_ci as ci
+        prefix = "NOTE: Picked up JDK_JAVA_OPTIONS: "
+        path = "-Djavax.net.ssl.trustStore=/trust/cacerts"
+        logs = ci.safe_logs(prefix + path + " -Dprivate=synthetic")
+        self.assertEqual(logs["labTruststore"], dict(path=True, pkcs12=False, password=False))
+        self.assertNotIn("synthetic", str(logs))
+        self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
+                         dict(path=True, pkcs12=True, password=True))
+        self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+        storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
+        self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])
+        vm = prefix + "\nPicked up _JAVA_OPTIONS: " + lab.access.java_truststore("/storage/truststore.p12")
+        self.assertEqual(ci.safe_logs(vm, "udp")["labTruststore"], dict(path=True, pkcs12=True, password=True))
+
     def test_hosted(self):
         source = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
         self.assertIn("runs-on: ubuntu-24.04", source)
@@ -36,6 +124,97 @@ class Rehearsal(unittest.TestCase):
         with patch.object(lab.instance, "Docker", return_value=runtime):
             self.assertEqual(lab.readiness(self.root, self.root),
                 [dict(module="udp", process=True, path=dict(http=503, codes=["IAM=WAITING", "status=OUT_OF_SERVICE"]))])
+
+    def test_readiness_names_failed_component_only(self):
+        raw = b'{"status":"DOWN","components":{"db":{"status":"DOWN","details":{"secret":"PRIVATE"}},"readinessState":{"status":"UP"},"privateName":{"status":"DOWN"}}}'
+        runtime = Mock(**{"inspect.return_value":{}, "process.return_value":True, "probe.return_value":(503, raw)})
+        (self.root/"udp.json").write_text(json.dumps(dict(container="new-udp", readiness=dict(path="/r"))))
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            row, = lab.readiness(self.root, self.root)
+        self.assertEqual(row["path"]["notReady"], ["db"])
+        self.assertNotIn("private", str(row).lower())
+        for component in ("startup", "discoveryFrame", "ingestionReadiness", "readinessState"):
+            part = dict(status="OUT_OF_SERVICE", details=dict(reason="PRIVATE"))
+            raw = json.dumps(dict(components={component:part})).encode()
+            self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], [component])
+        raw = b'{"components":{"ingestionReadiness":{"status":"DOWN","details":{"reason":"INGESTION_IAM_UNAVAILABLE"}}}}'
+        self.assertEqual(lab.health_diagnostic(503, raw)["notReady"], ["IAM", "ingestionReadiness"])
+
+    def test_process_diagnostic_and_exact_java_command(self):
+        from tools.module_release import docker, supervised_gate as gate, operation
+        parent, child = self.root/"42", self.root/"57"
+        (parent/"task/42").mkdir(parents=True)
+        child.mkdir()
+        (parent/"status").write_text(f"SigCgt: {gate.TERM:x}\n")
+        (parent/"task/42/children").write_text("57")
+        command = ["java", "-jar", "/app/app.jar"]
+        actual = ["/opt/java/openjdk/bin/java", *command[1:]]
+        doc = dict(Id="test", State=dict(Pid=42, Running=True), Config=dict(Entrypoint=gate.ENTRY))
+        p = dict(gate=dict(command=command), container="test", readiness=dict(path="/r", acceptStatus=[200], jsonStatus="UP"))
+        rt = docker.Docker(p)
+        (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + command))
+        (child/"cmdline").write_bytes(gate.command_line(actual))
+        (self.root/"udp.json").write_text(json.dumps(p))
+        with patch.object(lab.instance, "Docker", return_value=rt), patch.object(rt, "inspect", return_value=doc), \
+                patch.object(rt, "probe", return_value=(200, b'{"status":"UP"}')) as probe, \
+                patch.object(docker, "Path", return_value=parent), patch.object(lab, "Path", return_value=parent), \
+                patch.object(docker.os, "readlink", return_value=actual[0]), patch.object(operation, "snapshot", return_value="same"):
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+            probe.assert_not_called()
+            row, = lab.readiness(self.root, self.root)
+            self.assertEqual(row["processFailure"], "JAVA_LAUNCHER_PATH")
+            self.assertEqual(row["processDifference"], dict(argument=0, category="PATH"))
+            for args, index, category in (
+                (["java", "-Dprivate=PRIVATE", "-Dmore=PRIVATE", *command[1:]], 1, "EXTRA_OPTION"),
+                (["java", command[2]], 1, "MISSING_OPTION"),
+                (["java", "-jar", "/PRIVATE"], 2, "PATH"),
+                (["java", "-PRIVATE", command[2]], 1, "OPTION"),
+                (["/bin/sh", "-c", "PRIVATE"], 0, "SHELL"),
+                (command + ["PRIVATE"], 3, "EXTRA_ARGUMENT"),
+            ):
+                with self.subTest(category=category):
+                    (child/"cmdline").write_bytes(gate.command_line(args))
+                    row, = lab.readiness(self.root, self.root)
+                    self.assertFalse(row["process"])
+                    self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                    self.assertEqual(row["processDifference"], dict(argument=index, category=category))
+                    self.assertNotIn("PRIVATE", str(row))
+            p["gate"]["command"] = actual
+            (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + actual))
+            (self.root/"udp.json").write_text(json.dumps(p))
+            options = lab.access.java_truststore("/storage/PRIVATE").split()
+            (child/"cmdline").write_bytes(gate.command_line([actual[0], *options, *actual[1:]]))
+            for _ in range(2):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+                row, = lab.readiness(self.root, self.root)
+                self.assertEqual(row["processFailure"], "CHILD_COMMAND")
+                self.assertEqual(row["processDifference"], dict(argument=1, category="EXTRA_OPTION",
+                                                                 optionGroup="TRUSTSTORE"))
+                self.assertNotIn("PRIVATE", str(row))
+            (child/"cmdline").write_bytes(gate.command_line(actual))
+            self.assertEqual(operation.ready_status(rt, doc, p["readiness"]), 200)
+            with patch.object(docker.os, "readlink", return_value="/other/java"):
+                self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+            (child/"cmdline").write_bytes(gate.command_line(actual + ["extra"]))
+            self.assertIsNone(operation.ready_status(rt, doc, p["readiness"]))
+
+    def test_chatbot_diagnostic_uses_installed_live_profile(self):
+        for folder in ("created", "live"):
+            (self.root/folder).mkdir()
+            (self.root/folder/"mcp.json").write_text(json.dumps(dict(container=folder, readiness={})))
+        runtime = Mock(**{"process.return_value": True})
+        with patch.object(lab.instance, "Docker", return_value=runtime):
+            self.assertEqual(lab.readiness(self.root, self.root/"created"), [dict(module="mcp", process=True)])
+        runtime.inspect.assert_called_once_with("live")
+
+    def test_m8_direct_launch(self):
+        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"))
+        with patch.object(lab, "load", return_value=dict(uid=11234, root="/m8")), \
+                patch.object(lab, "container") as start:
+            lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
+        args = start.call_args.args[2]
+        self.assertEqual(args[-2:], ["image", "analysis-batch"])
+        self.assertNotIn("--entrypoint", args)
 
     def test_measurement_excludes_wait(self):
         with patch.object(lab.time, "monotonic_ns", side_effect=[0, 9000000]), patch("builtins.print") as out:
@@ -214,6 +393,9 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(generated,lab.load(inbox/"sito.json"))
         # Synthetic routes are literal. Rebind the fixture to the generated listeners.
         a = generated["access"]
+        self.assertTrue(a["openData"]["includeTerritorial"])
+        example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
+        self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
         with zipfile.ZipFile(source/"gateway.zip") as z:
             routes = json.loads(z.read("bundle.json"))["resources"]
         for r in routes:
@@ -236,7 +418,24 @@ class Rehearsal(unittest.TestCase):
             generated=json.loads(json.dumps(generated).replace(
                 json.dumps(str(root))[1:-1],"/var/lib/"+root.name).replace(
                 json.dumps(str(lab.REPO))[1:-1],"/srv/deploy").replace("\\\\","/"))
-        batch=lab.d213.build(generated,inbox,out)
+        package_image = lab.contract.package
+        def temurin(*args, **kwargs):
+            result = package_image(*args, **kwargs)
+            if "image_defaults" in kwargs:
+                kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
+            return result
+        with patch.object(lab.contract, "package", side_effect=temurin):
+            batch=lab.d213.build(generated,inbox,out)
+        for role in ("udp", "ingestion"):
+            self.assertEqual(batch["modules"][role]["gate"]["command"],
+                             ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+        for role in ("semantic", "ingestion", "udp"):
+            props = (out/(role+".properties")).read_text().splitlines()
+            base = "spring.ssl.bundle.pem.ingresso."
+            self.assertIn(base + f"keystore.certificate=file:/config/{role}.pem", props)
+            self.assertIn(base + f"keystore.private-key=file:/config/{role}.key", props)
+            self.assertIn(base + "reload-on-update=true", props)
+        self.assertIn("ouf.udp.open-data.catalog-territorial=true", (out/"udp.properties").read_text())
         self.assertEqual("DRAFT",batch["status"])
         rows = lab.load(out/"tls.json")["rows"]
         self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
@@ -333,6 +532,15 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
         self.assertFalse(any(c["directAccessGrantsEnabled"] for c in rows.values()))
         self.assertEqual(["service-account-users"],[u["username"] for u in result["users"] if u.get("clientRoles")])
+        self.assertFalse(rows["users"]["fullScopeAllowed"])
+        self.assertEqual(result["clientScopeMappings"], {
+            "realm-management":[dict(client="users", roles=["view-users"])]})
+        mappers = [(name,m["config"]) for name,c in rows.items() for m in c.get("protocolMappers",[])
+                   if m["protocolMapper"] == "oidc-usermodel-client-role-mapper"]
+        (name, config), = mappers
+        self.assertEqual((name, config["usermodel.clientRoleMapping.clientId"]), ("users", "realm-management"))
+        self.assertEqual(config["claim.name"], "resource_access.realm-management.roles")
+        self.assertEqual(config["access.token.claim"], "true")
 
     def test_retry_held_io_and_refuse_acl(self):
         with self.assertRaises(TimeoutError):

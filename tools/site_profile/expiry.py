@@ -144,7 +144,8 @@ def observe(profile, now, outcomes):
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         authorities = [None]
     for i, end in enumerate(authorities):
-        add("ca" if not i else f"chain-0-{i}", IMPACT["ca"], "custode CA interna", False, lambda: end)
+        add("ca" if not i else f"chain-0-{i}", IMPACT["ca"], "custode CA interna",
+            profile.get("rows", {}).get("ca", {}).get("adapter") == "authority", lambda: end, outcomes.get("ca"))
     # A chain can contain multiple intermediates. Keep each deadline separately.
     chains = {}
     for name, spec in profile["certificates"].items():
@@ -162,7 +163,7 @@ def observe(profile, now, outcomes):
     sources = [(storage/"state/status.json", ("storage", "storage-ca"))]
     if not R3_ROLES.isdisjoint(profile.get("rows", {})):
         sources.append((R3, ("r3-provider", "r3-southbound")))
-        add("r3-ca", IMPACT["r3-ca"], "custode CA R3", False,
+        add("r3-ca", IMPACT["r3-ca"], "custode CA R3", profile.get("rows", {}).get("r3-ca", {}).get("adapter") == "r3",
             lambda: min(dates(Path("/etc/ouf/r3-cert-renewal/ca.crt"))))
     for path, keys in sources:
         try:
@@ -178,8 +179,10 @@ def observe(profile, now, outcomes):
                 if path == R3:
                     return instant(status["leafDates"][index])
                 filename, field = (("server.pem", "leafNotAfter"), ("ca.pem", "caNotAfter"))[index]
-                end, = dates(storage/cfg["storageTls"]/filename)
-                if end != instant(status["served"][field]):
+                from tools.cert_autorenew.identity import future
+                certificate = storage/cfg["storageTls"]/filename
+                end, = dates(certificate)
+                if future(certificate, now) or end != instant(status["served"][field]):
                     raise ValueError
                 return end
             result = status.get("lastRenewal", status.get("status"))
@@ -219,6 +222,8 @@ def monitor(profile, directory, outcomes):
         old = previous.get(key, {})
         if key in profile.get("phases", {}):
             row["phase"] = profile["phases"][key]
+        if key in profile.get("pending", {}):
+            row["pending"] = profile["pending"][key]
         level = row["level"]
         if "lastRenewal" in row:
             row.setdefault("renewalAt", now.isoformat())

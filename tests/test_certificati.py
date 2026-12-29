@@ -252,7 +252,7 @@ class Certificates(unittest.TestCase):
             tx = dict(role="mcp", phase=manager.LIVE)
             adapter = Mock(spec=adapters.Internal)
             adapter.valid_old.return_value = True
-            adapter.verify.side_effect = [OSError(), OSError(), None]
+            adapter.verify.side_effect = [manager.flow.NegativeAck(), OSError(), None]
             path = self.root/"return"
             def checkpoint():
                 adapters.save(path, tx)
@@ -283,7 +283,7 @@ class Certificates(unittest.TestCase):
         for valid in (True, False):
             tx = dict(role="mcp", phase=manager.LIVE)
             adapter = Mock(spec=adapters.Internal)
-            adapter.verify.side_effect = [OSError(), None]
+            adapter.verify.side_effect = [manager.flow.NegativeAck(), None]
             adapter.valid_old.return_value = valid
             manager.transition(tx, adapter, lambda: None, 100, [15,30])
             if valid:

@@ -147,7 +147,7 @@ class Access(unittest.TestCase):
         rows = json.loads(props[prefix+"rows"])
         self.assertEqual(rows.keys(), table["rows"].keys())
         self.assertEqual(rows["altro"], "managed")
-        self.assertEqual(rows["ca"], "watch")
+        self.assertEqual(rows["ca"], "managed")
         self.assertEqual(rows["storage"], dict(days=30, advance=10))
         self.assertEqual(rows["storage-ca"]["advance"], a["storage"]["renewal"]["caThresholdDays"])
         self.assertEqual(rows["semantic"], "managed")
@@ -283,6 +283,19 @@ class Access(unittest.TestCase):
         self.assertFalse(list(self.stage.glob("*r3*.service")))
         self.assertEqual(table["rows"]["semantic"]["adapter"], "internal")
         self.assertEqual(table["inventory"]["docker"]["semantic"]["journal"], profiles["semantic"]["journal"])
+
+    def test_autorita_ouf(self):
+        self.build()
+        rows = load(self.stage/"tls.json")["rows"]
+        for role in ("ca", "storage-ca"):
+            with self.subTest(role=role):
+                row = rows[role]
+                self.assertNotEqual(row["adapter"], "watch")
+                longest = max(r["days"] for r in rows.values() if role in r["depends"])
+                self.assertLess(longest, row["overlapDays"])
+                self.assertLess(row["overlapDays"], row["advance"])
+                self.assertLess(row["advance"], row["days"])
+        self.assertEqual(rows["iam"]["adapter"], "watch")
 
     def test_certificati(self):
         batch = self.build()
@@ -458,7 +471,14 @@ class Access(unittest.TestCase):
         diff = load(self.stage / "iam-additions.json")["additions"]
         self.assertEqual(len(diff), len({r["path"] for r in diff}))
         self.assertTrue(all(r["action"] == "create" and r["reason"] for r in diff))
-        self.assertEqual(sum(r["path"].endswith("/view-users") for r in diff), 1)
+        identity = "client/" + self.a["clients"]["identity"] + "/"
+        self.assertEqual({r["path"] for r in diff if r["path"].endswith("/view-users")}, {
+            identity + "role/realm-management/view-users",
+            identity + "scope-mapping/realm-management/view-users"})
+        facts = {r["path"]:r["value"] for r in diff}
+        self.assertIs(facts[identity + "fullScopeAllowed"], False)
+        self.assertEqual(facts[identity + "claim/resource_access.realm-management.roles"],
+                         "client-roles:realm-management")
         for role in access.CSV:
             job = load(self.stage / ("tokens-" + role + ".json"))
             for k, scope in job["files"].items():
@@ -473,9 +493,59 @@ class Access(unittest.TestCase):
             p = batch["modules"][role]
             client = cfg["renewal"]["clients"][role]
             self.assertEqual(client["siteCa"]["sha256"], self.site["files"]["ca.pem"])
-            opts = next(r["value"] for r in p["install"]["env"] if r["name"] == "JDK_JAVA_OPTIONS")
-            self.assertIn("trustStore=/storage/" + client["truststore"], opts)
+            env = {r["name"]: r["value"] for r in p["install"]["env"]}
+            opts = env["_JAVA_OPTIONS" if role == "udp" else "JDK_JAVA_OPTIONS"]
+            self.assertEqual(opts, access.java_truststore("/storage/" + client["truststore"]))
             self.assertEqual(p["gate"]["command"][1], "-jar")
+
+    def test_supervised_launcher_after_reexec(self):
+        from tools.module_release import docker, frame, resilience, supervised_gate as gate
+        image = dict(Env=["JAVA_HOME=/opt/java/openjdk", "JDK_JAVA_OPTIONS=" + resilience.EXIT])
+        package = d213.contract.package
+
+        def temurin(p, archive=None, **kw):
+            facts = package(p, archive, **kw)
+            if "image_defaults" in kw and p["ci"]["imageName"] in ("ouf-udp", "ouf-ingestion"):
+                kw["image_defaults"].update(image)
+            return facts
+
+        with patch.object(d213.contract, "package", temurin):
+            modules = self.build()["modules"]
+        parent, child = self.root/"42", self.root/"57"
+        (parent/"task/42").mkdir(parents=True)
+        (parent/"task/42/children").write_text("57")
+        (parent/"status").write_text(f"SigCgt: {gate.TERM:x}\n")
+        child.mkdir()
+        doc = dict(State=dict(Pid=42, Running=True), Config=dict(Entrypoint=gate.ENTRY))
+
+        def proc(*args):
+            return parent if args == ("/proc", "42") else Path(*args)
+
+        self.enterContext(patch.object(docker, "Path", side_effect=proc))
+        for role in ("udp", "ingestion", "onboarding", "mcp"):
+            with self.subTest(role=role):
+                p = modules[role]
+                cmd = p["gate"]["command"]
+                alpine = role in ("udp", "ingestion")
+                cfg = dict(Cmd=cmd, Env=[r["name"]+"="+r["value"] for r in p["install"]["env"]])
+                resilience.launch(p, cfg, {})
+                frame.merge_image(cfg, image if alpine else {})
+                env = dict(s.split("=", 1) for s in cfg["Env"])
+                # Model musl re-exec after JLI expanded the launcher options, before HotSpot.
+                prefix = env["JDK_JAVA_OPTIONS"].split() if alpine else []
+                if alpine:
+                    self.assertEqual(cmd, ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+                    self.assertIn(resilience.EXIT, env["JAVA_TOOL_OPTIONS"])
+                if role == "mcp":
+                    self.assertEqual(cmd, ["/usr/local/bin/ouf-mcp", "server"])
+                    self.assertNotIn("JAVA_TOOL_OPTIONS", env)
+                (parent/"cmdline").write_bytes(gate.command_line(gate.ENTRY + cmd))
+                (child/"cmdline").write_bytes(gate.command_line([cmd[0], *prefix, *cmd[1:]]))
+                rt = docker.Docker(p)
+                with patch.object(os, "readlink", return_value=cmd[0]):
+                    self.assertTrue(rt.process(doc, gated=False))
+                    (child/"cmdline").write_bytes(gate.command_line([cmd[0], "-Dextra", *cmd[1:]]))
+                    self.assertFalse(rt.process(doc, gated=False))
 
     def test_renewal_claims(self):
         import base64
@@ -506,6 +576,15 @@ class Access(unittest.TestCase):
         self.assertNotIn("ReadWritePaths=/run/docker.sock", unit)
         self.assertNotIn("ouf-storage-new.timer", batch["access"]["files"])
         self.assertIn("InaccessiblePaths=", (self.stage/"ouf-certificati.service").read_text())
+        manager = (self.stage/"ouf-certificati.service").read_text().split("InaccessiblePaths=")[1].splitlines()[0]
+        self.assertNotIn("-/etc/ouf/r3-cert-renewal", manager.split())
+        self.assertIn("-/etc/ouf/r3-cert-renewal/issuer.key", manager.split())
+        for name in ("ouf-certificati", "ouf-certificati@", "ouf-autorita", "ouf-fiducia",
+                     "ouf-tls@", "ouf-prova-tls@", "ouf-certificati-storage"):
+            unit = (self.stage/(name+".service")).read_text()
+            if name != "ouf-certificati-storage":
+                self.assertIn("-"+self.a["storage"]["root"]+"/work", unit)
+            self.assertIn("-/var/lib/ouf-r3-cert-renewal/private", unit)
         self.assertIn(self.a["pins"]["gateway"], (self.stage/"rotte.json").read_text())
 
     def test_coverage(self):

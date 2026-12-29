@@ -83,3 +83,39 @@ def assemble(window, row, old_ca=None):
     need(listed(keytool(row, work, "-list", "-rfc", *dest)) == expected, "JDK_ANCHOR_SET_DRIFT")
     (work / "truststore.p12").replace(window / (row["label"] + ".p12"))
     return len(expected)
+
+
+def reconcile(store, previous, successor, mode, extra=()):
+    # Work on an offline copy. No module is given the CA key or a writable mount.
+    import tempfile
+    from pathlib import Path
+    from common import run
+    def require(ok):
+        need(ok, "TRUSTSTORE_CONTENT")
+    old, new = fingerprint(file(previous).read_bytes()), fingerprint(file(successor).read_bytes())
+    require(old != new)
+    with tempfile.TemporaryDirectory() as work:
+        candidate = Path(work)/"truststore"
+        candidate.write_bytes(file(store).read_bytes())
+        def tool(*args):
+            return run("KEYTOOL_TRUST", "/usr/bin/keytool", "-J-Duser.language=en", "-J-Duser.country=US", *args,
+                       "-keystore", candidate, "-storetype", "PKCS12", "-storepass", "changeit", timeout=60).stdout
+        entries = listed(tool("-list", "-rfc"))
+        expected = dict(entries)
+        known = [(old, previous), (new, successor)]
+        known.extend((fingerprint(file(source).read_bytes()), source) for source in extra)
+        require(any(der in entries.values() for der, _ in known))
+        for der, source in known:
+            wanted = mode == "dual" or der == (old if mode == "old" else new)
+            matches = [alias for alias, value in entries.items() if value == der]
+            if wanted and not matches:
+                alias = "ouf-" + der
+                require(alias not in entries)
+                tool("-importcert", "-noprompt", "-alias", alias, "-file", source)
+                expected[alias] = der
+            elif not wanted:
+                for alias in matches:
+                    tool("-delete", "-alias", alias)
+                    del expected[alias]
+        require(listed(tool("-list", "-rfc")) == expected)
+        return candidate.read_bytes()

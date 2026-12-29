@@ -21,7 +21,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
-from tools.module_release import bootstrap, contract, generation, instance, install_operation
+from tools.module_release import bootstrap, contract, generation, instance, install_operation, supervised_gate
 from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia, renew
 from tools.site_profile.recovery import DEFAULTS, check_memory, limits
@@ -282,7 +282,7 @@ def certificates(root, site, pg_uid):
     if not pki.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/"pki"
-            work.mkdir()
+            work.mkdir(mode=0o700)
             ca = work/"ca.pem"
             run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
                 "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
@@ -424,7 +424,7 @@ def prepare(root, cfg, label):
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
     clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
-    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True)
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
     data["switches"] = dict.fromkeys(data["switches"], True)
     if not (root/"date").exists():
         save(root/"date", datetime.now(timezone.utc).isoformat())
@@ -501,6 +501,21 @@ def install_tls(root, draft):
         return data
 
     put(root/"new/tls.json", approved("tls.json"))
+    put(root/"clock.py", b"""import runpy, sys
+from pathlib import Path
+lab = Path(__file__).parent
+sys.argv.pop(0)
+program = Path(sys.argv[0])
+if (lab/"overlap-observed.json").exists():
+    if program.name == "manager.py":
+        sys.path.insert(0, str(program.parents[2]))
+        from tools.cert_autorenew import common
+    else:
+        sys.path.insert(0, str(program.parent if program.name == "r3.py" else program.parent.parent/"cert_autorenew"))
+        import common
+    common.overlap_time = lambda now: now + 92*86400
+runpy.run_path(str(program), run_name="__main__")
+""")
     put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
     lib = Path("/usr/libexec/ouf")
     lib.mkdir(exist_ok=True)
@@ -508,10 +523,22 @@ def install_tls(root, draft):
     for name in files:
         if re.fullmatch("prova-tls-[a-z0-9-]+", name):
             put(lib/name, approved(name), mode=0o700)
-    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service"):
+    for name in ("ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
+                 "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service",
+                 "ouf-certificati.timer", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
         data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/ca.key"))
+        data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
+                            b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
+        data = data.replace(f"-/etc/ouf/{root.name} ".encode(), b"-"+os.fsencode(root/"pki")+b" ")
+        if name == "ouf-certificati.timer":
+            data = data.replace(b"OnBootSec=1min", b"OnActiveSec=1s\nOnUnitInactiveSec=15s")
+        elif name in ("ouf-certificati.service", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
+            # Only the disposable lab substitutes a clock. Keep all three real entry points.
+            prefix = b"ExecStart=/usr/bin/python3 -I -B "
+            require(data.count(prefix) == 1, "Comando timer")
+            data = data.replace(prefix, prefix+os.fsencode(root/"clock.py")+b" ")
         put(Path("/run/systemd/system")/name, data, mode=0o644)
     run("systemctl", "daemon-reload")
 
@@ -523,7 +550,7 @@ def transaction(root, role):
 
 def certificate_command(root, role, *options):
     result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
-                            timeout=600, capture_output=True)
+                            timeout=3600 if role == "ca" else 600, capture_output=True)
     # Policy observations are absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
     if result.returncode:
@@ -600,18 +627,82 @@ def rotate(root):
     print("TLS ritorno verificato", flush=True)
 
 
+def rotate_authority(root):
+    """Only timer invocations of controlla may start, advance or finish these transactions."""
+    from tools.cert_autorenew import adapters, authority, identity, manager, runtime
+    table = load(root/"new/tls.json")
+    inv, rows = table["inventory"], table["rows"]
+    require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
+    timer = "ouf-certificati.timer"
+    owners = {"storage": "storage-ca", "r3-provider": "r3-ca"}
+    paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
+    baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
+    if not baseline.exists():
+        print("Copertura limitata: il laboratorio prepara soltanto lo specchio. "
+              "Non prepara i due provider R3 né la sonda locale dei moduli. "
+              "Il cambio delle tre autorità richiede queste componenti esterne.", flush=True)
+        for provider in ("ouf-semantic-provider-v2", "ouf-semantic-southbound-v2"):
+            require(docker("inspect", "-f", '{{index .Config.Labels "ouf.lab"}}', provider)
+                    == load(root/"owner"), "R3 del laboratorio richiesto")
+        adapters.save(baseline, {k:d213.sha(path.read_bytes()) for k,path in paths.items()})
+    config = dict(schema="ouf.certificate-settings.v1", author="prova generale",
+                  date="2026-01-01T00:00:00Z", defaults={"frequencyMinutes":15},
+                  rows={k:dict(days=3650, advance=3500, overlapDays=91) for k in ("ca", *owners.values())})
+    manager.settings.resolve(rows, config)
+    put(root/"new/certificate-settings.json", json.dumps(config).encode())
+    run("systemctl", "start", timer)
+    run("systemctl", "is-active", "--quiet", timer)
+    before = load(baseline)
+    tx = transaction(root, "ca")
+    delegated = {k:transaction(root, k) for k in owners}
+    def complete(phase):
+        return all(t.get("phase") == manager.DONE and t.get("caPhase") == phase and
+                   t.get("force") is False and t.get("renewCA") is False for t in delegated.values())
+    if not observed.exists():
+        if tx.get("phase") != authority.HOLD or not complete("overlap"):
+            raise TimeoutError("Attesa della doppia fiducia")
+        require(tx["until"] > tx["latest"] and tx["old"] == inv["caSha256"], "Sovrapposizione TLS")
+        after = {k:d213.sha(path.read_bytes()) for k,path in paths.items()}
+        require(all(after[k] != before[k] for k in owners), "Autorità delegata invariata")
+        adapters.save(observed, after)
+        raise TimeoutError("Attesa del prossimo ciclo")
+    if tx.get("phase") != manager.DONE or not complete("finished"):
+        raise TimeoutError("Attesa del ritiro")
+    require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == inv["caSha256"]
+            and d213.sha((root/"new/ca.pem").read_bytes()) == tx["new"], "Autorità non sostituita")
+    inv["caSha256"] = tx["new"]
+    for role, row in rows.items():
+        if row["adapter"] == "internal":
+            actual = identity.validate(row, *(Path(f["path"]) for f in row["files"]))
+            require(runtime.ready(table, role, 10) == actual, "Firma TLS")
+    verified_delegates(root, table)
+    run("systemctl", "stop", timer)
+    print("Cambio delle tre autorità verificato", flush=True)
+
+
+def verified_delegates(root, table):
+    from tools.cert_autorenew import manager
+    after = load(root/"overlap-observed.json")
+    for role, issuer in (("storage", "storage-ca"), ("r3-provider", "r3-ca")):
+        tx = transaction(root, role)
+        ca = Path(table["rows"][issuer]["files"][0]["path"])
+        require(tx.get("phase") == manager.DONE and tx.get("caPhase") == "finished"
+                and d213.sha(ca.read_bytes()) == after[role], "Ritiro delegato non verificato")
+
+
 def fail_once(root):
     target = Path("/usr/libexec/ouf/prova-tls-onboarding")
     wrapper, original = root/"fail-once", root/"real"/target.name
     original.parent.mkdir(exist_ok=True)
     put(original, target.read_bytes(), mode=0o700)
-    # First prove the successor was actually served. Suppress only that reply.
+    # Exercise an explicit rejection. A lost reply must instead leave delivery pending.
     put(wrapper, f"""#!/bin/sh
 set -eu
 if [ "$1" = postgres ] && [ ! -d {root}/injected ]; then
     {original} "$@" >/dev/null
     mkdir {root}/injected
-    exit 75
+    printf '{{"challenge":"%s","status":"rejected"}}\\n' "$2"
+    exit 0
 fi
 exec {original} "$@"
 """.encode(), mode=0o700)
@@ -960,14 +1051,107 @@ def health(out, name):
             raise TimeoutError
 
 
-CODE = re.compile(r'"([A-Za-z_]{1,40})"\s*:\s*"([A-Z][A-Z_]{1,39})"')
+def command_difference(command, raw):
+    """First differing argv index (zero-based). Never decode or return child data."""
+    expected = supervised_gate.command_line(command)[:-1].split(b"\0")
+    actual = raw.removesuffix(b"\0").split(b"\0") if raw else []
+    i = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
+             min(len(expected), len(actual)))
+    before = expected[i] if i < len(expected) else b""
+    after = actual[i] if i < len(actual) else b""
+    delta = len(actual) - len(expected)
+    if not i and after.rsplit(b"/", 1)[-1] in (b"sh", b"ash", b"dash", b"bash"):
+        category = "SHELL"
+    elif delta > 0 and actual[i+delta:] == expected[i:]:
+        category = "EXTRA_OPTION" if after.startswith(b"-") else "EXTRA_ARGUMENT"
+        keys = [arg.partition(b"=")[0] for arg in actual[i:i+delta]]
+        if keys == [b"-Djavax.net.ssl.trustStore" + suffix for suffix in (b"", b"Type", b"Password")]:
+            return dict(argument=i, category=category, optionGroup="TRUSTSTORE")
+    elif delta < 0 and expected[i-delta:] == actual[i:]:
+        category = "MISSING_OPTION" if before.startswith(b"-") else "MISSING_ARGUMENT"
+    elif actual == expected:
+        category = "TERMINATOR"
+    elif before.startswith(b"-") or after.startswith(b"-"):
+        category = "OPTION"
+    elif not i or b"/" in before or b"/" in after:
+        category = "PATH"
+    else:
+        category = "ARGUMENT"
+    return dict(argument=i, category=category)
+
+
+def process_failure(doc, command, row):
+    """Second observation for diagnostics only. Never return procfs contents."""
+    if not doc["State"]["Running"] or doc["State"]["Pid"] <= 0:
+        return "STOPPED"
+    entry = doc["Config"]["Entrypoint"]
+    if not supervised_gate.is_supervised(entry):
+        return "PROCESS"
+    parent = Path("/proc", str(doc["State"]["Pid"]))
+    try:
+        state = supervised_gate.shell_state(parent, entry, command)
+        if state != "admitted":
+            return {None:"SUPERVISOR_COMMAND", "armed":"ARMED", "arming":"ARMING"}[state]
+        child = supervised_gate.application(parent, command)
+        if child is None:
+            children = (parent/"task"/parent.name/"children").read_text().split()
+            if not children:
+                return "NO_CHILD"
+            if len(children) != 1:
+                return "MULTIPLE_CHILDREN"
+            raw = (parent.parent/children[0]/"cmdline").read_bytes()
+            if raw == supervised_gate.command_line(command):
+                return "PROCESS_CHANGED"
+            row["processDifference"] = command_difference(command, raw)
+            launchers = ("java", "/opt/java/openjdk/bin/java")
+            if command[0] in launchers and any(raw == supervised_gate.command_line([exe, *command[1:]])
+                                               for exe in launchers if exe != command[0]):
+                return "JAVA_LAUNCHER_PATH"
+            return "CHILD_COMMAND"
+        exe = os.readlink(child/"exe")
+        if (exe if "/" in command[0] else Path(exe).name) != command[0]:
+            return "EXECUTABLE"
+        return "PROCESS_CHANGED"
+    except OSError:
+        return "PROCESS_UNAVAILABLE"
+
+
+CODE = re.compile(
+    r'"(status|DATABASE|IAM|catalog|selfcheck|selfcheckCause|AGENT_REQUESTS|CURRENT_RIGHTS|'
+    r'FILE_STORAGE|PREVIEW_PAGES|ROW_CHANNEL)"\s*:\s*"(UP|DOWN|UNKNOWN|OUT_OF_SERVICE|READY|'
+    r'WAITING|INVALID|PASSED|FAILED|VERIFIED|STARTUP|OFF|DISABLED|FAILING|CONFIG_INVALID|DATABASE|'
+    r'SNAPSHOT|FRAME|IDENTITY_CONFLICT|DATABASE_ERROR|EVIDENCE_INVALID|CONFIG_DRIFT|RETRY_WAIT|PENDING)"')
+COMPONENTS = {"db", "readinessState", "startup", "discoveryFrame", "ingestionReadiness", "acquisitionAuthorization"}
+INGESTION_FAILURES = {"INGESTION_IAM_UNAVAILABLE":"IAM", "ING_DB_READINESS_FAILED":"DATABASE",
+                      "ING_SCHEMA_COMPATIBILITY_FAILED":"SCHEMA"}
+
+
+def health_diagnostic(code, raw):
+    result = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return result
+    components = body.get("components", body) if isinstance(body, dict) else None
+    if isinstance(components, dict):
+        failed = {name for name, part in components.items() if name in COMPONENTS
+                  and isinstance(part, dict) and part.get("status") in ("DOWN", "OUT_OF_SERVICE", "UNKNOWN")}
+        if "ingestionReadiness" in failed:
+            details = components["ingestionReadiness"].get("details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if isinstance(reason, str) and reason in INGESTION_FAILURES:
+                failed.add(INGESTION_FAILURES[reason])
+        if failed:
+            result["notReady"] = sorted(failed)
+    return result
 
 
 def readiness(root, out):
     """What each running module answers: process, HTTP status and fixed codes only."""
     rows = []
     for name in MODULES:
-        path = next((p for p in (root/"created"/(name+".json"), out/(name+".json")) if p.exists()), None)
+        installed = root / ("live" if name == "mcp" else "created")
+        path = next((p for p in (installed/(name+".json"), out/(name+".json")) if p.exists()), None)
         if path is None:
             continue
         row = dict(module=name)
@@ -976,10 +1160,12 @@ def readiness(root, out):
             rt = instance.Docker(p)
             doc = rt.inspect(p["container"])
             row["process"] = rt.process(doc, gated=False)
+            if not row["process"]:
+                row["processFailure"] = process_failure(doc, p["gate"]["command"], row)
             for key in ("path", "functionsPath"):
                 if p["readiness"].get(key):
                     code, raw = rt.probe(doc, p["readiness"][key])
-                    row[key] = dict(http=code, codes=sorted({"=".join(m) for m in CODE.findall(raw.decode(errors="replace"))}))
+                    row[key] = health_diagnostic(code, raw)
         except Exception as exc:
             row["error"] = type(exc).__name__
         rows.append(row)
@@ -1002,12 +1188,24 @@ def separation(root, site, label):
                 not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
 
 
+def verified_authority(root, site):
+    from tools.cert_autorenew import manager
+    tx = transaction(root, "ca")
+    require(tx.get("phase") == manager.DONE and tx.get("result") == "RINNOVATO"
+            and tx["old"] == site["files"]["ca.pem"] != tx["new"]
+            and tx["new"] == d213.sha((root/"new/ca.pem").read_bytes()), "Passaggio CA non verificato")
+    verified_delegates(root, load(root/"new/tls.json"))
+    return tx["new"]
+
+
 def check(root, site, cfg, label):
     from tools.site_profile import ontopia_check
     out = root/"live"
     def m8():
         from tools.cert_autorenew.runtime import ready
-        ready(load(root/"new/tls.json"), "m8", 5)
+        table = load(root/"new/tls.json")
+        table["inventory"]["caSha256"] = verified_authority(root, site)
+        ready(table, "m8", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -1028,7 +1226,8 @@ def check(root, site, cfg, label):
         doc = load(folder/profile["configDir"]/"s3.json")
         sea.g.verify(profile,doc,False)
 
-    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(site,root/"new"),
+    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
+                      site, root/"new", successor=verified_authority(root, site)),
                   tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
     missing = []
@@ -1047,6 +1246,8 @@ def check(root, site, cfg, label):
 
 
 def stop(root, label):
+    if (root/"authority-start.json").exists():
+        run("systemctl", "stop", "ouf-certificati.timer")
     for name in reversed(MODULES):
         path = root/(name+".approval")
         if path.exists():
@@ -1126,6 +1327,7 @@ def main():
                 for name in ("udp","ingestion"):
                     install(root,out,name)
             with phase(15):
+                refresh(out)
                 permissions(root,site,out,prepare_after=args.prepare_after)
             with phase(16):
                 start_m8(root,site,cfg,out,label)
@@ -1135,11 +1337,14 @@ def main():
                 refresh(final)
                 install(root,final,"mcp")
         elif args.step == "rinnova":
-            rotate(root)
+            if not (root/"authority-start.json").exists():
+                rotate(root)
+            rotate_authority(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
         elif args.step == "percorso":
             import prova_percorso
+            verified_authority(root, site)
             lot = prova_percorso.run(root, site, reader, refresh, phase)
             print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
 

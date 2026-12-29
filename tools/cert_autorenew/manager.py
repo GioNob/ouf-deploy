@@ -10,70 +10,69 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.cert_autorenew import settings
+from tools.cert_autorenew import model, flow
+from tools.cert_autorenew import settings, authority
 from tools.cert_autorenew.adapters import Internal, Delegate, save
 from tools.cert_autorenew.identity import validate
 from tools.site_profile import expiry
+OK, DUE, ISSUED, LIVE = "in regola", model.PRODUCE, model.DELIVER, model.ACK
+VERIFIED, DONE, RETURN, WAIT = model.DONE, "concluso", model.RETURN, "in attesa"
 
-OK, DUE, ISSUED, LIVE = "in regola", "da rinnovare", "emesso", "pubblicato"
-VERIFIED, DONE, RETURN, WAIT = "verificato", "concluso", "in ritorno", "in attesa"
 
 
 def wait(tx, now, delays):
     failures = tx.get("failures", 0)
     tx.update(resume=tx["phase"], phase=WAIT, failures=failures+1,
-              retry=now+60*delays[min(failures, len(delays)-1)])
+              retry=model.retry(failures, now, delays))
 
 
 def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
-    """Continue through durable boundaries. A failed write must never advance the journal."""
+    if tx["phase"] == DONE:
+        return
+    tx.setdefault("since", now)
     if tx["phase"] == WAIT:
         if now < tx["retry"]:
             return
         tx["phase"] = tx.pop("resume")
         tx.pop("retry", None)
-    while tx["phase"] != DONE:
-        phase = tx["phase"]
-        try:
-            if phase == DUE:
-                adapter.issue()
-                tx["phase"] = ISSUED
-            elif phase == ISSUED:
-                adapter.publish()
-                tx["phase"] = LIVE
-            elif phase == LIVE:
-                if publish_only:
-                    return  # Bootstrap: clients can start only after all pairs are mounted.
-                adapter.verify()
-                tx["phase"] = VERIFIED
-            elif phase == RETURN:
-                if not adapter.valid_old():
-                    tx["phase"] = ISSUED
-                    raise OSError("Predecessore scaduto")
-                adapter.publish(True)
-                adapter.verify(True)
-                tx.update(phase=VERIFIED, result="RITORNO")
-            elif phase == VERIFIED:
-                tx.update(phase=DONE, result=tx.get("result", "RINNOVATO"))
-            else:
-                raise ValueError("Stato imprevisto")
-        except Exception as exc:
-            print(f"{tx['role']} {phase}, ripresa automatica ({type(exc).__name__})", flush=True)
-            if phase == LIVE and isinstance(adapter, Internal):
-                try:
-                    valid = adapter.valid_old()
-                except Exception:
-                    valid = False
-                if valid:
-                    tx["phase"] = RETURN
-                    checkpoint()
-                    continue
-            elif phase == LIVE:
-                tx["phase"] = ISSUED
-            wait(tx, now, delays)
+    internal = isinstance(adapter, Internal)
+
+    def publish():
+        if internal and "old" not in tx:
+            adapter.capture()
+            checkpoint()
+        adapter.publish()
+
+    def confirm():
+        # Only the authenticated, explicit NegativeAck can authorize rollback.
+        adapter.verify()
+
+    def valid():
+        return internal and adapter.valid_old()
+
+    effects = {DUE: adapter.issue, ISSUED: publish, LIVE: confirm,
+               RETURN: lambda: adapter.publish(True), model.BACK: lambda: adapter.verify(True)}
+    try:
+        if tx["phase"] in (RETURN, model.BACK) and not valid():
+            flow.move(tx, model.maintenance(tx["phase"], previous_expired=True))
+            checkpoint()
+        if internal and tx["phase"] in (ISSUED, LIVE) and tx.get("new") and adapter.refresh_expired():
+            flow.move(tx, ISSUED)
+            checkpoint()
+        flow.drive(tx, effects, checkpoint, authority=False, can_return=valid, publish_only=publish_only)
+    except Exception as exc:
+        tx["reason"] = type(exc).__name__
+        print(f"{tx['role']} {tx['phase']}, ripresa automatica ({tx['reason']})", flush=True)
+        if tx["phase"] == LIVE and not internal:
+            flow.move(tx, ISSUED)  # Ask the owner for a new receipt on retry.
+        wait(tx, now, delays)
         checkpoint()
-        if tx["phase"] == WAIT:
-            return
+        return
+    if tx["phase"] in model.TERMINAL:
+        tx.pop("reason", None)
+        result = "RITORNO" if tx["phase"] == model.RETURNED else tx.get("result", "RINNOVATO")
+        tx.update(phase=DONE, result=result)
+        checkpoint()
 
 
 def view(table, config):
@@ -89,17 +88,35 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     # Optional inventories can own their issuer and observations without
     # registering global adapters or introducing dependencies on the main site.
     internal = internal or ADAPTERS["internal"]
-    renew_ca = request == "storage-ca"
-    request = {"storage-ca": "storage", "r3-southbound": "r3-provider"}.get(request, request)
+    renew_ca = request in ("storage-ca", "r3-ca")
+    request = {"storage-ca": "storage", "r3-ca": "r3-provider", "r3-southbound": "r3-provider"}.get(request, request)
     now = time.time() if now is None else now
     path = directory/"giornale.json"
     try:
         log = json.loads(expiry.read(path))
     except FileNotFoundError:
         log = dict(last=0, items={})
-    if now < log["last"]:
-        print("Orologio arretrato, in attesa", flush=True)
-        return 75
+    corrected = now < log["last"]
+    clock = directory/"orologio.json"
+    if corrected:
+        # Keep the original journal intact until a second advancing local
+        # sample confirms the correction. No network time source is assumed.
+        try:
+            sample = json.loads(expiry.read(clock))
+        except FileNotFoundError:
+            sample = {}
+        if sample.get("last") != log["last"] or sample["now"] >= now:
+            save(clock, dict(last=log["last"], now=now))
+            print("Orologio arretrato, attendo una seconda lettura", flush=True)
+            return 75
+        for item in log["items"].values():
+            model.rebase(item, now)
+            item.pop("slot", None)
+        ca = log["items"].get("ca", {})
+        if "until" in ca and "overlapDays" in ca:
+            ca["until"] = authority.deadline(now, ca["overlapDays"], ca["latest"])
+        print("Ora corretta, attese ricalcolate", flush=True)
+    clock.unlink(missing_ok=True)
     rows, inv = table["rows"], table["inventory"]
     source = inv.get("certificateSettings")
     status = None
@@ -130,7 +147,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             raise ValueError("Ritiro durante un rinnovo incompleto")
         del items[removed]
     outcomes = {}
-    dirty = changed or not (directory/"scadenze.json").exists()
+    dirty = corrected or changed or not (directory/"scadenze.json").exists()
     if source:
         try:
             dirty |= (log.get("download") != status or
@@ -145,16 +162,53 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     def interrupted(role):
         return items.get(role, {}).get("phase", OK) not in (DONE, OK, WAIT)
 
+    ca = items.get("ca", {})
+    if rows.get("ca", {}).get("adapter") == "authority":
+        cfg = config["ca"]
+        active = ca.get("phase", OK) not in (DONE, OK)
+        if request == "ca" and returning and not active:
+            raise ValueError("Nessuna autorità in passaggio")
+        if not active and request in (None, "ca") and (
+                request or changed or ca.get("slot") != settings.slot(now, cfg) or ca.get("due")):
+            try:
+                start = authority.begin(table, directory, log, config, now, bool(request))
+            except Exception:
+                start = {"due": True}
+                outcomes["ca"] = expiry.UNKNOWN
+            dirty = True
+            if start and "phase" in start:
+                ca = items["ca"] = start
+                active = True
+                checkpoint()
+            else:
+                ca.update(slot=settings.slot(now, cfg), phase=ca.get("phase", OK), due=bool(start))
+                items["ca"] = ca
+        if active:
+            authority.advance(table, directory, log, config, checkpoint, now, returning and request == "ca")
+            dirty = True
+            if ca["phase"] == DONE:
+                outcomes["ca"] = ca["result"]
+        inv = dict(inv, caSha256=authority.active_pin(log, inv))
     for role in sorted(rows, key=lambda k: not interrupted(k)):
         row = rows[role]
         state = items.setdefault(role, dict(phase=OK))
         cfg = config[role]
         slot = settings.slot(now, cfg)
-        if role in ("r3-southbound", "storage-ca"):
+        if role in ("r3-southbound", "storage-ca", "r3-ca", "ca"):
+            continue
+        phase = ca.get("phase", OK)
+        if returning and role == request and state.get("rollover"):
+            raise ValueError("Ritorno gestito dal passaggio CA")
+        # forwardOnly bars rollback. Before the first switch the old
+        # issuer is still trusted for ordinary renewals during dual staging.
+        previous = (row["adapter"] == "internal"
+                    and model.ordinary_days(phase, now, ca.get("oldEnd", 0), cfg["days"],
+                                            switched=ca.get("switched"), sealed=ca.get("sealed")))
+        if previous and authority.future(directory/"previous.pem", now):
+            previous = 0
+        if row["adapter"] == "internal" and phase not in (OK, DONE, authority.HOLD) and not previous:
             continue
         if request and request != role:
-            if interrupted(role) and not (state.get("initial") and state["phase"] == LIVE):
-                return 75
             continue
         active = state["phase"] not in (DONE, OK)
         if active and state["binding"] != hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest():
@@ -179,7 +233,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                     raise ValueError("Predecessore scaduto")
                 state["phase"] = RETURN
             else:
-                if not request and not changed and slot == state.get("slot") and not state.get("due"):
+                if (not request and not changed and slot == state.get("slot") and not state.get("due")
+                        and state.get("caPhase") != "overlap"):
                     continue
                 dirty = True
                 state.update(slot=slot)
@@ -194,7 +249,6 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                     except Exception:
                         state.update(due=True)
                         outcomes[role] = expiry.UNKNOWN
-                        continue
                     if not state["due"]:
                         continue
                 if initial and any(Path(f["path"]).exists() for f in row["files"]):
@@ -205,10 +259,22 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                         print("Fuori finestra, in attesa")
                     continue
                 binding = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-                state = items[role] = dict(role=role, phase=DUE, slot=slot, days=cfg["days"], initial=initial,
+                days = cfg["days"]
+                state = items[role] = dict(role=role, phase=DUE, slot=slot, days=days, initial=initial,
                                            failures=state.get("failures", 0),
                                            binding=binding, renewCA=renew_ca,
                                            advance=cfg["advance"], attempt=os.urandom(32).hex(), force=bool(request))
+        if previous:
+            state.update(signer=ca["old"], previousSigner=True,
+                         days=min(state["days"], previous))
+        elif row["adapter"] == "internal" and phase == authority.HOLD:
+            state["signer"] = ca["new"]
+        if row["adapter"] in ("storage", "r3") and row.get("authority") in config:
+            parent = config[row["authority"]]
+            if "overlapDays" in parent:
+                state.setdefault("authority", {k: parent[k] for k in ("days", "advance", "overlapDays")})
+                state["sitePin"] = inv.get("caSha256")
+                state["retryMinutes"] = cfg["retryMinutes"]
         if state["phase"] == WAIT and now < state["retry"]:
             continue
         if (state.get("resume", state["phase"]) == DUE and not state.get("initial")
@@ -217,7 +283,22 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         dirty = True
         checkpoint()
         adapter = internal if row["adapter"] == "internal" else ADAPTERS[row["adapter"]]
-        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"],
+        if previous and not ca.get("paused"):
+            # Only the custodian handles private keys. Journal intent before
+            # switching the systemd issuer credential, including lost replies.
+            ca["paused"] = True
+            checkpoint()
+            authority.custody(directory, ca, "pause")
+            log["signer"] = ca["old"]
+            checkpoint()
+        def record():
+            if row["adapter"] == "internal" and phase == authority.HOLD and state.get("new"):
+                original = ca["completed"][role]
+                if state["phase"] == DONE and state["result"] == "RINNOVATO":
+                    original["hashes"][1] = state["hashes"][1]
+                    original.update(new=state["new"], attempt=state["attempt"])
+            checkpoint()
+        transition(state, adapter(directory, role, row, inv, state), record, now, cfg["retryMinutes"],
                    publish_only=initial or defer_probes)
         if initial and state["phase"] == LIVE:
             return 75
@@ -229,23 +310,31 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             if state["result"] == "RITORNO" and not returning:
                 delays = cfg["retryMinutes"]
                 failures = state.get("failures", 0)
-                state.update(failures=failures+1, due=True, retry=now+60*delays[min(failures, len(delays)-1)])
+                state.update(failures=failures+1, due=True, retry=model.retry(failures, now, delays))
                 print(f"{role} ritorno verificato, nuovo tentativo in attesa", flush=True)
             else:
                 state.pop("retry", None)
                 state.pop("failures", None)
             if state["result"] != "OK":
                 outcomes[role] = state["result"]
-    pending = status == WAIT or any(t["phase"] == WAIT or t.get("retry", 0) > now for t in items.values())
+    pending = (status == WAIT or ca.get("phase", OK) not in (OK, DONE) or ca.get("due") or
+               any(t["phase"] == WAIT or t.get("retry", 0) > now or t.get("caPhase") == "overlap"
+                   for t in items.values()))
     if not dirty:
         return 75 if pending else 0
     checkpoint()
-    profile = view(table, config)
+    profile = view(dict(table, inventory=inv), config)
     profile["phases"] = {k: WAIT if v.get("retry", 0) > now else DUE if v.get("due") else v["phase"]
                          for k, v in items.items()}
-    for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound")):
+    for group, member in (("storage", "storage-ca"), ("r3-provider", "r3-southbound"), ("r3-provider", "r3-ca")):
         if group in items:
             profile["phases"][member] = items[group]["phase"]
+    profile["pending"] = {k: {field: v[field] for field in ("since", "reason", "retry", "waiting") if field in v}
+                          for k, v in items.items() if v["phase"] not in (OK, DONE)}
+    for role, detail in ca.get("waiting", {}).items():
+        if role in rows:
+            profile["phases"][role] = WAIT
+            profile["pending"][role] = detail
     if source:
         profile["settings"] = status
     result = (monitor or expiry.monitor)(profile, directory, outcomes)

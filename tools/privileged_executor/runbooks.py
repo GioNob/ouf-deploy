@@ -125,12 +125,19 @@ class Books:
     def adopt(self, version, evidence, archive_head):
         return adopt_book(self, version, evidence, archive_head)
 
-    def call(self, op: str, version: int, approved=None, *, observe_stopped=False, deadline=None):
+    def call(self, op: str, version: int, approved=None, *, observe_stopped=False, deadline=None,
+             restart_role=None):
+        # The pinned r3-operate book also supports restart-one. Keep the
+        # role in the digest-checked proposal, application and readback.
+        if restart_role is not None:
+            need(op == "start" and restart_role in ("adapter", "southbound"), "R3_RESTART_ROLE")
         need(not (op in ("issue", "upgrade") and quota_transition(self.cfg, version)), "R3_QUOTA_OPERATOR_REQUIRED")
         path = stop_observation_binding(self, op, version, approved, observe_stopped)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
+        if restart_role is not None:
+            env.update(AZIONE="restart-one", RUOLO=restart_role)
         base = self.cfg.get("semanticT2Base")
         t2_generation = legacy_t2_generation(self.cfg, version)
         release = semantic_t2_release(self.cfg, version)
@@ -138,7 +145,7 @@ class Books:
         if op in ("issue", "upgrade") and t2:
             env.update(semantic_t2_env(t2))
         volatile = release or (base if version == 40 or t2_generation else None)
-        if op == "start" and volatile:
+        if op == "start" and restart_role is None and volatile:
             env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
                        OUF_R3_D042_SHA256=volatile["d042"]["sha256"],
                        OUF_R3_VOLATILE_SOURCE=volatile["volatileSource"])
@@ -162,6 +169,8 @@ class Books:
         evidence = {"operation": op, "version": version, "mode": argv[0], "approved": approved,
                     "returncode": result.returncode, "stdoutSha256": hashlib.sha256(result.stdout).hexdigest(),
                     "result": row}
+        if restart_role is not None:
+            evidence.update(operation="restart-one", role=restart_role)
         save(self.home / ("book-" + uuid.uuid4().hex), evidence)
         # Persist the invocation above before treating its collision as no effect.
         if (op == "stop" and approved
@@ -173,7 +182,11 @@ class Books:
                 and row.get("privateKeysRead") == row.get("signaturesIssued") == 0 and row.get("writtenFiles") == []):
             save(self.home / "issue-no-effect", {"plan": approved, "result": row})
             raise Held("ISSUANCE_REQUIRES_NEW_REVIEW")
-        success = (result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
+        expected = SUCCESS[op]
+        if restart_role is not None:
+            need(row.get("action") == "restart-one" and row.get("role") == restart_role, "R3_RESTART_SCOPE")
+            expected = "SEMANTIC_PROVIDER_R3_RESTARTED_WITHOUT_SIGNATURE"
+        success = (result.returncode == 0 and row.get("status") == (expected if approved else "PLAN_READY")
                    and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved))
         require_book_result(success or stopped_observation(observe_stopped, result.returncode, row), result, row, deadline)
         if op in ("stop", "start") and result.returncode == 0:
