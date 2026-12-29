@@ -102,8 +102,9 @@ class ManualVpsWorkflows(unittest.TestCase):
             ))
         elif "cancelled()" in condition:
             # A status function drops the implicit success(): the review must be explicit.
-            self.assertIn(f"needs.{name}.result == 'success' &&", condition)
-            self.assertNotIn("||", condition.split(f"needs.{name}.result == 'success' &&")[0])
+            clause = f"needs.{name}.result == 'success'"
+            self.assertRegex(condition, re.escape(clause) + r"(?: &&|\s*(?:\}\})?$)")
+            self.assertNotIn("||", condition.split(clause)[0])
 
     def test_separate_reviews_cannot_be_skipped(self):
         for name in SEPARATE_REVIEWS:
