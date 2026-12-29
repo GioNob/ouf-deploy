@@ -277,6 +277,9 @@ def _write(path, value):
 def _publish(staging, target):
     # A Windows handle without delete sharing can briefly prevent directory rename.
     # Only retry this final step, with the same complete batch and a free destination.
+    if hasattr(os, "sync"):
+        # After a power cut the new name can survive without the contents: put them on disk first.
+        os.sync()
     for delay in (0, 0.05, 0.1, 0.2):
         if delay:
             time.sleep(delay)

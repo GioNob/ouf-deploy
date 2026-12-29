@@ -57,6 +57,8 @@ def checkout(folder, code, commit):
             for path in [stage, *stage.rglob("*")]:
                 if not path.is_symlink() and ".git" not in path.parts:
                     path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+            # After a power cut the new name can survive without the contents: put them on disk first.
+            os.sync()
             stage.rename(code)
             seed.sync_directory(code.parent)
     seed.trusted(code/".git")

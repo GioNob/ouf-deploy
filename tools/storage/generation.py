@@ -523,6 +523,8 @@ def apply(cfg):
                 provision(cfg, stage, root)
                 if old is None:
                     verify_empty(root)
+                # After a power cut the new name can survive without the contents: put them on disk first.
+                os.sync()
                 stage.rename(root)
                 common.sync_dir(root.parent)
         import main as job
