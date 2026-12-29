@@ -34,7 +34,7 @@ class Generation(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.site = example(self.root)
         # Only the privileged SQL allowlist is replaced for the invented SQL.
-        self.enterContext(patch.object(bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
+        self.enterContext(patch.object(bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
 
     def build(self):
         staging = Path(self.enterContext(tempfile.TemporaryDirectory()))

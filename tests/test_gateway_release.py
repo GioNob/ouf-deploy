@@ -541,12 +541,15 @@ generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
         doc = json.loads((Path(directory) / "bundle.json").read_bytes())
     values = {p["name"]: {"integer": 8080, "url": "https://issuer.test"}.get(p["type"], p["name"].split(".")[-1])
               for p in doc["placeholders"]}
-    from tools.site_profile import access
+    from tools.site_profile import access, evidence
+    from tools.site_profile.first_site import gateway_defaults
+    values.update(gateway_defaults(values))
     values.update(access.oauth("https://issuer.test/realms/test", "https://gateway.test"))
     values.update({"gateway.publicApiHost": "gateway.test", "services.bindings.ouf-source-api-adapter":
                    "non-configurato.invalid", "services.ports.ouf-source-api-adapter": 8443})
     for service, role in access.SERVICES.items():
-        values["services.bindings." + service] = role
+        # The control service and the readers carry the name of the installation.
+        values["services.bindings." + service] = "ouf-" + role if role in (*evidence.PROFILES, "control") else role
     ci = dict(CI, repository=doc["sourceRepository"], workflow="ci.yml", zipSha256=sha(raw.getvalue()))
     return ci, bundle.verify(raw.getvalue(), ci, values), values
 
@@ -763,6 +766,13 @@ class Phases(unittest.TestCase):
             operation.opening_proof(self.root, self.cfg, head)
         self.assertFalse(self.admin.writes)
 
+    @staticmethod
+    def clients(verified, evidence):
+        read, = (r for r in verified["resources"] if r["id"] == "mcp-authorization-policy-bundle-read")
+        labels = read["body"]["labels"]
+        return ({k: labels["ouf-"+k+"-workload"] for k in ("mcp", "ingestion", "udp", "semantic")}
+                | {k: "client-"+k for k in ("control", *evidence.PROFILES)})
+
     def projection(self):
         ci, verified, values = publisher()
         self.package.return_value = ci, verified
@@ -775,11 +785,16 @@ class Phases(unittest.TestCase):
         self.enterContext(patch.object(gateway_admin, "shared_endpoints", return_value=self.owners))
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
         path = self.root / "gateway.json"
-        from tools.site_profile import access
+        from tools.site_profile import access, evidence
         site = dict(domain="gateway.test", gatewayPort=443, iamHost="issuer.test", iamPort=443, realm="test",
-                    access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], control=dict(container="control", port=8080),
+                    postgres=dict(subnet="192.0.2.0/24"),
+                    access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], installationId="ouf", m8Ip="192.0.2.41",
+                                control=dict(container="ouf-control", port=8080, image="sha256:"+"c"*64, ip="192.0.2.42",
+                                             uid=11235, sources={}), pins=dict(control={}),
+                                clients=self.clients(verified, evidence),
                                 privateHost="private", privatePort=443, m8Host="batch", m8Port=443),
-                    modules={k: dict(container=k, port=8080) for k in ("onboarding", "udp", "ingestion", "semantic", "mcp")})
+                    modules={k: dict(container=k, port=8080, ip=f"192.0.2.{n}", ci=dict(imageId="sha256:"+"d"*64))
+                             for n, k in enumerate(("onboarding", "udp", "ingestion", "semantic", "mcp"), 10)})
         projected = access.transport(site, verified)
         path.write_bytes(mandate.canonical(projected))
         self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(projected),
@@ -1429,7 +1444,8 @@ class Phases(unittest.TestCase):
             self.assertEqual(self.phase(req)["status"], "RETRY")
             proof.assert_not_called()
             self.cfg["originalProfile"] = {"containerName": "semantic"}
-            for name in ("semantic", "mcp", "control", "ingestion", "udp"):
+            from tools.site_profile.evidence import PROFILES
+            for name in ("semantic", "mcp", "ingestion", "udp", "ouf-control", *("ouf-"+r for r in PROFILES)):
                 self.owners[name] = {name: {}}
             with patch.object(gateway_admin, "check_semantic_owner"):
                 for error in (TimeoutError(), mandate.Held("MCP_WORKER_PROOF_PENDING")):

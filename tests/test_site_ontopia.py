@@ -142,7 +142,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
 
     def test_generation(self):
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
         sources = None
         if os.getenv("OUF_AUTHORIZATION_SOURCES"):
             from test_site_authorization import ROLES

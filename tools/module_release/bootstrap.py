@@ -141,9 +141,13 @@ def admin_sql(p):
     return "CREATE EXTENSION postgis WITH SCHEMA public;" if p["module"] == "udp" else ""
 
 
-# SHA256 of the concatenated binary digests of 001..038 (D-129, LF).
+# Number of migrations and SHA256 of their concatenated binary digests (D-129, LF).
 # These bytes run in a privileged session. A profile alone cannot authorize SQL.
-MCP_INVENTORY = "80a17c8f1feb0f09f74d27ae8251b1ee0f6a32c4815e2d37e0444d9eabda1dcf"
+# Each MCP release that adds a migration adds its reviewed line here.
+MCP_INVENTORIES = {
+    38: "80a17c8f1feb0f09f74d27ae8251b1ee0f6a32c4815e2d37e0444d9eabda1dcf",
+    39: "28667bb3a1ae3b743dd32d99fc6f91b2ca6a6f4dff38f124a59bc5c95a6f6e6f",
+}
 
 
 def mcp_scripts(migration):
@@ -151,7 +155,7 @@ def mcp_scripts(migration):
     require(directory.is_absolute(), "MCP_SQL_DIRECTORY_REQUIRED")
     files = sorted(directory.glob("*.sql"))
     rows = migration["migrations"]
-    require(len(files) == len(rows) == 38, "MCP_INVENTORY_CHANGED")
+    require(len(files) == len(rows) and len(rows) in MCP_INVENTORIES, "MCP_INVENTORY_CHANGED")
     scripts = []
     inventory = hashlib.sha256()
     for version, (path, row) in enumerate(zip(files, rows), 1):
@@ -161,7 +165,7 @@ def mcp_scripts(migration):
                 and row == {"version": version, "checksum": checksum.hexdigest()}, "MCP_INVENTORY_CHANGED")
         inventory.update(checksum.digest())
         scripts.append(body.decode("utf-8"))
-    require(inventory.hexdigest() == MCP_INVENTORY, "MCP_INVENTORY_CHANGED")
+    require(inventory.hexdigest() == MCP_INVENTORIES[len(rows)], "MCP_INVENTORY_CHANGED")
     return scripts
 
 

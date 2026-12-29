@@ -29,7 +29,7 @@ jobs:
         with:
           repository: GioNob/ouf-api-gateway
           # The Gateway revision whose selectors gateway_policy.ROUTES declares.
-          ref: 2cb6e5e80f2a6ff8e991b7e68d41e4d29dcb04f0
+          ref: 137e8f82d19b4ccb68ef338e635ec2c3791afc5d
           path: .pairwise/gateway
           persist-credentials: false
       - name: Ogni rotta accettata e riletta uguale

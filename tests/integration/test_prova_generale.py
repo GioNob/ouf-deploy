@@ -603,7 +603,7 @@ class Rehearsal(unittest.TestCase):
         matrix.parent.mkdir(parents=True)
         shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
         lab.save(source/"policy.json",{})
-        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
+        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))

@@ -120,7 +120,7 @@ class Access(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORY", SQL_INVENTORY))
+        self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
         self.site = synthetic(self.root)
         self.a = self.site["access"]
         self.stage = self.root / "stage"
@@ -360,7 +360,8 @@ class Access(unittest.TestCase):
         self.assertNotIn("semanticR3", batch)
         self.assertIn("install", batch["modules"]["semantic"])
 
-        self.assertNotIn("databaseRoles", batch["instance"])
+        # Every module logs in only to its own database. An existing IAM has none here.
+        self.assertEqual(set(batch["instancePlan"]["databaseRoles"]), set(batch["modules"]))
         self.assertNotIn("iamPostgres", load(self.stage/"tls.json")["inventory"])
 
     def test_managed_iam_from_empty(self):

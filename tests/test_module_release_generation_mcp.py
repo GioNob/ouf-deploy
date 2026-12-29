@@ -47,7 +47,7 @@ class Dedicated(unittest.TestCase):
             migration = dict(migrations=rows, sqlDirectory=directory)
             with self.assertRaisesRegex(operation.Held, "MCP_INVENTORY_CHANGED"):
                 bootstrap.mcp_scripts(migration)
-            with patch.object(bootstrap, "MCP_INVENTORY", inventory):
+            with patch.object(bootstrap, "MCP_INVENTORIES", {38: inventory}):
                 self.assertEqual(len(bootstrap.mcp_scripts(migration)), 38)
                 source = Path(directory) / "037_fixture.sql"
                 source.write_bytes(sql.replace(b"\n", b"\r\n"))
