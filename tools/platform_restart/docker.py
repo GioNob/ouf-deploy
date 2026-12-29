@@ -162,6 +162,11 @@ class Docker:
                '{{json .Mounts}},{{json .NetworkSettings.Networks}}]')
         return json.loads(self.command("inspect", "--type", "container", "--format", fmt, cid))
 
+    def release_label(self, cid):
+        require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
+        return json.loads(self.command("inspect", "--type", "container", "--format",
+                                       '{{json (index .Config.Labels "ouf.release.plan")}}', cid))
+
     def release_frame(self, cid):
         # The compact journal owns the other fields of the API 1.44 snapshot.
         require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")

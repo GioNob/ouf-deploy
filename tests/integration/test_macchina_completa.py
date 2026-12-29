@@ -435,7 +435,20 @@ class Lab(unittest.TestCase):
         self.assertEqual(triggers["push"]["branches-ignore"], ["main"])
         job, = doc["jobs"].values()
         self.assertEqual(job["runs-on"],"ubuntu-24.04")
-        self.assertTrue(all(step["timeout-minutes"] > 0 for step in job["steps"]))
+        cases = job["strategy"]["matrix"]["include"]
+        self.assertEqual([case["percorso"] for case in cases], ["installazione", "aggiornamenti"])
+        for case in cases:
+            limits = {"${{ matrix."+key+" }}": case[key] for key in ("installa", "raccolta")}
+            steps = [step for step in job["steps"] if "matrix.percorso" not in step.get("if", "")
+                     or step["if"] == "matrix.percorso == '"+case["percorso"]+"'"]
+            times = [limits.get(t, t) for t in (step["timeout-minutes"] for step in steps)]
+            self.assertTrue(all(isinstance(t, int) and t > 0 for t in times))
+            if case["percorso"] == "aggiornamenti":
+                self.assertLessEqual(sum(times), job["timeout-minutes"])
+                commands = "\n".join(step.get("run", "") for step in steps)
+                import re
+                self.assertEqual(re.findall(r'"\$PROVA" (aggiorna|verifica|riavvia|ritorno|copia)\b', commands),
+                                 ["verifica", "aggiorna", "verifica", "riavvia", "verifica", "ritorno", "copia"])
         self.assertNotIn("upload-artifact",json.dumps(job))
         self.assertEqual(json.dumps(job).count("github.token"),1)
         commands = "\n".join(step.get("run","") for step in job["steps"])

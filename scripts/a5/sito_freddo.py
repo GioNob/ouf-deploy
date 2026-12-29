@@ -91,10 +91,20 @@ def catalogue(root):
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     services = batch["recovery"]["services"]
-    expected = read_json(Path("/opt/ouf-platform/profile.json"))["generation"]["active"]
+    from tools.platform_restart import identity, profile
+    platform = Path("/opt/ouf-platform")
+    pin = read_json(platform/"installation.json")["profileSha256"]
+    cfg = profile.load_profile((platform/"profile.json").read_bytes(), pin)
+    with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
+        generation = identity.current_generation(cfg)["generation"]
+    expected, parked = generation["active"], generation["retained"]
     names = {r["name"] for r in services.values()}
-    require(names == expected.keys() == set(command("docker","ps","-a","--format","{{.Names}}").splitlines())
+    require(names == expected.keys() and names | parked.keys() == set(command("docker","ps","-a","--format","{{.Names}}").splitlines())
             and command("docker","info","-f","{{.DockerRootDir}}") == ENGINE[1], "DEDICATED_ENGINE")
+    for name, old in parked.items():
+        fmt = '[{{json .Id}},{{json .State.Status}},{{json .HostConfig.RestartPolicy.Name}},{{json .NetworkSettings.Networks}}]'
+        current, status, restart, networks = json.loads(command("docker","inspect","-f",fmt,name))
+        require(current == old and status == "exited" and restart == "no" and not networks, "CONTAINER_DRIFT")
     images, volumes = {}, set()
     for name in sorted(names):
         fields = '[{{json .Id}},{{json .Image}},{{json .Mounts}},{{json .State.Running}},{{json .HostConfig.RestartPolicy.Name}}]'

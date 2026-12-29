@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 
-from tools.platform_restart import controller, recovery, register
+from tools.platform_restart import controller, identity, recovery, register
 from tools.module_release.contract import digest
 from tools.module_release.profile_options import validate_readiness
 from tools.site_profile import expiry, renewal_state
@@ -263,6 +263,15 @@ def guardian(cfg, pin, now):
     fresh(state["at"], now, 60)
     if not cfg["generation"]["active"].keys() <= state["services"].keys():
         raise ValueError
+    sources = [item["gate"]["identity"] for level in cfg.get("levels", []) for item in level["containers"]
+               if item.get("gate", {}).get("identity", {}).get("source") == "module-install"]
+    if sources:
+        with identity.release_locks(sources):
+            active = identity.current_generation(cfg)["generation"]["active"]
+        for name, cid in active.items():
+            if cid != cfg["generation"]["active"][name] and state["services"][name].get("cid") != cid:
+                return Result(2, "versione sorvegliata diversa dal rilascio pubblicato",
+                              human="confrontare ouf-rilasci e la ricevuta di avvio")
     return state["services"]
 
 

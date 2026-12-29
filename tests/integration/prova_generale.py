@@ -763,11 +763,11 @@ def live(root, cfg, out):
         return generate(root, cfg, "live", instanceReceipt=batch["instanceReceipt"], bootstrapReceipts=batch["receipts"])
 
 
-def health(out, name):
+def health(out, name, *, expected_image=None):
     p = load(out/(name+".json"))
     rt = instance.Docker(p)
     doc = rt.inspect(p["container"])
-    require(doc["Image"] == p["ci"]["imageId"] and doc["HostConfig"]["Memory"] == p["resilience"]["memory"]["limitBytes"],
+    require(doc["Image"] == (expected_image or p["ci"]["imageId"]) and doc["HostConfig"]["Memory"] == p["resilience"]["memory"]["limitBytes"],
             "Immagine o memoria "+name)
     if not doc["State"]["Running"]:
         raise TimeoutError

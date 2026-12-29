@@ -222,6 +222,7 @@ def application_ready(pid, probe, timeout):
 class Controller:
     def __init__(self, cfg, profile_hash, docker, *, source_hash=None, clock=time.monotonic, sleep=time.sleep, tcp=tcp_ready):
         self.cfg = cfg
+        self.installed = cfg
         self.profile_hash = profile_hash
         self.source_hash = source_hash
         self.docker = docker
@@ -231,7 +232,12 @@ class Controller:
         self.members = {member["containerName"]: member for level in cfg["levels"]
                         for member in level["containers"]}
 
+    def refresh_generation(self):
+        if "recovery" in self.installed and "generation" in self.installed:
+            self.cfg = identity.current_generation(self.installed)
+
     def plan(self, action, *, recovering=None):
+        self.refresh_generation()
         if action == "start" and "ontopia" in self.cfg.get("recovery", {}):
             # A restarting JVM still needs the exact D-229 witness in identity.
             recovering = self.cfg["generation"]["roles"]["semantic"]
@@ -271,7 +277,9 @@ class Controller:
                 if row and row["cid"] != cid:
                     reasons.append(["GENERATION_CID_DRIFT", name])
                 if row and name in g["retained"] and (row["running"] or row["restarting"]
-                                                       or row["restartPolicy"]["name"] != "no"):
+                                                       or row["restartPolicy"]["name"] != "no"
+                                                       or name not in self.installed["generation"]["retained"]
+                                                       and row["networks"]):
                     reasons.append(["RETAINED_WRITER_ENABLED", name])
         for name in names - selected.keys():
             reasons.append(["MISSING_CONTAINER", name])

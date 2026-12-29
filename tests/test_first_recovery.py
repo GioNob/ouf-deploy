@@ -154,6 +154,7 @@ class Recovery(unittest.TestCase):
             context.update(planSha256=release)
             return dict(command=["fixture"], imageId="sha256:"+"d"*64)
         self.enterContext(patch.object(identity, "resolve", resolve))
+        self.enterContext(patch.object(identity, "current_generation", side_effect=lambda cfg: cfg))
         self.enterContext(patch.object(identity, "release_locks", return_value=nullcontext()))
         self.enterContext(patch("tools.platform_restart.controller.application_ready", return_value=True))
         row = self.engine.rows[name]

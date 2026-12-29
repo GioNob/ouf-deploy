@@ -191,6 +191,7 @@ def tick(controller, state, now, *, observe_only=False):
         try:
             current = sample(controller, name, rows)
             transition(row, current, now)
+            row["cid"] = controller.cfg["generation"]["active"][name]
             if (not observe_only and current.get("failed") and (current.get("oom") or "gate" not in controller.members[name])
                     and now >= row.get("retry", 0)):
                 if current["end"] != row.get("failedAt"):
@@ -226,6 +227,14 @@ def monitor(controller, mode, boot):
     if mode == "watch":
         if not state["enabled"]:
             return 0
+        sources = [m["gate"]["identity"] for m in controller.members.values() if "gate" in m]
+        try:
+            with identity.release_locks(sources):
+                controller.refresh_generation()
+        except identity.OpenTransaction as error:
+            if error.residue == "executor-lock":
+                return 0
+            raise
         tick(controller, state, now)
     else:
         if mode == "start" and not state["enabled"]:

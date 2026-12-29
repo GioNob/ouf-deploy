@@ -36,7 +36,7 @@ def secret_sources(policy):
     gateway = policy.get("gateway", {})
     if gateway.get("keyFile"):
         paths.add(Path(gateway["keyFile"]))
-    for module in policy.get("modules", {}).values():
+    for module in (*policy.get("modules", {}).values(), *policy.get("moduleReleases", {}).values()):
         client_key = module.get("readiness", {}).get("tls", {}).get("clientKeyFile")
         if client_key:
             paths.add(Path(client_key))

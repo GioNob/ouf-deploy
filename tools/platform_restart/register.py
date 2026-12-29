@@ -69,7 +69,7 @@ def module_record(policy, state, module, profile):
     current = None
     if h.head and h.active:
         source = h.head
-        identity.check_publication(profile, h.plans[source], journal / source / h.terminal,
+        identity.check_publication(identity.publication_profile(policy, module), h.plans[source], journal / source / h.terminal,
                                    state, module, h.active, {})
         restored = h.terminal == "return-receipt.json"
         if restored:

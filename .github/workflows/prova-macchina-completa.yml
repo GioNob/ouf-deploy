@@ -25,9 +25,19 @@ permissions:
   contents: read
   actions: read
 
-# Un solo runner effimero. Nessuna cache o pubblicazione di file, neppure in errore.
+# Due banchi effimeri. Nessuna cache o pubblicazione di file, neppure in errore.
 jobs:
   completa:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - percorso: installazione
+            raccolta: 85
+            installa: 145
+          - percorso: aggiornamenti
+            raccolta: 60
+            installa: 70
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
@@ -36,7 +46,7 @@ jobs:
       KIT: scripts/a5/consegna.py
       PY: /usr/bin/python3
       RAM: 16384
-      DISCO: 64
+      DISCO: 96
       PRONTO: 1200
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -53,7 +63,7 @@ jobs:
           sudo chown "$(id -u)" /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm
           libero() { df -BM --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc 0-9; }
-          if (( $(libero) < 40960 )); then
+          if [[ '${{ matrix.percorso }}' == aggiornamenti ]] || (( $(libero) < 40960 )); then
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           fi
           free -m
@@ -76,7 +86,7 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa \
+          printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_aggiornamenti_macchina \
             test_collaudo test_collaudo_prova test_collaudo_accessi \
             test_vps_workflows_manual_only test_repository_hygiene test_configuration_register test_first_recovery \
             test_a5_machine test_a5_services test_a5_consegna |
@@ -90,7 +100,7 @@ jobs:
             jq -e '.address="10.0.2.15/24" | .dnsName="banco.vm.test" | select(.runner==false and .ambiente=="laboratorio" and .custode=="laboratorio")' \
             > "$RUNNER_TEMP/parametri.json"
       - name: Raccolta su Debian 13
-        timeout-minutes: 85
+        timeout-minutes: ${{ matrix.raccolta }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -110,6 +120,7 @@ jobs:
           "$PY" -I -B "$KIT" componi "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit"
           "$PY" -I -B "$KIT" controlla "$RUNNER_TEMP/kit"
       - name: Ispezione locale del supporto senza esportazione
+        if: matrix.percorso == 'installazione'
         timeout-minutes: 35
         run: '"$PY" -I -B tests/integration/controlla_supporto.py "$RUNNER_TEMP/kit"'
       - name: Debian verificata e creazione senza Internet
@@ -120,11 +131,13 @@ jobs:
           mib=$(du -sm --apparent-size "$RUNNER_TEMP/kit" | cut -f1)
           df -h /tmp
           free -m
-          test "$(df -BM --output=avail /tmp | tail -1 | tr -dc 0-9)" -ge "$((mib + 20480))"
+          riserva=20480
+          if [[ '${{ matrix.percorso }}' == aggiornamenti ]]; then riserva=38912; fi
+          test "$(df -BM --output=avail /tmp | tail -1 | tr -dc 0-9)" -ge "$((mib + riserva))"
           test "$(awk '/^(MemAvailable|SwapFree):/{n+=$2} END{print int(n/1024)}' /proc/meminfo)" -ge "$((RAM+512))"
           "$PY" -I -B "$PROVA" crea --consegna "$RUNNER_TEMP/kit" --custode-sintetico --ram "$RAM" --disco "$DISCO"
-      - name: Installazione, custode sintetico e tre tagli su effetti distinti
-        timeout-minutes: 145
+      - name: Installazione con custode sintetico
+        timeout-minutes: ${{ matrix.installa }}
         run: |
           set -euo pipefail
           riprendi() {
@@ -137,17 +150,21 @@ jobs:
             echo "Attesa esaurita per installa $*"
             return 75
           }
-          riprendi --stacca-durante deposito
-          riprendi --stacca-durante materiali
-          riprendi --stacca-durante iam
+          if [[ '${{ matrix.percorso }}' == installazione ]]; then
+            riprendi --stacca-durante deposito
+            riprendi --stacca-durante materiali
+            riprendi --stacca-durante iam
+          fi
           riprendi
       - name: Verifica iniziale
         timeout-minutes: 22
         run: '"$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"'
       - name: Collaudo in lettura dopo l'avvio
+        if: matrix.percorso == 'installazione'
         timeout-minutes: 7
         run: '"$PY" -I -B "$PROVA" collaudo'
       - name: Due riavvii ordinati e stacco durante le scritture
+        if: matrix.percorso == 'installazione'
         timeout-minutes: 78
         run: |
           set -euo pipefail
@@ -159,11 +176,13 @@ jobs:
             .tagli == ["deposito","materiali","iam"] and .riavvii == 2 and .staccoVerificato
             and .stato == "verificata" and (.secondiDalBoot | length == 4)'
       - name: Collaudo in lettura dopo lo stacco
+        if: matrix.percorso == 'installazione'
         timeout-minutes: 7
         run: '"$PY" -I -B "$PROVA" collaudo'
       # Per ultimo, perché crea utenti temporanei e aspetta la scadenza vera di un token.
       # Un limite dichiarato non ferma il passo. Attese e letture incomplete sì.
       - name: Collaudo con prove di rifiuto
+        if: matrix.percorso == 'installazione'
         timeout-minutes: 95
         run: |
           set -euo pipefail
@@ -175,6 +194,27 @@ jobs:
             if jq -e '.collaudo | .attese == 0 and .incomplete == 0' <<< "$esito"; then exit 0; fi
           done
           exit 75
+      - name: UDP e Ingestion, taglio in pubblicazione e riavvio ordinato
+        if: matrix.percorso == 'aggiornamenti'
+        timeout-minutes: 69
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$PROVA" aggiorna
+          "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO" | jq -e '.aggiornamenti == "taglio" and .staccoVerificato'
+          timeout 240 "$PY" -I -B "$PROVA" riavvia
+          "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO" | jq -e '.aggiornamenti == "riavvio" and .riavvii == 1'
+      - name: Ritorno automatico di Onboarding
+        if: matrix.percorso == 'aggiornamenti'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$PROVA" ritorno | jq -e '.aggiornamenti == "ritorno"'
+      - name: Copia notturna, apertura e confronto versioni
+        if: matrix.percorso == 'aggiornamenti'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$PROVA" copia | jq -e '.aggiornamenti == "copia"'
       - name: Ultime righe e contenitori filtrati
         if: always()
         timeout-minutes: 2

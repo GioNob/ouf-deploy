@@ -5,6 +5,8 @@ immagine [--motore hyperv]
 crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
 installa [--stacca-durante deposito]    ripetere installa dopo il taglio o 75
 verifica, riavvia, verifica, riavvia, verifica, stacca, verifica
+oppure, con custode sintetico, verifica, aggiorna, verifica, riavvia,
+verifica, ritorno, copia
 diagnosi, distruggi
 
 La verifica misura l'istante di prima osservazione positiva. Lanciarla subito.
@@ -32,7 +34,7 @@ from macchina_motori import Qemu, HyperV, require
 
 PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati "
           "etcd gateway a2 runner banche iam proxy control moduli catalogo apertura avvio").split()
-COMMANDS = "immagine crea installa riavvia stacca verifica collaudo diagnosi distruggi".split()
+COMMANDS = "immagine crea installa riavvia stacca aggiorna ritorno copia verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
@@ -96,7 +98,7 @@ def parser():
     commands.add_parser("installa").add_argument("--stacca-durante", choices=PHASES)
     commands.add_parser("verifica").add_argument("--timeout", type=int, default=900)
     commands.add_parser("collaudo").add_argument("modo", nargs="?", choices=("leggi", "prova"), default="leggi")
-    for name in ("riavvia", "stacca", "diagnosi", "distruggi"):
+    for name in ("riavvia", "stacca", "aggiorna", "ritorno", "copia", "diagnosi", "distruggi"):
         commands.add_parser(name)
     return cli
 
@@ -130,6 +132,7 @@ def report(s):
                 esito=enum("result", ("ok", "errore", "attesa", "in-corso", "ssh", *ERRORS.values())),
                 riavvii=enum("reboots", (0, 1, 2)), faseInterrotta=enum("cutPhase", PHASES),
                 staccoVerificato=s.get("recovered") is True,
+                aggiornamenti=enum("updates", ("taglio", "riavvio", "ritorno", "copia")),
                 secondiDalBoot={k: v for k, v in s.get("seconds", {}).items()
                                 if k in ("installazione", "riavvio1", "riavvio2", "stacco")
                                 and type(v) in (float, int) and math.isfinite(v) and v >= 0})
@@ -233,17 +236,24 @@ class Bench:
         require(timeout > 0)
         deadline = time.monotonic() + timeout
         while True:
-            code, value = self.vm.ssh("verifica", timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
+            phase = "aggiornata" if s.get("event") == "aggiorna" or s.get("updates") else "-"
+            code, value = self.vm.ssh("verifica", phase=phase, timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
             if code == 0:
                 digest, uptime = value.split()
-                require(re.fullmatch("[a-f0-9]{64}", digest) and digest == s.get("digest", digest))
+                require(re.fullmatch("[a-f0-9]{64}", digest))
+                updating = s.get("event") == "aggiorna" and not s.get("updates")
+                require((digest != s.get("digest", digest)) == updating)
                 seconds = float(uptime)
                 require(math.isfinite(seconds) and seconds >= 0)
                 require(not s.get("synthetic") or not s["reboots"] or seconds <= timeout)
-                recovered = s.get("event") == "stacca"
+                recovered = s.get("event") in ("stacca", "aggiorna")
+                if updating:
+                    s["updates"] = "taglio"
+                elif s.get("updates") == "taglio" and s.get("event") == "riavvia":
+                    s["updates"] = "riavvio"
                 label = "stacco" if recovered else ("riavvio"+str(s["reboots"]) if s["reboots"] else "installazione")
                 s["seconds"].setdefault(label, seconds)
-                self.save(state="verificata", digest=digest, recovered=recovered)
+                self.save(state="verificata", digest=digest, recovered=recovered or bool(s.get("recovered")))
                 return 0
             self.save(result=ERRORS.get(code, "ssh"))
             if time.monotonic() >= deadline or code not in (*ERRORS, 255):
@@ -306,6 +316,19 @@ class Bench:
             if code == 2:
                 self.save(result="errore")
             return code
+        elif cmd in ("aggiorna", "ritorno", "copia"):
+            require(state == "verificata" and s.get("synthetic") and s["mode"] == "completa")
+            if cmd == "aggiorna":
+                require(not s["reboots"] and "nonce" not in s)
+                self.save(nonce=uuid.uuid4().hex)
+                self.vm.ssh(cmd, cut=self.cut, timeout=1140)
+                require(s["state"] == "spenta")
+                self.recover()
+            else:
+                require(s.get("updates") == ("riavvio" if cmd == "ritorno" else "ritorno"))
+                rc, value = self.vm.ssh(cmd, timeout=660 if cmd == "ritorno" else 2640)
+                require(rc == 0 and value == "OK")
+                self.save(updates=cmd)
         elif cmd == "riavvia":
             require(state == "verificata" and s["reboots"] < 2)
             self.save(state="attesa", event=cmd, past=[*s.get("past", []), s["boot"]])

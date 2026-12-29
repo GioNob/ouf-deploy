@@ -250,7 +250,8 @@ def inspect(profile, *, initial=False):
               and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
               and Path(cfg["socket"]).is_absolute(), "INSTALL_PROFILE_FIELDS")
         if ordinary:
-            check(set(cfg) <= common | {"gateway", "runnerName", "fingerprintKeyFile", "d213", "d213Gateway"},
+            check(set(cfg) <= common | {"gateway", "runnerName", "fingerprintKeyFile", "d213", "d213Gateway",
+                                        "moduleReleases"},
                   "OBSOLETE_R3_PROFILE_REGENERATE")
             check(("d213" in cfg) != ("d213Gateway" in cfg) and {"gateway", "fingerprintKeyFile"} <= cfg.keys(),
                   "D213_PROFILE_REQUIRED")
@@ -369,6 +370,13 @@ def inspect(profile, *, initial=False):
                 for key in tuple(sys.modules):
                     if key.split(".")[0] == grammar.name:
                         del sys.modules[key]
+    if "moduleReleases" in cfg:
+        releases = cfg["moduleReleases"]
+        check("d213Gateway" in cfg and "mcp" in cfg["modules"] and isinstance(releases, dict)
+              and releases and releases.keys() <= cfg["modules"].keys(), "D213_MODULES_REQUIRED")
+        for name, spec in releases.items():
+            check(isinstance(spec, dict), "MODULE_PROFILE_REQUIRED")
+            contract.ordinary_release(cfg, name)
     for name, module_profile in cfg["modules"].items():
         if "install" not in module_profile or "oldImage" in module_profile:
             contract.validate(module_profile)

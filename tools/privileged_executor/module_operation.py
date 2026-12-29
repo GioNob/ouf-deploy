@@ -430,7 +430,8 @@ def same_review(path, phase, claim):
 
 class ModuleRelease:
     def __init__(self, cfg, root, req):
-        self.profile = cfg["modules"][req["module"]]
+        from module_release.contract import ordinary_release
+        self.profile = ordinary_release(cfg, req["module"])
         self.path = Journal(root / req["run"]).path
         self.req = req
         self.runtime = operation.Docker(self.profile)
@@ -677,10 +678,10 @@ class ModuleRelease:
         need(source == proposal["plan"].get("sourcePlan", stamp) and hex64(source), "MODULE_RECEIPT_DRIFT")
         directory = Path(self.profile["journal"]) / source
         need(read(directory / "receipt.json") == result, "MODULE_RECEIPT_DRIFT")
-        save(path.parent / ("module-" + req["module"] + ".ready"),
-             {"run": req["run"], "phase": phase, "planSha256": source}, replace=True)
         if "receiptSigning" in self.profile:
             self.issue_receipt(directory)
+        save(path.parent / ("module-" + req["module"] + ".ready"),
+             {"run": req["run"], "phase": phase, "planSha256": source}, replace=True)
         if "generation" in self.profile:
             from module_release.generation import release_ready
             release_ready(self.profile, directory)
