@@ -37,7 +37,7 @@ def publisher(folder, site):
     for name, spec in sorted(ROUTES.items()):
         # The Gateway catalogue declares this on every route. The ingress refuses a silent one.
         body = dict(methods=spec.methods.split(), plugins={}, labels={"ouf-exposure":
-                    "internal" if spec.host or any(p.startswith(("/internal/","/api/internal/")) for p in spec.paths)
+                    "internal" if spec.host not in (None, "gateway.publicApiHost") or any(p.startswith(("/internal/","/api/internal/")) for p in spec.paths)
                     else "public"})
         if spec.host:
             body["host"] = ref(spec.host)
@@ -63,7 +63,7 @@ def publisher(folder, site):
             body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
         if name == "mcp-authorization-policy-bundle-read":
             callers = ("mcp", "ingestion", "udp", "semantic")
-            body["labels"] = {"ouf-capability": kit.access.POLICY, **{
+            body["labels"] |= {"ouf-capability": kit.access.POLICY, **{
                 "ouf-"+k+"-workload": ref("iam.workloadClients."+("mcpServer" if k == "mcp" else k))
                 for k in callers}}
             body["plugins"]["openid-connect"] = dict(required_scopes=[kit.access.POLICY])
