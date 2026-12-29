@@ -1,5 +1,6 @@
 """Read-only interpretation of the privileged executor's two release journals."""
 from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ from .profile import HEX, Held, canonical, custody, require, sha, unique, valida
 RUN = re.compile(r"[1-9][0-9]{0,19}")
 EXECUTOR = Path("/opt/ouf-a2")
 RECEIPTS = Path("/var/lib/ouf-platform/receipts")
+RESTORE = Path("/var/lib/ouf-ripristino.json")
+MACHINE = Path("/etc/machine-id")
 SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -242,6 +245,19 @@ def install_approval(state, run, req, plan, stamp, review):
     return history.install_approval(state, run, req, plan, stamp, review, read)
 
 
+def installed_mounts(module, stamp, binds, facts):
+    """Only A5 recovery can replace physical identities, once per destination."""
+    if not binds or not os.path.lexists(RESTORE):
+        return facts
+    journal = read(RESTORE)
+    pin, machine, _ = journal["binding"]
+    record = journal["mounts"][module]
+    require("mounts" in journal["done"] and HEX.fullmatch(pin) and machine == sha(MACHINE.read_bytes())
+            and record["source"] == digest([pin, machine, stamp, binds, facts])
+            and len(record["physical"]) == len(facts), "INSTALL_MOUNT_DRIFT")
+    return [dict(fact, dev=dev, ino=ino) for fact, (dev, ino) in zip(facts, record["physical"])]
+
+
 def install_gate(identity, state, profile, name, live, docker, context):
     """ModuleInstall publishes .installed after READY. Parking never republishes it."""
     module = identity["module"]
@@ -284,11 +300,18 @@ def install_gate(identity, state, profile, name, live, docker, context):
             == {(b["source"], b["target"], b["mode"] == "rw") for b in binds}, "INSTALL_MOUNT_DRIFT")
     facts = plan["preconditions"]["bindCustody"]
     require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
-    for bind, fact in zip(binds, facts):
+    local = installed_mounts(module, installed["planSha256"], binds, facts) if "generation" in docker.cfg else facts
+    for bind, fact in zip(binds, local):
         path = Path(bind["source"])
         info = path.lstat()
         require(path.resolve() == path and (info.st_dev, info.st_ino) == (fact["dev"], fact["ino"]),
                 "INSTALL_MOUNT_DRIFT")
+        if local is not facts:
+            require((info.st_uid, info.st_gid, info.st_mode) == (fact["uid"], fact["gid"], fact["mode"]),
+                    "INSTALL_MOUNT_DRIFT")
+            if "sha256" in bind:
+                with path.open("rb") as stream:
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == bind["sha256"], "INSTALL_MOUNT_DRIFT")
     require(networks.keys() == profile["networks"].keys() == plan["preconditions"]["networks"].keys(),
             "INSTALL_NETWORK_DRIFT")
     for key, endpoint in networks.items():

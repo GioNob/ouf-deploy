@@ -77,9 +77,16 @@ class Guasti(unittest.TestCase):
         data = dict(generation="test",machine=dict(iamKind="existing-iam"),
                     paths=host.selected("test",units),units=units,enabled=units,
                     sample={},backup=dict(generation="test",sample=None),
-                    catalogue=dict(databases=["a","b","c","d","e"],images={"pg":"image"}),
+                    receiptKeys={},catalogue=dict(databases=["a","b","c","d","e"],images={"pg":"image"},
+                        generation={},policySha256=self.pin,receiptKeysSha256=sha(canonical({}))),
                     witnesses=dict.fromkeys(cli.CHECKS,self.pin))
         host.inventory(data)
+        with self.assertRaisesRegex(Held,"SIGNATURE_INVENTORY"):
+            host.inventory(dict(data,receiptKeys={"/etc/ouf/keys/udp.der":"00"}))
+        with self.assertRaisesRegex(Held,"SIGNATURE_INVENTORY"):
+            host.inventory({k:v for k,v in data.items() if k != "receiptKeys"})
+        with self.assertRaisesRegex(Held,"SIGNATURE_INVENTORY"):
+            host.inventory(dict(data,catalogue={k:v for k,v in data["catalogue"].items() if k!="generation"}))
         data["machine"]["iamKind"] = "keycloak-ouf"
         with self.assertRaises(Held):
             host.inventory(data)

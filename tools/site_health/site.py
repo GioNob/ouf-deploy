@@ -146,6 +146,13 @@ def attempt(folder, now):
     row = load(path)
     since = row["since"]
     fresh(since, now, now)
+    if row["state"] in ("RUNNING","PUBLISHING") and row.get("boot") and (
+            row["boot"] != BOOT.read_bytes().decode("ascii").strip() or
+            not (Path("/proc")/str(int(row["pid"]))).exists()):
+        return Result(1, "processo di copia interrotto · esito in verifica", since=since)
+    if row["state"] == "INTERRUPTED":
+        retry = "ripetizione automatica prevista" if now-since < 6*3600 else "prossima copia notturna"
+        return Result(1, "salvataggio interrotto · "+retry, since=since)
     if row.get("failure"):
         if not re.fullmatch("[A-Za-z0-9_]+", row["failure"]):
             raise ValueError
@@ -153,8 +160,9 @@ def attempt(folder, now):
     if row["state"] == "DEFERRED":
         if now-since < 6*3600:
             return None
-        return Result(1, "copia rinviata da oltre 6 ore per cambio OntoPiA", since=since)
-    if row["state"] == "RUNNING":
+        reason = {"ONTOPIA":"cambio OntoPiA","MAINTENANCE":"manutenzione","SERVICE":"servizio in attesa"}
+        return Result(1, "copia rinviata da oltre 6 ore per "+reason[row["reason"]], since=since)
+    if row["state"] in ("RUNNING","PUBLISHING"):
         if now-since < 6*3600:
             return None
         return Result(1, "salvataggio interrotto o oltre 6 ore", since=since)

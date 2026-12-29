@@ -7,12 +7,22 @@ import sys
 
 sys.dont_write_bytecode = True
 ROOT = Path("/opt/ouf-a2")
+
+
+def busy():
+    # Only the two pre-dispatch flock calls can promise that no claim was used.
+    print("A2_LOCK_BUSY")
+    sys.exit(75)
+
+
 if __name__ == "__main__":
     # Hold the shared installation lock until process exit, including all imports.
     import fcntl
     try:
         installation = os.open(ROOT.parent, os.O_DIRECTORY)
         fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        busy()
     except OSError:
         sys.exit("INSTALLATION_LOCK_UNAVAILABLE — Installazione A2 occupata o inaccessibile. Attendere e verificare i permessi.")
 sys.path.insert(0, str(ROOT / "lib"))
@@ -67,7 +77,10 @@ def main():
     req = envelope["request"]
     validate(req, cfg)
     with trusted(ROOT / "lock", private=True).open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            busy()
         token = envelope["token"]
         source_get = None
         image_key = "nextSuccessorImage" if req.get("release") == "next" else "successorImage"

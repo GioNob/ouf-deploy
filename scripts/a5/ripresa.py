@@ -58,6 +58,7 @@ def unit():
             "Before=ouf-salvataggio.service ouf-salvataggio-controllo.service\n"
             f"StartLimitIntervalSec=0\nConditionPathExists=|{MARKER}\n"
             "ConditionPathExists=|/var/backups/ouf-a5/.in-corso\n"
+            "ConditionPathExists=|/var/backups/ouf-a5/tentativo.json\n"
             "ConditionPathExistsGlob=|/var/backups/ouf-a5/.ritirata-*\n"
             "[Service]\nType=oneshot\nUMask=0077\nTimeoutStartSec=infinity\n"
             f"ExecStart=/usr/bin/python3 -I -B {PROGRAM}\n"
@@ -157,7 +158,8 @@ def boot():
             row = json.loads(MARKER.read_bytes())
         else:
             folder = Path("/var/backups/ouf-a5")
-            if not (folder/".in-corso").exists() and not any(folder.glob(".ritirata-*")):
+            if not (folder/".in-corso").exists() and not any(folder.glob(".ritirata-*")) and not (
+                    folder/"tentativo.json").exists():
                 return 0
             row = dict(phase="IDLE")
     finally:

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ from capture import cold
 from capture.contract import Held, canonical, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from scripts.a5 import machine as m, campione, ripresa
-from tools.platform_restart import recovery
+from tools.platform_restart import identity, recovery
 
 UNITS = Path("/etc/systemd/system")
 BOOT = "ouf-platform-start.service"
@@ -113,8 +114,115 @@ def mirror(root, batch, services, *, verify=False):
     return {key:row[key] for key in ("active","previous")}
 
 
-def catalogue(root, *, verify=False):
+def release_generation():
+    from tools.platform_restart import profile
+    platform = Path("/opt/ouf-platform")
+    pin = read_json(platform/"installation.json")["profileSha256"]
+    cfg = profile.load_profile((platform/"profile.json").read_bytes(), pin)
+    return identity.current_generation(cfg)["generation"]
+
+
+def signing_paths(policy):
+    public, private = {}, set()
+    for section in ("modules", "moduleReleases"):
+        for module in policy.get(section, {}).values():
+            if "receiptSigning" not in module:
+                continue
+            signer = module["receiptSigning"]
+            key = signer["publicKey"]
+            name, secret = key["path"], signer["privateKey"]
+            for value in (name, secret):
+                p = Path(value)
+                require(p.is_absolute() and ".." not in p.parts and str(p) == value
+                        and not value.startswith("//"), "SIGNATURE_PATH")
+            require(public.setdefault(name,key["sha256"]) == key["sha256"], "SIGNATURE_BINDING_CHANGED")
+            private.add(secret)
+    require(private.isdisjoint(public), "SIGNATURE_PATH")
+    return public, sorted(private)
+
+
+def public_der(raw, pin):
+    require(len(raw) == len(identity.SPKI)+32 and raw.startswith(identity.SPKI)
+            and sha(raw) == pin, "SIGNATURE_BINDING_CHANGED")
+    return raw
+
+
+def receipt_material(policy):
+    """Include the DER itself in the encrypted inventory, even outside the tar roots."""
+    public, excluded = signing_paths(policy)
+    for name in excluded:
+        # A second name for the same key would defeat a pathname exclusion.
+        path = Path(name)
+        if os.path.lexists(path):
+            identity.custody(path)
+    keys = {}
+    for name, pin in public.items():
+        path = Path(name)
+        identity.custody(path)
+        keys[name] = public_der(path.read_bytes(), pin).hex()
+    return keys, excluded
+
+
+def restore_keys(policy, keys):
+    from tools.site_profile.foundation import put
+    public, _ = signing_paths(policy)
+    require(public.keys() == keys.keys(), "SIGNATURE_INVENTORY")
+    for name, pin in public.items():
+        raw = public_der(bytes.fromhex(keys[name]), pin)
+        path = Path(name)
+        if not os.path.lexists(path):
+            for parent in reversed(path.parents):
+                if not os.path.lexists(parent):
+                    parent.mkdir(mode=0o755)
+                    sync_dir(parent.parent)
+                identity.custody(parent,stat.S_ISDIR)
+            put(path,raw,mode=0o644)
+        identity.custody(path)
+        require(path.read_bytes() == raw, "SIGNATURE_BINDING_CHANGED")
+
+
+def module_mounts(policy, paths, *, destination=None):
+    """Replay the installer's custody checks without requiring empty writable volumes."""
+    from tools.module_release import frame_spec, install_operation, public_output
+    records = {}
+    for module, profile in policy["modules"].items():
+        if not profile.get("install",{}).get("binds"):
+            continue
+        installed = identity.read(identity.EXECUTOR/"state"/("module-"+module+".installed"))
+        stamp = installed["planSha256"]
+        require(identity.HEX.fullmatch(stamp), "INSTALL_POINTER_DRIFT")
+        plan = identity.read(Path(profile["journal"])/stamp/"plan.json")
+        require(identity.digest(plan) == stamp and plan["operation"] == "module-install"
+                and plan["module"] == profile["module"] == module, "INSTALL_POINTER_DRIFT")
+        section = frame_spec.install_section(profile["install"])
+        binds, facts = section["binds"], plan["preconditions"]["bindCustody"]
+        require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
+        expected = facts if destination else identity.installed_mounts(module,stamp,binds,facts)
+        uid, *groups = section["user"].split(":")
+        physical = []
+        with public_output.scope(profile, key_path=policy["fingerprintKeyFile"]):
+            require(public_output.profile_binding(profile,plan) == plan["profileSha256"], "MODULE_PROFILE_DRIFT")
+            for bind, old in zip(binds,expected):
+                path = Path(bind["source"])
+                require(any(path.is_relative_to(root) for root in paths) and path.resolve(strict=True) == path,
+                        "EXTERNAL_BIND")
+                _, actual = frame_spec.bind_facts(bind, section["bindRoots"], profile=profile,
+                    writable_uid=int(uid), writable_groups=set(map(int,groups+section["groupAdd"])))
+                dev, ino = actual["dev"], actual["ino"]
+                require(install_operation.public_pin(bind,actual) == (
+                    dict(old,dev=dev,ino=ino) if destination else old), "INSTALL_MOUNT_DRIFT")
+                physical.append([dev,ino])
+        if destination:
+            pin, machine, _ = destination
+            records[module] = dict(source=identity.digest([pin,machine,stamp,binds,facts]),physical=physical)
+    return records
+
+
+def catalogue(root, *, verify=False, locked=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
+    if not locked:
+        with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
+            return catalogue(root, verify=verify, locked=True)
     from tools.module_release import instance
     from tools.site_profile import keycloak, d213
     batch = read_json(root/"servizi/live/d213.json")
@@ -123,12 +231,9 @@ def catalogue(root, *, verify=False):
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     services = batch["recovery"]["services"]
-    from tools.platform_restart import identity, profile
-    platform = Path("/opt/ouf-platform")
-    pin = read_json(platform/"installation.json")["profileSha256"]
-    cfg = profile.load_profile((platform/"profile.json").read_bytes(), pin)
-    with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
-        generation = identity.current_generation(cfg)["generation"]
+    generation = release_generation()
+    policy = identity.read(identity.EXECUTOR/"profile.json")
+    keys, _ = receipt_material(policy)
     expected, parked = generation["active"], generation["retained"]
     names = {r["name"] for r in services.values()}
     require(names == expected.keys() and names | parked.keys() == set(command("docker","ps","-a","--format","{{.Names}}").splitlines())
@@ -171,7 +276,8 @@ def catalogue(root, *, verify=False):
     versions = {name:m.checked_file(Path(name)) for name in m.BINARIES}
     require(sha(canonical(versions)) == read_json(m.STATE)["done"]["docker"], "RUNTIME_VERSION")
     require(site["access"]["installationId"] == root.name, "A5_GENERATION")
-    return dict(images=images, databases=sorted(databases), system=peer["system"],
+    return dict(generation=generation, policySha256=identity.digest(policy), receiptKeysSha256=identity.digest(keys),
+                images=images, databases=sorted(databases), system=peer["system"],
                 mirror=current_mirror,
                 gateway=sha(canonical(sorted([row["key"], row["value"]] for row in data["kvs"]))),
                 public=digest_file(root/"public/apisix.yaml"))
@@ -316,8 +422,6 @@ def backup(cfg, folder):
     require(shutil.disk_usage(folder.parent).free > size + (cfg["minFreeMiB"] << 20), "CAPTURE_FREE_SPACE")
     pin = stopped_copy(cfg, folder, info)
     cold.verify_archives(folder, pin)
-    # Reject a witness that changed while draining requests.
-    verify_site(root, info, restoring=False)
     return pin
 
 
@@ -325,7 +429,10 @@ def stopped_copy(cfg, folder, info):
     from tools.platform_restart.identity import maintenance_lock
     try:
         with maintenance_lock(site=True) as locks:
-            return capture_locked(cfg, folder, info, locks)
+            pin = capture_locked(cfg, folder, info, locks)
+            # Il rilascio successivo può partire solo dopo la seconda misura.
+            verify_site(generation(info["generation"]), info, restoring=False)
+            return pin
     except MirrorBusy:
         raise
     except BlockingIOError:
@@ -349,6 +456,17 @@ def capture_locked(cfg, folder, info, locks):
     enabled = info["enabled"]
     require(not recovery.stopping("/var/lib/ouf-platform/receipts"), "STOP_REQUESTED")
     check_mirror(info)
+    excluded = []
+    if "catalogue" in info:
+        measured = info["catalogue"]
+        if release_generation() != measured["generation"]:
+            raise BlockingIOError("GENERATION_CHANGED")
+        policy = identity.read(identity.EXECUTOR/"profile.json")
+        if identity.digest(policy) != measured["policySha256"]:
+            raise BlockingIOError("POLICY_CHANGED")
+        info["receiptKeys"], excluded = receipt_material(policy)
+        require(identity.digest(info["receiptKeys"]) == measured["receiptKeysSha256"], "SIGNATURE_INVENTORY")
+        module_mounts(policy,info["paths"])
     # Anche un rilascio interrotto può avere un giornale aperto senza un processo.
     command("/usr/local/sbin/ouf-spegni","--prova",timeout=600,locks=locks)
     ripresa.transition(RESUME, "COPY", enabled=enabled, generation=info.get("generation"))
@@ -371,7 +489,7 @@ def capture_locked(cfg, folder, info, locks):
         command("systemctl","stop",*companions(enabled),"docker.service","containerd.service")
         os.sync()
         stopped = time.monotonic()
-        pin = cold.seal(folder, cfg, info, lambda sink: cold.pack(info["paths"], sink),
+        pin = cold.seal(folder, cfg, info, lambda sink: cold.pack(info["paths"], sink, exclude=excluded),
                         defer_verification=True)
         sealed = time.monotonic()
         return pin
@@ -384,7 +502,7 @@ def capture_locked(cfg, folder, info, locks):
 
 
 def verify_site(root, data, *, restoring=True):
-    require(catalogue(root, verify=restoring) == data["catalogue"], "CATALOGUE_DRIFT")
+    require(catalogue(root, verify=restoring, locked=not restoring) == data["catalogue"], "CATALOGUE_DRIFT")
     campione.compare(data["witnesses"], campione.measure(root, data["sample"]))
 
 
@@ -444,6 +562,12 @@ def inventory(data):
     require(data["backup"]["generation"] == gen and data["backup"]["sample"] in (None, data["sample"]),
             "BACKUP_GENERATION")
     databases = data["catalogue"]["databases"]
+    catalogue = data["catalogue"]
+    require(isinstance(catalogue.get("generation"),dict)
+            and identity.HEX.fullmatch(catalogue.get("policySha256",""))
+            and isinstance(data.get("receiptKeys"),dict)
+            and identity.digest(data["receiptKeys"]) == catalogue.get("receiptKeysSha256"),
+            "SIGNATURE_INVENTORY")
     kind = data["machine"]["iamKind"]
     local = kind == "keycloak-ouf"
     require(kind in ("keycloak-ouf","existing-iam") and len(set(databases)) == 5 + int(local)
@@ -561,6 +685,13 @@ def restore(data, tar, pin, schedule, *, arm=None):
     for p in paths[1:]:
         move(p)
     require(transfer(machine, data["transfer"]["origin"]) == data["transfer"], "MACHINE_PLAN")
+    def rebind():
+        policy = identity.read(identity.EXECUTOR/"profile.json")
+        require(identity.digest(policy) == data["catalogue"]["policySha256"], "MODULE_PROFILE_DRIFT")
+        restore_keys(policy,data["receiptKeys"])
+        require(release_generation() == data["catalogue"]["generation"], "GENERATION_CHANGED")
+        journal.state["mounts"] = module_mounts(policy,paths,destination=journal.state["binding"])
+    journal.step("mounts",rebind)
     # Prima di avviare il motore chiudiamo anche i port forwarding. Al reboot
     # Docker reinstalla il filtro prima di partire. Nessuna unità del sito è
     # abilitata finché il confronto non ha una ricevuta persistente.

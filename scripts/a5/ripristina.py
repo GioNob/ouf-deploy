@@ -20,6 +20,7 @@ from capture import cold, transfer
 from capture.contract import Held, MIB, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from tools.platform_restart.profile import Held as SiteHeld
+from tools.module_release.contract import Held as ModuleHeld
 from scripts.a5 import sito_freddo as host, ripresa
 from scripts.a5.campione import CHECKS, compare
 
@@ -28,6 +29,8 @@ CONFIG, ACK = ROOT/"profilo.json", ROOT/"prelevata.json"
 NAME = host.BACKUP
 RUN = r"[0-9]{20}"
 SCRIPT = Path(__file__).resolve()
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+NIGHT = 6*3600  # TimeoutStartSec del servizio di copia
 ALARM = "OUF A5, salvataggio fallito o nessuna copia recente verificata fuori macchina"
 RECIPIENT = r"age1[a-z0-9]{58}|ssh-(rsa|ed25519) [A-Za-z0-9+/=]+(?: [^\r\n]+)?"
 
@@ -78,7 +81,7 @@ def units(script=None):
     files = {}
     for suffix, calendar, action in [("", "*-*-* 02:30:00", "salva"), ("-controllo", "hourly", "controlla")]:
         label = NAME+suffix
-        post = "" if suffix else ("RestartMode=direct\nRestartForceExitStatus=76\nRestartSec=15min\n"
+        post = "" if suffix else ("RestartMode=direct\nRestartForceExitStatus=75 76\nRestartSec=15min\n"
                                   f"ExecStopPost=/usr/bin/systemctl --no-block start {ripresa.UNIT}\n")
         alarm = "" if suffix else f"OnFailure={NAME}-avviso.service\n"
         files[label+".service"] = (
@@ -203,26 +206,88 @@ def discard_partial():
     return partial
 
 
+def boot_id():
+    return BOOT_ID.read_bytes().strip().decode("ascii") if os.name == "posix" else None
+
+
+def reconcile():
+    """Solo sotto /srv esclusivo. Un RUNNING rimasto non ha più un proprietario."""
+    path = ROOT/"tentativo.json"
+    row = read_json(path) if path.exists() else {}
+    state = row.get("state")
+    if state == "PUBLISHING":
+        name, pin = row["folder"], row["pin"]
+        require(re.fullmatch(RUN,name) and re.fullmatch("[0-9a-f]{64}",pin), "PUBLICATION_BINDING")
+        if os.path.lexists(ROOT/name):
+            try:
+                private_dir(ROOT/name)
+                require(digest_file(ROOT/name/"manifest.json") == pin, "PUBLICATION_BINDING")
+                cold.verify_archives(ROOT/name,pin)
+            except (Held, FileNotFoundError, ValueError, KeyError, TypeError):
+                save(path,dict(row,state="FAILED",failure="PUBLICATION_BINDING"))
+                raise
+            save(ROOT/"pubblicata.json",dict(folder=name,when=row["when"]))
+            row = dict(row,state="OK",failure=None)
+            save(path,row)
+            return row
+    if state in ("RUNNING","PUBLISHING"):
+        row = dict(row,state="INTERRUPTED",failure="COPY_INTERRUPTED")
+        save(path,row)
+    return row
+
+
+def resume_copy():
+    private_dir(ROOT)
+    row = reconcile()
+    discard_partial()
+    # Il riavvio di systemd perde un RestartSec in attesa. Nello stesso boot
+    # lasciamo il rilancio al servizio per non scavalcare il suo ritardo.
+    retry = row.get("state") == "INTERRUPTED" or (
+        row.get("state") == "DEFERRED" and row.get("boot") != boot_id())
+    if retry and 0 <= time.time()-row["since"] < NIGHT:
+        host.command("systemctl","--no-block","start",NAME+".service")
+
+
+def waiting(exc):
+    return (isinstance(exc,(TimeoutError,BlockingIOError,ConnectionError,http.client.IncompleteRead,
+                            subprocess.TimeoutExpired,host.identity.OpenTransaction))
+            or isinstance(exc,socket.gaierror) and exc.errno == socket.EAI_AGAIN
+            or isinstance(exc,subprocess.CalledProcessError) and exc.returncode == 75)
+
+
+def reason_code(exc):
+    if isinstance(exc,host.identity.OpenTransaction):
+        return "A2_LOCK_BUSY" if exc.residue == "executor-lock" else exc.code
+    if isinstance(exc,(Held,SiteHeld,ModuleHeld,BlockingIOError)) and re.fullmatch("[A-Z0-9_]{1,96}",str(exc)):
+        return str(exc)
+    return type(exc).__name__
+
+
 def save_site():
     path = ROOT/"tentativo.json"
-    previous = read_json(path) if path.exists() else {}
+    previous = reconcile()
     start = time.time()
     # La morte del processo lascia una prova negativa finché una copia
     # verificata non viene pubblicata. Mai modificare la conferma del PC.
-    pending = dict(state="RUNNING", since=start, failure=previous.get("failure"))
+    since = previous["since"] if previous.get("state") == "DEFERRED" or (
+        previous.get("state") == "INTERRUPTED" and start-previous["since"] < NIGHT) else start
+    pending = dict(state="RUNNING", since=since, boot=boot_id(), pid=os.getpid(), failure=previous.get("failure"))
     save(path, pending)
     try:
         result = capture()
-    except host.MirrorBusy:
-        since = previous["since"] if previous.get("state") == "DEFERRED" else start
-        save(path, dict(pending, state="DEFERRED", since=since))
-        print("Copia rinviata durante il cambio OntoPiA", file=sys.stderr)
-        raise
     except Exception as exc:
-        reason = str(exc) if isinstance(exc,(Held,SiteHeld)) and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__
-        save(path, dict(state="FAILED", since=start, failure=reason))
+        if read_json(path)["state"] == "PUBLISHING":
+            reconcile()
+            raise
+        if waiting(exc):
+            reason = "ONTOPIA" if isinstance(exc,host.MirrorBusy) else (
+                "MAINTENANCE" if isinstance(exc, (BlockingIOError,host.identity.OpenTransaction)) else "SERVICE")
+            save(path, dict(pending, state="DEFERRED", reason=reason, cause=reason_code(exc)))
+            print("Copia rinviata", reason, reason_code(exc), file=sys.stderr)
+            raise
+        save(path, dict(state="FAILED", since=start, failure=reason_code(exc)))
         raise
-    save(path, dict(state="OK", since=start))
+    save(path, dict(read_json(path), state="OK", failure=None))
     return result
 
 
@@ -232,17 +297,24 @@ def capture():
     previous = list_runs()
     size = sum(p.stat().st_size for p in (ROOT/previous[-1]).glob("*.age")) if previous else 0
     require(shutil.disk_usage(ROOT).free > cfg["minFreeMiB"]*MIB + size, "CAPTURE_FREE_SPACE")
-    host.backup(cfg,partial)
-    publish(partial,cfg)
+    pin = host.backup(cfg,partial)
+    publish(partial,cfg,pin=pin)
     return status()
 
 
-def publish(partial, cfg):
+def publish(partial, cfg, *, pin=None):
     name = f"{(partial/'manifest.json').stat().st_mtime_ns//1000:020d}"
     require(not os.path.lexists(ROOT/name), "RUN_COLLISION")
+    when = time.time()
+    path = ROOT/"tentativo.json"
+    if path.exists():
+        attempt = read_json(path)
+        digest = digest_file(partial/"manifest.json")
+        require(attempt["state"] == "RUNNING" and pin in (None,digest), "PUBLICATION_BINDING")
+        save(path,dict(attempt,state="PUBLISHING",folder=name,pin=digest,when=when))
     partial.rename(ROOT/name)
     sync_dir(ROOT)
-    save(ROOT/"pubblicata.json", dict(folder=name, when=time.time()))
+    save(ROOT/"pubblicata.json", dict(folder=name, when=when))
     if not ACK.exists():
         return
     record = read_json(ACK)
@@ -509,20 +581,18 @@ def run(argv):
             return "OK"
         if a.action == "riaccendi":
             host.resume()
-            private_dir(ROOT)
-            discard_partial()
-            return
+            return resume_copy()
         if a.action == "programma":
             return schedule(config(a.profilo))
         private_dir(ROOT)
         if a.action == "scarta":
             require(not host.RESUME.exists(), "RESUME_SITE_FIRST")
-            discard_partial()
-            return
+            return resume_copy()
         if a.action == "salva":
             if host.RESUME.exists():
                 host.resume()
-                return "Ripresa completata, copia rinviata"
+                if reconcile().get("state") != "INTERRUPTED":
+                    return "Ripresa completata, copia rinviata"
             return save_site()
         if a.action == "ultima":
             return status()
@@ -536,17 +606,12 @@ def main(argv):
         return 0
     except host.MirrorBusy:
         return 76
-    except (TimeoutError, BlockingIOError, ConnectionError, http.client.IncompleteRead, subprocess.TimeoutExpired):
-        print("ATTESA", file=sys.stderr)
-        return 75
     except Exception as exc:
-        if (isinstance(exc,socket.gaierror) and exc.errno == socket.EAI_AGAIN or
-                isinstance(exc,subprocess.CalledProcessError) and exc.returncode == 75):
-            print("ATTESA",file=sys.stderr)
+        if waiting(exc):
+            print("ATTESA",reason_code(exc),file=sys.stderr)
             return 75
         # Never pass through paths, process arguments, SQL, identities or service payloads.
-        reason = str(exc) if isinstance(exc,(Held,SiteHeld)) and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__
-        print("STOP", reason,file=sys.stderr)
+        print("STOP", reason_code(exc),file=sys.stderr)
         return 2
 
 
