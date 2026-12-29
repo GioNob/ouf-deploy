@@ -11,7 +11,7 @@ import tempfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.a5 import consegna as kit, machine as m
+from scripts.a5 import consegna as kit, machine as m, ripresa
 from scripts.a5.machine import require, seed
 from tools.module_release import contract
 from tools.site_profile import foundation, ontopia
@@ -150,6 +150,8 @@ def install(folder, *, plan_only=False):
     seed.trusted(media.parent)
     marker = media/"macchina.pronta"
     pin = ontopia.file_hash(folder/kit.SUMS).encode()
+    ripresa.arm("INSTALL", folder, pin.decode(), data["commit"],
+                launcher=ripresa.digest(folder/"installa.sh"))
     if not os.path.lexists(media):
         m.publish_directory(media, lambda target: foundation.put(target/"consegna", pin))
     seed.trusted(media)
@@ -188,6 +190,8 @@ def install(folder, *, plan_only=False):
     result = subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
     if result == 0 and cfg["runner"].get("mode") != "locale":
         install_backup(c, cfg)
+    if result == 0:
+        ripresa.transition(ripresa.MARKER, "IDLE")
     return result
 
 

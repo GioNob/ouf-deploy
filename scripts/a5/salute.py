@@ -91,15 +91,25 @@ def readers(root, batch, folder):
     checked_file(path, mode=0o600)
 
 
+def governed(cfg):
+    return {k:v for k,v in cfg.items() if k != "smtp"}
+
+
+def receipt(cfg):
+    return contract.digest(governed(cfg))
+
+
 def configure(root, code, backup):
     cfg = dict(cli.template(root), backup=backup)
     candidates = [p for p in ("/var/lib/docker", "/var/lib/containerd", backup.get("directory")) if p]
     # Keep monitoring a volume even when it is missing during a later install.
     if os.path.lexists(cli.CONFIG):
         checked_file(cli.CONFIG, mode=0o600)
-        volumes = site.load(cli.CONFIG)["volumes"]
+        installed = site.load(cli.CONFIG)
+        volumes = installed["volumes"]
         require(volumes == [p for p in candidates if p in volumes], "Volumi salute diversi")
         cfg["volumes"] = volumes
+        require(governed(installed) == cfg, "Configurazione salute diversa")
     else:
         cfg["volumes"] = [p for p in candidates if Path(p).is_dir()]
     batch = site.pinned(root/"servizi/live/d213.json", cfg["batchSha256"])
@@ -108,7 +118,9 @@ def configure(root, code, backup):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     profile.private_dir(folder)
     readers(root, batch, folder)
-    base.put(cli.CONFIG, profile.canonical(cfg))
+    if not os.path.lexists(cli.CONFIG):
+        base.put(cli.CONFIG, profile.canonical(cfg))
+    require(governed(site.load(cli.CONFIG)) == cfg, "Configurazione salute diversa")
     checked_file(cli.CONFIG, mode=0o600)
     command = services.recovery.COMMANDS/"ouf-salute"
     script = code/"scripts/ouf-salute"
@@ -140,4 +152,4 @@ def install(host):
                             for name in files})
     services.enabled("ouf-salute.timer")
     services.run("systemctl", "start", "ouf-salute.service", wait=True)
-    return contract.digest(site.load(cli.CONFIG))
+    return receipt(site.load(cli.CONFIG))

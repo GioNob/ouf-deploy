@@ -289,7 +289,7 @@ class Weekly(unittest.TestCase):
             pin = self.state()["candidate"]["inventory"]["manifestSha256"]
             row["release"][0] = row["live"]["mirror_hash"] = pin
             return row
-        with patch.object(refresh, "confirm", self.real_confirm), patch.object(refresh.time, "sleep"), \
+        with patch("scripts.a5.lettura.service"), patch.object(refresh, "confirm", self.real_confirm), patch.object(refresh.time, "sleep"), \
                 patch.object(refresh.ontopia_check, "query", side_effect=read):
             self.assertEqual(self.tick(), 0)
         active = self.state()["active"]
@@ -319,12 +319,15 @@ class Weekly(unittest.TestCase):
         self.assertIn("ONTOPIA_ABNORMAL_LOSS", sql)
         self.assertIn("ONTOPIA_REMOVAL_UNPROVEN", sql)
         self.assertNotIn("ONTOPIA_REJECTED", sql)
-        with patch.object(refresh.ontopia_check, "publication", side_effect=refresh.ontopia_check.PendingRelease), \
+        with patch("scripts.a5.lettura.service") as reader, \
+                patch.object(refresh.ontopia_check, "publication", side_effect=refresh.ontopia_check.PendingRelease), \
                 patch.object(refresh.mirror, "local", side_effect=[[b"1", b"f"], [b"1", b"t"]]):
             with self.assertRaises(refresh.ontopia_check.PendingRelease):
                 self.real_confirm(self.root, batch, row)
             with self.assertRaises(refresh.ontopia_check.RejectedCopy):
                 self.real_confirm(self.root, batch, row)
+
+        self.assertEqual(reader.return_value.__exit__.call_count, 2)
 
     def test_refusal_survives_interrupted_return(self):
         with patch.object(refresh, "refused_copy", return_value=True), \

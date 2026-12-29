@@ -198,24 +198,27 @@ def refused_copy(batch, row):
     return result[-1] == b"t"
 
 
-def confirm(root, batch, row):
+def publication(root, batch, service, target, frame, epoch, *, returning=False, **check):
+    """Il runner non determina mai le credenziali del lettore Semantic."""
     from scripts.a5 import lettura
-    service = row["service"]
-    reader = (lettura.service(root, batch, "semantic", service, scratch=Path(tempfile.gettempdir()))
-              if row["local"] else contextlib.nullcontext())
     delivery = batch["ontopia"]
-    candidate = row["candidate"]
-    returning = row["reason"] == "RETURN"
-    target = row["active"] if returning else candidate["inventory"]
     policy = dict(delivery["policy"], **{k: target[k] for k in
                                         ("manifestSha256", "commit", "labelsSha256", "licenseSha256")})
     expected = dict(delivery, initialManifest=delivery["policy"]["manifestSha256"],
-                    policy=policy, baseEpoch=row["baseEpoch"], returning=returning,
-                    frame=row["active"]["frame"] if returning else candidate["frame"])
+                    policy=policy, baseEpoch=epoch, returning=returning, frame=frame)
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=batch["receipts"])
+    with lettura.service(root, batch, "semantic", service, scratch=Path(tempfile.gettempdir())):
+        return ontopia_check.publication(site, service, expected, **check)
+
+
+def confirm(root, batch, row):
+    candidate = row["candidate"]
+    returning = row["reason"] == "RETURN"
+    target = row["active"] if returning else candidate["inventory"]
+    frame = row["active"]["frame"] if returning else candidate["frame"]
     try:
-        with reader:
-            return ontopia_check.publication(site, service, expected, successor=row["active"])
+        return publication(root, batch, row["service"], target, frame, row["baseEpoch"],
+                           returning=returning, successor=row["active"])
     except ontopia_check.PendingRelease:
         if not returning and refused_copy(batch, row):
             raise ontopia_check.RejectedCopy from None

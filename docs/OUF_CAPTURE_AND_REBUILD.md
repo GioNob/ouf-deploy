@@ -26,6 +26,16 @@ sono accettate da `ripristina`.
 Nel modello di `parametri.json` indicare in `backupRecipient` la sola chiave
 pubblica age del custode. Per una chiave age nativa ricavarla sul PC con
 `age-keygen -y "$IDENTITA"`. Non portare la chiave privata sul sito.
+Prima di trasferire il kit o programmare il prelievo, con la stessa revisione
+sul PC del custode e l'identità fuori dalla cartella del kit, eseguire
+
+```powershell
+python -I -B scripts/a5/ripristina.py verifica-prelievo "$Kit" "$Identita"
+```
+
+Il comando controlla la distinta e confronta il destinatario con la parte
+pubblica derivata da `age-keygen -y` o `ssh-keygen -y`. Se il confronto fallisce,
+correggere il destinatario, ricomporre il kit e ripetere il controllo.
 Senza chiave pubblica le copie rimangono spente. Con la chiave, verificare
 a fine installazione che siano attivi i due timer e il servizio di ripresa
 su richiesta.
@@ -50,7 +60,10 @@ oggetto attivo, un originale e un CSV pubblicato. Registra le eventuali
 assenze. Controlla sempre accesso, permessi e inventario.
 
 La copia riserva la manutenzione prima del primo arresto. Se trova un
-rilascio in corso rinuncia e lo segnala nel giornale. Se la copia fallisce,
+rilascio in corso rinuncia e lo segnala nel giornale. Durante SWITCH o RETURN
+di OntoPiA rinvia il fermo e riprova dopo 15 minuti. La salute segnala il
+rinvio dopo sei ore dal primo tentativo. Un fallimento della copia apre
+subito un episodio distinto dall'età della copia e della conferma del PC. Se la copia fallisce,
 la riaccensione ha comunque la precedenza. Riprova dopo 30 secondi, poi
 dopo un minuto e così via, fino a 15 minuti fra i tentativi. Se il processo
 muore, `ouf-salvataggio-riaccendi.path` attiva la sola riaccensione.
@@ -59,7 +72,7 @@ temporanea scompare e interviene l’avvio ordinato. La richiesta di
 riaccensione resta su disco fino al successo o allo stop esplicito. Un orario saltato non
 provoca un nuovo fermo.
 
-Consultare `journalctl -u ouf-salvataggio.service -u ouf-salvataggio-riaccendi.service`.
+Consultare `journalctl -u ouf-salvataggio.service -u ouf-salvataggio-ripresa.service`.
 A sito riacceso si rileggono i cifrati e si confrontano gli stessi campioni.
 Solo dopo questi controlli la copia viene pubblicata in `/var/backups/ouf-a5`.
 
@@ -127,20 +140,25 @@ la configurazione macchina e la disponibilità degli UID e GID originali.
 L’estrazione rilegge il flusso cifrato. Non viene salvato un tar in chiaro.
 I dati già estratti sono privati e restano necessari per la ripresa.
 
-Restare presenti. Dopo un’interruzione, al riavvio la console e il messaggio
-di accesso ricordano di rimontare il supporto e ripetere il comando sopra.
-Usare gli stessi parametri. Con 75 riprovare, con 2 correggere prima la
-causa. Non cancellare `/var/lib/ouf-ripristino.json` né spostare i dati.
+La ripresa è automatica. Prima dell'estrazione il servizio
+`ouf-salvataggio-ripresa.service` viene collegato alla stessa operazione
+su questa macchina. Lasciare disponibili checkout, copia e identità agli
+stessi percorsi. Se manca il supporto protetto, rimontarlo. Il servizio
+riprova ogni minuto. Consultare `journalctl -u ouf-salvataggio-ripresa.service`
+per distinguere l'attesa da una difformità da correggere.
+Non cancellare `/var/lib/ouf-ripristino.json` né spostare i dati.
 Il programma riprende dalla prima fase incompleta e riconosce le cartelle
 già spostate. Se l’estrazione si interrompe, la ripete in un’area privata.
 
 Durante i controlli un filtro nftables chiude l’ingresso esterno anche
 per Caddy. Al riavvio il motore deve ricaricare il filtro prima di partire.
 Lasciare intatti il filtro e la configurazione temporanea del servizio.
-Dopo i controlli il programma abilita le unità, riapre il traffico e salva
+La verifica comprende la lettura del catalogo vivo attraverso lo stesso
+lettore temporaneo usato dal timer OntoPiA. Dopo i controlli il programma abilita le unità, riapre il traffico e salva
 nel giornale il legame fra piano originale e nuova macchina. Conservare
 il giornale anche per i successivi lanci della stessa consegna.
-Dopo il successo il comando rifiuta una seconda ricostruzione. Rimuovere il
+A giornale concluso, per la stessa macchina e lo stesso pin rimane possibile
+solo la pulizia degli avvisi. Rimuovere il
 supporto privato e verificare il login HUMAN e l’ingresso dall’esterno.
 Se il sito usa un runner registrato, registrarlo di nuovo con un nuovo
 token tramite il comando `runner` di `scripts/a5/services.py`. La home

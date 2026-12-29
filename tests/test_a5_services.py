@@ -138,6 +138,24 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.expect({"status":"HELD","reason":"INVALID"}, "READY")
 
+    def test_interrupted_before_launcher(self):
+        for last in ("moduli","lettori","apertura"):
+            host = s.Host.__new__(s.Host)
+            host.state = dict(done=dict.fromkeys(s.STEPS[:s.STEPS.index(last)+1],"pin"), pending=None)
+            host.created, host.live = Path("created"), Path("live")
+            host.compile = lambda path: {}
+            host.state["done"]["banche"] = s.contract.digest({})
+            with patch.object(endpoints,"Services") as peer, patch.object(s,"load",return_value={}), \
+                    patch.object(s.recovery,"resume_modules") as resume, \
+                    patch.object(host,"local_steps",side_effect=AssertionError):
+                peer.return_value.m8.return_value = "cid"
+                self.assertEqual(host.reconcile("moduli","cid"),"cid")
+                resume.assert_called_once_with({},s.A2/"state",roles=set(s.profile.GATED)-{"mcp"})
+                if last == "apertura":
+                    with patch.object(host,"local_steps"):
+                        host.reconcile("apertura","pin")
+                    resume.assert_called_with({},s.A2/"state",roles={"mcp"})
+
     def test_model_and_help_offline(self):
         def cli(arg):
             return subprocess.check_output([sys.executable, "-B", "-I", "-S", str(Path(s.__file__)), arg])

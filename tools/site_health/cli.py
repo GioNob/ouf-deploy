@@ -30,7 +30,7 @@ def execute(mode):
     if mode == "leggi":
         now = time.time()
         row = site.night(site.COPY_ROOT, now)
-        if row.maintenance:
+        if row.maintenance or row.level or row.since is not None:
             print(monitor.render("OUF", vars(row)))
             return row.level
         code, text = monitor.read(STATE, now)

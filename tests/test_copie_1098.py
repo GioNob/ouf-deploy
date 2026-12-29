@@ -121,8 +121,132 @@ class Guasti(unittest.TestCase):
     def test_notice_survives(self):
         host.notice(self.root/"notice",True)
         self.assertIn("ripristina", (self.root/"notice").read_text())
+        self.assertNotIn("rilancia", (self.root/"notice").read_text())
         host.notice(self.root/"notice",False)
         self.assertFalse((self.root/"notice").exists())
+
+    def test_revocation_does_not_hold_wake(self):
+        from tools.site_health import site
+        policy = self.root/"journal/policy/status.json"
+        policy.parent.mkdir(parents=True)
+        def command(*args, **kwargs):
+            if "ouf-permessi-csv.service" in args:
+                cli.save(policy, dict(state="REVIEW", reason="Permesso tecnico revocato o identità di servizio diversa"))
+                raise TimeoutError
+        cli.save(host.RESUME, [host.BOOT,"ouf-permessi-csv.service","ouf-guardian.timer"])
+        with patch.object(host, "command", side_effect=command) as run, \
+                patch.object(host.time,"sleep", side_effect=AssertionError("retry")):
+            host.restart_until_ready((1,2))
+        self.assertFalse(host.RESUME.exists())
+        self.assertEqual(cli.read_json(policy)["state"], "REVIEW")
+        self.assertIn("revocato", site.permissions(self.root).cause)
+        self.assertEqual(sum("ouf-guardian.timer" in call.args for call in run.call_args_list), 1)
+
+    def test_pc_identity_before_delivery(self):
+        from scripts.a5 import consegna
+        identity = self.root/"identity"
+        identity.touch()
+        kit = self.root/"kit"
+        kit.mkdir()
+        cli.save(kit/"servizi.json",dict(backupRecipient="age1"+"x"*58))
+        args = ["verifica-prelievo", str(kit), str(identity)]
+        with patch.object(consegna,"build"), patch.object(cli.subprocess,"check_output") as derive, \
+                patch.object(cli.transfer,"ssh",side_effect=AssertionError):
+            derive.return_value = b"age1"+b"y"*58+b"\n"
+            self.assertEqual(cli.main(args),2)
+            derive.return_value = b"age1"+b"x"*58+b"\n"
+            self.assertEqual(cli.main(args),0)
+            self.assertEqual(derive.call_args.args[0][:2], ["age-keygen","-y"])
+
+    def test_finished_cleanup_needs_no_media(self):
+        machine = self.pin
+        self.use(patch.multiple(host, ISSUE=self.root/"issue", NOTICE=self.root/"motd"))
+        for path in (host.ISSUE,host.NOTICE):
+            host.notice(path,True)
+        cli.save(host.JOURNAL,dict(binding=[self.pin,machine,[]],finished=True,pending=None))
+        with patch.object(host,"digest_file",return_value=machine), patch.object(cold,"opened") as opened:
+            with self.assertRaises(Held):
+                host.cleanup_finished("f"*64)
+            self.assertTrue(host.ISSUE.exists())
+            self.assertTrue(host.cleanup_finished(self.pin))
+            self.assertFalse(host.ISSUE.exists() or host.NOTICE.exists())
+            opened.assert_not_called()
+
+    def test_production_reader_required_before_verified(self):
+        from scripts.a5 import lettura
+        from tools.site_profile import ontopia_refresh as refresh
+        from tools.site_profile import ontopia_check
+        batch = dict(ontopia=dict(policy=dict(weekly={}, manifestSha256=self.pin),tenant="test"),receipts={})
+        service = dict(semanticService="semantic",runner=dict(archive="runner.tgz"))
+        active = dict(manifestSha256=self.pin,frameGeneration=0,baseEpoch=1,frame="frame",
+                      commit="a"*40,labelsSha256=self.pin,licenseSha256=self.pin)
+        self.use(patch.object(refresh.ontopia,"weekly"))
+        self.use(patch.object(refresh.Update,"read",return_value=dict(active=active,previous=None,reason="OK")))
+        reader = self.use(patch.object(lettura,"service"))
+        self.use(patch.object(ontopia_check,"publication",side_effect=TimeoutError))
+        with self.assertRaises(TimeoutError):
+            host.mirror(self.root,batch,service,verify=True)
+        reader.return_value.__exit__.assert_called_once()
+
+    def test_install_power_cut_reuses_pinned_kit(self):
+        from scripts.a5 import ripresa, services
+        kit = self.root/"kit"
+        kit.mkdir()
+        (kit/"SHA256SUMS").write_bytes(b"fixture")
+        (kit/"installa.sh").write_bytes(b"launcher")
+        machine = self.root/"id"
+        machine.write_bytes(b"machine")
+        self.use(patch.multiple(ripresa,MACHINE=machine,MARKER=host.RESUME))
+        self.use(patch.object(ripresa,"trusted"))
+        self.use(patch.object(services,"install_units"))
+        self.use(patch.object(services,"run",return_value="enabled"))
+        self.use(patch("tools.platform_restart.profile.sync_dir"))
+        pin = ripresa.digest(kit/"SHA256SUMS")
+        ripresa.arm("INSTALL",kit,pin,"a"*40,launcher=ripresa.digest(kit/"installa.sh"))
+        row = cli.read_json(host.RESUME)
+        launch = self.use(patch.object(ripresa.subprocess,"call",side_effect=[75,0]))
+        with self.assertRaises(cli.SiteHeld):
+            ripresa.arm("INSTALL",kit,pin,"b"*40,launcher=row["launcher"])
+        for key in ("pin","machine","launcher"):
+            with self.assertRaises(ValueError):
+                ripresa.dispatch(dict(row,**{key:"f"*64}))
+        launch.assert_not_called()
+        for result in (75,0):
+            self.assertEqual(ripresa.dispatch(row),result)
+        self.assertEqual(launch.call_args.kwargs["cwd"],kit)
+        ripresa.transition(host.RESUME,"IDLE")
+        self.assertFalse(host.RESUME.exists())
+
+    def test_real_ssh_recipients(self):
+        from scripts.a5 import consegna
+        if not cli.shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen assente")
+        kit = self.root/"kit"
+        kit.mkdir()
+        a, b = self.root/"a", self.root/"b"
+        for key in (a,b):
+            cli.subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(key)],
+                               timeout=15,check=True,capture_output=True)
+        cli.save(kit/"servizi.json",dict(backupRecipient=a.with_suffix(".pub").read_text().strip()))
+        with patch.object(consegna,"build"), patch.object(cli.transfer,"ssh",side_effect=AssertionError):
+            cli.verify_recipient(kit,a,"age-keygen")
+            with self.assertRaisesRegex(Held,"RECIPIENT_MISMATCH"):
+                cli.verify_recipient(kit,b,"age-keygen")
+
+    def test_safe_failure_from_start_receipt(self):
+        for raw, reason in [(b"FERMO GENERATION_CID_DRIFT dettagli privati","GENERATION_CID_DRIFT"),
+                (b'{"status":"HELD","reason":"READINESS_NOT_UP","container":"demo-udp","details":"private"}',
+                 "READINESS_NOT_UP demo-udp")]:
+            with patch.object(host.subprocess,"run",return_value=SimpleNamespace(returncode=1,stdout=raw)), \
+                    self.assertRaises(host.WakeFailure) as result:
+                host.command("/usr/local/sbin/ouf-accendi")
+            self.assertEqual(str(result.exception),reason)
+
+    def test_boot_dispatcher(self):
+        unit = cli.units(Path("/opt/test"))[host.UNITS/(cli.NAME+"-ripresa.service")]
+        self.assertIn(b"ripresa.py", unit)
+        self.assertNotIn(b" scarta", unit)
+        self.assertIn(b"TimeoutStartSec=infinity", unit)
 
     def test_closed_before_verification(self):
         calls = self.use(patch.object(host,"command"))
@@ -282,6 +406,25 @@ class Guasti(unittest.TestCase):
                  binding=refresh.contract.digest(batch["ontopia"]),active=active,previous=previous))
         with patch.object(refresh.ontopia,"weekly"):
             self.assertEqual(host.mirror(self.root,batch,service)["active"],active)
+            release = self.root/"ontopia-updates/release.json"
+            row = cli.read_json(release)
+            candidate = snapshot("ontopia-updates",b"candidate")
+            (self.root/"ontopia-updates"/candidate["manifestSha256"]/"resources.json").write_bytes(b"damaged")
+            (self.root/"servizi/live").mkdir(parents=True)
+            cli.save(self.root/"servizi/live/d213.json",batch)
+            cli.save(self.root/"servizi.json",service)
+            info = dict(self.info,generation="test",paths=[str(self.root)],catalogue=dict(mirror=dict(
+                active=active,previous=previous)))
+            with patch.object(host,"generation",return_value=self.root), patch.object(host,"command") as command:
+                for reason in ("SWITCH","RETURN"):
+                    cli.save(release,dict(row,reason=reason,candidate=dict(inventory=candidate)))
+                    with self.assertRaises(host.MirrorBusy):
+                        host.capture_locked({},self.root,info,(1,2))
+                    with patch("tools.platform_restart.identity.maintenance_lock",side_effect=BlockingIOError), \
+                            self.assertRaises(host.MirrorBusy):
+                        host.stopped_copy({},self.root,info)
+                command.assert_not_called()
+            cli.save(release,row)
             (self.root/"ontopia-updates"/active["manifestSha256"]/"resources.json").write_bytes(b"3")
             with self.assertRaisesRegex(ValueError,"resources"):
                 host.mirror(self.root,batch,service)

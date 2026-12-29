@@ -175,14 +175,22 @@ def samples(rows, today):
     raise ValueError("Manca un Comune storico o attuale con intervallo verificabile")
 
 
-def reconcile(row, tenant, delivery, *, successor=None):
+def continuity(active, proof):
+    same = active["publicationSetId"] == proof["publicationSetId"]
+    require(proof["generation"] == active["generation"] and (
+            same and proof["epoch"] == active["epoch"] and proof["catalogHash"] == active["catalogHash"]
+            or not same and proof["epoch"] > active["epoch"] and proof["catalogHash"] != active["catalogHash"]),
+            "Pubblicazione non in continuità con la copia confermata")
+
+
+def reconcile(row, tenant, delivery, *, successor=None, current=None):
     policy = delivery["policy"]
     pin = policy["manifestSha256"]
-    catalog, installed = base(tenant, delivery["initialManifest"] if successor else pin)
+    catalog, installed = base(tenant, delivery["initialManifest"] if successor or current else pin)
     require(not row["external"], "Tentativo discovery esterno")
     wait_for(row["frame"], "Frame")
     returning = delivery.get("returning", False)
-    frame = successor["frameGeneration"] + 1 + int(returning) if successor else 0
+    frame = successor["frameGeneration"] + 1 + int(returning) if successor else (current["frameGeneration"] if current else 0)
     require(row["frame"] == [delivery["frame"], frame, "ACTIVE", False], "Frame inatteso")
     live = row["live"]
     # Attempts are generation-specific in V58. BLOCKED is retried by
@@ -199,12 +207,17 @@ def reconcile(row, tenant, delivery, *, successor=None):
     release_id = row["release"][4]
     retained = returning and release_id == successor.get("releaseSetId", successor["publicationSetId"])
     published = successor.get("publishedFrame", successor["frameGeneration"]) if retained else frame
+    if current:
+        published = current.get("publishedFrame", frame)
+        require(release_id == current.get("releaseSetId", current["publicationSetId"]), "Rilascio cambiato")
     require(row["release"][:4] == [pin, policy["commit"], published, "D-180"] and row["release"][6] == "D-187/v1"
             and row["release"][5] == sorted(p for p in policy["namespaces"] if p.startswith(ONTO)),
             "Pubblicazione estranea")
     # When the candidate never reached admission the outbox records the
     # identical, previously ACKed catalog as BASELINE without emitting an event.
     unchanged = retained and live["state"] == "BASELINE"
+    if current and live["state"] == "BASELINE":
+        unchanged = current.get("eventState") == "BASELINE" and current["eventId"] == live["event_id"]
     require(unchanged or live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
     wait_for(live["publication_set_id"] == row["head"] and (unchanged or live["state"] == "ACKED"), "ACK Onboarding")
     require(live["destination_hash"] == delivery["destinationSha256"], "Destinazione ACK discordante")
@@ -261,7 +274,7 @@ def reconcile(row, tenant, delivery, *, successor=None):
                 generation=generation, epoch=live["epoch"], eventId=live["event_id"], run=run, indices=indices)
 
 
-def publication(site, service, delivery, *, observe=None, successor=None):
+def publication(site, service, delivery, *, observe=None, successor=None, current=None):
     policy = delivery["policy"]
     values = dict(comuni=CITIES)
     values.update({k: json.dumps(policy[k]) for k in ("terms", "schemes")})
@@ -270,7 +283,10 @@ def publication(site, service, delivery, *, observe=None, successor=None):
 
     def read():
         row = query(service, receipt, HEAD, observe=observe, tenant=site["tenant"], **values)
-        return reconcile(row, site["tenant"], delivery, successor=successor)
+        proof = reconcile(row, site["tenant"], delivery, successor=successor, current=current)
+        if current:
+            continuity(current, proof)
+        return proof
 
     first = read()
     wait_for(first == read(), "Catalogo in aggiornamento")

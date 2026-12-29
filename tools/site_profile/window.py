@@ -252,6 +252,18 @@ def window(batch, state, *, returning=False, routes=None):
                 openingAuthorized=False)
 
 
+def module_member(state, module, p, timing):
+    identity = dict(executorRoot=state.parent.as_posix(), source="module-install", module=module, journalRoot=p["journal"])
+    require(p["resilience"]["restart"], "Guardiano assente")
+    ready = p["readiness"]
+    return dict(containerName=p["container"],
+                gate=dict(identity=identity, entrypoint=supervised_gate.ENTRY),
+                readiness=dict(type="actuator", address="127.0.0.1",
+                               timeoutSeconds=timing["timeoutSeconds"], budgetSeconds=timing["budgetSeconds"],
+                               **{k: ready[k] for k in ("port", "path", "acceptStatus", "jsonStatus", "tls")
+                                  if k in ready}))
+
+
 def boot_profile(batch, state, template):
     """Fill the existing platform profile from the closed A2 runs, never from aliases."""
     cfg = copy.deepcopy(template)
@@ -272,17 +284,9 @@ def boot_profile(batch, state, template):
         row = install_receipt(batch, state, module)
         require(row, "Ricevuta modulo mancante")
         active[name] = row["cid"]
-        identity = dict(executorRoot=state.parent.as_posix(), source="module-install", module=module, journalRoot=p["journal"])
-        require(p["resilience"]["restart"], "Guardiano assente")
-        entry = supervised_gate.ENTRY
         if "modules" in origin:
             require(origin["modules"][module]["container"] in g["retained"], "Predecessore non recintato")
-        member["gate"] = dict(identity=identity, entrypoint=entry)
-        ready = p["readiness"]
-        timing = {k: member["readiness"][k] for k in ("timeoutSeconds", "budgetSeconds")}
-        member["readiness"] = dict(type="actuator", address="127.0.0.1", **timing,
-                                   **{k: ready[k] for k in ("port", "path", "acceptStatus", "jsonStatus", "tls")
-                                      if k in ready})
+        member.update(module_member(state, module, p, member["readiness"]))
     raw = restart.canonical(cfg)
     return restart.load_profile(raw, restart.sha(raw))
 
