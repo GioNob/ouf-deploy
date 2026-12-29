@@ -1,0 +1,277 @@
+"""Solo doppi. Non avvia processi, non apre socket e non richiede privilegi."""
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prova_macchina as bench
+import macchina_guest as guest
+import macchina_motori as motors
+
+
+class Fake:
+    def __init__(self):
+        self.events = []
+        self.current = 1
+        self.alive = False
+        self.ack = True
+        self.status = 0
+        self.digest = "a"*64
+        self.freeze = False
+
+    def engine(self, work, state):
+        self.s = state
+        return self
+
+    def image(self):
+        self.events.append("image")
+
+    def create(self, args):
+        self.events.append("create")
+        self.alive = True
+
+    def boot(self, previous=None):
+        if not self.alive or previous == str(self.current):
+            raise TimeoutError()
+        return str(self.current)
+
+    def cut(self):
+        self.events.append("cut")
+        self.alive = False
+
+    def start(self):
+        self.events.append("start")
+        self.alive = True
+        self.current += 1
+
+    def ssh(self, action, phase="-", cut=None, timeout=None):
+        self.events.append((action, phase))
+        if self.s["boot"] != str(self.current):
+            return 2, ""
+        if action == "reboot":
+            if not self.freeze:
+                self.current += 1
+            return 255, ""
+        if action == "verifica":
+            return self.status, self.digest+" 8.5"
+        if cut and self.ack and self.status == 0:
+            cut()
+        return self.status, ""
+
+    def destroy(self):
+        self.events.append("destroy")
+        self.alive = False
+
+
+class Scenario(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.vm = Fake()
+        self.engines = dict(qemu=self.vm.engine, hyperv=self.vm.engine)
+
+    def cli(self, *args, rc=0):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            actual = bench.main(["--lavoro", str(self.work), *args], self.engines)
+        self.assertEqual(actual, rc, (args, out.getvalue()))
+        return json.loads(out.getvalue())
+
+    def ready(self):
+        self.cli("immagine")
+        self.cli("crea", "--minima")
+
+    def before_cut(self):
+        self.cli("installa")
+        self.cli("verifica")
+        for _ in range(2):
+            self.cli("riavvia")
+            self.cli("verifica")
+
+    def test_complete_reopen_each_command(self):
+        self.ready()
+        r = self.cli("installa", "--stacca-durante", "deposito")
+        self.assertEqual(r["faseInterrotta"], "deposito")
+        self.assertEqual(r["stato"], "installazione")
+        self.before_cut()
+        self.cli("stacca")
+        self.assertFalse(self.cli("diagnosi")["staccoVerificato"])
+        r = self.cli("verifica")
+        self.assertTrue(r["staccoVerificato"])
+        self.assertEqual(r["riavvii"], 2)
+        self.assertEqual(r["secondiDalBoot"], dict(installazione=8.5, riavvio1=8.5, riavvio2=8.5, stacco=8.5))
+        self.assertEqual(self.vm.events.count("cut"), 2)
+        self.assertEqual(self.vm.events.count("start"), 2)
+        self.assertEqual(self.vm.events.count(("reboot", "-")), 2)
+        self.assertEqual(self.vm.events.count(("installa", "-")), 1)
+        self.cli("stacca", rc=2)
+        self.cli("distruggi")
+        self.cli("distruggi")
+        self.assertEqual(self.vm.events.count("destroy"), 1)
+
+    def test_no_repair_or_skipping(self):
+        self.cli("crea", "--minima", rc=2)
+        self.ready()
+        self.cli("stacca", rc=2)
+        self.cli("installa")
+        self.cli("riavvia", rc=2)
+        self.cli("verifica")
+        self.cli("installa", rc=2)
+        self.cli("riavvia")
+        self.cli("riavvia", rc=2)
+        self.vm.digest = "b"*64
+        self.cli("verifica", rc=2)
+        self.cli("riavvia", rc=2)
+        self.assertEqual(self.vm.events.count(("installa", "-")), 1)
+        self.assertEqual(self.vm.events.count(("reboot", "-")), 1)
+
+    def test_no_cut_without_progress(self):
+        self.ready()
+        self.vm.ack = False
+        self.cli("installa", "--stacca-durante", "deposito", rc=2)
+        self.cli("installa", rc=2)
+        self.cli("verifica", rc=2)
+        self.assertNotIn("cut", self.vm.events)
+
+    def test_no_cut_without_writes(self):
+        self.ready()
+        self.before_cut()
+        self.vm.ack = False
+        self.cli("stacca", rc=2)
+        self.assertNotIn("cut", self.vm.events)
+        self.cli("verifica")
+        self.assertFalse(self.cli("diagnosi")["staccoVerificato"])
+
+    def test_wait_and_error(self):
+        self.ready()
+        self.vm.status = 75
+        self.cli("installa", "--stacca-durante", "deposito", rc=75)
+        self.assertEqual(self.cli("diagnosi")["esito"], "attesa")
+        self.vm.status = 2
+        self.cli("installa", rc=2)
+        self.vm.status = 0
+        self.cli("installa")
+        self.cli("installa")
+        self.assertEqual(self.vm.events.count("cut"), 1)
+
+    def test_timeout_and_resume_without_second_reboot(self):
+        self.ready()
+        self.cli("installa")
+        self.cli("verifica")
+        self.vm.freeze = True
+        self.cli("riavvia", rc=2)
+        self.assertEqual(self.cli("diagnosi")["riavvii"], 0)
+        self.vm.current += 1
+        self.cli("riavvia")
+        self.assertEqual(self.vm.events.count(("reboot", "-")), 1)
+        self.cli("verifica")
+
+    def test_create_resume_without_replacing_disk(self):
+        self.cli("immagine")
+        with patch.object(self.vm, "boot", side_effect=TimeoutError()):
+            self.cli("crea", "--minima", rc=2)
+        self.cli("crea", "--minima")
+        self.assertEqual(self.vm.events.count("create"), 1)
+
+    def test_resume_after_power_loss(self):
+        self.ready()
+        self.before_cut()
+        with patch.object(self.vm, "start", side_effect=TimeoutError()):
+            self.cli("stacca", rc=2)
+        self.assertEqual(self.cli("diagnosi")["stato"], "spenta")
+        self.cli("stacca")
+        self.assertEqual(self.vm.events.count("cut"), 1)
+        self.vm.status = 23
+        with patch.object(bench.time, "monotonic", side_effect=[0, 1000]):
+            self.cli("verifica", rc=2)
+        self.assertEqual(self.cli("diagnosi")["esito"], "postgres")
+        self.assertFalse(self.cli("diagnosi")["staccoVerificato"])
+
+    def test_complete_delivery_and_hyperv_use_same_controls(self):
+        self.cli("immagine", "--motore", "hyperv")
+        folder = self.work/"synthetic"
+        folder.mkdir()
+        (folder/"macchina.json").write_text(json.dumps(dict(dnsName="vm.test", paths=dict(root="/opt/test"))))
+        self.cli("crea", "--consegna", str(folder), "--switch", "Lab")
+        self.cli("installa", "--stacca-durante", "pacchetti")
+        self.before_cut()
+        self.cli("stacca")
+        self.assertEqual(self.cli("verifica")["prova"], "completa")
+
+    def test_diagnostics_positive_list(self):
+        self.ready()
+        with patch.object(self.vm, "ssh", side_effect=RuntimeError("DONOTPRINT")):
+            self.cli("installa", rc=2)
+        state = self.work/"stato.json"
+        state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(root="DONOTPRINT", seconds={"x": "DONOTPRINT"})))
+        self.assertNotIn("DONOTPRINT", json.dumps(self.cli("diagnosi")))
+
+    def test_iso_source_and_image_pin(self):
+        folder = motors.source(self.work, None)
+        raw = (folder/"installa.sh").read_bytes()
+        self.assertEqual((folder/"SHA256SUMS").read_text(), hashlib.sha256(raw).hexdigest()+"  installa.sh\n")
+        self.assertNotIn(b"\r", raw)
+        self.assertIn("debian-13-generic-amd64-", motors.pin()[0])
+        with self.assertRaises(ValueError):
+            motors.verify_image(folder/"installa.sh")
+
+    def test_qemu_offline_persistent_media(self):
+        vm = motors.Qemu(self.work, dict(id="1"*32, port=2222, ram=3072))
+        with patch.object(motors, "run") as run:
+            vm.start(True)
+            vm.start()
+            prep, offline = (call.args for call in run.call_args_list)
+        self.assertIn("kvm", offline)
+        self.assertEqual(prep[:-1], offline[:-1])
+        self.assertIn("restrict=on", offline[-1])
+        self.assertIn("127.0.0.1:2222-:22", offline[-1])
+        self.assertIn("file=consegna.iso,if=virtio,format=raw,readonly=on", offline)
+        self.assertIn("StrictHostKeyChecking=yes", vm.client())
+
+
+class Probes(unittest.TestCase):
+    def test_open_transaction_precedes_signal_and_writes_continue(self):
+        output = io.StringIO()
+        with patch.object(guest.sp, "Popen") as start, redirect_stdout(output):
+            pg = start.return_value.__enter__.return_value
+            pg.stdin = io.StringIO()
+            pg.stdout.readline.side_effect = ["1\n", "2\n", "3\n", "4\n", ""]
+            with self.assertRaises(ValueError):
+                guest.writes(True, "a"*32)
+        committed, ongoing = pg.stdin.getvalue().split("COMMIT;\nBEGIN;")
+        self.assertIn("VALUES (0)", committed)
+        self.assertIn("VALUES (4) RETURNING", ongoing)
+        self.assertNotIn("COMMIT", ongoing)
+        self.assertEqual(output.getvalue(), "TAGLIO\n")
+
+    def test_guest_requires_exact_committed_row(self):
+        with patch.object(guest, "inventory", return_value="a"*64), patch.object(guest, "web"):
+            for value in ("", "1", "0\n1", "0\n2"):
+                with patch.object(guest, "run", side_effect=["running", "", value]):
+                    self.assertEqual(guest.check(True, True, None, "a"*32), 23)
+
+    def test_order_and_failed_units(self):
+        with patch.object(guest, "run", side_effect=["running", "failed.service"]):
+            self.assertEqual(guest.check(True, True, None, "-"), 20)
+        states = ["active", "enabled", "success", "123", "aa true no 2026-01-02", "bb true no 2026-01-01"]
+        with patch.object(guest, "run", side_effect=states), self.assertRaises(ValueError):
+            guest.inventory(True, True)
+
+    def test_ssh_does_not_infer_crash_from_eof(self):
+        vm = motors.Qemu(Path("."), dict(id="1"*32, port=2222, mode="minima", root="-", reboots=0))
+        cut = Mock()
+        with patch.object(motors.sp, "Popen") as start:
+            p = start.return_value.__enter__.return_value
+            p.stdout.readline.return_value = b""
+            p.wait.return_value = 255
+            self.assertEqual(vm.ssh("scrivi", cut=cut)[0], 255)
+        cut.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
