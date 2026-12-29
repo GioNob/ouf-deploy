@@ -60,7 +60,15 @@ def pull(profile, mode, digest=None):
     cfg = read_json(profile)
     s = cfg["survey"]
     dest = s["destination"]
+    require(dest["mode"] == "pull", "PULL_PROFILE")
+    if mode == "fetch":
+        status = json.loads(remote(dest, "published"))
+        require(status["status"] == "COMPLETE", "REMOTE_STATE")
+        digest = status["planSha256"]
+        s["run"], cfg["outputDir"] = status["run"], status["outputDir"]
     require(dest["mode"] == "pull" and re.fullmatch("[0-9a-f]{32}", s["run"]), "PULL_PROFILE")
+    if mode != "plan":
+        require(dest["identity"] and dest["age"], "IDENTITY_REQUIRED")
     root = Path(dest["folder"])
     folder = root / s["run"]
     source = safe(cfg["outputDir"])
@@ -88,9 +96,13 @@ def pull(profile, mode, digest=None):
         doc = read_json(target)
         require(doc["run"] == s["run"] and doc["planSha256"] == digest, "OTHER_RUN")
         verify(folder, registry(), dest["identity"], dest["age"])
-        remote(dest, "retire", digest, digest_file(target))
+        if mode == "fetch":
+            require(digest_file(target) == status["manifestSha256"], "SCP_MANIFEST")
+        else:
+            remote(dest, "retire", digest, digest_file(target))
         return dict(status="VERIFIED", planSha256=digest)
-    status = json.loads(remote(dest, "status", digest))
+    if mode != "fetch":
+        status = json.loads(remote(dest, "status", digest))
     floor = cfg["minFreeMiB"] * MIB
     if status["status"] != "COMPLETE":
         require(shutil.disk_usage(folder).free >= floor + status["estimatedBytes"], "DESTINATION_SPACE")
@@ -125,7 +137,8 @@ def pull(profile, mode, digest=None):
         get(key+".age", row["cipherSha256"])
     manifest.replace(target)
     checked = verify(folder, registry(), dest["identity"], dest["age"])
-    remote(dest, "retire", digest, digest_file(target))
+    if mode != "fetch":
+        remote(dest, "retire", digest, digest_file(target))
     return dict(status="VERIFIED", planSha256=digest, archives=checked)
 
 

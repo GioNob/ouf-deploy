@@ -21,6 +21,10 @@ def check_manifest(document, entries):
     if v2:
         require(document["scope"] in ("essenziale", "completo") and
                 re.fullmatch("[0-9a-f]{32}", document["run"]), "MANIFEST_SCOPE")
+        if "etcdMode" in document:
+            require(document["scope"] == "completo" and document["etcdMode"] == "logical-d072"
+                    and "etcd" not in document["archives"], "MANIFEST_SCOPE")
+            del base["etcd"]
         if document["scope"] == "essenziale":
             del base["etcd"]
             require(document["archives"].keys() == base.keys(), "MANIFEST_SCOPE")

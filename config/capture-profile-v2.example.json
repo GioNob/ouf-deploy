@@ -142,11 +142,7 @@
       "/PGDATA",
       "/ETCD_DATA"
     ],
-    "keycloak": {
-      "url": "https://HOST_IAM",
-      "ca": "/TRUST/IAM",
-      "tokenFile": "/ACCESS/IAM"
-    },
+    "keycloak": {"mode": "postgres"},
     "gatewayPrefix": "/PREFIX/",
     "storage": {
       "url": "https://HOST_STORAGE",

@@ -13,10 +13,22 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from capture.apply import apply
-from capture.contract import Held, profile, registry, require, digest_file, read_json
+from capture.contract import Held, custody, profile, registry, require, digest_file, read_json
 from capture.host import Host
 from capture.plan import make_plan
 from capture.verify import verify
+
+
+def approved(path):
+    custody(path)
+    text = path.read_text(encoding="utf-8").rstrip("\n")
+    lines = text.splitlines()
+    require(text.startswith("Solo sul server") and
+            sum(line.startswith("Piano SHA256 ") for line in lines) == 1 and
+            not any(line.startswith("BLOCC") for line in lines), "APPROVED_PLAN_REQUIRED")
+    match = re.fullmatch("Piano SHA256 ([0-9a-f]{64})", lines[-1])
+    require(match, "APPROVED_PLAN_REQUIRED")
+    return match[1]
 
 
 def run(args):
@@ -39,12 +51,27 @@ def run(args):
     require(sys.platform == "linux" and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
     os.setpriority(os.PRIO_PROCESS, 0, 19)
+    if args.mode == "propone":
+        from capture.proposal import propose
+        seed = {}
+        if args.seed:
+            custody(args.seed)
+            require(not args.seed.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
+            seed = read_json(args.seed)
+        return json.dumps(propose(seed), indent=2, sort_keys=True), 0
     cfg = profile(args.profile, entries)
     host = Host(cfg)
     commit = os.environ.get("OUF_CAPTURE_COMMIT") or subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "INVALID_COMMIT")
     manifest = Path(cfg["outputDir"]) / "manifest.json"
+    if args.mode == "published":
+        require(cfg["survey"]["destination"]["mode"] == "pull", "NOT_PULL")
+        doc = read_json(manifest)
+        require(doc["run"] == cfg["survey"]["run"] and doc["complete"], "OTHER_RUN")
+        verify(manifest.parent, entries)
+        return dict(status="COMPLETE", planSha256=doc["planSha256"], run=doc["run"],
+                    outputDir=cfg["outputDir"], manifestSha256=digest_file(manifest)), 0
     if args.mode == "retire":
         from capture.transfer import cleanup
         require(cfg["survey"]["destination"]["mode"] == "pull", "NOT_PULL")
@@ -56,8 +83,12 @@ def run(args):
         verify(manifest.parent, entries)
         return dict(status="COMPLETE", planSha256=args.plan_sha256, manifestSha256=digest_file(manifest)), 0
     if args.mode == "apply":
-        require(re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256), "INVALID_PLAN_DIGEST")
-        result = apply(host, cfg, entries, args.profile, commit, args.plan_sha256)
+        if getattr(args, "approved", None):
+            require("survey" in cfg and not args.plan_sha256, "APPROVED_PLAN_REQUIRED")
+            args.plan_sha256 = approved(args.approved)
+        require(re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INVALID_PLAN_DIGEST")
+        result = apply(host, cfg, entries, args.profile, commit, args.plan_sha256,
+                       approval=getattr(args, "approved", None))
         if "survey" in cfg:
             from capture.transfer import push, cleanup
             verify(manifest.parent, entries)
@@ -89,15 +120,23 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="mode", required=True)
+    command = sub.add_parser("propone")
+    command.add_argument("--seed", type=Path)
+    command = sub.add_parser("published")
+    command.add_argument("profile", type=Path)
     command = sub.add_parser("pull")
     command.add_argument("profile", type=Path)
-    command.add_argument("action", choices=("plan", "apply", "verify"))
+    command.add_argument("action", choices=("plan", "apply", "fetch", "verify"))
     command.add_argument("--plan-sha256")
     for mode in ("plan", "apply", "status", "retire"):
         command = sub.add_parser(mode)
         command.add_argument("profile", type=Path)
         if mode == "plan":
             command.add_argument("--measure", action="store_true")
+        elif mode == "apply":
+            source = command.add_mutually_exclusive_group(required=True)
+            source.add_argument("--approved", type=Path)
+            source.add_argument("--plan-sha256")
         else:
             command.add_argument("--plan-sha256", required=True)
         if mode == "retire":

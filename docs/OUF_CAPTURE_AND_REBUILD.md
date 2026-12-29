@@ -2,19 +2,63 @@
 
 ## Profilo v2, ricognizione e copia
 
-Partire dal [modello parametrico](../config/capture-profile-v2.example.json).
-Usare un unico JSON privato identico sul PC e nel percorso custodito sul server.
-I nomi maiuscoli, i pin a zero e il destinatario sono segnaposto. Sostituire
-`run` con 32 cifre esadecimali casuali nuove per ogni copia e usare quel nome
-anche per l'ultima directory di `outputDir`. Predisporla vuota e privata.
-Applicare la custodia e il pin del launcher descritti sotto. Il launcher distribuito
-con pin nullo rifiuta l'esecuzione. Il piano non crea file sul server.
+Il [modello parametrico](../config/capture-profile-v2.example.json) mostra i campi.
+Usare un launcher distribuito con pin qualificato e una directory privata root
+0700 fuori dalle radici della cattura. Il pin nullo nel repository rifiuta l'esecuzione.
+Il profilo server e il file di collegamento Windows sono distinti.
+
+### Sul server
+
+Dalla radice del checkout custodito, in una shell Bash dell'operatore autorizzato,
+con Python isolato e i percorsi predisposti per il sito, eseguire un passo per volta.
+Il reindirizzamento conserva la proposta privata. Il lettore non modifica il sistema.
+
+```bash
+umask 077
+set -o pipefail
+export OUF_PYTHON=/usr/bin/python3.13
+export OUF_CAPTURE_PROFILE=/root/capture/profilo.json
+export OUF_CAPTURE_APPROVED=/root/capture/piano.txt
+bash ops/vps/capture.sh propone > "$OUF_CAPTURE_PROFILE"
+```
+
+Leggere `proposal.decisions`, completare i campi corrispondenti e rimuovere
+solo le decisioni risolte. Il piano richiede il dizionario vuoto. Controllare anche
+le regole proposte e la loro precedenza. Per riusare le scelte locali si può
+impostare `OUF_CAPTURE_SEED` su un JSON privato 0600 distinto dall'uscita.
+Accetta `recipients`, `custodian`, `outputRoot`, soglie, socket, selettori
+`postgres` e `etcd`, e un sottoinsieme di `survey` con ambito, radici,
+esclusioni, regole, sorgenti, banca IAM, prefisso, destinazione e lettori
+proxy e storage. La proposta calcola un nuovo identificativo, le impronte di
+docker, nice e age e i selettori deducibili. Preparare la directory padre di
+`outputDir` privata. Il passo apply crea la sottodirectory del run.
+
+```bash
+bash ops/vps/capture.sh plan | tee "$OUF_CAPTURE_APPROVED"
+```
+
+Ogni blocco o avviso indica oggetto, motivo e azione. Configurazioni illeggibili
+e ricevute storiche restano byte per byte, salvo le esclusioni di custodia.
+Gli oggetti sconosciuti richiedono una decisione. Controllare l'uscita del
+comando e l'elenco completo. Usare un percorso nuovo per ogni run. Eseguire
+apply solo dopo l'approvazione umana di quel preciso piano.
+
+```bash
+bash ops/vps/capture.sh apply
+```
+
+Il comando legge l'impronta finale dal documento approvato. Ricontrolla il
+censimento e il testo completo prima della copia. Ripetere lo stesso apply per
+riprendere le famiglie ancora mancanti. Una variazione richiede un nuovo piano.
+La revisione del piano non autorizza la reinstallazione.
 
 - `scope` vale `essenziale` o `completo`. Entrambi conservano prove, profili,
-  configurazioni, IAM in JSON, dump IAM e ruoli PostgreSQL. Il secondo aggiunge
+  configurazioni, stato effettivo APISIX da etcd, dump IAM e ruoli PostgreSQL. Il secondo aggiunge
   i database connettibili del cluster indicato, snapshot etcd, dati classificati
   dei volumi e dei bind, immagini locali senza digest. Concordare una finestra
-  senza modifiche. Una variazione del piano durante la ripresa la blocca.
+  senza modifiche. Se le risorse APISIX contengono chiavi private riconosciute,
+  lo snapshot è escluso anche in ambito completo. Il manifest riporta
+  `etcdMode=logical-d072`. Rimane la proiezione filtrata del solo prefisso APISIX.
 - `roots` comprende gli alberi amministrativi, compresi quelli non montati.
   Il lettore scopre container anche fermi, bind, volumi, reti, immagini, unità
   e sudoers senza richiedere liste delle istanze. Includere anche i file generati,
@@ -41,15 +85,18 @@ con pin nullo rifiuta l'esecuzione. Il piano non crea file sul server.
   `gateway-file` la proiezione delle risorse APISIX con ID, per esempio un bundle
   con `resources[].kind/id/body`. Dare ai file di servizio senza rotte una famiglia
   separata. Il confronto usa le risorse effettive sotto `gatewayPrefix` in etcd.
-- Il lettore richiede una vista completa su tutti i realm. Usa l'operazione
-  di lettura Keycloak `partial-export` via POST, integra utenti, gruppi,
-  assegnazioni e account di servizio. Impostare per IAM, proxy e storage
-  gli endpoint HTTPS, la CA e gli eventuali percorsi di token locali 0600.
+- Con `keycloak.mode=postgres` il dump logico dell'intera banca preserva
+  realm, client, mapper, flussi, ruoli, gruppi, utenti e sessioni persistenti.
+  Il filtro rimuove materiale di firma dei provider da component_config.
+  I conteggi delle tabelle IAM vengono confrontati con le righe COPY.
+  Non occorre il token amministrativo né avviare un esportatore sul database
+  attivo. Cache, sessioni solo in RAM e directory utenti esterne restano fuori.
+  I profili precedenti con token supportano ancora la lettura Admin REST.
   Per proxy e storage indicare un endpoint JSON che restituisca tutta la
   configurazione effettiva in una risposta. Impostare `workflows` sul checkout
   dei workflow di deploy. Si leggono i riferimenti statici ai nomi.
 - `sources` associa famiglie a JSON generati dall'installatore. Il confronto
-  avviene sulla medesima posizione e valore. Per Keycloak si accettano anche
+  avviene sulla medesima posizione e valore. Per la lettura REST Keycloak si accettano anche
   profili `keycloak-ouf` con corrispondenza per issuer e clientId. Le posizioni
   mancanti o non confrontabili richiedono revisione. `defaults` associa
   `famiglia/percorso` al predefinito verificato della versione. Per PostgreSQL
@@ -59,9 +106,8 @@ con pin nullo rifiuta l'esecuzione. Il piano non crea file sul server.
 - I parametri riservati dell'applicazione si conservano cifrati con age per
   poter ricostruire gli accessi. Le password dei ruoli PostgreSQL e le chiavi
   di firma dei realm si rigenerano. Le credenziali utente restano nel dump
-  IAM. L'export può mascherare i segreti dei client. Le chiavi TLS di servizio
-  si rigenerano salvo regola nominativa `tls-private` prima delle esclusioni
-  generiche. La regola è riservata alle chiavi di servizio esportabili.
+  IAM. Le chiavi TLS private riconosciute si rigenerano anche se il profilo
+  contiene la vecchia regola `tls-private`.
   Le credenziali di lettura restano fuori. Non inserire mai segreti nel JSON,
   nei nomi delle risorse, nei percorsi o nei comandi.
 
@@ -73,27 +119,19 @@ e accesso autorizzato al launcher e in lettura SFTP alla directory di questa
 esecuzione. Lo script non cambia permessi, autorizzazioni o impostazioni SSH.
 Conservare la privata age sul PC, fuori dalle cartelle condivise. Proteggere
 anche TEMP e riservare spazio per tutte le famiglie in chiaro durante la verifica.
-Il piano mostra prima le configurazioni da rivedere. Se bloccato, completare
-il profilo, riallineare le due copie e ripetere il piano.
+Il JSON locale richiede
+`minFreeMiB` e `survey.destination` con i campi Windows, SSH e launcher
+mostrati nel modello. Sul server basta `destination` uguale a `{"mode":"pull"}`.
 
 ```powershell
-$p = $env:OUF_CAPTURE_PROFILE
-$c = '.\scripts\capture-pull.ps1'
-& $c -ProfilePath $p -Action plan
+.\scripts\capture-pull.ps1 -ProfilePath $env:OUF_CAPTURE_PROFILE -Action fetch
 ```
 
-Dopo la revisione dell'elenco usare l'impronta del piano approvato.
-
-```powershell
-$h = $env:OUF_PLAN_SHA256
-& $c -ProfilePath $p -Action apply -PlanSha256 $h
-& $c -ProfilePath $p -Action verify
-```
-
-Ripetere lo stesso apply per riprendere per famiglia. Il PC verifica impronte,
-decifratura, struttura, indice dei file e conteggi prima di chiedere il ritiro
-dei soli file del run. Restano la directory vuota e il profilo. Nessun comando
-di cattura autorizza a reinstallare la macchina.
+Il PC ottiene dal launcher run, percorso e impronte del manifest completo.
+Preleva i cifrati, verifica le impronte, decifra in TEMP e riconcilia archivi,
+file e conteggi. Ripetere fetch per riprendere. La copia sul server rimane.
+I vecchi comandi remoti plan e apply con impronta esplicita restano disponibili
+per i profili sincronizzati. Il vecchio apply ritira i file dopo verifica.
 
 ### Altre destinazioni e prova isolata
 
@@ -108,7 +146,8 @@ Su Linux isolato, predisporre nel profilo `lab` gli ID locali delle immagini
 PostgreSQL, Keycloak e etcd con etcdctl ed etcdutl e il percorso `kc` interno.
 Usare solo archivi propri con origine verificata. Il dump viene eseguito
 con privilegi amministrativi nell'istanza usa e getta. Il confronto usa
-la reimportazione JSON in Keycloak e le risorse riscritte e rilette in etcd.
+i conteggi SQL IAM ripristinati o la reimportazione JSON per i vecchi profili
+e le risorse riscritte e rilette in etcd.
 Una differenza, anche dovuta alla versione, deve essere esaminata. Questa prova
 non esercita il traffico HTTP attraverso APISIX.
 
@@ -118,6 +157,19 @@ python -B scripts/capture.py verify "$FOLDER" \
   --lab-profile "$OUF_CAPTURE_PROFILE" \
   --plan-sha256 "$PLAN_SHA256"
 ```
+
+Per la prova con traffico APISIX, da root su Linux con Engine locale dedicato
+vuoto, immagini già disponibili, Python 3.12+, age e age-keygen, eseguire
+
+```bash
+bash tests/integration/salvataggio_docker.sh "$PG_IMAGE" "$KC_IMAGE" "$ETCD_IMAGE" "$APISIX_IMAGE"
+```
+
+Richiede PostgreSQL con entrypoint ufficiale, Keycloak con sessioni persistenti,
+etcd con etcdctl, APISIX con plugin mocking e accesso dal solo host Linux al
+bridge interno. I lettori specifici del sito sono sostituiti da fixture.
+La prova usa l'ambito essenziale, una destinazione PostgreSQL nuova e un
+secondo etcd vuoto. Confronta client, righe e rotte e interroga entrambi i gateway.
 
 ### Procedura originaria con profilo v1
 

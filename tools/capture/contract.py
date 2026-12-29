@@ -114,6 +114,9 @@ def survey_profile(cfg, path):
     from .survey import CLASSES
     base = schema("capture-profile")
     keys = set(base["required"]) - {"paths", "excludePaths", "units", "volumes", "absent", "inventory", "images"}
+    if "proposal" in cfg:
+        require(not cfg["proposal"]["decisions"], "PROPOSAL_DECISIONS_PENDING")
+        cfg = {k: v for k, v in cfg.items() if k != "proposal"}
     require(cfg.keys() == keys | {"survey"}, "INVALID_PROFILE_FIELDS")
     for key in keys - {"schema", "postgres", "etcd"}:
         validate(cfg[key], base["properties"][key])
@@ -134,7 +137,7 @@ def survey_profile(cfg, path):
             and {"keycloak", "gateway"} <= s["sources"].keys(), "COMPARISON_INPUTS")
     dest = s["destination"]
     require(dest["mode"] in ("local", "ssh", "pull"), "INVALID_DESTINATION")
-    require("tokenFile" in s["keycloak"], "IAM_AUTH_REQUIRED")
+    require(s["keycloak"] == {"mode": "postgres"} or "tokenFile" in s["keycloak"], "IAM_AUTH_REQUIRED")
     owners = {r["id"] for r in cfg["secretOwners"]}
     required = {k for k, e in registry().items() if e.get("kind") and e["secrets"]}
     require(owners == required and len(owners) == len(cfg["secretOwners"]), "SECRET_CUSTODY_MISSING")
@@ -146,8 +149,11 @@ def survey_profile(cfg, path):
         require(p.is_absolute() and ".." not in p.parts and str(p) == filename and filename != "/",
                 "INVALID_PATH")
     for files in s["sources"].values():
-        require(isinstance(files, list) and files, "SOURCES_REQUIRED")
+        require(isinstance(files, list), "SOURCES_REQUIRED")
         for filename in files:
-            custody(filename)
-    private_dir(output)
+            require(PurePosixPath(filename).is_absolute() and ".." not in PurePosixPath(filename).parts, "INVALID_PATH")
+    if Path(output).exists():
+        private_dir(output)
+    else:
+        private_dir(output.parent)
     return cfg

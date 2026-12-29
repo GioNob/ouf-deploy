@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$ProfilePath,
-    [ValidateSet('plan','apply','verify')][string]$Action = 'plan',
+    [ValidateSet('plan','apply','fetch','verify')][string]$Action = 'fetch',
     [ValidatePattern('^[0-9a-f]{64}$')][string]$PlanSha256
 )
 $ErrorActionPreference = 'Stop'

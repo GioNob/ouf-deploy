@@ -1,0 +1,182 @@
+"""Offline test. Only site-specific probes outside the four services use fixtures."""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+import urllib.request
+import uuid
+
+sys.path.insert(0, str(Path.cwd() / "tools"))
+from capture import live, proposal, survey
+from capture.lab import resources
+from capture.apply import apply
+from capture.contract import canonical, profile, read_json, registry
+from capture.host import Host
+from capture.plan import make_plan
+from capture.verify import open_verified
+
+
+def run(*args, data=None):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True, timeout=180).stdout
+
+
+def docker(*args, data=None):
+    return run("docker", "--host", "unix:///run/docker.sock", *args, data=data)
+
+
+def wait(check):
+    for _ in range(120):
+        try:
+            if check():
+                return
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+        time.sleep(2)
+    raise RuntimeError("timeout " + check.__name__)
+
+
+def main(pg, kc, kv, gw):
+    if docker("ps", "-aq").strip() or docker("volume", "ls", "-q").strip():
+        raise SystemExit("Require a dedicated empty engine")
+    for image in (pg, kc, kv, gw):
+        if image.startswith("-"):
+            raise ValueError("invalid image")
+        docker("image", "inspect", image)
+    name = "lab" + uuid.uuid4().hex[:12]
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/root")))
+        docker("network", "create", "--internal", name)
+        stack.callback(docker, "network", "rm", name)
+
+        def start(alias, image, opts=(), cmd=()):
+            cid = docker("run", "--pull=never", "-d", "--name", name + alias, "--network", name,
+                         "--network-alias", alias, *opts, image, *cmd).decode().strip()
+            stack.callback(docker, "rm", "-fv", cid)
+
+        def sql(alias, query, db="iam"):
+            return docker("exec", name + alias, "psql", "-XAtw", "-U", "postgres", "-d", db,
+                          "-v", "ON_ERROR_STOP=1", "-c", query).strip()
+
+        def etcd(alias, *args, data=None):
+            return docker("exec", "-i", name + alias, "etcdctl", *args, data=data)
+
+        def request(alias, port, path):
+            ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                        name + alias).decode().strip()
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    f"http://{ip}:{port}{path}", timeout=3) as response:
+                return json.load(response)
+
+        def services(suffix):
+            start("pg"+suffix, pg, ["-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e",
+                "POSTGRES_USER=" + ("bootstrap" if suffix else "postgres")])
+            start("kv"+suffix, kv, ["--entrypoint", "etcd"], [
+                "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://localhost:2379"])
+            wait(lambda: docker("exec", name+"pg"+suffix, "pg_isready", "-h", "127.0.0.1"))
+            wait(lambda: etcd("kv"+suffix, "endpoint", "health") is not None)
+
+        def applications(suffix):
+            opts = ["-e", "KC_DB=postgres", "-e", "KC_DB_URL=jdbc:postgresql://pg"+suffix+":5432/iam",
+                    "-e", "KC_DB_USERNAME=postgres", "-e", "KC_DB_PASSWORD=fixture"]
+            cmd = ["start-dev"]
+            if not suffix:
+                opts += ["-v", str(realm)+":/opt/keycloak/data/import/lab-realm.json:ro"]
+                cmd.append("--import-realm")
+            start("kc"+suffix, kc, opts, cmd)
+            wait(lambda: request("kc"+suffix, 8080, "/realms/lab/.well-known/openid-configuration"))
+            conf = root / ("apisix"+suffix+".yaml")
+            conf.write_text("deployment:\n  role: traditional\n  role_traditional:\n"
+                            "    config_provider: etcd\n  etcd:\n    host:\n      - http://kv"+suffix+
+                            ":2379\n    prefix: /apisix\n")
+            conf.chmod(0o644)
+            start("gw"+suffix, gw, ["-v", str(conf)+":/usr/local/apisix/conf/config.yaml:ro"])
+            wait(lambda: request("gw"+suffix, 9080, "/lab") == {"fixture": True})
+
+        services("")
+        sql("pg", "CREATE DATABASE iam", "postgres")
+        for family in ("mcp", "semantic"):
+            sql("pg", f"CREATE TABLE lab_{family}(id int); INSERT INTO lab_{family} VALUES (1)", "postgres")
+        sql("pg", "CREATE TABLE lab_rows(id int primary key, v text); "
+                  "INSERT INTO lab_rows VALUES (1,'one'),(2,'two')")
+        realm = root / "realm.json"
+        realm.write_bytes(canonical(dict(realm="lab", enabled=True, clients=[
+            dict(clientId="lab-web", enabled=True, publicClient=True, redirectUris=["/fixture"])])))
+        realm.chmod(0o644)
+        route = dict(id="demo", uri="/lab", plugins={"mocking": {"response_example": '{"fixture":true}',
+                                                               "response_status": 200}})
+        etcd("kv", "put", "/apisix/routes/demo", data=canonical(route))
+        applications("")
+        queries = ["SELECT client_id FROM client ORDER BY 1", "SELECT * FROM lab_rows ORDER BY 1"]
+        before = [sql("pg", q) for q in queries]
+        assert b"lab-web" in before[0] and before[1] == b"1|one\n2|two"
+        source = root / "fixture"
+        source.mkdir()
+        rules = [["table", "postgres/public/lab_"+family, "configurazione", family] for family in ("mcp", "semantic")]
+        rules.extend([["file", str(realm), "configurazione", "profili"],
+                      ["file", str(root/"apisix.yaml"), "configurazione", "proxy"],
+                      ["volume", "*", "ricreabile", "dump"]])
+        for family in sorted(survey.FILE_REQUIRED):
+            path = source / (family + ".json")
+            path.write_bytes(canonical({"routes": [route]} if family == "gateway-file" else {"fixture": True}))
+            rules.append(["file", str(path), "prova" if family in ("approvazioni", "rilasci")
+                          else "configurazione", family])
+        identity = root / "identity"
+        run("age-keygen", "-o", identity)
+        recipient = run("age-keygen", "-y", identity).decode().strip()
+        seed = dict(recipients=[recipient], postgres=dict(container=name+"pg", database="postgres", user="postgres"),
+                    etcd=dict(container=name+"kv"), custodian="lab", outputRoot=str(root),
+                    survey=dict(iamDatabase="iam", roots=[str(source)], gatewayPrefix="/apisix/",
+                                destination={"mode": "local"}, rules=rules,
+                                sources={"gateway": [str(source / "gateway-file.json")], "keycloak": [str(realm)]},
+                                denied=[str(identity)], storage={}, proxy={}))
+        # Do not read real host files, services, firewall or non-lab control planes.
+        for attr, value in [("unit_dirs", ()), ("sudoers", root/"absent")]:
+            stack.enter_context(patch.object(Host, attr, value))
+        stack.enter_context(patch.object(proposal, "units", return_value=[]))
+        for attr in ("kernel", "services", "workflows"):
+            stack.enter_context(patch.object(live, attr, return_value={"fixture": 1}))
+        stack.enter_context(patch.object(live, "command", return_value='{"nftables":[{}]}'))
+        stack.enter_context(patch.object(live, "api", return_value={"fixture": 1}))
+        for key in ("storage", "proxy"):
+            seed["survey"][key] = {"path": "/fixture"}
+        draft = proposal.propose(seed)
+        assert not draft["proposal"]["decisions"], draft["proposal"]["decisions"]
+        path = root / "profile"
+        path.write_bytes(canonical(draft))
+        folder = Path(draft["outputDir"])
+        folder.mkdir(mode=0o700)
+        entries = registry()
+        cfg = profile(path, entries)
+        host = Host(cfg)
+        args = (host, cfg, entries, path, "1"*40)
+        plan, digest = make_plan(*args)
+        assert not plan["reasons"], plan["inventory"]["issues"]
+        assert not live.differences({"routes": {"demo": route}},
+                                    {"routes": plan["inventory"]["live"]["gateway"]["routes"]})
+        approved = root / "approved.txt"
+        approved.write_text(plan["inventory"]["report"] + "\nStima byte " + str(plan["estimatedBytes"]) +
+                            "\nPiano SHA256 " + digest + "\n", encoding="utf-8")
+        apply(*args, digest, approval=approved)
+        with open_verified(folder, entries, identity) as opened:
+            observed = read_json(opened["docker-inventory"])["live"]["gateway"]
+            services("2")
+            assert not etcd("kv2", "get", "/apisix/", "--prefix").strip()
+            docker("exec", "-i", name+"pg2", "psql", "-Xw", "-U", "bootstrap", "-d", "postgres",
+                   "-v", "ON_ERROR_STOP=1", data=opened["postgres"].read_bytes())
+            for kind, key, body in resources(observed):
+                etcd("kv2", "put", "/apisix/"+kind+"/"+key, data=body)
+        applications("2")
+        assert before == [sql("pg2", q) for q in queries]
+        assert observed["routes"]["demo"] == json.loads(
+            etcd("kv2", "get", "/apisix/routes/demo", "--print-value-only"))
+        print("OK age, PostgreSQL, Keycloak clients, etcd routes, APISIX HTTP, rows")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main(*sys.argv[1:])

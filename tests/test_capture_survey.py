@@ -145,11 +145,12 @@ class Survey(unittest.TestCase):
                                 for r in inv["parametersList"]), family)
         for family in self.live:
             with self.subTest(family=family):
-                with patch.dict(self.live, {family: {}}), self.assertRaisesRegex(Held, family):
-                    self.f.plan()
+                with patch.dict(self.live, {family: {}}):
+                    plan, _ = self.f.plan()
+                    self.assertTrue(plan["reasons"])
+                    self.assertIn(family, str(plan["inventory"]["issues"]))
         del self.live["keycloak"]["lab"]["users"]
-        with self.assertRaisesRegex(Held, "keycloak"):
-            self.f.plan()
+        self.assertIn("keycloak", str(self.f.plan()[0]["inventory"]["issues"]))
 
     def test_cleanup_refuses_foreign_files(self):
         self.f.output = self.f.root / self.cfg["survey"]["run"]
@@ -214,8 +215,170 @@ class Survey(unittest.TestCase):
 
     def test_deny_inline_and_stream_signing_keys(self):
         self.f.observation["parameters"]["fixture-pg"]["Env"]["R3_PRIVATE_KEY"] = old.SECRET
-        with self.assertRaisesRegex(Held, "D072"):
-            self.f.plan()
+        plan, _ = self.f.plan()
+        self.assertFalse(plan["reasons"])
+        self.assertIn("D072", plan["inventory"]["report"])
+        self.assertNotIn(old.SECRET, str(plan["inventory"]["parameters"]["fixture-pg"]["Env"]["R3_PRIVATE_KEY"]))
+
+    def test_reviewed_report_required_for_approval(self):
+        plan, digest = self.f.plan()
+        approved = self.f.root / "approved.txt"
+        text = (plan["inventory"]["report"] + "\nStima byte " + str(plan["estimatedBytes"]) +
+                "\nPiano SHA256 " + digest + "\n")
+        args = (self.f.host, self.cfg, self.f.entries, self.f.profile, old.COMMIT, digest)
+        with patch.object(old.cli, "custody"), patch.object(old.writer, "custody"):
+            approved.write_text(text.replace("Solo sul server", "Solo sul server ALTERATO"), encoding="utf-8")
+            with self.assertRaisesRegex(Held, "APPROVED_REPORT_CHANGED"):
+                old.writer.apply(*args, approval=approved)
+            approved.write_text(text, encoding="utf-8")
+            self.assertEqual(old.cli.approved(approved), digest)
+            self.assertEqual(old.writer.apply(*args, approval=approved)["planSha256"], digest)
+
+    def test_fetch_published_only(self):
+        _, digest = self.f.plan()
+        self.f.apply(digest)
+        src = self.f.output
+        dest = self.f.root / "pc"
+        dest.mkdir()
+        config = dict(minFreeMiB=1, survey=dict(destination=dict(mode="pull", host="fixture",
+                      folder=str(dest), identity="fake", age="fake")))
+        self.f.profile.write_bytes(canonical(config))
+        run = self.cfg["survey"]["run"]
+        status = json.dumps(dict(status="COMPLETE", planSha256=digest, outputDir="/stage/"+run,
+                                 run=run, manifestSha256=old.digest_file(src / "manifest.json")))
+
+        def scp(argv):
+            Path(argv[-1]).write_bytes((src / argv[-2].rsplit("/", 1)[1]).read_bytes())
+
+        with patch.object(transfer, "remote", return_value=status) as remote, \
+                patch.object(transfer, "execute", scp), patch.object(transfer, "verify", return_value={}) as check:
+            self.assertEqual("VERIFIED", transfer.pull(self.f.profile, "fetch")["status"])
+            check.assert_called_once_with(dest / run, self.f.entries, "fake", "fake")
+            remote.assert_called_once_with(config["survey"]["destination"], "published")
+
+    def test_files_and_gateway_problems_do_not_mask_each_other(self):
+        # A binary opaque document, two independent format errors, and a conflicting route.
+        source = self.f.source
+        for name, raw in [("opaque.json", b"[]"), ("invalid.json", b'{"a":NaN}'),
+                          ("other.json", b'{"routes":[{"id":"x","uri":"/diff"}]}')]:
+            (source / name).write_bytes(raw)
+            self.cfg["survey"]["rules"].append(["file", "*/"+name, "configurazione", "gateway-file"])
+        plan, _ = self.f.plan()
+        issues = plan["inventory"]["issues"]
+        for name in ("opaque.json", "invalid.json", "other.json"):
+            self.assertIn(name, str(issues))
+            self.assertIn(str(source / name), plan["files"])
+        self.assertTrue(any("other.json" in i["object"] and i["blocking"] for i in issues))
+
+    def test_resume_space_only_remaining_families(self):
+        plan, digest = self.f.plan()
+        original = old.writer.produce
+
+        def fail(host, cfg, p, family, *args):
+            if family == "host-files":
+                raise OSError()
+            original(host, cfg, p, family, *args)
+
+        with patch.object(old.writer, "produce", fail), self.assertRaises(OSError):
+            self.f.apply(digest)
+        space = self.cfg["minFreeMiB"] * 1024**2 + plan["families"]["host-files"]["estimate"] + 10240
+        with patch.object(old.shutil, "disk_usage", return_value=old.SimpleNamespace(free=space)):
+            self.assertEqual(self.f.plan()[1], digest)
+            self.assertTrue(self.f.apply(digest)["complete"])
+
+    def test_opaque_key_material_and_harmless_private_filename(self):
+        path = self.f.source / "journal" / "partial.json"
+        path.write_bytes(b'{"privateKey":"opaque-fixture",')
+        other = path.with_name("pgp.receipt")
+        other.write_bytes(b"-----BEGIN PGP PRIVATE KEY BLOCK-----")
+        certificate = path.with_name("ca.pem")
+        certificate.write_bytes(b"-----BEGIN CERTIFICATE-----fixture")
+        config = path.with_name("private-settings.json")
+        config.write_bytes(b'{"privateKeyFile":"/local/only"}')
+        plan, _ = self.f.plan()
+        self.assertNotIn(str(path), plan["files"])
+        self.assertNotIn(str(other), plan["files"])
+        self.assertIn(str(config), plan["files"])
+        self.assertIn(str(certificate), plan["files"])
+
+    def test_key_with_no_rule_and_gateway_ssl(self):
+        path = self.f.source / "opaque"
+        path.write_bytes(b"-----BEGIN PRIVATE KEY-----fixture")
+        self.live["gateway"]["ssls"]["x"]["key"] = "-----BEGIN PRIVATE KEY-----fixture"
+        plan, _ = self.f.plan()
+        self.assertFalse(plan["reasons"])
+        self.assertNotIn(str(path), plan["files"])
+        self.assertNotIn(b"-----BEGIN PRIVATE KEY", canonical(plan))
+        self.assertIn("opaque", str(plan["inventory"]["issues"]))
+        self.cfg["survey"]["scope"] = "completo"
+        plan, _ = self.f.plan()
+        self.assertFalse(plan["reasons"])
+        self.assertNotIn("etcd", plan["families"])
+        self.assertIn("etcd", str(plan["inventory"]["issues"]))
+
+    def test_db_counts_and_required_sessions(self):
+        self.live["keycloak"] = dict(mode="postgres", tables={"iam/public/"+k: 1 for k in live.IAM_TABLES})
+        self.assertFalse(self.f.plan()[0]["reasons"])
+        del self.live["keycloak"]["tables"]["iam/public/offline_user_session"]
+        plan, _ = self.f.plan()
+        self.assertTrue(plan["reasons"])
+        self.assertIn("offline_user_session", str(plan["inventory"]["issues"]))
+
+    def test_one_pass_diagnostics(self):
+        root = self.f.source
+        big = root / "journal" / "big"
+        big.write_bytes(bytes(1024**2 + 1))
+        import os
+        os.link(root / "config", root / "linked")
+        (root / "journal" / "empty").touch()
+        self.live.update(storage={}, proxy={})
+        self.cfg["survey"]["roots"].append(str(root / "missing"))
+        plan, digest = self.f.plan()
+        self.observe.assert_called_once()
+        self.assertTrue(plan["reasons"])
+        issues = plan["inventory"]["issues"]
+        for item in ("big", "config", "linked", "empty", "storage", "proxy", "missing"):
+            self.assertTrue(any(item in i["object"] and i["reason"] and i["action"]
+                                and i["blocking"] for i in issues), item)
+        self.f.profile.write_bytes(canonical(self.cfg))
+        with self.assertRaises(Held):
+            self.f.apply(digest)
+        self.assertFalse(list(self.f.output.iterdir()))
+
+    def test_november_opaque_config_and_keys(self):
+        root = self.f.source
+        receipt = root / "journal" / "receipt.json"
+        receipt.write_bytes(b'{"schema":"ouf.release.v1"}')
+        config = root / "gateway-file.json"
+        config.write_bytes(b"{broken\\xff\r\n")
+        key = root / "journal" / "unsuspected"
+        key.write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY-----fixture")
+        plan, _ = self.f.plan()
+        self.assertFalse(plan["reasons"])
+        for p in (receipt, config):
+            self.assertEqual(sha(p.read_bytes()), plan["files"][str(p)]["sha256"])
+        self.assertNotIn(str(key), plan["files"])
+        for part in ("plan.json", "successorFrameSha256", config.name, key.name):
+            self.assertIn(part, str(plan["inventory"]["issues"]))
+        buf = io.BytesIO()
+        old.writer.pack_files(plan, buf)
+        with tarfile.open(fileobj=io.BytesIO(buf.getvalue())) as archive:
+            self.assertEqual([config.read_bytes()], [archive.extractfile(m).read()
+                             for m in archive if m.name.endswith(config.name)])
+
+    def test_all_source_conflicts(self):
+        paths = []
+        for n in (1, 2):
+            path = self.f.root / f"s{n}.json"
+            path.write_bytes(canonical({"a": n, "b": n}))
+            paths.append(str(path))
+        paths.append(str(self.f.root / "absent.json"))
+        self.cfg["survey"]["sources"]["proxy"] = paths
+        with patch.object(survey, "custody"):
+            plan, _ = self.f.plan()
+        for part in ("proxy/a", "proxy/b", "absent.json"):
+            self.assertIn(part, str(plan["inventory"]["issues"]))
+        self.assertTrue(plan["reasons"])
 
 
 class Readers(unittest.TestCase):
@@ -242,6 +405,28 @@ class Readers(unittest.TestCase):
 
 
 class MoreReaders(unittest.TestCase):
+    def test_bad_etcd_resources_are_individually_identified(self):
+        from base64 import b64encode
+        from types import SimpleNamespace
+        def row(name, value):
+            return {"key": b64encode(("/gw/routes/" + name).encode()).decode(), "value": b64encode(value).decode()}
+        doc = {"count": 3, "kvs": [row("first", b"invalid"), row("second", b"{"), row("ok", b'{"ok":1}')]}
+        fake = SimpleNamespace(read=lambda *a: json.dumps(doc))
+        issues = []
+        data = live.etcd(fake, "fixture", "/gw/", lambda *args: issues.append(args))
+        self.assertEqual(list(data["routes"]), ["ok"])
+        self.assertEqual([p[0] for p in issues], ["/gw/routes/first", "/gw/routes/second"])
+
+    def test_iam_dump_coverage(self):
+        tables = {"iam/public/client": 1, "iam/public/realm": 1}
+        stream = io.BytesIO()
+        filtered = live.DumpFilter(stream, tables)
+        filtered.write(b"COPY public.client (id) FROM stdin;\n1\n\\.\n")
+        with self.assertRaisesRegex(Held, "IAM_DUMP"):
+            filtered.finish()
+        filtered.write(b"COPY public.realm (id) FROM stdin;\n1\n\\.\n")
+        filtered.finish()
+
     def test_live_gateway_incomplete(self):
         import base64
         from types import SimpleNamespace
@@ -336,8 +521,8 @@ class Contracts(unittest.TestCase):
                 return '["main",3,["tag"]]'
             if a[:2] == ("container", "inspect"):
                 if "--format" in a:
-                    return json.dumps([a[-1], "/"+a[-1], "main", []])
-                return json.dumps([dict(Id=a[-1], Config=dict(Env=["EXTRA=one"], MacAddress="legacy"),
+                    self.fail("v2 must project each container from a single inspection")
+                return json.dumps([dict(Id=a[-1], Name="/"+a[-1], Image="main", Config=dict(Env=["EXTRA=one"], MacAddress="legacy"),
                     HostConfig=dict(Additional=2), NetworkSettings=dict(Networks={}), Mounts=[],
                     Path="application", Args=[], State=dict(Status="exited"))])
             if "psql" in a:

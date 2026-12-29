@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import shutil
 import tarfile
 
 from . import live
-from .contract import CHUNK, GIB, MIB, canonical, read_json, require, sha
+from .contract import CHUNK, GIB, MIB, Held, canonical, custody, read_json, require, sha
 from .plan import file_state
 
 FILE_REQUIRED = {"approvazioni", "rilasci", "profili", "autorizzazioni", "proxy", "gateway-file",
@@ -19,6 +20,7 @@ UNKNOWN = "non riconosciuto"
 KEY = re.compile(r"(?i)(?:^|[/\\._-])(?:r3|sign(?:ing|er)?|issuer|installer|private|ca)(?:[/\\._-]|$)")
 SENSITIVE = re.compile(r"(?i)secret|token|key|password|credential|passphrase|authorization|cookie|bearer|auth|passwd|pwd")
 FORBIDDEN = re.compile(r"(?i)(?:private|sign(?:ing|er)?|installer|r3)[-_. ]*(?:rsa[-_. ]*)?key(?![-_. ]?(?:file|path|ref|id|name))")
+RAW_KEY = re.compile(rb"""(?i)(?:private|sign(?:ing|er)?|installer|r3)[-_. ]*(?:rsa[-_. ]*)?key["']?\s*[:=]\s*["']?[A-Za-z0-9+/]{4,}""")
 LABEL = re.compile(r"[\w./:@~\\+-]{1,400}")
 
 
@@ -62,42 +64,81 @@ def file_parameters(path, raw):
     return result
 
 
-def counts(data):
-    require(live.REQUIRED <= data.keys(), "Famiglia assente: " + ",".join(sorted(live.REQUIRED - data.keys())))
+def counts(data, issue=live.fail):
     result = {}
-    for family, value in data.items():
-        require(isinstance(value, (list, dict)) and (value or family == "tables"),
-                "Famiglia vuota: " + family)
-        result[family] = len(value)
-        if family in ("mcp", "semantic"):
-            require(any(value.values()), "Famiglia vuota: " + family)
+
+    def missing(name):
+        issue(name, "Famiglia vuota o parziale", "Verificare origine, profilo e permessi di lettura")
+
+    for name in sorted(live.REQUIRED | data.keys()):
+        value = data.get(name)
+        if not isinstance(value, (dict, list)) or not value and name != "tables":
+            missing(name)
+            continue
+        result[name] = len(value)
+        if name in ("mcp", "semantic") and (not isinstance(value, dict) or not any(value.values())):
+            missing(name)
+    gateway = data.get("gateway") or {}
+    if not isinstance(gateway, dict):
+        missing("gateway")
+        gateway = {}
     for kind in live.GATEWAY:
-        group = data["gateway"].get(kind)
-        require(isinstance(group, dict) and group and all(isinstance(v, dict) and v for v in group.values()),
-                "Famiglia gateway vuota o parziale: " + kind)
+        group = gateway.get(kind, {})
+        if not isinstance(group, dict) or not all(isinstance(v, dict) and v for v in group.values()):
+            missing("gateway." + kind)
+            continue
+        if not group:
+            issue("gateway." + kind, "Nessuna risorsa nel prefisso etcd",
+                  "Verificare il prefisso e le risorse attese", kind == "routes")
         result["gateway." + kind] = len(group)
-    plugins = sum(len(obj.get("plugins", {})) for group in data["gateway"].values()
-                  for obj in group.values() if isinstance(obj, dict))
-    require(plugins, "Famiglia gateway vuota: plugins")
-    result["gateway.plugins"] = plugins
-    for name, realm in data["keycloak"].items():
-        require(realm.get("realm") == name and {"components", "ssoSessionIdleTimeout"} <= realm.keys(),
-                "Famiglia keycloak parziale")
+    result["gateway.plugins"] = sum(len(obj["plugins"]) for group in gateway.values()
+        if isinstance(group, dict) for obj in group.values()
+        if isinstance(obj, dict) and isinstance(obj.get("plugins"), dict))
+    if not result["gateway.plugins"]:
+        issue("gateway.plugins", "Nessun plugin attivo", "Verificare lo stato di APISIX", False)
+    iam = data.get("keycloak") or {}
+    if not isinstance(iam, dict):
+        missing("keycloak")
+        return result
+    if iam.get("mode") == "postgres":
+        tables = iam.get("tables", {})
+        for table in live.IAM_TABLES:
+            rows = [n for path, n in tables.items() if path.endswith("/" + table)]
+            if len(rows) != 1 or table in ("realm", "client") and not sum(rows):
+                missing("keycloak." + table)
+            result["keycloak." + table] = sum(rows)
+        return result
+    for name, realm in iam.items():
+        path = "keycloak/" + name
+        if not isinstance(realm, dict) or realm.get("realm") != name:
+            missing(path)
+            continue
+        for field in ("components", "ssoSessionIdleTimeout"):
+            if field not in realm:
+                missing(path + "/" + field)
         for field in ("clients", "clientScopes", "users", "roles", "groups", "authenticationFlows", "requiredActions"):
-            require(isinstance(realm.get(field), (dict, list)), "Famiglia keycloak parziale: " + field)
             key = "keycloak." + field
-            count = len(realm[field])
-            if field == "roles":
-                count = len(realm[field].get("realm", [])) + sum(
-                    len(v) for v in realm[field].get("client", {}).values())
-            result[key] = result.get(key, 0) + count
-        for collection in ("clients", "clientScopes"):
-            total = sum(len(v.get("protocolMappers", [])) for v in realm[collection])
-            result["keycloak.mappers"] = result.get("keycloak.mappers", 0) + total
-        for account in realm["users"]:
-            require({"username", "groups", "realmRoles"} <= account.keys(), "Famiglia keycloak utenti parziale")
-    require(all(v for k, v in result.items() if k.startswith("keycloak.")),
-            "Famiglia keycloak vuota")
+            try:
+                items = realm[field]
+                if field == "roles":
+                    count = len(items.get("realm", [])) + sum(len(v) for v in items.get("client", {}).values())
+                else:
+                    if not isinstance(items, list):
+                        raise TypeError
+                    count = len(items)
+                if field in ("clients", "clientScopes"):
+                    total = sum(len(v.get("protocolMappers", [])) for v in items)
+                    result["keycloak.mappers"] = result.get("keycloak.mappers", 0) + total
+                if field == "users":
+                    for i, account in enumerate(items):
+                        if not {"username", "groups", "realmRoles"} <= account.keys():
+                            missing(path + "/users/" + str(i))
+                result[key] = result.get(key, 0) + count
+            except (TypeError, KeyError, AttributeError):
+                missing(path + "/" + field)
+    for key, n in result.items():
+        if key.startswith("keycloak.") and not n:
+            missing(key)
     return result
 
 
@@ -122,35 +163,74 @@ def source_projection(family, obj, data):
     return obj
 
 
-def compare(s, data, files):
+def inline(family, name, value):
+    if not value:
+        return False
+    if FORBIDDEN.search(name):
+        return True
+    if isinstance(value, str):
+        if live.PEM.search(value.encode()):
+            return True
+        if family in ("container", "services") and FORBIDDEN.search(value) and not value.startswith("/"):
+            return True
+        if family in ("gateway", "gateway-file") and "/ssls/" in name and re.search(r"/keys?(?:/|$)", name):
+            return True
+    return False
+
+
+def scrub(value, family, excluded, prefix=""):
+    # Sanitize the observation itself, not just its printed projection.
+    if isinstance(value, dict):
+        return {k: scrub(v, family, excluded, prefix + "/" + k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub(v, family, excluded, prefix + "/" + str(i)) for i, v in enumerate(value)]
+    if inline(family, prefix, value):
+        excluded(family + prefix)
+        return None
+    return value
+
+
+def compare(s, data, files, issue=live.fail, cached=None):
     sources = {}
-    for family, paths in s["sources"].items():
+    origins = {}
+    for family, paths in sorted(s["sources"].items()):
+        if not paths:
+            issue(family, "Sorgente non disponibile", "Integrare i file per il confronto", False)
         for path in paths:
-            obj = read_json(Path(path))
-            obj = source_projection(family, obj, data)
-            for name, value in leaves(obj):
+            try:
+                if cached is not None:
+                    custody(path)
+                obj = cached[path] if cached is not None and path in cached else read_json(Path(path))
+                if obj is None:
+                    raise ValueError
+                canonical(obj)
+                if family == "keycloak" and data.get(family, {}).get("mode") == "postgres":
+                    issue(path, "IAM censito per tabella", "Confrontare il contenuto dopo il ripristino", False)
+                    continue
+                obj = source_projection(family, obj, data)
+                fields = list(leaves(obj))
+            except (Held, OSError, TypeError, KeyError, ValueError, AttributeError, RecursionError):
+                issue(path, "Sorgente non confrontabile", "Verificare formato, percorso e custodia", False)
+                continue
+            for name, value in fields:
                 key = family + name
-                require(key not in sources or sources[key] == value, "AMBIGUOUS_SOURCE")
+                if key in sources and canonical(sources[key]) != canonical(value):
+                    issue(key, "Sorgenti discordanti " + label(origins[key]) + " e " + label(path),
+                          "Indicare una sorgente univoca nel profilo")
                 sources[key] = value
+                origins[key] = path
     defaults = s["defaults"]
     rows = []
     for origin, family, obj in [("effettivo", k, v) for k, v in data.items()] + files:
         for name, value in leaves(obj):
             key = family + name
-            if value and family != "tls-private":
-                require(not FORBIDDEN.search(name) and
-                        not (isinstance(value, str) and live.PEM.search(value.encode())
-                             and not (family == "gateway" and name.startswith("/ssls/"))),
-                        "D072_INLINE_KEY")
-            if isinstance(value, str) and family in ("container", "services"):
-                require(not FORBIDDEN.search(value) or value.startswith("/"), "D072_INLINE_KEY")
             status = "solo sul server" if family in s["sources"] else "sorgente non disponibile"
             if key in sources:
                 status = "riprodotto" if canonical(value) == canonical(sources[key]) else "diverso dai sorgenti"
             default = "ignoto"
             if key in defaults:
                 default = "uguale" if defaults[key] == value else "diverso"
-            if family == "postgres" and name.endswith("/setting"):
+            if family == "postgres" and name.endswith("/setting") and name.count("/") == 3:
                 db, setting, _ = name[1:].split("/")
                 default = "uguale" if obj[db][setting]["boot_val"] == value else "diverso"
             public = key in s["public"] and not SENSITIVE.search(key)
@@ -179,12 +259,18 @@ def render(inv):
                 lines.append(f'{label(r["component"])} {label(r["name"])} = {r["display"]} '
                              f'({label(r["origin"])}, predefinito {r["default"]}, {r["source"]})')
     lines.append("Segreti: firme e R3 restano locali. Password dei ruoli e chiavi realm da rigenerare.")
-    lines.append("Credenziali IAM, TLS autorizzato e impostazioni applicative: cifrati per il ripristino.")
+    if "issues" in inv:
+        lines.append("Credenziali IAM e impostazioni applicative cifrate. Rigenerare le chiavi TLS.")
+    else:
+        lines.append("Credenziali IAM, TLS autorizzato e impostazioni applicative: cifrati per il ripristino.")
     lines.append("Censimento " + inv["scope"] + " in byte")
     for item in inv["items"]:
         lines.append(f'{item["class"]} | {item["kind"]} {label(item["name"])} | {item["bytes"]} | '
                      f'{item["reason"]}')
     lines.extend(inv["warnings"])
+    for problem in inv.get("issues", []):
+        level = "BLOCCO" if problem["blocking"] else "Avviso"
+        lines.append(f'{level} | {problem["object"]} | {problem["reason"]} | {problem["action"]}')
     lines.append("Conteggi letti " + json.dumps(inv["counts"], sort_keys=True))
     lines.append("Azioni GitHub: solo nomi. I valori segreti non sono leggibili.")
     return "\n".join(lines)
@@ -196,6 +282,23 @@ def build(host, cfg, entries, profile_path, commit, inv):
     full = s["scope"] == "completo"
     items, unknown, warnings, files, params = [], [], [], {}, []
     reasons = set()
+    issues = []
+    cached = {}
+    source_paths = {path for paths in s["sources"].values() for path in paths}
+
+    def issue(obj, reason, action, blocking=True):
+        issues.append(dict(object=label(str(obj)), reason=reason, action=action, blocking=blocking))
+        if blocking:
+            reasons.add(reason)
+
+    def excluded(obj):
+        if full and str(obj).startswith("gateway/"):
+            inv["etcdMode"] = "logical-d072"
+        issue(obj, "D072 materiale di chiave privata escluso", "Rigenerare in sede", False)
+
+    for name in inv.get("unavailable", []):
+        issue(name, "Inventario indisponibile", "Controllare contenitore e accesso locale")
+
     denied = [Path(p) for p in s["denied"]] + [profile_path]
     for b in ("keycloak", "storage", "proxy"):
         if "tokenFile" in s.get(b, {}):
@@ -209,6 +312,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
         if cls == UNKNOWN:
             unknown.append([kind, label(name)])
             reasons.add("CAPTURE_UNCLASSIFIED")
+            issue(name, reason, "Aggiungere una regola motivata per " + kind)
         items.append({"kind": kind, "name": name, "bytes": size, "class": cls, "reason": reason})
 
     def classify(kind, name, size):
@@ -216,19 +320,29 @@ def build(host, cfg, entries, profile_path, commit, inv):
             if target == kind and fnmatchcase(name.replace("\\", "/"), pattern):
                 add(kind, name, size, cls, family + (" fuori ambito" if cls == "dati" and not full else ""))
                 return cls, family
-        add(kind, name, size, UNKNOWN, "nessuna regola nel profilo per " + kind)
+        if kind != "file":
+            add(kind, name, size, UNKNOWN, "nessuna regola nel profilo per " + kind)
         return UNKNOWN, ""
 
     def visit(p, binding=None):
+        try:
+            inspect(p, binding)
+        except OSError:
+            issue(p, "Percorso illeggibile", "Controllare presenza e permessi")
+
+    def inspect(p, binding):
         if p in visited:
             return
         visited.add(p)
-        require(p.is_absolute() and ".." not in p.parts and not p.is_relative_to(output)
-                and not output.is_relative_to(p), "CAPTURE_OUTPUT_OVERLAP")
+        if not p.is_absolute() or ".." in p.parts or p.is_relative_to(output) or output.is_relative_to(p):
+            issue(p, "Percorso non sicuro o sovrapposto alla destinazione", "Separare le radici e la destinazione")
+            return
         if any(p.is_relative_to(q) for q in denied):
             add("file", str(p), 0, "escluso per regola", "custodia locale, rigenerare")
             return
-        require(not any(q.is_symlink() for q in p.parents), "SOURCE_ANCESTOR_LINK")
+        if any(q.is_symlink() for q in p.parents):
+            issue(p, "Collegamento nel percorso", "Indicare la radice fisica")
+            return
         info = p.lstat()
         state = file_state(info)
         size = state[3]
@@ -237,73 +351,131 @@ def build(host, cfg, entries, profile_path, commit, inv):
                 visit(child, binding)
             files[str(p)] = dict(state=state, link="", family="directory")
             return
-        if (KEY.search(str(p)) and (p.suffix.lower() in (".key", ".p12", ".pfx", ".jks", ".der")
-                                   or re.search(r"(?i)private|signing|issuer\.pem", p.name))):
-            add("file", str(p), size, "escluso per regola", "D-072, rigenerare")
+        if p.suffix.lower() in (".key", ".p12", ".pfx", ".jks") or (
+                KEY.search(str(p)) and p.suffix.lower() in ("", ".der")):
+            add("file", str(p), size, "escluso per regola", "D072")
+            excluded(p)
             return
         if binding:
             cls, family = binding
             add("file", str(p), size, cls, family)
         else:
             cls, family = classify("file", str(p), size)
-        if cls not in ("configurazione", "prova") and not (cls == "dati" and full):
+        # A previously unseen regular file can still be a private key.
+        if cls == UNKNOWN and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or size > cfg["maxFileMiB"] * MIB):
+            add("file", str(p), size, UNKNOWN, "Nessuna regola nel profilo per file")
+        if cls not in ("configurazione", "prova", UNKNOWN) and not (cls == "dati" and full):
             return
-        require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode), "CAPTURE_SPECIAL_FILE")
+        if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            issue(p, "File speciale", "Classificare o escludere esplicitamente")
+            return
         row = dict(state=state, link="", family=family)
         if stat.S_ISLNK(info.st_mode):
             row["link"] = os.readlink(p)
+            issue(p, "Collegamento conservato senza seguire la destinazione", "Verificare la destinazione", False)
         else:
-            require(info.st_nlink == 1 and size <= cfg["maxFileMiB"] * MIB, "SOURCE_HARDLINK_OR_SIZE")
+            if info.st_nlink != 1:
+                issue(p, "Collegamento fisico multiplo", "Verificare la custodia degli alias")
+            if size > cfg["maxFileMiB"] * MIB:
+                issue(p, "Superato maxFileMiB", "Rivedere limite e spazio disponibile")
+            if info.st_nlink != 1 or size > cfg["maxFileMiB"] * MIB:
+                return
+            digest = hashlib.sha256()
+            previous = b""
+            content = bytearray()
+            private = False
             with source_file(p) as stream:
                 require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
-                if cls == "dati":
-                    digest = hashlib.sha256()
-                    previous = b""
-                    while chunk := stream.read(CHUNK):
-                        require(not live.PEM.search(previous + chunk), "D072_PRIVATE_KEY")
-                        previous = chunk[-128:]
-                        digest.update(chunk)
-                    row["sha256"] = digest.hexdigest()
+                while chunk := stream.read(CHUNK):
+                    window = previous + chunk
+                    private |= bool(live.PEM.search(window) or RAW_KEY.search(window))
+                    previous = chunk[-128:]
+                    digest.update(chunk)
+                    if cls != "dati" and size <= 16 * MIB:
+                        content.extend(chunk)
+                require(file_state(os.fstat(stream.fileno())) == state, "SOURCE_CHANGED")
+            row["sha256"] = digest.hexdigest()
+            value = None
+            if cls != "dati" and not private:
+                try:
+                    if size > 16 * MIB:
+                        raise ValueError
+                    raw = bytes(content)
+                    value = live.load(raw) if cls == "prova" else file_parameters(p, raw)
+                    canonical(value)
+                    private = any(inline(family, name, v) for name, v in leaves(value))
+                    if cls == "prova" and not (isinstance(value, dict) and
+                                                str(value.get("schema", "")).startswith("ouf.")):
+                        raise ValueError
+                except MemoryError:
+                    raise
+                except Exception:
+                    value = None
+                    issue(p, "formato non riconosciuto, byte conservati", "Verificare manualmente il contenuto", False)
+            if str(p) in source_paths:
+                cached[str(p)] = None if private else value
+            if cls == UNKNOWN:
+                if private:
+                    add("file", str(p), size, "escluso per regola", "D072")
+                    excluded(p)
                 else:
-                    raw = stream.read()
-                    row["sha256"] = sha(raw)
-                    require(not live.PEM.search(raw) or family == "tls-private" and not KEY.search(str(p)),
-                            "D072_PRIVATE_KEY")
-                    if cls == "prova":
-                        try:
-                            schema = live.load(raw).get("schema")
-                            require(isinstance(schema, str) and schema.startswith("ouf."), "FORMAT")
-                        except Exception:
-                            warnings.append("Avviso, formato non riconosciuto, byte conservati " + label(str(p)))
-                    else:
-                        try:
-                            value = file_parameters(p, raw)
-                        except Exception:
-                            require(False, "Configurazione illeggibile: " + family)
-                        params.append((str(p), family, value))
-                        if family == "gateway-file" and isinstance(value, dict):
-                            for kind, group in live.gateway_file(value).items():
-                                current = gateway.setdefault(kind, {})
-                                require(not current.keys() & group.keys(), "GATEWAY_FILE_CONFLICT")
-                                current.update(group)
-            if size:
+                    add("file", str(p), size, UNKNOWN, "Nessuna regola nel profilo per file")
+                return
+            if private:
+                items[-1].update({"class": "escluso per regola", "reason": "D072"})
+                excluded(p)
+                return
+            if cls == "prova" and not size:
+                issue(p, "Prova vuota", "Verificare il documento originale")
+            if family == "rilasci" and (p.name == "receipt.json" or p.suffix == ".receipt"):
+                if not isinstance(value, dict) or "successorFrameSha256" not in value:
+                    issue(p, "Ricevuta senza successorFrameSha256", "Conservare il formato storico", False)
+                if not (p.parent / "plan.json").exists():
+                    issue(p, "plan.json assente", "Verificare se il rilascio prevedeva migrazione", False)
+            if cls == "configurazione" and value is not None:
+                params.append((str(p), family, value))
+                if family == "gateway-file":
+                    try:
+                        groups = live.gateway_file(value)
+                        if not groups:
+                            raise ValueError
+                        for kind, group in groups.items():
+                            current = gateway.setdefault(kind, {})
+                            for key in group:
+                                if key in current and current[key] != group[key]:
+                                    issue(str(p) + "/" + kind + "/" + key, "Rotta o risorsa ambigua",
+                                          "Scegliere la sorgente corretta")
+                            current.update(group)
+                    except (Held, TypeError, ValueError, AttributeError, KeyError):
+                        issue(p, "Formato gateway non confrontabile", "Verificare i file conservati", False)
+            if size or cls == "configurazione":
                 file_counts[family] = file_counts.get(family, 0) + 1
         files[str(p)] = row
 
+    def children(directory):
+        try:
+            return sorted(directory.iterdir())
+        except OSError:
+            issue(directory, "Elenco unità illeggibile", "Controllare permessi e percorso")
+            return []
+
     for d in host.unit_dirs:
         if d.is_dir():
-            for child in sorted(d.iterdir()):
+            for child in children(d):
                 if child.name.startswith("ouf-") or child.name == "docker.service.d":
                     visit(child, ("configurazione", "timer" if ".timer" in child.name else "unita"))
                 elif child.name.endswith((".wants", ".requires")) and not child.is_symlink():
-                    for linked in sorted(child.glob("ouf-*")):
-                        visit(linked, ("configurazione", "unita"))
+                    for linked in children(child):
+                        if linked.name.startswith("ouf-"):
+                            visit(linked, ("configurazione", "unita"))
     if host.sudoers.is_dir():
         visit(host.sudoers, ("configurazione", "sudoers"))
     for name, driver, _, mount in inv["volumes"]:
         cls, family = classify("volume", name, 0)
         if cls in ("configurazione", "prova") or (full and cls == "dati"):
-            require(driver == "local" and mount, "VOLUME_MOUNTPOINT_REQUIRED")
+            if driver != "local" or not mount:
+                issue(name, "Volume senza percorso locale", "Indicare una sorgente leggibile")
+                continue
             visit(Path(mount), (cls, family))
         elif mount:
             denied.append(Path(mount))
@@ -326,22 +498,29 @@ def build(host, cfg, entries, profile_path, commit, inv):
             local.append(name)
         add("immagine", name, image["size"], "ricreabile" if image["digests"] else "dati",
             "digest registro" if image["digests"] else "locale" + ("" if full else " fuori ambito"))
-    data = live.collect(host, inv, classify)
-    live_counts = counts(data)
-    for family in FILE_REQUIRED:
-        if family not in file_counts:
-            reasons.add("Famiglia file vuota: " + family)
-    for family in ("approvazioni", "rilasci"):
-        require(all(f["state"][3] or not stat.S_ISREG(f["state"][0]) for f in files.values()
-                    if f["family"] == family), "Prova vuota: " + family)
-    if gateway.get("routes"):
-        delta = live.differences(gateway, data["gateway"])
-        warnings.extend("Gateway diverso fra file e stato effettivo " + label(k) for k in delta)
+    data = live.collect(host, inv, classify, issue)
+    for name in sorted(data):
+        data[name] = scrub(data[name], name, excluded)
+    inv["parameters"] = scrub(inv["parameters"], "container", excluded)
+    if inv.get("etcdMode"):
+        issue("etcd", "D072 snapshot escluso, conservata la proiezione APISIX filtrata",
+              "Rigenerare le chiavi e verificare altre utenze di etcd", False)
+    live_counts = counts(data, issue)
+    if isinstance(data.get("keycloak"), dict) and data["keycloak"].get("mode") == "postgres":
+        issue("keycloak/component_config", "D072 esclusione delle configurazioni delle chiavi di firma",
+              "Rigenerare i materiali dei provider", False)
+        issue("keycloak", "Dump IAM filtrato, solo sessioni persistenti",
+              "Rigenerare le chiavi e verificare le sessioni al ripristino", False)
+    for family in sorted(FILE_REQUIRED - file_counts.keys()):
+        issue(family, "Famiglia file vuota", "Controllare radici e regole del profilo")
+    if gateway.get("routes") and isinstance(data.get("gateway"), dict) and data["gateway"]:
+        for key in live.differences(gateway, data["gateway"]):
+            issue(key, "Gateway diverso fra file e stato effettivo", "Verificare la risorsa in etcd", False)
     elif "gatewayPrefix" in s:
-        reasons.add("Gateway su file non confrontabile")
+        issue("gateway-file", "Gateway su file non confrontabile", "Verificare prefisso e file conservati", False)
     for family, obj in data.items():
         add("famiglia", family, len(canonical(obj)), "configurazione", "lettura effettiva")
-    for db, schemas in data["schemas"].items():
+    for db, schemas in data.get("schemas", {}).items():
         for row in schemas if isinstance(schemas, list) else []:
             add("schema", db + "/" + row["nspname"], 0, "configurazione", "catalogo PostgreSQL")
     pg_bytes = pg_count = 0
@@ -353,21 +532,19 @@ def build(host, cfg, entries, profile_path, commit, inv):
             pg_count += 1
         add("database", db, size, "configurazione" if iam else "dati",
             "dump logico" if saved else "modello non connettibile" if not connect else "solo configurazioni")
-    require(any(n == s["iamDatabase"] and c for n, c, _ in inv["databases"]), "IAM_DATABASE_REQUIRED")
-    for item in items:
-        if item["class"] in ("prova", "configurazione") and item["kind"] == "file":
-            require(item["name"] in files, "INCOMPLETE_FILE_CENSUS")
+    if not any(n == s["iamDatabase"] and c for n, c, _ in inv["databases"]):
+        issue(s["iamDatabase"], "Banca IAM non disponibile", "Controllare iamDatabase e accesso PostgreSQL")
     require(set(inv["parameters"]) == {c["name"] for c in inv["containers"]}, "CONTAINER_CENSUS")
-    inv.update(scope=s["scope"], run=s["run"], live=data, items=items, warnings=warnings,
+    inv.update(scope=s["scope"], run=s["run"], live=data, items=items, warnings=warnings, issues=issues,
                counts={**live_counts, **{"file."+k: v for k, v in file_counts.items()}},
-               fileIndex=files, parametersList=compare(s, {**data, "container": inv["parameters"]}, params))
+               fileIndex=files, parametersList=compare(s, {**data, "container": inv["parameters"]}, params, issue, cached))
     inv["report"] = render(inv)
     families = {}
 
     def family(name, ids, size, **totals):
         families[name] = dict(ids=ids, estimate=size, counts=totals)
     family("postgres", ["capture.postgres", "capture.iam"], pg_bytes, databases=pg_count)
-    if full:
+    if full and not inv.get("etcdMode"):
         family("etcd", ["capture.etcd"], inv["etcdBytes"], snapshots=1)
     family("docker-inventory", ["capture.docker"], len(canonical(inv)),
            containers=len(inv["containers"]), volumes=len(inv["volumes"]), localImages=len(local),
@@ -377,8 +554,13 @@ def build(host, cfg, entries, profile_path, commit, inv):
     family("host-files", ["capture.bind-sources"], 10240 + sum(
         2048 + row["state"][3] for row in files.values()), files=len(files))
     total = sum(f["estimate"] for f in families.values())
+    # Apply validates the checkpoint and reserves space for the remaining families only.
+    resuming = any((output / name).exists() for name in ("manifest.partial.json", "manifest.json"))
+    if not resuming and shutil.disk_usage(output if output.exists() else output.parent).free < cfg["minFreeMiB"] * MIB + total:
+        issue(output, "Spazio libero insufficiente", "Liberare spazio o selezionare una destinazione diversa")
     if total > cfg["maxTotalGiB"] * GIB:
-        reasons.add("CAPTURE_TOTAL_CAP")
+        issue("maxTotalGiB", "Stima superiore al limite", "Verificare spazio e limite totale")
+    inv["report"] = render(inv)
     plan = dict(version="2", commit=commit, bootId=host.boot_id(), profileSha256=sha(canonical(cfg)),
                 registerSha256=sha(canonical(entries)), inventory=inv, files=files, localImages=local,
                 families=families, excluded=[], reasons=sorted(reasons), unclassified=unknown, estimatedBytes=total)
@@ -386,6 +568,11 @@ def build(host, cfg, entries, profile_path, commit, inv):
 
 
 def reconcile(inv, opened, doc):
+    require(not any(i["blocking"] for i in inv.get("issues", [])), "HELD_INVENTORY")
+    require(doc.get("etcdMode") == inv.get("etcdMode"), "ETCD_MODE_CHANGED")
+    if inv.get("etcdMode"):
+        require(any(i["object"] == "etcd" and i["reason"].startswith("D072") for i in inv["issues"]),
+                "MISSING_ETCD_EXCLUSION")
     expected = counts(inv["live"])
     require(set(inv["parameters"]) == {c["name"] for c in inv["containers"]}, "CONTAINER_CENSUS")
     for item in inv["items"]:
@@ -407,7 +594,7 @@ def reconcile(inv, opened, doc):
             if m.isfile():
                 require(hashlib.file_digest(tar.extractfile(m), "sha256").hexdigest() == row["sha256"],
                         "FILE_HASH_CHANGED")
-                if m.size:
+                if m.size or "issues" in inv:
                     key = "file." + row["family"]
                     expected[key] = expected.get(key, 0) + 1
     require(len(seen) == len(index) and expected == inv["counts"] and

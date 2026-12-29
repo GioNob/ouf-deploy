@@ -69,6 +69,16 @@ def postgres(image, dump, inv):
                         if not r["nspname"].startswith("pg_")), "SCHEMA_RESTORE_PARTIAL")
 
 
+        iam = inv["live"]["keycloak"]
+        if iam.get("mode") == "postgres":
+            for path, n in iam["tables"].items():
+                db, schema, table = path.split("/")
+                require(db in expected and all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", x)
+                                               for x in (schema, table)), "IAM_TABLE")
+                rows = docker("exec", cid, *psql, "-d", db, "-c", f'SELECT count(*) FROM "{schema}"."{table}"')
+                require(int(rows) == n, "IAM_ROWS_CHANGED")
+
+
 def keycloak(image, kc, realms):
     require(re.fullmatch(r"/[A-Za-z0-9_./-]+", kc), "LAB_KC_PATH")
     with fresh(image, ("--entrypoint", "sh", "--tmpfs", "/tmp:rw,mode=1777"),
@@ -105,6 +115,9 @@ def replay(opened, cfg):
                    ("--data-dir=/tmp/member",)) as cid:
             docker("exec", cid, "etcdutl", "snapshot", "restore", "/snapshot", "--data-dir=/tmp/restored")
     data = inv["live"]
-    realms = keycloak(lab["keycloak"], lab["kc"], data["keycloak"])
     routes = gateway(lab["etcd"], cfg["survey"]["gatewayPrefix"], data["gateway"])
-    compare_replay(data, realms, routes)
+    if data["keycloak"].get("mode") == "postgres":
+        require(normal("gateway", data["gateway"]) == normal("gateway", routes), "GATEWAY_RESTORE_CHANGED")
+    else:
+        realms = keycloak(lab["keycloak"], lab["kc"], data["keycloak"])
+        compare_replay(data, realms, routes)
