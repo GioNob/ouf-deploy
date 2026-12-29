@@ -58,7 +58,7 @@ jobs:
       matrix:
         prova: [tls, funzionale]
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 195
     env:
       STEP: tests/integration/prova_step.sh
       PROVA: ${{ matrix.prova }}
@@ -69,7 +69,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Ambiente Linux
-        timeout-minutes: 8
+        timeout-minutes: 20
         run: |
           set -eu
           test "${{ runner.environment }}" = github-hosted
@@ -86,9 +86,14 @@ jobs:
               sudo tee /etc/apt/sources.list.d/ouf-pgdg.list >/dev/null
             sudo apt-get -o Acquire::Retries=4 update -qq
           fi
-          sudo apt-get -o Acquire::Retries=4 install -y busybox-static postgresql-client-17 openjdk-21-jdk-headless maven python3-yaml python3-requests python3-jsonschema
+          jdk=${JAVA_HOME_21_X64:-/usr/lib/jvm/java-21-openjdk-amd64}
+          packages=(busybox-static postgresql-client-17 python3-yaml python3-requests python3-jsonschema)
+          test -x "$jdk/bin/javac" || packages+=(openjdk-21-jdk-headless)
+          command -v mvn >/dev/null || packages+=(maven)
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends "${packages[@]}"
           for tool in java javac keytool; do
-            sudo update-alternatives --set "$tool" "/usr/lib/jvm/java-21-openjdk-amd64/bin/$tool"
+            sudo update-alternatives --install "/usr/bin/$tool" "$tool" "$jdk/bin/$tool" 3000
+            sudo update-alternatives --set "$tool" "$jdk/bin/$tool"
           done
           /usr/lib/postgresql/17/bin/psql --version | grep ' 17\.'
           sudo unshare --mount --propagation private true

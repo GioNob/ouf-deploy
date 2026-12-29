@@ -144,7 +144,7 @@ set -eu
 git init -q -b prova source
 git -C source fast-import --quiet
 git -C source restore --source=HEAD --worktree -- .
-java -Xmx512m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder \
+java -Xmx1024m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder \
  -cp /semantic.jar org.springframework.boot.loader.launch.PropertiesLauncher source mirror
 cp source/LICENSE.md mirror/LICENSE
 """

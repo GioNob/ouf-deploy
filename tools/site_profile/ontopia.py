@@ -30,8 +30,9 @@ class LowMemory(MemoryError):
     pass
 
 
-JVM = ("-Xmx512m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2")
-MEMORY_MAX = 1024
+# Measured on the real mirror of 29/12/2026: 640 MiB is not enough, 768 MiB leaves no margin.
+JVM = ("-Xmx1024m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2")
+MEMORY_MAX = 1536
 
 
 def available_mib():

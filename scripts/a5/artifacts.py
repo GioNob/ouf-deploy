@@ -43,6 +43,9 @@ def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
             sys.path.insert(0, str(HERE))
             import prova_postgres
             raise prova_postgres.failure(result.stderr)
+        if Path(args[0]).name == "java":
+            cause = re.search(rb"\b(?:[a-z]\w*\.)+[A-Z]\w*(?:Error|Exception)\b", result.stderr + result.stdout)
+            print("java", result.returncode, cause[0].decode() if cause else "causa non indicata", flush=True)
         if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
             raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
         if Path(args[0]).name == "mvn":
@@ -427,6 +430,13 @@ def hosted_bundle(cfg):
     ci.update(selected)
 
 
+def java_env():
+    # sudo may restore another JAVA_HOME from /etc/environment: Maven must use the javac on PATH.
+    javac = shutil.which("javac")
+    require(javac, "Installare il JDK 21")
+    return dict(os.environ, JAVA_HOME=str(Path(javac).resolve().parents[1]))
+
+
 def control_image(cfg):
     # The Gateway CI tests this producer but publishes only the authority image.
     src = Path(cfg["sources"]["gateway"])
@@ -435,7 +445,7 @@ def control_image(cfg):
     sdk = src/"vendor/authorization-sdk"
     run("sha256sum", "--check", "--status", "SOURCE_SHA256SUMS", cwd=sdk)
     for project, goal in ((sdk, "install"), (src/"operational-owner", "verify")):
-        run("mvn", "-B", "-ntp", "-f", project/"pom.xml", goal, timeout=1200)
+        run("mvn", "-B", "-ntp", "-f", project/"pom.xml", goal, timeout=1200, env=java_env())
     # The collector runs with umask 077. The unprivileged JVM must be able to read the public jar.
     jar, = (src/"operational-owner/target").glob("gateway-operational-owner-*.jar")
     require(jar.is_file() and not jar.is_symlink(), "Artefatto controllo Gateway")

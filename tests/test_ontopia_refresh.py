@@ -45,7 +45,7 @@ class Build(unittest.TestCase):
 
             def java(command, **kw):
                 self.assertIn("OntopiaSnapshotBuilder", " ".join(command))
-                self.assertIn("-Xmx512m", command)
+                self.assertIn("-Xmx1024m", command)
                 output = Path(command[-1])
                 pin = mirror(output, "b"*40)["manifestSha256"]
                 return subprocess.CompletedProcess(command, 0, ("manifestSha256="+pin+"\n").encode())
@@ -373,7 +373,7 @@ class Weekly(unittest.TestCase):
         self.assertIn(b"Persistent=true", files[refresh.TIMER])
         self.assertIn(b"ouf-platform-start.service", files["ouf-ontopia.service"])
         self.assertIn(pin.encode(), files["ouf-ontopia.service"])
-        for setting in (b"Nice=15", b"MemoryMax=1024M", b"MemorySwapMax=0"):
+        for setting in (b"Nice=15", b"MemoryMax=1536M", b"MemorySwapMax=0"):
             self.assertIn(setting, files["ouf-ontopia.service"])
 
         self.assertEqual(self.calls, [])

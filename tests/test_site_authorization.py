@@ -348,6 +348,7 @@ class Authorization(unittest.TestCase):
             self.assertEqual(action["action"], "CLOSE_BOOTSTRAP_SESSION")
             raise TimeoutError
         lab.execute.side_effect = interrupted
+        self.enterContext(patch.object(os, "fchown", create=True))
         with self.assertRaises(TimeoutError):
             prova_generale.align(self.root, lab, self.plan, lambda:self.db, initial=True)
         self.assertTrue((self.root/"bootstrap-scope.removed").exists())

@@ -189,9 +189,10 @@ consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
 | Semantic non parte | Il rinnovatore o D-229 riattiva la copia precedente con una nuova epoca e conserva la candidata per il prossimo tentativo. |
 | Pubblicazione, ACK o indici in attesa | La copia rimane selezionata. Il guardiano continua a sorvegliare gli altri servizi. |
 
-La costruzione settimanale richiede almeno 1.536 MiB di memoria disponibile
-prima di partire. Il servizio usa priorità ridotta e un limite di 1.024 MiB
-senza swap. Le due JVM sequenziali hanno ciascuna un heap massimo di 512 MiB.
+La costruzione settimanale richiede almeno 2.048 MiB di memoria disponibile
+prima di partire. Il servizio usa priorità ridotta e un limite di 1.536 MiB
+senza swap. Le due JVM sequenziali hanno ciascuna un heap massimo di 1.024 MiB:
+sulla copia nazionale vera 640 MiB non bastano e 768 MiB non lasciano margine.
 
 #### Selezione della copia e ripresa
 
