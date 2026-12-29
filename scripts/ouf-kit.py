@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import traceback
 import zipfile
 
 if not getattr(sys, "frozen", False) and not hasattr(__loader__, "archive"):
@@ -53,5 +54,12 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print("Arresto", str(error) if isinstance(error, store.Invalid) else type(error).__name__, file=sys.stderr)
+        if isinstance(error, store.Invalid):
+            reason = str(error)
+        else:
+            # Where, never what: an unexpected message may carry a value.
+            frames = traceback.extract_tb(error.__traceback__)
+            own = [f for f in frames if collect.ROOT in Path(f.filename).resolve().parents] or frames
+            reason = type(error).__name__ + " in " + Path(own[-1].filename).name + ":" + str(own[-1].lineno)
+        print("Arresto", reason, file=sys.stderr)
         sys.exit(2)
