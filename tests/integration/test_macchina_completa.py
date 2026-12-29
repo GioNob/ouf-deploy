@@ -373,7 +373,7 @@ class Lab(unittest.TestCase):
 
     def test_seal_never_skips_current_publication_or_changed_output(self):
         from tools.site_profile import ontopia_check
-        host = SimpleNamespace(cfg=dict(semanticService="reader"),site={},work=self.work,plan=PIN,
+        host = SimpleNamespace(cfg=dict(semanticService="reader"),site={},work=self.work,plan=PIN,state=dict(done={},pending=None),
                                draft=self.work/"draft", created=self.work/"created", live=self.work/"live")
         host.draft.mkdir()
         host.live.mkdir()
