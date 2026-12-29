@@ -233,9 +233,13 @@ def mirror(root, batch):
         return Result(0, "copia confermata e controllo nei tempi")
     record = load(root/"ontopia-updates/release.json")
     reason = renewal_state.MIRROR_REASONS[record["reason"]]
+    if record["reason"] == "REJECTED" and record["rejected"]["cause"] == "REFUSED":
+        reason = renewal_state.MIRROR_REASONS["REFUSED"]
+    if record["reason"] == "RETURN" and record.get("rejected"):
+        reason = "copia rifiutata da Semantic, ripristino precedente in corso"
     if record["reason"] == "OK":
         reason = "candidato, rifiuto o controllo in ritardo"
-    return Result(1, reason, "OUF mantiene la copia confermata e verifica gli aggiornamenti",
+    return Result(1, reason, "ultima copia confermata disponibile, aggiornamento in attesa",
                   "verificare timer, conferma e indici con ouf-stato", record["since"])
 
 

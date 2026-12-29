@@ -284,6 +284,58 @@ class Delivery(unittest.TestCase):
                     live=live, terms=self.policy["terms"],
                     run=["run","sha256:gen","DONE",True,True], schemes=schemes)
 
+    def test_weekly_human_head_keeps_release_indices_and_acks_its_own_event(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 1
+        row.update(head="human", preserved=True)
+        catalog = dict(json.loads(row["live"]["manifest"]), publicationSetId="human")
+        row["live"].update(epoch=4, publication_set_id="human", event_id="human-event",
+                           manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
+        previous = dict(frameGeneration=0, generation="old", publicationSetId="old", epoch=2, catalogHash="old")
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"], baseEpoch=1)
+        def proof():
+            return check.reconcile(row, "tenant", delivery, successor=previous)
+        result = proof()
+        self.assertEqual((result["publicationSetId"], result["releaseSetId"], result["eventId"]),
+                         ("human", "new", "human-event"))
+        row["preserved"] = False
+        with self.assertRaises(ValueError):
+            proof()
+        row["preserved"] = True
+        row["live"]["state"] = "READY"
+        with self.assertRaises(TimeoutError):
+            proof()
+        row["live"]["state"] = "ACKED"
+        row["run"][1] = "sha256:other"
+        with self.assertRaises(ValueError):
+            proof()
+        row["run"][1] = "sha256:gen"
+        row["frame"][1] = 3
+        row["live"].update(epoch=6, base_epoch=3, state="BASELINE")
+        delivery.update(returning=True, baseEpoch=3)
+        previous = result
+        self.assertEqual(proof()["publishedFrame"], 1)
+        # A person may also publish after the last weekly receipt, before a refused switch.
+        previous = dict(result, publicationSetId="new", catalogHash="earlier")
+        with self.assertRaises(TimeoutError):
+            proof()
+        row["prior_ack"] = True
+        self.assertEqual(proof()["publicationSetId"], "human")
+
+    def test_weekly_waits_for_stable_index_run(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 1
+        previous = dict(frameGeneration=0, generation="old", publicationSetId="old", epoch=1, catalogHash="old")
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"])
+        site = dict(tenant="tenant", bootstrapReceipts={"semantic": {"status":"CREATED"}})
+        changed = dict(row, run=["rebuild", *row["run"][1:]])
+        with patch.object(check, "query", side_effect=[row, changed]), self.assertRaises(TimeoutError):
+            check.publication(site, "service", delivery, successor=previous)
+        with self.assertRaises(check.PendingRelease):
+            check.reconcile(dict(row, release=None), "tenant", delivery, successor=previous)
+
     def test_weekly_ack_requires_the_new_generation(self):
         row = self.observation()
         row["frame"][1] = row["release"][2] = 1

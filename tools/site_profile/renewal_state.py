@@ -245,9 +245,10 @@ MIRROR_REASONS = {
     "SPACE": "spazio su disco insufficiente",
     "SEMANTIC": "attesa pubblicazione Semantic, ACK e indici v2/v3",
     "PREPARED": "copia pronta, attesa della finestra di manutenzione",
-    "SWITCH": "cambio di copia e riavvio di Semantic in corso",
+    "SWITCH": "cambio di copia in corso, attesa di Semantic, ACK e indici v2/v3",
     "RETURN": "ritorno alla copia precedente da confermare",
     "REJECTED": "copia rifiutata, attesa di una nuova versione",
+    "REFUSED": "Semantic ha rifiutato la nuova copia, copia precedente ripristinata",
     "READINESS": "Semantic non pronto dopo il riavvio",
     "VERIFY": "pubblicazione, conferma di Onboarding o indici non verificati",
 }
@@ -284,7 +285,9 @@ def mirror_status(root, delivery):
         reason, ok = reason + ", tentativo scaduto, verificare il timer e il disco", False
     rejected = row.get("rejected")
     if rejected and re.fullmatch("[0-9a-f]{40}", rejected["commit"]):
-        reason += ", versione rifiutata " + rejected["commit"] + " per " + MIRROR_REASONS[rejected["cause"]]
+        reason += ", versione rifiutata " + rejected["commit"] + " per " + (
+            "rifiuto di Semantic, ripristino in corso" if row["reason"] == "RETURN"
+            else MIRROR_REASONS[rejected["cause"]])
         ok = False
     confirmed = row["candidate"]
     label = "ultima copia confermata" if confirmed else "copia"

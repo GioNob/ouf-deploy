@@ -70,6 +70,8 @@ class PowerLoss(BaseException):
 
 
 class Weekly(unittest.TestCase):
+    real_confirm = staticmethod(refresh.confirm)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -77,10 +79,12 @@ class Weekly(unittest.TestCase):
         source = self.root/"initial"
         self.initial = mirror(source, "a"*40)
         base = ontopia.stage(source, self.root, self.initial)
-        policy = dict(self.initial, weekly=dict(repository="group/example", branch="stable/v1"))
+        policy = dict(self.initial, namespaces=[ontopia.ONTO], terms=[ontopia.ONTO+"term"], schemes=[ontopia.CITIES],
+                      weekly=dict(repository="group/example", branch="stable/v1"))
         self.batch = dict(ontopia=dict(tenant="demo", policy=policy, snapshot=str(base), phase="ACKED",
                                        frame="0"*64, generation="sha256:"+"1"*64, epoch=2,
-                                       publicationSetId="initial", catalogHash="initial"))
+                                       publicationSetId="initial", catalogHash="initial", destinationSha256="callback"),
+                          receipts=dict(semantic=dict(status="CREATED")))
         self.clock = 100
         self.boot = "first"
         self.commit = "b"*40
@@ -96,6 +100,7 @@ class Weekly(unittest.TestCase):
         self.mock("maintenance", return_value=contextlib.nullcontext(self))
         self.mock("quiet", return_value=True)
         self.mock("activate")
+        self.mock("local", module=refresh.mirror, return_value=[b"1", b"f"])
         self.mock("current_publication", module=refresh.mirror, return_value=True)
         self.job.initialize()
 
@@ -263,6 +268,112 @@ class Weekly(unittest.TestCase):
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.calls, [self.commit])
         self.assertEqual(samples, [False, False])
+
+    def test_human_publication_between_snapshots_completes_one_switch(self):
+        from test_site_ontopia import Delivery
+        fixture = Delivery()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        first = fixture.observation()
+        first["frame"][:2] = ["f"*64, 1]
+        first["release"][1:3] = [self.commit, 1]
+        first["live"].update(epoch=3, base_epoch=2,
+                             base_hash=ontopia.base("demo", self.initial["manifestSha256"])[1]["catalogHash"])
+        catalog = dict(json.loads(first["live"]["manifest"]), publicationSetId="human")
+        second = dict(first, head="human", preserved=True,
+                      live=dict(first["live"], epoch=4, publication_set_id="human", event_id="human-event",
+                                manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog)))
+        observations = iter([first, second, second, second])
+        def read(*args, **kwargs):
+            row = next(observations)
+            pin = self.state()["candidate"]["inventory"]["manifestSha256"]
+            row["release"][0] = row["live"]["mirror_hash"] = pin
+            return row
+        with patch.object(refresh, "confirm", self.real_confirm), patch.object(refresh.time, "sleep"), \
+                patch.object(refresh.ontopia_check, "query", side_effect=read):
+            self.assertEqual(self.tick(), 0)
+        active = self.state()["active"]
+        self.assertEqual((active["releaseSetId"], active["publicationSetId"], active["eventId"]),
+                         ("new", "human", "human-event"))
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.calls, [self.commit])
+        refresh.activate.assert_called_once()
+
+    def test_refusal_is_bound_to_attempt_and_frame(self):
+        import hashlib
+        scope = ontopia.ONTO+"example/"
+        policy = dict(self.initial, namespaces=[scope, ontopia.CV, ontopia.ONTO, scope])
+        batch = dict(ontopia=dict(policy=policy, tenant="demo"), receipts={})
+        row = dict(self.state(), reason="SWITCH", baseEpoch=2,
+                   candidate=dict(frame="f"*64, inventory=dict(self.initial, manifestSha256="b"*64)))
+        identity = "demo\n"+"b"*64+"\n"+json.dumps([ontopia.ONTO, scope], separators=(",", ":"))+"\nD-187/v1"
+        with patch.object(refresh.mirror, "local", side_effect=[[b"1",b"f"], [b"1",b"t"]]) as read:
+            self.assertFalse(refresh.refused_copy(batch, row))
+            self.assertTrue(refresh.refused_copy(batch, row))
+        _, sql, *bindings = read.call_args.args
+        self.assertIn("operation="+hashlib.sha256(identity.encode()).hexdigest(), bindings)
+        self.assertIn("frame="+"f"*64, bindings)
+        self.assertIn("g=1", bindings)
+        self.assertIn("a.state='BLOCKED'", sql)
+        self.assertIn("not exists", sql)
+        self.assertIn("ONTOPIA_ABNORMAL_LOSS", sql)
+        self.assertIn("ONTOPIA_REMOVAL_UNPROVEN", sql)
+        self.assertNotIn("ONTOPIA_REJECTED", sql)
+        with patch.object(refresh.ontopia_check, "publication", side_effect=refresh.ontopia_check.PendingRelease), \
+                patch.object(refresh.mirror, "local", side_effect=[[b"1", b"f"], [b"1", b"t"]]):
+            with self.assertRaises(refresh.ontopia_check.PendingRelease):
+                self.real_confirm(self.root, batch, row)
+            with self.assertRaises(refresh.ontopia_check.RejectedCopy):
+                self.real_confirm(self.root, batch, row)
+
+    def test_refusal_survives_interrupted_return(self):
+        with patch.object(refresh, "refused_copy", return_value=True), \
+                patch.object(refresh, "confirm", side_effect=[refresh.ontopia_check.RejectedCopy, PowerLoss]), \
+                self.assertRaises(PowerLoss):
+            self.tick()
+        self.assertEqual(self.state()["reason"], "RETURN")
+        self.assertEqual(self.tick(1), 75)
+        self.assertEqual(self.state()["reason"], "REJECTED")
+        self.assertEqual(self.calls, [self.commit])
+        self.assertEqual(len(self.starts), 2)
+
+    def test_refused_publication_returns_once_then_waits_for_new_content(self):
+        def refused(root, batch, row):
+            if row["reason"] == "SWITCH":
+                raise refresh.ontopia_check.RejectedCopy()
+            return self.confirm(root, batch, row)
+        with patch.object(refresh, "confirm", refused), patch.object(refresh, "refused_copy", return_value=True):
+            self.assertEqual(self.tick(), 75)
+        row = self.state()
+        self.assertEqual(row["reason"], "REJECTED")
+        self.assertEqual(row["active"]["frameGeneration"], 2)
+        self.assertEqual(row["active"]["commit"], self.initial["commit"])
+        self.assertIn(self.initial["manifestSha256"], self.starts[-1])
+        self.assertIn("precedente", refresh.describe(self.root, self.batch)[1])
+        from tools.site_health import site
+        warning = site.mirror(self.root, self.batch)
+        self.assertEqual(warning.level, 1)
+        self.assertIn("ripristinata", warning.cause)
+        self.assertEqual(self.tick(3600), 75)
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.calls, [self.commit])
+        self.assertEqual(len(self.starts), 2)
+        self.commit = "d"*40
+        self.assertEqual(self.tick(), 0)
+
+    def test_failed_start_recovers_refusal_from_closed_generation(self):
+        original = self.restart
+        def not_ready(before):
+            original(before)
+            if len(self.starts) == 1:
+                raise refresh.NotReady
+        with patch.object(self, "restart", side_effect=not_ready), \
+                patch.object(refresh.mirror, "local", return_value=[b"1", b"t"]) as read:
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.state()["reason"], "REJECTED")
+        self.assertIn("SUPERSEDED", read.call_args.args[1])
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(len(self.starts), 2)
 
     def test_return_only_on_failed_start_then_retry_same_copy(self):
         restart = self.restart

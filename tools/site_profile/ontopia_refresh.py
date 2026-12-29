@@ -1,6 +1,8 @@
 """D-162. The journal belongs to deploy. Spring reads one atomic selector on boot."""
 import contextlib
 import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -163,6 +165,39 @@ def build(root, batch, commit, work):
                                                  required=policy["terms"]+policy["schemes"])
 
 
+def refused_copy(batch, row):
+    # V46/V58/V60. Read one boolean via the existing D-141 observer. Do not
+    # grant the temporary D-213 reader access to reservation tokens.
+    policy = batch["ontopia"]["policy"]
+    scope = sorted({ns for ns in policy["namespaces"] if ns.startswith(ontopia.ONTO)})
+    candidate = row["candidate"]
+    pin = candidate["inventory"]["manifestSha256"]
+    identity = "\n".join((batch["ontopia"]["tenant"], pin,
+                          json.dumps(scope, ensure_ascii=False, separators=(",", ":")), "D-187/v1"))
+    operation = hashlib.sha256(identity.encode()).hexdigest()
+    # D-229 may have already restored the selector after failed readiness.
+    # V58 closes the old attempt but retains its public reason.
+    returning = row["reason"] == "RETURN"
+    result = mirror.local(batch, """
+        set local role :"owner";
+        select exists(select from ouf_sem.ontopia_publication_attempt a
+          join ouf_sem.discovery_frame f on f.generation=a.frame_generation+:'offset'::int
+          join ouf_sem.discovery_frame_event e on e.generation=a.frame_generation-1 and e.action='ACTIVATE'
+          where a.frame_generation=:'g' and e.configuration_digest=:'frame'
+            and f.configuration_digest=:'current' and f.state='ACTIVE' and not f.urgent
+            and a.operation_id=:'operation'
+            and ((:'offset'::int=0 and a.state='BLOCKED') or (:'offset'::int=1 and a.state='SUPERSEDED'))
+            and a.rejected_pin in ('ONTOPIA_ABNORMAL_LOSS','ONTOPIA_REMOVAL_UNPROVEN',
+                                   'ONTOPIA_EMPTY_SCOPE','ONTOPIA_AMBIGUOUS_IDENTITY')
+            and not exists(select from ouf_sem.ontopia_release r
+                           where r.frame_generation=a.frame_generation and r.manifest_sha256=:'pin'));
+        """, "operation="+operation, "g="+str(row["active"]["frameGeneration"]+1),
+        "frame="+candidate["frame"], "pin="+pin, "offset="+str(int(returning)),
+        "current="+(row["active"] if returning else candidate)["frame"], timeout=5)
+    require(result in ([b"1", b"t"], [b"1", b"f"]), "Rifiuto Semantic non verificabile")
+    return result[-1] == b"t"
+
+
 def confirm(root, batch, row):
     from scripts.a5 import lettura
     service = row["service"]
@@ -178,9 +213,13 @@ def confirm(root, batch, row):
                     policy=policy, baseEpoch=row["baseEpoch"], returning=returning,
                     frame=row["active"]["frame"] if returning else candidate["frame"])
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=batch["receipts"])
-    with reader:
-        proof = ontopia_check.publication(site, service, expected, successor=row["active"])
-    return proof
+    try:
+        with reader:
+            return ontopia_check.publication(site, service, expected, successor=row["active"])
+    except ontopia_check.PendingRelease:
+        if not returning and refused_copy(batch, row):
+            raise ontopia_check.RejectedCopy from None
+        raise
 
 
 def clock():
@@ -320,7 +359,7 @@ class Update:
             self.collect(row)
         now = clock()
         remaining = state.remaining(row, now)
-        legacy_refusal = row["reason"] == "REJECTED" and row["rejected"]["cause"] != "CONTENT"
+        legacy_refusal = row["reason"] == "REJECTED" and row["rejected"]["cause"] not in ("CONTENT", "REFUSED")
         if remaining > 0 and not legacy_refusal:
             if row["boot"] != now[2]:
                 # Anchor the bounded remainder to the new monotonic clock only once.
@@ -344,7 +383,7 @@ class Update:
         reason = "BUILD"
         try:
             rejected = row.get("rejected") or {}
-            if commit == rejected.get("commit") and rejected.get("cause") == "CONTENT":
+            if commit == rejected.get("commit") and rejected.get("cause") in ("CONTENT", "REFUSED"):
                 return self.reject(row, rejected)
             if commit == row["active"]["commit"]:
                 return self.finish(row)
@@ -381,7 +420,6 @@ class Update:
         with maintenance(self.root, self.batch) as service:
             service.started()
             require(self.read() == row and proof["frameGeneration"] == active["frameGeneration"]
-                    and proof["publicationSetId"] != active["publicationSetId"]
                     and mirror.current_publication(self.batch, active["frame"], proof), "Ritorno cambiato")
             row.pop("unpublished")
             return self.finish(dict(row, active=active | proof))
@@ -404,6 +442,7 @@ class Update:
     def reject(self, row, rejected):
         result = dict(row, candidate=None, rejected=rejected, failures=0) | state.stamp("WAITING", "REJECTED", WEEK, clock())
         self.save(result)
+        print("AVVISO OntoPiA", state.MIRROR_REASONS[rejected["cause"]])
         self.collect(result)
         return 75
 
@@ -440,8 +479,12 @@ class Update:
         # The job lock still excludes a second timer, but D-229 can now repair
         # dependencies. Only publish a proof for the very same receipt and JVM.
         target = mirror.target(row)
+        refused = False
         try:
             proof = self.verify_publication(row, target)
+        except ontopia_check.RejectedCopy:
+            refused = True
+            proof = None
         except (OSError, ValueError, subprocess.SubprocessError):
             proof = None
         with maintenance(self.root, self.batch) as service:
@@ -449,19 +492,40 @@ class Update:
             active, candidate = row["active"], row["candidate"]
             returning = row["reason"] == "RETURN"
             frame = active["frame"] if returning else candidate["frame"]
-            try:
-                if (proof is None or not mirror.selected(self.root, self.batch, target, row["baseEpoch"])
-                        or not mirror.current_publication(self.batch, frame, proof)):
-                    return self.defer(row, row["reason"])
-            except (OSError, ValueError, subprocess.SubprocessError):
+            if refused and not returning:
+                require(refused_copy(self.batch, row)
+                        and mirror.selected(self.root, self.batch, target, row["baseEpoch"]),
+                        "Selettore cambiato durante il rifiuto")
+                # Persist the refusal together with RETURN. Even D-229 or a crash
+                # before the selector swap must not turn it into a start retry.
+                row = mirror.rollback(row, clock())
+                row["rejected"] = dict(commit=target["commit"], cause="REFUSED")
+                self.save(row)
+            elif refused:
+                return self.defer(row, "RETURN")
+            else:
+                return self.complete(row, target, frame, proof)
+        return self.rotate(row)
+
+    def complete(self, row, target, frame, proof):
+        active = row["active"]
+        returning = row["reason"] == "RETURN"
+        try:
+            if (proof is None or not mirror.selected(self.root, self.batch, target, row["baseEpoch"])
+                    or not mirror.current_publication(self.batch, frame, proof)):
                 return self.defer(row, row["reason"])
-            require(proof["frameGeneration"] == active["frameGeneration"]+1+int(returning)
-                    and proof["epoch"] > active["epoch"], "Generazione cambiata")
-            installed = target | proof | dict(frame=frame, baseEpoch=row["baseEpoch"], installed=clock()[0])
-            row = {k:v for k,v in row.items() if k not in ("before", "baseEpoch", "rejected")}
-            if returning:
-                return self.defer(dict(row, active=installed), "PREPARED")
-            return self.finish(dict(row, previous=active, active=installed, candidate=None))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return self.defer(row, row["reason"])
+        require(proof["frameGeneration"] == active["frameGeneration"]+1+int(returning)
+                and proof["epoch"] > active["epoch"], "Generazione cambiata")
+        installed = target | proof | dict(frame=frame, baseEpoch=row["baseEpoch"], installed=clock()[0])
+        row = {k:v for k,v in row.items() if k not in ("before", "baseEpoch")}
+        if returning and (row.get("rejected") or refused_copy(self.batch, row)):
+            refused = dict(commit=row["candidate"]["inventory"]["commit"], cause="REFUSED")
+            return self.reject(dict(row, active=installed), refused)
+        if returning:
+            return self.defer(dict(row, active=installed), "PREPARED")
+        return self.finish(dict(row, previous=active, active=installed, candidate=None))
 
     def verify_publication(self, row, target):
         deadline = time.monotonic() + VERIFY_SECONDS
