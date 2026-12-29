@@ -66,7 +66,7 @@ def packages(target):
     status = Path("/lab/empty-status")
     status.touch()
     run("apt-get", "-o", "Dir::State::status="+str(status), "-o", "Dir::Cache::archives="+str(cache),
-        "--download-only", "--no-install-recommends", "-y", "install", *machine.PACKAGES, timeout=1800)
+        "--download-only", "--no-install-recommends", "-y", "install", *machine.PACKAGES, "age", timeout=1800)
     rows = {}
     for path in cache.glob("*.deb"):
         def field(name):
@@ -75,7 +75,7 @@ def packages(target):
         require(name not in rows and field("Architecture") in ("amd64","all"), "Verificare "+path.name)
         rows[name] = dict(version=field("Version"),sha256=ontopia.file_hash(path))
         shutil.copyfile(path,target/(name+".deb"))
-    require(set(machine.PACKAGES) <= rows.keys(), "Distinta Debian incompleta")
+    require({*machine.PACKAGES, "age"} <= rows.keys(), "Distinta Debian incompleta")
     indexes = target/"indici"
     indexes.mkdir()
     for path in Path("/var/lib/apt/lists").iterdir():

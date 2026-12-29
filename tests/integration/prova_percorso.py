@@ -619,6 +619,8 @@ class Pilot:
                 response = self.anonymous.send(self.base+"/opendata/"+path, headers={"Accept":mime})
                 require(response.status_code == 200 and response.headers["Content-Type"].split(";")[0] == mime,
                         "Formato pubblico")
+                if kind == "csv":
+                    self.public_digest = hashlib.sha256(response.content).hexdigest()
                 return response.content.decode("utf-8-sig")
             text = self.retry(read)
             self.sample.clean(text)
@@ -678,6 +680,9 @@ def run(root, site, reader, refresh, phase):
     with phase(19) as pilot.waits:
         pilot.publish()
         pilot.public()
+        from scripts.a5 import campione
+        require(pilot.retry(lambda: campione.public(site, pilot.sample.name)) == pilot.public_digest,
+                "CSV diverso nella lettura di ripristino")
         pilot.follow(reopen=True)
     return pilot.receipt
 
