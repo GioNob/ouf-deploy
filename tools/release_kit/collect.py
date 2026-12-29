@@ -148,7 +148,12 @@ def dependency(path, kind):
         pom = path.with_suffix(".pom")
         licenses = []
         if pom.is_file():
-            licenses = [e.text for e in ET.parse(pom).findall("./{*}licenses/{*}license/{*}name") if e.text]
+            # Published third-party POMs are not always well-formed. The licence is a
+            # description: say that it is unreadable and keep the file.
+            try:
+                licenses = [e.text for e in ET.parse(pom).findall("./{*}licenses/{*}license/{*}name") if e.text]
+            except ET.ParseError:
+                licenses = ["non leggibile nel POM"]
         metadata = dict(version=path.parent.name, license=licenses or None)
         remotes = path.parent / "_remote.repositories"
         if remotes.is_file():

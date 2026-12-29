@@ -137,6 +137,15 @@ class Offline(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 safety.check_bytes(value)
 
+    def test_malformed_third_party_pom_keeps_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pom = Path(tmp)/"1.0"/"old-1.0.pom"
+            pom.parent.mkdir()
+            for text, expected in ((b"<project><name>&oslash;</name></project>", ["non leggibile nel POM"]),
+                    (b"<project><licenses><license><name>MIT</name></license></licenses></project>", ["MIT"])):
+                pom.write_bytes(text)
+                self.assertEqual(dict(version="1.0", license=expected), collect.dependency(pom, "maven"))
+
     def test_no_traversal(self):
         for name in ("../escape", "/abs", "a\\b", "c:/a", "a/../b", "a//b", "."):
             with self.assertRaises(store.Invalid):
