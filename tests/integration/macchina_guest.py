@@ -210,7 +210,7 @@ def certificate_status(status, output):
     text = output.decode()
     data, end = json.JSONDecoder().raw_decode(text)
     items = data["items"]
-    require({"ca", "storage", "storage-ca", "gateway", "iam", "public", "postgres", "m8"} <= items.keys())
+    require({"ca", "storage", "storage-ca", "gateway", "control", "iam", "public", "postgres", "m8"} <= items.keys())
     require(all(row["level"] is None and not row.get("pending") and row.get("phase") != "in attesa"
                 for key, row in items.items() if key != "policy"))
     lines = text[end:].strip().splitlines()
@@ -302,6 +302,15 @@ def site_checks(root):
             generation.verify(store, read(base/store["configDir"]/"s3.json"), False)
             point = 31
             runtime.ready(read(root/"tls.json"), "m8", 5)
+            point = 37
+            from tools.site_profile import control
+            runtime.ready(read(root/"tls.json"), "control", 5)
+            proof = read(root/"journal/servizi.json")["done"]["control"]
+            require(read(PROFILE)["generation"]["active"][site["access"]["control"]["container"]] == proof["cid"])
+            for name in proof["collectors"]:
+                require(run("systemctl", "is-enabled", name) == "enabled")
+                require(run("systemctl", "is-active", name) == "active")
+            control.observed(root, time.time())
             cfg = read(MEDIA/"servizi.json")
             point = 32
             etcd = site["recovery"]["etcd"]

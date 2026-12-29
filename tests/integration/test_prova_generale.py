@@ -562,7 +562,8 @@ class Rehearsal(unittest.TestCase):
         import zipfile
         sys.path.insert(0, str(lab.HERE.parent))
         try:
-            from test_site_access import synthetic, package
+            from test_site_access import synthetic
+            from test_a5_consegna import publisher
             from test_site_generation import script
         finally:
             sys.path.pop(0)
@@ -572,9 +573,10 @@ class Rehearsal(unittest.TestCase):
         root = self.root/"ouf-lab-abc"
         root.mkdir()
         data = site["access"]
+        data["gateway"] = publisher(source, site)
         image = "sha256:"+"b"*64
         cfg = dict(modules={}, gateway=data["gateway"], sources=dict.fromkeys((*lab.MODULES,"gateway"),str(source)),
-                   postgres=image, keycloak=image, apisix=image, m8=image, snapshot=str(source),
+                   postgres=image, keycloak=image, apisix=image, control=image, m8=image, snapshot=str(source),
                    applications=dict(onboarding="Onboarding",udp="Udp"))
         for name, row in {**site["modules"],"gateway":data["gateway"]}.items():
             ci = row["ci"]
@@ -623,24 +625,10 @@ class Rehearsal(unittest.TestCase):
         self.enterContext(patch.object(lab.os,"chown",create=True))
         generated = lab.prepare(root,cfg,"ouf.lab=abc")
         self.assertEqual(generated,lab.load(inbox/"sito.json"))
-        # Synthetic routes are literal. Rebind the fixture to the generated listeners.
         a = generated["access"]
         self.assertTrue(a["openData"]["includeTerritorial"])
         example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
         self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
-        with zipfile.ZipFile(source/"gateway.zip") as z:
-            routes = json.loads(z.read("bundle.json"))["resources"]
-        for r in routes:
-            body=r["body"]
-            for field in ("privateHost","exchangeHost"):
-                if body["host"]==data[field]:
-                    body["host"]=a[field]
-            if body["host"]==site["domain"]:
-                body["host"]=generated["domain"]
-            node, = body["upstream"]["nodes"]
-            role=next(k for k,v in site["modules"].items() if v["container"]==node["host"])
-            node["host"]=generated["modules"][role]["container"]
-        a["gateway"]=package(inbox,routes,"c")
         generated.pop("authorization")
         a["catalogHash"]=data["catalogHash"]
         self.assertNotIn("semanticR3", generated)
@@ -684,7 +672,7 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
         self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
         self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
-        self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
+        self.assertEqual(12, sum(row["adapter"] == "internal" for row in rows.values()))
         for role, value in a["pins"].items():
             self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
         self.assertEqual(5,len(batch["modules"]))

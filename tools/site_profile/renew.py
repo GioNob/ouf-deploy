@@ -133,6 +133,8 @@ def names(site, role):
         return (a["privateHost"], a["exchangeHost"])
     if role == "m8":
         return (a["m8Host"],)
+    if role == "control":
+        return (a["control"]["container"],)
     if role == "postgres":
         return (site["postgres"]["container"],)
     if role == "authorization":

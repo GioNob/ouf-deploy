@@ -79,7 +79,7 @@ class Expiry(unittest.TestCase):
                    caSha256="a", postgresSha256="b", generation="new", policyUntil=ends[0])
         profile = dict(inventory=cfg, rows={},
                        certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
-                       for k in "mcp iam postgres public gateway authorization m8 udp ingestion semantic onboarding".split()})
+                       for k in "mcp iam postgres public gateway control authorization m8 udp ingestion semantic onboarding".split()})
         def dates(path, *args, **kwargs):
             if path.name == "chain":
                 return map(expiry.instant, ends)
@@ -118,6 +118,9 @@ class Expiry(unittest.TestCase):
                 dict(checkedAt="2026-01-01T00:00:00Z", items=items))):
             self.assertEqual(expiry.summary(None, now), 0)
             self.assertEqual(expiry.summary(None, now, {"r3-ca": {}}), 75)
+            saved = items.pop("control")
+            self.assertEqual(expiry.summary(None, now), 75)
+            items["control"] = saved
             del items["semantic"]
             self.assertEqual(expiry.summary(None, now), 75)
 
@@ -126,7 +129,7 @@ class Expiry(unittest.TestCase):
                    caSha256="a", postgresSha256="b", generation="new", policyUntil="2027-01-01T00:00:00Z")
         profile = dict(inventory=cfg, rows={k: {} for k in expiry.R3_ROLES},
                        certificates={k: dict(certificate="/cert", chain="/chain", sha256="d")
-                       for k in "mcp iam postgres public gateway authorization m8 udp ingestion semantic onboarding".split()})
+                       for k in "mcp iam postgres public gateway control authorization m8 udp ingestion semantic onboarding".split()})
         with patch.object(expiry, "read", side_effect=OSError("private")):
             items = expiry.observe(profile, 0, {})
         self.assertTrue(expiry.required({}) <= items.keys())

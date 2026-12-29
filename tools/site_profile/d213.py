@@ -408,7 +408,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         from .foundation import certificate_pins
         site = copy.deepcopy(site)
         a = site["access"]
-        pins = certificate_pins(a["installationId"])
+        pins = certificate_pins(a["installationId"], control="uid" in a.get("control", {}))
         require(a.get("pins", pins) == pins, "Certificate pin diverso dall'URI")
         a["pins"] = pins
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
@@ -659,7 +659,7 @@ def main(argv=None, *, baseline_frame=None):
                     from . import access
                     from .foundation import certificate_pins
                     a = dict(site["access"])
-                    a.setdefault("pins", certificate_pins(a["installationId"]))
+                    a.setdefault("pins", certificate_pins(a["installationId"], control="uid" in a.get("control", {})))
                     site = dict(site, access=a)
                     cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":

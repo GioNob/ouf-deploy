@@ -44,7 +44,7 @@ Le stringhe vuote sono ammesse solo nelle opzioni del ramo IAM non scelto.
 | `a2Base` | JSON del custode per `--a2-base`, con repository, repositoryId, environmentId, reviewerIds, environment, branch, commit, runner, runnerName, socket, gateway e modules vuoto. |
 | `routes` | Proiezione privata `ouf.install-routes.v1` di `tools.site_profile.runner.routes`. Usare gli stessi ID logici dei workflow e gli stessi nomi ed etichette dei runner per ciascun host. |
 | `semanticService` | Nome del servizio libpq di sola lettura per il catalogo vivo. Predisporre la connessione con verifica completa di CA e nome e ruolo distinto dal proprietario, prima del passo catalogo. |
-| `images` | ID locali completi `sha256:…` di APISIX, etcd, M8 e, se gestito da OUF, Keycloak. Nessun pull automatico. |
+| `images` | ID locali completi `sha256:…` di APISIX, etcd, M8, control e, se gestito da OUF, Keycloak. Nessun pull automatico. |
 | `addresses` | IP statici liberi per gateway, public e iam sulla rete dei moduli, etcd sulla rete dedicata. Per IAM esterno lasciare vuoti indirizzo e immagine di Keycloak. |
 | `runner` | Percorsi dell'archivio Linux x64 fissato da `bootstrap-runner.sh` e di `tokenFile`, etichetta `label-…` e nome univoco di unità terminante in `.service`. L'archivio deve essere leggibile dall'account runner. |
 | `iam` | Per Keycloak indicare `admin` e `callback` HTTPS del client umano. Per IAM esterno indicare file `profile`, `snapshot`, `receipt` qualificati con `tools.iam_profile`, della stessa installazione e issuer. |
@@ -60,7 +60,7 @@ prova dello schema MCP e matrice degli scambi. Usare i contratti di
 [distinta](../tools/site_profile/d213.py) e [accesso](../tools/site_profile/access.py).
 La sola consegna di machine.py non contiene questi artefatti.
 
-In `recovery` impostare i MiB per reserveMiB, iam, gateway, public, m8 e l'oggetto
+In `recovery` impostare i MiB per reserveMiB, iam, gateway, public, m8, control e l'oggetto
 `etcd` con name, port, network e memoryMiB. L'immagine etcd deve eseguire il binario
 come entrypoint e poter scrivere in `/data`. Il Gateway tradizionale usa etcd sulla rete
 riservata. La connessione HTTP interna è isolata per rete e non va esposta all'esterno.
@@ -69,7 +69,7 @@ Le rotte applicative restano di competenza della finestra A2.
 
 Impostare `access.codeRoot` sul clone. In `access.certificates` dichiarare tutte le righe
 del gestore unico, con `chain` uguale a `ROOT/ca.pem` per i certificati interni.
-Per PostgreSQL indicare l'UID postgres dell'immagine. Per gateway, public e iam locale usare
+Per PostgreSQL indicare l'UID postgres dell'immagine. Per control, gateway, public e iam locale usare
 `ROOT/<ruolo>/<ruolo>.pem` e l'UID reale del processo. Le due istanze APISIX hanno lo stesso UID.
 Per IAM esterno fornire certificato e catena pubblici sorvegliati, i client già configurati
 e l'osservazione completa senza aggiunte pendenti. Assicurare risoluzione DNS e raggiungibilità
@@ -87,6 +87,65 @@ dockerSocket locale, keyFile `ROOT/servizi/admin`, host IPv4 di loopback, port e
 Il runner è effimero. Il custode deposita il token nel file indicato, root:root 0600,
 senza inserirlo nel JSON, in argv o nella cronologia. Usare un nuovo file allo stesso percorso
 dopo ogni job, solo se è richiesta un'altra registrazione. Il runner non riceve accesso al socket.
+
+### Stato e incidenti
+
+Durante la raccolta la revisione Gateway fornisce il componente Java
+`operational-owner`, il suo SDK e i due sorgenti Python verificati per impronta.
+La distinta lega l'immagine a `access.control.image`. Verificare anche la porta interna,
+l'indirizzo libero nella rete dei moduli, l'identità TLS `control` e il client IAM dedicato
+alla lettura della policy. Il container legge il deposito SQLite e la chiave di verifica
+in sola lettura. I collector osservano APISIX e etcd con i CID della generazione.
+Nel banco autonomo senza etcd il riepilogo può giustamente indicare stato ignoto.
+
+Esaminare nella prima pubblicazione HUMAN le letture di stato e incidenti assegnate
+al ruolo amministratore dell'ente, incluse aggregazione e letture dei produttori.
+Verificare il dettaglio TENANT_OPERATIONAL. Dopo l'apertura provare dal chatbot
+riepilogo e incidenti con un amministratore e il diniego con un lettore privo di grant.
+Confrontare le osservazioni dei due collector e verificare che una fonte scaduta
+non dia stato sano. Ripetere dopo rinnovo e riavvio. La sonda iniziale verifica mTLS,
+readiness e rifiuto di entrambe le chiamate senza ricevuta.
+
+### Elenchi delle sorgenti native
+
+`nativeSources` è il registro privato per la mediazione Gateway, fornito nei parametri
+di consegna. Per ogni sorgente qualificata, la chiave è `sha256:` seguita dal digest
+del JSON canonico di tenant, sourceId, generation e collection secondo il contratto
+codelist. Il valore contiene solo `host` DNS e `port` intera. Verificare dalla rete
+del Gateway risoluzione, raggiungibilità, fiducia reciproca e il contratto POST
+di probe e snapshot per ogni voce. Mantenere il registro fuori dal clone.
+Il Gateway sceglie la voce dalle coordinate verificate della richiesta.
+
+Le due rotte sono per Ingestion. La matrice impone il chiamante I e il destinatario
+SOURCE. Nessun client umano, THS o MCP riceve i due scope. Una pratica di sorgente
+nativa può richiederle indirettamente. Le letture dei vocabolari Semantic usano
+altre rotte. Solo sul banco `.test` con registro vuoto le due rotte restano spente.
+Fuori da quel caso una destinazione assente ferma la composizione. Non inserire
+una sorgente fittizia per superare la verifica.
+
+### Runner per i rilasci
+
+Impostare la variabile di repository `OUF_RUNNER_LABEL` al valore di `runner.label`
+nella consegna privata. Controllare che sia univoco. Per `module-install.yml`
+mantenere anche `OUF_INSTALL_ROUTES` e la sua impronta `OUF_INSTALL_ROUTES_SHA256`
+coerenti con la revisione approvata. Il job intent seleziona la stessa etichetta
+dalla mappa verificata. Non assegnare al runner etichette delle qualificazioni storiche.
+
+Per ogni job self-hosted, anche dopo finish, depositare un nuovo file di registrazione
+e avviare dal checkout verificato
+
+```sh
+python3 -I -B scripts/a5/services.py runner "$SERVIZI"
+```
+
+Il comando riconcilia la registrazione sul piano già autorizzato. Durante il cambio
+di unità, in assenza del file o con file già consumato restituisce 75. Riprenderlo
+senza inviare una seconda volta il workflow. Ogni registrazione usa lo stesso nome
+e la stessa etichetta su una nuova directory volatile. Verificare sulla piattaforma
+che il job in attesa mantenga run e tentativo e sia preso in carico dopo il ritorno.
+Controllare la coda prima delle scadenze del fornitore e della finestra approvata.
+Provare due job consecutivi, controllando che il primo runner sia terminato prima
+della seconda registrazione.
 
 ## Esecuzione e ripresa
 
@@ -179,7 +238,45 @@ Start-VM -Name $NomeVmDiProva
 ```
 
 Verificare che nessun intervento manuale sia necessario per riaprire la generazione.
-Per la prova del guardiano scegliere un singolo servizio della VM, ad esempio il proxy,
-fermarlo con `docker stop "$PROXY"`, poi verificare con `ouf-stato` e il giornale che
-si sia rialzato con lo stesso CID. Concludere il percorso CSV sintetico fino a UDP
+Per il guardiano usare solo il proxy pubblico della VM isolata, senza cancello, con il timer attivo.
+Annotare CID e StartedAt. Dopo `docker stop "$PROXY"` attendere più cicli e verificare che
+rimanga fermo. Ripartire con `ouf-accendi` e controllare il servizio prima della seconda prova.
+Simulare una caduta con `docker kill --signal=KILL "$PROXY"`. Controllare uscita non zero
+ed evento die senza stop o destroy. Dopo almeno tre secondi e i cicli di riprova verificare
+con `ouf-stato`, StartedAt e giornale la ripartenza dello stesso CID. Con eventi incompleti
+la ripartenza non è autorizzata. La regola è in `tools/platform_restart/recovery.py`. Concludere il percorso CSV sintetico fino a UDP
 senza aprire Internet automaticamente.
+
+## Workflow esclusi dal runner di rilascio
+
+Queste procedure di diagnosi, transizione e laboratorio conservano la selezione storica.
+Non usarle sulla nuova generazione. Anche `release-readiness.yml` osserva la vecchia installazione
+con accesso diretto al motore o tramite sudo, privilegi esclusi per il nuovo runner.
+Il controllo dei percorsi attivi è in
+[test_installer_release_path.py](../tests/test_installer_release_path.py).
+
+- `acquisition-artifact-transport.yml`, `acquisition-redaction-artifact-transport.yml`, `application-runtime-input-preparation.yml`
+- `candidate-public-roots.yml`, `channel-check.yml`, `chat-only-recovery-delivery.yml`
+- `chat-only-recovery-installed-read.yml`, `chat-recovery-effective-flags-read.yml`, `chat-recovery-executor-delivery.yml`
+- `chat-recovery-image-custody.yml`, `chat-recovery-metadata-read.yml`, `chat-recovery-migration-contract.yml`
+- `cloud-admission-policy-diagnosis.yml`, `coordinated-boot-failure-diagnosis.yml`, `csv-functional-stage3-read.yml`
+- `current-r12-custody-read.yml`, `discovery-installation-bindings.yml`, `discovery-operational-access.yml`
+- `discovery-packaged-flyway-recovery.yml`, `discovery-release-plan.yml`, `discovery-rollout-topology-read.yml`
+- `discovery-spring-startup-recovery.yml`, `durable-v11-target-stage.yml`, `ingestion-read-transport-candidate.yml`
+- `installation-owner-candidate.yml`, `linked-property-config-read.yml`, `linked-property-migration-read.yml`
+- `linked-property-runtime-read.yml`, `mounted-configuration-custody-read.yml`, `post-host-network-native-read.yml`
+- `preboot-dns-shape-read.yml`, `privileged-discovery-preflight.yml`, `provider-role-accounts.yml`
+- `provider-role-artifact-plan.yml`, `provider-v2-admission-manifest-reader.yml`, `provider-v2-creation-topology.yml`
+- `provider-v2-frame-context-read.yml`, `provider-v2-image-rootfs.yml`, `provider-v2-network-collisions.yml`
+- `provider-v2-network-declarations.yml`, `provider-v2-network-handover.yml`, `provider-v2-semantic-peer-port.yml`
+- `provider-v2-target-routing-metadata.yml`, `r12-public-service-read.yml`, `r3-v40-adapter-transport.yml`
+- `remediated-discovery-release-plan.yml`, `remediated-discovery-target-stage.yml`, `replacement-configuration-composition.yml`
+- `resilient-worker-target-intake.yml`, `retained-network-allocation-read.yml`, `retained-network-dependencies-read.yml`
+- `retained-udp-startup-read.yml`, `semantic-current-cutover-host.yml`, `semantic-current-cutover-inputs-target.yml`
+- `semantic-current-r9-transition-read.yml`, `semantic-database-cutover-metadata.yml`, `semantic-replacement-configuration.yml`
+- `semantic-smoke-quiescence.yml`, `semantic-target-backup.yml`, `semantic-workload-custody-stage.yml`
+- `signed-discovery-target-stage.yml`, `source-revision-authorization.yml`, `source-revision-custody.yml`
+- `source-revision-delivery.yml`, `source-revision-engine-availability.yml`, `source-revision-governed.yml`
+- `source-revision-human-recovery.yml`, `source-revision-native-owner.yml`, `source-revision-postboot.yml`
+- `source-revision-preparation-access.yml`, `source-revision-runtime-inventory.yml`, `source-revision-spring-channel-read.yml`
+- `v11-image-import-engine-read.yml`, `vertical-mock-admin.yml`, `vertical-mock-module-release.yml`

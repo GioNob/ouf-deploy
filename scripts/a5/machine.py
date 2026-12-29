@@ -211,7 +211,7 @@ def publish_directory(dest, build):
 
 
 def material_groups(kind):
-    roles = [*MODULES, "authorization", "identity", "ths", "gateway", "human"]
+    roles = [*MODULES, "authorization", "identity", "ths", "gateway", "human", "control"]
     if kind == "keycloak-ouf":
         roles.append("master")
     groups = dict.fromkeys(ACCESS_SECRETS, 0)

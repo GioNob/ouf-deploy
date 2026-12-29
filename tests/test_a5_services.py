@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+import os
 from unittest.mock import Mock, patch
 import tempfile
 from types import SimpleNamespace
@@ -277,21 +278,41 @@ class Services(unittest.TestCase):
         host.a2 = dict(runnerName="temp",repository="test/example")
         host.machine_done = dict(utenti={"runner":[1001,1001]})
         host.token = Mock()
+        host.local, host.inputs = False, dict(routes={})
+        job = dict(step="banche", workflow="d213-databases.yml", run="11", inputs={"id":"original"})
+        served = []
         active = False
         def system(*args, **kw):
             nonlocal active
             if args[0]=="systemd-run":
+                served.append((job["run"], args[-3]))
                 active = True
                 return ""
             return dict(ActiveState="active" if active else "inactive",User="robot",Type="notify",
                         Transient="yes").get(args[4],"")
-        with patch.object(s,"run",side_effect=system) as run:
-            self.assertEqual(host.register(),"label-test")
-            self.assertEqual(host.register(),"label-test")
+        def resume():
+            with self.assertRaises(TimeoutError):  # Wait for the workflow receipt.
+                host.next_job({})
+        with patch.object(s,"run",side_effect=system) as run, \
+                patch.object(s.window,"window",return_value=dict(next=job)), \
+                patch("tools.site_profile.operations.dispatch") as dispatch:
+            resume()
+            resume()
             active = False
-            with self.assertRaises(TimeoutError):
-                host.register()
-        self.assertEqual(sum(call.args[0]=="systemd-run" for call in run.call_args_list),1)
+            job.update(run="12", workflow="gateway-release.yml", step="gateway")
+            resume()  # File already consumed.
+            token.unlink()
+            resume()  # Runner absent.
+            self.assertEqual(served, [("11", "label-test")])
+            self.assertEqual(job["run"], "12")
+            token.touch()
+            os.utime(token, (1, 1))
+            resume()
+            self.assertEqual(served, [("11", "label-test"), ("12", "label-test")])
+            dispatch.assert_not_called()
+        jobs = [call.args for call in run.call_args_list if call.args[0] == "systemd-run"]
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0], jobs[1])
 
     def test_iam_approval_only_for_changes(self):
         host = object.__new__(s.Host)
