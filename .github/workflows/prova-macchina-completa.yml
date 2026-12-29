@@ -25,7 +25,7 @@ permissions:
   contents: read
   actions: read
 
-# Due banchi effimeri. Nessuna cache o pubblicazione di file, neppure in errore.
+# Due banchi effimeri. Solo la scadenza di raccolta passa al rilancio.
 jobs:
   completa:
     strategy:
@@ -99,6 +99,12 @@ jobs:
           "$PY" -I -B "$KIT" modello |
             jq -e '.address="10.0.2.15/24" | .dnsName="banco.vm.test" | select(.runner==false and .ambiente=="laboratorio" and .custode=="laboratorio")' \
             > "$RUNNER_TEMP/parametri.json"
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 1
+        with:
+          path: ${{ runner.temp }}/.kit.github.deadline
+          key: ouf-wait-${{ matrix.percorso }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ouf-wait-${{ matrix.percorso }}-${{ github.run_id }}-
       - name: Raccolta su Debian 13
         timeout-minutes: ${{ matrix.raccolta }}
         env:
@@ -106,15 +112,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          for n in 1 2 3; do
-            rc=0
-            "$PY" -I -B "$KIT" raccogli "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit" || rc=$?
-            if (( rc != 75 )); then exit "$rc"; fi
-            if (( n < 3 )) && [[ ! -s "$RUNNER_TEMP/.kit.github.deadline" ]]; then
-              sleep $((n*15))
-            fi
-          done
-          exit 75
+          export OUF_COLLECTION_END=$(( $(date +%s) + ${{ matrix.raccolta }}*60 - 60 ))
+          "$PY" -I -B "$KIT" raccogli "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit"
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 1
+        if: always() && (failure() || cancelled())
+        with:
+          path: ${{ runner.temp }}/.kit.github.deadline
+          key: ouf-wait-${{ matrix.percorso }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Composizione e controllo offline
         timeout-minutes: 15
         run: |

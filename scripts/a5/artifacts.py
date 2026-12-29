@@ -223,8 +223,7 @@ def request(url, target=None, *, public=False, page=False):
                 return request(url, target, public=True, page=page)
             if status != 200:
                 print("HTTP", status, flush=True)
-                message = response.text[:4096] if status == 403 else ""
-                if github_retry.retry(status, response.headers, message):
+                if github_retry.retry(status, response.headers, lambda: response.text[:4096]):
                     raise TimeoutError
                 if page and status == 404:
                     raise TimeoutError

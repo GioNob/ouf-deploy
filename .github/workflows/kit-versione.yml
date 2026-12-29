@@ -18,6 +18,8 @@ jobs:
     outputs:
       sums: ${{ steps.seal.outputs.sums }}
     steps:
+      - name: Riserva tempo per salvare lo stato e chiudere il kit
+        run: echo "OUF_COLLECTION_END=$(( $(date +%s) + 285*60 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -36,27 +38,29 @@ jobs:
         env:
           OUF_GITHUB_DEADLINE: ${{ runner.temp }}/test.github.deadline
         run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/github.deadline
+          key: ouf-wait-kit-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ouf-wait-kit-${{ github.run_id }}-
       - name: Raccogli pubblicazioni D-213, SeaweedFS e snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for delay in 0 30 120; do
-            # Il client attende la scadenza salvata in /lab anche al rilancio.
-            if ! sudo test -s /lab/github.deadline; then sleep "$delay"; fi
-            status=0
-            sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect || status=$?
-            if [ "$status" -ne 75 ]; then exit "$status"; fi
-          done
-          exit 75
+          touch "$RUNNER_TEMP/github.deadline"
+          sudo --preserve-env=GH_TOKEN /usr/bin/python3 -I -B tools/release_kit/github_retry.py \
+            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -B tests/integration/prova_ci.py collect
       - name: Registra dai commit della prova generale
         run: |
-          for delay in 0 30 120; do
-            if ! sudo test -s /lab/github.deadline; then sleep "$delay"; fi
-            sudo /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work && exit 0
-            status=$?
-            if [ "$status" -ne 75 ]; then exit "$status"; fi
-          done
-          exit 75
+          sudo /usr/bin/python3 -I -B tools/release_kit/github_retry.py \
+            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 2
+        if: always()
+        with:
+          path: ${{ runner.temp }}/github.deadline
+          key: ouf-wait-kit-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Chiudi e misura
         id: seal
         run: |

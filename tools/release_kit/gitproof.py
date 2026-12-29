@@ -23,8 +23,8 @@ def github(resource):
             with conn.getresponse() as response:
                 if response.status in (404, 409, 422):
                     return {}
-                message = response.read(4096).decode(errors="replace") if response.status == 403 else ""
-                if github_retry.retry(response.status, response.headers, message):
+                if github_retry.retry(response.status, response.headers,
+                                      lambda: response.read(4096).decode(errors="replace")):
                     raise RuntimeError("GitHub non disponibile")
                 if response.status == 403:
                     raise Invalid("GitHub 403, verificare i permessi di lettura")

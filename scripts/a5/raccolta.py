@@ -29,7 +29,12 @@ def gather(p, folder):
     deadline = resolved.with_name("." + resolved.name + ".github.deadline")
     require(not deadline.is_symlink(), "File di attesa non valido")
     deadline.touch(mode=0o600, exist_ok=True)
-    github_retry.wait(deadline)
+    end = int(os.environ["OUF_COLLECTION_END"]) if "OUF_COLLECTION_END" in os.environ else None
+    if github_retry.resume(lambda: _attempt(p, folder, pin, deadline, end), deadline, end) == 75:
+        raise TimeoutError
+
+
+def _attempt(p, folder, pin, deadline, end):
     git = ["git", "-C", kit.REPO]
     def output(*args):
         return subprocess.check_output([*git,*args]).decode().strip()
@@ -54,9 +59,12 @@ def gather(p, folder):
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
                    "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)()),pin]
-        result = subprocess.run(command, input=token+b"\n", timeout=4200)
+        timeout = 4200 if end is None else min(4200, end-time.time())
+        if timeout <= 0:
+            return 75
+        result = subprocess.run(command, input=token+b"\n", timeout=timeout)
         if result.returncode == 75:
-            raise TimeoutError
+            return 75
         require(not result.returncode, "Raccolta interrotta — verificare l'ultima fase indicata")
         data = kit.read(stage/kit.RAW)
         require(data.get("caddyDigest", "-") == pin, "Impronta Caddy diversa dalla selezione")
@@ -66,6 +74,7 @@ def gather(p, folder):
         for path in stage.iterdir():
             path.rename(folder/path.name)
         deadline.unlink()
+        return 0
 
 
 def packages(target):

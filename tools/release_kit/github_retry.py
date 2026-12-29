@@ -3,6 +3,8 @@ from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 
 
@@ -10,43 +12,81 @@ def state():
     return Path(os.environ.get("OUF_GITHUB_DEADLINE", "/lab/github.deadline"))
 
 
-def wait(path=None):
-    path = path or state()
+def deadline(path):
     try:
         raw = path.read_text("ascii")
     except FileNotFoundError:
-        return
-    if raw:
-        deadline = float(raw)
-        while (remaining := deadline - time.time()) > 0:
+        return 0
+    return float(raw or 0)
+
+
+def wait(path=None, end=None):
+    path = path or state()
+    due = deadline(path)
+    if end is not None and (due >= end or time.time() >= end):
+        print("Tempo di raccolta insufficiente per ripartire, scadenza Unix", due, flush=True)
+        return False
+    if due:
+        while (remaining := due - time.time()) > 0:
             time.sleep(min(remaining, 3600))
         path.write_text("", "ascii")
+    return end is None or time.time() < end
 
 
-def retry(status, headers, message=""):
-    """Return whether to retry. Never log response text or signed URLs."""
-    value = headers.get("Retry-After")
-    if status == 403:
-        if (value is None and headers.get("X-RateLimit-Remaining") != "0"
-                and "rate limit" not in message.lower() and "abuse detection" not in message.lower()):
-            print("HTTP 403: accesso negato, verificare i permessi di lettura", flush=True)
-            return False
-    elif status not in (408, 429) and not 500 <= status < 600:
+def resume(attempt, path, end=None):
+    """Single writer per collection. A 75 always returns to waiting."""
+    delay = 30
+    while wait(path, end):
+        try:
+            status = attempt()
+        except subprocess.TimeoutExpired:
+            status = 75
+        if status != 75:
+            return status
+        now = time.time()
+        due = deadline(path)
+        if due <= now:
+            due = now + delay
+            path.write_text(str(due), "ascii")
+        print("Raccolta in attesa, ripresa automatica da Unix", due, flush=True)
+        delay = 120
+    return 75
+
+
+def retry(status, headers, read_message=None):
+    """Consult the body only for a 403 with ambiguous headers."""
+    if status not in (403, 408, 429) and not 500 <= status < 600:
         return False
+    value = headers.get("Retry-After")
     if value:
         value = value.strip()
         now = time.time()
         try:
             if re.fullmatch("[0-9]+", value):
-                deadline = now + int(value)
+                due = now + int(value)
             else:
                 date = parsedate_to_datetime(value)
                 if date.tzinfo is None:
-                    return True
-                deadline = date.timestamp()
+                    raise ValueError
+                due = date.timestamp()
         except (ValueError, TypeError, OverflowError, OSError):
+            pass
+        else:
+            if due > now:
+                state().write_text(str(due), "ascii")
+                print("HTTP", status, "attesa fino a Unix", due, flush=True)
             return True
-        if deadline > now:
-            state().write_text(str(deadline), "ascii")
-            print("HTTP", status, "attesa fino a Unix", deadline, flush=True)
+    if status == 403 and headers.get("X-RateLimit-Remaining") != "0":
+        message = read_message().lower() if read_message else ""
+        if "rate limit" not in message and "abuse detection" not in message:
+            print("HTTP 403: accesso negato, verificare i permessi di lettura", flush=True)
+            return False
     return True
+
+
+if __name__ == "__main__":
+    # Both connected kit commands share one absolute budget and one file.
+    end = int(sys.argv[1])
+    os.environ["OUF_GITHUB_DEADLINE"] = sys.argv[2]
+    sys.exit(resume(lambda: subprocess.run(sys.argv[3:], timeout=end-time.time()).returncode,
+                    state(), end))
