@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/prova-rotte.yml
       - tests/integration/prova_rotte.py
+      - tests/integration/prova-generale.json
       - tests/test_gateway_release.py
       - tools/site_profile/foundation.py
       - tools/privileged_executor/gateway_*.py
@@ -25,11 +26,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      # The Gateway of the one version list: gateway_policy.ROUTES must declare its selectors.
+      - id: distinta
+        run: |
+          set -eu
+          ref=$(jq -er '.runs.gateway[1]' tests/integration/prova-generale.json)
+          [[ "$ref" =~ ^[a-f0-9]{40}$ ]]
+          echo "gateway=$ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GioNob/ouf-api-gateway
-          # The Gateway revision whose selectors gateway_policy.ROUTES declares.
-          ref: 137e8f82d19b4ccb68ef338e635ec2c3791afc5d
+          ref: ${{ steps.distinta.outputs.gateway }}
           path: .pairwise/gateway
           persist-credentials: false
       - name: Ogni rotta accettata e riletta uguale
