@@ -349,7 +349,7 @@ class Lab(unittest.TestCase):
             gatewayPort=443))
         host.a2 = dict(gateway=dict(keyFile=str(self.work/"key"),host="127.0.0.1",port=2001))
         host.c = dict(network="primary", generation="demo")
-        host.cfg = dict(addresses=dict(etcd="192.0.2.9",gateway="192.0.2.10"),images=dict(etcd="image",apisix="proxy"))
+        host.cfg = dict(addresses=dict(etcd="192.0.2.9",gateway="192.0.2.10",public="192.0.2.11"),images=dict(etcd="image",apisix="proxy"))
         host.site["postgres"] = dict(network="primary")
         app = endpoints.Services(host)
         app.start = Mock(return_value=PIN)
