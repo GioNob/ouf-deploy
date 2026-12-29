@@ -145,7 +145,7 @@ class Entrypoints(unittest.TestCase):
         leaf = self.issue("mcp", "mcp.example", "1", ["server", "client"])
         table = self.home/"table.json"
         inventory = dict(generation="test", root=str(self.private), stores={}, storageRoot=str(self.home),
-                         policyUntil="2030-01-01T00:00:00Z", caSha256=self.pin)
+                         caSha256=self.pin)
         row = dict(adapter="internal", names=["mcp.example"], usage=["server", "client"],
                    uri="spiffe://lab/ouf/mcp", chain=str(leaf/"ca.pem"), certificate=str(leaf/"server.pem"))
         pin = self.put(table, dict(schema="ouf.certificates.v1", inventory=inventory, rows=dict(mcp=row)))

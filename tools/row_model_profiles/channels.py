@@ -22,7 +22,8 @@ def catalogue(source, folder=FOLDER):
     item = load(folder / "row-control-routes.schema.json")["properties"]["routes"]["items"]
     exchange = {c["uri"]: c for c in load(folder / "row-model-exchange.json")["channels"]}
     base = set(item["required"])
-    extra = {op: base | set(form["required"] if "required" in form else ())
+    branch = "then" if source == TEMPLATE else "else"
+    extra = {op: base | set(form.get("required", ())) | set(form.get(branch, {}).get("required", ()))
              for form in item["oneOf"] for op in operations(form)}
     rows, named = {}, set()
     for rule in item["then"]["oneOf"]:

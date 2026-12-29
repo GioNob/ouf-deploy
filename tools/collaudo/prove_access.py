@@ -230,7 +230,7 @@ class Access:
                 twin(report, 1, point+" token di una chiave estranea", forged, positive)
                 # A full answer is the best comparison for the tokens. After a 404 an accepted token looks unclear.
                 known = self.canaries.get(probe.way)
-                if (nobody, positive) == (REFUSED, ADMITTED) and (not known or answer < 300 <= known[2]):
+                if cap != ADMIN and (nobody, positive) == (REFUSED, ADMITTED) and (not known or answer < 300 <= known[2]):
                     self.canaries[probe.way] = probe, holders[0], answer
             # An interrupted capability still accounts for the pairs it did not reach.
             missing = cases-sum(r["casi"] for r in report.rows[before:])
@@ -293,6 +293,7 @@ class Access:
             else:
                 report.add(5, "token non validi su "+way, UNKNOWN, "nessuna lettura ammessa da usare come confronto")
         if not self.canaries:
+            report.add(1, "revoca del permesso di prova", UNKNOWN, "manca una lettura autorizzata per ruolo")
             return
         probe, holder, _ = min(self.canaries.values(), key=lambda c: c[2])
         self.closing(probe, holder)
@@ -330,10 +331,17 @@ class Access:
         report = self.report
         with report.reading(5, "ruolo revocato"):
             person = self.people.create("revoca", [holder], self.plan["tenant"])
-            before = entitled(probe.ask(self.people.token(person, probe.client, probe.scopes)))
+            def read():
+                return probe.ask(self.people.token(person, probe.client, probe.scopes))
+            before = read()
             self.patience(self.people.revoke_role, person, holder)
-            after = outsider(probe.ask(self.people.token(person, probe.client, probe.scopes)))
-            twin(report, 5, "ruolo revocato, nuovo accesso", after, before)
+            after = read()
+            twin(report, 5, "ruolo revocato, nuovo accesso", outsider(after), entitled(before))
+            # The same operation must still work for a second holder. A 401 alone proves nothing about grants.
+            control = self.status(probe, holder)
+            positive = ADMITTED if before == control and before is not None and 200 <= before < 300 else UNCLEAR
+            twin(report, 1, "revoca del permesso di prova", UNCLEAR if after == 401 else outsider(after), positive,
+                 accepted="accesso ancora consentito dopo la revoca del ruolo di prova")
         with report.reading(5, "uscita"):
             person = self.people.create("uscita", [holder], self.plan["tenant"])
             document = self.patience(self.people.document, person, probe.client, probe.scopes)

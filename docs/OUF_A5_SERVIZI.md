@@ -197,11 +197,24 @@ le verifiche delle ricevute e le sonde avvengono in `prepara`. Il giornale
    Dopo Onboarding e AVVIO usare la procedura HUMAN di pubblicazione dei permessi, rimuovere
    lo scope temporaneo e controllare ACTIVE. Dopo Semantic, UDP e Ingestion servono M8,
    pubblicazione del catalogo con ACK e profilo live prima di MCP. L'apertura resta una decisione separata.
+   Per D-244 i permessi di servizi e persone e le assegnazioni di ruolo valgono fino a revoca.
+   La destinazione registra una sola volta l'istante UTC dell'installazione in `eligibleFrom`.
+   Alla ripresa conservarlo anche per `validFrom` e `csv_eligible_from`. Il JSON richiede
+   `"validUntil": "UNTIL_REVOKED"`. Solo un permesso esplicitamente temporaneo usa un istante
+   RFC 3339 come termine. Nessuna conferma periodica. Restano le scadenze di certificati,
+   dominio, token, consensi e mandati.
 5. Con apertura verificata, `finish` installa l'avvio ordinato e il guardiano. `ouf-accendi.service`
    è un alias dell'unica unità `ouf-platform-start.service`. Evitare due avviatori concorrenti.
    Prima di finish il recupero dell'installazione richiede il rilancio. Il guardiano copre i
    servizi della generazione attiva dopo finish. Per host distinti servono i rispettivi runner,
    connettività, trust e ricevute. La verifica di avvio esistente controlla i CID sul motore locale.
+
+Dopo la prima pubblicazione `ouf-permessi-csv.service` legge la politica attiva a ogni
+controllo programmato dei certificati. Verificare `ROOT/journal/policy/status.json` e
+il journal dell'unità. Le pubblicazioni successive possono cambiare i diritti umani e la
+designazione amministrativa. In caso di differenza controllare il motivo e le revoche
+in Authorization. Il lettore lascia i servizi in esecuzione e non ripristina i diritti.
+Solo i termini espliciti compaiono in `scadenze.json` come `permesso-*`.
 
 ```sh
 # ROOT, ROUTES, DB_SNAPSHOT e IAM_SNAPSHOT sono percorsi della consegna privata

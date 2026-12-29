@@ -64,7 +64,7 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
     a = site["access"] = dict(storage=cfg, clients=clients, pins=pins, privateHost="private.example",
         exchangeHost="exchange.example", privatePort=8443, m8Ip="10.0.1.4", m8Port=9443, m8Host="batch.example",
         statePort=8444, timeoutSeconds=3, installationId="site-next", catalogHash="sha256:"+digest("tables"),
-        eligibleFrom="2026-01-01T00:00:00Z", policyUntil="2099-01-01T00:00:00Z", schemaVersion="s1", policyVersion="p1",
+        eligibleFrom="2026-01-01T00:00:00Z", schemaVersion="s1", policyVersion="p1",
         control=dict(container="control", port=8081), openData=data, reviewOffice="data", operatorRole="operator",
         owner="office", renewSeconds=45, iamKind="existing-iam", humanScopes=["mcp.connect"])
     a.update(m8Uid=11234, storeSourceSha256=access.STORE_SOURCE)

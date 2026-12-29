@@ -9,7 +9,7 @@ import unittest
 from uuid import uuid4
 
 import test_site_access as fixtures
-from tools.row_model_profiles import load
+from tools.row_model_profiles import H, load
 from tools.site_profile import authorization as auth
 from tools.site_profile.authorization_step import check_policy, next_action
 
@@ -56,14 +56,6 @@ class Authorization(unittest.TestCase):
                           if g["capabilityId"] == auth.access.MANAGE],
                          [ROLES["amministratore"]])
 
-    def test_policy_watched_after_installation(self):
-        watched = auth.access.installed_policy(self.plan)
-        self.published(1)
-        active = self.db["active"]
-        catalogue = self.db["roles"][0]["payload"]
-        self.assertEqual(watched, dict(target=self.plan["target"], bundle=active["bundleId"], version=active["version"],
-                                       assignments=len(catalogue["assignments"]), grants=len(active["grants"])))
-
     def installed(self):
         from tools.site_profile import first_site
         from tools.module_release.contract import digest
@@ -71,12 +63,15 @@ class Authorization(unittest.TestCase):
         self.site = first_site.issue(self.site, start)
         self.routes = auth.access.controls(self.site, auth.access.origins(self.site))["routes"]
         self.plan["routesSha256"] = digest(self.routes)
+        card, = self.plan["proposals"]
+        ids = sorted({g["capabilityId"] for g in self.plan["bundle"]["grants"] + card["members"]})
+        self.plan["registrations"] = [dict(descriptor=dict(capabilityId=key)) for key in ids]
         auth.compile_policy(self.site, self.plan)
         self.published(1)
-        end = self.site["access"]["policyUntil"]
         def snapshot(day):
             now = start + timedelta(days=day)
-            row = dict(auth.access.installed_policy(self.plan), complete=True, until=end,
+            row = dict(auth.access.installed_policy(self.plan), closed=True, latest=2,
+                       contentHash=H(self.db["active"]),
                        completedAt=now.isoformat(), active=self.db["active"], roles=self.db["roles"],
                        bindings=self.db["bindings"])
             return now.timestamp(), copy.deepcopy(row)
@@ -92,51 +87,60 @@ class Authorization(unittest.TestCase):
             with self.assertRaises(ValueError):
                 next_action(plan, self.db, self.iam)
 
-    def test_renewal_window_and_revocation(self):
+    def test_later_policy_and_revocation(self):
         from scripts.a5 import policy
         snapshot = self.installed()
-        def review(day):
+        for day in (0, 60, 90, 91, 365):
             now, state = snapshot(day)
-            return policy.observe(self.plan, state, self.routes, now)["review"]
-        self.assertIsNone(review(59))
-        card = review(60)
-        self.assertFalse(card["enabled"])
-        self.assertEqual(card["planSha256"], review(89)["planSha256"])
-        now, state = snapshot(60 + 8/24)
+            self.assertEqual(policy.observe(self.plan, state, self.routes, now)["temporary"], [])
+        active = state["active"]
+        state["latest"] = state["version"] = active["version"] = 4
+        state["bindings"][0].update(revision=2, role="nuovo")
+        revoked = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
+        active["grants"].remove(revoked)
+        def observe():
+            state["contentHash"] = H(active)
+            return policy.observe(self.plan, state, self.routes, now)
+        self.assertEqual(observe()["grants"], len(active["grants"]))
+        assignment = state["roles"][0]["payload"]["assignments"].pop()
+        with self.assertRaisesRegex(ValueError, "revoca del ruolo"):
+            observe()
+        active["grants"] = [g for g in active["grants"]
+                            if g["grantId"] != auth.role_grant_id(self.plan["tenant"], assignment["assignmentId"],
+                                                                  g["capabilityId"])]
+        self.assertEqual(observe()["assignments"], len(auth.ROLES)-1)
+        self.assertNotIn(revoked, active["grants"])
+        temporary = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
+        temporary["validUntil"] = "2033-01-03T00:00:00Z"
+        service = active["grants"][0]
+        service["validUntil"] = "2033-01-02T00:00:00Z"
+        self.assertEqual(observe()["temporary"], [service["validUntil"], temporary["validUntil"]])
+        for end in (None, "", "forever", "2033-01-01", "2030-01-01T00:00:00Z"):
+            temporary["validUntil"] = end
+            with self.assertRaises(ValueError):
+                observe()
+        del temporary["validUntil"]
         with self.assertRaises(ValueError):
-            policy.candidate(card, self.plan, state, self.routes, now)
-        card = review(89)
-        self.assertIsNone(review(90))
-        self.assertIsNone(review(91))
-        now, state = snapshot(91)
-        with self.assertRaises(ValueError):
-            policy.candidate(card, self.plan, state, self.routes, now)
-        for day in (89, 89.25):
-            now, state = snapshot(day)
-            draft = policy.candidate(card, self.plan, state, self.routes, now)
-            self.assertFalse(draft["enabled"])
-            end = now + 90*86400
-            self.assertEqual([policy.expiry.instant(r["policyUntil"]) for r in draft["routes"]
-                              if r["operation"] == "PREFLIGHT"], [end])
-            for item in draft["policy"]["grants"] + draft["roles"][0]["payload"]["assignments"]:
-                self.assertEqual(policy.expiry.instant(item["validFrom"]), now)
-                self.assertEqual(policy.expiry.instant(item["validUntil"]), end)
-            self.assertEqual(state, snapshot(day)[1])
-            for change in (lambda s: s["active"]["grants"].pop(),
-                           lambda s: s["active"]["grants"][0].update(servicePrincipalId="other"),
-                           lambda s: s["roles"][0]["payload"]["assignments"].pop(),
-                           lambda s: s["bindings"].clear(), lambda s: s.update(version=3)):
-                altered = copy.deepcopy(state)
-                change(altered)
-                with self.assertRaises(ValueError):
-                    policy.candidate(card, self.plan, altered, self.routes, now)
+            observe()
+
+    def test_observer_rejects_drift(self):
+        from scripts.a5 import policy
+        snapshot = self.installed()
+        for change in (lambda s: s.update(latest=3), lambda s: s.update(closed=False),
+                       lambda s: s["bindings"].clear(), lambda s: s["roles"][0]["payload"]["assignments"].pop(),
+                       lambda s: s.update(target={}), lambda s: s["active"]["grants"][0].update(servicePrincipalId="other"),
+                       lambda s: s["active"]["grants"].pop()):
+            now, state = snapshot(365)
+            change(state)
+            state["contentHash"] = H(state["active"])
+            with self.assertRaises(ValueError):
+                policy.observe(self.plan, state, self.routes, now)
 
     def test_reader_is_bound_to_the_installed_plan(self):
         from scripts.a5 import policy
         from pathlib import PurePosixPath
         self.installed()
-        inv = dict(root="/site", generation="test", policy=auth.access.installed_policy(self.plan),
-                   policyUntil=self.site["access"]["policyUntil"])
+        inv = dict(root="/site", generation="test", policy=auth.access.installed_policy(self.plan))
         files = {"authorization.json": json.dumps(self.plan).encode(),
                  "tls.json": json.dumps(dict(inventory=inv)).encode()}
         pins = {k:policy.sha256(v).hexdigest() for k,v in files.items()}
@@ -157,7 +161,7 @@ class Authorization(unittest.TestCase):
             with self.assertRaises(ValueError):
                 generate()
 
-    def test_durable_observer_wait_and_reboot_after_expiry(self):
+    def test_durable_observer_wait_and_reason(self):
         from scripts.a5 import policy
         from tools.site_profile import expiry
         from tools.module_release.contract import digest
@@ -169,26 +173,19 @@ class Authorization(unittest.TestCase):
         (live/"authorization.json").write_text(json.dumps(self.plan))
         (self.root/"rotte.json").write_text(json.dumps(dict(routes=self.routes)))
         expected = auth.access.installed_policy(self.plan)
-        cfg = dict(root=str(self.root), policyUntil=self.site["access"]["policyUntil"], policy=None, generation="test")
-        binding = dict(generation="test", policy=expected, until=cfg["policyUntil"])
+        cfg = dict(root=str(self.root), policy=None, generation="test")
+        binding = dict(generation="test", policy=expected)
         source = dict(expected=binding, plan=digest(self.plan))
         (journal/"policy-source.json").write_text(json.dumps(source))
-        for day, expected_state in ((0, "ACTIVE"), (60, "DECISION_REQUIRED"),
-                                    (89, "DECISION_REQUIRED"), (91, "EXPIRED")):
+        for day in (0, 365):
             now, state = snapshot(day)
-            if day == 91:
-                with self.assertRaises(ValueError):
-                    expiry.policy(cfg, now)
             with patch.object(policy, "read", return_value=state), patch.object(policy.time, "time", return_value=now):
                 self.assertEqual(policy.refresh(source, journal), 0)
-            end = expiry.policy(cfg, now)
-            row = dict(until=cfg["policyUntil"], level=expiry.threshold(end-now))
-            expiry.policy_notice(row, now)
-            self.assertEqual(row["state"], expected_state)
+            self.assertEqual(expiry.policy(cfg, now), [])
             verified = journal/"policy/verified.json"
             last = verified.read_bytes()
             self.assertNotIn(b"servicePrincipalId", last)
-            if day == 60:
+            if day == 0:
                 with patch.object(policy, "read", side_effect=TimeoutError):
                     self.assertEqual(policy.refresh(source, journal), 75)
                 with self.assertRaises((ValueError, KeyError)):
@@ -198,6 +195,7 @@ class Authorization(unittest.TestCase):
         with patch.object(policy, "read", return_value=state), patch.object(policy.time, "time", return_value=now):
             self.assertEqual(policy.refresh(source, journal), 2)
         self.assertEqual(last, verified.read_bytes())
+        self.assertIn("Impronta", load(journal/"policy/status.json")["reason"])
 
     def test_draft_recovery_and_latch(self):
         self.assertEqual(self.advance()["action"], "CREATE_DRAFT")

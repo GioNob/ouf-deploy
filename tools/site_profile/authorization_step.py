@@ -127,11 +127,9 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
     active = db["active"]
     bundle = plan["bundle"]
     now = datetime.now(timezone.utc)
-    start, end = validity(plan)
+    start = validity(plan)
     if now < datetime.fromisoformat(start.replace("Z", "+00:00")):
         raise TimeoutError
-    require(now < datetime.fromisoformat(end.replace("Z", "+00:00")),
-            "Validità terminata")
     if active is None:
         if db["closed"] is not False or db["versions"]:
             raise TimeoutError

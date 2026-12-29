@@ -749,14 +749,9 @@ class Host:
                 reader = "ouf-permessi-csv.service"
                 install_units({UNITS/reader:policy.unit(self.root, REPO, batch)})
                 run("systemctl", "enable", reader)
-                run("systemctl", "start", reader, wait=True)
                 probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
                 require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
                 directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
-                current = clocked(directory/"scadenze.json")["items"]["policy"]
-                if current["state"] == "VERIFY":
-                    raise TimeoutError
-                require(current["state"] == "ACTIVE", "Verificare la validità dei permessi CSV")
                 items = clocked(directory/"giornale.json")["items"]
                 from tools.cert_autorenew import manager
                 if any(items.get(k, {}).get("phase") != manager.DONE

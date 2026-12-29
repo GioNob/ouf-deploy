@@ -317,10 +317,12 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(1)
         artifact["expired"] = False
-        report["items"]["policy"] = dict(level=expiry.UNKNOWN)
+        report["items"]["permesso-1"] = dict(level=0, until=report["checkedAt"], temporaryPermission=True)
+        check(1)
+        report["items"]["gateway"] = dict(level=expiry.UNKNOWN)
         with self.assertRaises(TimeoutError):
             check(1)
-        del report["items"]["policy"]
+        del report["items"]["gateway"]
         with self.assertRaises(ValueError):
             check(1)
         with tempfile.TemporaryDirectory() as tmp:

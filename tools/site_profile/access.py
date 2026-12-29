@@ -1,6 +1,6 @@
 """D-213 offline access projection. Inputs are public contracts and references only."""
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 import copy
 import hashlib
@@ -295,7 +295,7 @@ def controls(site, urls):
         if rule["operation"] in ("PREFLIGHT", "CHECK"):
             row["exchangeUrl"] = urls["exchange"] + path
         if rule["operation"] == "PREFLIGHT":
-            row.update(policyUntil=a["policyUntil"], fetchScope="ouf.object-storage.content.read",
+            row.update(fetchScope="ouf.object-storage.content.read",
                        gatewayCertificateSha256="sha256:" + a["pins"]["gateway"])
         routes.append(row)
     return dict(routes=routes)
@@ -443,7 +443,7 @@ def spaces(site, uids):
 def prepare(site, folder, staging, uids):
     a = site["access"]
     cert = a.get("certificateSettings")
-    fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
+    fields(a, "m8Uid storeSourceSha256 clients pins storage privateHost exchangeHost privatePort m8Host m8Ip m8Port "
            "statePort installationId timeoutSeconds catalogHash openData control gateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
            "operatorRole owner renewSeconds certificates codeRoot"
@@ -476,9 +476,7 @@ def prepare(site, folder, staging, uids):
             and len(set(pins.values())) == len(pins) and contract.matches("sha256:" + contract.SHA, a["catalogHash"]),
             "Certificate or catalog pin")
     require(type(a["renewSeconds"]) is int and 1 <= a["renewSeconds"] <= 60, "Renewal interval")
-    start, end = [datetime.strptime(a[k], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                  for k in ("eligibleFrom", "policyUntil")]
-    require(start < end and end > datetime.now(timezone.utc), "CSV policy expiry")
+    datetime.strptime(a["eligibleFrom"], "%Y-%m-%dT%H:%M:%SZ")
     data = _open_data_projection(open_data_settings(a["openData"]))
     require(data["publicOrigin"] == urls["public"] and data["tenant"] == site["tenant"]
             and all(data["switches"].values()) and a["reviewOffice"] in data["offices"], "Open data binding")
@@ -634,16 +632,13 @@ def inventory(site):
     storage = a["storage"]
     return dict(root=site["root"], storageRoot=storage["root"],
                 storageTls=storage["configDir"]+"/"+storage["renewal"]["server"]["tlsDir"],
-                policyUntil=a["policyUntil"], generation=storage["generation"], caSha256=site["files"]["ca.pem"])
+                generation=storage["generation"], caSha256=site["files"]["ca.pem"])
 
 
 def installed_policy(permissions):
-    # One bootstrap publication, then the single card.
-    card, = permissions["proposals"]
-    catalogue, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
-    return dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"], version=2,
-                assignments=len(catalogue["assignments"]),
-                grants=len(permissions["bundle"]["grants"]) + len(card["members"]))
+    # Bootstrap and the installation card establish the first operational version.
+    bundle = permissions["bundle"]
+    return dict(target=permissions["target"], bundle=bundle["bundleId"], version=bundle["version"] + 1)
 
 
 def jobs(site, staging, ctx, permissions, profiles, plan):

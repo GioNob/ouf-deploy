@@ -79,7 +79,7 @@ def inventory(base, code, gen, network, image):
                            readiness=dict(port=8080, path="/health/ready", acceptStatus=[204]))
     inv = dict(root=str(base), storageRoot=str(base/"unused"), generation=gen, realm="lab",
                stores={}, docker=services, network=gen, networkId=network, socket=SOCKET,
-               policyUntil="2030-01-01T00:00:00Z", caSha256=authority.digest(Path(ca).read_bytes()))
+               caSha256=authority.digest(Path(ca).read_bytes()))
     table.write_units(base, site, inv, rows)
     return dict(inventory=inv, rows=rows)
 
