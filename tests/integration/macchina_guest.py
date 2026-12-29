@@ -73,6 +73,14 @@ def effect(root, phase):
     if phase == "deposito":
         cid = Path(read(draft/"storage.json")["root"])/"cid"
         return cid.is_file() and bool(re.fullmatch("[a-f0-9]{64}", cid.read_text()))
+    if phase == "iam":
+        # The approval wait is not a cut. Wait for the real first startup,
+        # after the database receipt and the read-only configuration.
+        if not (root/"servizi/keycloak.conf").is_file():
+            return False
+        name = read(draft/"d213.json")["recovery"]["services"]["iam"]["name"]
+        return bool(re.fullmatch("[a-f0-9]{64}", run("docker", "ps", "-q", "--no-trunc",
+                                                    "--filter", "name=^/"+name+"$")))
     if phase == "materiali":
         m8 = Path(read(draft/"m8-init.json")["root"])
         return (m8/"generation").is_file() and (m8/"state/operations.db").is_file()
@@ -118,7 +126,7 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
                     return 75
                 if small:
                     pending = Path("/run/prova977-deposito").exists()
-                elif phase in ("deposito", "materiali"):
+                elif phase in ("deposito", "materiali", "iam"):
                     pending = effect(root, phase)
                 else:
                     pending = any(p.is_file() and read(p)["pending"] == phase for p in journals)
@@ -205,17 +213,16 @@ def expected_levels(root, profile):
 
 def certificate_status(status, output):
     # 'stato' prints a complete JSON document followed by summary lines.
-    # The volatile policy observation is independent and is verified via
-    # Authorization and IAM below. No TLS row can be missing or pending.
+    # The durable observation and the independent ACTIVE/IAM read must both agree.
     text = output.decode()
     data, end = json.JSONDecoder().raw_decode(text)
     items = data["items"]
-    require({"ca", "storage", "storage-ca", "gateway", "iam", "public", "postgres", "m8"} <= items.keys())
+    require({"ca", "storage", "storage-ca", "gateway", "control", "iam", "public", "postgres", "m8"} <= items.keys())
     require(all(row["level"] is None and not row.get("pending") and row.get("phase") != "in attesa"
                 for key, row in items.items() if key != "policy"))
     lines = text[end:].strip().splitlines()
-    require((status == 0 and not lines) or (status == 75 and lines == ["policy da verificare."]
-            and items["policy"]["level"] == "da verificare"))
+    require(status == 0 and not lines and items["policy"]["level"] is None
+            and items["policy"]["state"] == "ACTIVE")
 
 
 def inventory(small, restart, root=None):
@@ -230,6 +237,7 @@ def inventory(small, restart, root=None):
             require(run("systemctl", "is-enabled", timer) == "enabled")
             require(run("systemctl", "is-active", timer) == "active")
         run("ouf-stato")
+        require(run("systemctl", "is-enabled", "ouf-permessi-csv.service") == "enabled")
         certs = sp.run(["ouf-certificati", "stato"], capture_output=True, timeout=90)
         certificate_status(certs.returncode, certs.stdout)
         profile = read(PROFILE)
@@ -302,12 +310,25 @@ def site_checks(root):
             generation.verify(store, read(base/store["configDir"]/"s3.json"), False)
             point = 31
             runtime.ready(read(root/"tls.json"), "m8", 5)
+            point = 37
+            from tools.site_profile import control
+            runtime.ready(read(root/"tls.json"), "control", 5)
+            proof = read(root/"journal/servizi.json")["done"]["control"]
+            require(read(PROFILE)["generation"]["active"][site["access"]["control"]["container"]] == proof["cid"])
+            for name in proof["collectors"]:
+                require(run("systemctl", "is-enabled", name) == "enabled")
+                require(run("systemctl", "is-active", name) == "active")
+            control.observed(root, time.time())
             cfg = read(MEDIA/"servizi.json")
             point = 32
             etcd = site["recovery"]["etcd"]
             status, body = request(cfg["addresses"]["etcd"], etcd["port"], "/health")
             require(status == 200 and str(json.loads(body)["health"]).lower() == "true")
             point = 33
+            from scripts.a5.endpoints import issuer_key
+            from tools.site_profile import keycloak
+            keycloak.verify(site, batch["instanceReceipt"])
+            require(issuer_key(site, cfg["addresses"]["iam"]) == (work/"issuer.pem").read_bytes())
             class User(Lab):
                 def read(self, role):
                     if role.startswith("user-"):
@@ -324,7 +345,11 @@ def site_checks(root):
             active = authorization_step.administrative(
                 dict(method="GET", path=authorization_step.API+"/policies/active"), user.public, user.bearer, user.send)
             authorization_step.check_policy(plan, active["policy"], 2)
-            require(user.iam_state(plan)["bootstrap"] is False)
+            from tools.collaudo import checks as audit
+            from tools.collaudo.report import Report
+            report = Report("IAM")
+            audit.iam(plan, user.iam_state(plan), report)
+            require(report.result()["codice"] == 0)
             point = 35
             releases = json.loads(run(sys.executable, "-I", "-B", Path(site["access"]["codeRoot"])/"scripts/ouf-rilasci",
                                       "--json"))
@@ -470,6 +495,22 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
         writes(small, nonce)
     elif action == "diagnosi":
         diagnose(Path(path))
+    elif action == "collaudo":
+        require(not small)
+        root = Path(path)
+        code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
+        kind = "leggi" if phase == "-" else phase
+        # prova waits for the real end of a token, so it needs more than its declared lifetime.
+        result = sp.run([sys.executable, "-I", "-B", code/"scripts/ouf-collaudo", kind, root, "--json"],
+                        timeout=330 if kind == "leggi" else 2700, capture_output=True)
+        doc = json.loads(result.stdout)
+        require(doc["versione"] == "ouf.collaudo.v1" and doc["codice"] == result.returncode)
+        counts = [[row[k] for k in ("conforme", "difforme", "non verificabile")] for row in doc["aree"].values()]
+        print(json.dumps(counts if kind == "leggi" else dict(
+            conteggi=counts, attese=doc["attese"], incomplete=doc["incomplete"],
+            righe=[[r[k] for k in ("area", "punto", "esito", "motivo")]
+                   for r in doc["controlli"] if r["esito"] != "conforme"])))
+        return result.returncode
     elif action == "verifica":
         if not small:
             mount()

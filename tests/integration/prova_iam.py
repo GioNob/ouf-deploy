@@ -1,15 +1,9 @@
 """Synthetic users on an isolated .test realm. No direct grants for the OUF clients."""
-import base64
-import hashlib
-import html
-import json
-import re
-import secrets
-import time
-from urllib.parse import urlsplit, parse_qs, urlencode, urljoin
+from urllib.parse import urlsplit
 
 from tools.row_model_profiles import load, require, uuid
-from tools.site_profile import access, authorization_step as step
+from tools.collaudo.people import Session
+from tools.site_profile import authorization_step as step
 from site_authorization_iam import project
 
 RETURN = "http://127.0.0.1/return"
@@ -23,54 +17,15 @@ def realm(site, out, read):
     return result
 
 
-class Lab:
+class Lab(Session):
+    """The product session, closed to every address outside the laboratory."""
     def __init__(self, root, site, *, base=None, admin="lab", callback=RETURN):
-        self.base = base or root/"new"
-        self.username, self.callback = admin, callback
-        import requests
+        super().__init__(base or root/"new", site, admin=admin, callback=callback)
         self.root = root
-        self.site = site
-        urls = access.origins(site)
-        self.public = urls["public"]
-        self.issuer = urls["issuer"]
-        self.iam = self.issuer.split("/realms/")[0]
-        self.http = requests.Session()
-        self.http.trust_env = False
-        self.http.verify = str(self.base/"ca.pem")
-        self.clients = site["access"]["clients"]
-        self.expiry = 0
 
-    def send(self, url, method="GET", **kwargs):
-        import requests
+    def guard(self, url):
         require(any(url.startswith(origin+"/") and urlsplit(origin).hostname.endswith(".test")
                     for origin in (self.iam, self.public)), "Destinazione fuori laboratorio")
-        try:
-            r = self.http.request(method, url, timeout=60, allow_redirects=False, **kwargs)
-        except requests.exceptions.SSLError:
-            raise ValueError("TLS laboratorio") from None
-        except requests.RequestException:
-            raise TimeoutError("HTTP_CONNECTION_FAILED") from None
-        step.http_result(r.status_code, r.headers.get("Retry-After"))
-        if r.status_code == 409 and url.startswith(self.public+step.CARDS):
-            return r
-        if r.status_code in (409,412) or (url.startswith(self.iam+"/") and r.status_code in (401,404)):
-            raise TimeoutError
-        require(r.status_code < 400, f"HTTP {r.status_code} {urlsplit(url).path}")
-        return r
-
-    def read(self, role):
-        return (self.base/"clients"/role).read_text()
-
-    def admin(self, path, method="GET", **kwargs):
-        # Temporary Keycloak administrator of the disposable master realm only.
-        if time.monotonic() >= self.expiry:
-            r = self.send(self.iam+"/realms/master/protocol/openid-connect/token", "POST",
-                          data=dict(grant_type="password", client_id="admin-cli", username=self.username,
-                                    password=self.read("master"))).json()
-            self.expiry = time.monotonic() + r["expires_in"] - 10
-            self.auth = {"Authorization":"Bearer "+r["access_token"]}
-        return self.send(self.iam+"/admin/realms/"+self.site["realm"]+"/"+path, method,
-                         headers=self.auth, **kwargs)
 
     def iam_state(self, plan):
         def get(path, fields, query=None):
@@ -85,39 +40,6 @@ class Lab:
         self.admin(path+"/optional-client-scopes/"+target["id"], "DELETE")
         user, = self.admin("users?exact=true&username=amministratore").json()
         self.admin("users/"+user["id"]+"/logout", "POST")
-
-    def login(self, url, callback, user="amministratore"):
-        self.http.cookies.clear()
-        data = None
-        for _ in range(14):
-            if url.split("?")[0] == callback:
-                return url
-            response = self.send(url, "POST" if data else "GET", data=data)
-            data = None
-            if response.is_redirect:
-                url = urljoin(url, response.headers["Location"])
-                continue
-            form = re.search(r'<form[^>]*action="([^"]+)"', response.text)
-            require(form and "password" in response.text, "Login laboratorio")
-            url = html.unescape(form[1])
-            require(url.startswith(self.issuer+"/"), "Form esterno")
-            data = dict(username=user, password=self.read("user-"+user))
-        raise TimeoutError
-
-    def bearer(self, scopes, user="amministratore"):
-        state = secrets.token_hex(16)
-        verifier = secrets.token_urlsafe(48)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        base = self.issuer+"/protocol/openid-connect/"
-        client = self.clients["human"]
-        args = dict(client_id=client, response_type="code", redirect_uri=self.callback, state=state,
-                    scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
-        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), self.callback, user)).query)
-        require(reply.get("state") == [state] and "code" in reply, "OAuth")
-        token = self.send(base+"token", "POST", data=dict(grant_type="authorization_code", client_id=client,
-                          code=reply["code"][0], client_secret=self.read("human"), redirect_uri=self.callback,
-                          code_verifier=verifier)).json()["access_token"]
-        return {"Authorization":"Bearer "+token}
 
     def execute(self, action, plan):
         op = action["action"]

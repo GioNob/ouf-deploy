@@ -40,7 +40,7 @@ ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "
 
 
 def run(*args, env=None, **options):
-    return subprocess.run(args, env=ENV | (env or {}), check=True, stderr=subprocess.DEVNULL,
+    return subprocess.run(args, env=ENV | (env or {}), check=True, stderr=options.pop("stderr", subprocess.DEVNULL),
                           stdout=options.pop("stdout", subprocess.PIPE), **options)
 
 

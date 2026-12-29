@@ -31,7 +31,7 @@ jobs:
   plan:
     needs: intent
     name: plan ${{ needs.intent.outputs.digest }}
-    runs-on: &host [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: &host [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     permissions: &read {contents: read, actions: read, deployments: read}
     timeout-minutes: 10
     env:

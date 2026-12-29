@@ -1,6 +1,6 @@
 """D-213 offline access projection. Inputs are public contracts and references only."""
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 import copy
 import hashlib
@@ -15,17 +15,19 @@ from tools.iam_profile import plan
 from tools.module_release import contract, frame_spec
 from tools.row_model_profiles import channels, load, require, fields
 from .generate import _publisher, _write
+from . import evidence
 from .schema import open_data_settings
 from .projections import _open_data_projection
 
 SERVICES = {"ouf-mcp-server": "mcp", "mcp-operational-aggregate": "mcp", "ouf-onboarding": "onboarding",
             "ouf-semantic-registry": "semantic", "ouf-ingestion-runtime": "ingestion",
-            "ingestion-acquisition-reader": "ingestion", "ouf-udp-object-resolution": "udp",
-            "udp-acquisition-reader": "udp", "ouf-gateway-control-plane": "control"}
+            "ouf-udp-object-resolution": "udp",
+            **{key: key for key in evidence.PROFILES}, "ouf-gateway-control-plane": "control"}
 CSV = ("onboarding", "authorization", "ingestion", "udp")
 CALLERS = dict(M="mcp", S="semantic", O="onboarding", I="ingestion", U="udp")
 BASE = "ouf.onboarding.configuration.read ouf.semantic.read"
 POLICY = "authorization.bundle.read"
+IDENTITY = "ouf.udp.identity.attestation.read"
 MANAGE = "ouf.certificate-settings.manage"
 READ = "ouf.certificate-settings.read"
 
@@ -35,9 +37,26 @@ def origins(site):
     issuer = "https://" + site["iamHost"] + ("" if site["iamPort"] == 443 else ":" + str(site["iamPort"]))
     public = "https://" + site["domain"] + ("" if site["gatewayPort"] == 443 else ":" + str(site["gatewayPort"]))
     return dict(issuer=issuer + "/realms/" + site["realm"], public=public,
+                services=f"https://{a['privateHost']}:{site['gatewayPort']}",
                 private=f"https://{a['privateHost']}:{a['privatePort']}",
                 exchange=f"https://{a['exchangeHost']}:{a['privatePort']}",
                 m8=f"https://{a['m8Host']}:{a['m8Port']}")
+
+
+NATIVE = {"codelist-probe-snapshot": ("probe", "PROBE_SNAPSHOT", "probe"),
+          "codelist-snapshot": ("snapshot", "SNAPSHOT", "read")}
+CONTROL = {"execute-ouf.gateway.operations."+op for op in ("incidents", "summary")}
+
+
+def native_sources(sources):
+    # Lua selects by H(tenant, sourceId, generation, collection), never by user URL.
+    require(isinstance(sources, dict) and len(json.dumps(sources, separators=(",", ":"))) <= 131000, "Native registry")
+    for key, node in sources.items():
+        fields(node, "host port")
+        require(contract.matches("sha256:"+contract.SHA, key) and type(node["port"]) is int and 0 < node["port"] < 65536
+                and contract.matches(r"[a-z0-9][a-z0-9.-]{0,252}", node["host"])
+                and not node["host"].endswith(".invalid"), "Native source")
+    return sources
 
 
 def gateway_values(site, urls, data):
@@ -52,10 +71,22 @@ def gateway_values(site, urls, data):
         values["gateway.rowModel.clientCertSha256." + role] = a["pins"][role]
         values["iam.workloadClients." + ("mcpServer" if role == "mcp" else role)] = c[role]
     values["iam.workloadClients.sourceOnboarding"] = c["onboarding"]
+    readers = evidence.profiles(site)
     for service, role in SERVICES.items():
+        if role in evidence.PROFILES:
+            if role not in readers:
+                continue
+            values["services.bindings." + service] = readers[role]["container"]
+            values["services.ports." + service] = readers[role]["port"]
+            continue
         row = a["control"] if role == "control" else site["modules"][role]
         values["services.bindings." + service] = row["container"]
         values["services.ports." + service] = row["port"]
+    if "sources" in a["control"]:
+        sources = native_sources(a["control"]["sources"])
+        node = sources[min(sources)] if sources else dict(host="non-configurato.invalid", port=8443)
+        values["services.bindings.ouf-source-api-adapter"] = node["host"]
+        values["services.ports.ouf-source-api-adapter"] = node["port"]
     for key, value in data["bindings"]["gateway.rateLimits.openData"].items():
         values["gateway.rateLimits.openData." + key] = value
     values["gateway.rowModel.semanticOriginUrl"] = peer(site, "semantic")
@@ -117,17 +148,57 @@ def verified(folder, candidate, computed):
         raise ValueError("Gateway bundle rejected") from None
 
 
+def policy_callers(body, clients):
+    """Expand only the closed list of SERVICE callers on the signed read route."""
+    labels, plugins = body["labels"], body["plugins"]
+    current = ("mcp", "ingestion", "udp", "semantic")
+    extra = ("control", *evidence.PROFILES)
+    def allow(roles):
+        return "local allowed_services={" + ",".join(
+            '[ctx.matched_route.value.labels["ouf-'+k+'-workload"]]=true' for k in roles) + "};"
+    functions = plugins["serverless-post-function"]["functions"]
+    require(body["methods"] == ["GET"] and labels.get("ouf-capability") == POLICY
+            and plugins["openid-connect"]["required_scopes"] == [POLICY]
+            and all(labels.get("ouf-"+k+"-workload") == clients[k] for k in current)
+            and len(functions) == 1 and functions[0].count(allow(current)) == 1
+            and 'local allowed_actors={["SERVICE"]=true};' in functions[0], "Policy workload guard")
+    for role in extra:
+        labels["ouf-"+role+"-workload"] = clients[role]
+    functions[0] = functions[0].replace(allow(current), allow((*current, *extra)))
+
+
 def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
+    from .foundation import ingress_rows
+    ingress_rows(site, bundle["resources"])
     projected = copy.deepcopy(bundle)
     destinations = {(row["container"], row["port"]): name for name, row in site["modules"].items()}
-    ctrl = site["access"]["control"]
+    ctrl = site["access"].get("control")
+    require(isinstance(ctrl, dict) and {"container", "port"} <= ctrl.keys(), "Gateway control required")
+    from tools.privileged_executor.gateway_policy import ROUTES
+    require("enabled" not in ctrl, "Gateway control required")
+    managed = "sources" in ctrl or "control" in site["access"].get("pins", {})
+    if managed:
+        require({"image", "ip", "uid", "sources"} <= ctrl.keys()
+                and "control" in site["access"].get("pins", {}) and "control" in site["access"].get("clients", {}),
+                "Gateway control profile")
+        sources = native_sources(ctrl["sources"])
+        require(contract.matches(contract.IMAGE, ctrl["image"]) and ctrl["container"] == site["access"]["installationId"]+"-control"
+                and ctrl["ip"] not in [site["access"]["m8Ip"], *(m["ip"] for m in site["modules"].values())],
+                "Gateway control identity")
+        ids = [r["id"] for r in projected["resources"] if r["kind"] == "routes"]
+        require(len(ids) == len(ROUTES) and set(ids) == ROUTES.keys(), "Gateway route inventory")
     require((ctrl["container"], ctrl["port"]) not in destinations, "Control and module listener collision")
     destinations[ctrl["container"], ctrl["port"]] = "control"
+    for role, row in evidence.profiles(site).items():
+        require((row["container"], row["port"]) not in destinations, "Reader listener collision")
+        destinations[row["container"], row["port"]] = role
     for r in projected["resources"]:
         if r["kind"] != "routes":
             continue
         body = r["body"]
+        if managed:
+            require(body.get("status", 1) == 1, "Gateway route disabled")
         if "upstream" not in body:
             urls = origins(site)
             require(r["id"] == "public-mcp-oauth-protected-resource"
@@ -139,30 +210,42 @@ def transport(site, bundle):
             continue
         upstream = body["upstream"]
         node, = upstream["nodes"]
-        if (node["host"], node["port"]) == ("non-configurato.invalid", 8443):
-            # The CSV lab has no Source API. Keep these two explicit reservations disabled.
-            paths = {"codelist-probe-snapshot": "probe", "codelist-snapshot": "snapshot"}
-            require(site["domain"].endswith(".test") and r["id"] in paths
-                    and body.get("host") == site["access"]["exchangeHost"]
-                    and body.get("uri") == "/api/internal/v1/sources/codelist/" + paths[r["id"]],
-                    "Gateway disabled adapter")
-            body["status"] = 0
+        rid = r["id"]
+        if rid in NATIVE:
+            suffix, _, _ = NATIVE[rid]
+            require(managed and body.get("host") == site["access"]["exchangeHost"]
+                    and body.get("uri") == "/api/internal/v1/sources/codelist/" + suffix
+                    and body.get("methods") == ["POST"] and upstream.get("scheme") == "https"
+                    and body.get("status", 1) == 1, "Gateway snapshot contract")
+            functions = body["plugins"]["serverless-post-function"]["functions"]
+            require(len(functions) == 1 and "OUF_CODELIST_NATIVE_BINDINGS" in functions[0], "Native mediation")
+            if sources:
+                require(dict(host=node["host"], port=node["port"]) == sources[min(sources)], "Native destination")
+            else:
+                require(site["domain"].endswith(".test") and (node["host"], node["port"]) ==
+                        ("non-configurato.invalid", 8443), "Native bindings required")
+                body["status"] = 0
             continue
         owner = destinations.get((node["host"], node["port"]))
         require(owner and upstream.get("scheme", "http") in ("http", "https"), "Gateway destination")
-        if owner == "control" and ctrl.get("enabled") is False:
-            require(site["domain"].endswith(".test") and r["id"] in {
-                "execute-ouf.gateway.operations.incidents", "execute-ouf.gateway.operations.summary"
-            } and body.get("uri") == "/internal/capabilities/v1/execute/"+r["id"][8:],
-                    "Gateway control reservation")
-            body["status"] = 0
+        if managed:
+            require(rid in ROUTES and SERVICES.get(ROUTES[rid].service) == owner, "Gateway route owner")
+        if managed and rid == "mcp-authorization-policy-bundle-read":
+            policy_callers(body, site["access"]["clients"])
+        if owner == "control" or rid in CONTROL:
+            require(managed and body.get("labels", {}).get("ouf-owner-key-env") == "GATEWAY_SUMMARY_KEY"
+                    and "X-OUF-Operational-Receipt" in body["plugins"]["serverless-post-function"]["functions"][0],
+                    "Gateway operational receipt")
+            require(owner == "control" and rid in CONTROL and body.get("status", 1) == 1
+                    and body.get("methods") == ["POST"]
+                    and body.get("uri") == "/internal/capabilities/v1/execute/"+rid[8:], "Gateway control route")
         path = body.get("uri", "")
         require(path != "/mcp" or owner == "mcp", "MCP destination")
         for prefix, target in (("/api/internal/v1/udp/", "udp"),
                                ("/api/internal/v1/ingestion/", "ingestion"),
                                ("/api/internal/v1/semantic/", "semantic")):
             require(not path.startswith(prefix) or owner == target, "Gateway route owner")
-        if owner in ("onboarding", "udp", "ingestion", "semantic"):
+        if owner in (*evidence.PROFILES, "control", "onboarding", "udp", "ingestion", "semantic"):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
     if "certificateSettings" in site["access"]:
@@ -215,7 +298,7 @@ def route_index(resources, site, data):
         if path == data["path"] + "/*":
             require(labels.get("ouf-file-stem") == data["fileStem"] and body["host"] == site["domain"],
                     "Open data route")
-        if body.get("host", site["domain"]) == site["domain"]:
+        if labels.get("ouf-exposure") == "public" and body.get("status", 1) == 1:
             public.add(path)
         if body.get("host") not in (a["privateHost"], a["exchangeHost"]):
             continue
@@ -248,7 +331,7 @@ def controls(site, urls):
         if rule["operation"] in ("PREFLIGHT", "CHECK"):
             row["exchangeUrl"] = urls["exchange"] + path
         if rule["operation"] == "PREFLIGHT":
-            row.update(policyUntil=a["policyUntil"], fetchScope="ouf.object-storage.content.read",
+            row.update(fetchScope="ouf.object-storage.content.read",
                        gatewayCertificateSha256="sha256:" + a["pins"]["gateway"])
         routes.append(row)
     return dict(routes=routes)
@@ -272,6 +355,14 @@ def tokens(site, index, routes, exchange):
         if role in (*CSV, "mcp") and r["method"] != "HEAD":
             scopes[role].add(r["scope"])
     scopes["ingestion"].add("ouf.internal.object-storage.read")
+    if "sources" in a["control"]:
+        for path, key, action in NATIVE.values():
+            row = exchange[key]
+            require((row["from"], row["to"], row["method"], row["path"], row["scope"]) ==
+                    ("I", "SOURCE", "POST", "/api/internal/v1/sources/codelist/"+path,
+                     "ouf.source.codelist.snapshot."+action), "Snapshot caller")
+            require(not any(row["scope"] in scopes[k] for k in scopes if k != "ingestion")
+                    and row["scope"] not in a["humanScopes"], "Snapshot reserved for Ingestion")
     files = {"udp": {"base": BASE, "policy": POLICY}, "ingestion": {"base": BASE, "policy": POLICY},
              "semantic": {"policy": POLICY}, "onboarding": {"objects": "ouf.internal.object-storage.read",
              "semantic": "ouf.semantic.read", "assess": "ouf.semantic.row-model.assess",
@@ -281,6 +372,14 @@ def tokens(site, index, routes, exchange):
     for role, mapping in files.items():
         for value in mapping.values():
             scopes[role].update(value.split())
+    if "control" in a["clients"]:
+        files["onboarding"]["udp-identity"] = IDENTITY
+        scopes["onboarding"].add(IDENTITY)
+        for role in evidence.profiles(site):
+            files[role] = {"policy": POLICY}
+            scopes[role].add(POLICY)
+        files["control"] = {"policy": POLICY}
+        scopes["control"].add(POLICY)
     scopes["mcp"].update((POLICY, "mcp.attempt.recover"))
     require(isinstance(a["humanScopes"], list) and "mcp.connect" in a["humanScopes"], "MCP human scope")
     scopes["human"].update(a["humanScopes"])
@@ -385,7 +484,7 @@ def spaces(site, uids):
 def prepare(site, folder, staging, uids):
     a = site["access"]
     cert = a.get("certificateSettings")
-    fields(a, "m8Uid storeSourceSha256 clients pins storage policyUntil privateHost exchangeHost privatePort m8Host m8Ip m8Port "
+    fields(a, "m8Uid storeSourceSha256 clients pins storage privateHost exchangeHost privatePort m8Host m8Ip m8Port "
            "statePort installationId timeoutSeconds catalogHash openData control gateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
            "operatorRole owner renewSeconds certificates codeRoot"
@@ -402,12 +501,13 @@ def prepare(site, folder, staging, uids):
     require(a["statePort"] != site["modules"]["mcp"]["port"] and
             all(0 < m["port"] <= 65535 for m in site["modules"].values()), "Listener port")
     clients, pins = a["clients"], a["pins"]
-    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + (" certificates" if cert else ""))
-    fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8")
-    fields(a["control"], "container port" + (" enabled" if "enabled" in a["control"] else ""))
-    require("enabled" not in a["control"] or
-            (a["control"]["enabled"] is False and site["domain"].endswith(".test")
-             and site["origin"].keys() == {"image", "networkId"}), "Control reservation")
+    control = " control " + " ".join(evidence.PROFILES) if "sources" in a["control"] else ""
+    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + control + (" certificates" if cert else ""))
+    fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8"+control)
+    fields(a["control"], "container port" + (" uid ip image sources" if control else ""))
+    if control:
+        uid = a["control"]["uid"]
+        require(type(uid) is int and 0 < uid < 2**31 and uid not in (*uids.values(), a["m8Uid"]), "Control UID")
     require(type(a["control"]["port"]) is int and 0 < a["control"]["port"] <= 65535, "Control port")
     require(site["audience"] not in clients.values() and len(set(clients.values())) == len(clients) and clients["mcp"] == site["client"]
             and all(contract.matches(contract.NAME, s) for s in [*clients.values(), a["control"]["container"],
@@ -417,9 +517,7 @@ def prepare(site, folder, staging, uids):
             and len(set(pins.values())) == len(pins) and contract.matches("sha256:" + contract.SHA, a["catalogHash"]),
             "Certificate or catalog pin")
     require(type(a["renewSeconds"]) is int and 1 <= a["renewSeconds"] <= 60, "Renewal interval")
-    start, end = [datetime.strptime(a[k], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                  for k in ("eligibleFrom", "policyUntil")]
-    require(start < end and end > datetime.now(timezone.utc), "CSV policy expiry")
+    datetime.strptime(a["eligibleFrom"], "%Y-%m-%dT%H:%M:%SZ")
     data = _open_data_projection(open_data_settings(a["openData"]))
     require(data["publicOrigin"] == urls["public"] and data["tenant"] == site["tenant"]
             and all(data["switches"].values()) and a["reviewOffice"] in data["offices"], "Open data binding")
@@ -451,7 +549,11 @@ def prepare(site, folder, staging, uids):
     producers = {}
     for role in sorted(files):
         owner = "onboarding" if role == "authorization" else role
-        if role == "certificates":
+        if role in evidence.PROFILES:
+            directory, gid = site["root"]+"/"+role+"-tokens", evidence.profiles(site)[role]["uid"]
+        elif role == "control":
+            directory, gid = site["root"]+"/control-tokens", a["control"]["uid"]
+        elif role == "certificates":
             directory, gid = tokens_root, cert["gid"]
         else:
             directory = next(b["source"] for b in mounts[owner] if b["target"] == "/tokens")
@@ -519,7 +621,7 @@ def check(site, ctx, profiles, staging):
         expected = dict(ctx["env"][role])
         if role == "mcp":
             expected.update(csv_config.mcp(site, ctx))
-            base = ctx["urls"]["public"] + "/internal/capabilities/v1/"
+            base = ctx["urls"]["services"] + "/internal/capabilities/v1/"
             expected.update(MCP_GATEWAY_ENDPOINT=base+"execute", MCP_GATEWAY_RECOVERY_ENDPOINT=base+"recovery",
                             MCP_AUTHORIZATION_BUNDLE_ENDPOINT=base+"authorization/policy-bundle/active",
                             MCP_OIDC_CLIENT_ID=site["client"],
@@ -543,7 +645,7 @@ def check(site, ctx, profiles, staging):
             if role == "onboarding":
                 baseline["ouf.runtime-publications.tenant-id"] = site["tenant"]
             else:
-                baseline["ouf.authorization.registry-url"] = (ctx["urls"]["public"] +
+                baseline["ouf.authorization.registry-url"] = (ctx["urls"]["services"] +
                     "/internal/capabilities/v1/authorization/policy-bundle/active")
             if role == "udp":
                 baseline["ouf.udp.codelist-index-directory"] = "/stato/indice"
@@ -573,16 +675,13 @@ def inventory(site):
     storage = a["storage"]
     return dict(root=site["root"], storageRoot=storage["root"],
                 storageTls=storage["configDir"]+"/"+storage["renewal"]["server"]["tlsDir"],
-                policyUntil=a["policyUntil"], generation=storage["generation"], caSha256=site["files"]["ca.pem"])
+                generation=storage["generation"], caSha256=site["files"]["ca.pem"])
 
 
 def installed_policy(permissions):
-    # One bootstrap publication, then the single card.
-    card, = permissions["proposals"]
-    catalogue, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
-    return dict(target=permissions["target"], bundle=permissions["bundle"]["bundleId"], version=2,
-                assignments=len(catalogue["assignments"]),
-                grants=len(permissions["bundle"]["grants"]) + len(card["members"]))
+    # Bootstrap and the installation card establish the first operational version.
+    bundle = permissions["bundle"]
+    return dict(target=permissions["target"], bundle=bundle["bundleId"], version=bundle["version"] + 1)
 
 
 def jobs(site, staging, ctx, permissions, profiles, plan):

@@ -7,11 +7,22 @@ from uuid import UUID
 from tools.iam_profile.plan import csv_additions
 from tools.module_release.contract import digest
 from tools.row_model_profiles import fields, load, require
-from . import access
+from . import access, evidence
 from .generate import _json, _write
 
+UNTIL_REVOKED = "UNTIL_REVOKED"
 ADMIN = "authorization.policy.admin"
 BOOT = "authorization.bootstrap"
+# Aggregate, workload and producer checks all use the same tenant decision.
+OPERATIONAL = {cap: (owner, scope)
+               for op, scope in (("summary", "operations.status.read"), ("incidents", "operations.incident.read"))
+               for owner, cap in (("ingestion", scope), ("mcp", "ouf.operations."+op),
+                                  ("gateway", "ouf.gateway.operations."+op), ("ingestion", "ouf.ingestion.operations."+op))}
+ACQUISITION = {
+    "ingestion": ("ingestion.run.read", "ingestion.contract.read", "ingestion.lineage.read"),
+    "udp": ("lineage.object.read", "lineage.property.read", "urban.object.read"),
+}
+DETAIL = ("ingestion.operations.read", "operations.incident.explain")
 FIRST = ("authorization.permissions.read", "authorization.permissions.propose")
 THS_ONLY = {"codelist.doubt.read", "codelist.doubt.decide"}
 ROLES = {
@@ -19,7 +30,8 @@ ROLES = {
                  "Serve per preparare righe, chiavi, colonne e significati.", """
         ouf.managed-source.file.upload ouf.managed-source.file.profile ouf.managed-source.preview
         ouf.managed-source.onboarding.create ouf.managed-source.onboarding.read
-        ouf.managed-source.onboarding.review.prepare ouf.source.analysis.table-review.read
+        ouf.managed-source.onboarding.review.prepare ouf.onboarding.revision.prepare ouf.onboarding.revision.read
+        ouf.source.analysis.table-review.read
         ouf.source.analysis.table-review.patch ouf.source.analysis.table-review.submit
         ouf.source.analysis.table-review.confirm ouf.semantic.search ouf.semantic.search.batch
         ouf.semantic.consultation.read ouf.semantic.discovery ouf.semantic.discovery.status
@@ -165,6 +177,23 @@ def prepare(site, onboarding, mcp, gateway):
     entries = catalogue(onboarding, mcp, gateway, certificates)
     humans = human_ids()
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
+    if "control" in site["access"]["clients"]:
+        manifest = _json((mcp/"internal/manifest/capabilities.json").read_bytes(), "MCP")
+        services.add(access.IDENTITY)
+        entries[access.IDENTITY] = dict(ownerRef="udp", descriptor=dict(capabilityId=access.IDENTITY,
+                                       operation="READ", allowedActors=["SERVICE"], requiredScope=access.IDENTITY))
+        reads = {cap: (owner, cap) for owner, caps in ACQUISITION.items() for cap in caps}
+        reads.update({cap: ("ingestion", cap) for cap in DETAIL})
+        reads["ouf.system.status"] = ("mcp", "operations.status.read")
+        for cap, (owner, scope) in (OPERATIONAL | reads).items():
+            if owner == "mcp":
+                item, = [v for v in manifest["capabilities"] if v["capabilityId"] == cap]
+                require(item["publicationState"] == "ACTIVE" and item["requiredAuthorizationCapability"] == scope
+                        and item["operationClass"] == "READ", "MCP operations "+cap)
+            entry = dict(ownerRef=owner, descriptor=dict(capabilityId=cap, operation="READ",
+                         allowedActors=["HUMAN"], requiredScope=scope))
+            require(entries.setdefault(cap, entry) == entry, "Capability operativa discordante "+cap)
+            humans.add(cap)
     if certificates:
         humans.add(access.MANAGE)
         services.add(access.READ)
@@ -186,7 +215,7 @@ def prepare(site, onboarding, mcp, gateway):
     matrix = load(gateway / "contracts/ouf.codelist-exchange.v1/routes.json")
     require(matrix["routes"] and digest(matrix) == a["exchangeSha256"],
             "Matrice degli scambi discordante")
-    scopes = {entries[k]["descriptor"]["requiredScope"] for k in human_ids()} | {"mcp.connect", "ouf.semantic.read"}
+    scopes = {entries[k]["descriptor"]["requiredScope"] for k in humans - {access.MANAGE}} | {"mcp.connect", "ouf.semantic.read"}
     scopes -= THS_ONLY
     require(set(a["humanScopes"]) <= scopes, "Scope HUMAN estraneo")
     site = dict(site, access=dict(a, humanScopes=sorted(scopes)))
@@ -216,9 +245,31 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def role_grant_id(tenant, assignment, capability):
+    return "ouf-role:" + sha(tenant)[:16] + ":" + sha(assignment + "\n" + capability)
+
+
+def validity(plan, observed=()):
+    """Check all installation grants, including proposal inputs and expanded roles."""
+    bundle = plan["bundle"]
+    card, = plan["proposals"]
+    items = bundle["grants"] + card["members"]
+    items.extend(observed)
+    for entry in card["arguments"]["entries"]:
+        if entry["operation"] == "REPLACE_ROLES":
+            items.extend(entry["roleCatalogue"]["assignments"])
+        else:
+            items.append(entry["grant"])
+    start = bundle["publishedAt"]
+    require(start and all(g.get("validFrom") == start and g.get("validUntil") == UNTIL_REVOKED for g in items),
+            "Permesso diverso dalla concessione fino a revoca")
+    return start
+
+
 def compile_policy(site, plan):
     a, tenant, roles = site["access"], site["tenant"], plan["roles"]
-    dates = dict(validFrom=a["eligibleFrom"], validUntil=a["policyUntil"])
+    require(a["eligibleFrom"], "Concedere i permessi sulla destinazione")
+    dates = dict(validFrom=a["eligibleFrom"], validUntil=UNTIL_REVOKED)
     bundle_id = "d213-" + digest([a["installationId"], tenant, plan["issuer"]])[:24]
 
     def grant(key, cap, client=None, **constraints):
@@ -237,6 +288,21 @@ def compile_policy(site, plan):
         return grant("d213-" + client + "-" + cap, cap, client, **constraints)
 
     grants = [service(row) for row in BASE]
+    if "control" in a["clients"]:
+        grants.extend(service((role, access.POLICY, None, None)) for role in ("control", *evidence.PROFILES))
+        grants.append(service(("onboarding", access.IDENTITY, "identity-preflight", None)))
+        # Bootstrap governed by the approval of the exact bundle. Both owners
+        # check the detail level, UDP also requires an explicit data label.
+        for cap in (*DETAIL, *(c for group in ACQUISITION.values() for c in group)):
+            limits = {} if cap in DETAIL else dict(allowedDataLabels=["OPEN"])
+            grants.append(grant("d213-evidence-"+cap, cap, externalRoleRef=roles["amministratore"],
+                                allowedDetailLevels=["TENANT_OPERATIONAL"], **limits))
+        grants.append(grant("d213-system-status", "ouf.system.status", externalRoleRef=roles["amministratore"],
+                            allowedDetailLevels=["PUBLIC_OPERATIONAL"]))
+        for cap in OPERATIONAL:
+            for level in ("base", "detail"):
+                detail = dict(allowedDetailLevels=["TENANT_OPERATIONAL"]) if level == "detail" else {}
+                grants.append(grant("d213-"+cap+"-"+level, cap, externalRoleRef=roles["amministratore"], **detail))
     if "certificateSettings" in a:
         grants.append(service(("certificates", access.READ, None, None)))
     # Preserve the initial grants. Admin authority comes from the protected binding.
@@ -263,7 +329,7 @@ def compile_policy(site, plan):
                                        permissions=[dict(capabilityId=c) for c in caps.split()]))
         catalogue["assignments"].append(dict(assignmentId=key, roleId=key, externalRoleRef=roles[key], **dates))
         for cap in caps.split():
-            gid = "ouf-role:" + sha(tenant)[:16] + ":" + sha(key + "\n" + cap)
+            gid = role_grant_id(tenant, key, cap)
             members.append(grant(gid, cap, externalRoleRef=roles[key]))
     step("Assegna i ruoli dell'ente per le pratiche CSV.", members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
 
@@ -309,6 +375,8 @@ def finish(site, ctx, staging, plan):
     # routes with no ouf-caller, and some service grants predate those labels.
     scopes = {k: set(v) for k, v in ctx["scopes"].items()}
     scopes["mcp"].update(("ouf.semantic.discovery", "ouf.semantic.consultation.read"))
+    if "control" in site["access"]["clients"]:
+        scopes["mcp"].update(scope for _, scope in OPERATIONAL.values())
     descriptors = {d["capabilityId"]: d for d in plan["bundle"]["capabilities"]}
     for role, cap, *_ in BASE + STABLE:
         scopes[role].add(descriptors[cap]["requiredScope"])

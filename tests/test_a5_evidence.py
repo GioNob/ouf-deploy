@@ -1,0 +1,260 @@
+"""Profili A5 e chiusura del filo MCP, senza accessi al runtime."""
+import copy
+from datetime import datetime
+import hashlib
+import json
+from io import BytesIO
+from zipfile import ZipFile
+import unittest
+
+import test_a5_consegna as fixtures
+from scripts.a5 import evidence as sql
+from scripts.a5.machine import Stop
+from tools.module_release.contract import digest
+from tools.row_model_profiles import load
+from tools.site_profile import access, authorization, continuity, d213, endpoints, evidence, recovery
+from tools.site_profile.generate import _write
+from tools.platform_restart.profile import ORDER, READERS
+
+
+class Mappings(unittest.TestCase):
+    def test_spring_boot_jar(self):
+        # Minimal constant pool, one method, runtime annotations at both levels.
+        def u(n, width=2):
+            return n.to_bytes(width, "big")
+
+        def attr(payload):
+            return u(1)+u(1)+u(len(payload), 4)+payload
+
+        def mapping(kind, path):
+            return u(kind)+u(1)+u(5)+b"["+u(1)+b"s"+u(path)
+
+        pool = ["RuntimeVisibleAnnotations", endpoints.MVC+"RestController;",
+                endpoints.MVC+"RequestMapping;", endpoints.MVC+"PostMapping;",
+                "value", "/proof", "/read", "/decoy"]
+        raw = (bytes.fromhex("cafebabe00000041")+u(len(pool)+1)
+               + b"".join(bytes([1])+u(len(s))+s.encode() for s in pool)
+               + bytes(10)+u(1)+bytes(6)+attr(u(1)+mapping(4,7))
+               + attr(u(2)+u(2)+u(0)+mapping(3,6)))
+        buf = BytesIO()
+        with ZipFile(buf, "w") as jar:
+            jar.writestr("BOOT-INF/classes/sample/AcquisitionEvidenceApi.class", raw)
+        with self.assertRaisesRegex(ValueError, "IngestionAcquisitionReadApplication"):
+            endpoints.inventory("ingestion", buf.getvalue(), {})
+        with ZipFile(buf, "a") as jar:
+            jar.writestr("org/springframework/boot/loader/launch/PropertiesLauncher.class", b"loader")
+            jar.writestr("BOOT-INF/classes/sample/IngestionAcquisitionReadApplication.class",
+                         b"Lsample/AcquisitionEvidenceApi;")
+        mains = {}
+        self.assertEqual(endpoints.inventory("ingestion", buf.getvalue(), mains),
+                         {("ingestion-acquisition-reader", "POST", "/proof/read")})
+        self.assertEqual(mains, {"ingestion":"sample.IngestionAcquisitionReadApplication"})
+
+
+class Readers(unittest.TestCase):
+    def setUp(self):
+        fixtures.Delivery.setUp(self)
+        kit = fixtures.kit
+        self.site = kit.first_site.issue(json.loads(kit.render(self.p, self.folder, self.data)["ingressi/sito.json"]),
+                                         datetime.fromisoformat(self.data["created"]))
+        site = self.site
+        site["files"]["ca.pem"] = "a"*64
+        site["origin"]["networkId"] = "b"*64
+        a = site["access"]
+        a["catalogHash"] = "sha256:"+digest("tables")
+        site["files"]["truststore"] = "d"*64
+        self.stage = self.tmp/"staging"
+        self.stage.mkdir()
+        self.plan = dict(tenant=site["tenant"], roles=site["authorization"]["roles"], issuer=access.origins(site)["issuer"],
+                         clients=a["clients"], registrations=[], target=None)
+        authorization.compile_policy(site, self.plan)
+        self.mains = {p.module: "example."+p.main for p in evidence.PROFILES.values()}
+        self.ctx = access.prepare(site, self.folder/"inbox", self.stage, {k:v[0] for k,v in d213.MODULES.items()})
+        self.readers = evidence.compile_profiles(site, self.ctx, self.stage, self.mains)
+
+    def test_isolation(self):
+        self.assertEqual(self.readers.keys(), set(READERS))
+        self.assertLess(ORDER.index(("gateway",)), ORDER.index(READERS))
+        self.assertLess(ORDER.index(READERS), ORDER.index(("mcp",)))
+        a = self.site["access"]
+        routes = load(self.stage/"gateway.json")["resources"]
+        for role, reader in self.readers.items():
+            parent = self.site["modules"][reader["module"]]
+            self.assertEqual(reader["image"], parent["ci"]["imageId"])
+            self.assertNotEqual(reader["container"], parent["container"])
+            self.assertIn("-Dloader.main="+self.mains[reader["module"]], reader["args"])
+            self.assertTrue(all(arg.endswith(",readonly") for arg in reader["args"] if arg.startswith("type=bind")))
+            self.assertNotIn("/storage", reader["mounts"].values())
+            actual = [dict(Source=s, Destination=d, RW=False, Type="bind") for s,d in reader["mounts"].items()]
+            self.assertTrue(sql.readonly(actual, reader))
+            actual[-1]["RW"] = True
+            self.assertFalse(sql.readonly(actual, reader))
+            self.assertEqual("/stato/giornale" in reader["mounts"].values(), reader["module"] == "ingestion")
+            self.assertEqual(self.ctx["producers"][role]["files"], {"policy":access.POLICY})
+            self.assertNotEqual(a["clients"][role], a["clients"][reader["module"]])
+            self.assertIn("/"+role+".pem", a["certificates"][role]["certificate"])
+            props = (self.stage/(role+".properties")).read_text()
+            self.assertIn("spring.datasource.username=evidence_"+reader["module"], props)
+            self.assertIn("spring.flyway.enabled=false", props)
+            self.assertNotIn("execution.enabled=true", props)
+            self.assertNotIn("spring.datasource.password", props)
+            self.assertIn("file:/config/"+role+".pem", props)
+            route, = [r for r in routes if r["kind"] == "routes" and fixtures.ROUTES[r["id"]].service == role]
+            self.assertEqual(route["body"]["upstream"]["nodes"][0]["host"], reader["container"])
+        with self.assertRaises(ValueError):
+            evidence.compile_profiles(self.site, self.ctx, self.stage, {})
+
+    def test_permissions(self):
+        a = self.site["access"]
+        grants = self.plan["bundle"]["grants"]
+        self.assertEqual(self.ctx["producers"]["onboarding"]["files"]["udp-identity"], access.IDENTITY)
+        self.assertNotIn("policy", self.ctx["producers"]["onboarding"]["files"])
+        self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == access.IDENTITY],
+                         [a["clients"]["onboarding"]])
+        for owner, caps in authorization.ACQUISITION.items():
+            for cap in caps:
+                row, = [g["constraints"] for g in grants if g["capabilityId"] == cap]
+                self.assertEqual(row["allowedDetailLevels"], ["TENANT_OPERATIONAL"])
+                self.assertEqual(row["allowedDataLabels"], ["OPEN"])
+                self.assertEqual(row["externalRoleRef"], self.plan["roles"]["amministratore"])
+        for role, reader in self.readers.items():
+            module = reader["module"]
+            peer = dict(postgresCid="a"*64, system="1", planSha256="b"*64)
+            receipt = dict(module=module, status="CREATED", postgresCid=peer["postgresCid"], system="1",
+                           instanceSha256=peer["planSha256"], planSha256="c"*64, roleOid=12, databaseOid=13,
+                           database="new_"+module)
+            batch = dict(instanceReceipt=peer, receipts={module:receipt})
+            script = sql.grants(batch, module, "a"*64)
+            self.assertIn("default_transaction_read_only=on", script)
+            self.assertIn("GRANT SELECT ON ", script)
+            self.assertNotIn("ALL TABLES", script)
+            self.assertEqual(script.count("GRANT "), 4)  # CONNECT, USAGE, SELECT, check WITH GRANT OPTION
+            receipt["system"] = "2"
+            with self.assertRaises(Stop):
+                sql.grants(batch, module, "a"*64)
+
+    def test_summary_and_identity(self):
+        for role in ("onboarding", "ingestion"):
+            d213.application(self.site, role, self.site["modules"][role], self.stage, [], self.ctx)
+        props = (self.stage/"ingestion.properties").read_text()
+        self.assertIn("ouf.summary.enabled=true", props)
+        self.assertIn("ouf.summary.receipt-key-file=/config/summary", props)
+        props = (self.stage/"onboarding.properties").read_text()
+        self.assertIn("ouf.onboarding.udp-identity.token-file=/tokens/onboarding/udp-identity", props)
+        self.assertIn("ouf.onboarding.udp-identity.gateway-url="+self.ctx["urls"]["public"], props)
+        self.assertNotIn("registry-token-file", props)
+
+    def test_manifest(self):
+        mcp = self.tmp/"manifest-source"
+        folder = mcp/"internal/manifest"
+        folder.mkdir(parents=True)
+        row = dict(toolName="demo", capabilityId="demo", toolEligible=True, mcpClass="MCP_TOOL", publicationState="ACTIVE")
+        _write(folder/"capabilities.json", dict(capabilities=[row,dict(row,capabilityId="off",publicationState="INACTIVE")]))
+        artifact = dict(capabilitiesSha256=hashlib.sha256((folder/"capabilities.json").read_bytes()).hexdigest())
+        self.assertEqual(continuity.active(mcp, artifact, {})[1], [row])
+        _write(folder/"codelist_doubts.json", dict(row, capabilityId="extension", toolName="extra"))
+        self.assertEqual(len(continuity.active(mcp, artifact, dict(OUF_MCP_CODELIST_DOUBTS_ENABLED="true"))[1]), 2)
+        with self.assertRaises(ValueError):
+            continuity.active(mcp, dict(capabilitiesSha256="0"*64), {})
+
+    def demo(self):
+        site, ctx, stage = self.site, self.ctx, self.stage
+        profiles = {}
+        for role, module in site["modules"].items():
+            mounts = list(ctx["mounts"][role])
+            env = d213.application(site, role, module, stage, mounts, ctx)
+            profiles[role] = dict(install=dict(env=[dict(name=k,value=v) for k,v in env.items()], binds=mounts),
+                                  journal=site["root"]+"/journal", gate=dict(command=["java"]), ci=module["ci"],
+                                  readiness=dict(port=module["port"]), container=module["container"],
+                                  resilience=dict(restart=True, memory=dict(limitBytes=512 << 20)))
+        access.write_producers(site, ctx, stage)
+        access.jobs(site, stage, ctx, None, profiles, dict(certFile=site["root"]+"/postgres-tls/server.crt"))
+        extra = dict(readers=self.readers, recovery=recovery.inventory(site, profiles, load(stage/"tls.json")["inventory"]))
+        cap = "ouf.ingestion.acquisition.read"
+        permission = "ingestion.lineage.read"
+        item = dict(capabilityId=cap, requiredAuthorizationCapability=permission, gatewayBindingRef="capability://"+cap,
+                    owner="ingestion", operationClass="READ", toolEligible=True, mcpClass="MCP_TOOL",
+                    toolName="proof", publicationState="ACTIVE")
+        extension = dict(item, capabilityId="off", toolName="off", publicationState="INACTIVE")
+        src = self.tmp/"source"
+        for path in fixtures.kit.SOURCES["mcp"]:
+            file = src/path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("")
+        path = src/"internal/manifest/capabilities.json"
+        path.write_text(json.dumps(dict(capabilities=[item])))
+        path.with_name("codelist_doubts.json").write_text(json.dumps(extension))
+        (src/"cmd/ouf-mcp/main.go").write_text('mux.Handle("/mcp", handler)\nNewWorkloadTokenSource(')
+        (src/"internal/adapter/httpclient/clients.go").write_text(
+            'switch in.CapabilityID {\n\tcase "'+cap+'":\n\t\tendpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + in.CapabilityID\n\t}\nc.TokenSource.Token(')
+        artifact = dict(capabilitiesSha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        plan = self.plan
+        plan["scopes"] = {k:sorted(v) for k,v in ctx["scopes"].items()}
+        plan["scopes"]["human"] = list(authorization.ACQUISITION["ingestion"])
+        plan["bundle"]["capabilities"] = [dict(capabilityId=c,allowedActors=["HUMAN"],requiredScope=c)
+                                          for c in plan["scopes"]["human"]]
+        _write(stage/"authorization.json", plan)
+        bundle = load(stage/"gateway.json")
+        by_id = {r["id"]:r["body"] for r in bundle["resources"]}
+        role = "ingestion-acquisition-reader"
+        target = self.readers[role]["endpoint"]
+        body = by_id["execute-ouf-ingestion-acquisition-read"]
+        body["labels"] = {"ouf-owner-key-env":"INGESTION_OWNER_KEY", "ouf-mcp-workload":site["client"]}
+        body["plugins"].update({"request-validation":dict(body_schema=dict(properties={
+            "CapabilityID":{"enum":[cap]}, "GatewayBindingRef":{"const":item["gatewayBindingRef"]},
+            "Owner":{"const":item["owner"]}})), "proxy-rewrite":dict(uri=target), "openid-connect":{},
+            "serverless-post-function":dict(functions=[" ".join(plan["scopes"]["human"])])})
+        policy = by_id["mcp-authorization-policy-bundle-read"]
+        policy["plugins"]["proxy-rewrite"] = dict(uri="/policy")
+        identity = by_id["onboarding-identity-preflight-read"]
+        identity["labels"] = {"ouf-source-onboarding-workload":site["access"]["clients"]["onboarding"]}
+        identity["plugins"]["openid-connect"] = dict(required_scopes=[access.IDENTITY])
+        (stage/"gateway.json").write_text(json.dumps(bundle))
+        handlers = {(role,"POST",target), ("udp","GET",identity["uri"]), ("onboarding","GET","/policy")}
+        return (site,stage,src,artifact,handlers,profiles,extra)
+
+    def test_composition(self):
+        args = self.demo()
+        continuity.check(*args)
+        proof = load(self.stage/"strumenti.json")
+        self.assertEqual(list(proof), ["proof"])
+        self.assertEqual(proof["proof"]["links"][0]["service"], "ingestion-acquisition-reader")
+
+    def test_broken_chain(self):
+        args = self.demo()
+        stage, extra = args[1], args[-1]
+        role = "ingestion-acquisition-reader"
+        for link in ("permission", "route", "service", "endpoint", "renewal", "credential", "service-grant", "mount", "tls"):
+            with self.subTest(link=link):
+                original = {p:p.read_bytes() for p in stage.iterdir() if p.is_file()}
+                current = copy.deepcopy(args)
+                if link == "permission":
+                    plan = load(stage/"authorization.json")
+                    plan["bundle"]["grants"] = [g for g in plan["bundle"]["grants"] if g["capabilityId"]!="ingestion.run.read"]
+                    (stage/"authorization.json").write_text(json.dumps(plan))
+                elif link == "service-grant":
+                    plan = load(stage/"authorization.json")
+                    plan["bundle"]["grants"] = [g for g in plan["bundle"]["grants"]
+                                                if g.get("servicePrincipalId") != plan["clients"][role]]
+                    (stage/"authorization.json").write_text(json.dumps(plan))
+                elif link == "tls":
+                    next(stage.glob("ouf-certificati.timer")).write_bytes(b"")
+                elif link == "mount":
+                    current[-1]["readers"][role]["args"].remove("--read-only")
+                elif link == "route":
+                    gw = load(stage/"gateway.json")
+                    gw["resources"] = [r for r in gw["resources"] if r["id"]!="execute-ouf-ingestion-acquisition-read"]
+                    (stage/"gateway.json").write_text(json.dumps(gw))
+                elif link == "service":
+                    del current[-1]["recovery"]["services"][role]
+                elif link == "endpoint":
+                    current[4].remove((role,"POST",extra["readers"][role]["endpoint"]))
+                elif link == "renewal":
+                    next(stage.glob("*-tokens-"+role+".timer")).write_bytes(b"")
+                else:
+                    (stage/("tokens-"+role+".json")).write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, "proof"):
+                    continuity.check(*current)
+                for path, data in original.items():
+                    if path.read_bytes() != data:
+                        path.write_bytes(data)

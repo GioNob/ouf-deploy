@@ -187,6 +187,9 @@ def collect(commit, use_runner):
             src = Path(cfg["sources"][role])/part
             dest = sources/role/part
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if part == "control-endpoints.json":
+                kit.save(dest, kit.encode(dict(image=cfg["control"], endpoints=cfg["controlHandlers"])))
+                continue
             require(src.is_file() and not src.is_symlink(), "Sorgente mancante "+part)
             shutil.copyfile(src,dest)
     shutil.copytree(cfg["snapshot"],export/"ontopia")

@@ -38,7 +38,16 @@ In `/var/lib/ouf-power` (0700) conserva la copia originale `r3-prima-<sha256>.js
 sudo systemctl enable --now ouf-semantic-lease-supervisor-v2.service
 ```
 
-## Aggiornare la fotografia a piattaforma accesa
+## Quale avviatore è installato
+
+Con A5, verificare con `systemctl show ouf-accendi.service -p FragmentPath` che sia in uso
+`ouf-platform-start.service`. Gli script generati da `tools/site_profile/recovery.py` accettano
+solo l'esecuzione senza argomenti o `--prova` per accendi e spegni. `ouf-stato` non accetta opzioni.
+`--fotografa` termina con codice 2. Il profilo viene sigillato da `finish` dopo l'apertura.
+Se un rilascio cambia CID, verificare e riqualificare il profilo di avvio prima di riavviare.
+Una ricevuta di rilascio da sola non aggiorna i CID sigillati.
+
+## Aggiornare la fotografia a piattaforma accesa con il solo avviatore storico ouf-power
 
 Dopo l'installazione e dopo ogni rilascio o ritorno concluso, eseguire da root
 

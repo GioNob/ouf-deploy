@@ -35,5 +35,6 @@
   "subnet": "10.76.0.0/24",
   "tenant": "lab",
   "windowHours": 24,
+  "nativeSources": {},
   "zone": "ouf.test"
 }

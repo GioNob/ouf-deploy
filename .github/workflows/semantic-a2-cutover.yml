@@ -38,7 +38,7 @@ env:
 jobs:
   intent:
     if: ${{ github.ref_protected && github.run_attempt == '1' }}
-    runs-on: &vps [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: &vps [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     timeout-minutes: 5
     outputs:
       digest: ${{ steps.intent.outputs.digest }}

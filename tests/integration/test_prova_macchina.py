@@ -203,6 +203,36 @@ class Scenario(unittest.TestCase):
         self.cli("stacca")
         self.assertEqual(self.cli("verifica")["prova"], "completa")
 
+    def test_collaudo_only_after_verification_and_closed_counts(self):
+        self.cli("immagine", "--motore", "hyperv")
+        folder = self.work/"synthetic"
+        folder.mkdir()
+        (folder/"macchina.json").write_text(json.dumps(dict(dnsName="vm.test", paths=dict(root="/opt/test"))))
+        self.cli("crea", "--consegna", str(folder), "--switch", "Lab")
+        self.cli("installa")
+        self.cli("collaudo", rc=2)
+        self.cli("verifica")
+        for code, row in ((0, [1,0,0]), (75, [0,0,1]), (2, [0,1,0])):
+            with patch.object(self.vm, "ssh", return_value=(code, json.dumps([row]*9))):
+                result = self.cli("collaudo", rc=code)
+                self.assertEqual(list(result["collaudo"]["Rotte"].values()), row)
+                self.assertEqual(result["stato"], "verificata")
+        with patch.object(self.vm, "ssh", return_value=(0, json.dumps([["NEVER_RENDER",0,0]]*9))):
+            self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", rc=2)))
+        row = ["Rotte", "rotta x", "difforme", "motivo"]
+        doc = dict(conteggi=[[1,1,0]]*9, attese=0, incomplete=2, righe=[row])
+        with patch.object(self.vm, "ssh", return_value=(2, json.dumps(doc))) as ssh:
+            result = self.cli("collaudo", "prova", rc=2)["collaudo"]
+            self.assertEqual(ssh.call_args.args, ("collaudo", "prova"))
+            self.assertEqual((result["attese"], result["incomplete"]), (0, 2))
+            self.assertNotIn("righe", result)
+            state = self.work/"stato.json"
+            state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(synthetic=True)))
+            self.assertEqual(self.cli("collaudo", "prova", rc=2)["collaudo"]["righe"], [" · ".join(row)])
+            row[1] = "NEVER_RENDER\n"
+            ssh.return_value = (2, json.dumps(doc))
+            self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", "prova", rc=2)))
+
     def test_diagnostics_positive_list(self):
         self.ready()
         with patch.object(self.vm, "ssh", side_effect=RuntimeError("DONOTPRINT")):

@@ -8,11 +8,15 @@ import shutil
 import stat
 import tempfile
 
-from .safety import check_file, check_bytes
+from . import proof, safety
 
 
 class Invalid(ValueError):
     pass
+
+
+class Wait(RuntimeError):
+    """Retry the connected operation with the same work directory."""
 
 
 def require(ok, message):
@@ -67,9 +71,14 @@ def checksums(manifest):
     return "".join(f"{h}  {p}\n" for p, h in sorted(hashes.items())).encode()
 
 
-def validate(root, rows, *, scan=False):
+def identity(ok, row):
+    if not ok:
+        raise Invalid(f"modulo={safety.label(row['module'])} file={safety.label(row['name'])} "
+                      "regola=integrita motivo=impronta, dimensione o origine discordante")
+
+
+def validate(root, rows):
     seen = set()
-    scanned = set()
     for r in rows:
         name = r["name"]
         relative(name)
@@ -81,15 +90,35 @@ def validate(root, rows, *, scan=False):
         seen.add(name)
         path = root / location(r)
         regular(path)
-        require(path.stat().st_size == r["size"] and sha(path) == r["sha256"],
-                "Impronta o dimensione discordante " + r["sha256"])
-        key = (r["sha256"], PurePosixPath(name).name)
-        if scan and key not in scanned:
-            try:
-                check_file(path, name)
-            except ValueError as exc:
-                raise Invalid("Contenuto non distribuibile " + r["module"] + " " + r["sha256"]) from exc
-            scanned.add(key)
+        identity(path.stat().st_size == r["size"] and sha(path) == r["sha256"], r)
+
+
+def audit(root, rows, plan, *, context=None):
+    public = proof.public_files(context or rows, lambda r: root / location(r), plan, identity)
+    known = {}
+    for row in rows:
+        if row["name"] in public:
+            known.setdefault(row["size"], set()).add(row["sha256"])
+    problems = []
+
+    def report(module, name, trail, rule):
+        inside = " > ".join(map(safety.label, trail)) or "-"
+        problems.append(f"modulo={safety.label(module)} file={safety.label(name)} interno={inside} "
+                        f"regola={rule} motivo=possibile materiale riservato o non verificabile")
+
+    for rule in sorted(safety.rules(encode(plan))):
+        report("kit", "manifest.json", ("plan",), rule)
+    for row in rows:
+        module, name = row["module"], row["name"]
+        for rule in sorted(safety.rules(encode(row))):
+            report(module, name, ("manifest.json",), rule)
+        if name in public:
+            continue
+        embedded = known if name.startswith("verification/") or name == "ouf-kit.pyz" else None
+        for trail, rule in safety.findings(root / location(row), name, embedded):
+            report(module, name, trail, rule)
+    if problems:
+        raise Invalid("Contenuto non distribuibile\n" + "\n".join(problems))
 
 
 class Record:
@@ -117,25 +146,58 @@ class Record:
             self.add(p, prefix + "/" + p.relative_to(directory).as_posix(), phase, **metadata)
 
 
-def record(work, plan, specs, capture):
+def record(work, plan, specs, capture, repeat=None, *, private=()):
     work.mkdir(parents=True, exist_ok=True)
     (work / "objects").mkdir(exist_ok=True)
     pin = work / "plan.json"
     if not pin.exists():
         atomic(pin, encode(plan))
     require(pin.read_bytes() == encode(plan), "Versione o ricette cambiate, usare una nuova cartella")
+    rows = []
+    seen = set()
+    installation = None
+    if repeat is not None:
+        require(repeat in specs and (work / (repeat + ".pending.json")).is_file(),
+                "Si può ripetere solo il modulo fermo")
     for module, (commit, origin) in specs.items():
         marker = work / (module + ".json")
+        pending = work / (module + ".pending.json")
         if marker.exists():
-            validate(work, json.loads(marker.read_bytes()))
-            continue
-        print("Registra", module, flush=True)
-        with tempfile.TemporaryDirectory(dir=work) as tmp:
-            entry = Record(work, module, commit, origin)
-            capture(entry, Path(tmp))
-            require(entry.rows, "Modulo vuoto")
-            validate(work, entry.rows)
-            atomic(marker, encode(entry.rows))
+            batch = json.loads(marker.read_bytes())
+        else:
+            if not pending.exists() or repeat == module:
+                print("Registra", module, flush=True)
+                with tempfile.TemporaryDirectory(dir=work) as tmp:
+                    entry = Record(work, module, commit, origin)
+                    capture(entry, Path(tmp))
+                    require(entry.rows, "Modulo vuoto")
+                    atomic(pending, encode(entry.rows))
+            batch = json.loads(pending.read_bytes())
+        require(batch and all(r["module"] == module for r in batch), "Modulo incoerente")
+        validate(work, batch)
+        require(not seen.intersection(r["name"] for r in batch), "Riga duplicata")
+        revoked = module != "images" and origin in private
+        if marker.exists() and (revoked or (module == "installation" and private)):
+            marker.replace(pending)
+        if revoked:
+            # A formerly public checkout must not leave a usable receipt for offline closure.
+            batch = [r for r in batch if r["name"] != f"proofs/{module}/git.json"]
+            atomic(pending, encode(batch))
+        seen.update(r["name"] for r in batch)
+        rows.extend(batch)
+        # The CI ZIPs refer to the repositories checked by the six source captures.
+        if module == "installation":
+            installation = pending, marker, batch
+        elif not marker.exists():
+            print("Controlla", module, flush=True)
+            audit(work, batch, plan)
+            pending.replace(marker)
+    if installation:
+        pending, marker, batch = installation
+        if not marker.exists():
+            print("Controlla installation", flush=True)
+            audit(work, batch, plan, context=rows)
+            pending.replace(marker)
 
 
 def close(work, dest, specs, completeness):
@@ -149,12 +211,12 @@ def close(work, dest, specs, completeness):
         rows.extend(batch)
     rows.sort(key=lambda r: r["name"])
     manifest = dict(plan=plan, files=rows)
-    check_bytes(encode(manifest))
     completeness(manifest)
     if dest.exists():
         require(read(dest, completeness) == manifest, "Destinazione diversa")
         return
-    validate(work, rows, scan=True)
+    validate(work, rows)
+    audit(work, rows, plan)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         stage = Path(tmp) / "kit"
@@ -182,6 +244,7 @@ def read(root, completeness):
             "Kit incompleto o file estranei")
     validate(root, manifest["files"])
     completeness(manifest)
+    audit(root, manifest["files"], manifest["plan"])
     return manifest
 
 

@@ -13,6 +13,9 @@ DAY = 86400
 UNKNOWN = "da verificare"
 R3 = Path("/var/lib/ouf-r3-cert-renewal/status.json")
 IMPACT = {
+    "ingestion-acquisition-reader": "il chatbot non può verificare le consegne",
+    "udp-acquisition-reader": "il chatbot non può verificare la materializzazione",
+    "control": "il chatbot non riceve stato e incidenti del Gateway",
     "gateway": "si interrompono le chiamate interne tra servizi",
     "public": "gli utenti non raggiungono il sito in HTTPS",
     "iam": "i servizi non ottengono nuovi token di accesso",
@@ -30,13 +33,16 @@ IMPACT = {
     "r3-provider": "Semantic non raggiunge il fornitore di vocabolari",
     "r3-southbound": "il fornitore non raggiunge il collegamento esterno",
     "r3-ca": "si interrompe la ricerca esterna di vocabolari",
-    "policy": "scadono i permessi e si fermano i controlli delle pratiche CSV",
 }
 R3_ROLES = {"r3-provider", "r3-southbound", "r3-ca"}
 
 
 def required(rows):
-    return IMPACT.keys() - R3_ROLES if R3_ROLES.isdisjoint(rows) else IMPACT.keys()
+    expected = set(IMPACT)
+    readers = {name for name in expected if name.endswith("-acquisition-reader")}
+    if readers.isdisjoint(rows):
+        expected -= readers
+    return expected - R3_ROLES if R3_ROLES.isdisjoint(rows) else expected
 
 
 def threshold(seconds, alerts=(7, 14, 30, 60)):
@@ -88,16 +94,19 @@ def dates(path, pin=None, file_pin=None, seen=None):
 
 
 def policy(cfg, now):
-    rows = json.loads(read(Path(cfg["root"])/"rotte.json"))["routes"]
-    until = cfg["policyUntil"]
-    if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
-            or [r.get("policyUntil") for r in rows if r.get("operation") == "PREFLIGHT"] != [until]):
+    directory = Path(cfg["root"])/"journal"
+    expected = cfg["policy"]
+    if expected is None:
+        # A5 installs the timer before D-213 has produced its database receipt.
+        binding = json.loads(read(directory/"policy-source.json"))["expected"]
+        if binding["generation"] != cfg["generation"]:
+            raise ValueError
+        expected = binding["policy"]
+    data = fresh(directory/"policy"/"status.json", now)
+    if not expected or not expected["target"] or data["target"] != expected["target"] or (
+            data["bundle"] != expected["bundle"] or data["version"] < expected["version"]):
         raise ValueError
-    data = fresh(Path("/run") / ("ouf-"+cfg["generation"]+"-policy.json"), now)
-    if (not cfg["policy"] or any(data[k] != v for k, v in cfg["policy"].items())
-            or data["complete"] is not True or instant(data["until"]) != instant(until)):
-        raise ValueError
-    return instant(until)
+    return [instant(value) for value in data["temporary"]]
 
 
 def observe(profile, now, outcomes):
@@ -196,11 +205,17 @@ def observe(profile, now, outcomes):
                     rows[key]["renewalAt"] = datetime.fromtimestamp(at, timezone.utc).isoformat()
                 except (ValueError, TypeError, OverflowError, OSError):
                     rows[key]["level"] = UNKNOWN
-    add("policy", IMPACT["policy"], "amministratore Authorization e gestore rotte", False,
-        lambda: policy(cfg, now))
-    if rows["policy"]["level"] == UNKNOWN:
-        rows["policy"]["plannedUntil"] = cfg["policyUntil"]
-        rows["policy"]["plannedLevel"] = threshold(instant(cfg["policyUntil"])-now)
+    if "policy" in cfg:
+        try:
+            for index, end in enumerate(policy(cfg, now), 1):
+                key = f"permesso-{index}"
+                while key in rows:
+                    key += "-csv"
+                add(key, "scade un permesso temporaneo", "amministratore Authorization", False, lambda: end)
+                rows[key]["temporaryPermission"] = True
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            # A5 reports read errors separately. They do not affect TLS.
+            pass
     return rows
 
 
@@ -234,10 +249,11 @@ def monitor(profile, directory, outcomes):
             print(f"{key} in attesa, {row['impact']} ({row['owner']}).", flush=True)
         if level == UNKNOWN:
             pending = True
-        if level is not None and (level != old.get("level") or row.get("plannedLevel") != old.get("plannedLevel")):
+        if level is not None and (level != old.get("level") or row["until"] != old.get("until")):
             when = UNKNOWN if level == UNKNOWN else ("scaduto" if not level else f"entro {level} giorni")
-            if row.get("plannedLevel") is not None:
-                when += f" (termine previsto {row['plannedUntil']})"
+            if row.get("temporaryPermission"):
+                print(f"Permesso temporaneo {when} ({row['until']}).", flush=True)
+                continue
             print(f"{key} {when}, {row['impact']} (rinnovo a cura di {row['owner']}).", flush=True)
     report = dict(checkedAt=now.isoformat(), items=rows)
     if "settings" in profile:

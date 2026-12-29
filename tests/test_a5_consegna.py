@@ -1,5 +1,6 @@
 """Synthetic publishers, target paths and mirror. No engine, API, credentials or Git checkout."""
 import contextlib
+from datetime import datetime, timedelta
 import io
 from pathlib import Path
 import shutil
@@ -10,7 +11,71 @@ from unittest.mock import patch
 from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
-from test_site_access import synthetic
+from test_site_access import package, synthetic
+from tools.privileged_executor.gateway_policy import ROUTES
+from tools.site_profile import control
+
+
+def publisher(folder, site):
+    from urllib.parse import urlsplit
+    a = site["access"]
+    matrix = kit.read(folder/(a["exchangeSha256"]+".json"))
+    for name,row in matrix["routes"].items():
+        spec = ROUTES["codelist-"+name.lower().replace("_","-")]
+        row["path"], = spec.paths
+        if spec.service == "ouf-source-api-adapter":
+            action = "read" if name == "SNAPSHOT" else "probe"
+            row.update(to="SOURCE", scope="ouf.source.codelist.snapshot."+action)
+    a["exchangeSha256"] = digest(matrix)
+    kit.save(folder/(digest(matrix)+".json"), kit.encode(matrix))
+    controls = {urlsplit(row[key]).path:row for row in kit.access.controls(site, kit.access.origins(site))["routes"]
+                for key in ("url","lookupUrl") if key in row}
+    types, rows = {}, []
+    def ref(name, kind="string"):
+        types[name] = kind
+        return {"$installation": name}
+    for name, spec in sorted(ROUTES.items()):
+        # The Gateway catalogue declares this on every route. The ingress refuses a silent one.
+        body = dict(methods=spec.methods.split(), plugins={}, labels={"ouf-exposure":
+                    "internal" if spec.host not in (None, "gateway.publicApiHost") or any(p.startswith(("/internal/","/api/internal/")) for p in spec.paths)
+                    else "public"})
+        if spec.host:
+            body["host"] = ref(spec.host)
+        if len(spec.paths) == 1:
+            body["uri"] = spec.paths[0]
+        else:
+            body["uris"] = list(spec.paths)
+        if spec.service:
+            node = dict(host=ref("services.bindings."+spec.service),
+                        port=ref("services.ports."+spec.service, "integer"), weight=1)
+            body["upstream"] = dict(nodes=[node], scheme="https")
+        else:
+            body["plugins"]["mocking"] = dict(response_example=ref("gateway.publicMcpMetadataJson"))
+        if name == "public-mcp-endpoint":
+            body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
+        if name == "public-open-data":
+            body["labels"] |= {"ouf-file-stem":kit.access.open_data_settings(a["openData"])["fileStem"]}
+        if spec.host == "gateway.sourceApi.internalHost" and body.get("uri") in controls:
+            row = controls[body["uri"]]
+            body["labels"] |= {"ouf-caller":row["producer"].lower()}
+            body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
+        if name in kit.access.NATIVE:
+            body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
+        if name == "mcp-authorization-policy-bundle-read":
+            callers = ("mcp", "ingestion", "udp", "semantic")
+            body["labels"] |= {"ouf-capability": kit.access.POLICY, **{
+                "ouf-"+k+"-workload": ref("iam.workloadClients."+("mcpServer" if k == "mcp" else k))
+                for k in callers}}
+            body["plugins"]["openid-connect"] = dict(required_scopes=[kit.access.POLICY])
+            guard = "local allowed_services={" + ",".join(
+                '[ctx.matched_route.value.labels["ouf-'+k+'-workload"]]=true' for k in callers)
+            body["plugins"]["serverless-post-function"] = dict(functions=[
+                guard+'}; local allowed_actors={["SERVICE"]=true};'])
+        if name in kit.access.CONTROL:
+            body["plugins"]["serverless-post-function"] = dict(functions=["X-OUF-Operational-Receipt"])
+            body["labels"] |= {"ouf-owner-key-env": ref("gateway.gatewayOperationalOwnerKeyEnv")}
+        rows.append(dict(kind="routes", id=name, body=body))
+    return package(folder, rows, "c", types=types)
 
 
 def fixture(folder, tmp):
@@ -19,7 +84,7 @@ def fixture(folder, tmp):
     original = synthetic(source)
     a = original["access"]
     modules = {}
-    gateway = a["gateway"]
+    gateway = publisher(source, original)
     lock = kit.read(kit.LOCK)
     inbox = folder/"inbox"
     inbox.mkdir(parents=True)
@@ -83,12 +148,21 @@ class Delivery(unittest.TestCase):
         self.data = fixture(self.folder,self.tmp)
         self.enterContext(patch.object(kit,"LOCK",self.tmp/"lock"))
         self.enterContext(patch.object(kit.access,"STORE_SOURCE",d213.sha(b"fixture")))
+        self.enterContext(patch.object(control,"COLLECTOR",d213.sha(b"fixture")))
         self.p = kit.model()
         self.param = self.tmp/"p.json"
         kit.save(self.param,kit.encode({k:self.p[k] for k in kit.SITE}))
         self.enterContext(patch("subprocess.run", side_effect=AssertionError("offline")))
 
-    def test_isolated_lab_delivery(self):
+    def test_incomplete_tools_prevent_sealing(self):
+        with patch.object(d213, "check_delivery", side_effect=ValueError("ACTIVE incompleti")) as check:
+            with self.assertRaisesRegex(kit.Stop, "ACTIVE incompleti"):
+                kit.build(self.folder, self.param)
+            check.assert_called_once()
+            self.assertFalse((self.folder/kit.SUMS).exists())
+
+    @patch.object(d213, "check_delivery")
+    def test_isolated_lab_delivery(self, check):
         from tools.release_kit.safety import check_file
         params = dict(kit.read(self.param), address="10.0.2.15/24", dnsName="banco.vm.test")
         self.param.write_bytes(kit.encode(params))
@@ -99,10 +173,160 @@ class Delivery(unittest.TestCase):
         hosts = (self.folder/"ingressi/hosts").read_text().splitlines()
         self.assertIn("10.0.2.15 banco.vm.test", hosts)
         self.assertTrue(all(line.endswith(".test") for line in hosts))
-        self.assertFalse(kit.read(self.folder/"ingressi/sito.json")["access"]["control"]["enabled"])
+        site = kit.read(self.folder/"ingressi/sito.json")
+        self.assertIn("image", site["access"]["control"])
+        routes = kit.access.transport(site, self.published(site))["resources"]
+        self.assertEqual({r["id"] for r in routes if r["body"].get("status", 1) == 0}, set(kit.access.NATIVE))
+        for r in routes:
+            if r["id"] in kit.access.CONTROL:
+                self.assertEqual(r["body"]["upstream"]["scheme"], "https")
         self.assertEqual(kit.read(self.folder/"servizi.json")["runner"]["mode"], "locale")
 
-    def test_round_trip(self):
+    def published(self, site):
+        return kit.access.verified(self.folder/"inbox", site["access"]["gateway"],
+            kit.access.gateway_values(site, kit.access.origins(site),
+            kit.access._open_data_projection(kit.access.open_data_settings(site["access"]["openData"]))))
+
+    def test_server(self):
+        import json
+        p = dict(self.p, ambiente="produzione", custode="custode", runner=True, zone="ente.example",
+                 dnsName="host.ente.example", callback="https://chat.ente.example/callback",
+                 nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
+                 deploy=dict(self.p["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
+        kit.validate(p)
+        docs = kit.render(p, self.folder, dict(self.data, runner=True))
+        site = json.loads(docs["ingressi/sito.json"])
+        services = json.loads(docs["servizi.json"])
+        self.assertEqual(services["runner"]["label"], json.loads(docs["ingressi/routes.json"])["hosts"][0]["label"])
+        self.assertIn("archive", services["runner"])
+        self.assertEqual(services["images"]["control"], site["access"]["control"]["image"])
+        bundle = self.published(site)
+        routes = kit.access.transport(site, bundle)["resources"]
+        self.assertEqual({r["id"] for r in routes if r["body"].get("status",1)}, set(ROUTES))
+        for row in bundle["resources"]:
+            if "upstream" in row["body"]:
+                peer, = row["body"]["upstream"]["nodes"]
+                original = peer["host"]
+                peer["host"] = "missing.invalid"
+                with self.subTest(route=row["id"]), self.assertRaises(ValueError):
+                    kit.access.transport(site, bundle)
+                peer["host"] = original
+        with self.assertRaises(ValueError):
+            kit.access.transport(site, dict(bundle, resources=routes[:-1]))
+        del site["access"]["control"]
+        with self.assertRaises(ValueError):
+            kit.access.transport(site, bundle)
+        with self.assertRaises(ValueError):
+            kit.render(dict(p,nativeSources={}), self.folder, dict(self.data, runner=True))
+
+    def test_snapshot_only_ingestion(self):
+        import json
+        from tools.site_profile import access
+        site = json.loads(kit.render(self.p, self.folder, self.data)["ingressi/sito.json"])
+        a = site["access"]
+        exchange = {key: {"from": "I", "to": "SOURCE", "method": "POST",
+                          "path": "/api/internal/v1/sources/codelist/"+path,
+                          "scope": "ouf.source.codelist.snapshot."+action}
+                    for path, key, action in access.NATIVE.values()}
+        index = {(a["exchangeHost"], r["path"]): set() for r in exchange.values()}
+        def grants():
+            return access.tokens(site, index, {"routes": []}, exchange)[1]
+        scopes = grants()
+        for row in exchange.values():
+            scope = row["scope"]
+            self.assertEqual({k for k in scopes if scope in scopes[k]}, {"ingestion"})
+            a["humanScopes"].append(scope)
+            with self.assertRaises(ValueError):
+                grants()
+            a["humanScopes"].pop()
+            actors = index[a["exchangeHost"], row["path"]]
+            actors.add(("mcp", scope))
+            with self.assertRaises(ValueError):
+                grants()
+            actors.clear()
+
+    def test_control_lifecycle(self):
+        import json
+        import sqlite3
+        from tools.site_profile import access, authorization, recovery
+        from tools.cert_autorenew.table import generate
+        from tools.platform_restart.profile import ORDER
+        docs = kit.render(self.p, self.folder, self.data)
+        site = kit.first_site.issue(json.loads(docs["ingressi/sito.json"]), datetime.fromisoformat(self.data["created"]))
+        site["files"]["ca.pem"] = "a"*64
+        site["origin"]["networkId"] = "b"*64
+        a = site["access"]
+        mounts, _ = access.spaces(site, {k: v[0] for k,v in d213.MODULES.items()})
+        profiles = {k:dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
+                           ci=row["ci"], readiness=dict(port=row["port"]), container=row["container"],
+                           resilience=dict(restart=True, memory=dict(limitBytes=512 << 20)))
+                    for k,row in site["modules"].items()}
+        stage = self.tmp/"tls"
+        stage.mkdir()
+        generate(site, dict(mounts=mounts), access.inventory(site), stage, profiles,
+                 dict(certFile=site["root"]+"/postgres-tls/server.crt"))
+        tls = kit.read(stage/"tls.json")
+        self.assertEqual(tls["rows"]["control"]["verify"], "gateway")
+        self.assertEqual(tls["rows"]["control"]["names"], [a["control"]["container"]])
+        self.assertEqual(tls["rows"]["control"]["reload"], "ouf-tls@control.service")
+        spec = recovery.inventory(site, profiles, tls["inventory"])["services"]["control"]
+        self.assertEqual(spec["port"], a["control"]["port"])
+        self.assertLess(ORDER.index(("gateway",)), ORDER.index(("control",)))
+        self.assertLess(ORDER.index(("control",)), ORDER.index(("mcp",)))
+        args = control.args(site)
+        self.assertIn("--server.ssl.client-auth=need", args)
+        self.assertIn("--ouf.summary.receipt-key-file=/config/receipt", args)
+        self.assertIn("--ouf.authorization.registry-token-file=/tokens/control/policy", args)
+        self.assertTrue(any("dst=/store,readonly" in x for x in args))
+        self.assertNotIn(site["dockerSocket"], " ".join(args))
+        units = control.units(site, "a"*64, "b"*64)
+        self.assertEqual(len(units), 3)
+        plan = dict(tenant=site["tenant"], roles=site["authorization"]["roles"], issuer=access.origins(site)["issuer"],
+                    clients=a["clients"], registrations=[])
+        authorization.compile_policy(site, plan)
+        for cap in authorization.OPERATIONAL:
+            grants = [g["constraints"] for g in plan["bundle"]["grants"] if g["capabilityId"] == cap]
+            self.assertEqual([g["externalRoleRef"] for g in grants], [self.p["adminRole"]]*2)
+            self.assertEqual(grants[1]["allowedDetailLevels"], ["TENANT_OPERATIONAL"])
+        store = self.tmp/"control-store"
+        store.mkdir()
+        db = sqlite3.connect(store/control.STORE)
+        db.execute("CREATE TABLE gateway_operational_collector_state(source,last_observed_at)")
+        for source in ("APISIX","ETCD"):
+            with self.assertRaises(TimeoutError):
+                control.observed(self.tmp, 1)
+            db.execute("INSERT INTO gateway_operational_collector_state VALUES (?,?)",
+                       (source,"1970-01-01T00:00:00+00:00"))
+            db.commit()
+        db.close()
+        control.observed(self.tmp, 1)
+        with self.assertRaises(TimeoutError):
+            control.observed(self.tmp, control.FRESH)
+
+    def test_old_kit_and_resume_keep_installation_date(self):
+        data = self.data
+        start = datetime.fromisoformat(data["created"]) + timedelta(days=120)
+        raw = kit.render(self.p, self.folder, data)["ingressi/sito.json"]
+        self.assertEqual(raw, kit.render(self.p, self.folder, dict(data, created=start.isoformat()))["ingressi/sito.json"])
+        site = kit.m.parse(raw)
+        self.assertIsNone(site["access"]["eligibleFrom"])
+        self.assertNotIn("policyUntil", site["access"])
+        target = self.tmp/"sito.json"
+        destinazione.issue_site(site, target, start)
+        installed = kit.read(target)
+        a = installed["access"]
+        self.assertEqual(datetime.fromisoformat(a["eligibleFrom"]), start)
+        self.assertNotIn("policyUntil", a)
+        with patch.object(kit.m, "checked_file"):
+            destinazione.issue_site(site, target, start + timedelta(days=91))
+            self.assertEqual(kit.read(target), installed)
+            with self.assertRaises(ValueError):
+                destinazione.issue_site(dict(site, tenant="other"), target, start)
+        with self.assertRaises(kit.Stop):
+            destinazione.issue_site(installed, target, start)
+
+    @patch.object(d213, "check_delivery")
+    def test_round_trip(self, check):
         folder = self.folder
         kit.check_raw(self.p,folder,self.data,kit.hashes(folder))
         kit.render(self.p,folder,self.data)
@@ -110,6 +334,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(kit.main(["controlla",str(folder)]),0)
         sums = (folder/kit.SUMS).read_bytes()
         kit.build(folder,self.param)
+        self.assertEqual(check.call_count, 3)
         self.assertEqual(sums,(folder/kit.SUMS).read_bytes())
         c = kit.read(folder/"macchina.json")
         s = kit.read(folder/"servizi.json")
@@ -132,7 +357,8 @@ class Delivery(unittest.TestCase):
         self.assertEqual(complete["origin"]["networkId"],"b"*64)
         self.assertFalse({"r3","semanticR3"} & complete.keys())
 
-    def test_aggregate(self):
+    @patch.object(d213, "check_delivery")
+    def test_aggregate(self, check):
         kit.build(self.folder,self.param)
         names = ["macchina.json","ingressi/policy.json","ontopia/LICENSE","immagini/etcd.tar",
                  "pacchetti/git.deb","codice.bundle","sorgenti/avvio.tar","installa.sh","LEGGIMI.md"]

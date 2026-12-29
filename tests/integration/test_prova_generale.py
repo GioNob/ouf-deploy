@@ -499,8 +499,15 @@ class Rehearsal(unittest.TestCase):
 
     def test_iam_can_read_group_mount(self):
         import prova_iam
-        site = dict(iamHost="iam.lab.test", iamPort=8443)
+        from tools.site_profile import keycloak
+        site = dict(iamHost="iam.lab.test", iamPort=8443, root=str(self.root/"new"), realm="lab",
+                    recovery=dict(iam=1536), postgres=dict(container="lab-pg", network="lab"),
+                    access=dict(certificates=dict(iam=dict(uid=1000))))
         (self.root/"new/clients").mkdir(parents=True)
+        lab.save(self.root/"d213.json", dict(instanceReceipt={}))
+        def prepared(site, peer, work, ip, image, admin, doc):
+            return keycloak.arguments(site, ip, image, work/"keycloak.conf", work/"realm.json")
+        self.enterContext(patch.object(keycloak, "prepare", side_effect=prepared))
         self.enterContext(patch.object(prova_iam, "realm", return_value={}))
         self.enterContext(patch.object(lab, "addresses", return_value={site["iamHost"]:"192.0.2.1"}))
         self.enterContext(patch.object(lab.os, "chown", create=True))
@@ -510,6 +517,9 @@ class Rehearsal(unittest.TestCase):
             lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
         args = start.call_args.args[2]
         self.assertEqual(args[args.index("--group-add")+1], "1000")
+        self.assertIn("--db=postgres", args)
+        self.assertIn("--cache=local", args)
+        self.assertNotIn("--env-file", args)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -562,7 +572,8 @@ class Rehearsal(unittest.TestCase):
         import zipfile
         sys.path.insert(0, str(lab.HERE.parent))
         try:
-            from test_site_access import synthetic, package
+            from test_site_access import synthetic
+            from test_a5_consegna import publisher
             from test_site_generation import script
         finally:
             sys.path.pop(0)
@@ -572,9 +583,10 @@ class Rehearsal(unittest.TestCase):
         root = self.root/"ouf-lab-abc"
         root.mkdir()
         data = site["access"]
+        data["gateway"] = publisher(source, site)
         image = "sha256:"+"b"*64
         cfg = dict(modules={}, gateway=data["gateway"], sources=dict.fromkeys((*lab.MODULES,"gateway"),str(source)),
-                   postgres=image, keycloak=image, apisix=image, m8=image, snapshot=str(source),
+                   postgres=image, keycloak=image, apisix=image, control=image, m8=image, snapshot=str(source),
                    applications=dict(onboarding="Onboarding",udp="Udp"))
         for name, row in {**site["modules"],"gateway":data["gateway"]}.items():
             ci = row["ci"]
@@ -623,24 +635,10 @@ class Rehearsal(unittest.TestCase):
         self.enterContext(patch.object(lab.os,"chown",create=True))
         generated = lab.prepare(root,cfg,"ouf.lab=abc")
         self.assertEqual(generated,lab.load(inbox/"sito.json"))
-        # Synthetic routes are literal. Rebind the fixture to the generated listeners.
         a = generated["access"]
         self.assertTrue(a["openData"]["includeTerritorial"])
         example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
         self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
-        with zipfile.ZipFile(source/"gateway.zip") as z:
-            routes = json.loads(z.read("bundle.json"))["resources"]
-        for r in routes:
-            body=r["body"]
-            for field in ("privateHost","exchangeHost"):
-                if body["host"]==data[field]:
-                    body["host"]=a[field]
-            if body["host"]==site["domain"]:
-                body["host"]=generated["domain"]
-            node, = body["upstream"]["nodes"]
-            role=next(k for k,v in site["modules"].items() if v["container"]==node["host"])
-            node["host"]=generated["modules"][role]["container"]
-        a["gateway"]=package(inbox,routes,"c")
         generated.pop("authorization")
         a["catalogHash"]=data["catalogHash"]
         self.assertNotIn("semanticR3", generated)
@@ -684,7 +682,7 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
         self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
         self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
-        self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
+        self.assertEqual(12, sum(row["adapter"] == "internal" for row in rows.values()))
         for role, value in a["pins"].items():
             self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
         self.assertEqual(5,len(batch["modules"]))

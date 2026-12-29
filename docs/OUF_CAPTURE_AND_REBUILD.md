@@ -28,7 +28,7 @@ le regole proposte e la loro precedenza. Per riusare le scelte locali si può
 impostare `OUF_CAPTURE_SEED` su un JSON privato 0600 distinto dall'uscita.
 Accetta `recipients`, `custodian`, `outputRoot`, soglie, socket, selettori
 `postgres` e `etcd`, e un sottoinsieme di `survey` con ambito, radici,
-esclusioni, regole, sorgenti, banca IAM, prefisso, destinazione e lettori
+esclusioni motivate, regole, collegamenti SQL, sorgenti, banca IAM, prefisso, destinazione e lettori
 proxy e storage. La proposta calcola un nuovo identificativo, le impronte di
 docker, nice e age e i selettori deducibili. Preparare la directory padre di
 `outputDir` privata. Il passo apply crea la sottodirectory del run.
@@ -77,45 +77,60 @@ La revisione del piano non autorizza la reinstallazione.
   `--measure` e la funzione `make_plan` non scrivono questo indice.
   Rigenerare i piani precedenti alla separazione fra decisione e misure.
 
-Ripetere lo stesso apply per riprendere. Ogni archivio chiuso mantiene le
-proprie misure e viene controllato sul cifrato. Il dump conserva i conteggi IAM
-validati sulle righe COPY. Si stimano di nuovo le famiglie mancanti, controllando
-spazio libero e limite totale. Se manca il tar e il censimento è cambiato,
-si ricrea anche l'inventario. Nel manifest, `host-files.members` associa
-l'impronta di ogni percorso all'impronta della voce completa, inclusi percorso,
-metadati e SHA256 del contenuto per i file regolari. I nomi e le impronte del
-contenuto rimangono in `docker-inventory` cifrato. La verifica con identità
-confronta il tar, l'indice cifrato e le voci del manifest.
-Un file instabile fa scartare il tar in corso e ripetere il censimento.
-Dopo tre tentativi di copia il comando segnala il percorso e si ferma.
-La cattura per famiglie non garantisce un istante comune fra servizi.
+Ripetere lo stesso apply per riprendere. I cifrati confermati vengono riverificati.
+Prima di pubblicare il manifest il lettore ripete il censimento e rilegge i dump.
+Confronta per tabella le righe COPY filtrate, per file percorso, metadati e
+contenuto, e per chiave o percorso i dati extra etcd e i livelli scrivibili.
+Se cambia qualcosa rifà le famiglie interessate, entro tre tentativi. Un cambio
+di configurazione o di perimetro richiede un nuovo piano. Una cattura già
+pubblicata rimane immutabile. Il controllo finale non è una transazione
+distribuita. Per la cancellazione sospendere le scritture interessate e tenerle
+sospese fino alla decisione.
 
-- `scope` vale `essenziale` o `completo`. Entrambi conservano prove, profili,
-  configurazioni, stato effettivo APISIX da etcd, dump IAM e ruoli PostgreSQL. Il secondo aggiunge
-  i database connettibili del cluster indicato, snapshot etcd, dati classificati
-  dei volumi e dei bind, immagini locali senza digest. Concordare una finestra
-  senza modifiche. Se le risorse APISIX contengono chiavi private riconosciute,
-  lo snapshot è escluso anche in ambito completo. Il manifest riporta
-  `etcdMode=logical-d072`. Rimane la proiezione filtrata del solo prefisso APISIX.
-- `roots` comprende gli alberi amministrativi, compresi quelli non montati.
-  Il lettore scopre container anche fermi, bind, volumi, reti, immagini, unità
-  e sudoers senza richiedere liste delle istanze. Includere anche i file generati,
-  le radici dei giornali, configurazioni del demone, domini e policy.
-  Il contenuto privato del filesystem scrivibile dei container fuori dai mount
-  richiede un'esposizione esplicita da parte del componente.
-- `denied` deve coprire tutte le posizioni delle chiavi di firma, R3, del runner,
-  dei token e le directory fisiche dei database in bind. Precede le inclusioni.
-  Nessuna chiave di firma deve essere presente in immagini, database, file
-  opachi, backup annidati o altri canali catturati. I filtri per nome e PEM
-  aggiungono protezione ma non riconoscono arbitrariamente tutti i formati binari.
-- Ogni regola contiene tipo, glob, classe e famiglia. Vince la prima corrispondenza.
-  Il separatore è `/` anche per `database/schema/tabella`. Il glob `*` attraversa
-  anche più livelli. Non usare una regola generica per accettare gli sconosciuti.
-  Una regola sul volume governa il suo contenuto. I volumi fisici dei database
-  si dichiarano ricreabili dal dump. Per l'archiviazione classificare i contenuti
-  persistenti come dati. Scegliere le regole SQL sulla base delle migrazioni
-  dell'installazione effettiva. Le tabelle IAM sono coperte dal dump IAM.
-  Controllare le dipendenze fra tabelle prima di escluderne le righe.
+- Il solo ambito v2 di scrittura è `completo`. Rigenerare i vecchi profili e
+  piani. Il lettore `verify` riconosce ancora gli archivi storici. Ogni banca
+  connettibile va nel dump. La proposta legge il catalogo e tratta le nuove
+  tabelle applicative come dati. L'inventario IAM PostgreSQL controlla anche
+  i conteggi delle tabelle di identità.
+- La ricerca unisce `roots`, bind, unità e dipendenze su percorsi assoluti,
+  nomi con prefisso ouf e proprietari locali dedicati nelle directory
+  amministrative e dei comandi. Aggiungere percorsi non deducibili, inclusi
+  archivi non montati, personalizzazioni dell'host e fonti esterne autorizzate.
+  Un file privo di destinazione blocca il piano.
+- Le regole sono ordinate per prima corrispondenza, con glob che attraversano
+  anche più livelli. I tipi sono `file`, `volume`, `table`, `layer` (nome
+  contenitore) ed `etcd` (SHA256 della chiave fuori prefisso). Le esclusioni e
+  le classi ricreabili scelte dal sito richiedono in `survey.omissions` una
+  motivazione per ogni oggetto effettivo, indicizzato con tipo, spazio e nome
+  completo, anche per `denied`. Controllarle nel piano prima dell'approvazione.
+  Le esclusioni obbligatorie D-072 prevalgono sulle inclusioni. Dichiarare
+  esplicitamente le sedi di firma, runner, accessi temporanei e supporti fisici
+  sostituiti da dump. Ispezionare a parte archivi annidati e file opachi.
+  I filtri automatici non riconoscono ogni possibile formato di chiave.
+- Volumi locali anche anonimi, livelli Docker e chiavi extra etcd sono misurati.
+  In assenza di regole esplicite la soglia per singolo oggetto è `smallMiB`
+  (16 di default). Sopra soglia occorre scegliere destinazione e classe.
+  Le regole sui volumi governano i loro file. I cambiamenti esclusivi dei
+  livelli sono in `docker-inventory.layers`, con operazione, metadati e
+  contenuto in base64. Per SQLite esporre il database in un volume o bind.
+  La lettura usa l'API di backup in memoria, controlla l'integrità e include
+  il file autonomo senza journal, WAL o SHM originali.
+- La lettura etcd richiede il permesso di leggere tutto lo spazio delle chiavi.
+  In `etcdExtra` restano le coppie ammesse fuori prefisso anche se manca
+  lo snapshot. `logical-d072` segnala la presenza di materiale vietato,
+  `logical` la copia logica senza snapshot, per esempio su membri privi
+  degli strumenti di staging. Ripristinare esplicitamente le coppie necessarie
+  decodificando chiave e valore. Non riattivare lease storici. La copia
+  logica non conserva la cronologia interna del membro.
+- Per documenti di prova l'indice cifrato separa `fileTimeNs` da `eventAt`
+  (null se la data esplicita con fuso manca). Per ogni relazione verificabile
+  impostare `survey.links`, ad esempio
+  `[["*/receipts/*.json","receiptId","DB/SCHEMA/TABLE","COLUMN"]]`.
+  Il secondo campo è una chiave JSON semplice oppure `$sha256` dei byte.
+  Usare identificativi testuali senza escape COPY o numeri interi. Il
+  confronto richiede la presenza del riferimento nella colonna del dump,
+  anche all'apertura. Senza regole restano disponibili gli indici e le
+  impronte, senza attestazione di relazione applicativa.
 - Le famiglie file richieste sono `approvazioni`, `rilasci`, `profili`,
   `autorizzazioni`, `proxy`, `gateway-file`, `certificati`, `unita`, `timer`,
   `sudoers`, `temi` e `provider`. Conservare i nomi delle famiglie nel modello.
@@ -123,9 +138,27 @@ La cattura per famiglie non garantisce un istante comune fra servizi.
   `gateway-file` la proiezione delle risorse APISIX con ID, per esempio un bundle
   con `resources[].kind/id/body`. Dare ai file di servizio senza rotte una famiglia
   separata. Il confronto usa le risorse effettive sotto `gatewayPrefix` in etcd.
+- Per Keycloak integrato impostare `keycloak` a
+  `{"mode":"iam-data","container":"IAM_CONTAINER"}` e lasciare
+  `iamDatabase` vuoto. Il proprietario arresta ordinatamente l'istanza
+  prima del piano e la mantiene ferma durante la cattura. Il bind di
+  `/opt/keycloak/data` deve essere univoco. La cattura verifica H2 e
+  usa l'immagine locale dell'istanza, senza rete, su una copia in tmpfs.
+  Conserva solo l'export logico di realm e utenti filtrato in
+  `docker-inventory.iamExport`. Prevedere memoria per banca e JSON.
+  Le sessioni non sono garantite da questo export.
 - Con `keycloak.mode=postgres` il dump logico dell'intera banca preserva
   realm, client, mapper, flussi, ruoli, gruppi, utenti e sessioni persistenti.
+  Per una nuova macchina A5 con Keycloak locale usare `survey.iamDatabase=ouf_iam`
+  sullo stesso contenitore dei moduli. Controllare `capture.iam` nella famiglia
+  PostgreSQL. Il socket privato usa `peer` e identifica gli utenti di sistema
+  `postgres` e `root` interni al contenitore come amministratore SQL per i comandi
+  locali, inclusi quelli di cattura. L'accesso di rete come `postgres` è respinto.
+  Escludere dalla raccolta `servizi/keycloak.conf`, `servizi/realm.json`,
+  `clients/master` e le password nel giornale, da tenere in custodia separata.
   Il filtro rimuove materiale di firma dei provider da component_config.
+  La continuità delle firme dopo uno stacco dipende dal volume PostgreSQL originale.
+  La sola copia filtrata non consente di ripristinare quelle chiavi.
   I conteggi delle tabelle IAM vengono confrontati con le righe COPY.
   Non occorre il token amministrativo né avviare un esportatore sul database
   attivo. Cache, sessioni solo in RAM e directory utenti esterne restano fuori.
@@ -165,11 +198,11 @@ mostrati nel modello. Sul server basta `destination` uguale a `{"mode":"pull"}`.
 .\scripts\capture-pull.ps1 -ProfilePath $env:OUF_CAPTURE_PROFILE -Action fetch
 ```
 
-Il PC ottiene dal launcher run, percorso e impronte del manifest completo.
+Il PC ottiene dal launcher run, percorso e impronte del manifest sigillato.
 Preleva i cifrati, verifica le impronte, decifra in TEMP e riconcilia archivi,
 file e conteggi. Ripetere fetch per riprendere. La copia sul server rimane.
-I vecchi comandi remoti plan e apply con impronta esplicita restano disponibili
-per i profili sincronizzati. Il vecchio apply ritira i file dopo verifica.
+I comandi remoti plan e apply con impronta esplicita restano disponibili
+per i profili sincronizzati. Nessun trasporto ritira la sorgente.
 
 ### Altre destinazioni e prova isolata
 
@@ -177,8 +210,37 @@ Per la copia locale usare `destination` uguale a `{"mode":"local"}`.
 Per l'invio SSH usare `mode` uguale a `ssh`, un alias `host` e la directory
 privata POSIX `folder`. La destinazione richiede scp e gli strumenti GNU
 df, stat, mv e sha256sum. Si controllano tutte le impronte cifrate da remoto
-prima del ritiro. Eseguire anche la verifica con la privata sulla destinazione.
-Per entrambi valgono i comandi Linux plan e apply descritti sotto.
+prima dell'apertura. Sul server il manifest sigillato ha `sealed=true` e
+`complete=false`. Solo l'esito del custode sulla copia fuori host conclude
+la custodia. Il controllo Linux rifiuta l'identità macchina della sorgente.
+Per una copia già scaricata usare l'impronta ricevuta dal canale operatore.
+In alternativa `fetch` esegue anche l'apertura. Per `pull verify` indicare
+`destination.manifestSha256`. Usare un'identità age locale adatta alla
+lettura non interattiva e una directory temporanea privata.
+
+```sh
+python -I -B scripts/capture.py open "$COPY" --identity "$IDENTITY" --age "$AGE" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Conservare la ricevuta del custode. Subito prima della cancellazione sul
+server confrontare la stessa impronta del manifest e ripetere il controllo.
+
+```sh
+bash ops/vps/capture.sh changes
+```
+
+Solo `nulla di nuovo` con uscita zero e la ricevuta corrispondente consentono
+di proseguire con la decisione umana. Le differenze sono riferimenti SHA256.
+Se compaiono novità conservare il run e ripartire con un nuovo identificativo.
+
+Per ripristinare IAM integrato predisporre su Linux isolato l'immagine
+originale per ID e una directory vuota scrivibile dall'utente Keycloak.
+Il comando importa, riesporta e confronta realm, client e assegnazioni.
+Controllare anche login e autorizzazioni prima di abilitare l'accesso.
+
+```sh
+python -I -B scripts/capture.py restore-iam "$COPY" --identity "$IDENTITY" --age "$AGE" --manifest-sha256 "$MANIFEST_SHA256" --target "$NEW_IAM_DATA"
+```
 
 Su Linux isolato, predisporre nel profilo `lab` gli ID locali delle immagini
 PostgreSQL, Keycloak e etcd con etcdctl ed etcdutl e il percorso `kc` interno.
@@ -206,8 +268,8 @@ bash tests/integration/salvataggio_docker.sh "$PG_IMAGE" "$KC_IMAGE" "$ETCD_IMAG
 Richiede PostgreSQL con entrypoint ufficiale, Keycloak con sessioni persistenti,
 etcd con etcdctl, APISIX con plugin mocking e accesso dal solo host Linux al
 bridge interno. I lettori specifici del sito sono sostituiti da fixture.
-La prova usa l'ambito essenziale, una destinazione PostgreSQL nuova e un
-secondo etcd vuoto. Confronta client, righe e rotte e interroga entrambi i gateway.
+La prova usa l'ambito completo, una destinazione PostgreSQL nuova e un
+secondo etcd vuoto. Confronta decisioni, client, righe e rotte, interroga entrambi i gateway e prova anche l'export e il ripristino H2.
 
 ### Procedura originaria con profilo v1
 

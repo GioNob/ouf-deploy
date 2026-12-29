@@ -160,9 +160,9 @@ def module_ready(service, pid):
         require(json.loads(body)["status"] == config["jsonStatus"])
 
 
-def probe(table, role):
+def probe(table, role, *, client=None):
     inv, rows = table["inventory"], table["rows"]
-    client = rows[role]["verify"]
+    client = client or rows[role]["verify"]
     peer = "m8" if role == "authorization" else role
     identity = role if role == "authorization" else client
     _, pid, _, binds = inspect(table, client)
@@ -195,7 +195,7 @@ def probe(table, role):
                 job.update(cert=str(base/Path(files[0]["path"]).name), key=str(base/Path(files[1]["path"]).name))
             if role == "authorization":
                 job["receiver"] = fingerprint(Path(rows[peer]["certificate"]))
-            if role in ("postgres", "iam", "public"):
+            if role in ("postgres", "iam", "public") and client != "iam":
                 trust = "/home/onboarding/.postgresql/root.crt" if role == "postgres" else "/trust/ca.pem"
                 with checking(client, "MOUNT"):
                     require(binds[trust] == rows[role]["chain"])
@@ -258,6 +258,18 @@ def apisix_document(path, role):
 
 
 def update_apisix(row, role):
+    if os.name != "posix":
+        return _update_apisix(row, role)
+    import fcntl
+    directory = os.open(Path(row["files"][0]["path"]).parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        _update_apisix(row, role)
+    finally:
+        os.close(directory)
+
+
+def _update_apisix(row, role):
     import yaml
     leaf, key = (Path(f["path"]) for f in row["files"])
     path = leaf.parent/"apisix.yaml"
@@ -429,6 +441,8 @@ def sample(table, role, *, trust_only=False):
                 require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
         if service == "mcp":
             files.append((root/"ca.pem", "/trust/ca.pem"))
+        elif service == "control" or service.endswith("-acquisition-reader"):
+            files.append((root/"truststore", "/trust/cacerts"))
         elif "command" in app:
             home = "onboarding" if service == "onboarding" else "ouf"
             files.append((root/"ca.pem", "/home/"+home+"/.postgresql/root.crt"))
@@ -480,6 +494,8 @@ def peers(table, role):
     names = [role, table["rows"][role]["verify"]]
     if role == "authorization":
         names.append("m8")
+    if role == "postgres" and table.get("inventory", {}).get("iamPostgres"):
+        names.append("iam")
     return list(dict.fromkeys(names))
 
 
@@ -552,11 +568,17 @@ def verify_live(table, role, actual):
     def verify():
         inv = table["inventory"]
         for service in dict.fromkeys(map(flow.service, participants)):
-            if service != "mcp" and "command" in inv["docker"].get(service, {}):
+            if service == "control" or service.endswith("-acquisition-reader") or service != "mcp" and "command" in inv["docker"].get(service, {}):
                 with checking(service, "JAVA_TRUST"):
                     check_java_trust(inv, service)
         if ready(table, role, 60) != actual:
             raise flow.failure(role, "LEAF")
+        # A fresh PostgreSQL handshake from the IAM namespace uses the CA
+        # directory mounted for PgJDBC, even when its pool has old sessions.
+        if role == "postgres" and inv.get("iamPostgres"):
+            with checking("iam", "CLIENT"):
+                if probe(table, role, client="iam") != actual:
+                    raise flow.failure(role, "LEAF")
 
     while True:
         try:

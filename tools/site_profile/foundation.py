@@ -36,17 +36,23 @@ def key(path, gid=0, binary=False):
     return path.read_bytes()
 
 
-def certificate_pins(installation):
+def certificate_pins(installation, *, control=True):
+    from .evidence import PROFILES
     from tools.cert_autorenew.identity import pin
     return {role: pin(f"spiffe://{installation}/ouf/{role}")
-            for role in (*MODULES, "authorization", "gateway", "m8")}
+            for role in (*MODULES, "authorization", "gateway", "m8", *(["control", *PROFILES] if control else []))}
 
 
 def certificate_inputs(site, pg_uid):
     a = site["access"]
-    roles = a["pins"] = certificate_pins(a["installationId"])
+    roles = a["pins"] = certificate_pins(a["installationId"], control="uid" in a.get("control", {}))
     specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
                                  for role in (*roles, "iam", "public", "postgres")}
+    if "control" in roles:
+        from .evidence import profiles
+        for role, reader in profiles(site).items():
+            specs[role].update(uid=reader["uid"], certificate=f"{site['root']}/{role}/{role}.pem")
+        specs["control"].update(uid=a["control"]["uid"], certificate=site["root"]+"/control/control.pem")
     specs["postgres"]["uid"] = pg_uid
     for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):
         specs[role].update(uid=uid, certificate=f"{site['root']}/{role}/{role}.pem")
@@ -125,6 +131,11 @@ def refresh(out):
         require(result == 0, path.name)
 
 
+def install_issuer(storage, issuer):
+    dest = Path(storage["root"])/storage["spaces"]["onboarding.config"]["name"]
+    put(dest/"issuer.pem", issuer.read_bytes(), MODULES["onboarding"][0])
+
+
 def provision(base, issuer, gateway, out, tls):
     storage = load(out/"storage.json")
     m8 = load(out/"m8-init.json")
@@ -142,7 +153,8 @@ def provision(base, issuer, gateway, out, tls):
             put(dest/"owner", (base/(role+"-owner")).read_bytes(), uid)
         if role == "onboarding":
             put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
-            put(dest/"issuer.pem", issuer.read_bytes(), uid)
+            if issuer is not None:
+                install_issuer(storage, issuer)
             put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
             put(dest/"cursors", (base/"cursors").read_bytes(), uid)
         if role == "semantic":
@@ -260,7 +272,7 @@ def realm(site, out, read, callback, *, sample_users=True):
                 roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
 
 
-def gateway_env(base, storage, folder, keys_root, env):
+def gateway_env(base, storage, folder, keys_root, env, sources=None):
     def owner(role):
         return Path(storage["root"])/storage["spaces"][role+".config"]["name"]/"owner"
     keys = dict(OIDC_SECRET=base/"clients/gateway", DELEGATION_KEY=key_path(keys_root,"delegation"),
@@ -269,7 +281,12 @@ def gateway_env(base, storage, folder, keys_root, env):
                 READ_OWNER_KEY=folder/"semanticReadKey", DISCOVERY_OWNER_KEY=folder/"semanticDiscoveryKey",
                 ANALYSIS_START_KEY=folder/"startKey", GATEWAY_SUMMARY_KEY=key_path(keys_root,"gateway-summary"),
                 INGESTION_SUMMARY_KEY=key_path(keys_root,"ingestion-summary"))
-    put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
+    values = {k:v.read_text() for k,v in keys.items()}
+    if sources:
+        name = "OUF_CODELIST_NATIVE_BINDINGS"
+        values[name] = json.dumps(sources, sort_keys=True, separators=(",", ":"))
+        keys[name] = None
+    put(env, "".join(k+"="+v+"\n" for k,v in values.items()).encode())
     return list(keys)
 
 
@@ -280,13 +297,16 @@ def key_path(root, name):
 
 # The copies inherit the read-only mode of the sources. Without -f every start after the first one fails.
 APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
+# The standalone watcher must follow atomic replacements inside the directory mount.
+PUBLIC_START = ("cp -f /lab/config.yaml /usr/local/apisix/conf/; "
+                "ln -sf /lab/apisix.yaml /usr/local/apisix/conf/apisix.yaml; "
+                "exec /docker-entrypoint.sh docker-start")
 
 
-def ingress_rows(site):
-    """The public listener only forwards. Every route and its private certificate stay on the Gateway."""
+def ingress_rows(site, resources):
+    from tools.privileged_executor.gateway_policy import public_routes
     a = site["access"]
-    return [dict(id="proxy", host=site["domain"], uri="/*", upstream=dict(type="roundrobin", scheme="https",
-            pass_host="pass", nodes=[dict(host=a["privateHost"], port=a["privatePort"], weight=1)]))]
+    return public_routes(resources, site["domain"], a["privateHost"], a["privatePort"])
 
 
 def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):
@@ -303,7 +323,7 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
                f"proxy_ssl_name {tls_name};\nproxy_ssl_server_name on;\n"
                f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
                "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
-    config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
+    config = dict(apisix=dict(node_listen=[], enable_admin=False, dns_resolver_valid=5,
         ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
@@ -313,7 +333,37 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
             http_server_location_configuration_snippet=snippet))
     if keys:  # APISIX refuses to start with an empty list.
         config["nginx_config"]["envs"] = list(keys)
+    if private:
+        # Legacy module clients send a bearer token without a TLS identity. Keep their former
+        # second hop on the private Gateway, reachable only from the fixed module addresses.
+        from ipaddress import IPv4Address
+        port = site["gatewayPort"]
+        require(type(port) is int and 0 < port <= 65535 and port != a["privatePort"]
+                and all(re.fullmatch("[a-z0-9.-]+", h) for h in (site["domain"], a["privateHost"])),
+                "Gateway service listener")
+        peers = list(site["modules"].values())
+        if "ip" in a["control"]:
+            peers.append(a["control"])
+        allow = "".join(f'allow {IPv4Address(row["ip"])};\n' for row in peers)
+        config["nginx_config"]["http_configuration_snippet"] += f"""
+server {{
+    listen {port} ssl;
+    ssl_certificate /lab/gateway.pem;
+    ssl_certificate_key /lab/gateway.key;
+    {allow}deny all;
+    location / {{
+        proxy_set_header Host {site["domain"]};
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_ssl_trusted_certificate /lab/ca.pem;
+        proxy_ssl_verify on;
+        proxy_ssl_name {a["privateHost"]};
+        proxy_ssl_server_name on;
+        proxy_ssl_certificate /lab/gateway.pem;
+        proxy_ssl_certificate_key /lab/gateway.key;
+        proxy_pass https://127.0.0.1:{a["privatePort"]};
+    }}
+}}"""
     if ingress:
         config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
-                                              real_ip_from=[ingress+"/32"])
+                                              real_ip_from=[ingress+"/32", "127.0.0.1/32"])
     return config, cert

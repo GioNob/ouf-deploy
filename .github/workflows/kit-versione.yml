@@ -4,7 +4,8 @@ on:
   # A change to the kit itself must prove a real offline rebuild.
   push:
     branches-ignore: [main]
-    paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml']
+    paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml',
+            'tests/integration/prova_ci.py', 'scripts/a5/artifacts.py', 'tools/module_release/provenance.py']
 permissions: {}
 jobs:
   registra:
@@ -19,6 +20,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Prova classificazione, arresto e ripresa con dati generati
+        run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
       - name: Prepara la raccolta sul runner dedicato
         run: |
           set -eu
@@ -33,7 +36,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect
       - name: Registra dai commit della prova generale
-        run: sudo /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work
+        run: |
+          for delay in 0 30 120; do
+            sleep "$delay"
+            sudo /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work && exit 0
+            status=$?
+            if [ "$status" -ne 75 ]; then exit "$status"; fi
+          done
+          exit 75
       - name: Chiudi e misura
         id: seal
         run: |

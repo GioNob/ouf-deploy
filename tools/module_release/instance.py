@@ -21,7 +21,7 @@ if [ ! -e "$PGDATA" ]; then
   tmp=$(mktemp -d "$PGDATA.init.XXXXXXXX")
   chown postgres:postgres "$tmp"
   gosu postgres sh -ec 'cat | initdb -D "$1" --pwfile=/dev/stdin --auth-local=peer --auth-host=scram-sha-256' init "$tmp" < /run/admin-password
-  printf '%s\\n' 'local all postgres peer' 'host all postgres all reject' 'hostssl all all SUBNET scram-sha-256' > "$tmp/pg_hba.conf"
+HBA_SETUP
   printf '%s' "$OUF_CREATION" > "$tmp/.initialized"
   sync -f "$tmp"
   mv -T "$tmp" "$PGDATA"
@@ -30,6 +30,26 @@ fi
 test "$(cat "$PGDATA/.initialized")" = "$OUF_CREATION"
 exec gosu postgres postgres "$@"
 """
+
+
+DEFAULT_HBA = '''  printf '%s\\n' 'local all postgres peer' 'host all postgres all reject' 'hostssl all all SUBNET scram-sha-256' > "$tmp/pg_hba.conf"'''
+RESTRICTED_HBA = """  cat > "$tmp/pg_hba.conf" <<'HBA'
+HBA_RULES
+HBA
+  # capture runs psql and pg_dump as the image user (root). Authenticate
+  # the two local OS identities explicitly, on the private socket only.
+  printf '%s\\n' 'ouf_local postgres postgres' 'ouf_local root postgres' > "$tmp/pg_ident.conf"
+  # Private socket only, outside the readiness probe. Publish no cluster with default service ACLs.
+  gosu postgres pg_ctl -D "$tmp" -o "-c listen_addresses= -k $tmp" -w start
+  gosu postgres psql -Xwq -v ON_ERROR_STOP=1 -h "$tmp" -d postgres \
+    -c 'REVOKE ALL ON DATABASE postgres, template1, template0 FROM PUBLIC'
+  gosu postgres pg_ctl -D "$tmp" -m fast -w stop"""
+
+
+def initialization(p):
+    if "databaseRoles" not in p:
+        return INIT.replace("HBA_SETUP", DEFAULT_HBA)
+    return INIT.replace("HBA_SETUP", RESTRICTED_HBA.replace("HBA_RULES", hba_rules(p)))
 
 
 def password(root, *, create=False):
@@ -178,9 +198,33 @@ def verify_stopped(batch, proof):
     require(source_frame(batch, ids) == proof, "PREDECESSOR_CHANGED")
 
 
+def hba_rules(p):
+    rules = ["local all postgres peer map=ouf_local", "host all postgres all reject"]
+    pairs = p.get("databaseRoles", {})
+    require(isinstance(pairs, dict) and all(
+        matches(r"[a-z][a-z0-9_]*", module) and isinstance(pair, list) and len(pair) == 2
+        and all(matches(r"[a-z_][a-z0-9_]{0,62}", name)
+                and name not in ("postgres", "template0", "template1", "all")
+                for name in pair) and not pair[1].startswith(("ouf_read_", "read_"))
+        for module, pair in pairs.items())
+        and all(len(set(column)) == len(pairs) for column in zip(*pairs.values())), "INVALID_DATABASE_ROLES")
+    for module, (db, role) in sorted(pairs.items()):
+        # Temporary observers still require an explicit, time-limited login and CONNECT.
+        users = [f'"{role}"']
+        if module in ("semantic", "onboarding", "udp", "ingestion"):
+            users.append('"read_'+module+'"')
+        if module == "onboarding":
+            users.append('"read_csv"')
+        if module in ("onboarding", "semantic"):
+            users.append('/^ouf_read_[a-f0-9]{32}$')
+        rules.append(f'hostssl "{db}" {",".join(users)} {IPv4Network(p["subnet"])} scram-sha-256')
+    rules.append("host all all all reject")
+    return "\n".join(rules)
+
+
 def validate_profile(p, path=Path):
     fresh = p.get("sourceCid") is None
-    require(set(p) == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
+    require(set(p) - {"databaseRoles"} == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",
                        "memoryMiB", "sharedBuffersMiB", "maxConnections", "certFile", "keyFile"}
             and all(matches(r"[a-z][a-z0-9_.-]{1,62}", p[k]) for k in ("container", "volume", "network"))
             and (matches("sha256:" + SHA, p["initialImage"]) if fresh else matches(SHA, p["sourceCid"]))
@@ -190,6 +234,7 @@ def validate_profile(p, path=Path):
             and all(path(p[k]).is_absolute() and ".." not in path(p[k]).parts
                     for k in ("journal", "certFile", "keyFile"))
             and p["dockerSocket"].startswith("/"), "INVALID_INSTANCE_PROFILE")
+    hba_rules(p)
 
 
 def proposal(p, rt):
@@ -214,7 +259,7 @@ def proposal(p, rt):
 
 def instance_plan(p, image, network_id, source_system, history):
     body = dict(p, operation="postgres-instance", image=image, networkId=network_id,
-                sourceSystem=source_system, initSha256=digest(INIT),
+                sourceSystem=source_system, initSha256=digest(initialization(p)),
                 settings=["-c", "listen_addresses=*", "-c", "ssl=on", "-c", "ssl_cert_file=/run/server.crt",
                           "-c", "ssl_key_file=/run/server.key", "-c", "password_encryption=scram-sha-256",
                           "-c", f"shared_buffers={p['sharedBuffersMiB']}MB", "-c", f"max_connections={p['maxConnections']}"])
@@ -246,7 +291,7 @@ def request(body, root, labels):
         mounts.append(dict(Type="bind", Source=str(src), Target="/run/" + name, ReadOnly=True))
     return dict(Image=body["image"], Labels=labels, Env=["PGDATA=" + DATA + "/cluster",
                 "OUF_CREATION=" + labels.get("ouf.postgres.creation", "0"*64)],
-                Entrypoint=["/bin/sh", "-ec", INIT.replace("SUBNET", body["subnet"]), "init"],
+                Entrypoint=["/bin/sh", "-ec", initialization(body).replace("SUBNET", body["subnet"]), "init"],
                 Cmd=body["settings"], Healthcheck=dict(Test=["CMD", "gosu", "postgres", "pg_isready", "-U", "postgres"],
                                                       Interval=2_000_000_000, Timeout=2_000_000_000, Retries=30),
                 HostConfig=dict(NetworkMode=body["network"], Mounts=mounts, Memory=body["memoryMiB"] << 20,

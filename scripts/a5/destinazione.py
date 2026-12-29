@@ -1,4 +1,5 @@
 """Bootstrap da installa.sh. Il supporto rimane immutato anche durante la ripresa."""
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import shutil
@@ -94,6 +95,18 @@ def load_images(folder, site, data):
                 load(client["image"], archive)
 
 
+def issue_site(site, path, now):
+    """The kit is timeless. A resume must reproduce the exact installed bytes."""
+    require(site["access"]["eligibleFrom"] is None and "policyUntil" not in site["access"],
+            "La consegna contiene permessi già datati")
+    if os.path.lexists(path):
+        m.checked_file(path, mode=0o600)
+        now = datetime.fromisoformat(kit.read(path)["access"]["eligibleFrom"])
+    elif (path.parent.parent/"journal/servizi.json").exists():
+        raise m.Stop("Ripristinare la concessione originale prima di riprendere")
+    foundation.put(path, kit.encode(kit.first_site.issue(site, now)))
+
+
 def install(folder):
     kit.build(folder)
     c = kit.read(folder/"macchina.json")
@@ -135,8 +148,8 @@ def install(folder):
     checkout(folder, code, data["commit"])
     for path in (folder/"inbox").iterdir():
         copy(path, root/"inbox"/path.name)
-    foundation.put(Path(cfg["site"]), kit.encode(complete(site, c, receipt)))
     load_images(folder, site, data)
+    issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))
     return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
 
 

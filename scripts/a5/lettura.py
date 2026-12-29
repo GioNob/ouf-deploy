@@ -20,6 +20,10 @@ def projection(module):
             "policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal").split()
 
 
+def reader_name(module, receipt):
+    return "ouf_read_" + contract.digest([module, receipt])[:32]
+
+
 def grants(batch, module, password):
     receipt = batch["receipts"][module]
     peer = batch["instanceReceipt"]
@@ -32,7 +36,7 @@ def grants(batch, module, password):
             and re.fullmatch("[a-z_][a-z0-9_]{0,62}", db)
             and re.fullmatch("[a-f0-9]{64}", password), "Destinazione lettore non valida")
     marker = contract.digest([module, receipt])
-    user = "ouf_read_" + marker[:32]
+    user = reader_name(module, receipt)
     schema, tables = projection(module)
     # A previous interrupted reader may exist. Never adopt another role.
     sql = rf"""BEGIN;

@@ -46,7 +46,7 @@ class Lab(unittest.TestCase):
             return banco.execute(command)
         go("immagine")
         go("crea", "--consegna", str(kit), "--custode-sintetico")
-        for stage in ("deposito", "materiali"):
+        for stage in ("deposito", "materiali", "iam"):
             args = ("installa", "--stacca-durante", stage)
             with patch.object(vm, "ssh", return_value=(255, "APPROVATO iam "+PIN)):
                 self.assertEqual(go(*args), 75)
@@ -70,12 +70,26 @@ class Lab(unittest.TestCase):
             go("verifica")
         record = bench.report(banco.s)
         self.assertTrue(record["staccoVerificato"])
-        self.assertEqual(record["tagli"], ["deposito","materiali"])
+        self.assertEqual(record["tagli"], ["deposito","materiali","iam"])
         self.assertEqual(len(record["secondiDalBoot"]), 4)
-        self.assertEqual(vm.events.count("cut"), 3)
+        self.assertEqual(vm.events.count("cut"), 4)
         vm.digest = "b"*64
         with self.assertRaises(ValueError):
             go("verifica")
+
+    def test_iam_cut_waits_for_running_keycloak(self):
+        (self.work/"journal").mkdir()
+        (self.work/"journal/servizi.json").write_text(json.dumps(dict(pending="iam")))
+        (self.work/"servizi/draft").mkdir(parents=True)
+        (self.work/"servizi/draft/d213.json").write_text(json.dumps(
+            dict(recovery=dict(services=dict(iam=dict(name="lab-iam"))))))
+        with patch.object(guest, "run", side_effect=["", PIN]) as ps:
+            self.assertFalse(guest.effect(self.work, "iam"))
+            ps.assert_not_called()
+            (self.work/"servizi/keycloak.conf").touch()
+            self.assertFalse(guest.effect(self.work, "iam"))
+            self.assertTrue(guest.effect(self.work, "iam"))
+            self.assertIn("name=^/lab-iam$", ps.call_args.args)
 
     def test_pending_alone_is_never_an_effect(self):
         for p in ("journal", "servizi/draft", "state"):
@@ -180,7 +194,7 @@ class Lab(unittest.TestCase):
                 with patch.dict(sample,{k:v}), self.assertRaises(TimeoutError):
                     machine.clock(site)
 
-    def test_dns_and_absent_control_are_explicit(self):
+    def test_dns_and_control_required(self):
         c = dict(address="192.0.2.8/24",dnsName="b.test",domain="a.test",iamHost="i.test")
         a = dict(privateHost="p.test",exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
                  control=dict(container="control",port=8080,enabled=False))
@@ -191,12 +205,15 @@ class Lab(unittest.TestCase):
         key = "ouf.gateway.operations.summary"
         body = dict(uri="/internal/capabilities/v1/execute/"+key,upstream=dict(nodes=[dict(host="control",port=8080)]))
         source = dict(resources=[dict(kind="routes",id="execute-"+key,body=body)])
-        self.assertEqual(access.transport(site,source)["resources"][0]["body"]["status"],0)
+        with self.assertRaises(ValueError):
+            access.transport(site,source)
         self.assertNotIn("status",body)
         with self.assertRaises(ValueError):
             access.transport(dict(site,domain="example.org"),source)
         a["control"].pop("enabled")
-        self.assertEqual(access.transport(site,source),source)
+        body["methods"] = ["POST"]
+        with self.assertRaises(ValueError):
+            access.transport(site,source)
 
     def test_jdk_loaded_and_inspected_before_storage(self):
         site = dict(access=dict(storage=dict(renewal=dict(clients={"udp":dict(image=PIN)}))),
@@ -289,10 +306,14 @@ class Lab(unittest.TestCase):
         items["policy"] = dict(level="da verificare")
         def status():
             return (json.dumps(dict(items=items), indent=2)+"\npolicy da verificare.\n").encode()
-        guest.certificate_status(75, status())
+        with self.assertRaises(ValueError):
+            guest.certificate_status(75, status())
+        items["policy"] = dict(level=None, state="ACTIVE")
+        good = lambda: json.dumps(dict(items=items)).encode()
+        guest.certificate_status(0, good())
         for value in (dict(level=7), dict(level="da verificare"), dict(level=None,phase="in attesa")):
             with patch.dict(items,{"gateway":value}), self.assertRaises(ValueError):
-                guest.certificate_status(75, status())
+                guest.certificate_status(0, good())
         with self.assertRaises(ValueError):
             guest.certificate_status(75, status()+b"postgres da verificare.\n")
 
@@ -349,7 +370,7 @@ class Lab(unittest.TestCase):
 
     def test_etcd_and_gateway_use_bound_addresses_and_listener(self):
         host = Mock(draft=self.work,root=self.work,work=self.work,site=dict(network="unused",
-            access=dict(privateHost="private.test",exchangeHost="exchange.test",privatePort=9443,storage={},
+            access=dict(privateHost="private.test",exchangeHost="exchange.test",privatePort=9443,storage={},control=dict(sources={}),
                         certificates=dict(gateway=dict(uid=123))),
             recovery=dict(gateway=512,etcd=dict(name="data",network="store",port=3001,memoryMiB=128)),
             gatewayPort=443))

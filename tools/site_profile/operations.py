@@ -235,6 +235,8 @@ def deadlines(report, artifacts, pins, now, end, margin, rows=()):
     require(0 <= now-checked <= 36*3600 and expiry.required(rows) <= report["items"].keys(),
             "Scadenze incomplete o obsolete")
     for row in report["items"].values():
+        if row.get("temporaryPermission") is True:
+            continue
         if row.get("phase") == "in attesa" or row["level"] == expiry.UNKNOWN:
             raise TimeoutError
         until = expiry.instant(row["until"])
@@ -336,9 +338,8 @@ def preflight(args, batch):
         metadata = {row["digest"]:row for row in metadata["artifacts"]}
     deadlines(load(args.deadlines), metadata, pins, now, end, args.margin, load(args.batch/"tls.json")["rows"])
     auth = load(args.batch/"authorization.json")
-    for grant in auth["bundle"]["grants"] + [m for p in auth["proposals"] for m in p["members"]]:
-        require(expiry.instant(grant["validFrom"]) <= now and expiry.instant(grant["validUntil"]) > end+args.margin,
-                "Validità permessi insufficiente")
+    start = authorization_step.validity(auth)
+    require(start == site["access"]["eligibleFrom"] and expiry.instant(start) <= now, "Decorrenza permessi diversa")
     capacity(args.space)
     return dict(status="VERIFIED", recovery=memory, hostMemoryChecked=sys.platform == "linux",
                 transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),

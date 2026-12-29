@@ -4,6 +4,7 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from tools.site_profile.evidence import PROFILES, profiles as reader_profiles
 from tools.site_profile.expiry import IMPACT
 from tools.site_profile.renew import names
 from tools.module_release import frame_spec
@@ -11,7 +12,7 @@ from .identity import pin
 
 LABELS = dict(semantic="Registro semantico", mcp="Assistente", udp="Lago dati",
               onboarding="Pratiche", authorization="Permessi", ingestion="Acquisizione",
-              gateway="Ingresso privato", m8="Mandati", postgres="Banca dati",
+              control="Stato Gateway", gateway="Ingresso privato", m8="Mandati", postgres="Banca dati",
               iam="Accesso", public="Ingresso pubblico", storage="Deposito file",
               ca="Autorità interna", **{"storage-ca": "Autorità deposito", "r3-ca": "Autorità R3",
               "r3-provider": "Fornitore di vocabolari", "r3-southbound": "Collegamento esterno"})
@@ -96,7 +97,7 @@ def compile_rows(site, ctx, inv, plan):
         key = str(PurePosixPath(leaf).with_suffix(".key"))
         require(key != leaf and leaf.startswith(root+"/") and re.fullmatch(r"/[A-Za-z0-9_./-]+", leaf),
                 f"{role} richiede destinazione nella generazione")
-        purposes = ["client"] if role == "authorization" else ["server"] if role in (*host, "postgres") else [
+        purposes = ["client"] if role == "authorization" else ["server"] if role in (*host, "postgres", "control", *PROFILES) else [
             "server", "client"]
         client = spec.get("client", {"postgres": "onboarding", "gateway": "mcp", "m8": "mcp", "mcp": "m8",
                                      "authorization": "onboarding", "iam": "mcp", "public": "mcp"}.get(role, "gateway"))
@@ -200,7 +201,10 @@ def generate(site, ctx, inv, staging, profiles, plan):
     ports = dict(m8=a["m8Port"], gateway=a["privatePort"], public=site["gatewayPort"],
                  iam=site["iamPort"], postgres=5432, mcp=a["statePort"])
     docker = {}
-    for role in (*site["modules"], "m8", "postgres", "gateway", "public", "iam"):
+    if "control" in a["pins"]:
+        ports.update({role: row["port"] for role, row in reader_profiles(site).items()})
+        ports["control"] = a["control"]["port"]
+    for role in sorted(site["modules"].keys() | ports.keys()):
         if rows[role]["adapter"] != "internal":
             continue
         service = site["modules"].get(role, {})
@@ -216,6 +220,9 @@ def generate(site, ctx, inv, staging, profiles, plan):
                                 readiness=profile["readiness"])
             if "install" in profile:
                 docker[role]["journal"] = profile["journal"]
+    if "iam" in plan.get("databaseRoles", {}):
+        require("iam" in docker, "Keycloak locale assente")
+        inv["iamPostgres"] = True
     inv["stores"] = {role: a["storage"]["root"]+"/"+a["storage"]["clientDirs"][role]+"/"+spec["truststore"]
                      for role, spec in a["storage"]["renewal"]["clients"].items()}
     inv.update(docker=docker, network=site["postgres"]["network"], networkId=site["origin"]["networkId"],

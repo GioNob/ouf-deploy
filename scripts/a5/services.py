@@ -26,14 +26,23 @@ A2 = Path("/opt/ouf-a2")
 UNITS = recovery.UNITS
 CERT = recovery.COMMANDS/"ouf-certificati"
 INSTALL = REPO/"scripts/install-ouf-a2.py"
-STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
-         "proxy", "a2", "runner", "banche", "moduli", "catalogo", "apertura", "avvio")
+EXTERNAL_STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
+         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio")
+
+# A2 takes a snapshot of the private Gateway before creating the cluster.
+# Only the managed issuer needs the database and only token producers need the issuer.
+STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", "a2", "runner",
+         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio")
+
+
+def steps(host):
+    return EXTERNAL_STEPS if getattr(host, "c", {}).get("iamKind") == "existing-iam" else STEPS
 
 
 def model():
     return dict(machine="", site="", policy="", snapshot="", a2Base="", routes="", semanticService="",
                 sources=dict(onboarding="", mcp="", gateway=""),
-                images=dict(apisix="", etcd="", m8="", keycloak=""),
+                images=dict(apisix="", etcd="", m8="", keycloak="", control=""),
                 addresses=dict(gateway="", public="", etcd="", iam=""),
                 runner=dict(archive="", tokenFile="", label="", unit=""),
                 iam=dict(callback="", admin="", profile="", snapshot="", receipt=""))
@@ -66,19 +75,25 @@ def parameters(cfg):
     return errors
 
 
-def converge(host, apply):
+def journal_state(host):
     state = host.state if host.state is not None else dict(plan=host.plan, done={}, pending=None)
     require(state.get("plan") == host.plan, "Piano o macchina cambiati. Ripristinare gli input approvati")
     done = state["done"]
-    require(isinstance(done, dict) and set(done) == set(STEPS[:len(done)]) and
-            (state["pending"] is None or STEPS[len(done):][:1] == (state["pending"],)),
+    require(isinstance(done, dict) and set(done) == set(steps(host)[:len(done)]) and
+            (state["pending"] is None or steps(host)[len(done):][:1] == (state["pending"],)),
             "Giornale incoerente. Verificare la sequenza e le ricevute")
+    return state
+
+
+def converge(host, apply):
+    state = journal_state(host)
+    done = state["done"]
     errors = host.preflight()
     if errors:
         raise Stop("\n".join(errors))
     if apply:
         host.state = state
-        for step in STEPS:
+        for step in steps(host):
             print("Fase", step, flush=True)
             if step not in done:
                 state["pending"] = step
@@ -92,7 +107,7 @@ def converge(host, apply):
                 done[step] = value
                 state["pending"] = None
                 host.save(state)
-    return list(STEPS[len(done):])
+    return list(steps(host)[len(done):])
 
 
 def trusted(raw):
@@ -255,6 +270,9 @@ class Host:
         require(set(s["modules"]) == set(d213.MODULES) and set(s["recovery"]) == set(recovery.DEFAULTS)|{"etcd"},
                 "Completare i cinque moduli, i limiti e il servizio etcd")
 
+        require(s["access"]["control"]["image"] == self.cfg["images"]["control"]
+                and "control" in s["access"]["pins"], "Identità del controllo Gateway")
+
     def networks(self):
         cfg, c, site = self.cfg, self.c, self.site
         for name, subnet in c["networks"].items():
@@ -271,7 +289,8 @@ class Host:
                     "Rete sostituita "+name)
         etcd = site["recovery"]["etcd"]["network"]
         require(etcd != c["network"], "Riservare una rete interna a etcd e Gateway")
-        ips = [site["access"]["storage"]["ip"], site["access"]["m8Ip"],
+        from tools.site_profile.evidence import profiles
+        ips = [*(r["ip"] for r in profiles(site).values()), site["access"]["storage"]["ip"], site["access"]["m8Ip"], site["access"]["control"]["ip"],
                *(row["ip"] for row in site["modules"].values()), *filter(None,cfg["addresses"].values())]
         require(len(set(ips)) == len(ips), "Separare gli indirizzi dei servizi")
         for ip in ips:
@@ -389,11 +408,13 @@ class Host:
         local = self.c["iamKind"] == "keycloak-ouf"
         require(not local or self.site["iamPort"] != self.site["gatewayPort"],
                 "Separare le porte HTTPS pubbliche sulla stessa macchina")
-        for role in ("public", "gateway", *(["iam"] if local else [])):
+        for role in ("public", "gateway", "control", *(["iam"] if local else [])):
             spec = a["certificates"][role]
             require(spec["certificate"] == str(self.root/role/(role+".pem"))
                     and spec["chain"] == str(self.root/"ca.pem") and type(spec["uid"]) is int and spec["uid"] > 0,
                     "Controllare proprietario e percorso TLS di "+role)
+        require(a["certificates"]["control"]["uid"] == a["control"]["uid"],
+                "Allineare l'identità TLS del controllo Gateway")
         require(a["certificates"]["public"]["uid"] == a["certificates"]["gateway"]["uid"],
                 "Verificare la lettura del certificato a monte da APISIX")
 
@@ -585,11 +606,13 @@ class Host:
         unit = self.r["unit"]
         def prop(key):
             return run("systemctl","show",unit,"-p",key,"--value")
-        if prop("ActiveState") == "activating":
+        state = prop("ActiveState")
+        if state in ("activating", "deactivating", "reloading"):
             raise TimeoutError
         uid = self.machine_done["utenti"]["runner"][0]
         record = self.work/"registrazione.json"
-        if prop("ActiveState") != "active":
+        if state != "active":
+            require(state in ("inactive", "failed"), "Stato runner sconosciuto")
             if not Path(self.r["tokenFile"]).exists():
                 print("Depositare un nuovo token privato per il runner effimero")
                 raise TimeoutError
@@ -603,8 +626,10 @@ class Host:
             body = (HERE.parent/"bootstrap-runner.sh").read_text()
             profile.save(record,attempt)
             run(*runner_command(self.c,self.a2,self.r,uid,body), timeout=330, wait=True)
+        if prop("ActiveState") != "active":
+            raise TimeoutError
         require(record.exists() and prop("User") == self.c["runnerAccount"] and prop("Type") == "notify"
-                and prop("Transient") == "yes" and prop("ActiveState") == "active",
+                and prop("Transient") == "yes",
                 "Verificare identità e registrazione del runner")
         return self.r["label"]
 
@@ -655,6 +680,11 @@ class Host:
                     "Riconciliare la ricevuta A2 prima di continuare")
         raise Stop("Sequenza A2 oltre la finestra prevista")
 
+    def activate_tokens(self, timers):
+        base.refresh(self.draft)
+        for name in timers:
+            enabled(name)
+
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
         from scripts.a5 import endpoints
@@ -673,20 +703,30 @@ class Host:
         if step == "iam":
             if self.c["iamKind"] == "keycloak-ouf" and not expected:
                 self.approve_iam()
-            return service.iam(expected)
+            proof = service.iam(expected)
+            if self.c["iamKind"] == "keycloak-ouf":
+                base.install_issuer(load(self.draft/"storage.json"), self.work/"issuer.pem")
+                self.activate_tokens(done["materiali"])
+            return proof
         if step == "materiali":
-            base.provision(self.root, self.work/"issuer.pem", Path(self.cfg["sources"]["gateway"]),
-                           self.draft, self.issue)
-            base.refresh(self.draft)
-            timers = sorted(self.draft.glob("ouf-*-tokens-*.timer"))
+            external = self.c["iamKind"] == "existing-iam"
+            base.provision(self.root, self.work/"issuer.pem" if external else None,
+                           Path(self.cfg["sources"]["gateway"]), self.draft, self.issue)
+            from tools.site_profile import control
+            control.prepare(self.site, Path(self.cfg["sources"]["gateway"]), self.work, self.issue)
+            from scripts.a5 import evidence
+            evidence.prepare(self, load(self.draft/"d213.json"))
+            timers = sorted(p.name for p in self.draft.glob("ouf-*-tokens-*.timer"))
             require(timers, "Controllare i produttori dei token")
-            for path in timers:
-                enabled(path.name)
-            return [p.name for p in timers]
+            if external:
+                self.activate_tokens(timers)
+            return timers
         if step == "etcd":
             return service.etcd(expected)
         if step in ("gateway","proxy"):
             return service.apisix(step == "gateway", expected)
+        if step == "control":
+            return service.control(expected)
         if step == "a2":
             if "banche" in done or pending == "banche" and (self.created/"a2.json").exists():
                 return expected
@@ -694,10 +734,19 @@ class Host:
         if step == "runner":
             return "locale" if self.local else expected or self.register()
         if step == "banche":
+            draft = load(self.draft/"d213.json")
+            # After apply.result A2 reuses its receipt, even across a power loss.
+            # Restore liveness before asking for bootstrap, without replaying CREATE.
             try:
-                d213.database_result(A2/"state",load(self.draft/"d213.json"))
+                d213.database_result(A2/"state", draft)
             except TimeoutError:
-                self.next_job(load(self.draft/"d213.json"))
+                if self.c["iamKind"] == "keycloak-ouf":
+                    from tools.module_release import instance
+                    db = draft["databases"]["mcp"]
+                    if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
+                        peer = instance.approved(db)
+                        service.postgres(peer["postgresCid"])
+                self.next_job(draft)
             batch = self.compile(self.created)
             require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
                     "Verificare le cinque ricevute di bootstrap")
@@ -711,6 +760,9 @@ class Host:
             batch = load(self.created/"d213.json")
             self.local_steps(batch, opening=False)
             return service.m8(expected)
+        if step == "lettori":
+            from scripts.a5 import evidence
+            return evidence.start(service, load(self.created/"d213.json"), expected)
         if step == "catalogo":
             from scripts.a5 import lettura
             reader = (lettura.service(self.root, load(self.created/"d213.json"), "semantic",
@@ -726,10 +778,14 @@ class Host:
             return contract.digest(batch)
         if step == "avvio":
             if not expected:
+                from scripts.a5 import policy
+                batch = load(self.live/"d213.json")
+                require(contract.digest(batch) == done["apertura"], "Distinta di apertura cambiata")
+                reader = "ouf-permessi-csv.service"
+                install_units({UNITS/reader:policy.unit(self.root, REPO, batch)})
+                run("systemctl", "enable", reader)
                 probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
                 require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
-                # The expiry report also includes the independent, volatile
-                # policy observation. Check every initial TLS ACK directly.
                 directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
                 items = clocked(directory/"giornale.json")["items"]
                 from tools.cert_autorenew import manager
@@ -754,10 +810,20 @@ class Host:
                 and ontopia.file_hash(original) == meta["unitSha256"]
                 and run("systemctl","show",alias.name,"-p","FragmentPath","--value") == str(original),
                 "Controllare profilo e unità di avvio installati")
-        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer"):
+        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
             require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
         for timer in ("ouf-guardian.timer","ouf-certificati.timer"):
             run("systemctl","is-active",timer,wait=True)
+        from tools.site_profile import control
+        import time
+        receipt = self.state["done"]["control"]
+        require(self.docker("inspect", "-f", "{{.Id}}", self.site["access"]["control"]["container"]) == receipt["cid"],
+                "Identità controllo Gateway cambiata")
+        from scripts.a5 import evidence
+        evidence.verify(self, load(self.live/"d213.json"), self.state["done"]["lettori"])
+        for unit in receipt["collectors"]:
+            run("systemctl", "is-active", unit, wait=True)
+        control.observed(self.root, time.time())
         for name in self.state["done"]["materiali"]:
             run("systemctl","is-active",name,wait=True)
         return meta["profileSha256"]
@@ -769,6 +835,7 @@ def main(argv):
 python3 -I -B scripts/a5/services.py modello
 python3 -I -B scripts/a5/services.py controlla /percorso/servizi.json
 python3 -I -B scripts/a5/services.py prepara /percorso/servizi.json
+python3 -I -B scripts/a5/services.py runner /percorso/servizi.json
 Usare file privati root 0600. runner.tokenFile indica solo il percorso.
 Il controllo non installa nulla. prepara riprende lo stesso piano, compresi
 i passaggi D-213. 75 indica attesa, 2 richiede correzione, 0 indica successo.
@@ -778,7 +845,7 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         print(json.dumps(model(), indent=2))
         return 0
     try:
-        require(len(argv) == 2 and argv[0] in ("controlla","prepara"), "Consultare --help")
+        require(len(argv) == 2 and argv[0] in ("controlla","prepara","runner"), "Consultare --help")
         require(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == 0,
                 "Usare root e Python isolato (-I) su Debian 13")
         import fcntl
@@ -790,7 +857,17 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
             fd = os.open(m.STATE.parent, os.O_DIRECTORY|os.O_NOFOLLOW)
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
-            remaining = converge(Host(cfg), argv[0] == "prepara")
+            host = Host(cfg)
+            if argv[0] == "runner":
+                if host.waits and not host.errors:
+                    raise TimeoutError
+                require(not host.errors and not host.local and "a2" in journal_state(host)["done"],
+                        "Verificare il piano A2 del runner")
+                host.routing()
+                host.archive()
+                print("Runner attivo", host.register())
+                return 0
+            remaining = converge(host, argv[0] == "prepara")
         if remaining:
             print("Da completare", ", ".join(remaining))
         else:

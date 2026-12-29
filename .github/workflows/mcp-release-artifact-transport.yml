@@ -17,7 +17,7 @@ permissions: {contents: read, actions: read}
 jobs:
   deposit:
     if: github.ref_protected && github.ref_name == github.event.repository.default_branch && inputs.site_sha256 != '' && inputs.source_run == '' && inputs.source_artifact == ''
-    runs-on: [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     timeout-minutes: 60
     steps:
       - name: Deposito D-213 dal codice installato in sola lettura
@@ -45,7 +45,7 @@ jobs:
           PY
   review:
     if: inputs.site_sha256 == '' && github.ref_protected && github.run_attempt == '1' && github.ref_name == github.event.repository.default_branch
-    runs-on: [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     environment: ouf-vps-privileged
     permissions: {}
     outputs:
@@ -67,7 +67,7 @@ jobs:
           echo "runner=$(printf %s "$RUNNER_NAME" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
   transport:
     needs: review
-    runs-on: [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

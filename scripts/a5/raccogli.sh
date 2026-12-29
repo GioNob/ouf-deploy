@@ -3,7 +3,7 @@ export DEBIAN_FRONTEND=noninteractive
 exec 3<&0 </dev/null
 apt-get -o Acquire::Retries=3 -o Acquire::GzipIndexes=false update --error-on=any -qq
 apt-get -qq --no-install-recommends install -y git ca-certificates curl openssl iproute2 iptables \
-    python3 python3-yaml python3-jsonschema python3-requests postgresql-client-17 openjdk-21-jdk-headless \
+    python3 python3-yaml python3-jsonschema python3-requests postgresql-client-17 openjdk-21-jdk-headless maven \
     xz-utils procps kmod e2fsprogs >/dev/null
 umask 077
 mkdir /lab /deploy

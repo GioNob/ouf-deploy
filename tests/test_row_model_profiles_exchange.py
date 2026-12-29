@@ -114,8 +114,9 @@ class Vectors(unittest.TestCase):
             url = origin+channel["path"]
             extra = dict(lookupUrl=url+"/lookup") if "lookupUrl" in channel["fields"] else {}
             if op == "PREFLIGHT":
-                extra = dict(gatewayCertificateSha256=H("gateway"), fetchScope="ouf.object-storage.content.read",
-                             policyUntil=LATER)
+                extra = dict(gatewayCertificateSha256=H("gateway"), fetchScope="ouf.object-storage.content.read")
+                if source != "$CSV":
+                    extra["policyUntil"] = LATER
             routes.append(dict(common, producer=producer, recipient=recipient, operation=op, url=url,
                                clientId=producer, **extra))
             prefix = "OUF_UDP_" if recipient == "UDP" else "OUF_ING_"
@@ -128,6 +129,13 @@ class Vectors(unittest.TestCase):
         for source in ("$CSV", "s"):
             args = self.control(source)
             profile.control(*args)
+            changed = deepcopy(args)
+            route, = [r for r in changed[0]["routes"] if r["operation"] == "PREFLIGHT"]
+            if source == "$CSV":
+                route["policyUntil"] = LATER
+            else:
+                del route["policyUntil"]
+            self.assertRaises(ValueError, profile.control, *changed)
             for key in ("issuer", "client", "audience", "boundCertificate", "scope", "sslBundle"):
                 broken = deepcopy(args)
                 next(iter(broken[1].values()))[key] = "wrong"

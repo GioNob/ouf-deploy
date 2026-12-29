@@ -39,7 +39,7 @@ jobs:
     needs: intent
     if: inputs.action == 'release'
     name: plan ${{ needs.intent.outputs.digest }}
-    runs-on: &vps [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: &vps [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     timeout-minutes: 10
     permissions: &read {contents: read, actions: read, deployments: read}
     env:

@@ -125,19 +125,32 @@ def survey_profile(cfg, path):
         for field in fields:
             validate(cfg[key][field], base["properties"][key]["properties"][field])
     s = cfg["survey"]
-    require(s.keys() - {"lab"} == set("scope run iamDatabase roots denied rules sources defaults public destination "
+    s.setdefault("scope", "completo")
+    s.setdefault("iamDatabase", "")
+    require(s.keys() - {"lab", "omissions", "links", "smallMiB"} == set("scope run iamDatabase roots denied rules sources defaults public destination "
                             "keycloak gatewayPrefix storage proxy workflows".split()), "INVALID_SURVEY_FIELDS")
-    require(s["scope"] in ("essenziale", "completo") and re.fullmatch("[0-9a-f]{32}", s["run"])
+    require(s["scope"] == "completo" and re.fullmatch("[0-9a-f]{32}", s["run"])
             and s["roots"] and s["denied"] and s["sources"] and s["rules"], "INVALID_SURVEY")
-    validate(s["iamDatabase"], base["properties"]["postgres"]["properties"]["database"])
+    require(type(s.get("smallMiB", 16)) is int and s.get("smallMiB", 16) > 0, "INVALID_LIMIT")
+    for key, reason in s.get("omissions", {}).items():
+        require(key and isinstance(reason, str) and reason.strip() and reason.isprintable(), "INVALID_OMISSION")
+    require(isinstance(s.get("links", []), list), "INVALID_LINK")
+    for pattern, field, table, column in s.get("links", []):
+        require(all(isinstance(x, str) and x for x in (pattern, field, table, column))
+                and len(table.split("/")) == 3, "INVALID_LINK")
+    if s["keycloak"].get("mode") == "iam-data":
+        require(not s["iamDatabase"] and set(s["keycloak"]) == {"mode", "container"}, "IAM_BINDING")
+        validate(s["keycloak"]["container"], base["properties"]["postgres"]["properties"]["container"])
+    else:
+        validate(s["iamDatabase"], base["properties"]["postgres"]["properties"]["database"])
+        require(s["keycloak"] == {"mode": "postgres"} or "tokenFile" in s["keycloak"], "IAM_AUTH_REQUIRED")
     for kind, pattern, cls, family in s["rules"]:
-        require(kind in ("volume", "file", "table") and pattern and cls in CLASSES
+        require(kind in ("volume", "file", "table", "layer", "etcd") and pattern and cls in CLASSES
                 and re.fullmatch("[A-Za-z0-9_.-]+", family), "INVALID_CLASSIFICATION")
     require(isinstance(s["public"], list) and isinstance(s["defaults"], dict)
             and {"keycloak", "gateway"} <= s["sources"].keys(), "COMPARISON_INPUTS")
     dest = s["destination"]
     require(dest["mode"] in ("local", "ssh", "pull"), "INVALID_DESTINATION")
-    require(s["keycloak"] == {"mode": "postgres"} or "tokenFile" in s["keycloak"], "IAM_AUTH_REQUIRED")
     owners = {r["id"] for r in cfg["secretOwners"]}
     required = {k for k, e in registry().items() if e.get("kind") and e["secrets"]}
     require(owners == required and len(owners) == len(cfg["secretOwners"]), "SECRET_CUSTODY_MISSING")

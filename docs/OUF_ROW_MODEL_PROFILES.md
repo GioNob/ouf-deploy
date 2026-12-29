@@ -197,7 +197,7 @@ Ordine di accensione: righe CSV in Onboarding e lotti in UDP, lettura dei dati p
 | `TIME_ZONE_UNKNOWN`, `TIME_ZONE_DATABASE_REQUIRED` | Fuso sconosciuto, oppure postazione senza l'elenco dei fusi | MCP non si avvia. Nel secondo caso ripetere il controllo su Linux o con il pacchetto `tzdata` |
 | `SETTINGS_NAMES`, `SETTINGS_LITERAL` | Nome mancante o sconosciuto, interruttore diverso da `true` e `false` | Il confronto non sarebbe completo |
 
-Il file delle rotte di Onboarding si controlla con lo schema copiato dal modulo e con il vettore degli scambi: nessun elenco di canali è scritto nel codice. Il file può contenere il modello `$CSV` oppure i canali di una sola fonte API. Con la visibilità in uso la voce `VISIBILITY` del modello è obbligatoria, altrimenti è ammessa e può mancare.
+Il file delle rotte di Onboarding si controlla con lo schema copiato dal modulo e con il vettore degli scambi: nessun elenco di canali è scritto nel codice. Il file può contenere il modello `$CSV` oppure i canali di una sola fonte API. Per D-244 la rotta `PREFLIGHT` del modello `$CSV` omette `policyUntil`. Per la rotta `PREFLIGHT` di una fonte API resta obbligatorio un istante. Le prove di lettura durano al massimo 24 ore e terminano prima se scadono autenticazione, consenso o un permesso temporaneo. Con la visibilità in uso la voce `VISIBILITY` del modello è obbligatoria, altrimenti è ammessa e può mancare.
 
 L'esecutore dei rilasci vede un modulo alla volta e non legge il fascicolo: un `configDelta` preparato senza fascicolo non passa da questo controllo.
 

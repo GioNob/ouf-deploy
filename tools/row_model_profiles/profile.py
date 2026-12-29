@@ -230,7 +230,8 @@ def control(routes, identities, values, tenant, source, origin, visibility=False
         if channel["operation"] == "PREFLIGHT":
             digest(route["gatewayCertificateSha256"])
             identifier(route["fetchScope"])
-            instant(route["policyUntil"])
+            if not template:
+                instant(route["policyUntil"])
         identity = identities[route["scope"]]
         fields(identity, "client certificate boundCertificate sslBundle tokenFile issuer audience tenant sourceId scope")
         producer, recipient = route["producer"], route["recipient"]

@@ -205,7 +205,7 @@ def application(site, module, row, staging, binds, ctx=None):
     issuer = f"https://{site['iamHost']}{port}/realms/{site['realm']}"
     base = f"https://{site['domain']}:{site['gatewayPort']}/internal/capabilities/v1/"
     if ctx:
-        base = ctx["urls"]["public"] + "/internal/capabilities/v1/"
+        base = ctx["urls"]["services"] + "/internal/capabilities/v1/"
     policy = base + "authorization/policy-bundle/active"
 
     def mount(name, target, pin=None):
@@ -339,7 +339,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
                 binding["locations"] = env["SPRING_FLYWAY_LOCATIONS"]
             rows = java_rows(archive, jar, binding.get("locations", "classpath:db/migration"),
                              facts.get("migrations"), inspect_jar)
-            if inspect_jar:
+            if inspect_jar and module == "semantic" and "mirror" in ctx:
                 for bind in binds:
                     if bind["target"] == SPRING:
                         bind["sha256"] = sha((staging / (module + ".properties")).read_bytes())
@@ -408,7 +408,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         from .foundation import certificate_pins
         site = copy.deepcopy(site)
         a = site["access"]
-        pins = certificate_pins(a["installationId"])
+        pins = certificate_pins(a["installationId"], control="uid" in a.get("control", {}))
         require(a.get("pins", pins) == pins, "Certificate pin diverso dall'URI")
         a["pins"] = pins
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
@@ -416,6 +416,25 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         from . import ontopia
         site = ontopia.initial(site, ontopia_policy)
     inputs(site, folder, inbox)
+    return _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
+                    semantic_service, inbox, baseline)
+
+
+def check_delivery(site, folder, policy, sources):
+    """Run the same graph before sealing offline media. No host identities leave this scope."""
+    from datetime import datetime, timezone
+    from . import first_site, ontopia
+    # The fingerprints used for structural checks are unbound parameters, as in
+    # admit(). They must never be serialized into the delivery or used to start A2.
+    projected = first_site.issue(ontopia.initial(copy.deepcopy(site), policy), datetime.now(timezone.utc))
+    projected["origin"]["networkId"] = digest(["unbound", "network"])
+    projected["files"] = {k: digest(["unbound", k]) for k in ("ca.pem", "truststore")}
+    with tempfile.TemporaryDirectory() as tmp:
+        _compose(projected, folder, Path(tmp), site["access"], sources, None, None, folder, None)
+
+
+def _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
+             semantic_service, inbox, baseline):
     if original_access and "certificateSettings" in site["access"]:
         a = site["access"]
         option = a.pop("certificateSettings")
@@ -453,6 +472,11 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
+    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
+    if "access" in site and pg["sourceCid"] is None and site["access"].get("iamKind") == "keycloak-ouf":
+        from .keycloak import DATABASE, ROLE
+        pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
+        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)
@@ -472,9 +496,13 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
             ctx["bootstrap"] = permissions["bootstrap"]
             authorization.finish(site, ctx, staging, permissions)
     profiles, databases, inventories = {}, {}, {}
+    from . import evidence, endpoints
+    managed = ctx is not None and bool(evidence.profiles(site))
+    mains, handlers = {}, set()
     delivery = {}
 
     def inspect_semantic(content):
+        from . import ontopia
         delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service, baseline=baseline))
         ctx["mirror"] = delivery
         site["access"]["catalogHash"] = delivery["catalogHash"]
@@ -492,10 +520,16 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         require(not db["role"].startswith("pg_"), module + " — ruolo riservato")
         bootstrap.validate_profile(db, PurePosixPath)
         databases[module] = db
+        def inspect(content):
+            if managed:
+                handlers.update(endpoints.inventory(module, content, mains))
+            if module == "semantic" and ontopia_policy:
+                inspect_semantic(content)
+
         try:
             p, rows, facts = module_profile(site, module, plan, db, folder, staging,
                                                ctx,
-                                               inspect_semantic if module == "semantic" and ontopia_policy else None,
+                                               inspect if managed or (module == "semantic" and ontopia_policy) else None,
                                                inbox)
         except Invalid as exc:
             raise ValueError(f"{module} — coordinate CI non valide ({exc.code})") from None
@@ -508,11 +542,21 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
     status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
     extra = {"ontopia": delivery} if delivery else {}
     if ctx:
+        if managed:
+            require(permissions is not None, "Permessi governati richiesti per A5")
+            extra["readers"] = evidence.compile_profiles(site, ctx, staging, mains)
         access.write_producers(site, ctx, staging)
         access.check(site, ctx, profiles, staging)
         access.jobs(site, staging, ctx, permissions, profiles, plan)
         from .recovery import inventory
         extra["recovery"] = inventory(site, profiles, load(staging / "tls.json")["inventory"])
+        if managed:
+            from . import continuity
+            control = load(authorization_sources[2]/"control-endpoints.json")
+            require(control["image"] == site["access"]["control"]["image"], "Endpoint controllo Gateway")
+            handlers.update(("control", verb, path) for service, verb, path in control["endpoints"] if service == "control")
+            continuity.check(site, staging, authorization_sources[1], inventories["mcp"]["artifact"],
+                             handlers, profiles, extra)
         extra["access"] = dict(inputSha256=digest(original_access), gatewayCI=original_access["gateway"]["ci"],
                                files={f.name: sha(f.read_bytes()) for f in staging.iterdir() if f.is_file()})
         if permissions:
@@ -659,11 +703,13 @@ def main(argv=None, *, baseline_frame=None):
                     from . import access
                     from .foundation import certificate_pins
                     a = dict(site["access"])
-                    a.setdefault("pins", certificate_pins(a["installationId"]))
+                    a.setdefault("pins", certificate_pins(a["installationId"], control="uid" in a.get("control", {})))
                     site = dict(site, access=a)
                     cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":
                         cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
+                        cfg["d213Gateway"]["ingress"] = dict(path=site["root"]+"/public/apisix.yaml",
+                                                             port=a["privatePort"])
                 if args.semantic_service:
                     previous = copy.deepcopy(cfg)
                     previous["modules"].pop("mcp")

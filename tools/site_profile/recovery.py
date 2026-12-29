@@ -17,7 +17,7 @@ DEST = Path("/opt/ouf-platform")
 STATE = Path("/var/lib/ouf-platform")
 UNITS = Path("/etc/systemd/system")
 COMMANDS = Path("/usr/local/sbin")
-DEFAULTS = dict(reserveMiB=2048, iam=1536, gateway=384, public=384, m8=256)
+DEFAULTS = dict(reserveMiB=2048, iam=1536, gateway=384, public=384, m8=256, control=512)
 
 
 def inventory(site, modules, tls):
@@ -53,6 +53,16 @@ def inventory(site, modules, tls):
         binding = tls["docker"].get(role, {})
         add(role, binding.get("name", tls["generation"] + "-" + role), cfg[role] << 20,
             binding.get("port", port))
+    if "control" in site["access"].get("pins", {}):
+        ctrl = site["access"]["control"]
+        binding = tls["docker"]["control"]
+        require(binding["name"] == ctrl["container"] and binding["port"] == ctrl["port"], "Control TLS")
+        add("control", ctrl["container"], cfg["control"] << 20, ctrl["port"])
+        from .evidence import profiles as readers
+        for role, reader in readers(site).items():
+            binding = tls["docker"][role]
+            require(binding["name"] == reader["container"] and binding["port"] == reader["port"], "Reader TLS")
+            add(role, reader["container"], reader["memoryMiB"] << 20, reader["port"])
     for role in ("etcd", "caddy"):
         if role in cfg:
             item = cfg[role]

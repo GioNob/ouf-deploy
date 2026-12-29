@@ -127,7 +127,19 @@
     }
   ],
   "survey": {
-    "scope": "essenziale",
+    "scope": "completo",
+    "smallMiB": 16,
+    "omissions": {
+      "file /SIGNING": "D072",
+      "file /R3_KEYS": "D072",
+      "file /RUNNER": "Registrazione da rinnovare",
+      "file /ACCESS": "Accessi temporanei da riemettere",
+      "file /PGDATA": "Dump PostgreSQL",
+      "file /ETCD_DATA": "Copia logica etcd",
+      "volume PG_VOLUME": "Dump PostgreSQL",
+      "volume ETCD_VOLUME": "Copia logica etcd"
+    },
+    "links": [],
     "run": "00000000000000000000000000000000",
     "iamDatabase": "IAM_DATABASE",
     "roots": [

@@ -1,6 +1,5 @@
 """Consegna A5. Solo raccogli accede ai publisher e a Docker."""
 import argparse
-from datetime import datetime
 import hashlib
 import ipaddress
 import json
@@ -26,13 +25,16 @@ LOCK = REPO/"tests/integration/prova-generale.json"
 RAW = "raccolta.json"
 PARAM = "ingressi/parametri.json"
 SUMS = "SHA256SUMS"
-IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8")
+IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8", "control")
 SOURCES = {
     "onboarding": ["contracts/row-control-routes.schema.json",
                    *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
-    "gateway": ["contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
+    "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
+                "tools/gateway_operational_collector.py",
                 *("ouf-config/capabilities/"+n+".yaml" for n in authorization.GATEWAY_CAPABILITIES)],
-    "mcp": ["internal/manifest/capabilities.json"],
+    "mcp": ["internal/manifest/capabilities.json", "internal/manifest/codelist_doubts.json",
+            "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
+            "internal/kernel/profile_analysis.go", "internal/kernel/kernel.go", "internal/kernel/wait.go"],
 }
 README = """# Prima installazione A5 senza R3
 
@@ -104,6 +106,7 @@ def validate(p):
             and isinstance(a["reviewerIds"], list) and a["reviewerIds"]
             and all(type(i) is int and i > 0 for i in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]]),
             "parametri.json — completare deploy")
+    access.native_sources(p["nativeSources"])
     if p["runner"]:
         require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
                 "parametri.json — sostituire gli ID di esempio per il runner GitHub")
@@ -167,6 +170,9 @@ def check_raw(p, folder, data, files):
             check(name, name in pins)
     adapter = "sorgenti/gateway/tools/operational_incidents.py"
     check(adapter, pins.get(adapter) == access.STORE_SOURCE)
+    from tools.site_profile import control
+    collector = "sorgenti/gateway/tools/gateway_operational_collector.py"
+    check(collector, pins.get(collector) == control.COLLECTOR)
     for suffix in ("InRelease", "Packages"):
         check("pacchetti/indici/"+suffix, any(k.startswith("pacchetti/indici/") and k.endswith(suffix) for k in pins))
     for role in set(m.PACKAGES) - data["packages"].keys():
@@ -238,16 +244,12 @@ def render(p, folder, data):
              networks={net:p["subnet"], aux:p["etcdSubnet"]},
              **{k:data[k] for k in ("packages","docker","containerd","python")})
     m.validate(c)
-    cfg = dict(modules=data["modules"], gateway=data["gateway"], subnet=p["subnet"], weed=data["images"]["weed"],
+    cfg = dict(control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"], subnet=p["subnet"], weed=data["images"]["weed"],
                recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
-                           datetime.fromisoformat(data["created"]), data["jdk"], data["pgUid"], code, folder/"inbox", p)
+                           data["jdk"], data["pgUid"], code, folder/"inbox", p)
     a = site["access"]
-    if not p["runner"]:
-        # This installation inventory has no separate operations control plane.
-        # Reserve its routes explicitly in the plan, never on a failed lookup.
-        a["control"]["enabled"] = False
     require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
     # Validate the empty-origin shape without inventing an engine identity.
     access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
@@ -259,7 +261,7 @@ def render(p, folder, data):
     ontopia.initial(site, policy)
     gw = a["gateway"]
     values = access.gateway_values(site, access.origins(site), access._open_data_projection(access.open_data_settings(a["openData"])))
-    access.verified(folder/"inbox", gw, values)
+    access.transport(site, access.verified(folder/"inbox", gw, values))
     values = access.executor_values(site)
     socket = site["dockerSocket"]
     a2 = dict(p["deploy"], environment="ouf-vps-privileged", runner=c["runnerAccount"], runnerName=gen+"-a2",
@@ -320,6 +322,9 @@ def build(folder, param=None):
         data = read(folder/RAW)
         check_raw(p, folder, data, files)
         generated = render(p, folder, data)
+        d213.check_delivery(json.loads(generated["ingressi/sito.json"]), folder/"inbox",
+                            json.loads(generated["ingressi/policy.json"]),
+                            [folder/"sorgenti"/k for k in ("onboarding", "mcp", "gateway")])
         for name in files.keys() - data["files"].keys() - generated.keys() - {RAW}:
             errors.append(name+" — rimuovere il file estraneo alla consegna")
         for name, raw in generated.items():

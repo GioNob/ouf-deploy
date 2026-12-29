@@ -29,15 +29,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
-PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati iam "
-          "etcd gateway proxy a2 runner banche moduli catalogo apertura avvio").split()
-COMMANDS = "immagine crea installa riavvia stacca verifica diagnosi distruggi".split()
+PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati "
+          "etcd gateway a2 runner banche iam proxy control moduli catalogo apertura avvio").split()
+COMMANDS = "immagine crea installa riavvia stacca verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
           29: "HTTPS e API MCP", 30: "letture e separazione S3", 31: "M8 TLS", 32: "etcd",
           33: "pagina e accesso HUMAN", 34: "policy ACTIVE e scope IAM",
-          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK"}
+          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
@@ -52,7 +52,7 @@ REASONS = {"iam-voto": "aggiunte IAM da esaminare", "risorse": "spazio o RAM ins
            "lettore": "accesso SQL del lettore rifiutato", "deposito": "verificare il profilo SeaweedFS",
            "dipendenza": "manca un file o comando locale", "immagine": "immagine locale assente o diversa",
            "distinta": "verificare distinta e contratti", "supporto": "verificare supporto e impronte"}
-ROLES = set("postgres storage etcd iam gateway public m8 onboarding semantic udp ingestion mcp".split())
+ROLES = set("postgres storage etcd iam gateway control public m8 onboarding semantic udp ingestion mcp".split())
 CONTAINERS = set("created restarting running removing paused exited dead".split())
 
 
@@ -87,6 +87,7 @@ def parser():
     create.add_argument("--porta", type=int, default=2222)
     commands.add_parser("installa").add_argument("--stacca-durante", choices=PHASES)
     commands.add_parser("verifica").add_argument("--timeout", type=int, default=900)
+    commands.add_parser("collaudo").add_argument("modo", nargs="?", choices=("leggi", "prova"), default="leggi")
     for name in ("riavvia", "stacca", "diagnosi", "distruggi"):
         commands.add_parser(name)
     return cli
@@ -267,6 +268,36 @@ class Bench:
         elif cmd == "verifica":
             require(state in ("verifica", "verificata"))
             return self.verify(args.timeout)
+        elif cmd == "collaudo":
+            require(state == "verificata" and s["mode"] == "completa")
+            probing = args.modo == "prova"
+            code, value = self.vm.ssh("collaudo", "prova", timeout=2760) if probing else self.vm.ssh("collaudo", timeout=350)
+            if code == 255:
+                return 75
+            require(code in (0, 2, 75))
+            doc = json.loads(value)
+            counts = doc["conteggi"] if probing else doc
+            require(type(counts) is list and len(counts) == 9 and all(
+                type(row) is list and len(row) == 3 and all(type(n) is int and 0 <= n < 1000000 for n in row)
+                for row in counts))
+            require(code == (2 if any(r[1] for r in counts) else 75 if any(r[2] for r in counts) else 0))
+            require(any(sum(row) for row in counts))
+            areas = ("Distinta", "Ruoli e permessi", "Rotte", "Certificati", "Grant database",
+                     "Token", "Deposito e reti", "Segreti", "Percorso umano")
+            self.audit = {area: dict(conformi=a, difformi=b, nonVerificabili=c)
+                          for area, (a, b, c) in zip(areas, counts, strict=True)}
+            if probing:
+                left = {k: doc[k] for k in ("attese", "incomplete")}
+                require(all(type(n) is int and 0 <= n < 1000000 for n in left.values()))
+                self.audit.update(left)
+                # Constant messages and declared names, readable only for the invented site.
+                if s.get("synthetic"):
+                    require(all(row[0] in areas and row[2] in ("difforme", "non verificabile") and all(
+                        type(t) is str and len(t) <= 300 and t.isprintable() for t in row) for row in doc["righe"]))
+                    self.audit["righe"] = [" · ".join(row) for row in doc["righe"]]
+            if code == 2:
+                self.save(result="errore")
+            return code
         elif cmd == "riavvia":
             require(state == "verificata" and s["reboots"] < 2)
             self.save(state="attesa", event=cmd, past=[*s.get("past", []), s["boot"]])
@@ -316,7 +347,10 @@ def main(argv=None, engines=MOTORS):
             except Exception:
                 bench.save(result="errore")
                 raise
-            print(json.dumps(report(bench.s)))
+            summary = report(bench.s)
+            if args.command == "collaudo" and hasattr(bench, "audit"):
+                summary["collaudo"] = bench.audit
+            print(json.dumps(summary))
             return code
     except Exception:
         # The minimal machine holds only invented data: say exactly where it stopped.

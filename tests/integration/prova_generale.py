@@ -59,7 +59,7 @@ def template():
     sources = {k:"/lab/"+v for k,v in dict(onboarding="wt-580b",mcp="wt-675",gateway="wt-629",
                                            ingestion="wt-663",semantic="wt-641",udp="wt-601").items()}
     return dict(modules=modules,gateway=gateway,sources=sources,snapshot="/lab/snapshot",
-                postgres=None,apisix=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
+                postgres=None,apisix=None,control=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
 
 
 def lab_root(name):
@@ -156,15 +156,12 @@ def prepare(root, cfg, label):
     weed = cfg.get("weed", WEED)
     if "weed" in cfg:
         require(weed == weed_image(), "SeaweedFS")
-    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
+    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"], cfg["control"]):
         require(contract.matches(contract.IMAGE, image) and
                 docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
     origin = dict(image=pg, networkId=net)
-    if not (root/"date").exists():
-        save(root/"date", datetime.now(timezone.utc).isoformat())
-    start = datetime.fromisoformat(load(root/"date"))
     jdk = {}
     for name in sea.g.ROLES:
         row = cfg["modules"][name]
@@ -177,7 +174,7 @@ def prepare(root, cfg, label):
             jdk[name] = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
     pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
                     "--entrypoint", "id", pg, "-u", "postgres")
-    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet)), proof, origin, start, jdk, int(pg_uid),
+    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet)), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox",
                            dict(zone=prefix+".test", tenant="lab", realm="lab", observer="lab_reader",
                                 adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
@@ -186,6 +183,9 @@ def prepare(root, cfg, label):
     for path in [mirror, *mirror.rglob("*")]:
         os.chown(path, 0, MODULES["semantic"][0])
         path.chmod(0o550 if path.is_dir() else 0o440)
+    if not (root/"date").exists():
+        save(root/"date", datetime.now(timezone.utc).isoformat())
+    site = first_site.issue(site, datetime.fromisoformat(load(root/"date")))
     save(base/"inbox/sito.json", site)
     return site
 
@@ -276,7 +276,7 @@ def transaction(root, role):
 
 def tls_reason(tx):
     from tools.cert_autorenew import flow
-    roles = {*MODULES, "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
+    roles = {*MODULES, "control", "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
     for detail in [*tx.get("waiting", {}).values(), tx]:
         parts = str(detail.get("reason", "")).split(".")
         if (len(parts) == 3 and set(parts[:2]) <= roles
@@ -511,27 +511,25 @@ def start_iam(root, site, cfg, out, label):
     base = root/"new/clients"
     doc = realm(site, out, lambda role:key(base/role).decode())
     tls(root, folder, 1000, "iam")
-    put(folder/"lab-realm.json", json.dumps(doc, sort_keys=True).encode(), 1000)
     os.chown(folder, 0, 1000)
     folder.chmod(0o750)
-    env = root/"iam.env"
-    put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
-    hostname = site["iamHost"]
-    container(label, root.name+"-iam", ["--memory",str(site.get("recovery", DEFAULTS)["iam"])+"m","--network",root.name,"--ip",addresses(site)[hostname],
-        "--network-alias",hostname,"--group-add","1000","--env-file",str(env),*mount(folder,"/lab"),
-        *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
-        cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
-        "--https-certificate-file=/lab/iam.pem","--https-certificate-key-file=/lab/iam.key","--http-enabled=false"])
+    from tools.site_profile import keycloak
+    peer = load(out/"d213.json")["instanceReceipt"]
+    args = keycloak.prepare(site, peer, root, addresses(site)[site["iamHost"]], cfg["keycloak"], "lab", doc)
+    container(label, root.name+"-iam", args)
     lab = Lab(root, site)
     keys = lab.send(lab.issuer+"/protocol/openid-connect/certs").json()["keys"]
     rsa, = [k for k in keys if k["alg"] == "RS256" and k["use"] == "sig"]
     issuer = run("openssl","x509","-inform","DER","-pubkey","-noout",data=base64.b64decode(rsa["x5c"][0]))
     put(root/"issuer.pem", (issuer+"\n").encode())
     lab.iam_state(load(out/"authorization.json"))
+    keycloak.verify(site, peer)
 
 
 def provision(root, site, cfg, out):
     expect(sea.g.run(load(out/"storage.json")), "READY")
+    from tools.site_profile import control
+    control.prepare(site, Path(cfg["sources"]["gateway"]), root, lambda *args: tls(root, *args))
     foundation.provision(root/"new", root/"issuer.pem", Path(cfg["sources"]["gateway"]), out,
                          lambda *args: tls(root, *args))
     refresh(out)
@@ -551,7 +549,7 @@ def gateway(root, site, cfg, out, label):
         private = role == "gateway"
         # Same shape as the server: the Gateway holds every route, the ingress only forwards.
         rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"] if private \
-            else foundation.ingress_rows(site)
+            else foundation.ingress_rows(site, routes)
         require(rows, "Rotte "+role)
         folder = base/role
         folder.mkdir(exist_ok=True)
@@ -568,7 +566,7 @@ def gateway(root, site, cfg, out, label):
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
-            "-ec",foundation.APISIX_START])
+            "-ec",foundation.APISIX_START if private else foundation.PUBLIC_START])
     for name, port in ((a["privateHost"],a["privatePort"]), (site["domain"],site["gatewayPort"])):
         listening(root.name+("-gateway" if name == a["privateHost"] else "-public"), addresses(site)[name], port)
 
@@ -584,6 +582,18 @@ def listening(name, ip, port):
             require(state != "exited" or code in ("0","137","143"), "Servizio "+name.split("-")[-1]+" spento con codice "+code)
             time.sleep(1)
     raise TimeoutError("APISIX_NOT_LISTENING")
+
+
+def start_control(root, site, label):
+    from tools.site_profile import control
+    # Standalone APISIX has no etcd. Its missing evidence remains UNKNOWN.
+    units = control.units(site, root.name+"-gateway")
+    for name, data in units.items():
+        put(Path("/run/systemd/system")/name, data, mode=0o644)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "start", name)
+    control.observed(root/"new", time.time(), ("APISIX",))
+    container(label, root.name+"-control", control.args(site))
 
 
 def start_m8(root, site, cfg, out, label):
@@ -877,6 +887,7 @@ def check(root, site, cfg, label):
         table = load(root/"new/tls.json")
         table["inventory"]["caSha256"] = verified_authority(root, site)
         ready(table, "m8", 5)
+        ready(table, "control", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -887,7 +898,9 @@ def check(root, site, cfg, label):
 
     checks = {name:lambda name=name:health(out if name=="mcp" else root/"created",name) for name in MODULES}
     def postgres():
+        from tools.site_profile import keycloak
         peer = load(out/"d213.json")["instanceReceipt"]
+        keycloak.verify(site, peer)
         require(instance.system_id(peer,peer["postgresCid"]) == peer["system"] != peer["sourceSystem"], "PostgreSQL")
 
     def storage():
@@ -897,7 +910,26 @@ def check(root, site, cfg, label):
         doc = load(folder/profile["configDir"]/"s3.json")
         sea.g.verify(profile,doc,False)
 
-    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
+    def collaudo():
+        # Gli ingressi del banco sono standalone. Confrontare i file installati
+        # senza attribuire al risultato il valore di una lettura Admin APISIX.
+        from tools.collaudo import checks as audit
+        from tools.collaudo.readers import Installed
+        from tools.collaudo.report import Report, display
+        src = Installed(root, bench=True)
+        report = Report("configurazione installata")
+        with report.reading(2, "file Gateway"):
+            audit.routes(src, report, files_only=True)
+        with report.reading(6, "deposito"):
+            audit.storage(src, report)
+        doc = report.result()
+        display(doc)
+        if doc["codice"] == 2:
+            raise ValueError("Configurazione diversa dalla distinta")
+        if doc["codice"] == 75:
+            raise TimeoutError
+
+    checks.update(configurazione_installata=collaudo, postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
                       site, root/"new", successor=verified_authority(root, site)),
                   tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
@@ -919,6 +951,9 @@ def check(root, site, cfg, label):
 
 
 def stop(root, label):
+    unit = "ouf-"+root.name+"-collector.service"
+    if (Path("/run/systemd/system")/unit).exists():
+        run("systemctl", "stop", unit)
     if (root/"authority-start.json").exists():
         run("systemctl", "stop", "ouf-certificati.timer")
         run("systemctl", "stop", "ouf-certificati.service")
@@ -1004,6 +1039,7 @@ def main():
                 refresh(out)
                 permissions(root,site,out,prepare_after=args.prepare_after)
             with phase(16):
+                start_control(root,site,label)
                 start_m8(root,site,cfg,out,label)
             with phase(17):
                 final = live(root,cfg,out)
@@ -1026,8 +1062,14 @@ def main():
         elif args.step == "percorso":
             import prova_percorso
             verified_authority(root, site)
-            lot = prova_percorso.run(root, site, reader, refresh, phase)
-            print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
+            from tools.collaudo import checks as audit
+            from tools.collaudo.report import Report, display
+            report = Report("percorso")
+            audit.human(report, prova_percorso.run(root, site, reader, refresh, phase))
+            doc = report.result()
+            display(doc)
+            require(doc["codice"] == 0, "Verificare il percorso umano")
+            print("Fine", contract.digest(load(root/"live/d213.json")), report.pins["lotto"], flush=True)
 
 
 def reason(text):

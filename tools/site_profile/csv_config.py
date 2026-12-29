@@ -71,6 +71,8 @@ def properties(site, ctx, role):
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
+        if "control" in c:
+            root["ouf.onboarding.udp-identity"] = dict(gateway_url=public, token_file=tokens+"udp-identity")
         root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,
@@ -107,7 +109,7 @@ def properties(site, ctx, role):
                      "ouf.authorization.delegation": dict(key_file="/config/owner", workload=c["mcp"]),
                      "ouf.authorization.ths": dict(enabled=True, public_origin=public),
                      "ouf.authorization.row-control.periodic-enabled": False,
-                     "ouf.workflow.ths.gateway-base-url": public, "ouf.resolution.ths.gateway-base-url": public,
+                     "ouf.workflow.ths.gateway-base-url": urls["services"], "ouf.resolution.ths.gateway-base-url": urls["services"],
                      "ouf.managed-file-picker.gateway-upload-url": public + "/api/managed-sources/v1/files"})
         udp = data["bindings"]["ouf.udp.open-data"]
         opened = {k: udp[k] for k in ("enabled", "public-base-url", "themes", "frequencies", "hvd-categories")}
@@ -117,8 +119,8 @@ def properties(site, ctx, role):
             opened[key + "-roots"] = ",".join(roots)
         root["ouf.onboarding"] = dict(default_owner=a["owner"], row_model=model, published_data=dict(enabled=True),
             csv_meaning_review_enabled=True, codelist_doubts=dict(enabled=True), open_data=opened, staging=s3,
-            semantic=dict(gateway_url=public, token_file=tokens+"semantic"), preview=dict(cursor_key_file="/config/cursors"),
-            object_store=dict(gateway_base_url=public, token_file=tokens+"objects"),
+            semantic=dict(gateway_url=urls["services"], token_file=tokens+"semantic"), preview=dict(cursor_key_file="/config/cursors"),
+            object_store=dict(gateway_base_url=urls["services"], token_file=tokens+"objects"),
             row_control=dict(enabled=True, periodic_enabled=False, issuer=issuer, audience=aud,
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
                              csv_gateway_cert_sha256=pins["gateway"]))
@@ -141,6 +143,9 @@ def properties(site, ctx, role):
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
             root["ouf.udp"][key] = dict(enabled=True)
     else:
+        if "control" in c:
+            root["ouf.summary"] = dict(enabled=True, receipt_key_file="/config/summary",
+                                       tenant_id=tenant, issuer=issuer, audience=aud, workload=c["mcp"])
         ing = root["ouf.ingestion"] = dict(
             activation=dict(enabled=True, gateway_url=private, token_file=tokens+"base"),
             execution=dict(enabled=True), lot_bulk=dict(enabled=True),
