@@ -8,6 +8,7 @@
   "catalogTitle": "Catalogo di prova",
   "custode": "laboratorio",
   "decisionRef": "lab/D-180",
+  "ontopia": {"repository": "@initial", "branch": "HEAD"},
   "deploy": {
     "branch": "main",
     "environmentId": 1,

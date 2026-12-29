@@ -20,7 +20,7 @@ from scripts.a5.machine import Stop, require, seed
 from tools.module_release import contract
 from tools.platform_restart import profile
 from tools.row_model_profiles import load
-from tools.site_profile import access, d213, foundation as base, ontopia, recovery, runner, window
+from tools.site_profile import access, d213, foundation as base, ontopia, ontopia_refresh, recovery, runner, window
 
 A2 = Path("/opt/ouf-a2")
 UNITS = recovery.UNITS
@@ -498,6 +498,7 @@ class Host:
 
     def snapshot(self):
         policy = self.inputs["policy"]
+        ontopia.weekly(policy["weekly"])
         actual = ontopia.inventory(trusted(self.cfg["snapshot"]))
         require(all(policy[k] == v for k,v in actual.items()), "Verificare le impronte del mirror")
 
@@ -523,7 +524,8 @@ class Host:
         from tools.storage.generation import verify_empty
         verify_empty(Path(self.site["access"]["storage"]["root"]))
         for p in (A2, CERT, UNITS/"ouf-certificati.timer", UNITS/"ouf-accendi.service",
-                  UNITS/"ouf-guardian.timer", UNITS/"ouf-mcp-maintenance.timer", UNITS/"ouf-mcp-maintenance.service", recovery.DEST, recovery.STATE):
+                  UNITS/"ouf-guardian.timer", UNITS/"ouf-mcp-maintenance.timer", UNITS/"ouf-mcp-maintenance.service",
+                  UNITS/ontopia_refresh.TIMER, UNITS/"ouf-ontopia.service", recovery.DEST, recovery.STATE):
             require(not os.path.lexists(p), "Risorsa già presente "+str(p))
         require(not self.work.exists() or not any(self.work.iterdir()), "Directory servizi occupata")
 
@@ -588,6 +590,7 @@ class Host:
         return batch
 
     def distinta(self):
+        ontopia_refresh.prepare_directory(self.root)
         mirror = ontopia.stage(Path(self.cfg["snapshot"]), self.root, self.inputs["policy"])
         for path in [mirror, *mirror.rglob("*")]:
             os.chown(path, 0, d213.MODULES["semantic"][0])
@@ -856,8 +859,19 @@ class Host:
                     raise TimeoutError
                 enabled("ouf-certificati.timer")
                 run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600)
+            self.weekly()
             return self.boot()
         raise Stop("Fase sconosciuta")
+
+    def weekly(self):
+        batch = load(self.live/"d213.json")
+        pin = self.state["done"]["apertura"]
+        require(contract.digest(batch) == pin, "Distinta di apertura cambiata")
+        service = self.cfg["semanticService"]
+        ontopia_refresh.Update(self.root, batch, service, self.local).initialize()
+        files = ontopia_refresh.units(self.root, REPO, pin, service, self.local)
+        install_units({UNITS/name: data for name, data in files.items()})
+        enabled(ontopia_refresh.TIMER)
 
     def boot(self):
         original = UNITS/recovery.install.UNIT
@@ -872,9 +886,9 @@ class Host:
                 and ontopia.file_hash(original) == meta["unitSha256"]
                 and run("systemctl","show",alias.name,"-p","FragmentPath","--value") == str(original),
                 "Controllare profilo e unità di avvio installati")
-        for unit in (original.name,"ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
+        for unit in (original.name,ontopia_refresh.TIMER,"ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
             require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
-        for timer in ("ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer"):
+        for timer in (ontopia_refresh.TIMER,"ouf-guardian.timer","ouf-mcp-maintenance.timer","ouf-certificati.timer"):
             run("systemctl","is-active",timer,wait=True)
         from tools.site_profile import control
         import time

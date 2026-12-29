@@ -231,7 +231,7 @@ class Controller:
         self.members = {member["containerName"]: member for level in cfg["levels"]
                         for member in level["containers"]}
 
-    def plan(self, action):
+    def plan(self, action, *, recovering=None):
         self.gates = {}
         require(action in ("start", "stop"), "ACTION_INVALID")
         excluded = set(self.cfg["governedElsewhere"])
@@ -293,6 +293,8 @@ class Controller:
                     if "identity" in gate:
                         source = gate["identity"]
                         context = step["release"] = dict(owner=source.get("module", source["source"]))
+                        if action == "start" and op == "skip" and name == recovering:
+                            context["recovering"] = True
                         try:
                             resume = None
                             if action == "start" and op == "skip":

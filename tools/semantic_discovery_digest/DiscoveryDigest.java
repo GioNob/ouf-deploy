@@ -35,9 +35,12 @@ import org.springframework.core.env.EnumerablePropertySource;
 
 /** D-144. No component scan, application bootstrap, worker or data source. */
 @Configuration(proxyBeanMethods = false)
-@Import({SchemaGovProvider.class, OntopiaMirrorProvider.class, RateLimitOriginConfiguration.class})
+@Import(OntopiaMirrorProvider.class)
 @EnableConfigurationProperties({ProviderCapacityProfile.class, DiscoveryRecoveryPolicy.class})
 public class DiscoveryDigest {
+  private static final String PACKAGE = DiscoveryDigest.class.getPackageName() + ".";
+  private static final boolean REGISTRY = DiscoveryDigest.class.getResource("LiveCatalogRegistry.class") != null;
+
   /** Boot selects and decodes the real config data, including profiles and config trees.
    * Never resolve a property through Environment here: that would hide the reference.
    * This entry point also works on the predecessor without loading #88's beans. */
@@ -157,11 +160,20 @@ public class DiscoveryDigest {
   @Bean
   String discoveryDigestValue(List<SemanticDiscoveryProvider> providers, ObjectMapper json,
       BuildProperties build, ProviderCapacityProfile capacity, DiscoveryRecoveryPolicy recovery,
+      ConfigurableEnvironment environment,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy policy,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
-      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publication) throws ReflectiveOperationException {
-    if (providers.size() != 2) throw new IllegalStateException();
+      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publication) throws ReflectiveOperationException, java.io.IOException {
+    if (REGISTRY) {
+      // The registry supplies Inventory separately from Spring's provider list.
+      // D-213 qualifies only an empty inventory. Never omit configured providers from D-144.
+      var type = Class.forName(PACKAGE + "LiveCatalogRegistry$Settings");
+      var settings = org.springframework.boot.context.properties.bind.Binder.get(environment)
+          .bindOrCreate("ouf.semantic.providers", type);
+      if (providers.size() != 1 || !"MIRROR_ONLY".equals(policy.name())
+          || !((List<?>) type.getMethod("catalogs").invoke(settings)).isEmpty()) throw new IllegalStateException();
+    } else if (providers.size() != 2) throw new IllegalStateException();
     String probe = System.getProperty("d213.search");
     if (probe != null) {
       if (!publish || !"D-180".equals(publication) || !"MIRROR_ONLY".equals(policy.name())
@@ -174,6 +186,13 @@ public class DiscoveryDigest {
       for (int i = 0; i < 2; i++) {
         if (mirror.search(query).stream().noneMatch(c -> c.canonicalUri().equals(System.getProperty("d213.iri")))) {
           throw new IllegalStateException();
+        }
+      }
+      if (System.getProperty("d213.required") != null) {
+        var required = json.readValue(Path.of("required.json").toFile(), String[].class);
+        var contains = OntopiaMirrorProvider.class.getMethod("containsIri", String.class);
+        for (String iri : required) {
+          if (!Boolean.TRUE.equals(contains.invoke(mirror, iri))) throw new IllegalStateException();
         }
       }
       System.out.println("D213-LOCAL");
@@ -211,6 +230,10 @@ public class DiscoveryDigest {
       }
     }
     if (sources.size() != 3) throw new IllegalStateException();
+    if (!REGISTRY) {
+      sources.add(Class.forName(PACKAGE + "SchemaGovProvider"));
+      sources.add(Class.forName(PACKAGE + "RateLimitOriginConfiguration"));
+    }
     var app = new SpringApplication(sources.toArray(Class<?>[]::new));
     Inputs.configure(app);
     try (var context = app.run()) {

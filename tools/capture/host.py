@@ -223,9 +223,11 @@ class Host:
     @contextmanager
     def lock(self, output):
         import fcntl
+        from platform_restart.identity import maintenance_lock
         fd = os.open(output, os.O_DIRECTORY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
+            with maintenance_lock():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
         finally:
             os.close(fd)

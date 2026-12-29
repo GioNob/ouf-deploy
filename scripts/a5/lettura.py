@@ -62,7 +62,7 @@ COMMIT;"""
 
 
 @contextmanager
-def service(root, batch, module, name):
+def service(root, batch, module, name, *, scratch=None):
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
@@ -86,7 +86,7 @@ def service(root, batch, module, name):
             raise TimeoutError
         require(not result.returncode, "Verificare i permessi del lettore "+module)
 
-    with tempfile.NamedTemporaryFile(dir=root, mode="w") as cfg:
+    with tempfile.NamedTemporaryFile(dir=scratch or root, mode="w") as cfg:
         cfg.write(f"[{name}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
                   f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
                   "connect_timeout=5\noptions=-c default_transaction_read_only=on\n")

@@ -120,10 +120,14 @@ class Delivery(unittest.TestCase):
 
         def run(cmd, cwd, **_):
             self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
+            if "-Xmx4g" in cmd:
+                self.assertIn("-Dd213.required=true", cmd)
+                self.assertEqual(load(cwd/"required.json"), self.policy["terms"])
             return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
         with patch.object(ontopia.shutil, "which", side_effect=lambda name: "/"+name), \
                 patch.object(ontopia.subprocess, "run", side_effect=run):
-            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"]), "1"*64)
+            self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"],
+                                               required=self.policy["terms"]), "1"*64)
 
     def test_stage_replay(self):
         root = self.root / "next"
@@ -140,6 +144,10 @@ class Delivery(unittest.TestCase):
     def test_selfcheck_java_properties(self):
         key = "ouf.semantic.discovery.selfcheck.intent"
         self.assertEqual(d213.properties_bytes({key: "Città"}), key.encode() + b"=Citt\\u00e0\n")
+
+    def test_weekly_generation(self):
+        self.policy["weekly"] = dict(repository="group/example", branch="stable")
+        self.test_generation()
 
     def test_generation(self):
         self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {38: SQL_INVENTORY}))
@@ -191,6 +199,16 @@ class Delivery(unittest.TestCase):
                 "/home/ouf/.postgresql/root.crt", "/trust/cacerts", "/private/csv-semantic",
                 "/private/client-semantic", "/private/semantic-proposal", "/config", "/tokens"})
             self.assertTrue(all(b["mode"] in ("dirRo", "ro") for b in mounts.values()))
+            if "weekly" in self.policy:
+                target = site["root"]+"/ontopia-updates"
+                self.assertEqual(mounts[target], dict(source=target, target=target, mode="dirRo"))
+                self.assertIn("spring.config.import=optional:file:"+target+"/current.properties", properties)
+                from tools.site_profile.ontopia_refresh import candidate_properties
+                new = candidate_properties((out/"semantic.properties").read_bytes(),
+                                           batch["ontopia"], PurePosixPath(target, "7"*64))
+                self.assertIn(("snapshot-directory="+target+"/"+"7"*64).encode(), new)
+                self.assertIn(("manifest-sha256="+"7"*64).encode(), new)
+                self.assertNotIn(b"spring.config.import=", new)
             self.assertEqual(install["user"], "10001:10001")
             self.assertTrue(install["readonlyRootfs"])
             self.assertEqual(install["tmpfs"][0]["target"], "/tmp")
@@ -253,6 +271,62 @@ class Delivery(unittest.TestCase):
                     release=[pin,self.policy["commit"],0,"D-180","new",[ontopia.ONTO],"D-187/v1"],
                     live=live, terms=self.policy["terms"],
                     run=["run","sha256:gen","DONE",True,True], schemes=schemes)
+
+    def test_weekly_ack_requires_the_new_generation(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 1
+        row["live"]["epoch"] = 3
+        previous = dict(frameGeneration=0, generation="old", publicationSetId="old", epoch=2, catalogHash="old")
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"])
+        site = dict(tenant="tenant", bootstrapReceipts={"semantic": {"status":"CREATED"}})
+        with patch.object(check, "query", side_effect=[row, row]):
+            proof = check.publication(site, "service", delivery, successor=previous)
+        self.assertEqual(proof["frameGeneration"], 1)
+        for key in ("epoch", "generation", "publicationSetId", "catalogHash"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check.reconcile(row, "tenant", delivery, successor=dict(previous, **{key:proof[key]}))
+        with self.assertRaises(ValueError):
+            check.reconcile(self.observation(), "tenant", delivery, successor=previous)
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery)
+
+    def test_return_requires_the_restored_mirror_even_when_d180_refuses_it(self):
+        row = self.observation()
+        row["frame"][1] = 2
+        row["live"].update(base_epoch=3, epoch=5)
+        previous = dict(frameGeneration=0, generation="sha256:gen", publicationSetId="new", epoch=2,
+                        catalogHash=row["live"]["catalog_hash"])
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"], baseEpoch=3, returning=True,
+                        failedManifest="f"*64)
+        for state in ("ACKED", "BASELINE"):
+            row["live"]["state"] = state
+            result = check.reconcile(row, "tenant", delivery, successor=previous)
+            self.assertEqual((result["frameGeneration"], result["publishedFrame"]), (2, 0))
+        row.update(head="refused", rejected=True, superseded=True)
+        row["release"][0], row["release"][2], row["release"][4] = "f"*64, 1, "refused"
+        row["live"].update(state="ACKED", publication_set_id="refused")
+        proof = check.reconcile(row, "tenant", delivery, successor=previous)
+        self.assertEqual(proof, dict(unpublished=True, epoch=5, frameGeneration=2))
+        row["live"]["mirror_hash"] = "f"*64
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery, successor=previous)
+
+    def test_catalogue_keeps_local_maps_and_their_revision(self):
+        row = self.observation()
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        definition = dict(targetVocabulary="urn:demo:scheme")
+        row["maps"] = [["urn:demo:map", "rev", definition]]
+        catalog = json.loads(row["live"]["manifest"])
+        catalog["valueMaps"].append(dict(valueMapRef="urn:demo:map@new", revisionId="rev",
+            targetVocabulary="urn:demo:scheme", definition=definition,
+            definitionSha256=ontopia.hash_json(definition)[7:]))
+        row["live"].update(manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
+        self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
+        row["maps"][0][1] = "changed"
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery)
 
     def test_resume_and_failures(self):
         delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
