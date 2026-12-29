@@ -613,7 +613,7 @@ public class Start {
                 if state == "exited" and seen not in ("0", "71"):
                     raise prova_postgres.Unexpected(dict(reason=f"{edge.upper()}_EXIT_{seen}"))
                 if time.monotonic() >= deadline:
-                    raise prova_postgres.NotReady()
+                    raise prova_postgres.NotReady(interrupted.get("reason"))
                 time.sleep(1)
         peer = instance.apply(profile, stamp)
         if peer.get("status") == "RETRY" and peer.get("reason") in ("POSTGRES_NOT_HEALTHY", "START_UNCONFIRMED"):

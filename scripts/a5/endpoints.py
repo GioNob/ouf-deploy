@@ -178,7 +178,7 @@ class Services:
             base.put(self.work/"admin.env",b"OUF_ADMIN="+secret+b"\n")
             args += ["--env-file",str(env),"--env-file",str(self.work/"admin.env")]
             rows = [r["body"] for r in load(host.draft/"gateway.json")["resources"] if r["kind"] == "routes"]
-            config, cert = base.apisix(self.s,role,folder,names,rows,keys)
+            config, cert = base.apisix(self.s,role,folder,names,rows,keys,ingress=self.ips["public"])
             config["apisix"]["enable_admin"] = True
             config["deployment"] = dict(role="traditional",role_traditional=dict(config_provider="etcd"),
                 etcd=dict(host=[f"http://{self.ips['etcd']}:{self.store['port']}"]),
@@ -187,8 +187,7 @@ class Services:
             rows = []  # AVVIO and opening belong exclusively to A2.
         else:
             args += [*base.mount(self.root/"gateway","/upstream"),"--env","APISIX_STAND_ALONE=true"]
-            rows = [dict(id="proxy",host=self.s["domain"],uri="/*",upstream=dict(type="roundrobin",scheme="https",
-                    pass_host="pass",nodes=[dict(host=a["privateHost"],port=a["privatePort"],weight=1)]))]
+            rows = base.ingress_rows(self.s)
             config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"])
         config["apisix"]["node_listen"] = []
         base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)

@@ -5,7 +5,11 @@ import traceback
 
 
 class NotReady(RuntimeError):
-    """The disposable instance has not finished starting."""
+    """The disposable instance has not finished starting. Carries the last fixed code, if any."""
+
+    def __init__(self, code=""):
+        self.code = code if re.fullmatch("[A-Z0-9_]{1,60}", str(code)) else ""
+        super().__init__(self.code)
 
 
 class Unexpected(RuntimeError):
@@ -79,7 +83,7 @@ def diagnostic(module, exc):
         retry = True
     script = f" V{version}" if version is not None else ""
     action = "RETRY" if retry else "STOP"
-    code = " " + exc.code if isinstance(exc, Unexpected) else ""
+    code = " " + exc.code if isinstance(exc, (Unexpected, NotReady)) and exc.code else ""
     record = f"PostgreSQL {module}{script} {location} {kind} SQLSTATE {state}{code} {action}"
     return record if RECORD.fullmatch(record) else "PostgreSQL postgres Python 0 Exception SQLSTATE - STOP"
 

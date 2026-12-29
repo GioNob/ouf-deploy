@@ -267,6 +267,8 @@ class Lab(unittest.TestCase):
         failed = guest.diagnostics(["Fase catalogo", "Fermo. Verificare i permessi del lettore "+marker])
         self.assertEqual(bench.diagnosis(json.dumps(failed))["motivo"], "accesso SQL del lettore rifiutato")
         self.assertNotIn(marker,json.dumps(failed))
+        where = ["Posizione services.py 565 KeyError", "Posizione /etc/"+marker+" 1 KeyError", "Posizione a.py 1 "+marker+"=x"]
+        self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(where)))["giornale"], where[:1])
         path = self.work/"public.zip"
         with zipfile.ZipFile(path,"w") as archive:
             archive.writestr("nested/.env",b"synthetic")
@@ -347,7 +349,7 @@ class Lab(unittest.TestCase):
             gatewayPort=443))
         host.a2 = dict(gateway=dict(keyFile=str(self.work/"key"),host="127.0.0.1",port=2001))
         host.c = dict(network="primary", generation="demo")
-        host.cfg = dict(addresses=dict(etcd="192.0.2.9",gateway="192.0.2.10"),images=dict(etcd="image",apisix="proxy"))
+        host.cfg = dict(addresses=dict(etcd="192.0.2.9",gateway="192.0.2.10",public="192.0.2.11"),images=dict(etcd="image",apisix="proxy"))
         host.site["postgres"] = dict(network="primary")
         app = endpoints.Services(host)
         app.start = Mock(return_value=PIN)
