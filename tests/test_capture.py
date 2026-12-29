@@ -159,7 +159,8 @@ class CaptureTest(unittest.TestCase):
     def test_a5_plan_cli_redaction(self):
         from argparse import Namespace
         args = Namespace(mode="plan", profile=self.profile, measure=False)
-        with patch.object(cli.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=0, create=True), \
+        with patch.object(cli.sys, "flags", SimpleNamespace(isolated=1)), \
+             patch.object(cli.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=0, create=True), \
              patch.object(os, "setpriority", create=True), patch.object(os, "PRIO_PROCESS", 0, create=True), \
              patch.object(cli, "profile", return_value=self.cfg), patch.object(cli, "Host", return_value=self.host), \
              patch.object(os, "umask"), patch.dict(os.environ, {"OUF_CAPTURE_COMMIT": COMMIT, "ENV_FIXTURE": SECRET}):

@@ -1,5 +1,126 @@
 # Cattura fuori host e ricostruzione su un secondo host
 
+## Profilo v2, ricognizione e copia
+
+Partire dal [modello parametrico](../config/capture-profile-v2.example.json).
+Usare un unico JSON privato identico sul PC e nel percorso custodito sul server.
+I nomi maiuscoli, i pin a zero e il destinatario sono segnaposto. Sostituire
+`run` con 32 cifre esadecimali casuali nuove per ogni copia e usare quel nome
+anche per l'ultima directory di `outputDir`. Predisporla vuota e privata.
+Applicare la custodia e il pin del launcher descritti sotto. Il launcher distribuito
+con pin nullo rifiuta l'esecuzione. Il piano non crea file sul server.
+
+- `scope` vale `essenziale` o `completo`. Entrambi conservano prove, profili,
+  configurazioni, IAM in JSON, dump IAM e ruoli PostgreSQL. Il secondo aggiunge
+  i database connettibili del cluster indicato, snapshot etcd, dati classificati
+  dei volumi e dei bind, immagini locali senza digest. Concordare una finestra
+  senza modifiche. Una variazione del piano durante la ripresa la blocca.
+- `roots` comprende gli alberi amministrativi, compresi quelli non montati.
+  Il lettore scopre container anche fermi, bind, volumi, reti, immagini, unità
+  e sudoers senza richiedere liste delle istanze. Includere anche i file generati,
+  le radici dei giornali, configurazioni del demone, domini e policy.
+  Il contenuto privato del filesystem scrivibile dei container fuori dai mount
+  richiede un'esposizione esplicita da parte del componente.
+- `denied` deve coprire tutte le posizioni delle chiavi di firma, R3, del runner,
+  dei token e le directory fisiche dei database in bind. Precede le inclusioni.
+  Nessuna chiave di firma deve essere presente in immagini, database, file
+  opachi, backup annidati o altri canali catturati. I filtri per nome e PEM
+  aggiungono protezione ma non riconoscono arbitrariamente tutti i formati binari.
+- Ogni regola contiene tipo, glob, classe e famiglia. Vince la prima corrispondenza.
+  Il separatore è `/` anche per `database/schema/tabella`. Il glob `*` attraversa
+  anche più livelli. Non usare una regola generica per accettare gli sconosciuti.
+  Una regola sul volume governa il suo contenuto. I volumi fisici dei database
+  si dichiarano ricreabili dal dump. Per l'archiviazione classificare i contenuti
+  persistenti come dati. Scegliere le regole SQL sulla base delle migrazioni
+  dell'installazione effettiva. Le tabelle IAM sono coperte dal dump IAM.
+  Controllare le dipendenze fra tabelle prima di escluderne le righe.
+- Le famiglie file richieste sono `approvazioni`, `rilasci`, `profili`,
+  `autorizzazioni`, `proxy`, `gateway-file`, `certificati`, `unita`, `timer`,
+  `sudoers`, `temi` e `provider`. Conservare i nomi delle famiglie nel modello.
+  Per i file YAML occorre PyYAML nell'interprete isolato. Destinare a
+  `gateway-file` la proiezione delle risorse APISIX con ID, per esempio un bundle
+  con `resources[].kind/id/body`. Dare ai file di servizio senza rotte una famiglia
+  separata. Il confronto usa le risorse effettive sotto `gatewayPrefix` in etcd.
+- Il lettore richiede una vista completa su tutti i realm. Usa l'operazione
+  di lettura Keycloak `partial-export` via POST, integra utenti, gruppi,
+  assegnazioni e account di servizio. Impostare per IAM, proxy e storage
+  gli endpoint HTTPS, la CA e gli eventuali percorsi di token locali 0600.
+  Per proxy e storage indicare un endpoint JSON che restituisca tutta la
+  configurazione effettiva in una risposta. Impostare `workflows` sul checkout
+  dei workflow di deploy. Si leggono i riferimenti statici ai nomi.
+- `sources` associa famiglie a JSON generati dall'installatore. Il confronto
+  avviene sulla medesima posizione e valore. Per Keycloak si accettano anche
+  profili `keycloak-ouf` con corrispondenza per issuer e clientId. Le posizioni
+  mancanti o non confrontabili richiedono revisione. `defaults` associa
+  `famiglia/percorso` al predefinito verificato della versione. Per PostgreSQL
+  si usa anche `boot_val`. Dichiarare in `public` solo i percorsi esatti dei
+  valori che si possono stampare. Per prudenza gli altri restano coperti.
+  L'inventario cifrato conserva i valori effettivi e l'origine.
+- I parametri riservati dell'applicazione si conservano cifrati con age per
+  poter ricostruire gli accessi. Le password dei ruoli PostgreSQL e le chiavi
+  di firma dei realm si rigenerano. Le credenziali utente restano nel dump
+  IAM. L'export può mascherare i segreti dei client. Le chiavi TLS di servizio
+  si rigenerano salvo regola nominativa `tls-private` prima delle esclusioni
+  generiche. La regola è riservata alle chiavi di servizio esportabili.
+  Le credenziali di lettura restano fuori. Non inserire mai segreti nel JSON,
+  nei nomi delle risorse, nei percorsi o nei comandi.
+
+### Operatore Windows
+
+Usare Windows PowerShell 5.1, OpenSSH di Windows, Python e age locali.
+Configurare un alias SSH con chiave host già verificata, autenticazione batch
+e accesso autorizzato al launcher e in lettura SFTP alla directory di questa
+esecuzione. Lo script non cambia permessi, autorizzazioni o impostazioni SSH.
+Conservare la privata age sul PC, fuori dalle cartelle condivise. Proteggere
+anche TEMP e riservare spazio per tutte le famiglie in chiaro durante la verifica.
+Il piano mostra prima le configurazioni da rivedere. Se bloccato, completare
+il profilo, riallineare le due copie e ripetere il piano.
+
+```powershell
+$p = $env:OUF_CAPTURE_PROFILE
+$c = '.\scripts\capture-pull.ps1'
+& $c -ProfilePath $p -Action plan
+```
+
+Dopo la revisione dell'elenco usare l'impronta del piano approvato.
+
+```powershell
+$h = $env:OUF_PLAN_SHA256
+& $c -ProfilePath $p -Action apply -PlanSha256 $h
+& $c -ProfilePath $p -Action verify
+```
+
+Ripetere lo stesso apply per riprendere per famiglia. Il PC verifica impronte,
+decifratura, struttura, indice dei file e conteggi prima di chiedere il ritiro
+dei soli file del run. Restano la directory vuota e il profilo. Nessun comando
+di cattura autorizza a reinstallare la macchina.
+
+### Altre destinazioni e prova isolata
+
+Per la copia locale usare `destination` uguale a `{"mode":"local"}`.
+Per l'invio SSH usare `mode` uguale a `ssh`, un alias `host` e la directory
+privata POSIX `folder`. La destinazione richiede scp e gli strumenti GNU
+df, stat, mv e sha256sum. Si controllano tutte le impronte cifrate da remoto
+prima del ritiro. Eseguire anche la verifica con la privata sulla destinazione.
+Per entrambi valgono i comandi Linux plan e apply descritti sotto.
+
+Su Linux isolato, predisporre nel profilo `lab` gli ID locali delle immagini
+PostgreSQL, Keycloak e etcd con etcdctl ed etcdutl e il percorso `kc` interno.
+Usare solo archivi propri con origine verificata. Il dump viene eseguito
+con privilegi amministrativi nell'istanza usa e getta. Il confronto usa
+la reimportazione JSON in Keycloak e le risorse riscritte e rilette in etcd.
+Una differenza, anche dovuta alla versione, deve essere esaminata. Questa prova
+non esercita il traffico HTTP attraverso APISIX.
+
+```sh
+python -B scripts/capture.py verify "$FOLDER" \
+  --identity "$IDENTITY" --age "$AGE" \
+  --lab-profile "$OUF_CAPTURE_PROFILE" \
+  --plan-sha256 "$PLAN_SHA256"
+```
+
+### Procedura originaria con profilo v1
+
 ## Preparazione del custode
 
 Usare il checkout custodito da root del commit di consegna su Linux e Python 3.13.

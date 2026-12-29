@@ -1,0 +1,256 @@
+{
+  "schema": "ouf.capture-profile.v2",
+  "recipients": [
+    "PUBLIC_AGE_OR_SSH_RECIPIENT"
+  ],
+  "outputDir": "/OUTPUT/00000000000000000000000000000000",
+  "maxFileMiB": 4096,
+  "maxTotalGiB": 256,
+  "minFreeMiB": 4096,
+  "docker": {
+    "path": "/BIN/docker",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "age": {
+    "path": "/BIN/age",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "nice": {
+    "path": "/BIN/nice",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "dockerSocket": "/ENGINE/socket",
+  "postgres": {
+    "container": "PG_CONTAINER",
+    "user": "PG_READER",
+    "database": "PG_DATABASE"
+  },
+  "etcd": {
+    "container": "ETCD_CONTAINER"
+  },
+  "secretOwners": [
+    {
+      "id": "capture.postgres",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "postgres"
+      ]
+    },
+    {
+      "id": "capture.iam",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "iam"
+      ]
+    },
+    {
+      "id": "capture.etcd",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "etcd"
+      ]
+    },
+    {
+      "id": "capture.logical-exclusions",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "logical-exclusions"
+      ]
+    },
+    {
+      "id": "capture.proxy",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "proxy"
+      ]
+    },
+    {
+      "id": "capture.bind-sources",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "bind-sources"
+      ]
+    },
+    {
+      "id": "capture.secrets",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "secrets"
+      ]
+    },
+    {
+      "id": "capture.restart",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "restart"
+      ]
+    },
+    {
+      "id": "capture.r3-evidence",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "r3-evidence"
+      ]
+    },
+    {
+      "id": "capture.r3-keys",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "r3-keys"
+      ]
+    },
+    {
+      "id": "capture.runner",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "runner"
+      ]
+    },
+    {
+      "id": "capture.profile",
+      "custodian": "CUSTODE",
+      "rotation": "Rigenerare al ripristino",
+      "consumers": [
+        "profile"
+      ]
+    }
+  ],
+  "survey": {
+    "scope": "essenziale",
+    "run": "00000000000000000000000000000000",
+    "iamDatabase": "IAM_DATABASE",
+    "roots": [
+      "/CONFIG",
+      "/STATE"
+    ],
+    "denied": [
+      "/SIGNING",
+      "/R3_KEYS",
+      "/RUNNER",
+      "/ACCESS",
+      "/PGDATA",
+      "/ETCD_DATA"
+    ],
+    "keycloak": {
+      "url": "https://HOST_IAM",
+      "ca": "/TRUST/IAM",
+      "tokenFile": "/ACCESS/IAM"
+    },
+    "gatewayPrefix": "/PREFIX/",
+    "storage": {
+      "url": "https://HOST_STORAGE",
+      "ca": "/TRUST/STORAGE",
+      "tokenFile": "/ACCESS/STORAGE",
+      "path": "/CONFIG_ENDPOINT"
+    },
+    "proxy": {
+      "url": "https://HOST_PROXY",
+      "ca": "/TRUST/PROXY",
+      "tokenFile": "/ACCESS/PROXY",
+      "path": "/CONFIG_ENDPOINT"
+    },
+    "workflows": "/CHECKOUT/.github/workflows",
+    "sources": {
+      "keycloak": [
+        "/SOURCES/iam.json"
+      ],
+      "gateway": [
+        "/SOURCES/gateway-materialized.json"
+      ],
+      "profili": [
+        "/SOURCES/site.json"
+      ]
+    },
+    "defaults": {},
+    "public": [],
+    "rules": [
+      ["file", "*.key", "escluso per regola", "rigenerare"],
+      ["file", "*.p12", "escluso per regola", "rigenerare"],
+      ["file", "*.pfx", "escluso per regola", "rigenerare"],
+      ["file", "*.jks", "escluso per regola", "rigenerare"],
+      ["file", "*/approvals/*", "prova", "approvazioni"],
+      ["file", "*/approval*", "prova", "approvazioni"],
+      ["file", "*/migration-review-consumed.json", "prova", "approvazioni"],
+      ["file", "*/receipts/*", "prova", "rilasci"],
+      ["file", "*/journal/*", "prova", "rilasci"],
+      ["file", "*/receipt.json", "prova", "rilasci"],
+      ["file", "*.receipt", "prova", "rilasci"],
+      ["file", "*/giornale.json", "prova", "rilasci"],
+      ["file", "*/status.json", "prova", "rilasci"],
+      ["file", "*/scadenze.json", "prova", "rilasci"],
+      ["file", "*/orologio.json", "prova", "rilasci"],
+      ["file", "*/gateway-materialized.json", "configurazione", "gateway-file"],
+      ["file", "*/rotte.json", "configurazione", "gateway-file"],
+      ["file", "*/authorization.json", "configurazione", "autorizzazioni"],
+      ["file", "*/policies/*", "configurazione", "autorizzazioni"],
+      ["file", "*.crt", "configurazione", "certificati"],
+      ["file", "*.pem", "configurazione", "certificati"],
+      ["file", "*/profiles/*", "configurazione", "profili"],
+      ["file", "*/profile.json", "configurazione", "profili"],
+      ["file", "*/site.json", "configurazione", "profili"],
+      ["file", "*/d213.json", "configurazione", "profili"],
+      ["file", "*/settings.json", "configurazione", "profili"],
+      ["file", "*/themes/*", "configurazione", "temi"],
+      ["file", "*/providers/*", "configurazione", "provider"],
+      ["file", "*/Caddyfile", "configurazione", "proxy"],
+      ["file", "*/proxy/*", "configurazione", "proxy"],
+      ["file", "*/daemon.json", "configurazione", "demone"],
+      ["file", "*/sysctl.d/*", "configurazione", "demone"],
+      ["file", "/STORAGE/*", "dati", "storage"],
+      ["volume", "PG_VOLUME", "ricreabile", "dump"],
+      ["volume", "ETCD_VOLUME", "ricreabile", "etcd"],
+      ["volume", "STORAGE_VOLUME", "dati", "storage"],
+      ["table", "*/ouf_mcp/manifest_snapshot", "configurazione", "mcp"],
+      ["table", "*/MCP_SCHEMA/CATALOG_TABLE", "configurazione", "mcp"],
+      ["table", "*/MCP_SCHEMA/BINDING_TABLE", "configurazione", "mcp"],
+      ["table", "*/SEMANTIC_SCHEMA/PROVIDER_TABLE", "configurazione", "semantic"],
+      ["table", "*/SEMANTIC_SCHEMA/SETTINGS_TABLE", "configurazione", "semantic"],
+      ["table", "*/ouf_onboarding/published_configuration", "configurazione", "onboarding"],
+      ["table", "*/ouf_onboarding/source", "configurazione", "onboarding"],
+      ["table", "*/ouf_onboarding/onboarding_version", "configurazione", "onboarding"],
+      ["table", "*/ouf_ingestion/ing_schedule", "configurazione", "ingestion"],
+      ["table", "*/ouf_ingestion/runtime_pressure_policy", "configurazione", "ingestion"],
+      ["table", "*/ouf_ingestion/runtime_configuration_snapshot", "configurazione", "ingestion"],
+      ["table", "*/ouf_udp/source_binding", "configurazione", "udp"],
+      ["table", "*/ouf_udp/lake_maintenance_schedule", "configurazione", "udp"],
+      ["table", "*/ouf_udp/lot_profile", "configurazione", "udp"],
+      ["table", "*/ouf_onboarding/approval_decision", "prova", "decisioni"],
+      ["table", "*/ouf_udp/human_resolution_decision", "prova", "decisioni"],
+      ["table", "*/ouf_mcp/schema_migration", "prova", "decisioni"],
+      ["table", "*/*/flyway_schema_history", "prova", "decisioni"],
+      ["table", "*/ouf_udp/urban_object", "dati", "applicazione"],
+      ["table", "*/ouf_udp/property_value", "dati", "applicazione"],
+      ["table", "*/ouf_ingestion/ing_run", "dati", "applicazione"],
+      ["table", "*/ouf_onboarding/managed_file_asset", "dati", "applicazione"],
+      ["table", "*/ouf_mcp/tool_attempt", "dati", "applicazione"]
+    ],
+    "destination": {
+      "mode": "pull",
+      "host": "SSH_ALIAS",
+      "profile": "/PRIVATE/profile.json",
+      "launcher": "/CHECKOUT/ops/vps/capture.sh",
+      "python": "/BIN/python",
+      "localPython": "WINDOWS_PYTHON",
+      "folder": "WINDOWS_FOLDER",
+      "identity": "WINDOWS_AGE_IDENTITY",
+      "age": "WINDOWS_AGE"
+    },
+    "lab": {
+      "postgres": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "keycloak": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "etcd": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "kc": "/KEYCLOAK/bin/kc.sh"
+    }
+  }
+}

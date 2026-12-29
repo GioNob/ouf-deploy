@@ -84,6 +84,8 @@ def container_id(plan, name):
 
 
 def produce(host, cfg, plan, family, sink, remaining, digest):
+    if "survey" in cfg and (family == "etcd" or family.startswith("images-")):
+        sink = KeyGuard(sink)
     if family == "host-files":
         pack_files(plan, sink)
     elif family == "docker-inventory":
@@ -91,6 +93,29 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
     elif family == "postgres":
         pg = cfg["postgres"]
         command = ["exec", container_id(plan, pg["container"])]
+        if "survey" in cfg:
+            from .live import DumpFilter
+            filtered_sql = DumpFilter(sink)
+            host.stream([*command, "pg_dumpall", "-w", "--globals-only", "--no-role-passwords",
+                         "-U", pg["user"], "-l", pg["database"]], filtered_sql)
+            s = cfg["survey"]
+            for name, connect, _ in plan["inventory"]["databases"]:
+                if not connect or s["scope"] == "essenziale" and name != s["iamDatabase"]:
+                    continue
+                excludes = []
+                for key, cls in plan["inventory"]["live"].get("tables", {}).items():
+                    if cls in ("ricreabile", "escluso per regola"):
+                        db, schema, table = key.split("/")
+                        if db == name:
+                            excludes.append(f'--exclude-table-data="{schema}"."{table}"')
+                create = ["--create"] if name not in ("postgres", "template1") else []
+                if not create:
+                    filtered_sql.write(("\\connect " + name + "\n").encode())
+                host.stream([*command, "pg_dump", "--no-password", *create, "-U", pg["user"],
+                             *excludes, "--dbname", name], filtered_sql)
+            filtered_sql.finish()
+            sink.write(b"\n-- PostgreSQL database cluster dump complete\n")
+            return
         filtered = {}
         for rule in pg["omitTableData"]:
             filtered.setdefault(rule["database"], []).append(
@@ -109,6 +134,19 @@ def produce(host, cfg, plan, family, sink, remaining, digest):
     else:
         image = plan["localImages"][int(family.split("-")[1]) - 1]
         host.stream(["image", "save", image], sink)
+
+
+class KeyGuard:
+    """Check opaque streams for recognizable private key material before encryption."""
+    def __init__(self, sink):
+        self.sink = sink
+        self.tail = b""
+
+    def write(self, data):
+        from .live import PEM
+        require(not PEM.search(self.tail + data), "D072_OPAQUE_PRIVATE_KEY")
+        self.tail = data[-128:] if len(data) >= 128 else (self.tail + data)[-128:]
+        return self.sink.write(data)
 
 
 class MeasuredWriter:
@@ -196,6 +234,12 @@ def apply(host, cfg, entries, profile_path, commit, expected):
         require(not plan["reasons"], next(iter(plan["reasons"]), "CAPTURE_HELD"))
         require(digest == expected, "PLAN_CHANGED")
         work = output / ".capture-work"
+        if "survey" in cfg and not (partial.exists() or final.exists()):
+            if cfg["survey"]["destination"]["mode"] == "ssh":
+                from .transfer import preflight
+                preflight(cfg, plan["estimatedBytes"])
+            require(shutil.disk_usage(output).free >= cfg["minFreeMiB"] * MIB + plan["estimatedBytes"],
+                    "CAPTURE_FREE_SPACE")
         present = final.exists() or partial.exists()
         if present:
             journal = read_json(final if final.exists() else partial)
@@ -208,6 +252,9 @@ def apply(host, cfg, entries, profile_path, commit, expected):
                 planSha256=digest, registerSha256=plan["registerSha256"], bootId=plan["bootId"],
                 utc=datetime.now(timezone.utc).isoformat(), families=plan["families"],
                 excluded=plan["excluded"], archives={}, cleanupEvents=[], complete=False)
+            if "survey" in cfg:
+                journal.update(schema="ouf.capture-manifest.v2", version="2", scope=cfg["survey"]["scope"],
+                               run=cfg["survey"]["run"])
             publish(partial, journal)
         for name, row in journal["archives"].items():
             require(name in plan["families"], "CHECKPOINT_CHANGED")
@@ -218,6 +265,9 @@ def apply(host, cfg, entries, profile_path, commit, expected):
             require(journal["complete"] and journal["archives"].keys() == plan["families"].keys(),
                     "INCOMPLETE_MANIFEST")
             return journal
+        if "survey" in cfg:
+            todo = sum(f["estimate"] for key, f in plan["families"].items() if key not in journal["archives"])
+            require(shutil.disk_usage(output).free >= cfg["minFreeMiB"] * MIB + todo, "CAPTURE_FREE_SPACE")
         work.mkdir(mode=0o700, exist_ok=True)
         require(not work.is_symlink() and work.is_dir(), "INVALID_WORK_DIR")
         etcd_cid = container_id(plan, cfg["etcd"]["container"])

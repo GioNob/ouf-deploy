@@ -1,0 +1,110 @@
+"""Opt-in replay on a disposable Linux worker. No existing container is a target."""
+from contextlib import contextmanager
+import re
+import secrets
+import subprocess
+import time
+
+from .contract import canonical, read_json, require
+from .live import load, normal, realm_export
+
+
+def resources(gateway):
+    for kind, group in gateway.items():
+        for key, body in group.items():
+            require(re.fullmatch(r"[a-zA-Z0-9_.-]+", kind) and
+                    re.fullmatch(r"[a-zA-Z0-9_./@-]+", key), "RESOURCE_ID")
+            yield kind, key, canonical(body)
+
+
+def compare_replay(data, realms, gateway):
+    for name, actual in (("gateway", gateway), ("keycloak", realms)):
+        require(canonical(normal(name, data[name])) == canonical(normal(name, actual)),
+                "Ripristino diverso: " + name)
+
+
+def docker(*args, raw=None, stream=None):
+    return subprocess.run(["docker", *args], input=raw,
+                          stdin=stream if stream else (None if raw is not None else subprocess.DEVNULL),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1800).stdout
+
+
+@contextmanager
+def fresh(image, options=(), args=()):
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "LOCAL_IMAGE_ID_REQUIRED")
+    cid = docker("run", "-d", "--pull=never", "--network=none", "--log-driver=none",
+                 *options, image, *args).decode().strip()
+    require(re.fullmatch("[0-9a-f]{64}", cid), "LAB_CID")
+    try:
+        yield cid
+    finally:
+        docker("rm", "-f", "-v", cid)
+
+
+def ready(cid, *args):
+    for _ in range(90):
+        try:
+            docker("exec", cid, *args)
+            return
+        except subprocess.CalledProcessError:
+            time.sleep(1)
+    require(False, "LAB_NOT_READY")
+
+
+def postgres(image, dump, inv):
+    admin = "restore_" + secrets.token_hex(8)
+    with fresh(image, ("-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_USER="+admin,
+                       "-e", "POSTGRES_DB=postgres")) as cid:
+        ready(cid, "pg_isready", "-U", admin, "-d", "postgres", "-h", "localhost")
+        psql = ("psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres")
+        with dump.open("rb") as stream:
+            docker("exec", "-i", cid, *psql, stream=stream)
+        rows = docker("exec", cid, *psql, "-c", "SELECT datname FROM pg_database").decode().splitlines()
+        expected = {i["name"] for i in inv["items"] if i["kind"] == "database" and i["reason"] == "dump logico"}
+        require(expected and expected <= set(rows), "DATABASE_RESTORE_PARTIAL")
+        for db in expected:
+            found = docker("exec", cid, *psql, "-d", db, "-c",
+                           "SELECT nspname FROM pg_namespace").decode().splitlines()
+            require(all(r["nspname"] in found for r in inv["live"]["schemas"][db]
+                        if not r["nspname"].startswith("pg_")), "SCHEMA_RESTORE_PARTIAL")
+
+
+def keycloak(image, kc, realms):
+    require(re.fullmatch(r"/[A-Za-z0-9_./-]+", kc), "LAB_KC_PATH")
+    with fresh(image, ("--entrypoint", "sh", "--tmpfs", "/tmp:rw,mode=1777"),
+               ("-c", "sleep 3600")) as cid:
+        docker("exec", "-i", cid, "sh", "-c", "umask 077; cat >/tmp/import.json",
+               raw=canonical(list(realms.values())))
+        docker("exec", cid, kc, "import", "--file", "/tmp/import.json", "--override", "true")
+        docker("exec", cid, kc, "export", "--file", "/tmp/export.json", "--users", "realm_file")
+        result = load(docker("exec", cid, "cat", "/tmp/export.json"))
+        return {r["realm"]: realm_export(r) for r in result}
+
+
+def gateway(image, prefix, data):
+    with fresh(image, ("--entrypoint", "etcd"), ("--data-dir=/tmp/member",)) as cid:
+        ready(cid, "etcdctl", "endpoint", "health")
+        for kind, key, body in resources(data):
+            docker("exec", "-i", cid, "etcdctl", "put", prefix + kind + "/" + key, raw=body)
+        from .live import etcd
+        class Local:
+            @staticmethod
+            def read(*args):
+                return docker("exec", cid, "etcdctl", "get", prefix, "--prefix", "-w", "json")
+        return etcd(Local(), cid, prefix)
+
+
+def replay(opened, cfg):
+    inv = read_json(opened["docker-inventory"])
+    lab = cfg["survey"]["lab"]
+    require(inv["run"] == cfg["survey"]["run"], "OTHER_RUN")
+    postgres(lab["postgres"], opened["postgres"], inv)
+    if "etcd" in opened:
+        with fresh(lab["etcd"], ("--entrypoint", "etcd",
+                   "--mount", "type=bind,readonly,src="+str(opened["etcd"])+",dst=/snapshot"),
+                   ("--data-dir=/tmp/member",)) as cid:
+            docker("exec", cid, "etcdutl", "snapshot", "restore", "/snapshot", "--data-dir=/tmp/restored")
+    data = inv["live"]
+    realms = keycloak(lab["keycloak"], lab["kc"], data["keycloak"])
+    routes = gateway(lab["etcd"], cfg["survey"]["gatewayPrefix"], data["gateway"])
+    compare_replay(data, realms, routes)

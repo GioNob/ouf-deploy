@@ -113,7 +113,8 @@ class Host:
             networks.append(json.loads(self.read("network", "inspect", "--format",
                 '[{{json .Id}},{{json .Name}},{{json .Driver}},{{json .IPAM.Config}}]', nid)))
         containers, images = [], {}
-        for cid in self.ids("ps", "--no-trunc", "--format", "{{.ID}}"):
+        parameters = {}
+        for cid in self.ids("ps", "-a", "--no-trunc", "--format", "{{.ID}}"):
             lines = self.read("container", "inspect", "--format", CONTAINER, cid).splitlines()
             header, *endpoints = map(json.loads, lines)
             found, name, image, mounts = header
@@ -122,11 +123,34 @@ class Host:
                               m["RW"]] for m in mounts), key=lambda m: m[2])
             containers.append(dict(cid=cid, name=name.lstrip("/"), image=image, mounts=mounts,
                 networks={n: [ip, aliases] for n, ip, aliases in endpoints}))
+            if "survey" in self.cfg:
+                raw, = json.loads(self.read("container", "inspect", cid))
+                require(raw["Id"] == cid, "INVENTORY_CHANGED")
+                config = raw["Config"]
+                env = {}
+                for pair in config.get("Env") or []:
+                    key, _, value = pair.partition("=")
+                    env.setdefault(key, []).append(value)
+                config["Env"] = env
+                config.pop("MacAddress", None)
+                nets = raw["NetworkSettings"]["Networks"]
+                for endpoint in nets.values():
+                    endpoint.pop("MacAddress", None)
+                parameters[name.lstrip("/")] = dict(Config=config, HostConfig=raw["HostConfig"],
+                    Networks=nets, Mounts=raw["Mounts"], Path=raw["Path"], Args=raw["Args"],
+                    State=raw["State"]["Status"])
             if image not in images:
                 ident, size, digests = json.loads(self.read("image", "inspect", "--format",
                     '[{{json .Id}},{{json .Size}},{{json .RepoDigests}}]', image))
                 require(ident == image and type(size) is int and size >= 0, "INVALID_IMAGE")
                 images[image] = dict(size=size, digests=sorted(digests or []))
+        if "survey" in self.cfg:
+            for image in self.ids("image", "ls", "-a", "--no-trunc", "--format", "{{.ID}}"):
+                if image not in images:
+                    doc, = json.loads(self.read("image", "inspect", image))
+                    require(doc["Id"] == image, "INVENTORY_CHANGED")
+                    images[image] = dict(size=doc["Size"], digests=sorted(doc.get("RepoDigests") or []),
+                                         tags=sorted(doc.get("RepoTags") or []))
         cids = {c["name"]: c["cid"] for c in containers}
         require(pg["container"] in cids and etcd["container"] in cids, "SOURCE_CONTAINER_MISSING")
         databases = json.loads(self.read("exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
@@ -134,7 +158,7 @@ class Host:
             "-d", pg["database"], "-c", DB_LIST))
         status = json.loads(self.read("exec", cids[etcd["container"]], "sh", "-c", ETCD_STATUS))
         require(len(status) == 1 and type(status[0]["Status"]["dbSize"]) is int, "INVALID_ETCD_STATUS")
-        return dict(volumes=volumes, networks=networks, containers=containers, images=images,
+        return dict(parameters=parameters, volumes=volumes, networks=networks, containers=containers, images=images,
                     databases=databases, etcdBytes=status[0]["Status"]["dbSize"])
 
     def clean_snapshot(self, cid, digest):
