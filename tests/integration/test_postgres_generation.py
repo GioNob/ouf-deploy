@@ -14,6 +14,7 @@ import unittest
 import uuid
 import zipfile
 from unittest.mock import patch
+import prova_postgres
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,7 +32,7 @@ INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',1
 """
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 120, "123"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 121, "124"),
         "udp": ("UDP", "ouf_udp", 87, "87"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
         "semantic": ("SEM", "ouf_sem", 55, "55")}
@@ -48,13 +49,15 @@ def java_sql(module, directories):
     scripts = {}
     locations = ",".join("classpath:" + root for root in roots)
     rows = flyway.java_migrations(archive, scripts=scripts, locations=locations)
-    if (len(rows), rows[-1]["version"]) != JAVA[module][2:]:
-        raise ValueError(f"Incomplete {module} SQL inventory")
+    if not rows or (len(rows), rows[-1]["version"]) != JAVA[module][2:]:
+        error = ValueError(f"Incomplete {module} SQL inventory")
+        error.migration_version = rows[-1]["version"] if rows else None
+        raise error
     return locations, rows, scripts
 
 
 def docker(*args, data=None):
-    return subprocess.check_output([*CLI, *args], input=data, timeout=90).decode().strip()
+    return subprocess.check_output([*CLI, *args], input=data, stderr=subprocess.PIPE, timeout=90).decode().strip()
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which(CLI[0]) and Path(SOCKET).is_socket(),
@@ -195,9 +198,9 @@ class SeparatePostgres(unittest.TestCase):
                                        networks=settings["Networks"])
         return p, rt, candidate, dict(generation=pair)
 
-    def java_round_trip(self, db, module, directories, client, host):
+    def java_round_trip(self, db, module, inventory, client, host):
         prefix, schema, _, _ = JAVA[module]
-        locations, rows, scripts = java_sql(module, directories)
+        locations, rows, scripts = inventory
         db = dict(db, module=module, database="fresh_" + module, role=module + "_writer", source=None)
         proposal = bootstrap.plan(db)
         self.assertEqual(proposal["status"], "PLANNED", proposal)
@@ -214,11 +217,11 @@ class SeparatePostgres(unittest.TestCase):
         connection = ["exec", "-i", client, "sh", "-ec",
                       'read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=verify-full PGSSLROOTCERT=/ca.crt; '
                       'host=$1 role=$2 database=$3; shift 3; '
-                      'exec psql -XwqAt -v ON_ERROR_STOP=1 -h "$host" -U "$role" -d "$database" "$@"',
+                      'exec psql -XwqAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -h "$host" -U "$role" -d "$database" "$@"',
                       "client", host, db["role"], db["database"]]
 
         def execute(sql):
-            return docker(*connection, data=(password + "\n" + sql).encode())
+            return docker(*connection, "-f", "-", data=(password + "\n" + sql).encode())
 
         self.assertEqual(json.loads(execute(postgres.APPLICATION_SQL)),
                          {k: target[k] for k in ("database", "role", "databaseOid", "roleOid", "ip")}
@@ -235,8 +238,9 @@ class SeparatePostgres(unittest.TestCase):
             try:
                 docker(*connection, "-1", "-c", f"SET search_path={schema},public", "-f", "-", "-c", ledger,
                        data=password.encode() + b"\n" + scripts[name])
-            except subprocess.CalledProcessError:
-                self.fail(f"{module} SQL failed in {name} (see psql line number)")
+            except subprocess.CalledProcessError as exc:
+                exc.migration_version = row["version"]
+                raise
             if module == "udp" and row["version"] == "3":
                 with patch.object(flyway, "inventory", return_value=rows), self.assertRaises(generation.Retry):
                     generation.verify_final(p, rt, None, candidate, plan, proof)
@@ -261,21 +265,30 @@ class SeparatePostgres(unittest.TestCase):
         p = dict(dockerSocket=SOCKET, generation=dict(bootstrapSha256=stamp), migration=migration)
 
         def query(sql):
-            return docker("exec", "-u", "postgres", cid, "psql", "-XwqAt", "-d", "chat",
-                          "-v", "ON_ERROR_STOP=1", "-c", sql)
+            return docker("exec", "-i", "-u", "postgres", cid, "psql", "-XwqAt", "-d", "chat",
+                          "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-f", "-", data=sql.encode())
 
         privileges = """SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
             AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
             FROM pg_roles r WHERE rolname='chat_writer'"""
         run = subprocess.run
+
+        def checked(args, *, input, **options):
+            # Keep bootstrap's SQL intact. Line numbers refer to the assembled transaction.
+            options["stderr"] = subprocess.PIPE
+            try:
+                return run([*args, "-v", "VERBOSITY=verbose", "-f", "-"], input=input, check=True, **options)
+            except subprocess.CalledProcessError as exc:
+                exc.migration_version = prova_postgres.mcp_version(exc.stderr, input, bootstrap.mcp_scripts(migration))
+                raise
+
         for version in (4, 6, 12, 13, 32, 38):
             # Lose the client before the ledger insert. EOF rolls the transaction back.
             def cut(args, *, input, **options):
                 prefix, marker, _ = input.partition(
                     f"INSERT INTO ouf_mcp.schema_migration(version,checksum) VALUES ({version},".encode())
                 self.assertTrue(marker)
-                result = run(args, input=prefix, **options)
-                self.assertEqual(result.returncode, 0, version)
+                checked(args, input=prefix, **options)
                 raise TimeoutError
 
             with patch.object(bootstrap.subprocess, "run", side_effect=cut), self.assertRaises(TimeoutError):
@@ -289,8 +302,7 @@ class SeparatePostgres(unittest.TestCase):
             self.assertTrue(input.endswith(b"COMMIT;"))
             sql = input[:-7] + ("RESET ROLE;\n" + postgres.SQL + ");\nROLLBACK;").encode()
             options["stdout"] = subprocess.PIPE
-            result = run(args, input=sql, **options)
-            self.assertEqual(result.returncode, 0)
+            result = checked(args, input=sql, **options)
             state = postgres.observed_state(json.loads(result.stdout[result.stdout.index(b'{"databaseOid"'):]))
             migration["targetSchemaSha256"] = digest(state["schema"])
             return result
@@ -300,7 +312,8 @@ class SeparatePostgres(unittest.TestCase):
         p, rt, candidate, plan = self.fresh_binding(db, stamp, client, migration,
             {"MCP_DATABASE_URL": "postgresql://chat_writer@" + host + "/chat"}, ["/usr/local/bin/ouf-mcp", "server"])
         generation.verify_empty(p, rt, None, plan, candidate)
-        self.assertTrue(bootstrap.migrate_empty(p, target))
+        with patch.object(bootstrap.subprocess, "run", side_effect=checked):
+            self.assertTrue(bootstrap.migrate_empty(p, target))
         generation.verify_final(p, rt, None, candidate, plan, dict(historySha256=digest(rows)))
         self.assertEqual(query("SELECT version,checksum FROM ouf_mcp.schema_migration ORDER BY version"),
                          "\n".join(f"{r['version']}|{r['checksum']}" for r in rows))
@@ -405,9 +418,19 @@ public class Start {
 
     @unittest.skipUnless("OUF_SQL_DIRECTORIES" in os.environ, "requires the five SQL inventories")
     def test_real_migrations(self):
-        directories = json.loads(os.environ["OUF_SQL_DIRECTORIES"])
-        self.assertEqual(set(directories), {*JAVA, "mcp"})
-        self.round_trip(directories)
+        self.module = "postgres"
+        try:
+            directories = json.loads(os.environ["OUF_SQL_DIRECTORIES"])
+            self.assertEqual(set(directories), {*JAVA, "mcp"})
+            inventories = {"mcp": directories["mcp"]}
+            for module in JAVA:
+                self.module = module
+                inventories[module] = java_sql(module, directories[module])
+            self.module = "postgres"
+            self.round_trip(inventories)
+        except Exception as exc:
+            print(prova_postgres.diagnostic(self.module, exc), file=sys.stderr, flush=True)
+            raise RuntimeError("PostgreSQL proof failed") from None
 
     def test_executor_databases(self):
         self.round_trip(executor=True)
@@ -458,7 +481,7 @@ public class Start {
                 self.assertEqual(receipt["postgresCid"], peer["postgresCid"])
             self.assertEqual(instance.system_id(profile, profile["sourceCid"]), peer["sourceSystem"])
 
-    def round_trip(self, directories=None, *, executor=False, rotate=False):
+    def round_trip(self, inventories=None, *, executor=False, rotate=False):
         try:
             docker("info", "--format", "{{.ServerVersion}}")
         except subprocess.CalledProcessError:
@@ -478,14 +501,18 @@ public class Start {
                      "exec postgres -D /tmp/origin -c listen_addresses=''")
         self.addCleanup(docker, "rm", "-fv", old)
         for _ in range(60):
-            if subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
-                              stdout=subprocess.DEVNULL, timeout=5).returncode == 0:
+            ready = subprocess.run([*CLI, "exec", old, "pg_isready", "-U", "postgres"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
+            if ready.returncode == 0:
                 break
+            if ready.returncode not in (1, 2):
+                ready.check_returncode()
             time.sleep(1)
         else:
-            self.fail("source did not start")
+            raise prova_postgres.NotReady()
         # Seed only the disposable fixture, before taking the original snapshot.
         docker("exec", "-i", old, "psql", "-Xwq", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+               "-v", "VERBOSITY=verbose", "-f", "-",
                data=(HISTORY.replace("17,true", "21,true") + (
                    "CREATE SCHEMA ouf_sem; CREATE TABLE ouf_sem.flyway_schema_history AS "
                    "SELECT * FROM public.flyway_schema_history;" if os.getenv("SEMANTIC_JAR") else "")).encode())
@@ -557,6 +584,8 @@ public class Start {
                           ("POSTGRES_EXITED_REAPPLY_OR_ABANDON", "START_UNCONFIRMED"), (edge, interrupted))
             self.assertEqual(docker("inspect", "--format", "{{.State.ExitCode}}", cid), code)
         peer = instance.apply(profile, stamp)
+        if peer.get("status") == "RETRY" and peer.get("reason") in ("POSTGRES_NOT_HEALTHY", "START_UNCONFIRMED"):
+            raise prova_postgres.NotReady()
         self.assertEqual(peer.get("postgresCid"), cid, peer)
         self.assertEqual(peer["status"], "READY", peer)
         self.assertNotEqual(peer["system"], peer["sourceSystem"])
@@ -575,14 +604,18 @@ public class Start {
                   module="udp", source="postgres", ip=ip)
         # A module has a single bootstrap claim per instance. Keep the
         # synthetic UDP crash/return exercise on its own disposable pair.
-        if directories is not None:
+        if inventories is not None:
             for module in JAVA:
-                with self.subTest(module=module):
-                    self.java_round_trip(db, module, directories[module], client, target)
-            rows, schema = self.mcp_round_trip(db, cid, directories["mcp"], client, target)
-            self.assertEqual(docker("exec", old, "psql", "-XwqAt", "-d", "postgres", "-c",
-                                    "SELECT checksum FROM flyway_schema_history"), "21")
+                self.module = module
+                self.java_round_trip(db, module, inventories[module], client, target)
+            self.module = "mcp"
+            rows, schema = self.mcp_round_trip(db, cid, inventories["mcp"], client, target)
+            self.module = "postgres"
+            self.assertEqual(docker("exec", "-i", old, "psql", "-XwqAt", "-d", "postgres",
+                                    "-v", "VERBOSITY=verbose", "-v", "ON_ERROR_STOP=1", "-f", "-",
+                                    data=b"SELECT checksum FROM flyway_schema_history;"), "21")
             if source := os.getenv("OUF_D213_SITE"):
+                self.module = "mcp"
                 # Emit only after migration, ACL and preserved-origin checks. No journal or secrets.
                 from tools.site_profile import d213
                 path = Path(source).resolve()

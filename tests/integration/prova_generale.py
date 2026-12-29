@@ -28,6 +28,7 @@ from tools.site_profile.recovery import DEFAULTS, check_memory, limits
 from tools.analysis_mandate_deploy import fresh
 import seaweed_generation as sea
 import site_access
+import prova_postgres
 
 SOCKET = "/var/run/docker.sock"
 WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
@@ -155,12 +156,18 @@ def copy_pin(source, dest, pin):
 
 
 def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
-    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
+    proof = len(args) > 2 and args[2] == HERE/"test_postgres_generation.py"
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if proof:
+            raise ValueError("Prova PostgreSQL " + type(exc).__name__) from None
+        raise
     if result.returncode:
+        if proof:
+            raise prova_postgres.failure(result.stderr)
         if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
             raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
-        if len(args)>2 and args[2] == HERE/"test_postgres_generation.py" and b"AssertionError" in result.stderr:
-            raise ValueError("Prova PostgreSQL, asserzione fallita")
         print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
         raise TimeoutError
     return result.stdout.decode().strip()
@@ -1366,6 +1373,9 @@ def position(exc):
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
     if sys.argv[1:2] == ["percorso"]:
         reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
+        return
+    if isinstance(exc, TimeoutError) and prova_postgres.RECORD.fullmatch(str(exc)):
+        reason(str(exc))
         return
     # Our own TimeoutError carries a code. Every other OSError may quote a path.
     code = str(exc) if isinstance(exc, TimeoutError) and re.fullmatch("[A-Z_]{1,60}", str(exc)) else ""
