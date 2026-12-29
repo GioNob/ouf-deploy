@@ -607,7 +607,12 @@
           "paths"
         ],
         "unitPatterns": [
-          "ouf-platform-start.service"
+          "ouf-platform-start.service",
+          "ouf-accendi.service"
+        ],
+        "installRoots": [
+          "/opt/ouf-power",
+          "/var/lib/ouf-power"
         ],
         "profileSchemas": [
           "platform-restart-profile-v1.schema.json"

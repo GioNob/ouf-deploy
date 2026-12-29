@@ -67,6 +67,12 @@ NIGHT_0607_SOURCE_REFERENCES = {
     "tools/platform_restart/controller.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
     "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
 }
+# Sprint 05 tasks 914, 921, 947 (ouf-spegni/ouf-accendi, PR #380): reviewed baseline.
+POWER_SOURCE_REFERENCE = "ef22ce5e1b3f94b7c3e1b8b910cbbb5df0141c88"
+POWER_SOURCE_PATHS = frozenset({
+    "tools/platform_restart/controller.py",
+    "tools/platform_restart/identity.py",
+})
 # 07/12: semantic_t2_base reads successorImage.migrations from the archived plan (preflight finding).
 MORNING_0712_SOURCE_REFERENCES = {
     "tools/privileged_executor/pipeline.py": "c2990faf73c33ed2972c71dbdd6d2481030cc355",
@@ -771,6 +777,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(POWER_SOURCE_PATHS, POWER_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
