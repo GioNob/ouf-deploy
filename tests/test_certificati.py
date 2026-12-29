@@ -104,6 +104,7 @@ class Certificates(unittest.TestCase):
         table = dict(inventory=inv, rows=dict(gateway={}))
         raw = json.dumps(["a"*64, "/public", 0, {}, []])
         with patch.object(runtime, "prepare_clients"), patch.object(runtime, "docker", return_value=raw), patch.object(runtime, "update_apisix"), \
+                patch.object(runtime, "publish_listener"), \
                 patch.object(runtime, "loaded") as loaded, patch.object(runtime, "ready"):
             runtime.reload_service(table, "gateway")
             loaded.assert_called_once_with(table, "gateway")

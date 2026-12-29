@@ -29,7 +29,7 @@ def close_history(state, profile, module, source, cid):
     # A2 has just checked the published result. No older journal means
     # no sidecars to write and no need to reopen the new receipt.
     if any(entry.name != source and history.HEX.fullmatch(entry.name)
-           for entry in Path(profile["journal"]).iterdir()):
+           for entry in history.entries(Path(profile["journal"]))):
         reconcile_history(state, profile, module, cid=cid)
 
 

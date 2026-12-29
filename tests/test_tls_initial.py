@@ -145,7 +145,8 @@ class Initial(unittest.TestCase):
             self.assertFalse({name, table["rows"][name]["verify"]} & stale)
             return "leaf"
         with patch.object(runtime, "sample", sample), patch.object(runtime, "restart_service", restart), \
-                patch.object(runtime, "ready", ready), patch.object(runtime, "update_apisix", lambda *a:None):
+                patch.object(runtime, "ready", ready), patch.object(runtime, "update_apisix", lambda *a:None), \
+                patch.object(runtime, "publish_listener"):
             for events in itertools.permutations((*self.roles, *map(str.upper, self.roles))):
                 for order in itertools.permutations(self.roles):
                     for renewal in (False, True):
@@ -192,6 +193,7 @@ class Initial(unittest.TestCase):
         self.enterContext(patch.object(runtime, "restart_service", restart))
         self.enterContext(patch.object(runtime, "ready", return_value="leaf"))
         self.enterContext(patch.object(runtime, "update_apisix"))
+        self.enterContext(patch.object(runtime, "publish_listener"))
         def cycle(role=None, initial=False):
             return manager.cycle(data, self.home, role, initial=initial, internal=Model,
                                  now=1000, monitor=lambda *a:0)

@@ -272,7 +272,7 @@ def update_apisix(row, role):
         atomic(path, raw, row["files"][0]["uid"])
 
 
-def publish_listener(table, cid):
+def publish_listener(table):
     """Keep the live private listener in etcd in sync with the managed pair."""
     import yaml
     inv = table["inventory"]
@@ -281,8 +281,9 @@ def publish_listener(table, cid):
     deployment = yaml.safe_load(read(folder/"config.yaml"))["deployment"]
     if deployment["role"] != "traditional":
         return
-    listener, = yaml.safe_load(read(folder/"apisix.yaml"))["ssls"]
-    require(listener["id"] == "gateway" and listener["snis"] == row["names"])
+    listener = apisix_document(folder/"apisix.yaml", "gateway")[2]
+    require(listener["snis"] == row["names"])
+    cid = inspect(table, "gateway")[0]
     for field, spec in zip(("cert", "key"), row["files"], strict=True):
         require(listener[field].encode("ascii") == read(Path(spec["path"])))
     require(listener["client"]["ca"].encode("ascii") == read(folder/"ca.pem"))
@@ -512,7 +513,7 @@ def reload_service(table, role):
     if role in ("gateway", "public"):
         update_apisix(table["rows"][role], role)
     if role == "gateway":
-        publish_listener(table, inspect(table, role)[0])
+        publish_listener(table)
     loaded(table, role)
     prepare_clients(table, role)
     ready(table, role)

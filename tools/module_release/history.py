@@ -156,6 +156,11 @@ def recorded_edge(module, source, receipt):
     return {}
 
 
+def entries(journal):
+    """A first installation has no journal yet. A published head without one still blocks."""
+    return journal.iterdir() if exists(journal) else ()
+
+
 def optional(path, read):
     return read(path) if exists(path) else {}
 
@@ -332,7 +337,7 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
         h.runs[h.head] = h.tip["run"]
     edges, failed, interrupted, isolations = {}, {}, [], {}
     seen = set()
-    for root in journal.iterdir():
+    for root in entries(journal):
         source = root.name
         if not HEX.fullmatch(source):
             continue

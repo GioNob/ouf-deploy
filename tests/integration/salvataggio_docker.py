@@ -37,6 +37,10 @@ def wait(check):
         except (OSError, ValueError, subprocess.CalledProcessError):
             pass
         time.sleep(2)
+    for cid in docker("ps", "-aq").split():
+        state = docker("inspect", "-f", "{{.Name}} {{.State.Status}}", cid.decode())
+        print(state.decode().strip(), subprocess.run(["docker", "logs", "--tail", "6", cid.decode()],
+              capture_output=True, text=True).stderr[-900:], sep="\n", flush=True)
     raise RuntimeError("timeout " + check.__name__)
 
 
@@ -91,7 +95,10 @@ def main(pg, kc, kv, gw):
             wait(lambda: request("kc"+suffix, 8080, "/realms/lab/.well-known/openid-configuration"))
             conf = root / ("apisix"+suffix+".yaml")
             conf.write_text("deployment:\n  role: traditional\n  role_traditional:\n"
-                            "    config_provider: etcd\n  etcd:\n    host:\n      - http://kv"+suffix+
+                            "    config_provider: etcd\n  admin:\n    admin_key:\n"
+                            # Without a key APISIX writes a new one into this read-only file.
+                            "      - name: admin\n        key: fixture-admin-key\n        role: admin\n"
+                            "  etcd:\n    host:\n      - http://kv"+suffix+
                             ":2379\n    prefix: /apisix\n")
             conf.chmod(0o644)
             start("gw"+suffix, gw, ["-v", str(conf)+":/usr/local/apisix/conf/config.yaml:ro"])

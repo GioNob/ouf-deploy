@@ -246,12 +246,13 @@ class Services(unittest.TestCase):
         client._request.side_effect = [(404,""),(201,""),(503,""),reply]
         modules = dict(yaml=SimpleNamespace(safe_load=json.loads),
             gateway_admin=SimpleNamespace(connect=lambda cfg:contextlib.nullcontext((client,{"cid":"local"}))))
-        with patch.dict(sys.modules,modules):
+        with patch.dict(sys.modules,modules), \
+                patch.object(endpoints.runtime,"inspect",side_effect=[["local"],["local"],["other"]]):
             with self.assertRaises(TimeoutError):
-                endpoints.runtime.publish_listener(table,"local")
-            endpoints.runtime.publish_listener(table,"local")
+                endpoints.runtime.publish_listener(table)
+            endpoints.runtime.publish_listener(table)
             with self.assertRaises(ValueError):
-                endpoints.runtime.publish_listener(table,"other")
+                endpoints.runtime.publish_listener(table)
         self.assertEqual([r.args[0] for r in client._request.call_args_list],["GET","PUT","GET","GET"])
         self.assertTrue(all(r.args[1] == "/apisix/admin/ssls/gateway" for r in client._request.call_args_list))
 
