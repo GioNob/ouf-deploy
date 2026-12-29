@@ -91,7 +91,7 @@ def keycloak(image, kc, realms, target=None):
         docker("exec", "-i", cid, "sh", "-c", "umask 077; cat >/tmp/import.json",
                raw=canonical(list(realms.values())))
         docker("exec", cid, kc, "import", "--file", "/tmp/import.json", "--override", "true")
-        docker("exec", cid, kc, "export", "--file", "/tmp/export.json", "--users", "realm_file")
+        docker("exec", cid, kc, "export", "--file", "/tmp/export.json", "--users", "same_file")
         result = load(docker("exec", cid, "cat", "/tmp/export.json"))
         return {r["realm"]: realm_export(r) for r in result}
 
