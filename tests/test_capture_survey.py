@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import test_capture as old
-from capture import survey, live, transfer
+from capture import survey, live, transfer, sources
 from capture.contract import Held, canonical, sha
 
 
@@ -37,7 +37,8 @@ class Survey(unittest.TestCase):
         self.f = fixture
         self.live = observations()
         self.cfg = fixture.cfg
-        self.cfg["survey"] = dict(scope="essenziale", run="1"*32, iamDatabase="example",
+        self.cfg["survey"] = dict(scope="completo", omissions={"file " + str(fixture.private): "D072",
+            "volume fixture-volume": "fixture vuota"}, run="1"*32, iamDatabase="example",
             roots=[str(fixture.source)], denied=[str(fixture.private)], rules=[
                 ["file", "*/approvals/*", "prova", "approvazioni"],
                 ["file", "*/journal/*", "prova", "rilasci"],
@@ -164,12 +165,16 @@ class Survey(unittest.TestCase):
                 raise OSError()
             return original(host, cfg, p, family, *args)
 
+        real_stream = self.f.host.stream
         def dump(args, sink):
-            if "pg_dump" in args:
+            if "pg_dump" in args and args[-1] == "example":
                 for path, n in tables.items():
                     sink.write(b"COPY public." + path.split("/")[-1].encode() + b" (id) FROM stdin;\n" +
                                b"1\n" * n + b"\\.\n")
+            if "pg_dump" in args:
                 sink.write(b"-- PostgreSQL database dump complete\n")
+            elif "pg_dumpall" not in args:
+                real_stream(args, sink)
 
         with patch.object(old.writer, "produce", fail), patch.object(self.f.host, "stream", dump), \
                 self.assertRaises(OSError):
@@ -179,11 +184,11 @@ class Survey(unittest.TestCase):
         receipt = self.f.source / "journal" / "new.receipt"
         receipt.write_bytes(self.raw)
         self.f.observation["databases"][0][2] += 8000
-        with patch.object(self.f.host, "stream", side_effect=AssertionError):
+        with patch.object(self.f.host, "stream", dump):
             doc = self.f.apply(digest)
-        self.assertEqual(doc["archives"]["postgres"], partial["archives"]["postgres"])
+        self.assertNotEqual(doc["archives"]["postgres"], partial["archives"]["postgres"])
         inv = self.verified_inventory()
-        self.assertEqual(inv["counts"]["keycloak.client"], 2)
+        self.assertEqual(inv["counts"]["keycloak.client"], 3)
         self.assertIn(str(receipt), inv["fileIndex"])
         self.live["keycloak"]["realms"] = ["other"]
         with self.assertRaisesRegex(Held, "realm lab rimosso"):
@@ -211,7 +216,7 @@ class Survey(unittest.TestCase):
             self.assertFalse((self.f.output / "manifest.json").exists())
             self.assertFalse((self.f.output / "host-files.age").exists())
             changes.pop()
-            self.assertTrue(self.f.apply(digest)["complete"])
+            self.assertTrue(self.f.apply(digest)["sealed"])
         self.assertEqual(self.verified_inventory()["fileIndex"][str(path)]["sha256"], sha(path.read_bytes()))
 
     def test_fresh_limits_prevent_publication(self):
@@ -263,10 +268,180 @@ class Survey(unittest.TestCase):
         self.assertFalse(any("issuer.key" in p or "never-transfer" in p for p in plan["files"]))
         self.assertNotIn(old.SECRET, plan["inventory"]["report"])
 
+    def test_late_decision_and_receipt_reconciled_and_repeatable(self):
+        path = self.f.source / "journal" / "decision.receipt"
+        table = "policy/public/decisions"
+        self.cfg["survey"]["links"] = [["*/decision.receipt", "receiptId", table, "receipt_id"]]
+        self.f.profile.write_bytes(canonical(self.cfg))
+        self.f.observation["databases"].append(["policy", True, 400])
+        self.live["tables"] = {table: "dati"}
+        _, digest = self.f.plan()
+        original = old.writer.produce
+        stream = self.f.host.stream
+        rows = [b"1\tapproved\n"]
+
+        def sql(args, sink):
+            if args[-1] == "policy":
+                sink.write(b"COPY public.decisions (receipt_id, decision) FROM stdin;\n")
+                sink.write(b"".join(rows) + b"\\.\n-- PostgreSQL database dump complete\n")
+            else:
+                stream(args, sink)
+
+        def copy_and_receive(host, cfg, plan, family, *args):
+            original(host, cfg, plan, family, *args)
+            if family == "host-files" and not path.exists():
+                rows.append(b"2\trevoked\n")
+                path.write_bytes(canonical(dict(schema="ouf.fixture", receiptId=2)))
+
+        args = (self.f.host, self.cfg, self.f.entries, self.f.profile, old.COMMIT)
+        with patch.object(self.f.host, "stream", sql), patch.object(old.writer, "produce", copy_and_receive):
+            doc = self.f.apply(digest)
+            self.assertTrue(doc["sealed"])
+            self.assertFalse(doc["complete"])
+            inv = self.verified_inventory()
+            self.assertIsNone(inv["fileIndex"][str(path)]["eventAt"])
+            self.assertEqual(inv["fileIndex"][str(path)]["fileTimeNs"], path.stat().st_mtime_ns)
+            self.assertEqual(old.writer.changes(*args, doc), {})
+            rows[1] = b"2\tapproved\n"
+            self.assertEqual(old.writer.changes(*args, doc)["postgres"], [sha(table.encode())])
+            rows[1] = b"2\trevoked\n"
+            path.write_bytes(canonical(dict(schema="ouf.fixture", receiptId=2, eventAt="2026-01-01T10:00:00Z")))
+            self.assertIn(sha(str(path).encode()), old.writer.changes(*args, doc)["files"])
+        dump = (self.f.output / "postgres.age").read_bytes().split(b"\n", 1)[1]
+        self.assertIn(b"1\tapproved\n2\trevoked\n", bytes(v ^ 17 for v in dump))
+
+    def test_copy_link_refuses_unrelated_record(self):
+        index = live.CopyIndex({"receipt": {"links": [["db/public/proof", "id", sha(b"2")]]}})
+        for row in (b"-- ouf-database db\n", b"COPY public.proof (id) FROM stdin;\n", b"1\n", b"\\.\n"):
+            index.line(row)
+        with self.assertRaisesRegex(Held, "RECEIPT_SQL_MISMATCH"):
+            index.finish({})
+
+    def test_sqlite_wal_while_writer_active(self):
+        import sqlite3
+        from contextlib import closing
+        path = self.f.source / "journal" / "episodes"
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("PRAGMA journal_mode=wal")
+            writer.execute("CREATE TABLE state (v INTEGER)")
+            writer.execute("INSERT INTO state VALUES (1)")
+            writer.commit()
+            writer.execute("INSERT INTO state VALUES (2)")
+            plan, _ = self.f.plan()
+            self.assertFalse(plan["reasons"])
+            self.assertNotIn(str(path) + "-wal", plan["files"])
+            writer.commit()
+            buf = io.BytesIO()
+            old.writer.pack_files(plan, buf)
+        target = self.f.root / "restored.db"
+        with tarfile.open(fileobj=io.BytesIO(buf.getvalue())) as archive:
+            target.write_bytes(archive.extractfile(path.as_posix().lstrip("/")).read())
+        with closing(sqlite3.connect(target)) as restored:
+            self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(restored.execute("SELECT * FROM state").fetchall(), [(1,)])
+
+    def test_new_sibling_and_service_dependency(self):
+        sibling = self.f.root / "ouf-unseen"
+        sibling.mkdir()
+        (sibling / "unknown").touch()
+        other = self.f.root / "local-tool"
+        other.touch()
+        observed = sources.discover({}, self.f.output, [self.f.root])
+        self.assertIn(str(sibling), observed)
+        with patch.object(sources, "discover", return_value=observed):
+            self.assertIn("CAPTURE_UNCLASSIFIED", self.f.plan()[0]["reasons"])
+        if old.os.name == "posix":
+            self.assertIn(str(other), sources.discover({"unit": {"ExecStart": "path=" + str(other)}},
+                                                       self.f.output, []))
+
+    def test_omissions_must_be_named_and_explained(self):
+        self.cfg["survey"]["omissions"] = {}
+        self.assertIn("Esclusione senza motivo", self.f.plan()[0]["reasons"])
+
+    def test_anonymous_and_old_volumes(self):
+        for name in ("f" * 64, "previous"):
+            folder = self.f.root / name
+            folder.mkdir()
+            (folder / "only").write_bytes(b"object")
+            self.f.observation["volumes"].append([name, "local", "local", str(folder)])
+        self.cfg["survey"]["rules"][3][1] = "fixture-volume"
+        plan, _ = self.f.plan()
+        self.assertFalse(plan["reasons"])
+        self.assertEqual([6, 6], [i["bytes"] for i in plan["inventory"]["items"]
+                                  if i["kind"] == "volume" and i["name"] != "fixture-volume"])
+        self.assertIn(str(folder / "only"), plan["files"])
+
+    def test_embedded_binding_and_filtered_restore(self):
+        from capture import lab
+        root = self.f.root / "iam-data"
+        db = root / "h2" / "keycloakdb.mv.db"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"synthetic h2")
+        c = dict(name="iam", mounts=[["bind", str(root), sources.IAM_PATH, True]], image="sha256:" + "a"*64)
+        inv = dict(containers=[c], parameters={"iam": dict(State="running")})
+        s = dict(keycloak=dict(mode="iam-data", container="iam"))
+        with self.assertRaisesRegex(Held, "IAM_STOP"):
+            sources.iam_binding(inv, s)
+        inv["parameters"]["iam"]["State"] = "exited"
+        lock = db.with_name("keycloakdb.lock.db")
+        lock.write_bytes(b"")
+        with self.assertRaisesRegex(Held, "NOT_QUIESCENT 2 .lock.db"):
+            sources.iam_binding(inv, s)
+        lock.rename(db.with_name("keycloakdb.trace.db"))
+        binding = sources.iam_binding(inv, s)
+        data = realm()
+        data["components"] = {"x.KeyProvider": [{"config": {"privateKey": [old.SECRET]}}]}
+        with patch.object(self.f.host, "read", return_value=json.dumps([data])):
+            realms = sources.export_iam(self.f.host, binding)
+        self.assertNotIn(old.SECRET, str(realms))
+        with patch.object(lab, "keycloak", return_value=copy.deepcopy(realms)) as restored:
+            lab.restore_iam(dict(live={"keycloak": binding}, iamExport=realms))
+            restored.return_value["lab"]["users"] = []
+            with self.assertRaisesRegex(Held, "IAM_RESTORE"):
+                lab.restore_iam(dict(live={"keycloak": binding}, iamExport=realms))
+
+    def test_iam_data_round_trip_keeps_users_not_physical_store(self):
+        db = self.f.root / "iam-data" / "h2" / "keycloakdb.mv.db"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"synthetic h2")
+        inv = self.f.observation
+        inv["containers"].append(dict(name="iam", cid="embedded", image="sha256:" + "a"*64,
+                                      mounts=[["bind", str(db.parent.parent), sources.IAM_PATH, True]]))
+        inv["parameters"]["iam"] = dict(State="exited")
+        self.cfg["survey"].update(iamDatabase="", keycloak=dict(mode="iam-data", container="iam"))
+        self.f.profile.write_bytes(canonical(self.cfg))
+        plan, digest = self.f.plan()
+        self.assertNotIn(str(db), plan["files"])
+        self.assertFalse(plan["reasons"])
+        with patch.object(self.f.host, "read", return_value=json.dumps([realm()])):
+            self.f.apply(digest)
+        recovered = self.verified_inventory()
+        self.assertEqual(recovered["iamExport"]["lab"]["users"], realm()["users"])
+
+    def test_open_needs_whole_copy_and_right_identity(self):
+        _, digest = self.f.plan()
+        doc = self.f.apply(digest)
+        folder = self.f.root / "pc"
+        old.shutil.copytree(self.f.output, folder)
+        checksum = old.digest_file(folder / "manifest.json")
+        def decrypt(binary, identity, source, path, row):
+            if identity != "right":
+                raise Held("DECRYPT_FAILED")
+            path.write_bytes(bytes(v ^ 17 for v in source.read_bytes().split(b"\n", 1)[1]))
+        with patch.object(old.reader, "decrypt", decrypt):
+            with self.assertRaisesRegex(Held, transfer.DOWNLOADED):
+                transfer.open_copy(folder, "wrong", "age", checksum)
+            self.assertEqual(transfer.open_copy(folder, "right", "age", checksum)["status"], transfer.OPENED)
+            archive = folder / "postgres.age"
+            archive.write_bytes(archive.read_bytes()[:-1])
+            with self.assertRaisesRegex(Held, transfer.DOWNLOADED):
+                transfer.open_copy(folder, "right", "age", checksum)
+        self.assertEqual(doc["custody"], transfer.SERVER)
+
     def test_scope_and_roundtrip(self):
         plan, digest = self.f.plan()
         self.assertEqual([], plan["reasons"])
-        self.assertNotIn(str(self.f.source / "payload"), plan["files"])
+        self.assertIn(str(self.f.source / "payload"), plan["files"])
         report = plan["inventory"]["report"]
         self.assertIn("formato", report)
         self.assertNotIn(old.SECRET, report)
@@ -285,8 +460,8 @@ class Survey(unittest.TestCase):
         doc = self.f.apply(digest)
         self.assertEqual(first.stat().st_mtime_ns, before)
         self.assertGreaterEqual(self.observe.call_count, 3)
-        self.assertNotIn("images-1", doc["archives"])
-        self.assertNotIn("etcd", doc["archives"])
+        self.assertIn("images-1", doc["archives"])
+        self.assertIn("etcd", doc["archives"])
         def decrypt(binary, identity, source, path, row):
             data = bytes(x ^ 17 for x in source.read_bytes().split(b"\n", 1)[1])
             self.assertEqual(sha(data), row["plainSha256"])
@@ -334,31 +509,7 @@ class Survey(unittest.TestCase):
         del self.live["keycloak"]["lab"]["users"]
         self.assertIn("keycloak", str(self.f.plan()[0]["inventory"]["issues"]))
 
-    def test_cleanup_refuses_foreign_files(self):
-        self.f.output = self.f.root / self.cfg["survey"]["run"]
-        self.f.output.mkdir()
-        self.cfg["outputDir"] = str(self.f.output)
-        self.cfg["survey"]["destination"]["mode"] = "pull"
-        self.f.profile.write_bytes(canonical(self.cfg))
-        _, digest = self.f.plan()
-        self.f.apply(digest)
-        checksum = old.digest_file(self.f.output / "manifest.json")
-        extra = self.f.output / "foreign"
-        extra.touch()
-        with self.assertRaises(Held):
-            transfer.cleanup(self.f.host, self.cfg, digest, "0"*64)
-        with self.assertRaisesRegex(Held, "FOREIGN_FILE"):
-            transfer.cleanup(self.f.host, self.cfg, digest, checksum)
-        self.assertTrue(extra.exists())
-        self.assertTrue((self.f.output / "manifest.json").exists())
-        extra.unlink()
-        transfer.cleanup(self.f.host, self.cfg, digest, checksum)
-        self.assertEqual(list(self.f.output.iterdir()), [])
-        self.assertTrue((self.f.source / "config").exists())
-
-
-
-    def test_pull_resume_verifies_before_retirement(self):
+    def test_pull_resume_verifies_without_retirement(self):
         _, digest = self.f.plan()
         self.f.apply(digest)
         src = self.f.output
@@ -372,7 +523,7 @@ class Survey(unittest.TestCase):
         calls = []
         def remote(d, op, *args):
             calls.append(op)
-            return json.dumps(dict(status="COMPLETE", planSha256=digest,
+            return json.dumps(dict(status=transfer.SERVER, planSha256=digest,
                                    manifestSha256=old.digest_file(src / "manifest.json")))
         fail = [True]
         def scp(argv):
@@ -392,7 +543,8 @@ class Survey(unittest.TestCase):
                 transfer.pull(self.f.profile, "apply", digest)
             self.assertNotIn("retire", calls)
             transfer.pull(self.f.profile, "apply", digest)
-            self.assertEqual(calls[-2:], ["verify", "retire"])
+            self.assertEqual(calls[-1], "verify")
+            self.assertNotIn("retire", calls)
             self.assertEqual(calls.count("docker-inventory.age"), 1)
 
     def test_deny_inline_and_stream_signing_keys(self):
@@ -426,7 +578,7 @@ class Survey(unittest.TestCase):
                       folder=str(dest), identity="fake", age="fake")))
         self.f.profile.write_bytes(canonical(config))
         run = self.cfg["survey"]["run"]
-        status = json.dumps(dict(status="COMPLETE", planSha256=digest, outputDir="/stage/"+run,
+        status = json.dumps(dict(status=transfer.SERVER, planSha256=digest, outputDir="/stage/"+run,
                                  run=run, manifestSha256=old.digest_file(src / "manifest.json")))
 
         def scp(argv):
@@ -434,7 +586,7 @@ class Survey(unittest.TestCase):
 
         with patch.object(transfer, "remote", return_value=status) as remote, \
                 patch.object(transfer, "execute", scp), patch.object(transfer, "verify", return_value={}) as check:
-            self.assertEqual("VERIFIED", transfer.pull(self.f.profile, "fetch")["status"])
+            self.assertEqual(transfer.OPENED, transfer.pull(self.f.profile, "fetch")["status"])
             check.assert_called_once_with(dest / run, self.f.entries, "fake", "fake")
             remote.assert_called_once_with(config["survey"]["destination"], "published")
 
@@ -466,7 +618,7 @@ class Survey(unittest.TestCase):
         space = self.cfg["minFreeMiB"] * 1024**2 + plan["families"]["host-files"]["estimate"] + 10240
         with patch.object(old.shutil, "disk_usage", return_value=old.SimpleNamespace(free=space)):
             self.assertEqual(self.f.plan()[1], digest)
-            self.assertTrue(self.f.apply(digest)["complete"])
+            self.assertTrue(self.f.apply(digest)["sealed"])
 
     def test_opaque_key_material_and_harmless_private_filename(self):
         path = self.f.source / "journal" / "partial.json"
@@ -587,6 +739,43 @@ class Readers(unittest.TestCase):
 
 
 class MoreReaders(unittest.TestCase):
+    def test_outside_etcd_keys_survive_d072(self):
+        import base64
+        def encoded(data):
+            return base64.b64encode(data).decode()
+        doc = {"count": 2, "kvs": [{"key": encoded(b"/other/record"), "value": encoded(b"external")},
+                                   {"key": encoded(b"/other/privateKey"), "value": encoded(b"fixture")}]}
+        fake = old.SimpleNamespace(read=lambda *a: json.dumps(doc), direct_etcd={"fixture"})
+        inventory = {}
+        sizes = []
+        def classify(kind, ref, size):
+            sizes.append(size)
+            return "dati", "etcd"
+        live.etcd(fake, "fixture", "/gateway/", inventory=inventory, classify=classify)
+        self.assertEqual(inventory["etcdMode"], "logical-d072")
+        self.assertEqual(sizes, [len(b"/other/recordexternal")])
+        self.assertEqual(list(inventory["etcdExtra"].values()), doc["kvs"][:1])
+
+    def test_writable_layer_exclusive_file_and_deleted_entry(self):
+        from contextlib import nullcontext
+        import base64
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            for name in ("only", "base", "private.key", "data/mounted"):
+                info = tarfile.TarInfo(name)
+                info.size = 3
+                archive.addfile(info, io.BytesIO(b"abc"))
+        payload.seek(0)
+        proc = old.SimpleNamespace(stdout=payload, wait=lambda: 0, poll=lambda: 0)
+        host = old.SimpleNamespace(read=lambda *a: "A /only\nA /private.key\nD /old\nA /data/mounted",
+                                   process=lambda *a, **kw: nullcontext(proc))
+        c = dict(name="lab", cid="id", rwBytes=9, mounts=[["bind", "src", "/data", True]])
+        layer = sources.layer(host, c, 10, lambda *a: ("dati", "layer"), live.fail)
+        self.assertEqual(set(layer), {"/only", "/private.key", "/old"})
+        self.assertEqual(base64.b64decode(layer["/only"]["content"]), b"abc")
+        self.assertEqual(layer["/old"]["op"], "D")
+        self.assertNotIn("content", layer["/private.key"])
+
     def test_iam_database_reads_realm_names(self):
         host = old.SimpleNamespace(cfg={"survey": {"iamDatabase": "iam", "keycloak": {"mode": "postgres"}}})
 
@@ -719,7 +908,7 @@ class Contracts(unittest.TestCase):
             if a[:2] == ("container", "inspect"):
                 if "--format" in a:
                     self.fail("v2 must project each container from a single inspection")
-                return json.dumps([dict(Id=a[-1], Name="/"+a[-1], Image="main", Config=dict(Env=["EXTRA=one"], MacAddress="legacy"),
+                return json.dumps([dict(SizeRw=0, Id=a[-1], Name="/"+a[-1], Image="main", Config=dict(Env=["EXTRA=one"], MacAddress="legacy"),
                     HostConfig=dict(Additional=2), NetworkSettings=dict(Networks={}), Mounts=[],
                     Path="application", Args=[], State=dict(Status="exited"))])
             if "psql" in a:

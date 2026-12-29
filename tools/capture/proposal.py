@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import uuid
 
-from . import live
+from . import live, sources
 from .contract import ROOT, Held, custody, digest_file, read_json
 from .host import Host
 
@@ -66,9 +66,10 @@ def propose(seed):
     for rule in example["rules"]:
         if rule[0] != "volume" and not re.search(r"STORAGE|_SCHEMA", rule[1]) and rule not in rules:
             rules.append(rule)
-    s = cfg["survey"] = dict(scope=site.get("scope", "essenziale"), run=run, roots=roots, denied=denied,
+    s = cfg["survey"] = dict(scope="completo", smallMiB=site.get("smallMiB", 16),
+        omissions=dict(site.get("omissions", {})), links=site.get("links", []), run=run, roots=roots, denied=denied,
         rules=rules, sources=site.get("sources", {"gateway": [], "keycloak": []}), defaults={}, public=[],
-        keycloak={"mode": "postgres"}, iamDatabase=site.get("iamDatabase", ""),
+        keycloak=site.get("keycloak", {"mode": "postgres"}), iamDatabase=site.get("iamDatabase", ""),
         gatewayPrefix=site.get("gatewayPrefix", "/apisix/"), workflows=str(ROOT / ".github/workflows"),
         destination=site.get("destination", {"mode": "pull"}))
     for key in ("storage", "proxy"):
@@ -80,11 +81,14 @@ def propose(seed):
             decisions["survey." + key] = "Verificare copertura e percorsi locali"
     if not denied:
         decisions["survey.denied"] = "Dichiarare percorsi in custodia locale e volumi fisici da escludere"
-    for root in ("/etc/ouf", "/var/lib/ouf", "/opt/ouf", "/etc/docker/daemon.json", "/etc/sysctl.d"):
+    for root in ("/etc/docker/daemon.json", "/etc/sysctl.d"):
         if "roots" not in site and Path(root).exists() and root not in roots:
             roots.append(root)
     try:
         meta["units"] = sorted(units())
+        for root in sources.discover(live.services() if meta["units"] else {}, cfg["outputDir"]):
+            if root not in roots and root not in denied:
+                roots.append(root)
     except ERRORS:
         decisions["units"] = "Verificare systemctl e i percorsi delle unità"
     host = Host(cfg)
@@ -108,16 +112,27 @@ def propose(seed):
     pg = cfg["postgres"].get("container")
     kv = cfg["etcd"].get("container")
     stores = {}
+    embedded = [c["name"] for c in containers.values()
+                if any(m[0] == "bind" and m[2] == sources.IAM_PATH for m in c["mounts"])]
+    if len(embedded) == 1 and "keycloak" not in site and not s["iamDatabase"]:
+        s["keycloak"] = dict(mode="iam-data", container=embedded[0])
+    if embedded and embedded != [s["keycloak"].get("container")]:
+        decisions["survey.keycloak"] = "Verificare il bind della banca integrata e il contenitore IAM"
     for name, c in containers.items():
         meta["containers"].append(dict(name=name, mounts=c["mounts"]))
         for kind, src, dst, rw in c["mounts"]:
             if kind not in ("volume", "bind"):
+                continue
+            if kind == "bind" and dst == sources.IAM_PATH:
+                reasons.append([src, "Esportazione logica IAM a servizio fermo, escluso H2 fisico"])
                 continue
             if (name == pg and dst.startswith("/var/lib/postgresql") or
                     name == kv and dst in ("/etcd-data", "/var/lib/etcd", "/bitnami/etcd", "/data")):
                 stores[src] = "dump" if name == pg else "etcd"
                 if kind == "bind" and src not in denied:
                     denied.append(src)
+                s["omissions"].setdefault(("file " if kind == "bind" else "volume ") + src,
+                                          "Lettura logica del servizio " + stores[src])
                 reasons.append([src, "Archivio in uso, usare la lettura logica del servizio"])
             elif kind == "bind" and src not in roots and src not in denied:
                 roots.append(src)
@@ -131,8 +146,9 @@ def propose(seed):
         meta["volumes"].append(dict(name=name, driver=driver, path=path))
         if name in stores:
             rules.insert(0, ["volume", name, "ricreabile", stores[name]])
-        elif not any(k == "volume" and fnmatchcase(name, pat) for k, pat, *_ in rules):
-            decisions["volume " + name] = "Scegliere famiglia e criterio di conservazione"
+    for path in denied:
+        if not s["omissions"].get("file " + path):
+            decisions["file " + path] = "Motivare il percorso escluso in survey.omissions"
     candidates = []
     if pg in containers:
         # Only the role and database selectors are eligible for projection.
@@ -159,15 +175,15 @@ def propose(seed):
             if set(live.IAM_TABLES) <= {t["tablename"] for t in tables}:
                 candidates.append(db)
             meta["tables"].extend("/".join((db, t["schemaname"], t["tablename"])) for t in tables)
-    if not s["iamDatabase"] and len(candidates) == 1:
+    if s["keycloak"]["mode"] == "postgres" and not s["iamDatabase"] and len(candidates) == 1:
         s["iamDatabase"] = candidates[0]
-    if s["iamDatabase"] not in candidates:
+    if s["keycloak"]["mode"] == "postgres" and s["iamDatabase"] not in candidates:
         decisions["survey.iamDatabase"] = dict(choose="Verificare banca Keycloak", candidates=candidates)
     for path in meta["tables"]:
         if path.split("/")[0] == s["iamDatabase"]:
             continue
         if not any(k == "table" and fnmatchcase(path, pat) for k, pat, *_ in rules):
-            decisions["table " + path] = "Indicare classe e famiglia della tabella"
+            rules.append(["table", path, "dati", "applicazione"])
     for rule in rules:
         _, pattern, cls, family = rule
         origin = "regola del sito" if rule in site.get("rules", []) else "modello OUF o mount rilevato"

@@ -55,6 +55,9 @@ class TestHost(Host):
     def lock(self, directory):
         return nullcontext()
 
+    def origin(self, run):
+        return "0" * 64
+
     def boot_id(self):
         return "fixture-boot"
 
