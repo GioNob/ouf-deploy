@@ -1,5 +1,7 @@
 # Checklist del profilo di cattura A5
 
+> **Superata per la copia fisica del sito nuovo.** Questa lista serve per i profili di cattura precedenti. Con la consegna attuale si indica il destinatario con `backupRecipient`. Seguire [copia e controllo fuori macchina](INSTALLARE_OUF.md#copia).
+
 Claude compila il profilo nel checkout di consegna custodito da root, usando le letture del VPS. L'operatore fornisce le decisioni di custodia, spazio ed esclusione prima dell'esecuzione. Le variabili dei comandi indicano riferimenti privati da risolvere nella sessione autorizzata. Conservare profilo, distinta e output di dettaglio in custodia. Consultare solo metadati o campi proiettati dei file privati. [Schema](../contracts/capture-profile-v1.schema.json) · [Registro D-065](CONFIGURATION_REGISTER.md) · [Procedura di cattura](OUF_CAPTURE_AND_REBUILD.md)
 
 ## Certificati pubblici di una generazione A5

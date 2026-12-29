@@ -1,5 +1,7 @@
 # Kit OUF per versione
 
+> Per una macchina vuota segui nel repository [Installare OUF](INSTALLARE_OUF.md). Questo kit prepara il banco di prova. La consegna del sito si costruisce separatamente dalla stessa revisione.
+
 Il kit serve a ricompilare i sei prodotti e preparare l'installazione della topologia
 della prova generale su Linux amd64. La versione è il commit Deploy con il suo
 `tests/integration/prova-generale.json`. Solo `runs` stabilisce le revisioni dei moduli.
@@ -8,8 +10,9 @@ GitHub insieme all'impronta di `SHA256SUMS` in custodia separata.
 
 ## Prima raccolta connessa
 
-Usare **Kit per versione OUF** in Actions, sul commit Deploy scelto. L'unico evento
-è `workflow_dispatch`. Il primo job richiede disponibilità dei repository, degli
+Usare **Kit per versione OUF** in Actions con `workflow_dispatch` sul riferimento scelto.
+Il workflow parte anche su push fuori da `main` per i percorsi indicati nel [file del workflow](../.github/workflows/kit-versione.yml).
+Il primo job richiede disponibilità dei repository, degli
 artefatti qualificati e dei registri. La raccolta usa la procedura della prova
 generale per controllare provenienza, scadenze, immagini, lock SeaweedFS e snapshot
 OntoPiA. Solo quel passo riceve il token temporaneo di lettura. Un artefatto

@@ -1,5 +1,7 @@
 # A5 · Il certificato per chi si collega da Internet
 
+> Per il sito nuovo è superata solo la procedura di recupero separato di Caddy. La [ricostruzione fisica](INSTALLARE_OUF.md#ricostruzione) comprende i dati di Caddy. Conservare separatamente i file forniti dall'ente per il rinnovo.
+
 ## Che cosa compilare
 
 Nella consegna unita, `zone` basta per ottenere i nomi `api.<zona>` e `iam.<zona>`.
@@ -55,7 +57,7 @@ Il collaudo pubblico conserva la verifica della fiducia di sistema.
    indicati. Il controllo ogni minuto verifica corrispondenza, scadenza, nomi
    e catena di fiducia. Pubblica una coppia completa con sostituzione atomica
    e ricarica Caddy. Se i file sono incompleti resta in servizio la coppia precedente.
-4. Eseguire la normale [installazione](OUF_A5_SERVIZI.md). La decisione di
+4. Seguire [Installare OUF](INSTALLARE_OUF.md#installazione). Predisporre prima l'accesso amministrativo ai due nomi interni con la CA del sito. Caddy parte dopo la conferma dei permessi e l'apertura del chatbot. La decisione di
    apertura rimane separata. Il programma aggiunge in `/etc/hosts` i due
    indirizzi interni per i servizi locali. In caso di conflitto segnala il nome
    da riconciliare. Conservare queste voci anche se la macchina rigenera il file
@@ -91,6 +93,8 @@ i due nomi e la fiducia del sistema operativo. Per verificare anche la rete a
 monte del server provare da una connessione esterna.
 
 ## Ripristino
+
+Le istruzioni seguenti riguardano il vecchio archivio logico v2. Non eseguirle insieme a `ripristina.py`.
 
 Conservare il [salvataggio cifrato v2](OUF_A5_CAPTURE_PROFILE_CHECKLIST.md)
 della generazione. I dati persistenti di Caddy comprendono account ACME,

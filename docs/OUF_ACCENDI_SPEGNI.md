@@ -1,5 +1,7 @@
 # Spegnere e riaccendere OUF · D-228
 
+> **Superato per le nuove installazioni.** Il pacchetto `ouf-power` e le sue opzioni riguardano il vecchio avviatore. Per il sito attuale usare [i comandi giornalieri](INSTALLARE_OUF.md#esercizio) e verificare [quale avviatore è installato](#quale-avviatore-è-installato).
+
 Per il VPS Linux con Python 3.13, Docker locale e guard g2. Usare una console presidiata. Sospendere rilasci e altri comandi Docker per tutta la finestra. Verificare l'accesso al pannello del fornitore e la disponibilità della copia dei dati.
 
 ## Preparazione una tantum
@@ -44,8 +46,7 @@ Con A5, verificare con `systemctl show ouf-accendi.service -p FragmentPath` che 
 `ouf-platform-start.service`. Gli script generati da `tools/site_profile/recovery.py` accettano
 solo l'esecuzione senza argomenti o `--prova` per accendi e spegni. `ouf-stato` non accetta opzioni.
 `--fotografa` termina con codice 2. Il profilo viene sigillato da `finish` dopo l'apertura.
-Se un rilascio cambia CID, verificare e riqualificare il profilo di avvio prima di riavviare.
-Una ricevuta di rilascio da sola non aggiorna i CID sigillati.
+Dopo un rilascio ordinario il [lettore di avvio](../tools/platform_restart/identity.py) ricostruisce i CID dalle ricevute firmate a partire dalla prima installazione. Verificare che la storia sia completa. Conservare il profilo sigillato.
 
 ## Aggiornare la fotografia a piattaforma accesa con il solo avviatore storico ouf-power
 

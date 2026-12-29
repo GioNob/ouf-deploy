@@ -1,5 +1,7 @@
 # A5 — backup fuori VPS e ricostruzione su Hyper-V
 
+> **Superato per il ripristino fisico del sito nuovo.** Resta un riferimento per il laboratorio Hyper-V e gli inventari precedenti. Per la copia cifrata corrente seguire [Installare OUF](INSTALLARE_OUF.md#ricostruzione) e [il recupero fisico](OUF_CAPTURE_AND_REBUILD.md#dopo-la-perdita).
+
 Per una VM isolata mantenere `tls.profilo` su `interno` o lasciare i valori del
 modello con i nomi di prova. Per provare l'emissione usare solo un'autorità di prova.
 Prima di ripristinare una macchina pubblica leggere la

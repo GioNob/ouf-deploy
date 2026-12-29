@@ -1,6 +1,6 @@
 # Rilascio governato di un modulo
 
-La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine su un servizio già avviato a cancello. Il profilo corrente riguarda il ramo di rilascio di Onboarding, PR 64 (PR 59, 61, 63, 65 e 66), commit `3b4f3f7fb179aa846b3a6fe51d27d825d636a9a9`, albero `894cdf31c512a0cefe0dd9f6eb3eacc91f5c21cb`. Il profilo MCP riguarda la PR 90, commit `1b086e66273ce040f4c74eaf35ede160efaf3dfe`, provata dalla CI sul commit `609051427d827b2b5d3dd6851d84f6a87c581b84`. Il CID del predecessore resta disponibile per il ritorno. [Profilo di esempio](../config/module-release/onboarding.example.json)
+Per un sito creato dalla [prima installazione](INSTALLARE_OUF.md#aggiornamento) conservare `modules` con i profili originali. Nel profilo privato dell'esecutore aggiungere `moduleReleases.<modulo>` come descritto in [ordinary_release](../tools/module_release/contract.py). Il rilascio ordinario mantiene lo schema. I profili autonomi e le revisioni citate nel seguito sono esempi storici. [Profilo di esempio](../config/module-release/onboarding.example.json)
 
 ## Artefatto e installazione
 
@@ -13,7 +13,7 @@ La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine s
 
 ## Generazione nuova
 
-D-213 consente la preparazione e le prove isolate. L'installazione richiede l'approvazione umana della finestra. Senza `generation` resta il percorso ordinario, compreso `rollbackCompatible`. Il percorso nuovo usa un secondo PostgreSQL 17, con la stessa immagine identificata dal digest Docker. L'origine serve per le letture di identità e storia. Non cambiare utenti, privilegi, HBA, container o volumi del vecchio PostgreSQL.
+Sulla macchina vuota la consegna crea un PostgreSQL 17 senza predecessore. Con Keycloak locale ospita anche la banca IAM. La finestra approvata comprende i cinque bootstrap applicativi. I comandi separati sotto riguardano il cambio da un'istanza esistente. In quel caso si prepara un secondo PostgreSQL con la stessa immagine. Conservare utenti, privilegi, contenitori e volumi dell'origine.
 
 ### Esclusività PostgreSQL
 
@@ -80,7 +80,7 @@ Per la [prova Docker isolata](../tests/integration/test_postgres_generation.py) 
 
 ## Rilascio tramite esecutore
 
-Il bootstrap A2 installa anche `module-release` dai blob dello stesso commit. Compilare `modules.onboarding` nel profilo privato. L’esecutore risolve ogni modulo dalla mappa installata e verifica il workflow dedicato `.github/workflows/<modulo>-module-release.yml`. Predisporre una directory padre di root per il journal, l’inbox del trasporto e l’eseguibile nsenter in custodia root. L’artefatto ZIP viene verificato al plan e di nuovo all’apply. [Profilo completo](privileged-executor.example.json) · [Bootstrap comune](OUF_PRIVILEGED_PIPELINE.md)
+Il bootstrap A2 installa anche `module-release` dai blob dello stesso commit. Solo nel profilo autonomo compilare `modules.onboarding` per la sostituzione. Sul sito nuovo usare `moduleReleases.onboarding`. L’esecutore risolve ogni modulo dalla mappa installata e verifica il workflow dedicato `.github/workflows/<modulo>-module-release.yml`. Predisporre una directory padre di root per il journal, l’inbox del trasporto e l’eseguibile nsenter in custodia root. L’artefatto ZIP viene verificato al plan e di nuovo all’apply. [Profilo completo](privileged-executor.example.json) · [Bootstrap comune](OUF_PRIVILEGED_PIPELINE.md)
 
 1. Avviare il workflow manuale sul branch predefinito protetto. Il job `intent` pubblica l’impronta della prima fase. Per ogni review scegliere **Review deployments → Approve and deploy** (D-074).
 2. Il `plan` parte automaticamente. In **Annotations**, in cima alla pagina del run, leggere **Da approvare: apply**. Lo stesso riquadro mostra **Da approvare: migrate** al cancello e **Da approvare: rollback** per un ritorno. Se il testo è troncato, leggere **Cosa approvi** in testa al riepilogo del job precedente. Prima di approvare `apply`, confrontare l’impronta nel nome del job e verificare le righe **Immagine candidata** e **Immagine in esercizio da sostituire**. Il client segnala esplicitamente quando una versione precedente dell’esecutore omette entrambi gli ID. L’entrypoint di root verifica workflow, repository, ref, run, reviewer, fase e digest e ricalcola il piano sotto lock. I workflow invocano `sudo -n -- /usr/local/sbin/ouf-a2` e condividono il lock dell’installazione.
@@ -198,6 +198,8 @@ La sezione facoltativa `resilience` del profilo attiva la ripartenza dopo un err
 Il custode completa `modules.<modulo>.install` nel profilo A2 privato. La voce del modulo fornisce nome del container, gate, readiness, reti, socket, nsenter, CI, inbox e journal. Usare un UID numerico positivo, ed eventualmente un GID e gruppi supplementari numerici. Ogni dato persistente richiede un bind. Ogni destinazione dichiarata in `Config.Volumes`, compreso `/tmp`, richiede un bind o un tmpfs esplicito. [Sezione di esempio](module-install.example.json)
 
 Gli antenati delle sorgenti sono directory in custodia root. Il mount RO ordinario richiede una sorgente di root. Per le directory condivise scritte dallo stesso UID del servizio usare la custodia esplicita `dirRo` descritta nella procedura Gateway. Un bind RW ammette anche l’UID del servizio e la scrittura di gruppo con un GID dichiarato. Per i file RO fissati per contenuto indicare `sha256`. Il valore di una variabile `*_FILE` coincide con la destinazione di un bind RO. Il custode inserisce solo configurazione pubblicabile nelle altre variabili. Prima dell’apply acquisisce una copia coerente dello store, inclusi i writer che lo condividono. [Registro di custodia](CONFIGURATION_REGISTER.md)
+
+Per una finestra approvata usare `module` e `window_run` restituiti dal [piano](OUF_FINESTRA_TECNICA.md). La sequenza seguente vale per la singola installazione autonoma.
 
 1. Dopo il trasporto dello ZIP per digest, avviare il workflow manuale con il solo `module`. Il plan legge il pacchetto locale e verifica l’assenza del servizio, la disponibilità dei binding e la custodia dei file. Il riepilogo mostra destinazioni e modalità dei bind, i digest dichiarati e i nomi delle variabili.
 2. Confrontare l’annotazione **Da approvare: apply** con il job protetto. Il digest copre l’intera richiesta CREATE con 64 zeri nella sola label autoreferenziale `ouf.install.plan`. L’apply sostituisce gli zeri con il digest approvato e registra l’impronta della richiesta effettiva prima della CREATE. La ricevuta READY lega CID, immagine, generazione e risposta HTTP. Il puntatore storico è `module-<modulo>.installed`.

@@ -1,8 +1,6 @@
 # Collaudo locale di OUF dopo l'installazione
 
-Il comando confronta una generazione D-213 installata con il suo profilo.
-Usarlo sull'host della generazione, dopo l'apertura del Gateway e dopo ogni
-rilascio che aggiorna la distinta. `leggi` confronta lo stato installato,
+Il comando confronta il sito con la distinta della prima installazione. Eseguirlo dopo l'apertura del Gateway. Dopo un aggiornamento confrontare le differenze anche con la ricevuta firmata del rilascio. La distinta iniziale resta il riferimento di `leggi`.
 `prova` aggiunge le richieste che devono essere respinte (D-241). La ricevuta
 distingue ciò che è provato da ciò che resta da provare, voce per voce.
 
@@ -38,9 +36,7 @@ rispetto alla distinta iniziale. Per la sorveglianza delle pubblicazioni success
 usare [l'osservatore A5](OUF_A5_SERVIZI.md).
 
 **prova** esegue prima gli stessi confronti di `leggi`, poi le prove di rifiuto
-descritte sotto. Crea utenti temporanei in IAM e li toglie alla fine, anche dopo
-un errore, Ctrl+C, la chiusura della sessione SSH o un arresto ordinato. Dura
-almeno quanto un token, di norma 15 minuti, perché aspetta una scadenza vera.
+descritte sotto. Su Keycloak locale crea utenti temporanei. Tenta di rimuoverli anche dopo un errore o un'interruzione gestita. Se manca la conferma, ripetere `prova` appena possibile. All'inizio cerca anche gli utenti di prova rimasti. Attende la scadenza effettiva di un token.
 Non lanciarla durante un cambio di generazione o insieme a un'altra `prova`.
 
 Per Keycloak gestito su una macchina vuota, `leggi` confronta la ricevuta
@@ -134,13 +130,13 @@ Il secondo tratto usa il certificato del Gateway e conserva i controlli applicat
 
 | Nome | Ruoli | Ente |
 | --- | --- | --- |
-| `ouf-collaudo-1`, `ouf-collaudo-2` e successivi | Uno per ogni ruolo IAM distinto del profilo, in ordine alfabetico. Con il profilo attuale sono cinque | Quello del sito |
+| `ouf-collaudo-1`, `ouf-collaudo-2` e successivi | Uno per ogni ruolo IAM distinto del profilo, in ordine alfabetico. Sul nuovo sito sono sei | Quello del sito |
 | `ouf-collaudo-senza-ruolo` | Nessuno | Quello del sito |
 | `ouf-collaudo-altro-ente` | Tutti i ruoli del profilo | `ouf-collaudo-altro-ente` |
 | `ouf-collaudo-revoca` | Un ruolo, tolto durante la prova | Quello del sito |
 | `ouf-collaudo-uscita` | Un ruolo, sessione chiusa durante la prova | Quello del sito |
 
-Con il profilo attuale sono nove. Hanno l'indirizzo `<nome>@collaudo.invalid`,
+Sul nuovo sito la prova completa può creare dieci utenti. Hanno l'indirizzo `<nome>@collaudo.invalid`,
 il cognome `Utente temporaneo del collaudo` e una password casuale tenuta solo in
 memoria. Durante la prova uno di loro ha il ruolo di amministratore del sito.
 La rimozione riguarda solo gli utenti con nome, indirizzo e cognome di questo
