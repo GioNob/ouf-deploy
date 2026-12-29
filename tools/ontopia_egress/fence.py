@@ -40,7 +40,7 @@ def require(ok, message):
 
 
 def application_config(config):
-    return json.dumps({k: config[k] for k in ("tlsName", "catalogs")})
+    return json.dumps({k: config[k] for k in ("tlsName", "catalogs")}, sort_keys=True)
 
 
 def plan(config):
@@ -186,7 +186,7 @@ def install_rules(config, addresses):
     run("nft", "-f", "-", data=batch)
     # nft prints rules its own way (dnat becomes 0x20). Remember its text, never predict it.
     record = dict(source=rules(config, {}, False), listed=owned_table())
-    (HOME / "table.json").write_text(json.dumps(record), encoding="utf-8")
+    (HOME / "fence.json").write_text(json.dumps(record), encoding="utf-8")
 
 
 def refresh(config):
@@ -371,7 +371,7 @@ def verify(config):
     if config["control"] == "site":
         run(SITE, "check", data=json.dumps(plan(config)))
     else:
-        path = HOME / "table.json"
+        path = HOME / "fence.json"
         record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         text = owned_table()
         if not text or record != dict(source=rules(config, {}, False), listed=text):
@@ -418,7 +418,7 @@ def remove():
         path.unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
     if HOME.exists():
-        for name in ("hosts", "table.json", "catalogs.json", "config.json", DNS.name, "fence.py"):
+        for name in ("hosts", "fence.json", "catalogs.json", "config.json", DNS.name, "fence.py"):
             (HOME / name).unlink(missing_ok=True)
         HOME.rmdir()
     return {"removed": True}

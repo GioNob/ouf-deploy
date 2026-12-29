@@ -138,7 +138,7 @@ def prepare(config):
     f.require(network(config), "bridge absent")
     text = f.owned_table()
     source = rules(config)
-    record = ROOT/"table.json"
+    record = ROOT/"fence.json"
     if not text or not record.exists() or json.loads(record.read_bytes()) != dict(source=source, listed=text):
         stop_port(config)
         f.run("nft", "-f", "-", data=rules(config, bool(text)))
@@ -182,7 +182,7 @@ def verify(config):
     bridge_filter()
     source = rules(config)
     table = f.owned_table()
-    f.require(network(config) and table and json.loads((ROOT/"table.json").read_bytes()) ==
+    f.require(network(config) and table and json.loads((ROOT/"fence.json").read_bytes()) ==
               dict(source=source, listed=table), "invalid fence")
     f.require(inspect(config, f.APP) and inspect(config, GW), "stopped container")
     return f.active_sources(f.plan(config["fence"])["sources"])

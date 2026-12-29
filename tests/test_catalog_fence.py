@@ -264,6 +264,10 @@ class Fence(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 f.verify(dict(self.config, uplink="other0"))
 
+    def test_application_file_is_the_same_after_saving_and_reading_the_configuration(self):
+        saved = json.loads(json.dumps(self.config, sort_keys=True))
+        self.assertEqual(f.application_config(saved), f.application_config(self.config))
+
     def test_duplicate_keys_do_not_survive_import(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "test.json"

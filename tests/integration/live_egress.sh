@@ -40,13 +40,17 @@ touch /run/isolated-live-lab
 printf '#!/bin/sh\nexit 0\n' >/run/bin/systemctl
 chmod +x /run/bin/systemctl
 export PATH=/run/bin:$PATH
+# As on a server, containerd is its own service and outlives a killed dockerd.
+containerd >/tmp/containerd.log 2>&1 &
+for _ in {1..100}; do [[ ! -S /run/containerd/containerd.sock ]] || break; sleep .1; done
 daemon() {
-    dockerd --live-restore --storage-driver=vfs --ip-forward=true --userland-proxy=false >/tmp/daemon.log 2>&1 &
+    dockerd --containerd=/run/containerd/containerd.sock --live-restore --storage-driver=vfs --ip-forward=true --userland-proxy=false >/tmp/daemon.log 2>&1 &
     pid=$!
     for _ in {1..100}; do
         if docker info &>/dev/null; then return; fi
         sleep .1
     done
+    tail -20 /tmp/daemon.log
     exit 1
 }
 lab() { /usr/bin/python3 -B tests/integration/live_egress.py "$@"; }
@@ -72,7 +76,7 @@ base=$(docker run -d --pull=never --name baseline --network semantic-private --i
     -v /run/lab/config.yaml:"$conf/config.yaml":ro -v /run/lab/apisix.yaml:"$conf/apisix.yaml":ro \
     --env-file /etc/ouf-catalog-egress/oidc.env "$gw")
 lab base
-uid=$(docker top baseline -eo uid,args | awk '/nginx: worker process/ {print $1; exit}')
+uid=$(docker top baseline -eo pid,uid,args | awk '/nginx: worker process/ {print $2; exit}')
 [[ $uid =~ ^[0-9]+$ ]]
 lab configure "$gw" "$relay" "$uid"
 
@@ -110,14 +114,15 @@ else: raise SystemExit(1)' "$1" "$2"
 deny 192.0.2.14 443
 deny 198.51.100.11 443
 # Put a real listener on the other end of the shared bridge and prove it
-# reachable from the host. A refusal by an empty TCP port proves nothing.
+# listening. A refusal by an empty TCP port proves nothing.
 worker=$(docker inspect -f '{{.State.Pid}}' "$plane")
 nsenter -t "$worker" -n python3 -c '
 import socket
 with socket.create_server(("192.0.2.2",9443)) as listener:
     while True: listener.accept()[0].close()' &
 listener=$!
-python3 -c '
+# The fence drops even replies to the host, so check the listener from its own side.
+nsenter -t "$worker" -n python3 -c '
 import socket,time
 for _ in range(25):
     try:
