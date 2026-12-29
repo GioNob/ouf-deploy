@@ -1,5 +1,6 @@
 """D-162. No network, daemon or installed JVM required."""
 import errno
+import contextlib
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -76,7 +77,7 @@ class Weekly(unittest.TestCase):
         self.initial = mirror(source, "a"*40)
         base = ontopia.stage(source, self.root, self.initial)
         policy = dict(self.initial, weekly=dict(repository="group/example", branch="stable/v1"))
-        self.batch = dict(ontopia=dict(policy=policy, snapshot=str(base), phase="ACKED",
+        self.batch = dict(ontopia=dict(tenant="demo", policy=policy, snapshot=str(base), phase="ACKED",
                                        frame="0"*64, generation="sha256:"+"1"*64, epoch=2,
                                        publicationSetId="initial", catalogHash="initial"))
         self.clock = 100
@@ -89,7 +90,20 @@ class Weekly(unittest.TestCase):
         self.mock("latest", side_effect=lambda source: self.commit)
         self.mock("build", side_effect=self.build)
         self.mock("confirm", side_effect=self.confirm)
+        self.starts = []
+        self.since = "initial"
+        self.mock("maintenance", return_value=contextlib.nullcontext(self))
+        self.mock("quiet", return_value=True)
+        self.mock("activate")
         self.job.initialize()
+
+    def started(self):
+        return self.since
+
+    def restart(self, before):
+        if self.since == before:
+            self.starts.append((self.job.path.parent/"current.properties").read_text())
+            self.since = str(len(self.starts))
 
     def mock(self, name, module=refresh, **kwargs):
         target = patch.object(module, name, **kwargs)
@@ -107,6 +121,7 @@ class Weekly(unittest.TestCase):
         if not self.ready:
             raise TimeoutError
         return dict(epoch=row["active"]["epoch"]+1, generation="sha256:"+"2"*64,
+                    frameGeneration=row["active"]["frameGeneration"]+1,
                     publicationSetId="new", catalogHash="new")
 
     def tick(self, advance=604801):
@@ -131,14 +146,15 @@ class Weekly(unittest.TestCase):
     def test_incomplete_or_disk_full(self):
         self.ready = "bad"
         self.assertEqual(self.tick(), 75)
+        self.commit = "c"*40
         with patch.object(refresh, "build", side_effect=OSError(errno.ENOSPC, "private")):
             self.assertEqual(self.tick(), 75)
         self.assertEqual(self.state()["active"]["commit"], "a"*40)
         self.assertIn("spazio", refresh.describe(self.root, self.batch)[1])
 
     def test_restart_after_handoff(self):
-        self.ready = False
-        self.assertEqual(self.tick(), 75)
+        with patch.object(refresh, "confirm", side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.tick()
         self.assertEqual(self.state()["active"]["commit"], "a"*40)
         self.boot = "next"
         self.job = refresh.Update(self.root, self.batch)
@@ -147,13 +163,133 @@ class Weekly(unittest.TestCase):
         with patch.object(refresh, "latest", side_effect=AssertionError):
             self.assertEqual(self.tick(3601), 0)
         self.assertEqual(self.calls, [self.commit])
+        self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.state()["previous"]["commit"], "a"*40)
         self.assertEqual(self.state()["active"]["commit"], self.commit)
+
+    def test_restart_once_and_only_on_change(self):
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(len(self.starts), 1)
+        self.assertIn(self.state()["active"]["manifestSha256"], self.starts[0])
+
+    def test_busy_then_quiet_and_bounded_wait(self):
+        with patch.object(refresh, "quiet", side_effect=[False, True]) as probe, \
+                patch.object(refresh.time, "sleep") as pause:
+            self.assertEqual(self.tick(), 0)
+            self.assertEqual(probe.call_count, 2)
+            pause.assert_called_once()
+        self.commit = "d"*40
+        with patch.object(refresh, "quiet", return_value=False), \
+                patch.object(refresh.time, "monotonic", side_effect=lambda: self.clock), \
+                patch.object(refresh.time, "sleep", side_effect=lambda n: setattr(self, "clock", self.clock+n)):
+            before = self.clock
+            self.assertEqual(self.tick(604801), 0)
+            self.assertEqual(self.clock-before, 604801+refresh.QUIET_SECONDS)
+        self.assertEqual(len(self.starts), 2)
+
+    def test_exclusive_window_busy_then_resume_without_fetch(self):
+        with patch.object(refresh, "maintenance", side_effect=BlockingIOError):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.state()["reason"], "PREPARED")
+        self.assertFalse(self.starts)
+        self.assertEqual(self.tick(1), 0)
+        self.assertEqual(self.calls, [self.commit])
+
+    def test_loss_before_and_after_selector_replace(self):
+        original = renewal_state.save_bytes
+        for after in (False, True):
+            self.commit = ("c" if after else "b")*40
+            def crash(path, raw, **kw):
+                if path.name != "current.properties":
+                    return original(path, raw, **kw)
+                if after:
+                    original(path, raw, **kw)
+                raise PowerLoss
+            with patch.object(renewal_state, "save_bytes", side_effect=crash), self.assertRaises(PowerLoss):
+                self.tick()
+            self.assertEqual(self.state()["reason"], "SWITCH")
+            if after:
+                # The ordered boot already consumed the complete overlay.
+                self.restart(self.since)
+            self.assertEqual(self.tick(1), 0)
+            self.assertEqual(self.state()["active"]["commit"], self.commit)
+        self.assertEqual(len(self.starts), 2)
+
+    def test_interruption_during_return_and_unconfirmed_publication(self):
+        restart = self.restart
+        def lost_reply(before):
+            restart(before)
+            if len(self.starts) == 2:
+                raise PowerLoss
+        with patch.object(self, "restart", side_effect=lost_reply), \
+                patch.object(refresh, "confirm", side_effect=ValueError), self.assertRaises(PowerLoss):
+            self.tick()
+        with patch.object(refresh, "confirm", side_effect=ValueError):
+            self.assertEqual(self.tick(1), 75)
+        self.assertEqual(self.state()["reason"], "RETURN")
+        self.assertIn("ritorno", refresh.describe(self.root, self.batch)[1])
+        self.assertEqual(self.tick(1), 75)
+        self.assertEqual(self.state()["reason"], "REJECTED")
+        self.assertEqual(len(self.starts), 2)
+        self.assertEqual(self.calls, [self.commit])
+
+    def test_publication_timeout_and_readiness_failure(self):
+        with patch.object(refresh, "VERIFY_SECONDS", 0), \
+                patch.object(refresh, "confirm", side_effect=[TimeoutError, self.confirm(None,None,self.state())]):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(len(self.starts), 2)
+        self.commit = "c"*40
+        restart = self.restart
+        def unavailable(before):
+            restart(before)
+            if len(self.starts) == 3:
+                raise refresh.NotReady
+        with patch.object(self, "restart", side_effect=unavailable):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(len(self.starts), 4)
+        self.assertEqual(self.state()["rejected"]["cause"], "READINESS")
+
+    def test_bad_build_is_not_replayed(self):
+        self.ready = "bad"
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.calls, [self.commit])
+        self.assertEqual(self.starts, [])
+
+    def test_superseded_return_preserves_warning_until_next_version(self):
+        proof = dict(unpublished=True, frameGeneration=2, epoch=5)
+        with patch.object(refresh, "confirm", side_effect=[ValueError, proof]):
+            self.assertEqual(self.tick(), 75)
+        self.assertIn("ripubblicazione", refresh.describe(self.root, self.batch)[1])
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(len(self.starts), 2)
+        self.commit = "d"*40
+        with patch.object(refresh, "activate") as transition:
+            self.assertEqual(self.tick(), 0)
+            self.assertEqual(transition.call_args.args[-1], 2)
+        self.assertEqual(len(self.starts), 3)
+        self.assertTrue(refresh.describe(self.root, self.batch)[0])
+
+    def test_failed_verification_restores_and_skips_rejected_commit(self):
+        with patch.object(refresh, "confirm", side_effect=[ValueError("private"), self.confirm(None,None,self.state())]):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(len(self.starts), 2)
+        self.assertIn(self.initial["manifestSha256"], self.starts[1])
+        self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.calls, [self.commit])
+        detail = refresh.describe(self.root, self.batch)[1]
+        self.assertIn("rifiutata", detail)
+        self.assertIn(self.commit, detail)
+        self.assertNotIn("private", detail)
+        self.commit = "c"*40
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(len(self.starts), 3)
 
     def test_interruption_during_atomic_swap(self):
         save = renewal_state.save
         def crash(path, row, **kw):
-            if row["active"]["commit"] == self.commit:
+            if path == self.job.path and row["active"]["commit"] == self.commit:
                 raise PowerLoss
             save(path, row, **kw)
         with patch.object(renewal_state, "save", side_effect=crash), self.assertRaises(PowerLoss):
@@ -202,7 +338,7 @@ class Weekly(unittest.TestCase):
         save = renewal_state.save
         def fail(path, row, **kw):
             save(path, row, **kw)
-            if row["active"]["commit"] == self.commit:
+            if path == self.job.path and row["active"]["commit"] == self.commit:
                 raise OSError(errno.ENOSPC, "disk")
         with patch.object(renewal_state, "save", side_effect=fail):
             self.assertEqual(self.tick(), 75)
@@ -273,3 +409,95 @@ class Weekly(unittest.TestCase):
         self.assertIn(self.initial["manifestSha256"], str(doc.result()))
         self.assertIn("prossimo", str(doc.result()))
         self.assertNotIn("group/example", str(doc.result()))
+
+
+class OrderedRestart(unittest.TestCase):
+    def test_real_controller_only_operates_the_selected_gate(self):
+        from test_platform_restart import GatedRestartTests
+        from tools.site_profile.ontopia_restart import Semantic
+        fixture = GatedRestartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        engine = fixture.engine
+        engine.rows["sample-0"].update(status="running", running=True)
+        service = Semantic(fixture.ctrl, "sample-0")
+        before = service.started()
+        service.restart(before)
+        engine.current_logs = ""  # resumed after log rotation
+        fixture.reopen_controller()
+        Semantic(fixture.ctrl, "sample-0").restart(before)
+        self.assertEqual(engine.changes, [("stop", "sample-0"), ("start", "sample-0")])
+        self.assertEqual(engine.trace.count(("USR1", "sample-0")), 1)
+
+    def test_restarting_child_needs_this_exact_witness(self):
+        from unittest.mock import Mock
+        from tools.platform_restart import identity
+        row = dict(cid="b"*64, name="demo", running=True, startedAt="A", pid=42)
+        context = dict(planSha256="a"*64, recovering=True)
+        docker = Mock(cfg={"receipts": "/example"})
+        docker.gate_state.return_value = (("A", 42), "restarting")
+        witness = dict(cid=row["cid"], startedAt="A", pid=42, planSha256="a"*64)
+        with patch.object(identity, "read", return_value=witness):
+            identity.check_application(docker, row, {}, 0, "semantic", context, owned=Mock())
+            witness["pid"] += 1
+            with self.assertRaises(identity.OpenTransaction):
+                identity.check_application(docker, row, {}, 0, "semantic", context, owned=Mock())
+
+    def test_dispatch_lock_and_busy_result(self):
+        from tools.platform_restart import identity
+        with patch.object(identity.os.path, "lexists", return_value=True), \
+                patch.object(identity, "release_locks", return_value=contextlib.nullcontext()) as locks:
+            with identity.maintenance_lock():
+                locks.assert_called_once_with([dict(executorRoot=identity.EXECUTOR)], exclusive=True)
+            locks.side_effect = identity.OpenTransaction("executor-lock")
+            with self.assertRaises(BlockingIOError), identity.maintenance_lock():
+                self.fail("Manutenzione concorrente")
+
+    def test_activity_is_boolean_only_and_activation_binds_replay(self):
+        from tools.site_profile import ontopia_restart as adapter
+        batch = dict(modules={"semantic":dict(generation=dict(database="demo"))}, ontopia={})
+        with patch.object(adapter, "local", return_value=[b"1", b"t"]) as local:
+            self.assertTrue(adapter.quiet(batch))
+            sql = local.call_args.args[1]
+            self.assertIn("pg_stat_activity", sql)
+            self.assertNotIn("query", sql)
+            self.assertNotIn("ouf_sem.", sql)
+            adapter.activate(batch, "a"*64, "b"*64, 0)
+            first = local.call_args
+            self.assertIn("discovery_quiescent()", first.args[1])
+            self.assertIn("e.decision_ref", first.args[1])
+            local.return_value = [b"1"]*4+[b"t"]
+            adapter.activate(batch, "a"*64, "b"*64, 0)
+            self.assertEqual(first, local.call_args)
+            adapter.activate(batch, "b"*64, "a"*64, 1)
+            self.assertNotEqual(first.args[-1], local.call_args.args[-1])
+
+    def test_stop_interrupted_then_started_at_changed(self):
+        from unittest.mock import Mock
+        from tools.site_profile.ontopia_restart import Semantic
+        ctl = Mock(profile_hash="a"*64, cfg={"receipts": "/example"})
+        observed = dict(running=True, startedAt="A", cid="b"*64)
+        step = dict(containerName="semantic", observation=observed)
+        ctl.plan.return_value = dict(reasons=[], steps=[step, dict(containerName="other")])
+        def change(action, steps, *args):
+            self.assertEqual(steps, [step])
+            if action == "stop":
+                observed["running"] = False
+                raise PowerLoss
+            observed.update(running=True, startedAt="B")
+        ctl.level.side_effect = change
+        ctl.execute.side_effect = lambda plan, *_: change("start", plan["steps"])
+        self.enterContext(patch("tools.site_profile.ontopia_restart.controller.receipt"))
+        service = Semantic(ctl, "semantic")
+        with self.assertRaises(PowerLoss):
+            service.restart("A")
+        service.restart("A")
+        service.restart("A")
+        self.assertEqual(ctl.level.call_count, 1)
+        self.assertEqual(ctl.execute.call_count, 2)
+        self.assertEqual(service.started(), "B")
+        ctl.plan.return_value["reasons"] = [["GENERATION_CID_DRIFT", "semantic"]]
+        from tools.platform_restart.profile import Held
+        with self.assertRaises(Held):
+            service.restart("A")
+        self.assertEqual(ctl.level.call_count, 1)

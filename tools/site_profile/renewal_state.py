@@ -80,10 +80,14 @@ def locked(path):
 
 
 def save(path, row, *, reader_gid=None):
+    save_bytes(path, json.dumps(row, allow_nan=False).encode("ascii"), reader_gid=reader_gid)
+
+
+def save_bytes(path, raw, *, reader_gid):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="."+path.name+"-")
     try:
-        with os.fdopen(fd, "w", encoding="ascii") as stream:
-            json.dump(row, stream, allow_nan=False)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
             stream.flush()
             if reader_gid is not None and os.name == "posix":
                 os.fchown(stream.fileno(), 0, reader_gid)
@@ -238,6 +242,12 @@ MIRROR_REASONS = {
     "BUILD": "archivio incompleto, sorgenti o verifica locale non valide",
     "SPACE": "spazio su disco insufficiente",
     "SEMANTIC": "attesa pubblicazione Semantic, ACK e indici v2/v3",
+    "PREPARED": "copia pronta, attesa della finestra di manutenzione",
+    "SWITCH": "cambio di copia e riavvio di Semantic in corso",
+    "RETURN": "ritorno alla copia precedente da confermare",
+    "REJECTED": "copia rifiutata, attesa di una nuova versione",
+    "READINESS": "Semantic non pronto dopo il riavvio",
+    "VERIFY": "pubblicazione, conferma di Onboarding o indici non verificati",
 }
 
 
@@ -269,8 +279,18 @@ def mirror_status(root, delivery):
     if not ok:
         reason += " dal " + date(row["since"])
     if row["next"] + 3700 < clock()[0]:
-        reason, ok = "tentativo scaduto, verificare il timer e il disco", False
-    return ok, (f"copia {commit} ({pin}), attiva dal {date(active['installed'])}, "
+        reason, ok = reason + ", tentativo scaduto, verificare il timer e il disco", False
+    rejected = row.get("rejected")
+    if rejected and re.fullmatch("[0-9a-f]{40}", rejected["commit"]):
+        reason += ", versione rifiutata " + rejected["commit"] + " per " + MIRROR_REASONS[rejected["cause"]]
+        ok = False
+    if row.get("unpublished"):
+        reason += ", copia precedente ricaricata ma Semantic ne ha rifiutato la ripubblicazione"
+        ok = False
+    confirmed = row["candidate"] or row.get("unpublished")
+    label = "ultima copia confermata" if confirmed else "copia"
+    when = "confermata il" if confirmed else "attiva dal"
+    return ok, (f"{label} {commit} ({pin}), {when} {date(active['installed'])}, "
                 f"ultimo controllo {date(row['at'])}, prossimo tentativo dal {date(row['next'])}, {reason}")
 
 

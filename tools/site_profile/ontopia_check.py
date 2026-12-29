@@ -1,6 +1,7 @@
 """Read-only checks on the receipted D-213 databases. No direct writes or replay of CSV commands."""
 import argparse
 from datetime import date
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -45,12 +46,23 @@ with head as (
 select json_build_object(
  'frame',(select json_build_array(configuration_digest,generation,state,urgent) from ouf_sem.discovery_frame),
  'external',exists(select from ouf_sem.discovery_attempt where provider_id<>'ONTOPIA_MIRROR'),
- 'rejected',exists(select from ouf_sem.ontopia_publication_attempt where state in ('BLOCKED','EXHAUSTED'))
-    or exists(select from ouf_sem.row_model_catalog_load where tenant_id=:'tenant' and state in ('BLOCKED','EXHAUSTED')),
+ 'superseded',exists(select from ouf_sem.ontopia_publication_attempt
+    where operation_id=:'operation' and state='BLOCKED' and rejected_pin='ONTOPIA_SUPERSEDED'),
+ 'rejected',exists(select from ouf_sem.ontopia_publication_attempt
+    where operation_id=:'operation' and state in ('BLOCKED','EXHAUSTED'))
+    or exists(select from ouf_sem.row_model_catalog_load where tenant_id=:'tenant'
+       and (state='EXHAUSTED' or (state='BLOCKED' and rejected_pin like '%mirrorManifestSha256='||:'pin'||']'))),
  'head',(select publication_set_id from head),
  'release',(select json_build_array(manifest_sha256,source_commit,frame_generation,policy_ref,
                                     publication_set_id,namespaces,admission_rules) from release),
  'live',(select row_to_json(live) from live),
+ 'maps',(select json_agg(json_build_array(m.semantic_id,v.revision_id,v.definition_json)
+                         order by m.semantic_id collate "C") from head
+   join ouf_sem.semantic_publication_member m using(publication_set_id)
+   join ouf_sem.artifact_revision v using(revision_id)
+   join ouf_sem.artifact_active_revision ar using(artifact_id,revision_id)
+   join ouf_sem.semantic_artifact a on a.artifact_id=v.artifact_id and a.semantic_id=m.semantic_id
+   where a.artifact_type='VALUE_MAP' and a.retired_at is null and v.lifecycle_status='ACTIVE'),
  'terms',(select json_agg(m.semantic_id order by m.semantic_id) from head
    join ouf_sem.semantic_publication_member m using(publication_set_id)
    join ouf_sem.artifact_revision v using(revision_id)
@@ -144,23 +156,47 @@ def reconcile(row, tenant, delivery, *, successor=None):
     pin = policy["manifestSha256"]
     catalog, installed = base(tenant, delivery["initialManifest"] if successor else pin)
     require(not row["external"], "Tentativo discovery esterno")
-    require(not row["rejected"], "Pubblicazione o caricamento bloccato o esaurito")
     wait_for(row["frame"], "Frame")
-    frame = successor["frameGeneration"] + 1 if successor else 0
+    returning = delivery.get("returning", False)
+    frame = successor["frameGeneration"] + 1 + int(returning) if successor else 0
     require(row["frame"] == [delivery["frame"], frame, "ACTIVE", False], "Frame inatteso")
     live = row["live"]
+    if returning and row.get("superseded"):
+        # A terminal D-180 refusal is NOT a successful return. Only advance
+        # the restart cursor after the prior mirror really is admitted again.
+        require(row["release"] and row["release"][0] == delivery["failedManifest"]
+                and row["release"][2] == frame-1 and row["release"][4] == row["head"]
+                and live and live["mirror_hash"] == pin and live["base_epoch"] == delivery["baseEpoch"]
+                and live["base_hash"] == installed["catalogHash"] and live["epoch"] > successor["epoch"]
+                and "sha256:"+live["generation"] == successor["generation"], "Ritorno non riconciliato")
+        return dict(unpublished=True, frameGeneration=frame, epoch=live["epoch"])
+    require(not row["rejected"], "Pubblicazione o caricamento bloccato o esaurito")
     if live:
         require(live["state"] not in ("BLOCKED", "EXHAUSTED"), "Outbox non consegnabile")
     wait_for(row["release"] and live, "Pubblicazione D-180")
-    require(row["release"][:4] == [pin, policy["commit"], frame, "D-180"] and row["release"][6] == "D-187/v1"
+    if successor and "baseEpoch" in delivery:
+        wait_for(live["base_epoch"] >= delivery["baseEpoch"] and row["release"][0] == pin,
+                 "Passaggio del catalogo alla nuova copia")
+    # A failure before D-180 may leave the original publication at the head.
+    retained = returning and row["release"][4] == successor["publicationSetId"]
+    published = successor.get("publishedFrame", successor["frameGeneration"]) if retained else frame
+    require(row["release"][:4] == [pin, policy["commit"], published, "D-180"] and row["release"][6] == "D-187/v1"
             and row["release"][5] == sorted(p for p in policy["namespaces"] if p.startswith(ONTO)),
             "Pubblicazione estranea")
-    require(live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
-    wait_for(live["publication_set_id"] == row["head"] and live["state"] == "ACKED", "ACK Onboarding")
+    # When the candidate never reached admission the outbox records the
+    # identical, previously ACKed catalog as BASELINE without emitting an event.
+    unchanged = retained and live["state"] == "BASELINE"
+    require(unchanged or live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
+    wait_for(live["publication_set_id"] == row["head"] and (unchanged or live["state"] == "ACKED"), "ACK Onboarding")
     require(live["destination_hash"] == delivery["destinationSha256"], "Destinazione ACK discordante")
     require(row["head"] == row["release"][4], "La pubblicazione corrente non possiede gli indici D-180")
     catalog["publicationSetId"] = row["head"]
-    require(live["base_hash"] == installed["catalogHash"] and live["base_epoch"] == 1
+    # LiveCatalog.derive carries independent local value maps into the new set.
+    for iri, revision, definition in row.get("maps") or []:
+        catalog["valueMaps"].append(dict(valueMapRef=iri+"@"+row["head"], revisionId=revision,
+            targetVocabulary=definition["targetVocabulary"], definitionSha256=hash_json(definition)[7:],
+            definition=definition))
+    require(live["base_hash"] == installed["catalogHash"] and live["base_epoch"] == delivery.get("baseEpoch", 1)
             and live["mirror_hash"] == pin and json.loads(live["manifest"]) == catalog
             and live["catalog_hash"] == hash_json(catalog), "Catalogo vivo incoerente")
     require(set(row["terms"] or []) == set(policy["terms"]), "Termini del perimetro non attivi")
@@ -187,10 +223,14 @@ def reconcile(row, tenant, delivery, *, successor=None):
     require(set(indices) == set(policy["schemes"]) and all(v.keys() == {"2", "3"} for v in indices.values()),
             "Indici v2/v3 incompleti")
     if successor:
-        require(type(live["epoch"]) is int and live["epoch"] > successor["epoch"]
-                and generation != successor["generation"] and row["head"] != successor["publicationSetId"]
-                and live["catalog_hash"] != successor["catalogHash"], "Pubblicazione precedente")
-        return dict(frameGeneration=frame, epoch=live["epoch"], generation=generation,
+        require(type(live["epoch"]) is int and live["epoch"] > successor["epoch"], "Epoca precedente")
+        if returning:
+            require(generation == successor["generation"]
+                    and (not retained or live["catalog_hash"] == successor["catalogHash"]), "Ritorno incoerente")
+        else:
+            require(generation != successor["generation"] and row["head"] != successor["publicationSetId"]
+                    and live["catalog_hash"] != successor["catalogHash"], "Pubblicazione precedente")
+        return dict(frameGeneration=frame, publishedFrame=published, epoch=live["epoch"], generation=generation,
                     publicationSetId=row["head"], catalogHash=live["catalog_hash"], eventId=live["event_id"])
     return dict(phase="ACKED", catalogHash=live["catalog_hash"], publicationSetId=row["head"],
                 generation=generation, epoch=live["epoch"], eventId=live["event_id"], run=run, indices=indices)
@@ -198,7 +238,11 @@ def reconcile(row, tenant, delivery, *, successor=None):
 
 def publication(site, service, delivery, *, observe=None, successor=None):
     policy = delivery["policy"]
-    values = dict(comuni=CITIES)
+    scope = json.dumps(sorted(p for p in policy["namespaces"] if p.startswith(ONTO)),
+                       separators=(",", ":"), ensure_ascii=False)
+    pin = policy["manifestSha256"]
+    operation = hashlib.sha256(f"{site['tenant']}\n{pin}\n{scope}\nD-187/v1".encode()).hexdigest()
+    values = dict(comuni=CITIES, operation=operation, pin=pin)
     values.update({k: json.dumps(policy[k]) for k in ("terms", "schemes")})
     receipt = site.get("bootstrapReceipts", {}).get("semantic")
     wait_for(receipt and receipt.get("status") == "CREATED", "Attesa ricevuta Semantic CREATED")

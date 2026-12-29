@@ -1,8 +1,9 @@
 # Stato corrente OUF
 
 29 dicembre 2026 · [Rinnovo OntoPiA A5](OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia).
-Il produttore attende l'acquisizione automatica della candidata da parte di Semantic.
-La conferma richiede pubblicazione, ACK e indici della nuova generazione.
+Il rinnovatore seleziona la copia al riavvio ordinato di Semantic e verifica
+pubblicazione, ACK e indici. Da provare su Docker. Il ritorno dopo pubblicazione
+richiede il supporto D-180 in Semantic per ripubblicare il manifesto precedente.
 
 26 dicembre 2026 · Task 682. La [generazione nuova](OUF_MODULE_RELEASE.md#generazione-nuova)
 richiede un secondo PostgreSQL 17 e due approvazioni distinte per istanza e bootstrap.

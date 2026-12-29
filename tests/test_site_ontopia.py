@@ -202,12 +202,13 @@ class Delivery(unittest.TestCase):
             if "weekly" in self.policy:
                 target = site["root"]+"/ontopia-updates"
                 self.assertEqual(mounts[target], dict(source=target, target=target, mode="dirRo"))
-                self.assertIn("ouf.semantic.ontopia-publication.update-directory="+target, properties)
+                self.assertIn("spring.config.import=optional:file:"+target+"/current.properties", properties)
                 from tools.site_profile.ontopia_refresh import candidate_properties
                 new = candidate_properties((out/"semantic.properties").read_bytes(),
                                            batch["ontopia"], PurePosixPath(target, "7"*64))
                 self.assertIn(("snapshot-directory="+target+"/"+"7"*64).encode(), new)
                 self.assertIn(("manifest-sha256="+"7"*64).encode(), new)
+                self.assertNotIn(b"spring.config.import=", new)
             self.assertEqual(install["user"], "10001:10001")
             self.assertTrue(install["readonlyRootfs"])
             self.assertEqual(install["tmpfs"][0]["target"], "/tmp")
@@ -287,6 +288,43 @@ class Delivery(unittest.TestCase):
                 check.reconcile(row, "tenant", delivery, successor=dict(previous, **{key:proof[key]}))
         with self.assertRaises(ValueError):
             check.reconcile(self.observation(), "tenant", delivery, successor=previous)
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery)
+
+    def test_return_requires_the_restored_mirror_even_when_d180_refuses_it(self):
+        row = self.observation()
+        row["frame"][1] = 2
+        row["live"].update(base_epoch=3, epoch=5)
+        previous = dict(frameGeneration=0, generation="sha256:gen", publicationSetId="new", epoch=2,
+                        catalogHash=row["live"]["catalog_hash"])
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"], baseEpoch=3, returning=True,
+                        failedManifest="f"*64)
+        for state in ("ACKED", "BASELINE"):
+            row["live"]["state"] = state
+            result = check.reconcile(row, "tenant", delivery, successor=previous)
+            self.assertEqual((result["frameGeneration"], result["publishedFrame"]), (2, 0))
+        row.update(head="refused", rejected=True, superseded=True)
+        row["release"][0], row["release"][2], row["release"][4] = "f"*64, 1, "refused"
+        row["live"].update(state="ACKED", publication_set_id="refused")
+        proof = check.reconcile(row, "tenant", delivery, successor=previous)
+        self.assertEqual(proof, dict(unpublished=True, epoch=5, frameGeneration=2))
+        row["live"]["mirror_hash"] = "f"*64
+        with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery, successor=previous)
+
+    def test_catalogue_keeps_local_maps_and_their_revision(self):
+        row = self.observation()
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        definition = dict(targetVocabulary="urn:demo:scheme")
+        row["maps"] = [["urn:demo:map", "rev", definition]]
+        catalog = json.loads(row["live"]["manifest"])
+        catalog["valueMaps"].append(dict(valueMapRef="urn:demo:map@new", revisionId="rev",
+            targetVocabulary="urn:demo:scheme", definition=definition,
+            definitionSha256=ontopia.hash_json(definition)[7:]))
+        row["live"].update(manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
+        self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
+        row["maps"][0][1] = "changed"
         with self.assertRaises(ValueError):
             check.reconcile(row, "tenant", delivery)
 

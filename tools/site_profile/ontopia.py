@@ -150,10 +150,8 @@ def properties(site, ctx, directory, policy):
                      ontopia_mirror=dict(enabled=True, snapshot_directory=str(directory), manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
     publication = dict(enabled=True, policy_ref="D-180")
-    if "weekly" in policy:
-        publication["update_directory"] = str(directory.parent.parent / "ontopia-updates")
     workload = clients["mcp"]
-    return flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
+    settings = flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),
                         providers=providers, row_model=row, column_meaning_enabled=True,
                         delegation=dict(key_file="/config/semanticReadKey", workload=workload),
                         discovery_delegation=dict(key_file="/config/semanticDiscoveryKey", workload=workload),
@@ -161,6 +159,11 @@ def properties(site, ctx, directory, policy):
                                               issuer=urls["issuer"], audience=site["audience"]),
                         review_batch=dict(enabled=True), ontopia_publication=publication),
                    "ouf.semantic.")
+    if "weekly" in policy:
+        # Spring reads this overlay once, before binding the provider and row-model beans.
+        updates = directory.parent.parent / "ontopia-updates"
+        settings["spring.config.import"] = "optional:file:" + str(updates / "current.properties")
+    return settings
 
 
 def calculate(content, raw, probe, *, required=None):
@@ -230,7 +233,7 @@ def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}
     if "weekly" in policy:
-        updates = settings["ouf.semantic.ontopia-publication.update-directory"]
+        updates = str(directory.parent.parent / "ontopia-updates")
         result["readOnly"][updates] = updates
     # RowModelRemoteConfiguration.rowModelOutbox binds the ACK to this destination.
     result["destinationSha256"] = d213.sha("\n".join(settings["ouf.semantic.row-model.remote."+key]

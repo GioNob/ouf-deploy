@@ -1,4 +1,4 @@
-"""D-162. A single atomic release record, consumed read-only by Semantic."""
+"""D-162. The journal belongs to deploy. Spring reads one atomic selector on boot."""
 import contextlib
 import errno
 import os
@@ -16,8 +16,10 @@ if __name__ == "__main__":
 from tools.module_release import contract
 from tools.row_model_profiles import load, require
 from tools.site_profile import d213, ontopia, ontopia_check, renewal_state as state
+from tools.site_profile.ontopia_restart import NotReady, activate, maintenance, quiet
 
 WEEK, HOUR = 7*86400, 3600
+QUIET_SECONDS, VERIFY_SECONDS = 60, 900
 TIMER = "ouf-ontopia.timer"
 GID = d213.MODULES["semantic"][0]
 ENV = dict(PATH="/usr/bin:/bin", LANG="C.UTF-8", GIT_CONFIG_NOSYSTEM="1",
@@ -112,6 +114,9 @@ def builder(root, batch):
 
 def candidate_properties(raw, delivery, path):
     require(d213.sha(raw) == delivery["propertiesSha256"], "Configurazione cambiata")
+    # Never let the installed overlay shadow the candidate in the D-144 JVM.
+    raw = b"".join(line for line in raw.splitlines(keepends=True)
+                   if not line.startswith(b"spring.config.import=optional:file:"))
     for key, old, new in (("snapshot-directory", delivery["snapshot"], str(path)),
                           ("manifest-sha256", delivery["policy"]["manifestSha256"], path.name)):
         prop = "ouf.semantic.providers.ontopia-mirror."+key
@@ -155,12 +160,17 @@ def confirm(root, batch, row):
               if row["local"] else contextlib.nullcontext())
     delivery = batch["ontopia"]
     candidate = row["candidate"]
+    returning = row["reason"] == "RETURN"
+    target = row["active"] if returning else candidate["inventory"]
+    policy = dict(delivery["policy"], **{k: target[k] for k in candidate["inventory"]})
     expected = dict(delivery, initialManifest=delivery["policy"]["manifestSha256"],
-                    policy=dict(delivery["policy"], **candidate["inventory"]), frame=candidate["frame"])
+                    policy=policy, baseEpoch=row["baseEpoch"], returning=returning,
+                    failedManifest=candidate["inventory"]["manifestSha256"],
+                    frame=row["active"]["frame"] if returning else candidate["frame"])
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=batch["receipts"])
     with reader:
         proof = ontopia_check.publication(site, service, expected, successor=row["active"])
-    return {k: proof[k] for k in ("epoch", "generation", "publicationSetId", "catalogHash", "eventId", "frameGeneration")}
+    return proof
 
 
 def clock():
@@ -210,7 +220,7 @@ class Update:
                     "Manca la ricevuta iniziale")
             actual = ontopia.inventory(ontopia.snapshot(self.root, self.delivery["policy"]))
             now = clock()
-            active = dict(actual, installed=now[0], frameGeneration=0, **{
+            active = dict(actual, installed=now[0], frameGeneration=0, baseEpoch=1, **{
                 k: self.delivery[k] for k in ("frame", "epoch", "generation", "publicationSetId", "catalogHash")})
             self.save(state.stamp("CURRENT", "OK", WEEK, now, binding=self.binding, service=self.service,
                                   local=self.local, active=active, previous=None, candidate=None))
@@ -243,12 +253,18 @@ class Update:
         keep = {r["manifestSha256"] for r in (row["active"], row["previous"]) if r}
         if row["candidate"]:
             keep.add(row["candidate"]["inventory"]["manifestSha256"])
+        if row.get("unpublished"):
+            keep.add(row["unpublished"])
         for path in self.path.parent.iterdir():
             if contract.matches(contract.SHA, path.name) and path.name not in keep:
                 require(path.resolve() == path, "Directory non regolare")
                 shutil.rmtree(path)
-            elif path.name.startswith(".release.json-"):
+            elif path.name.startswith((".release.json-", ".current.properties-", ".pins-")):
                 path.unlink()
+            elif re.fullmatch(r"pins-[0-9]+\.json", path.name) and not row["candidate"]:
+                if all(not item or path.name != f"pins-{item.get('baseEpoch', 1)}.json"
+                       for item in (row["active"], row["previous"])):
+                    path.unlink()
         if self.work.exists():
             shutil.rmtree(self.work)
 
@@ -295,27 +311,26 @@ class Update:
                 # Anchor the bounded remainder to the new monotonic clock only once.
                 self.save(dict(row, boot=now[2], mono=now[1], delay=remaining, next=now[0]+remaining))
             return 75 if row["state"] == "WAITING" else 0
+        if row["candidate"]:
+            return self.rotate(row)
         reason = "NETWORK"
         try:
-            if not row["candidate"]:
-                commit = latest(self.source)
-                require(re.fullmatch("[0-9a-f]{40}", commit), "Riferimento inatteso")
-                if commit == row["active"]["commit"]:
-                    return self.finish(row)
-                reason = "BUILD"
-                candidate = self.stage(commit)
-                row = dict(row, candidate=candidate)
-                self.save(row)
-            reason = "SEMANTIC"
-            candidate = row["candidate"]
-            self.verify(candidate["inventory"])
-            proof = confirm(self.root, self.batch, row)
-            self.verify(candidate["inventory"])
+            commit = latest(self.source)
+            require(re.fullmatch("[0-9a-f]{40}", commit), "Riferimento inatteso")
+            if commit == (row.get("rejected") or {}).get("commit") or (
+                    row.get("unpublished") and commit == row["active"]["commit"]):
+                return self.reject(row, row["rejected"])
+            if commit == row["active"]["commit"]:
+                return self.finish(row)
+            reason = "BUILD"
+            candidate = self.stage(commit)
         except Exception as error:
             if isinstance(error, DownloadFailed):
                 reason = "NETWORK"
             if isinstance(error, OSError) and error.errno == errno.ENOSPC:
                 reason = "SPACE"
+            if reason == "BUILD" and isinstance(error, (ValueError, EOFError, subprocess.CalledProcessError)):
+                return self.reject(row, dict(commit=commit, cause=reason))
             now = clock()
             since = row["since"] if row["state"] == "WAITING" and row["reason"] == reason else now[0]
             if since == now[0] or int((now[0]-since)//WEEK) > int((row["at"]-since)//WEEK):
@@ -323,14 +338,107 @@ class Update:
             delay = 86400 if reason == "BUILD" else HOUR
             self.save(row | state.stamp("WAITING", reason, delay, now, since))
             return 75
-        active = dict(candidate["inventory"], frame=candidate["frame"], installed=clock()[0], **proof)
-        return self.finish(dict(row, previous=row["active"], active=active, candidate=None))
+        row = dict(row, candidate=candidate) | state.stamp("WAITING", "PREPARED", 0, clock())
+        self.save(row)
+        return self.rotate(row)
+
+    def reject(self, row, rejected):
+        result = dict(row, candidate=None, rejected=rejected) | state.stamp("WAITING", "REJECTED", WEEK, clock())
+        self.save(result)
+        self.collect(result)
+        return 75
+
+    def rotate(self, row):
+        with maintenance(self.root, self.batch) as service:
+            if row["reason"] not in ("SWITCH", "RETURN"):
+                self.verify(row["candidate"]["inventory"])
+                service.started()
+                deadline = time.monotonic() + QUIET_SECONDS
+                while time.monotonic() < deadline:
+                    try:
+                        if quiet(self.batch):
+                            break
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                    time.sleep(min(2, max(0, deadline-time.monotonic())))
+                row = dict(row, baseEpoch=row["active"].get("baseEpoch", 1)+1, before=None)
+                row.update(state.stamp("WAITING", "SWITCH", 0, clock()))
+                self.save(row)
+            return self.switch(row, service)
+
+    def switch(self, row, service):
+        active, candidate = row["active"], row["candidate"]
+        returning = row["reason"] == "RETURN"
+        target = active if returning else candidate["inventory"]
+        old, new = (candidate, active) if returning else (active, candidate)
+        self.verify(target)
+        epoch = row["baseEpoch"]
+        directory = self.directory(target["manifestSha256"])
+        pins = self.path.parent/f"pins-{epoch}.json"
+        _, base = ontopia.base(self.delivery["tenant"], self.delivery["policy"]["manifestSha256"])
+        record = dict(base, epoch=epoch, mirrorManifestSha256=directory.name)
+        if pins.exists():
+            require(pins.resolve() == pins and load(pins) == record, "Pin di avvio cambiati")
+        else:
+            state.save(pins, record, reader_gid=GID)
+        selector = self.path.parent/"current.properties"
+        raw = selector_bytes(directory, pins)
+        if not selector.exists() or selector.read_bytes() != raw:
+            row = dict(row, before=service.started())
+            self.save(row)
+            activate(self.batch, old["frame"], new["frame"], active["frameGeneration"]+int(returning))
+            state.save_bytes(selector, raw, reader_gid=GID)
+        require(row["before"] and selector.resolve() == selector, "Scambio senza ricevuta")
+        try:
+            service.restart(row["before"])
+            proof = self.verify_publication(row, target)
+        except (NotReady, ValueError, TimeoutError) as error:
+            if returning:
+                # Never attest an older publication merely because its files are back.
+                return 75
+            cause = "READINESS" if isinstance(error, NotReady) else "VERIFY"
+            rejected = dict(commit=target["commit"], cause=cause)
+            row = dict(row, rejected=rejected, before=None, baseEpoch=epoch+1)
+            row.update(state.stamp("WAITING", "RETURN", 0, clock()))
+            self.save(row)
+            return self.switch(row, service)
+        row = {k:v for k,v in row.items() if k not in ("before", "baseEpoch")}
+        if returning and proof.get("unpublished"):
+            cursor = dict(active, baseEpoch=epoch, epoch=proof["epoch"], frameGeneration=proof["frameGeneration"],
+                          publishedFrame=active.get("publishedFrame", active["frameGeneration"]))
+            return self.reject(dict(row, active=cursor, unpublished=candidate["inventory"]["manifestSha256"]),
+                               row["rejected"])
+        installed = target | proof | dict(frame=new["frame"], baseEpoch=epoch, installed=clock()[0])
+        if returning:
+            return self.reject(dict(row, active=installed), row["rejected"])
+        return self.finish(dict(row, previous=active, active=installed, candidate=None, rejected=None, unpublished=None))
+
+    def verify_publication(self, row, target):
+        deadline = time.monotonic() + VERIFY_SECONDS
+        while True:
+            try:
+                proof = confirm(self.root, self.batch, row)
+                break
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(5, max(0, deadline-time.monotonic())))
+        self.verify(target)
+        return proof
 
     def finish(self, row):
         result = row | state.stamp("CURRENT", "OK", WEEK, clock())
         self.save(result)
         self.collect(result)
         return 0
+
+
+def selector_bytes(directory, pins):
+    return d213.properties_bytes({
+        "ouf.semantic.providers.ontopia-mirror.snapshot-directory": str(directory),
+        "ouf.semantic.providers.ontopia-mirror.manifest-sha256": directory.name,
+        "ouf.semantic.row-model.remote.release-file": str(pins),
+    })
 
 
 def describe(root, batch):
@@ -356,8 +464,8 @@ def units(root, code, pin, service, local):
         "ouf-ontopia.service": (
             "[Unit]\nAfter=ouf-platform-start.service network-online.target\n"
             "[Service]\nType=oneshot\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
-            "PrivateTmp=yes\nSuccessExitStatus=75\nTimeoutStartSec=75min\nLimitFSIZE=6G\n"
-            f"ReadWritePaths={root}/renewals {root}/ontopia-updates\n"
+            "PrivateTmp=yes\nSuccessExitStatus=75\nTimeoutStartSec=150min\nLimitFSIZE=6G\n"
+            f"ReadWritePaths={root}/renewals {root}/ontopia-updates /var/lib/ouf-platform/receipts\n"
             f"ExecStart=/usr/bin/python3 -I -B {program} {root} {pin} {service} {int(local)}\n").encode(),
         TIMER: (b"[Timer]\nOnBootSec=2min\nOnCalendar=hourly\nPersistent=true\nAccuracySec=1min\n"
                 b"[Install]\nWantedBy=timers.target\n")}

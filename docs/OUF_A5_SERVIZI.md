@@ -172,7 +172,9 @@ Non aggiungere URL, credenziali o opzioni Git. Il ramo non modifica i pin inizia
 La fase `avvio` richiede la distinta di apertura ACKED e installa
 `ouf-ontopia.service` e `ouf-ontopia.timer`. Non occorre raggiungere Internet
 per avviare i servizi. Conservare il checkout verificato, l'inbox della generazione,
-il JDK 21, Git e il servizio libpq di lettura Semantic. Il laboratorio usa
+il JDK 21, Git e il servizio libpq di lettura Semantic. Il lettore deve poter
+leggere le tabelle di `ontopia_check.HEAD`, inclusa `semantic_artifact`
+per riconciliare le mappe di valori delle pubblicazioni locali. Il laboratorio usa
 il lettore temporaneo A5. Il timer persistente si attiva al boot e ogni ora
 dopo l'avvio ordinato D-229. Il limite di sette giorni decorre dalla prima
 consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
@@ -181,58 +183,79 @@ consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
 |---|---|
 | Rete assente, ramo spostato o risposta Git anomala | Fino a tre tentativi brevi per operazione, poi attesa di un'ora. Il servizio non ha un limite di settimane. |
 | Nuovo commit | Clone superficiale senza checkout automatico, verifica di commit, oggetti, percorsi, modi e dimensioni. Il JAR della distinta produce il formato 2. Il lettore verifica licenza invariata, contenuto, chiusura, sorgenti storiche, indice e ricerca locale D-144. |
-| Archivio o verifica non validi | Nessuna promozione. Nuova costruzione dopo un giorno. Se manca spazio il produttore riprova dopo un'ora. Se anche la ricevuta non è scrivibile resta valida l'ultima ricevuta durevole. |
-| Candidata consegnata | Doppia lettura SQL sulla banca della distinta. Servono il nuovo frame attivo, la pubblicazione D-180 corrispondente, l'ACK di Onboarding, i termini richiesti e gli indici v2/v3 serviti con manifesti e pagine coerenti. In caso di dubbio si ripete la lettura dopo un'ora sulla stessa candidata. |
-| Interruzione o concorrenza | Lock esclusivo dei rinnovi, sincronizzazione dei file e sostituzione atomica della ricevuta. Alla ripresa si riconcilia la candidata. La pulizia conserva attiva, precedente, eventuale candidata e la base iniziale montata separatamente. |
+| Archivio o verifica locale non validi | Il rinnovatore registra il commit rifiutato e aspetta una nuova versione. Se manca spazio riprova dopo un'ora. |
+| Candidata pronta | Attende una finestra di manutenzione, cambia il frame D-141 e riavvia soltanto Semantic tramite D-229. |
+| Verifica fallita | Ripristina la copia precedente con una nuova epoca e un secondo riavvio. Verifica anche il ritorno. |
 
-`ouf-stato` e `ouf-collaudo leggi ROOT` mostrano commit, impronta, data di attivazione,
-ultimo controllo, prima data utile per il prossimo tentativo e motivo dell'attesa in UTC.
-La verifica oraria può partire fino a un'ora dopo tale data. Un rinvio dà 75 al
-produttore e un avviso nel journal al cambio di causa e ogni settimana di disservizio.
-Controllare anche `journalctl -u ouf-ontopia.service`. Il codice 75 è previsto
-dall'unità. Un ritardo del timer appare nel riepilogo. La pagina THS e la richiesta
-immediata non hanno un consumatore A5 in questo repository.
+#### Selezione della copia e ripresa
 
-#### Contratto con Semantic per la rotazione
+La distinta A5 con rinnovo settimanale monta in sola lettura la copia iniziale
+e la directory `ontopia-updates`. Spring importa all'avvio il file facoltativo
+`current.properties`. Prima del primo cambio valgono i pin della distinta.
+Per le installazioni preparate con il vecchio profilo occorre consegnare anche
+questa configurazione e i programmi aggiornati di rinnovo TLS e salvataggio.
 
-**Dipendenza per la pubblicazione automatica.** Il provider con snapshot e indice
-fissati al costruttore e `OntopiaPublicationStatus` con manifesto finale
-non acquisiscono una nuova copia. Con quella versione, alla prima novità il
-rinnovo resta in attesa di Semantic e la base continua a servire. Il riavvio
-con le sole proprietà iniziali non cambia l'impronta.
+Il file `release.json` è il giornale del rinnovatore. La ricevuta distingue
+l'ultima copia confermata, la precedente e la candidata. Le fasi sono le seguenti.
 
-1. Semantic deve osservare `release.json` nella directory in sola lettura
-   indicata da `ouf.semantic.ontopia-publication.update-directory`, anche al
-   riavvio. Prima della prima ricevuta valgono i pin della distinta. Il file
-   contiene `binding` (SHA-256 della sezione OntoPiA della distinta), `active`,
-   `previous` e `candidate`. Se la candidata è presente, leggere
-   `candidate.inventory` (commit, manifestSha256, licenseSha256, labelsSha256)
-   e `candidate.frame`. Il nome della sottodirectory è il solo SHA-256 esadecimale
-   del manifesto. Per il pin iniziale usare il mount iniziale. Verificare nuovamente
-   i file e caricare fuori dal percorso delle richieste il provider, le etichette
-   e il nuovo `OntopiaIndex`. Non modificare la distinta o il catalogo di base.
-2. Usare il passaggio D-141 dopo lo svuotamento dei lavori della generazione
-   precedente. Acquisire una sola volta la coppia manifesto e frame, passando a
-   `active.frameGeneration + 1`. Confermare il digest D-144 calcolato con percorso
-   e pin della candidata. Il worker D-180 deve pubblicare un nuovo set e un'epoca
-   superiore, mantenendo `base_hash` e `base_epoch` iniziali e aggiornando
-   `mirror_hash`. Aggiornare insieme il provider di ricerca, il catalogo
-   `RowModelCatalog`, gli indici dei vocabolari e il riferimento usato da
-   `OntopiaPublicationStatus.read()`. Servire ancora la generazione valida
-   durante la preparazione. Il cambio deve essere recuperabile se il processo
-   cade tra pubblicazione, ACK e registrazione della conferma su disco.
-3. Il produttore legge `ontopia_check.HEAD` due volte e promuove la candidata
-   nella ricevuta solo dopo le verifiche di `reconcile`. Se il database possiede
-   già la candidata, Semantic deve riprenderla senza duplicare la pubblicazione.
-   Prima della conferma rilasciare i riferimenti ai file più vecchi della precedente.
-   Un rifiuto della pubblicazione resta in attesa sulla stessa candidata. Occorre
-   un esito definitivo e correlato di Semantic per abbandonarla senza rischio.
-4. Preservare per le revisioni adottate i riferimenti a origine, commit, file,
-   impronte, dichiarazioni e provenienza V56. Non ricalcolare il JSON delle
-   revisioni storiche. Le regole dei dati pubblicati restano legate ai loro
-   indici e ricevute. Le voci ritirate o modificate seguono il riesame ordinario,
-   senza approvazione THS della release OntoPiA. Il produttore non scrive
-   nelle tabelle applicative.
+1. In `PREPARED` la copia è completa e verificata. Il cambio prende il blocco
+   dell'avvio ordinato e quello esclusivo dell'esecutore A2, condiviso con
+   rilasci, rinnovi TLS e salvataggi A5. Se occupati, il timer riprende dalla
+   candidata al giro seguente. Il rinnovatore osserva per un minuto al massimo
+   se ci sono sessioni applicative impegnate nelle banche dei moduli.
+   PostgreSQL restituisce un booleano da `pg_stat_activity`. Non si leggono
+   query o pratiche. Una pausa tra due transazioni può sembrare un momento
+   tranquillo e anche un lavoro periodico può risultare attivo. Alla scadenza
+   si procede comunque. Rimangono i vincoli di sicurezza di D-141 e D-229.
+2. In `SWITCH` si prepara un nuovo file di pin con epoca crescente, lo stesso
+   hash del catalogo di base e il manifesto scelto. Sul PostgreSQL D-213
+   identificato dalla ricevuta si usa il canale locale di manutenzione.
+   Nel ruolo proprietario si eseguono in una transazione lo svuotamento
+   ordinario D-141, la conferma solo a discovery quiescente e l'attivazione
+   del digest D-144. Se ci sono lavori discovery pendenti la transazione
+   si annulla e si riprova al prossimo giro. L'evento ACTIVATE permette di
+   riconoscere una transazione già conclusa dopo la perdita della risposta.
+3. Il rinnovatore salva l'identità di avvio e sostituisce atomicamente
+   `current.properties`, che seleziona insieme directory, impronta e file dei
+   pin. Le copie e i pin precedenti rimangono disponibili. Il piano D-229
+   controlla identità, ricevute, gate, avvio Java e readiness. Se Semantic
+   è fermo riprende dall'avvio. Se è già ripartito verifica quel processo.
+   Il controllo orario e il boot riprendono il lavoro senza riscaricare la copia.
+4. Si richiedono due letture SQL concordi di frame, pubblicazione D-180,
+   ACK di Onboarding, catalogo, termini e indici v2/v3 con manifesti e pagine.
+   Si attende fino a 15 minuti per gli esiti transitori, oltre al tempo della
+   lettura in corso. Solo la conferma porta a `CURRENT`. A parità di commit
+   si aggiorna la scadenza settimanale senza riavviare.
+5. In `RETURN` si applica lo stesso procedimento alla copia precedente con
+   un altro frame e una nuova epoca. Se la candidata non è arrivata a D-180,
+   la pubblicazione precedente può essere ancora la testa. Si verifica
+   l'identità della pubblicazione e della generazione già confermate.
+   Una risposta incerta lascia il ritorno in verifica. In `REJECTED` il
+   rinnovatore controlla il ramo ogni settimana e salta il commit rifiutato.
+
+**Limite di Semantic 2a738def.** Se la candidata ha già pubblicato, il ritorno
+al vecchio manifesto può ripristinare il provider ma D-180 risponde
+`ONTOPIA_SUPERSEDED`. In questo caso il rinnovatore segnala la mancata
+ripubblicazione e conserva anche la copia rifiutata. Riprende con la versione
+successiva solo dopo avere riscontrato il rifiuto specifico, il frame e il
+catalogo ricaricato. Per un ritorno completo Semantic deve ammettere una
+nuova pubblicazione del manifesto precedente associata alla nuova generazione
+D-141, conservando lo storico. Le revisioni e i riferimenti pubblicati
+rimangono sotto il controllo di Semantic.
+
+`ouf-stato` e `ouf-collaudo leggi ROOT` indicano commit, impronta, date UTC,
+motivo dell'attesa e versione rifiutata. Controllare anche
+`journalctl -u ouf-ontopia.service`. Il codice 75 indica attesa o avviso.
+
+Per la prova isolata su Linux servono immagini locali PostgreSQL 17 e JDK 21
+con Git e sh. Il programma avvia tre JVM sullo stesso PostgreSQL temporaneo,
+usa il costruttore del JAR, pilota i worker di Semantic e simula il destinatario
+Onboarding. Non espone porte. Un ritorno D-180 respinto dà esito non riuscito.
+
+```sh
+python3 -B tests/integration/prova_ontopia_settimanale.py \
+  --postgres "$PG_IMAGE" --java "$JDK_IMAGE" --jar "$SEMANTIC_JAR"
+```
 
 ### Elenchi delle sorgenti native
 

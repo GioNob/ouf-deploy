@@ -84,7 +84,7 @@ class OpenTransaction(ReleaseError):
 
 
 @contextmanager
-def release_locks(identities):
+def release_locks(identities, *, exclusive=False):
     """Hold the same installation and dispatch locks as scripts/ouf-a2-executor."""
     with ExitStack() as stack:
         for root in sorted({Path(i["executorRoot"]) for i in identities}):
@@ -96,9 +96,22 @@ def release_locks(identities):
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 custody(root / "lock")
                 lock = stack.enter_context((root / "lock").open("rb"))
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise OpenTransaction("executor-lock") from None
+        yield
+
+
+@contextmanager
+def maintenance_lock():
+    """The A5 executor owns the inode. Standalone tools also run before installation."""
+    with ExitStack() as stack:
+        if os.path.lexists("/var/lib/ouf-platform/receipts"):
+            try:
+                stack.enter_context(release_locks([dict(executorRoot=EXECUTOR)], exclusive=True))
+            except Held:
+                raise BlockingIOError("Manutenzione A5 non disponibile") from None
         yield
 
 
@@ -375,6 +388,13 @@ def check_application(docker, row, gate, deadline, module, context, *, owned=Fal
     generation, status = docker.gate_state(step, gate, deadline)
     if generation[0] != row["startedAt"] or "pid" in row and generation[1] != row["pid"]:
         raise OpenTransaction("generation").describe(module, context.get("planSha256"), row["name"])
+    if status == "restarting" and module == "semantic" and context.get("recovering") and callable(owned):
+        # Already admitted, between JVMs. A failed candidate can stay here
+        # indefinitely. Only its exact D-229 start witness permits recovery.
+        stamp = context["planSha256"]
+        if HEX.fullmatch(stamp) and read(Path(docker.cfg["receipts"])/("restart-"+stamp+".json")) == dict(
+                cid=row["cid"], planSha256=stamp, startedAt=generation[0], pid=generation[1]):
+            return
     if status in ("armed", "arming") and callable(owned):
         owned = owned(gate, generation)
     if status != "application" and not (owned and status in ("armed", "arming")):

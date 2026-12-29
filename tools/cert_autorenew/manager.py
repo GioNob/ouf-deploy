@@ -408,7 +408,8 @@ def main(argv=None):
     root.mkdir(mode=0o700, exist_ok=True)
     if root.resolve() != root or root.stat().st_uid or root.stat().st_mode & 0o077:
         raise ValueError("Custodia del giornale non valida")
-    with (root/"lock").open("a") as lock:
+    from tools.platform_restart.identity import maintenance_lock
+    with maintenance_lock(), (root/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return cycle(table, root, role, args.action == "ritorna", initial=getattr(args, "iniziale", False))
 
