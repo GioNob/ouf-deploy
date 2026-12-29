@@ -420,6 +420,24 @@ class NoDeltaParity(ReleaseReferences):
         path.write_bytes(mandate.canonical(result))
         self.assertEqual(recovery.resume(p, rt, approved), result)
 
+    def test_an_unpublished_receipt_leaves_no_event_time(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        stamp, publish = operation.plan(p, rt)["planSha256"], operation.record
+
+        def lost(root, name, data):
+            if name == "receipt.json":
+                raise OSError(5, "simulated write failure")
+            return publish(root, name, data)
+
+        with patch.object(operation, "record", lost):
+            result = operation.apply(p, stamp, rt)
+        self.assertEqual(result["status"], "HELD")
+        self.assertNotIn("eventAt", result)
+        self.assertEqual(operation.receipt_identity(result), result)
+
     def complete_release(self, modules, case, rt, stamp, interrupted):
         op, rec, ret = modules
         p = case.p

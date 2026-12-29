@@ -15,7 +15,7 @@ from unittest.mock import Mock, call, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools"), str(ROOT)]
 import gateway_admin
 import gateway_bundle as bundle
 from gateway_admin import Admin, AdminRequestError

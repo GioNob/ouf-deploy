@@ -633,6 +633,7 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
             if unlock:
                 unlock_module(lock)
     except Exception as exc:
+        result.pop("eventAt", None)  # Only a published terminal receipt carries the event time.
         result.update(status="HELD", reason=reason(exc))
     return result
 
