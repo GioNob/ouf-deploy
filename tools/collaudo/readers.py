@@ -308,6 +308,13 @@ class Installed:
             ("public", urls["public"]+"/.well-known/oauth-protected-resource",
              json.loads(access.oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"]))):
             parsed = urlsplit(url)
+            if "caddy" in self.site.get("recovery", {}):
+                reply = self.ingress(role).call("GET", parsed.path)
+                expect(reply.status == 200, "Metadati pubblici OAuth non disponibili")
+                actual = json.loads(reply.body)
+                expect(all(actual.get(k) == v for k, v in fields.items()) and
+                       (role == "iam" or actual == fields), "Metadati pubblici OAuth diversi")
+                continue
             ca = self.site["access"]["certificates"][role]["chain"]
             context = ssl.create_default_context(cafile=ca)
             conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=8, context=context)
@@ -348,6 +355,12 @@ class Installed:
     # Used by prova only. Nothing below runs in leggi.
     def ingress(self, role):
         parsed = urlsplit(access.origins(self.site)["issuer" if role == "iam" else role])
+        if role in ("public", "iam") and "caddy" in self.site.get("recovery", {}):
+            # The host resolves these names internally for token producers.
+            public = json.loads(read(self.base/"servizi/caddy.json"))
+            expect(public["tls"]["api" if role == "public" else "iam"] == parsed.hostname
+                   and public["tls"]["profilo"] in ("acme", "catena-fornita"), "Profilo pubblico discordante")
+            return Endpoint(public["address"], 443, parsed.hostname, None)
         return Endpoint(parsed.hostname, parsed.port or 443, parsed.hostname,
                         self.site["access"]["certificates"][role]["chain"])
 
@@ -418,7 +431,10 @@ class Installed:
             services.setdefault(role, set()).add(row["port"])
         if "gateway" in services:
             services["gateway"].add(self.site["gatewayPort"])
-        if "iam" in services:
+        if "caddy" in services:
+            services["caddy"].update((80, 443))
+            host["http"] = 80
+        elif "iam" in services:
             host["iam"] = self.site["iamPort"]
         cfg = self.document("storage.json")
         services.setdefault("storage", set()).update(

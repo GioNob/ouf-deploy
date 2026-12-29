@@ -125,8 +125,10 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     zone = settings["zone"]
     site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
                 observer=settings["observer"], attempts=120, modules={}, secrets=list(d213.ACCESS_SECRETS),
-                domain="api."+zone, realm=settings["realm"], tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
-                iamHost="iam."+zone, iamPort=8443, client="ouf-mcp-server",
+                domain=settings.get("tls", {}).get("api") or "api."+zone, realm=settings["realm"],
+                tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
+                iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
+                iamPort=443 if "caddy" in cfg["recovery"] else 8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
                               memoryMiB=1024, sharedBuffersMiB=256, maxConnections=100))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)

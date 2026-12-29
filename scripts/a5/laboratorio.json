@@ -36,6 +36,15 @@
   "semanticService": "lab_semantic",
   "subnet": "10.76.0.0/24",
   "tenant": "lab",
+  "tls": {
+    "profilo": "",
+    "api": "",
+    "iam": "",
+    "contatto": "",
+    "directory": "",
+    "catena": "",
+    "chiave": ""
+  },
   "windowHours": 24,
   "nativeSources": {},
   "zone": "ouf.test"

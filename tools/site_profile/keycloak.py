@@ -44,7 +44,7 @@ def arguments(site, ip, image, config, realm):
             *foundation.mount(realm, "/opt/keycloak/data/import/"+site["realm"]+"-realm.json"),
             image, "start", "--db=postgres", "--db-url="+url, "--db-username="+ROLE,
             "--db-pool-initial-size=1", "--db-pool-min-size=1", "--db-pool-max-size=10",
-            "--cache=local", "--import-realm", "--hostname", f"https://{host}:{port}",
+            "--cache=local", "--import-realm", "--hostname", f"https://{host}"+("" if port == 443 else f":{port}"),
             "--https-port="+str(port), "--https-certificate-file=/lab/iam.pem",
             "--https-certificate-key-file=/lab/iam.key", "--http-enabled=false"]
 

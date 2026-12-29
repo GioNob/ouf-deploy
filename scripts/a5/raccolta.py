@@ -17,6 +17,10 @@ from tools.site_profile import first_site, ontopia
 
 
 def gather(p, folder):
+    pin = "-"
+    if kit.tls.options(p)["profilo"] != "interno":
+        pin = os.environ.get("OUF_CADDY_DIGEST", kit.tls.CADDY)
+        require(machine.matches(kit.tls.PIN, pin), "OUF_CADDY_DIGEST deve essere un'impronta sha256:… di Caddy 2.11.4")
     folder.mkdir(parents=True, exist_ok=True)
     require(not any(folder.iterdir()), "Usare una cartella vuota per raccogli")
     git = ["git", "-C", kit.REPO]
@@ -40,12 +44,13 @@ def gather(p, folder):
                    "--mount","type=bind,src="+str(stage)+",dst=/export",
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
-                   "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)())]
+                   "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)()),pin]
         result = subprocess.run(command, input=token+b"\n", timeout=4200)
         if result.returncode == 75:
             raise TimeoutError
         require(not result.returncode, "Raccolta interrotta — verificare l'ultima fase indicata")
         data = kit.read(stage/kit.RAW)
+        require(data.get("caddyDigest", "-") == pin, "Impronta Caddy diversa dalla selezione")
         kit.check_raw(p, stage, data, kit.hashes(stage))
         site = machine.parse(kit.render(p,stage,data)["ingressi/sito.json"])
         kit.authorization.prepare(site, *(stage/"sorgenti"/k for k in ("onboarding","mcp","gateway")))
@@ -126,7 +131,7 @@ def nested_cgroups(root=Path("/sys/fs/cgroup")):
     raise TimeoutError
 
 
-def collect(commit, use_runner):
+def collect(commit, use_runner, pin="-"):
     from scripts.a5 import artifacts as ci
     token = sys.stdin.readline().strip()
     export = Path("/export")
@@ -175,7 +180,18 @@ def collect(commit, use_runner):
     cfg["etcd"] = ci.docker("image","inspect","-f","{{.Id}}",etcd)
     images = export/"immagini"
     images.mkdir()
-    for role in kit.IMAGES:
+    roles = kit.IMAGES
+    if pin != "-":
+        require(machine.matches(kit.tls.PIN, pin), "Impronta Caddy non valida")
+        ref = "caddy@"+pin
+        ci.docker("pull", "--platform=linux/amd64", ref, timeout=300)
+        cfg["caddy"] = ci.docker("image", "inspect", "-f", "{{.Id}}", ref)
+        version = ci.docker("run","--rm","--network=none","--pull=never","--entrypoint","/usr/bin/caddy",
+                            cfg["caddy"],"version")
+        require(version.split()[0] == "v2.11.4", "Verificare la versione di Caddy")
+        data["caddyDigest"] = pin
+        roles = (*roles, "caddy")
+    for role in roles:
         require(machine.matches(contract.IMAGE,cfg[role]), "Verificare ID "+role)
         ci.docker("image","save","--output",images/(role+".tar"),cfg[role],timeout=600)
     sources = export/"sorgenti"
@@ -200,7 +216,7 @@ def collect(commit, use_runner):
     shutil.copytree(cfg["snapshot"],export/"ontopia")
     uid = ci.docker("run","--rm","--pull=never","--network=none","--entrypoint","id",cfg["postgres"],"-u","postgres")
     data.update(pgUid=int(uid), modules=modules, gateway=gateway, schema=proof, exchange=exchange,
-                jdk=jdk, images={k:cfg[k] for k in kit.IMAGES}, policy=kit.read(ci.CI/"policy.json"),
+                jdk=jdk, images={k:cfg[k] for k in roles}, policy=kit.read(ci.CI/"policy.json"),
                 files=kit.hashes(export))
     (export/kit.RAW).write_bytes(kit.encode(data))
 
@@ -215,7 +231,7 @@ def report(exc):
 
 if __name__ == "__main__":
     try:
-        collect(sys.argv[1], sys.argv[2] == "runner")
+        collect(sys.argv[1], sys.argv[2] == "runner", sys.argv[3])
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
         report(exc)
         sys.exit(75)

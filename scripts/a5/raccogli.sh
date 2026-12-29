@@ -14,4 +14,4 @@ test "$(git rev-parse FETCH_HEAD)" = "$1"
 git checkout -q --detach "$1"
 mount --bind /usr/lib/postgresql/17/bin/psql "$(readlink -f /usr/bin/psql)"
 trap 'chown -R "$3" /export' EXIT
-python3 -B -m scripts.a5.raccolta "$1" "$2" <&3 3<&-
+python3 -B -m scripts.a5.raccolta "$1" "$2" "$4" <&3 3<&-

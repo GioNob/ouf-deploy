@@ -2,6 +2,18 @@
 
 Claude compila il profilo nel checkout di consegna custodito da root, usando le letture del VPS. L'operatore fornisce le decisioni di custodia, spazio ed esclusione prima dell'esecuzione. Le variabili dei comandi indicano riferimenti privati da risolvere nella sessione autorizzata. Conservare profilo, distinta e output di dettaglio in custodia. Consultare solo metadati o campi proiettati dei file privati. [Schema](../contracts/capture-profile-v1.schema.json) · [Registro D-065](CONFIGURATION_REGISTER.md) · [Procedura di cattura](OUF_CAPTURE_AND_REBUILD.md)
 
+## Certificati pubblici di una generazione A5
+
+Se è presente Caddy, la proposta v2 riconosce insieme i due montaggi della
+generazione e aggiunge la famiglia `caddy-acme` alle regole dei dati.
+Controllare che la radice `/srv/<generazione>/servizi/caddy-data` sia inclusa
+e che nessuna esclusione copra i suoi file. Il salvataggio contiene anche
+le chiavi dei certificati e dell'utenza ACME. Verificare il destinatario della
+copia cifrata e custodire separatamente l'identità di decifratura.
+Le altre chiavi private restano escluse. Per la catena fornita dall'ente
+resta necessaria la custodia dell'ente.
+[Vedi come ripristinare prima di avviare Caddy](OUF_A5_TLS_PUBBLICO.md#ripristino).
+
 ## Consegna, spazio e strumenti
 
 | Campo | Fonte e comando in sola lettura | Chi lo fornisce |

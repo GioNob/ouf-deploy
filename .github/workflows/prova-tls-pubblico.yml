@@ -1,0 +1,40 @@
+name: TLS pubblico con ACME locale
+on:
+  workflow_dispatch:
+  push:
+    branches: ["sprint-05/**"]
+    paths: &percorsi
+      - scripts/a5/**
+      - tools/site_profile/**
+      - tests/integration/prova_tls_pubblico.py
+      - .github/workflows/prova-tls-pubblico.yml
+  pull_request:
+    paths: *percorsi
+
+permissions:
+  contents: read
+
+jobs:
+  prova:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CADDY: caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52
+      PEBBLE: ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+      PYTHON: python@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+      APISIX: apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Preparazione per impronta
+        run: |
+          set -eu
+          python3 -c "import yaml" || sudo apt-get -o Acquire::Retries=4 install -y python3-yaml
+          for image in "$APISIX" "$PYTHON" "$CADDY" "$PEBBLE"; do
+            [[ "$image" =~ ^[a-z0-9./-]+@sha256:[a-f0-9]{64}$ ]]
+            docker pull -q "$image"
+          done
+          docker run --rm --network none --entrypoint /usr/bin/caddy "$CADDY" version | grep -E '^v2\.11\.4( |$)'
+      - name: Emissione e ripartenza su due reti interne
+        run: python3 -B tests/integration/prova_tls_pubblico.py "$APISIX" "$PYTHON" "$CADDY" "$PEBBLE"

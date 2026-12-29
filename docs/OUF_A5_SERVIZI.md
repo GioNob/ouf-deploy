@@ -5,6 +5,13 @@ Serve un host dedicato con systemd e motore Docker locale. Usare la VM Hyper-V p
 l'avvio del kernel, i mount e la ripresa dopo una perdita di alimentazione. Un container applicativo
 ordinario non offre questi controlli.
 
+## Come entrano gli utenti
+
+Nella consegna unita compilare `tls` nei parametri di `consegna.py modello`.
+[Guida ai tre profili, al DNS e ai messaggi di attesa](OUF_A5_TLS_PUBBLICO.md).
+Con i certificati pubblici Caddy riceve le connessioni Internet. Contatta in HTTPS
+il filtro delle rotte o Keycloak. L'autorità interna rimane in uso fra i servizi.
+
 ## Vincolo per il server
 
 Secondo D-238 completare prima la VM con due riavvii e uno spegnimento improvviso. Prima della
@@ -74,8 +81,9 @@ Per PostgreSQL indicare l'UID postgres dell'immagine. Per control, gateway, publ
 Per IAM esterno fornire certificato e catena pubblici sorvegliati, i client già configurati
 e l'osservazione completa senza aggiunte pendenti. Assicurare risoluzione DNS e raggiungibilità
 dell'issuer sia dall'host sia dai client, con fiducia TLS predisposta sui client.
-Per Keycloak locale usare una porta diversa dall'ingresso pubblico, configurare il DNS
-e limitare l'accesso amministrativo al personale autorizzato. L'import crea client e ruoli
+Nel profilo interno usare per Keycloak una porta diversa dall'ingresso API.
+Con Caddy i due nomi usano entrambi la 443 su indirizzi interni distinti.
+Limitare l'accesso amministrativo al personale autorizzato. L'import crea client e ruoli
 senza persone fittizie. L'amministratore associa le identità umane e verifica le revoche.
 Per una nuova installazione D-213, Keycloak usa la banca `ouf_iam` e il ruolo
 `ouf_keycloak` dell'unico PostgreSQL 17 dei moduli. Il volume del cluster conserva

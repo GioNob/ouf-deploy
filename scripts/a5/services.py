@@ -36,16 +36,25 @@ STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", 
 
 
 def steps(host):
-    return EXTERNAL_STEPS if getattr(host, "c", {}).get("iamKind") == "existing-iam" else STEPS
+    if getattr(host, "c", {}).get("iamKind") == "existing-iam":
+        return EXTERNAL_STEPS
+    if "tls" in getattr(host, "cfg", {}):
+        return (*STEPS[:-1], "caddy", "avvio")
+    return STEPS
 
 
-def model():
-    return dict(machine="", site="", policy="", snapshot="", a2Base="", routes="", semanticService="",
+def model(edge=False):
+    cfg = dict(machine="", site="", policy="", snapshot="", a2Base="", routes="", semanticService="",
                 sources=dict(onboarding="", mcp="", gateway=""),
                 images=dict(apisix="", etcd="", m8="", keycloak="", control=""),
                 addresses=dict(gateway="", public="", etcd="", iam=""),
                 runner=dict(archive="", tokenFile="", label="", unit=""),
                 iam=dict(callback="", admin="", profile="", snapshot="", receipt=""))
+    if edge:
+        from scripts.a5.tls_pubblico import MODEL
+        cfg["images"]["caddy"] = cfg["addresses"]["caddy"] = ""
+        cfg["tls"] = dict(MODEL, ambiente="")
+    return cfg
 
 
 def parameters(cfg):
@@ -57,12 +66,12 @@ def parameters(cfg):
             name = prefix+k
             if isinstance(item, dict):
                 check(obj.get(k), item, name+".")
-            elif not isinstance(obj.get(k), str) or (not obj[k] and prefix != "iam."
+            elif not isinstance(obj.get(k), str) or (not obj[k] and prefix not in ("iam.", "tls.")
                      and name not in ("images.keycloak", "addresses.iam")):
                 errors.append("Compilare "+name)
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
-    spec = model()
+    spec = model(edge=isinstance(cfg, dict) and "tls" in cfg)
     if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
         r = cfg["runner"]
         if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
@@ -72,6 +81,16 @@ def parameters(cfg):
         cfg = dict(cfg, runner={k:r.get(k) for k in ("label","unit")})
         spec["runner"] = dict(label="", unit="")
     check(cfg, spec, "")
+    if "tls" in spec and not errors:
+        from scripts.a5 import tls_pubblico
+        settings = dict(cfg["tls"])
+        env = settings.pop("ambiente")
+        try:
+            require(env in ("laboratorio", "produzione") and settings["profilo"] in ("acme", "catena-fornita")
+                    and settings["api"] and settings["iam"] and
+                    tls_pubblico.options(dict(tls=settings, ambiente=env)) == settings, "Profilo TLS non valido")
+        except (ValueError, Stop) as exc:
+            errors.append(str(exc))
     return errors
 
 
@@ -406,8 +425,17 @@ class Host:
     def listeners(self):
         a = self.site["access"]
         local = self.c["iamKind"] == "keycloak-ouf"
-        require(not local or self.site["iamPort"] != self.site["gatewayPort"],
-                "Separare le porte HTTPS pubbliche sulla stessa macchina")
+        require(("tls" in self.cfg) == ("caddy" in self.site["recovery"]), "Verificare il profilo TLS e il guardiano")
+        if "tls" in self.cfg:
+            from scripts.a5 import tls_pubblico
+            t = self.cfg["tls"]
+            require(local and self.site["iamPort"] == self.site["gatewayPort"] == 443
+                    and (t["api"], t["iam"]) == (self.site["domain"], self.site["iamHost"])
+                    and self.site["recovery"]["caddy"] == tls_pubblico.recovery(self.c["generation"], self.c["network"]),
+                    "Controllare i due nomi, la porta e l'inventario Caddy")
+        else:
+            require(not local or self.site["iamPort"] != self.site["gatewayPort"],
+                    "Separare le porte HTTPS pubbliche sulla stessa macchina")
         for role in ("public", "gateway", "control", *(["iam"] if local else [])):
             spec = a["certificates"][role]
             require(spec["certificate"] == str(self.root/role/(role+".pem"))
@@ -782,6 +810,9 @@ class Host:
             batch = load(self.live/"d213.json")
             self.local_steps(batch, opening=True)
             return contract.digest(batch)
+        if step == "caddy":
+            from scripts.a5 import caddy
+            return caddy.start(service, expected)
         if step == "avvio":
             if not expected:
                 from scripts.a5 import policy
@@ -839,6 +870,10 @@ class Host:
         control.observed(self.root, time.time())
         for name in self.state["done"]["materiali"]:
             run("systemctl","is-active",name,wait=True)
+        if "tls" in self.cfg:
+            require(self.docker("inspect","-f","{{.Id}}",self.c["generation"]+"-caddy")
+                    == self.state["done"]["caddy"], "Identità Caddy cambiata")
+            run("systemctl", "is-active", "ouf-tls-pubblico.timer", wait=True)
         return meta["profileSha256"]
 
 
