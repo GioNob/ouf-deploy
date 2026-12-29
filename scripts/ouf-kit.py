@@ -29,6 +29,8 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("registra", "chiudi", "verifica"):
         cmd = sub.add_parser(name)
+        if name == "registra":
+            cmd.add_argument("--ripeti-modulo", help="Raccogli di nuovo solo il modulo fermo invece di ricontrollarlo")
         if name != "verifica":
             cmd.add_argument("--lavoro", type=Path, required=True)
         if name != "registra":
@@ -38,7 +40,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "registra":
-        collect.register(args.lavoro.resolve(), replay.specs)
+        collect.register(args.lavoro.resolve(), replay.specs, args.ripeti_modulo)
     elif args.action == "chiudi":
         work = args.lavoro.resolve()
         plan = collect.plan()

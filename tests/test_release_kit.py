@@ -128,7 +128,13 @@ class Offline(unittest.TestCase):
     def test_ci_and_secret_rejection_including_nested_archive(self):
         self.extra = self.root / "lib.jar"
         self.extra.write_bytes(jar(1, {"foo": b"GITHUB_TOKEN=example-only"}))
-        self.record()
+        with self.assertRaisesRegex(store.Invalid, "lib.jar interno=foo regola=ambiente_ci"):
+            self.record()
+        self.assertFalse((self.work / "tiny.json").exists())
+        # A stale checkpoint from a version that did not inspect at capture
+        # must still be rejected independently by closure.
+        with patch.object(store, "audit"):
+            self.record()
         with self.assertRaisesRegex(ValueError, "non distribuibile"):
             self.close()
         self.assertFalse(self.kit.exists())

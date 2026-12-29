@@ -13,7 +13,7 @@ from .store import encode, location, read, require, restore
 
 def specs(plan):
     deploy = plan["deploy"], "ouf-deploy"
-    return {"installation": deploy, "images": deploy,
+    return {"images": deploy, "installation": deploy,
             **{name: (rev, repo) for name, (repo, rev, *_) in plan["lock"]["runs"].items()}}
 
 

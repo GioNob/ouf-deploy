@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Prova classificazione, arresto e ripresa con dati generati
+        run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
       - name: Prepara la raccolta sul runner dedicato
         run: |
           set -eu

@@ -1,14 +1,18 @@
 """Connected side only. Reuse the rehearsal, D-213 and the image family of A5."""
-import base64
 import email
+from functools import cache
+import hashlib
+import http.client
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import build
-from .store import files, require, sha, record
+from . import build, proof
+from .store import encode, files, require, sha, record
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = Path("/lab/ci")
@@ -23,7 +27,7 @@ def git(root, *args):
 
 def bootstrap(dest):
     with zipfile.ZipFile(dest, "x") as app:
-        modules = ("__init__", "build", "collect", "replay", "safety", "store")
+        modules = ("__init__", "build", "collect", "proof", "replay", "safety", "store")
         for path in [ROOT / "scripts/ouf-kit.py", ROOT / LOCK,
                      *(ROOT / "tools/release_kit" / (n + ".py") for n in modules)]:
             name = "__main__.py" if path.name == "ouf-kit.py" else path.relative_to(ROOT).as_posix()
@@ -49,13 +53,62 @@ class ImageStream:
         build.run("docker", *args, stdout=sink)
 
 
+def evidence(entry, tmp, name, data):
+    key = f"proofs/{entry.module}/{name}.json"
+    if not any(r["name"] == key for r in entry.rows):
+        path = tmp / "evidence.json"
+        path.write_bytes(data)
+        entry.add(path, key, "verifica")
+
+
+def registry_proof(entry, tmp, pin, saved):
+    """Fetch exact registry bytes. Never infer a manifest digest from docker-save."""
+    ref, _, digest = pin.partition("@")
+    key = proof.sha_id(digest)
+    if not key:
+        return False
+    for level in range(2):
+        try:
+            data = build.run("docker", "buildx", "imagetools", "inspect", "--raw",
+                             ref + "@sha256:" + key).stdout
+        except subprocess.CalledProcessError:
+            return False
+        if hashlib.sha256(data).hexdigest() != key:
+            data = data.removesuffix(b"\n")
+        if hashlib.sha256(data).hexdigest() != key:
+            return False
+        evidence(entry, tmp, key, data)
+        manifest = proof.json_object(data)
+        if "manifests" not in manifest:
+            break
+        key = proof.platform_manifest(manifest)
+        if not key or level:
+            return False
+    config = proof.sha_id(manifest.get("config", {}).get("digest"))
+    if not config:
+        return False
+    # Legacy save exports uncompressed layer.tar. Recover its diff IDs only
+    # from a config authenticated by the public registry manifest.
+    with tarfile.open(saved, "r|*") as archive:
+        for member in archive:
+            if member.isfile() and member.name in ("blobs/sha256/" + config, config + ".json"):
+                with archive.extractfile(member) as stream:
+                    data = stream.read()
+                if hashlib.sha256(data).hexdigest() == config:
+                    evidence(entry, tmp, config, data)
+                break
+    return True
+
+
 def archive(entry, tmp, role, image, origin, users, phase, **extra):
     from capture.apply import produce
     path = tmp / (role + ".tar")
     with path.open("xb") as out:
         produce(ImageStream(), {}, {"localImages": [image]}, "images-1", out, None, None)
     entry.add(path, "images/" + path.name, phase, imageId=image, origin=origin, users=sorted(users), **extra)
+    proven = registry_proof(entry, tmp, extra["pinned"], path)
     path.unlink()
+    return proven
 
 
 def images(entry, tmp, cfg, lock):
@@ -68,6 +121,7 @@ def images(entry, tmp, cfg, lock):
                      if module == "gateway" else ["Dockerfile"]):
             for ref in build.bases(src / path):
                 refs.setdefault(ref, set()).add(module)
+    pins = {}
     for i, (ref, users) in enumerate(sorted(refs.items())):
         build.docker("pull", "--platform=linux/amd64", ref)
         fmt = "{{json .RepoDigests}}"
@@ -80,9 +134,11 @@ def images(entry, tmp, cfg, lock):
                 "docker.io/").removeprefix("library/") == repo}
             pinned = ref + "@" + digest
         ident = build.docker("image", "inspect", "-f", "{{.Id}}", pinned)
-        archive(entry, tmp, "base-" + str(i), ident, ref, users, "costruzione", pinned=pinned,
-                version=ref.split("@")[0].partition(":")[2] or None)
-    for name, ref in {**lock["images"], "postgres": "postgis/postgis@sha256:" + lock["sha256"]["postgres"]}.items():
+        if archive(entry, tmp, "base-" + str(i), ident, ref, users, "costruzione", pinned=pinned,
+                   version=ref.split("@")[0].partition(":")[2] or None):
+            pins[ref] = pinned
+    evidence(entry, tmp, "bases", encode(pins))
+    for name, ref in proof.public_images(lock).items():
         require(build.docker("image", "inspect", "-f", "{{.Id}}", ref) == cfg[name], "Immagine diversa " + name)
         archive(entry, tmp, name, cfg[name], ref, ["d213"], "esercizio", pinned=ref)
 
@@ -128,22 +184,38 @@ def installation(entry, tmp, cfg, lock):
 
 
 def npm_metadata(lock):
-    result = {}
-    for package in json.loads(lock.read_bytes())["packages"].values():
-        algorithm, _, digest = package.get("integrity", "").partition("-")
-        if digest:
-            key = base64.b64decode(digest, validate=True).hex()
-            result[f"_cacache/content-v2/{algorithm}/{key[:2]}/{key[2:4]}/{key[4:]}"] = dict(
-                version=package.get("version"), license=package.get("license"), origin=package["resolved"])
-    return result
+    return {key: dict(version=p.get("version"), license=p.get("license"), origin=p["resolved"])
+            for key, _, _, p in proof.npm_sums(lock.read_bytes())}
+
+
+@cache
+def central_digest(rel):
+    """Hash a second, anonymous HTTPS response. No Maven settings, redirects or cache sidecars."""
+    if not proof.maven_artifact(rel):
+        return None
+    connection = http.client.HTTPSConnection("repo.maven.apache.org", timeout=20)
+    try:
+        connection.request("GET", "/maven2/" + rel)
+        with connection.getresponse() as response:
+            if response.status == 200 and response.length is not None:
+                result = hashlib.file_digest(response, "sha256").hexdigest()
+                if response.length == 0:
+                    return result
+    except (OSError, http.client.HTTPException):
+        pass  # An unavailable proof leaves this file subject to inspection.
+    finally:
+        connection.close()
 
 
 def dependency(path, kind):
-    if path.suffix == ".whl":
-        with zipfile.ZipFile(path) as wheel:
-            meta, = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
-            msg = email.message_from_bytes(wheel.read(meta))
-            return dict(version=msg.get("Version"), license=msg.get("License-Expression") or msg.get("License"))
+    if kind == "wheels" and path.suffix == ".whl":
+        try:
+            with zipfile.ZipFile(path) as wheel:
+                meta, = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
+                msg = email.message_from_bytes(wheel.read(meta))
+                return dict(version=msg.get("Version"), license=msg.get("License-Expression") or msg.get("License"))
+        except (ValueError, zipfile.BadZipFile):
+            return {}  # Inspection still runs even when package metadata is unavailable.
     if kind == "maven" and path.suffix in (".pom", ".jar"):
         pom = path.with_suffix(".pom")
         licenses = []
@@ -166,17 +238,18 @@ def dependency(path, kind):
     return {}
 
 
-def module(entry, tmp, cfg, work):
+def module(entry, tmp, cfg, work, lock):
     name = entry.module
     src = checkout(cfg, name, entry.commit)
     build.run("git", "-C", src, "checkout-index", "--all", "--prefix=" + str(tmp / "src") + "/")
     entry.tree(tmp / "src", "sources/" + name)
-    refs = {r["origin"]: r for r in json.loads((work / "images.json").read_bytes())}
+    refs = {r["origin"]: r for r in json.loads((work / "images.json").read_bytes()) if "pinned" in r}
     product = build.compile_module(name, tmp, refs, False)
     version = None
     if product.suffix == ".jar":
         version = ET.parse(product.parents[1] / "pom.xml").findtext("./{*}version")
     entry.add(product, "verification/" + name + "/" + product.name, "verifica", version=version)
+    central = {}
     for _, kind, _ in build.steps(name, tmp / "src"):
         directory = tmp / "cache" / kind
         packages = npm_metadata(tmp / "src/tooling/package-lock.json") if kind == "npm" else {}
@@ -185,9 +258,16 @@ def module(entry, tmp, cfg, work):
             meta = packages.get(rel) or dependency(p, kind)
             meta.setdefault("origin", kind + ":" + rel)
             entry.add(p, f"dependencies/{name}/{kind}/{rel}", **meta)
+            if (kind == "maven" and meta.get("repository") == "central"
+                    and proof.maven_artifact(rel) and rel not in lock.get("maven", {})):
+                expected = central_digest(rel)
+                if expected:
+                    central[rel] = expected
+    if central:
+        evidence(entry, tmp, "central", encode(central))
 
 
-def register(work, specs):
+def register(work, specs, repeat=None):
     sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests/integration")]
     cfg = json.loads((CI / "ci.json").read_bytes())
     selection = plan()
@@ -198,6 +278,6 @@ def register(work, specs):
             action = images if entry.module == "images" else installation
             action(entry, tmp, cfg, selection["lock"])
         else:
-            module(entry, tmp, cfg, work)
+            module(entry, tmp, cfg, work, selection["lock"])
 
-    record(work, selection, specs(selection), capture)
+    record(work, selection, specs(selection), capture, repeat)
