@@ -664,10 +664,10 @@
     ["<plan>/receipt.json", "module_release.operation.apply", "dopo", "RESUMED"],
     ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
     ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "dopo", "RESUMED"],
+    ["<plan>/receipt.ed25519", "module_receipt.attest", "prima", "RESUMED"],
+    ["<plan>/receipt.ed25519", "module_receipt.attest", "dopo", "RESUMED"],
     ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
-    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_RECEIPT_SIGNATURE_REQUIRED"],
-    ["<plan>/receipt.ed25519", "module_receipt.attest", "prima", "HELD", "MODULE_RECEIPT_SIGNATURE_REQUIRED"],
-    ["<plan>/receipt.ed25519", "module_receipt.attest", "dopo", "RESUMED"]
+    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "dopo", "RESUMED"]
   ],
   "module_dedicated": [
     ["1/approvals", "store.begin_plan", "prima", "RESUMED"],

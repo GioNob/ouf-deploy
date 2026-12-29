@@ -1,8 +1,10 @@
 """D-239. Interpret A2 evidence under the caller's lock. Never trust a sidecar as proof."""
 from dataclasses import dataclass, field
+import hashlib
 import os
 from pathlib import Path
 import re
+import time
 
 from .contract import Held, digest, require
 
@@ -13,6 +15,67 @@ SUCCESS, RETURN, CLEAN, SUPERSEDED, CHECK = (
 RELEASE, INSTALL = "module-release", "module-install"
 WAITING = "in attesa"
 exists = os.path.lexists
+
+RESTORE = Path("/var/lib/ouf-ripristino.json")
+MACHINE = Path("/etc/machine-id")
+
+
+def read_public(reader, *args):
+    """Wait for transient I/O without replaying publication or consuming another approval."""
+    for delay in (0.1, 0.5, 1):
+        try:
+            return reader(*args)
+        except OSError:
+            time.sleep(delay)
+    return reader(*args)
+
+
+def receipt_private(folder, anchor, restore):
+    return folder/(digest([anchor, restore])+".key")
+
+
+def receipt_transitions(restore, machine, read):
+    """Only the local, root-owned A5 journal can delegate an original public pin."""
+    try:
+        restore.lstat()
+    except FileNotFoundError:
+        return {}
+    state = read_public(read, restore)
+    transitions = state.get("receiptTransitions", {})
+    if "signing" in state["done"]:
+        require(sorted(transitions) == state.get("signingIntent", []), "SIGNATURE_BINDING_CHANGED")
+    if transitions:
+        pin, host, _ = state["binding"]
+        require(HEX.fullmatch(pin) and host == hashlib.sha256(read_public(machine.read_bytes)).hexdigest(),
+                "SIGNATURE_BINDING_CHANGED")
+        if "signing" in state["done"]:
+            require(all(rows and rows[-1]["restore"] == [pin, host] for rows in transitions.values()),
+                    "SIGNATURE_BINDING_CHANGED")
+    return transitions
+
+
+def receipt_binding(binding, transitions, folder, stamp=None):
+    """A plan stays with the first cut that archived it. Never try successive keys."""
+    anchor = binding["publicKey"]["sha256"]
+    current = selected = binding
+    frozen = set()
+    seen = {anchor}
+    for row in transitions.get(anchor, []):
+        pin = row["public"]
+        plans = row["plans"]
+        require(set(row) == {"previous", "public", "restore", "plans"}
+                and row["previous"] == current["publicKey"]["sha256"] and HEX.fullmatch(pin) and pin not in seen
+                and len(row["restore"]) == 2 and all(HEX.fullmatch(v) for v in row["restore"])
+                and plans == sorted(set(plans)) and all(HEX.fullmatch(v) for v in plans)
+                and frozen.isdisjoint(plans), "SIGNATURE_BINDING_CHANGED")
+        frozen.update(plans)
+        seen.add(pin)
+        current = dict(binding, publicKey=dict(path=str(folder/(pin+".der")), sha256=pin))
+        if "privateKey" in binding:
+            current["privateKey"] = str(receipt_private(folder, anchor, row["restore"]))
+        if stamp not in frozen:
+            selected = current
+    return selected
 
 
 @dataclass

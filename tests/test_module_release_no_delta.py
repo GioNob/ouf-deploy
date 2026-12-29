@@ -1659,13 +1659,60 @@ class ReadFaults(ReleaseReferences):
                             expected_success = outcome
                             expected = [replay(i) for i in range(1, len(trace) + 1)]
                         else:
-                            self.assertEqual(trace, expected_trace)
+                            # Keep the frozen oracle and move only the pointer sync past
+                            # the five key reads and the signature directory sync.
+                            order = list(range(len(expected_trace)))
+                            if mode.startswith("executor-") and os.name != "posix":
+                                # plan.review now uses operation.confirm (POSIX-only fsync).
+                                self.assertEqual(expected_trace[3], ("plan", "os.open", "1"))
+                                order.remove(3)
+                            pointer = signature = None
+                            if "signed" in mode:
+                                key_read = (signing, "read_bytes", public.name)
+                                signature = expected_trace.index(("verify", "read_bytes", "module-mcp.ready")) - 2
+                                pointer = signature - 6
+                                self.assertEqual(expected_trace[pointer:signature],
+                                                 [(signing, "os.open", parent.name)] + [key_read] * 5)
+                                self.assertEqual(expected_trace[signature][:2], (signing, "os.open"))
+                                order.remove(pointer)
+                                order.insert(order.index(signature) + 1, pointer)
+                            self.assertEqual(trace, [expected_trace[n] for n in order])
                             self.assertEqual(parity(outcome), parity(expected_success))
-                            for i, (event, (expected_events, expected_outcome)) in enumerate(zip(trace, expected), 1):
+                            for i, n in enumerate(order, 1):
+                                event = trace[i-1]
+                                expected_events, expected_outcome = expected[n]
                                 with self.subTest(mode=mode, interrupted=interrupted, occurrence=i, read=event):
+                                    if "signed" in mode and event[1:] == ("read_bytes", public.name):
+                                        # Wait and retry only this read, even after the native result.
+                                        with patch.object(module_operation.history.time, "sleep") as pause:
+                                            reached, actual = replay(i)
+                                        pause.assert_called_once()
+                                        self.assertGreater(pause.call_args.args[0], 0)
+                                        self.assertEqual(reached, trace[:i] + trace[i-1:])
+                                        self.assertEqual(parity(actual), parity(expected_success))
+                                        continue
                                     reached, actual = replay(i)
                                     self.assertEqual(reached[:i], trace[:i])
-                                    self.assertEqual(reached, expected_events)
+                                    self.assertEqual(reached[i:], expected_events[n+1:])
+                                    if mode.startswith("executor-") and n == 3:
+                                        # POSIX plan.review sync moved from store.save to
+                                        # operation.confirm. Only this diagnostic changes owner.
+                                        self.assertEqual(event, ("plan", "os.open", "1"))
+                                        result, files, effects = expected_outcome
+                                        old = "OSError@store.py:"
+                                        new = "OSError@operation.py:"
+                                        self.assertIn(old, result["reason"])
+                                        review = Path("1/plan.held")
+                                        files[review] = files[review].replace(old.encode(), new.encode())
+                                        expected_outcome = dict(result, reason=result["reason"].replace(old,new)), files, effects
+                                    if n in (signature, pointer):
+                                        files = expected_outcome[1]
+                                        tip = Path("module-mcp.ready")
+                                        if n == signature:
+                                            del files[tip]
+                                        else:
+                                            sig = Path(expected_trace[signature][2]) / "receipt.ed25519"
+                                            files[sig] = expected_success[1][sig]
                                     self.assertEqual(parity(actual), parity(expected_outcome))
                             total += len(trace)
                             print("I/O", mode, "resume" if interrupted else "apply", len(trace), flush=True)

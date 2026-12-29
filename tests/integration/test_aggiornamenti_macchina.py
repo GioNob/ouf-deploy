@@ -53,8 +53,11 @@ class Installed(unittest.TestCase):
         self.enterContext(patch.object(identity, "release_locks", return_value=nullcontext()))
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
         self.enterContext(patch.object(store, "sync_dir"))
-        self.enterContext(patch.object(module_receipt, "signing_key"))
-        self.enterContext(patch.object(module_receipt, "attest"))
+        if getattr(self, "real_signing", False):
+            self.enterContext(patch.object(module_receipt, "trusted", store.trusted))
+        else:
+            self.enterContext(patch.object(module_receipt, "signing_key"))
+            self.enterContext(patch.object(module_receipt, "attest"))
         self.enterContext(patch.object(executor.operation, "Docker", return_value=rt))
         self.installer = runpy.run_path(str(ROOT/"scripts/install-ouf-a2.py"))
         entry = runpy.run_path(str(ROOT/"scripts/ouf-a2-executor"))
@@ -73,7 +76,11 @@ class Installed(unittest.TestCase):
             conf = json.loads(meta[json.loads(meta["manifest.json"])[0]["Config"]])
             self.assertEqual(conf["config"]["Labels"]["org.opencontainers.image.version"], "banco-1121")
         rt.docs[OLD]["Image"] = p["ci"]["imageId"]
-        signer = dict(privateKey=str(root/"key"), publicKey=dict(path=str(root/"pub"), sha256="d"*64))
+        # RFC 8032, Ed25519 test vector 1. The cold catalogue reads the actual SPKI.
+        public = root/"pub"
+        public.write_bytes(identity.SPKI + bytes.fromhex(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+        signer = dict(privateKey=str(root/"key"), publicKey=dict(path=str(public), sha256=lab.sha(public.read_bytes())))
         spec = dict(ci=ci, receiptSigning=signer, rollbackCompatible=True, retainedName="retained", failedName="failed")
         self.cfg = dict(modules={module:p}, moduleReleases={module:spec}, d213Gateway={},
                         branch="sprint/1121", commit="a"*40, repositoryId=1, environment="env", environmentId=2,

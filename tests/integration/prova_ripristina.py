@@ -70,6 +70,9 @@ class Interruzioni(unittest.TestCase):
             key.unlink()
             with self.assertRaises(Held):
                 host.restore_keys(policy,{})
+            with self.assertRaisesRegex(Held,"SIGNATURE_PRIVATE_IMPORTED"):
+                host.restore_keys(policy,keys)
+            private.unlink()
             host.restore_keys(policy,keys)
             self.assertEqual(cli.digest_file(key),signer["publicKey"]["sha256"])
         with patch.object(cold.subprocess,"Popen") as process:
@@ -138,6 +141,7 @@ class Interruzioni(unittest.TestCase):
         cli.save(batch,dict(recovery=dict(services=services),instanceReceipt=dict(postgresCid="pg",system="system"),
                  receipts={name:dict(database=name) for name in d213.MODULES}))
         installed.platform["generation"]["active"]["etcd"] = "9"*64
+        installed.platform["levels"][0]["containers"].append(dict(containerName="etcd"))
         self.use(patch.object(host,"release_generation",side_effect=lambda:
                               identity.current_generation(installed.platform)["generation"]))
         self.use(patch.object(host,"mirror",return_value={}))
@@ -154,24 +158,62 @@ class Interruzioni(unittest.TestCase):
                 wakes.append(True)
             if not args or args[0] != "docker":
                 return ""
+            if args == ("docker","ps","-q"):
+                return ""
             if args[1]=="inspect":
-                if args[-1]=="retained":
-                    return json.dumps([installed.rt.inspect("retained")["Id"],"exited","no",{}])
+                if args[-1] in ("retained","second"):
+                    doc = installed.rt.inspect(args[-1])
+                    return json.dumps([doc["Id"],doc["State"]["Status"],"no",doc["NetworkSettings"]["Networks"]])
                 if args[-1]=="etcd":
                     return json.dumps(["9"*64,"etcd-image",[dict(Type="volume",Name="pg")],True,"no"])
                 doc = installed.rt.inspect("fixture")
                 return json.dumps([doc["Id"],doc["Image"],[dict(Type="bind",Source=str(site/"trust"))],True,"no"])
-            return {"ps":"fixture\netcd\nretained","info":host.ENGINE[1],"volume":"pg",
+            parked = [name for name in ("retained","second") if installed.rt.inspect(name,missing=True)]
+            return {"ps":"\n".join(["fixture","etcd",*parked]),"info":host.ENGINE[1],"volume":"pg",
                     "exec":json.dumps(dict(kvs=[dict(key="route",value="v")],count=1))}[args[1]]
         self.use(patch.object(host,"command",side_effect=command))
 
-    def test_restore_after_udp_update(self):
+    def offline_copy(self, site, info, archive):
+        """Use the production inventory, exclusion rules, tar and post-wake checks."""
         import tarfile
+        from contextlib import nullcontext
+        def seal(folder, cfg, data, write, **kwargs):
+            with archive.open("wb") as stream:
+                write(stream)
+            return cli.digest_file(archive)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(identity,"maintenance_lock",return_value=nullcontext((1,2))))
+            stack.enter_context(patch.object(cold,"seal",side_effect=seal))
+            stack.enter_context(patch.object(host,"generation",return_value=site))
+            stack.enter_context(patch.object(host.campione,"measure",return_value=info["witnesses"]))
+            if os.name == "nt":
+                # GNU tar on Windows needs drive-relative POSIX names.
+                popen = subprocess.Popen
+                def pack(argv,**kwargs):
+                    if "--create" in argv:
+                        argv[argv.index("-C")+1] = "."
+                        argv = [arg.replace(self.root.anchor,"").replace(chr(92),"/") for arg in argv]
+                        kwargs["cwd"] = self.root.anchor
+                    return popen(argv,**kwargs)
+                stack.enter_context(patch.object(cold,"TAR",(shutil.which("tar"),)))
+                stack.enter_context(patch.object(subprocess,"Popen",side_effect=pack))
+            pin = host.stopped_copy({},self.root,info)
+        self.assertEqual(pin,cli.digest_file(archive))
+        host.inventory(info)
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            self.assertFalse(any(name.endswith(("/custodian",".key")) for name in names))
+            self.assertEqual(sum(name.endswith("/receipt.ed25519") for name in names),
+                             len(info["catalogue"]["generation"]["retained"]))
+        return pin
+
+    def test_restore_after_udp_update(self):
         import test_aggiornamenti_macchina as updates
         from tools.module_release import public_output, install_operation, frame_spec
         runner = subprocess.run
         installed = updates.Installed()
         installed.module = "udp"
+        installed.real_signing = True
         self.addCleanup(installed.doCleanups)
         installed.setUp()
         executor = installed.state.parent
@@ -191,7 +233,7 @@ class Interruzioni(unittest.TestCase):
         public = self.root/"external.der"
         openssl = shutil.which("openssl")
         self.assertIsNotNone(openssl)
-        private = self.root/"custodian"
+        private = site/"custodian"
         def crypto(*args):
             runner([openssl,*args],capture_output=True,check=True)
         crypto("genpkey","-algorithm","ED25519","-out",private)
@@ -221,25 +263,33 @@ class Interruzioni(unittest.TestCase):
         for path in [pointer,proposal,installed.state/"12/apply.review",installed.state/"12/apply.result",
                      executor/original/"receipt.json"]:
             path.write_bytes(path.read_bytes().replace(old.encode(),original.encode()))
-        tip = updates.lab.release(policy,"udp")
-        receipt = executor/tip["planSha256"]/"receipt.json"
-        crypto("pkeyutl","-sign","-rawin","-inkey",private,"-in",receipt,"-out",receipt.with_suffix(".ed25519"))
         self.use(patch.object(identity,"EXECUTOR",executor))
+        sql = subprocess.run
         def verify(args,**kw):
-            self.assertEqual(args[1:4],["pkeyutl","-verify","-rawin"])
+            if Path(args[0]) != Path("/usr/bin/openssl"):
+                return sql(args,**kw)
+            self.assertIn(args[1], ("genpkey","pkey","pkeyutl"))
+            if os.name == "nt" and "env" in kw:
+                kw["env"] = dict(os.environ, **kw["env"])
             return runner([openssl,*args[1:]],**kw)
         self.use(patch.object(subprocess,"run",side_effect=verify))
+        tip = updates.lab.release(policy,"udp")
+        receipt = executor/tip["planSha256"]/"receipt.json"
+        signed = receipt.with_suffix(".ed25519").read_bytes()
         current = identity.current_generation(installed.platform)
         self.assertEqual(current["generation"]["active"]["fixture"],updates.NEW)
         networks = {k:dict(IPAMConfig=dict(IPv4Address=v["ipv4"]),Aliases=v["aliases"],NetworkID="")
                     for k,v in module["networks"].items()}
         engine = Mock(cfg=current)
-        engine.install_frame.return_value = (updates.NEW,original,
+        engine.install_frame.side_effect = lambda cid: (installed.rt.inspect("fixture")["Id"],original,
             [dict(Type="bind",Source=str(leaf),Destination="/trust",RW=False)],networks)
-        engine.release_label.return_value = tip["planSha256"]
+        engine.release_label.side_effect = lambda cid: installed.rt.docs[cid]["Config"]["Labels"]["ouf.release.plan"]
         binding = installed.platform["levels"][0]["containers"][0]["gate"]["identity"]
         def gate():
-            identity.install_gate(binding,installed.state,module,"fixture",installed.rt.docs[updates.NEW],engine,{})
+            context = {}
+            identity.install_gate(binding,installed.state,module,"fixture",installed.rt.inspect("fixture"),engine,context)
+            self.assertEqual(context["readySignature"],"verified")
+            return context
         gate()
         machine = dict(generation="test",iamKind="existing-iam",paths=dict(root=str(site),bundle=str(media/"kit")))
         (site/"inbox").mkdir()
@@ -258,15 +308,15 @@ class Interruzioni(unittest.TestCase):
                     account={},transfer=dict(origin="a"*64),backup=dict(generation="test",sample=None),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,"a"*64),catalogue=catalogue,receiptKeys=keys)
         archive = self.root/"fixture.tar"
-        with tarfile.open(archive,"w") as tar:
-            for path in map(Path,paths):
-                tar.add(path,arcname=path.relative_to(path.anchor).as_posix())
+        self.use(patch.object(host,"selected",return_value=paths))
+        pin = self.offline_copy(site,data,archive)
+        self.assertEqual(wakes,[True])
+        wakes.clear()
         stream = SimpleNamespace(size=archive.stat().st_size,open=lambda:archive.open("rb"))
         for path in map(Path,paths):
             path.rename(path.with_name(path.name+"-origin"))
             self.addCleanup(shutil.rmtree,path.with_name(path.name+"-origin"))
         public.unlink()
-        private.unlink()
         if os.name == "nt":
             # bsdtar di Windows estrae i file, senza ownership POSIX.
             popen = subprocess.Popen
@@ -276,7 +326,6 @@ class Interruzioni(unittest.TestCase):
                 return popen(["C:/Windows/System32/tar.exe","-x",*argv[argv.index("-C"):]],**kw)
             self.use(patch.object(cold.subprocess,"Popen",side_effect=windows_tar))
         self.use(patch.object(host,"generation",return_value=site))
-        self.use(patch.object(host,"selected",return_value=paths))
         self.use(patch.object(host,"revision",return_value=data["revision"]))
         self.use(patch.object(host,"transfer",return_value=data["transfer"]))
         self.use(patch.object(host,"notice"))
@@ -289,15 +338,18 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(host.campione,"measure",return_value=data["witnesses"]))
         self.use(patch.object(identity,"RESTORE",host.JOURNAL))
         self.use(patch.object(identity,"MACHINE",self.root/"machine-id"))
+        self.use(patch.multiple(updates.history, RESTORE=host.JOURNAL, MACHINE=identity.MACHINE))
+        self.use(patch.object(host,"private_dir"))
         identity.MACHINE.write_bytes(b"new")
         digest = host.digest_file
         self.use(patch.object(host,"digest_file",side_effect=lambda p:digest(identity.MACHINE)
                               if p==Path("/etc/machine-id") else digest(p)))
         original_stat = Path.lstat
+        offset = 1
         def stat(p):
             value = original_stat(p)
             if p==leaf:
-                return os.stat_result((value.st_mode, fact["ino"]+1,fact["dev"]+1,*value[3:]))
+                return os.stat_result((value.st_mode, fact["ino"]+offset,fact["dev"]+offset,*value[3:]))
             return value
         self.use(patch.object(Path,"lstat",stat))
         self.use(patch.object(host,"UNITS",self.root/"units"))
@@ -313,28 +365,145 @@ class Interruzioni(unittest.TestCase):
                 extract(*args)
                 (host.STAGE/leaf.relative_to(leaf.anchor)).write_bytes(b"forged")
             with patch.object(cold,"extract",side_effect=damage), self.assertRaisesRegex(Held,"INSTALL_MOUNT_DRIFT"):
-                host.restore(data,stream,"d"*64,Mock())
+                host.restore(data,stream,pin,Mock())
             self.assertNotIn("mounts",read_json(host.JOURNAL))
             self.assertFalse(wakes)
             leaf.write_bytes(b"sealed")
-            host.restore(data,stream,"d"*64,Mock())
+            openssl_call = host.receipt_openssl
+            def lost(*args):
+                if args[0] == "pkey":
+                    raise TimeoutError
+                return openssl_call(*args)
+            with patch.object(host,"receipt_openssl",side_effect=lost), self.assertRaises(BlockingIOError) as failure:
+                host.restore(data,stream,pin,Mock())
+            self.assertTrue(cli.waiting(failure.exception))
+            self.assertEqual(read_json(host.JOURNAL)["pending"],"signing")
+            created, = (self.root/"ouf-receipt-keys").glob("*.key")
+            first = cli.digest_file(created)
+            host.restore(data,stream,pin,Mock())
+            self.assertEqual(cli.digest_file(created), first)
         self.assertEqual(cli.digest_file(public),signer["publicKey"]["sha256"])
         self.assertFalse(private.exists())
-        self.assertEqual(wakes,[True])
+        self.assertEqual(wakes,[True,True])
         self.assertTrue(read_json(host.JOURNAL)["finished"])
         self.assertEqual(read_json(host.JOURNAL)["mounts"]["udp"]["physical"],[[fact["dev"]+1,fact["ino"]+1]])
         host.module_mounts(policy,paths)
+        restored = dict(data,catalogue=host.catalogue(site))
         (site/"public/apisix.yaml").write_bytes(b"changed")
         with self.assertRaisesRegex(Held,"CATALOGUE_DRIFT"):
-            host.verify_site(site,data)
+            host.verify_site(site,restored)
+        (site/"public/apisix.yaml").write_bytes(b"fixture")
         self.assertEqual(identity.digest(read_json(executor/original/"plan.json")),original)
+        second, after = self.follow_release(updates, installed, gate, engine, tip, site, data, signer)
+        self.assertEqual(receipt.with_suffix(".ed25519").read_bytes(),signed)
+
+        # A further destination has the second archive alone. Neither old
+        # private key nor the local A5 journal is part of it.
+        archive = self.root/"second.tar"
+        for path in [*map(Path, paths), self.root/"ouf-receipt-keys"]:
+            prior = path.with_name(path.name+"-second")
+            path.rename(prior)
+            self.addCleanup(shutil.rmtree,prior)
+        public.unlink()
+        host.JOURNAL.rename(self.root/"first-journal")
+        identity.MACHINE.write_bytes(b"third")
+        offset = 2
+        stream = SimpleNamespace(size=archive.stat().st_size,open=lambda:archive.open("rb"))
+        with patch.object(Path,"symlink_to"), patch.object(Path,"is_symlink",
+                lambda p:p==alias or is_link(p)), patch.object(os,"readlink",
+                lambda p,*a,**kw:host.BOOT if p==alias else readlink(p,*a,**kw)):
+            host.restore(second,stream,cli.digest_file(archive),Mock())
+        self.assertEqual(identity.digest(second["receiptKeys"]),second["catalogue"]["receiptKeysSha256"])
+        chain = read_json(host.JOURNAL)["receiptTransitions"][signer["publicKey"]["sha256"]]
+        self.assertEqual([row["plans"] for row in chain],[[tip["planSha256"]],[after["planSha256"]]])
+        self.assertEqual(len(list((self.root/"ouf-receipt-keys").glob("*.key"))),1)
+        self.assertEqual(read_json(host.JOURNAL)["mounts"]["udp"]["physical"],[[fact["dev"]+2,fact["ino"]+2]])
+        self.assertEqual(gate()["planSha256"],after["planSha256"])
+        for release in (tip, after):
+            updates.module_receipt.attest(signer,executor/release["planSha256"])
+        updates.module_receipt.signing_key(signer)
         leaf.write_bytes(b"forged")
         with self.assertRaises(identity.Held):
             gate()
         leaf.write_bytes(b"sealed")
         identity.MACHINE.write_bytes(b"different")
-        with self.assertRaisesRegex(identity.Held,"INSTALL_MOUNT_DRIFT"):
+        with self.assertRaisesRegex(identity.Held,"SIGNATURE_BINDING_CHANGED|INSTALL_MOUNT_DRIFT"):
             gate()
+
+    def follow_release(self, updates, installed, gate, engine, tip, site, data, signer):
+        from tools.site_health import site as health
+        policy, rt = installed.cfg, installed.rt
+        executor = installed.state.parent
+        directory = self.root/"receipts"
+        directory.mkdir()
+        self.use(patch.object(updates.executor,"RESTART_RECEIPTS",directory))
+        cfg = dict(installed.platform, recovery={}, receipts=str(directory))
+        boot = updates.controller.Controller(cfg, "pin", engine, clock=lambda: 0)
+        boot.gates = {"fixture":policy["modules"]["udp"]["gate"]}
+        def restart(cid, release, pid):
+            boot.refresh_generation()
+            self.assertEqual(boot.cfg["generation"]["active"]["fixture"],cid)
+            context = gate()
+            self.assertEqual(context["planSha256"],release["planSha256"])
+            live = rt.docs[cid]
+            state = live["State"]
+            step = dict(containerName="fixture", observation=dict(cid=cid,startedAt=state["StartedAt"]),
+                        release=context)
+            state.update(StartedAt="boot-"+str(pid), Pid=pid)
+            live["NetworkSettings"]["SandboxID"] = str(pid)*32
+            generation = state["StartedAt"], pid
+            engine.gate_state.return_value = generation, "armed"
+            self.assertEqual(boot.open_gate(step, boot.members["fixture"], "start", 10, {}), generation)
+            self.assertEqual(read_json(directory/("restart-"+release["planSha256"]+".json"))["pid"],pid)
+            return live
+        live = restart(updates.NEW,tip,71)
+        spec = policy["moduleReleases"]["udp"]
+        spec.update(retainedName="second", failedName="second-failed")
+        rt.blob = updates.native.artifact(spec,executor,image_env=["KEEP=fixture"])
+        rt.p = updates.contract.ordinary_release(policy,"udp")
+        cli.save(executor/"profile.json",policy)
+        third = "4"*64
+        with patch.multiple(updates.native,OLD=updates.NEW,NEW=third):
+            after = updates.lab.release(policy,"udp",predecessor=live["Image"])
+        restart(third,after,72)
+        old = updates.module_receipt.local_binding(signer,tip["planSha256"])
+        new = updates.module_receipt.local_binding(signer,after["planSha256"])
+        self.assertEqual(old,signer)
+        # Without the A5 transition the original profile still names the absent secret.
+        with patch.object(updates.history,"RESTORE",self.root/"unrestored"):
+            with self.assertRaisesRegex(updates.contract.Held,"KEY_MISMATCH"):
+                updates.module_receipt.signing_key(signer)
+        self.assertNotEqual(new["publicKey"],old["publicKey"])
+        for release in (tip,after):
+            updates.module_receipt.attest(signer,executor/release["planSha256"])
+        # A valid signature from the wrong epoch must fail, even on the same host.
+        with self.assertRaisesRegex(updates.contract.Held,"SIGNATURE_INVALID"):
+            updates.module_receipt.attest(new,executor/tip["planSha256"])
+        report, = updates.register.collect()["moduli"]
+        self.assertFalse(report["daGuardare"])
+        self.assertEqual(report["inUso"]["run"],after["run"])
+        with patch.object(health.owners,"MODULES",["udp"]):
+            self.assertEqual(health.releases().level,0)
+        with patch.object(host.recovery,"observations",return_value={}), patch.object(
+                host.recovery,"sample",return_value=dict(status="in esecuzione",process="boot-72")):
+            host.recovery.monitor(boot,"start","boot")
+            host.recovery.monitor(boot,"watch","boot")
+        with patch.object(health,"BOOT",Mock(read_text=lambda:"boot")), patch.object(health,"load",read_json):
+            services = health.guardian(cfg,"pin",time.time())
+            self.assertEqual(services["fixture"]["cid"],third)
+        copy = host.catalogue(site)
+        self.assertEqual(copy["generation"],boot.cfg["generation"])
+        self.assertEqual(copy["generation"]["retained"],dict(retained=updates.OLD,second=updates.NEW))
+        keys, excluded = host.receipt_material(policy)
+        self.assertEqual(identity.digest(keys),copy["receiptKeysSha256"])
+        for binding in (old,new):
+            self.assertIn(binding["publicKey"]["path"],keys)
+            secret = Path(binding["privateKey"])
+            self.assertIn(str(secret), excluded)
+        second = dict(data,catalogue=copy)
+        self.offline_copy(site,second,self.root/"second.tar")
+        self.assertEqual(second["receiptKeys"],keys)
+        return second, after
 
     def test_generation_locked_until_witness(self):
         events = []
@@ -544,7 +713,7 @@ class Interruzioni(unittest.TestCase):
                 (host.m,"validate",None), (host.m,"accounts",None), (host.m,"account_ids",None),
                 (host.m,"runtime",None)]:
             self.use(patch.object(obj,name,return_value=result))
-        phases = ["extract","packages","accounts","mounts","services","verified","schedule","publish"]
+        phases = ["extract","packages","accounts","mounts","services","verified","signing","schedule","publish"]
         failures = set(phases+paths)
         calls = []
         closed = []

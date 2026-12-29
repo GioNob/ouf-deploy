@@ -1,4 +1,5 @@
 """Dedicated A5. Preserve the installed generation, including PostgreSQL OIDs and Engine IDs."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -122,7 +123,7 @@ def release_generation():
     return identity.current_generation(cfg)["generation"]
 
 
-def signing_paths(policy):
+def signing_paths(policy, transitions=None):
     public, private = {}, set()
     for section in ("modules", "moduleReleases"):
         for module in policy.get(section, {}).values():
@@ -137,6 +138,16 @@ def signing_paths(policy):
                         and not value.startswith("//"), "SIGNATURE_PATH")
             require(public.setdefault(name,key["sha256"]) == key["sha256"], "SIGNATURE_BINDING_CHANGED")
             private.add(secret)
+    if transitions:
+        folder = JOURNAL.parent/"ouf-receipt-keys"
+        require(transitions.keys() <= set(public.values()), "SIGNATURE_INVENTORY")
+        for anchor, rows in transitions.items():
+            identity.history.receipt_binding(dict(publicKey=dict(sha256=anchor)), transitions, folder)
+            for row in rows:
+                pin = row["public"]
+                name = str(folder/(pin+".der"))
+                require(public.setdefault(name,pin) == pin, "SIGNATURE_BINDING_CHANGED")
+                private.add(str(identity.history.receipt_private(folder, anchor, row["restore"])))
     require(private.isdisjoint(public), "SIGNATURE_PATH")
     return public, sorted(private)
 
@@ -149,7 +160,8 @@ def public_der(raw, pin):
 
 def receipt_material(policy):
     """Include the DER itself in the encrypted inventory, even outside the tar roots."""
-    public, excluded = signing_paths(policy)
+    transitions = identity.history.receipt_transitions(JOURNAL, identity.MACHINE, identity.read)
+    public, excluded = signing_paths(policy, transitions)
     for name in excluded:
         # A second name for the same key would defeat a pathname exclusion.
         path = Path(name)
@@ -159,14 +171,28 @@ def receipt_material(policy):
     for name, pin in public.items():
         path = Path(name)
         identity.custody(path)
-        keys[name] = public_der(path.read_bytes(), pin).hex()
+        keys[name] = public_der(identity.history.read_public(path.read_bytes), pin).hex()
+    if transitions:
+        keys["transitions"] = transitions
     return keys, excluded
+
+
+def private_key_folder():
+    folder = JOURNAL.parent/"ouf-receipt-keys"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    sync_dir(folder.parent)
+    private_dir(folder)
+    return folder
 
 
 def restore_keys(policy, keys):
     from tools.site_profile.foundation import put
-    public, _ = signing_paths(policy)
-    require(public.keys() == keys.keys(), "SIGNATURE_INVENTORY")
+    transitions = keys.get("transitions", {})
+    public, excluded = signing_paths(policy, transitions)
+    require(public.keys() == keys.keys() - ({"transitions"} if transitions else set()), "SIGNATURE_INVENTORY")
+    require(not any(os.path.lexists(p) for p in excluded), "SIGNATURE_PRIVATE_IMPORTED")
+    if transitions:
+        private_key_folder()
     for name, pin in public.items():
         raw = public_der(bytes.fromhex(keys[name]), pin)
         path = Path(name)
@@ -179,6 +205,70 @@ def restore_keys(policy, keys):
             put(path,raw,mode=0o644)
         identity.custody(path)
         require(path.read_bytes() == raw, "SIGNATURE_BINDING_CHANGED")
+
+
+def receipt_openssl(*args):
+    result = subprocess.run(["/usr/bin/openssl", *args], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                            env={"OPENSSL_CONF": os.devnull})
+    if result.returncode:
+        raise BlockingIOError("SIGNING_KEY_PENDING")
+    return result.stdout
+
+
+def rotate_receipts(journal, policy):
+    """Freeze the verified source before admitting any destination release."""
+    from tools.site_profile.foundation import put
+    public, excluded = signing_paths(policy)
+    if not public:
+        return
+    folder = private_key_folder()
+    require(not any(os.path.lexists(p) for p in excluded), "SIGNATURE_PRIVATE_IMPORTED")
+    state = journal.state
+    restore = state["binding"][:2]
+    transitions = state.setdefault("receiptTransitions", {})
+    plans = {pin:set() for pin in public.values()}
+    for section in ("modules", "moduleReleases"):
+        for module, spec in policy.get(section, {}).items():
+            if "receiptSigning" not in spec:
+                continue
+            anchor = spec["receiptSigning"]["publicKey"]["sha256"]
+            root = Path(policy["modules"][module]["journal"])
+            for tx in root.iterdir():
+                if not identity.HEX.fullmatch(tx.name):
+                    continue
+                try:
+                    (tx/"receipt.ed25519").lstat()
+                except FileNotFoundError:
+                    continue
+                plan = identity.read(tx/"plan.json")
+                require(identity.digest(plan) == tx.name, "MODULE_PLAN_DRIFT")
+                if plan["module"] == module:
+                    plans[anchor].add(tx.name)
+
+    # Private material and any interrupted temporary writes live outside all tar roots.
+    targets = {pin: identity.history.receipt_private(folder, pin, restore) for pin in plans}
+    if "signingIntent" not in state:
+        require(not any(os.path.lexists(p) for p in targets.values()), "SIGNATURE_PRIVATE_IMPORTED")
+        state["signingIntent"] = sorted(targets)
+        save(JOURNAL, state)
+    require(state["signingIntent"] == sorted(targets), "SIGNATURE_BINDING_CHANGED")
+    for anchor, private in targets.items():
+        rows = transitions.setdefault(anchor, [])
+        previous = rows[-1]["public"] if rows else anchor
+        frozen = {stamp for row in rows for stamp in row["plans"]}
+        require(frozen <= plans[anchor], "SIGNATURE_INVENTORY")
+        if not os.path.lexists(private):
+            put(private, receipt_openssl("genpkey", "-algorithm", "ED25519"))
+        identity.custody(private)
+        require(os.name != "posix" or not private.stat().st_mode & 0o077, "SIGNATURE_PRIVATE_MODE")
+        der = receipt_openssl("pkey", "-in", str(private), "-pubout", "-outform", "DER")
+        pin = sha(der)
+        require(pin not in {anchor, *(r["public"] for r in rows)}, "SIGNATURE_KEY_REUSED")
+        path = folder/(pin+".der")
+        put(path, public_der(der, pin), mode=0o644)
+        identity.custody(path)
+        rows.append(dict(previous=previous, public=pin, restore=restore, plans=sorted(plans[anchor]-frozen)))
 
 
 def module_mounts(policy, paths, *, destination=None):
@@ -689,6 +779,8 @@ def restore(data, tar, pin, schedule, *, arm=None):
         policy = identity.read(identity.EXECUTOR/"profile.json")
         require(identity.digest(policy) == data["catalogue"]["policySha256"], "MODULE_PROFILE_DRIFT")
         restore_keys(policy,data["receiptKeys"])
+        journal.state["receiptTransitions"] = deepcopy(data["receiptKeys"].get("transitions", {}))
+        save(JOURNAL, journal.state)
         require(release_generation() == data["catalogue"]["generation"], "GENERATION_CHANGED")
         journal.state["mounts"] = module_mounts(policy,paths,destination=journal.state["binding"])
     journal.step("mounts",rebind)
@@ -700,6 +792,17 @@ def restore(data, tar, pin, schedule, *, arm=None):
     journal.step("services", lambda: activate(machine, data["enabled"]))
     wake(data["enabled"])
     journal.step("verified", lambda: verify_site(root, data))
+    def signing():
+        policy = identity.read(identity.EXECUTOR/"profile.json")
+        require(identity.digest(policy) == data["catalogue"]["policySha256"], "MODULE_PROFILE_DRIFT")
+        try:
+            rotate_receipts(journal, policy)
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
+            raise
+        except OSError as error:
+            raise BlockingIOError("SIGNING_KEY_PENDING") from error
+    journal.step("signing", signing)
+    require(release_generation() == data["catalogue"]["generation"], "GENERATION_CHANGED")
     journal.step("schedule", lambda: schedule(data["backup"]))
     def publish():
         command("systemctl","enable",*data["enabled"])

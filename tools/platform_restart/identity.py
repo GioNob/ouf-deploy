@@ -20,8 +20,8 @@ from .profile import HEX, Held, canonical, custody, require, sha, unique, valida
 RUN = re.compile(r"[1-9][0-9]{0,19}")
 EXECUTOR = Path("/opt/ouf-a2")
 RECEIPTS = Path("/var/lib/ouf-platform/receipts")
-RESTORE = Path("/var/lib/ouf-ripristino.json")
-MACHINE = Path("/etc/machine-id")
+RESTORE = history.RESTORE
+MACHINE = history.MACHINE
 SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -151,16 +151,21 @@ def verify_signature(binding, receipt, returning, context):
         require(returning or not binding, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
         return
     require(binding, "MODULE_RECEIPT_SIGNER_REQUIRED")
+    try:
+        transitions = history.receipt_transitions(RESTORE, MACHINE, read)
+        binding = history.receipt_binding(binding, transitions, RESTORE.parent/"ouf-receipt-keys", receipt.parent.name)
+    except history.Held as error:
+        raise Held(str(error)) from None
     public = Path(binding["publicKey"]["path"])
     custody(public)
-    require(sha(public.read_bytes()) == binding["publicKey"]["sha256"], "SIGNATURE_BINDING_CHANGED")
+    der = history.read_public(public.read_bytes)
+    require(sha(der) == binding["publicKey"]["sha256"], "SIGNATURE_BINDING_CHANGED")
     # Power uses the executor's system verifier. A dynamic profile additionally
     # pins its own verifier by digest. Neither reader opens the signing key.
     openssl = Path(binding["openssl"]["path"]) if "openssl" in binding else Path("/usr/bin/openssl")
     custody(openssl)
     if "openssl" in binding:
         require(sha(openssl.read_bytes()) == binding["openssl"]["sha256"], "SIGNATURE_BINDING_CHANGED")
-    der = public.read_bytes()
     require(len(der) == len(SPKI) + 32 and der.startswith(SPKI), "MODULE_RECEIPT_PUBLIC_KEY")
     custody(signature)
     custody(receipt)

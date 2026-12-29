@@ -209,7 +209,8 @@ def module_scenario(trace, mode):
                 signature = hashlib.sha512(body).digest()
                 if "-sign" in argv:
                     signatures.append(signature)
-                    f.assertEqual(signatures.count(signature), 1)
+                    # A cut before the link loses the output, never a published signature.
+                    f.assertFalse((Path(argv[argv.index("-in") + 1]).with_suffix(".ed25519")).exists())
                     return Mock(returncode=0, stdout=signature)
                 verified = Path(argv[argv.index("-sigfile") + 1]).read_bytes() == signature
                 return Mock(returncode=int(not verified))
@@ -270,6 +271,11 @@ def module_scenario(trace, mode):
                     # A fresh plan is read-only after the durable terminal receipt.
                     def observe_completion():
                         row = store.read(completed[0])
+                        signature = completed[0].with_suffix(".ed25519")
+                        signed = signature.exists()
+                        if mode == "none" and (f.root / "module-mcp.ready").exists():
+                            f.assertTrue(signed)
+                        calls = len(signatures) if mode == "none" else 0
                         try:
                             call("plan", mandate.intent(dict(req, run="2", phase="plan")), "2", 0)
                         except mandate.Held as exc:
@@ -277,6 +283,9 @@ def module_scenario(trace, mode):
                             if str(exc).split()[0] != "ALREADY_INSTALLED":
                                 raise
                         if row["status"] == "READY":
+                            if mode == "none":
+                                f.assertEqual(len(signatures), calls + int(not signed))
+                                f.assertEqual(signature.read_bytes(), hashlib.sha512(completed[0].read_bytes()).digest())
                             phase = "migrate" if "migrationSha256" in row else "apply"
                             tip = store.read(f.root / ("module-" + f.p["module"] + ".ready"))
                             f.assertEqual(tip, dict(run="1", phase=phase, planSha256=completed[0].parent.name))
