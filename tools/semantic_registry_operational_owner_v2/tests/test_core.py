@@ -1,22 +1,27 @@
 import copy
+import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 from tools.semantic_registry_operational_owner_v2 import core as c
+from tools.semantic_registry_operational_owner_v2.service import Reporter
 
 
-POLICY=c.RenewalPolicy(60,90,15,60,3,30,(5,15,60,300))
+POLICY=c.RenewalPolicy(60,90,15,60,7,30,(1,2,4,8,16,32,60))
 
 
 class Memory:
-    def __init__(self,row):self.value=copy.deepcopy(row);self.saved=[]
-    def read(self):return copy.deepcopy(self.value)
+    def __init__(self,row):self.value=copy.deepcopy(row);self.saved=[];self.damage=None
+    def read(self):
+        if self.damage:raise c.LedgerUnusable(self.damage)
+        return copy.deepcopy(self.value)
     def assert_invocation(self):pass  # Explicit store collaborator; real flocks tested separately.
     def cas(self,before,after):
         if before!=self.value:raise c.Denied('CAS_CONFLICT')
         self.value=copy.deepcopy(after);self.saved.append(copy.deepcopy(after))
+    def rebuild(self,value):self.value=copy.deepcopy(value);self.damage=None
 
 
 class Clock:
@@ -26,94 +31,121 @@ class Clock:
 
 
 class Adapter:
-    def __init__(self,clock):self.clock=clock;self.grants=0;self.publications=0;self.token_hash=None;self.error=None;self.guard_error=None
+    def __init__(self,clock):self.clock=clock;self.grants=0;self.publications=0;self.token_hash=None;self.error=None;self.guard_error=None;self.life=300
     def guard(self):
         if self.guard_error:raise self.guard_error
     def grant_and_admit(self,deadline):
         self.grants+=1
         if self.error:raise self.error
-        return 'fixture-token-'+str(self.grants),self.clock.wall+300
+        return 'fixture-token-'+str(self.grants),self.clock.wall+self.life
     def publish(self,token,attempt_id,token_hash):self.publications+=1;self.token_hash=token_hash
-    def verify_publication(self,token_hash):
-        if token_hash!=self.token_hash:raise c.Denied('PUBLICATION_REPLACED')
-    def readmit_existing(self,token_hash):self.verify_publication(token_hash);return self.clock.wall+100
+    def published(self):return self.token_hash
 
 
 class Core(unittest.TestCase):
     def setUp(self):
         self.clock=Clock();self.store=Memory(c.initial('a'*64,'b'*64,321,POLICY,'boot-a',(10000,1000)))
         self.adapter=Adapter(self.clock);self.worker=self.build()
-    def build(self):return c.Worker(self.store,self.adapter,POLICY,'a'*64,'b'*64,321,self.clock)
+    def build(self):return c.Worker(self.store,self.adapter,POLICY,'a'*64,'b'*64,321,self.clock,jitter=lambda:1)
     def active(self):self.worker.start();return self.worker.step()
-    def test_reserve_and_dispatch_durable_before_one_grant_publication(self):
-        r=self.active();self.assertEqual(r['cumulativeAttempts'],322);self.assertEqual(r['attempts'],1)
-        self.assertEqual([r['state']for r in self.store.saved],['RESERVED','DISPATCHING','PUBLISHING','ACTIVE'])
+    def restart(self):self.worker=self.build();self.worker.start();return self.worker.step()
+
+    def test_complete_table_state_by_event(self):
+        V,O,T,C,R=c.STATES
+        expected={ # STARTED CLOCK DUE LEASE_CURRENT RESERVED UNAVAILABLE REJECTED
+            V:(V,V,V,O,R,T,C), O:(V,V,V,O,R,T,C), T:(T,T,V,O,R,T,C), C:(V,V,V,O,R,T,C), R:(R,R,V,O,R,T,C)}
+        self.assertEqual({s:tuple(c.TRANSITIONS[s][e] for e in c.EVENTS) for s in c.STATES},expected)
+        self.assertEqual(set(c.TRANSITIONS),set(c.STATES))
+        for state in c.STATES:
+            self.assertEqual(set(c.TRANSITIONS[state]),set(c.EVENTS))
+            self.assertEqual(c.TRANSITIONS[state]['DUE'],V)  # no terminal state
+    def test_reserve_durable_before_one_grant_and_before_publication(self):
+        r=self.active();self.assertEqual((r['cumulativeAttempts'],r['attempts']),(322,1))
+        self.assertEqual([(x['state'],x['candidateHash'] is None) for x in self.store.saved],
+                         [('VERIFY',True),('RECONCILE',True),('RECONCILE',False),('OPERATIONAL',True)])
         self.assertEqual((self.adapter.grants,self.adapter.publications),(1,1));self.assertEqual(r['nextWall'],10210)
     def test_continuous_renewal_is_new_attempt_preserving_prior_and_counts(self):
         first=self.active();self.clock.advance(210);r=self.worker.step()
-        self.assertEqual(r['cumulativeAttempts'],323);self.assertEqual(r['priorControlledAttempts'],321)
-        self.assertEqual(r['publications'],2);self.assertNotEqual(first['attemptId'],r['attemptId'])
-    def test_unknown_grant_outcome_parks_and_restart_never_redispatches(self):
-        self.adapter.error=TimeoutError();self.worker.start()
-        with self.assertRaises(TimeoutError):self.worker.step()
-        self.assertEqual(self.store.value['state'],'BLOCKED');self.assertEqual(self.store.value['cumulativeAttempts'],322)
-        self.build().start();self.assertEqual(self.adapter.grants,1)
-    def test_unknown_publishing_crash_blocks_without_adopting_token(self):
-        r=self.active();r.update(state='PUBLISHING',reason='CRASH');self.store.value=r
-        result=self.build().start();self.assertEqual(result['state'],'BLOCKED');self.assertEqual(self.adapter.grants,1)
-    def test_undispatched_reservation_is_abandoned_not_refunded_after_reboot(self):
-        self.worker.start();self.adapter.guard_error=None
-        row=self.store.read();attempt=322
-        self.worker.save(row,state='RESERVED',attempts=1,cumulativeAttempts=attempt,
-                         attemptId=c.digest({'installationHash':'a'*64,'cumulativeAttempt':attempt}))
-        self.clock.boot='boot-b';self.clock.wall+=60;self.clock.mono=10
-        worker=self.build();r=worker.start();self.assertEqual(r['attempts'],1);self.assertEqual(r['nextMono'],10)
-        r=worker.step();self.assertEqual(r['cumulativeAttempts'],323);self.assertEqual(self.adapter.grants,1)
-    def test_safe_no_submission_uses_bounded_backoff_and_distinct_next_attempt(self):
-        self.worker.start();self.adapter.error=c.NotSubmitted();r=self.worker.step()
-        self.assertEqual(r['state'],'RETRY_WAIT');self.assertEqual(r['cumulativeAttempts'],322)
-        self.assertEqual(r['nextWall'],10005);self.worker.step();self.assertEqual(self.adapter.grants,1)
-        self.clock.advance(5);self.adapter.error=None;r=self.worker.step()
-        self.assertEqual(r['cumulativeAttempts'],323);self.assertEqual(r['consecutiveFailures'],0)
-    def test_hourly_rate_limit_does_not_reset_total_or_issue_grant(self):
-        row=self.store.read();row['hourlyAttemptsWall']=[10000]*60;self.store.value=row
-        self.worker.start();r=self.worker.step();self.assertEqual(r['state'],'RETRY_WAIT')
-        self.assertEqual(r['cumulativeAttempts'],321);self.assertEqual(self.adapter.grants,0)
-    def test_proven_no_submission_outage_uses_capped_backoff_then_new_attempt_without_reset(self):
-        self.worker.start();self.adapter.error=c.NotSubmitted()
-        for delay in (5,15):
-            r=self.worker.step();self.assertEqual(r['state'],'RETRY_WAIT');self.clock.advance(delay)
-        r=self.worker.step();self.assertEqual(r['state'],'RETRY_WAIT')
-        self.assertEqual((r['cumulativeAttempts'],r['consecutiveFailures']),(324,3))
-        self.clock.advance(299);self.worker.step()
-        self.assertEqual(self.adapter.grants,3)
-        self.clock.advance(1);self.adapter.error=None;r=self.worker.step()
-        self.assertEqual((r['cumulativeAttempts'],r['consecutiveFailures']),(325,0))
-        self.assertEqual(r['state'],'ACTIVE');self.assertEqual(self.adapter.grants,4)
-    def test_restart_active_requires_online_readmission_and_same_token(self):
-        r=self.active();worker=self.build();result=worker.start()
-        self.assertEqual(result['state'],'ACTIVE');self.assertEqual(result['tokenExpiresWall'],10100)
-        self.assertEqual(result['cumulativeAttempts'],322);self.assertEqual(self.adapter.grants,1)
-    def test_restart_does_not_readmit_near_expired_lease_or_refresh_same_attempt(self):
-        self.active();self.clock.advance(220);worker=self.build();self.assertEqual(worker.start()['state'],'READY')
-        self.assertEqual(worker.step()['cumulativeAttempts'],323)
-    def test_foreign_token_replacement_cannot_be_adopted(self):
-        self.active();self.adapter.token_hash='c'*64
-        with self.assertRaisesRegex(c.Denied,'PUBLICATION_REPLACED'):self.build().start()
+        self.assertEqual((r['cumulativeAttempts'],r['priorControlledAttempts'],r['publications']),(323,321,2))
+        self.assertNotEqual(first['attemptId'],r['attemptId'])
+    def test_refused_token_is_never_published_and_is_asked_again_every_five_minutes(self):
+        self.adapter.error=c.Rejected('IAM_REFUSED_HTTP_403');r=self.active()
+        self.assertEqual((r['state'],r['reason'],r['nextWall']),('CONFIGURATION_INVALID','IAM_REFUSED_HTTP_403',10300))
+        self.clock.advance(299);self.worker.step();self.assertEqual(self.adapter.grants,1)
+        self.clock.advance(1);self.adapter.error=None;self.assertEqual(self.worker.step()['state'],'OPERATIONAL')
+    def test_refusal_is_checked_sooner_while_the_previous_token_still_serves(self):
+        first=self.active();self.clock.advance(210);self.adapter.error=c.Rejected('IAM_REFUSED_HTTP_401');r=self.worker.step()
+        self.assertEqual((r['tokenHash'],self.adapter.token_hash),(first['tokenHash'],first['tokenHash']))
+        self.assertEqual(r['nextWall'],10270)
+    def test_restart_after_refusal_asks_at_once(self):
+        self.adapter.error=c.Rejected('IAM_REFUSED_HTTP_401');self.active();self.clock.advance(1);self.adapter.error=None
+        self.assertEqual(self.restart()['state'],'OPERATIONAL')
+    def test_growing_waits_with_jitter_up_to_sixty_seconds(self):
+        self.adapter.error=c.Unavailable('IAM_UNREACHABLE');self.worker.start();waits=[]
+        for _ in range(9):
+            r=self.worker.step();self.assertEqual(r['state'],'TEMPORARY_WAIT')
+            waits.append(r['nextWall']-self.clock.wall);self.clock.advance(waits[-1])
+        self.assertEqual(waits,[1,2,4,8,16,32,60,60,60]);self.worker.jitter=lambda:0
+        self.assertEqual(self.worker.step()['nextWall']-self.clock.wall,45)
+        self.adapter.error=None;self.clock.advance(60);self.assertEqual(self.worker.step()['consecutiveFailures'],0)
+    def test_retry_after_is_respected_also_across_restart_and_bounded(self):
+        self.adapter.error=c.Unavailable('IAM_UNAVAILABLE_HTTP_429',120);self.assertEqual(self.active()['nextWall'],10120)
+        self.clock.advance(119);self.restart();self.assertEqual(self.adapter.grants,1)
+        self.clock.advance(1);self.adapter.error=c.Unavailable('IAM_UNAVAILABLE_HTTP_503',999999999)
+        self.assertEqual(self.worker.step()['nextWall']-self.clock.wall,3600)
+    def test_hourly_limit_does_not_reset_total_and_ends_by_itself(self):
+        self.store.value['hourlyAttemptsWall']=[10000]*60;self.worker.start();r=self.worker.step()
+        self.assertEqual((r['state'],r['reason'],r['cumulativeAttempts'],self.adapter.grants),('TEMPORARY_WAIT','HOURLY_ATTEMPT_RATE_LIMIT',321,0))
+        self.clock.advance(3600);self.assertEqual(self.worker.step()['state'],'OPERATIONAL')
+    def test_interrupted_publication_is_completed_from_disk_without_a_new_request(self):
+        self.active();row=self.store.saved[-2];self.assertEqual(row['state'],'RECONCILE');self.store.value=row
+        r=self.restart();self.assertEqual((r['state'],r['reason']),('OPERATIONAL','INTERRUPTED_PUBLICATION_COMPLETED'))
+        self.assertEqual((self.adapter.grants,r['tokenHash']),(1,self.adapter.token_hash))
+    def test_interrupted_before_publication_requests_a_new_token(self):
+        self.active();self.store.value=self.store.saved[-2];self.adapter.token_hash=None
+        self.assertEqual(self.restart()['state'],'OPERATIONAL');self.assertEqual(self.adapter.grants,2)
+    def test_restart_keeps_the_same_valid_token_and_needs_no_iam(self):
+        first=self.active();self.clock.advance(5);self.adapter.error=c.Unavailable('IAM_UNREACHABLE');r=self.restart()
+        self.assertEqual((r['state'],r['tokenHash'],r['nextWall']),('OPERATIONAL',first['tokenHash'],first['nextWall']))
         self.assertEqual(self.adapter.grants,1)
-    def test_clock_regression_or_divergence_never_dispatches(self):
-        self.worker.start();self.clock.wall-=1
+    def test_small_backward_step_keeps_hourly_attempts_ordered(self):
+        self.store.value['hourlyAttemptsWall']=[10003];self.assertEqual(self.active()['state'],'OPERATIONAL')
+    def test_legacy_rows_of_every_state_restart_by_themselves(self):
+        for state in c.LEGACY_STATES:
+            with self.subTest(state=state):
+                self.setUp();row={k:v for k,v in self.store.value.items() if k not in('candidateHash','candidateExpiresWall')}
+                row.update(schema=c.LEGACY_SCHEMA,state=state,attempts=4,cumulativeAttempts=325,hourlyAttemptsWall=[9000])
+                row['attemptId']=c.attempt_id(row)
+                if state in('BLOCKED','REVOKED'):row.update(nextWall=None,nextMono=None)
+                if state=='ACTIVE':row.update(tokenHash='d'*64,tokenExpiresWall=10200,tokenExpiresMono=1200,nextWall=10100,nextMono=1100)
+                self.store.value=row;r=self.restart()
+                self.assertEqual((r['schema'],r['state'],r['cumulativeAttempts']),(c.LEDGER_SCHEMA,'OPERATIONAL',326))
+    def test_damaged_ledger_is_set_aside_and_rebuilt_from_the_signed_installation(self):
+        for damage in('missing','field','foreign'):
+            with self.subTest(damage=damage):
+                self.setUp()
+                if damage=='missing':self.store.damage='OPERATIONAL_LEDGER_MISSING'
+                elif damage=='field':self.store.value['attempts']=False
+                else:self.store.value['installationHash']='c'*64
+                r=self.restart();self.assertEqual((r['state'],r['installationHash']),('OPERATIONAL','a'*64))
+    def test_unproven_custody_neither_writes_nor_requests(self):
+        self.active();before=self.store.read();self.adapter.guard_error=c.Denied('OPERATIONAL_OWNER_FENCE_CHANGED')
         with self.assertRaises(c.Denied):self.worker.step()
-        self.clock.wall=10020
-        with self.assertRaisesRegex(c.Denied,'CLOCK_DIVERGENCE'):self.worker.step()
-        self.assertEqual(self.adapter.grants,0)
-    def test_history_reset_and_bool_attempts_denied_before_guard(self):
-        self.store.value['attempts']=False
-        with self.assertRaises(c.Denied):self.worker.start()
-        self.assertEqual(self.adapter.grants,0)
-    def test_stop_or_admission_failures_do_not_unlink_current_token(self):
-        r=self.active();self.clock.advance(210);self.adapter.error=PermissionError('fixture')
-        with self.assertRaises(PermissionError):self.worker.step()
-        self.assertEqual(self.adapter.token_hash,r['tokenHash']);self.assertEqual(self.adapter.publications,1)
+        with self.assertRaises(c.Denied):self.build().start()
+        self.assertEqual((self.store.read(),self.adapter.grants),(before,1))
+    def test_too_short_token_is_refused_before_publication(self):
+        self.adapter.life=70;r=self.active()
+        self.assertEqual((r['reason'],self.adapter.publications),('ISSUED_TOKEN_LIFETIME_TOO_SHORT',0))
+    def test_public_status_separates_process_from_token_and_hides_fingerprints(self):
+        r=self.active();value=c.public_status(r,10000)
+        self.assertEqual((value['processLive'],value['tokenUsable'],value['tokenRemainingSeconds'],value['nextAttemptInSeconds']),(True,True,300,210))
+        self.assertEqual((value['state'],value['reason']),('OPERATIONAL','TOKEN_ATOMICALLY_PUBLISHED'))
+        for secret in('a'*64,'b'*64,r['tokenHash'],r['attemptId']):self.assertNotIn(secret,json.dumps(value))
+        self.assertEqual(c.public_status(r,10301)['tokenUsable'],False)
+    def test_reporter_writes_changes_and_a_line_every_five_minutes(self):
+        lines=[];now=[0];report=Reporter(lambda text,flush:lines.append(json.loads(text)),lambda:now[0]);r=self.active()
+        for at,wall,count in((0,10000,1),(5,10005,1),(299,10299,1),(300,10299,2),(301,10300,3)):
+            now[0]=at;report(r,wall);self.assertEqual(len(lines),count,at)
+        self.assertFalse(lines[-1]['tokenUsable'])
 
 if __name__=='__main__':unittest.main()
