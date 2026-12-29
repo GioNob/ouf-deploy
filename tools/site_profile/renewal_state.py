@@ -239,6 +239,8 @@ def summaries(profile, name):
 MIRROR_REASONS = {
     "OK": "verifica riuscita",
     "NETWORK": "rete non disponibile o risposta Git inattesa",
+    "MEMORY": "memoria disponibile insufficiente per la costruzione",
+    "CONTENT": "sorgenti incompatibili con il perimetro approvato",
     "BUILD": "archivio incompleto, sorgenti o verifica locale non valide",
     "SPACE": "spazio su disco insufficiente",
     "SEMANTIC": "attesa pubblicazione Semantic, ACK e indici v2/v3",
@@ -284,10 +286,7 @@ def mirror_status(root, delivery):
     if rejected and re.fullmatch("[0-9a-f]{40}", rejected["commit"]):
         reason += ", versione rifiutata " + rejected["commit"] + " per " + MIRROR_REASONS[rejected["cause"]]
         ok = False
-    if row.get("unpublished"):
-        reason += ", copia precedente ricaricata ma Semantic ne ha rifiutato la ripubblicazione"
-        ok = False
-    confirmed = row["candidate"] or row.get("unpublished")
+    confirmed = row["candidate"]
     label = "ultima copia confermata" if confirmed else "copia"
     when = "confermata il" if confirmed else "attiva dal"
     return ok, (f"{label} {commit} ({pin}), {when} {date(active['installed'])}, "

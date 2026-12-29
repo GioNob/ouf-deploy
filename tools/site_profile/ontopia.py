@@ -1,6 +1,5 @@
 """D-213. Prepare the public Semantic inputs, then reconcile the service-owned publication."""
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -9,10 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
 import zipfile
 
 from tools.module_release import contract
+from tools.platform_restart.mirror import base, file_hash, inventory
 from tools.row_model_profiles import H as hash_json, fields, load, require
 from . import catalogues, d213
 from .csv_config import flatten
@@ -23,10 +22,30 @@ CV = "https://w3id.org/italia/controlled-vocabulary/"
 CITIES = CV + "territorial-classifications/cities"
 
 
-def base(tenant, pin):
-    identity = uuid.uuid5(uuid.NAMESPACE_URL, f"urn:ouf:d213:{tenant}:{pin}")
-    catalog = dict(publicationSetId=str(identity), version="1", turtle="", valueMaps=[])
-    return catalog, dict(epoch=1, catalogHash=hash_json(catalog), mirrorManifestSha256=pin)
+class Incompatible(ValueError):
+    """Positive evidence of a source incompatible with the installed policy."""
+
+
+class LowMemory(MemoryError):
+    pass
+
+
+JVM = ("-Xmx512m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2")
+MEMORY_MAX = 1024
+
+
+def available_mib():
+    if sys.platform != "linux":
+        return None
+    raw = Path("/proc/meminfo").read_text("ascii")
+    match = re.search(r"^MemAvailable:\s+(\d+) kB$", raw, re.M)
+    return int(match[1]) // 1024 if match else 0
+
+
+def check_memory():
+    available = available_mib()
+    if available is not None and available < MEMORY_MAX + 512:
+        raise LowMemory
 
 
 def weekly(source):
@@ -67,35 +86,6 @@ def initial(site, policy):
             and re.fullmatch(r"[^@\x00-\x1f\x7f-\x9f]{1,256}", probe["intent"]), "Ricerca locale")
     _, release = base(site["tenant"], policy["manifestSha256"])
     return dict(site, access=dict(site["access"], catalogHash=release["catalogHash"]))
-
-
-def file_hash(path):
-    require(not path.is_symlink() and path.is_file() and path.stat().st_size, "File OntoPiA mancante o non regolare")
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def inventory(directory):
-    require(directory.resolve() == directory and directory.is_dir(), "Percorso snapshot non regolare")
-    pin = file_hash(directory / "manifest.json")
-    m = load(directory / "manifest.json")
-    require(m["formatVersion"] == 2 and re.fullmatch("[0-9a-f]{40}", m["commit"]) and m["files"]
-            and m["topConceptLinksPreserved"] is True, "Commit o formato OntoPiA discordante")
-    require({p.name for p in directory.iterdir()} <= {"manifest.json", "resources.json", "closure.json",
-                                                       "LICENSE", "label-sources"}, "Materiali estranei al mirror")
-    for name, expected in (("resources.json", m["artifactSha256"]), ("closure.json", m["closureSha256"])):
-        require(file_hash(directory / name) == expected, "Impronta OntoPiA discordante " + name)
-    labels = directory / "label-sources"
-    require(not labels.is_symlink() and (not labels.exists() or labels.is_dir()), "Sorgenti storiche non regolari")
-    sources = {}
-    for path in labels.rglob("*"):
-        require(not path.is_symlink(), "Link nelle sorgenti storiche")
-        if not path.is_dir():
-            key = path.relative_to(labels).as_posix()
-            sources[key] = file_hash(path)
-            require(sources[key] == m["files"].get(key), "Sorgente storica discordante")
-    return dict(commit=m["commit"], manifestSha256=pin, licenseSha256=file_hash(directory/"LICENSE"),
-                labelsSha256=contract.digest(sources))
 
 
 def snapshot(root, policy):
@@ -183,6 +173,7 @@ def calculate(content, raw, probe, *, required=None):
         cp = "BOOT-INF/classes:BOOT-INF/lib/*"
 
         def run(*cmd):
+            check_memory()
             executable = shutil.which(cmd[0])
             require(executable, "Calcolatore D-144, serve JDK 21 nel PATH")
             try:
@@ -195,12 +186,12 @@ def calculate(content, raw, probe, *, required=None):
             require(result.returncode == 0, "Calcolatore D-144, ricerca locale o configurazione Semantic non validi")
             return result.stdout
 
-        run("javac", "-proc:none", "-parameters", "-cp", cp, "-d", "out", str(source))
+        run("javac", "-J-Xmx256m", "-proc:none", "-parameters", "-cp", cp, "-d", "out", str(source))
         extra = []
         if required:
             (work / "required.json").write_text(json.dumps(required), encoding="ascii")
             extra.append("-Dd213.required=true")
-        output = run("java", "-Xmx4g", *extra, "-Dd213.search="+probe["intent"], "-Dd213.kind="+probe["kind"],
+        output = run("java", *JVM, *extra, "-Dd213.search="+probe["intent"], "-Dd213.kind="+probe["kind"],
                      "-Dd213.iri="+probe["iri"], "-cp", "out:"+cp,
                      "it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest")
         matches = re.findall(rb"^D144=([0-9a-f]{64})$", output, re.M)

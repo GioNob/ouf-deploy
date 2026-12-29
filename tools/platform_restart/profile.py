@@ -336,7 +336,12 @@ def load_profile(raw, expected):
         validate_generation(cfg)
     if "recovery" in cfg:
         limits = cfg["recovery"]
-        fields(limits, "reserveMiB memoryBytes")
+        fields(limits, "reserveMiB memoryBytes" + (" ontopia" if "ontopia" in limits else ""))
+        if "ontopia" in limits:
+            binding = limits["ontopia"]
+            fields(binding, "root batchSha256")
+            safe_path(binding["root"])
+            require(HEX.fullmatch(binding["batchSha256"]), "INVALID_MIRROR_BINDING")
         integer(limits["reserveMiB"], 1 << 30)
         require("generation" in cfg and isinstance(limits["memoryBytes"], dict)
                 and limits["memoryBytes"].keys() == cfg["generation"]["active"].keys()

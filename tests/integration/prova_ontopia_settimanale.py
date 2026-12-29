@@ -1,4 +1,4 @@
-"""Prova isolata A -> B -> A, senza porte pubblicate. Richiede immagini locali."""
+"""Prova isolata A -> B -> A -> B, senza porte pubblicate. Richiede immagini locali."""
 import argparse
 import contextlib
 import json
@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import uuid
+import unittest
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -76,13 +78,6 @@ public class WeeklyProbe {
         var release = catalog.poll();
         outbox.deliver(recipient, release.revision());
         var report = status.read();
-        if ("REJECTED".equals(report.get("status"))) {
-          if ("ONTOPIA_SUPERSEDED".equals(report.get("reason"))) {
-            System.out.println("PROBE=ONTOPIA_SUPERSEDED");
-            return;
-          }
-          throw new IllegalStateException("publication");
-        }
         if ("PUBLISHED".equals(report.get("status")) && outbox.pending()==0
             && args[0].equals(report.get("manifestSha256")) && args[3].equals(report.get("commit"))
             && release.revision().equals(catalog.snapshot().revision())) {
@@ -149,7 +144,7 @@ set -eu
 git init -q -b prova source
 git -C source fast-import --quiet
 git -C source restore --source=HEAD --worktree -- .
-java -Xmx2g -Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder \
+java -Xmx512m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder \
  -cp /semantic.jar org.springframework.boot.loader.launch.PropertiesLauncher source mirror
 cp source/LICENSE.md mirror/LICENSE
 """
@@ -221,17 +216,17 @@ def prove(args, root, stack):
     }))
     term = ontopia.ONTO+"Prova/Strumento"
     previous = history = None
-    for g, mirror in enumerate((mirrors[0], mirrors[1], mirrors[0])):
-        label = "ABA"[g]
+    for g, mirror in enumerate(mirrors * 2):
+        label = "ABAB"[g]
         print("Avvio", label, "generazione", g, flush=True)
         pin = mirror["manifestSha256"]
         if g:
             file = f"pins-{g+1}.json"
             (root/file).write_text(json.dumps(dict(base, epoch=g+1, mirrorManifestSha256=pin)), encoding="ascii")
-            tmp = root/"pending"
+            tmp = root/"pending.properties"
             tmp.write_bytes(selector_bytes(ROOT/pin, ROOT/file))
-            tmp.replace(root/"current.properties")
-        output = java("java", "-cp", "calc:"+CP, PACKAGE+".adapters.discovery.DiscoveryDigest")
+        extra = ["-Dspring.config.additional-location=file:/proof/pending.properties"] if g else []
+        output = java("java", *ontopia.JVM, *extra, "-cp", "calc:"+CP, PACKAGE+".adapters.discovery.DiscoveryDigest")
         digest, = re.findall(r"^D144=([0-9a-f]{64})$", output, re.M)
         if g:
             check(previous != digest, "Frame invariato")
@@ -240,14 +235,12 @@ def prove(args, root, stack):
                              "target="+digest, "decision="+digest)
                 check(result.splitlines() == (["t"] if attempt else ["1", "1", "1", "t"]),
                       "Transizione D-141 o ripresa non confermata")
+            tmp.replace(root/"current.properties")
         output = java("java", "-Xmx2g", "-cp", "driver:"+CP, PACKAGE+".application.WeeklyProbe",
                       pin, digest, term, mirror["commit"], database=True)
         previous = digest
         if history:
             check(sql(HISTORY, "first="+initial, "term="+term) == history, "Revisione storica cambiata")
-        if "PROBE=ONTOPIA_SUPERSEDED" in output.splitlines():
-            check(g == 2, "Pubblicazione inattesa")
-            raise RuntimeError("A ricaricata, ritorno D-180 rifiutato da Semantic (ONTOPIA_SUPERSEDED)")
         check("PROBE=PUBLISHED" in output.splitlines(), "Pubblicazione assente")
         check(sql(PROOF, "pin="+pin, "commit="+mirror["commit"], "g="+str(g),
                   "frame="+digest, "term="+term, "scheme="+ontopia.CV+"prova/elenco") == "t",
@@ -285,6 +278,184 @@ where r.manifest_sha256=:'pin' and r.source_commit=:'commit' and r.frame_generat
  and exists(select from ouf_sem.semantic_publication_member m
  where m.publication_set_id=r.publication_set_id and m.semantic_id=:'term');
 """
+
+
+class PowerCuts(unittest.TestCase):
+    """Cold D-229 start with real files and controller, simulated SQL and processes."""
+
+    def test_every_boundary(self):
+        for point in ("download", "build", "deposit", "prepared"):
+            with self.subTest(cut=point):
+                self.cycle("PREPARED", point)
+        for direction in ("SWITCH", "RETURN"):
+            for cut in ("intent", "pins", "before", "commit", "selector", "stop", "start", "published",
+                        "ack", "receipt"):
+                with self.subTest(direction=direction, cut=cut):
+                    self.cycle(direction, cut)
+
+    def test_boot_falls_back_and_enables_guardian(self):
+        self.cycle("SWITCH", "commit", fail=True)
+
+    def test_database_wait_defers_then_resumes_same_boot(self):
+        self.cycle("SWITCH", "commit", busy=True)
+
+    def cycle(self, direction, cut, fail=False, busy=False):
+        from test_first_recovery import Recovery
+        from test_ontopia_refresh import Weekly, PowerLoss
+        from tools.platform_restart import recovery, mirror
+        from tools.site_profile import ontopia_refresh as refresh, renewal_state
+
+        with contextlib.ExitStack() as stack:
+            job = Weekly()
+            host = Recovery()
+            for fixture in (job, host):
+                stack.callback(fixture.doCleanups)
+                fixture.setUp()
+            pg, name, last = host.names
+            root, cfg = job.root, host.cfg
+            cfg["generation"]["roles"] = dict(semantic=name, postgres=pg)
+            live = root/"servizi/live"
+            live.mkdir(parents=True)
+            raw = ("spring.config.import=optional:file:"+str(root/"ontopia-updates/current.properties")+"\n").encode()
+            (live/"semantic.properties").write_bytes(raw)
+            batch = job.batch
+            batch["ontopia"]["propertiesSha256"] = d213.sha(raw)
+            batch.update(modules={"semantic":dict(container=name, journal="journal")},
+                         instanceReceipt=dict(postgresCid=host.engine.rows[pg]["cid"], dockerSocket=cfg["dockerSocket"]))
+            job.job = refresh.Update(root, batch)
+            job.job.save(dict(job.state(), binding=job.job.binding))
+            (live/"d213.json").write_text(json.dumps(batch))
+            cfg["recovery"]["ontopia"] = dict(root=str(root), batchSha256=refresh.contract.digest(batch))
+            host.engine.command = Mock(side_effect=recovery.Held("DOCKER_TIMEOUT"))
+            frame = ["0"*64, 0]
+            current = job.job.path.parent/"current.properties"
+            hit = False
+
+            def checkpoint(stage):
+                nonlocal hit
+                if not hit and stage == cut and job.state()["reason"] == direction:
+                    hit = True
+                    raise PowerLoss
+
+            def activate(batch, old, target, g):
+                if frame == [old, g]:
+                    frame[:] = [target, g+1]
+                self.assertEqual(frame, [target, g+1])
+                checkpoint("commit")
+
+            save = renewal_state.save_bytes
+            def swap(path, data, **kw):
+                previous = job.state()
+                save(path, data, **kw)
+                if path == current:
+                    checkpoint("selector")
+                elif path.name.startswith("pins-"):
+                    checkpoint("pins")
+                elif path == job.job.path:
+                    if previous["reason"] == direction and job.state()["reason"] != direction and cut == "receipt":
+                        raise PowerLoss
+                    checkpoint("prepared" if job.state()["reason"] == "PREPARED" else
+                               "before" if job.state().get("before") else "intent")
+
+            build = job.build
+            def prepare(*args):
+                if cut == "download":
+                    raise PowerLoss
+                result = build(*args)
+                if cut == "build":
+                    raise PowerLoss
+                if cut == "deposit":
+                    def probe():
+                        raise PowerLoss
+                    return result[0], probe
+                return result
+
+            start = job.restart
+            def restart(before):
+                checkpoint("stop")
+                start(before)
+                checkpoint("start")
+                if direction == "RETURN" and job.state()["reason"] == "SWITCH":
+                    raise refresh.NotReady
+
+            def confirm(*args):
+                checkpoint("published")
+                proof = job.confirm(*args)
+                checkpoint("ack")
+                return proof
+
+            stack.enter_context(patch.object(mirror, "active_frame", side_effect=lambda batch, active:
+                frame == [active["frame"], active["frameGeneration"]]))
+            stack.enter_context(patch.object(mirror, "activate", activate))
+            stack.enter_context(patch.object(refresh, "build", prepare))
+            stack.enter_context(patch.object(refresh, "activate", activate))
+            with patch.object(renewal_state, "save_bytes", swap), patch.object(job, "restart", restart), \
+                    patch.object(refresh, "confirm", confirm), self.assertRaises(PowerLoss):
+                job.tick()
+
+            if fail:
+                # The supervisor lives on after the first JVM fails. Exercise
+                # real gate admission and the exact D-229 restart witness.
+                identity = recovery.identity
+                member = host.ctl.members[name]
+                member.update(gate=dict(identity=dict(source="module-install", module="semantic")),
+                              readiness=dict(timeoutSeconds=1, budgetSeconds=2))
+                engine = host.engine
+                engine.cfg = cfg
+                process = engine.rows[name]
+                launch = dict(command=["java"], imageId="sha256:"+"d"*64)
+                def resolve(gate, owner, row, docker, context, *, locked, resume=None):
+                    context.update(planSha256="a"*64)
+                    identity.check_application(docker, row, launch, 0, "semantic", context, owned=resume)
+                    return launch
+                def command(action, *args, **kwargs):
+                    if action != "kill":
+                        raise recovery.Held("DOCKER_TIMEOUT")
+                    self.assertEqual(args, ("--signal=USR1", process["cid"]))
+                    engine.child = "restarting" if frame[1] == 1 else "application"
+                engine.command = command
+                engine.gate_state = lambda *args: ((process["startedAt"], 42), engine.child)
+                engine.java_started = lambda *args: True
+                stack.enter_context(patch.object(identity, "release_locks", return_value=contextlib.nullcontext()))
+                stack.enter_context(patch.object(identity, "resolve", resolve))
+                stack.enter_context(patch.object(identity, "read", side_effect=lambda path: json.loads(path.read_bytes())))
+                stack.enter_context(patch("tools.platform_restart.controller.application_ready", return_value=True))
+
+            change = host.engine.change
+            observed = []
+            def power(action, cid, deadline):
+                change(action, cid, deadline)
+                if cid == host.engine.rows[name]["cid"] and action == "start":
+                    host.engine.child = "armed"
+                    self.assertTrue(host.engine.rows[pg]["running"])
+                    generation = frame[1]
+                    if not generation:
+                        self.assertFalse(current.exists())
+                    else:
+                        selected = current.read_text()
+                        candidate = job.state()["candidate"]
+                        inventory = candidate["inventory"] if candidate else job.state()["active"]
+                        pin = (job.initial if generation == 2 else inventory)["manifestSha256"]
+                        self.assertIn(pin, selected)
+                        pins = f"pins-{generation+1}.json"
+                        self.assertIn(pins, selected)
+                        self.assertEqual(json.loads((current.parent/pins).read_bytes())["mirrorManifestSha256"], pin)
+                    observed.append(generation)
+            host.engine.change = power
+            boot = str(uuid.uuid4())
+            if busy:
+                with patch.object(mirror, "active_frame", side_effect=subprocess.TimeoutExpired("psql", 1)):
+                    first = host.ctl.run("boot", "start", boot_id=boot)
+                self.assertTrue(first["deferred"])
+                self.assertFalse(observed)
+                self.assertFalse(host.engine.rows[last]["running"])
+            result = host.ctl.run("boot", "start", boot_id=boot,
+                                  on_boot_success=lambda: recovery.monitor(host.ctl, "start", boot))
+            self.assertEqual(result["status"], "SUCCEEDED", result)
+            old = direction == "PREPARED" or (direction == "SWITCH" and cut in ("intent","pins","before"))
+            self.assertEqual(observed, [0] if old else [1, 2] if fail else [1 if direction == "SWITCH" else 2])
+            self.assertTrue(host.engine.rows[last]["running"])
+            self.assertTrue(json.loads((host.root/"guardian.json").read_bytes())["enabled"])
 
 
 def main():

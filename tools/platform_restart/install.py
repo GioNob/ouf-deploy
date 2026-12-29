@@ -30,6 +30,8 @@ def archive(*, recovery=False):
         files = {"__main__.py": SOURCE / "scripts/platform-restart.py"}
         files.update({f"platform_restart/{m}.py": SOURCE / f"tools/platform_restart/{m}.py" for m in MODULES})
         if recovery:
+            files["platform_restart/mirror.py"] = SOURCE / "tools/platform_restart/mirror.py"
+            files["platform_restart/renewal_state.py"] = SOURCE / "tools/site_profile/renewal_state.py"
             files["platform_restart/recovery.py"] = SOURCE / "tools/platform_restart/recovery.py"
         for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate", "history", "messages"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
@@ -149,6 +151,11 @@ def install_files(args, dest, commit, profile, cfg):
     if "recovery" in cfg:
         meta["recovery"] = True
     unit = TEMPLATE.read_text(encoding="utf8")
+    mirror = cfg.get("recovery", {}).get("ontopia")
+    if mirror:
+        meta["ontopia"] = mirror["root"]
+        unit = unit.replace("ReadWritePaths=@RECEIPTS@", "ReadWritePaths=" + mirror["root"] +
+                            "/ontopia-updates @RECEIPTS@")
     delays = cfg["bootRetryDelaysSeconds"]
     inventory = cfg["inventoryTimeoutSeconds"]
     # Two initial observations, then at most one new inventory per level retry.

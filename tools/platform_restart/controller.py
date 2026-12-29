@@ -232,6 +232,9 @@ class Controller:
                         for member in level["containers"]}
 
     def plan(self, action, *, recovering=None):
+        if action == "start" and "ontopia" in self.cfg.get("recovery", {}):
+            # A restarting JVM still needs the exact D-229 witness in identity.
+            recovering = self.cfg["generation"]["roles"]["semantic"]
         self.gates = {}
         require(action in ("start", "stop"), "ACTION_INVALID")
         excluded = set(self.cfg["governedElsewhere"])
@@ -587,6 +590,13 @@ class Controller:
         for number in levels:
             steps = [s for s in plan["steps"] if s["level"] == number]
             report["level"] = number
+            if (action == "start" and not report.get("recovery") and "ontopia" in self.cfg.get("recovery", {})
+                    and any(s["containerName"] == self.cfg["generation"]["roles"]["semantic"] for s in steps)):
+                from . import mirror
+                require(len(steps) == 1, "GENERATION_ORDER")
+                if mirror.ordered(self, steps[0], report, started):
+                    report["events"].append(dict(at=stamp(), level=number, outcome="verified"))
+                    continue
             delays = self.cfg["bootRetryDelaysSeconds"] if boot else []
             generations = {}
             gate_deadlines = {}
@@ -671,7 +681,10 @@ class Controller:
                 self.allow_start()
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
             try:
-                locks.enter_context(identity.release_locks(sources))
+                if action == "start" and mode != "plan" and "ontopia" in self.cfg.get("recovery", {}):
+                    locks.enter_context(identity.release_locks(sources, exclusive=True))
+                else:
+                    locks.enter_context(identity.release_locks(sources))
             except identity.OpenTransaction as error:
                 report.update(owners=sorted({s.get("module", s["source"]) for s in sources}),
                               residual=error.residue)

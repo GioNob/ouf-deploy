@@ -181,11 +181,17 @@ consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
 
 | Evento | Comportamento |
 |---|---|
-| Rete assente, ramo spostato o risposta Git anomala | Fino a tre tentativi brevi per operazione, poi attesa di un'ora. Il servizio non ha un limite di settimane. |
-| Nuovo commit | Clone superficiale senza checkout automatico, verifica di commit, oggetti, percorsi, modi e dimensioni. Il JAR della distinta produce il formato 2. Il lettore verifica licenza invariata, contenuto, chiusura, sorgenti storiche, indice e ricerca locale D-144. |
-| Archivio o verifica locale non validi | Il rinnovatore registra il commit rifiutato e aspetta una nuova versione. Se manca spazio riprova dopo un'ora. |
+| Rete assente, ramo spostato o risposta Git anomala | Fino a tre tentativi brevi per operazione. Le attese successive durano 1, 2, 4, 8, 16 e poi 24 ore, senza scadenza definitiva. |
+| Nuovo commit | Clone superficiale senza checkout automatico, verifica di commit, oggetti, percorsi, modi e dimensioni. Il JAR della distinta produce il formato 2. Il lettore verifica licenza, contenuto, chiusura, sorgenti storiche e ricerca locale D-144. |
+| Sorgenti incompatibili | Un albero Git non ammesso o una licenza diversa comportano il rifiuto di quel commit. |
+| Memoria o spazio insufficienti, processo interrotto, tempo scaduto | Il rinnovatore riprova con le stesse attese crescenti. Registra la prossima scadenza prima della costruzione. |
 | Candidata pronta | Attende una finestra di manutenzione, cambia il frame D-141 e riavvia soltanto Semantic tramite D-229. |
-| Verifica fallita | Ripristina la copia precedente con una nuova epoca e un secondo riavvio. Verifica anche il ritorno. |
+| Semantic non parte | Il rinnovatore o D-229 riattiva la copia precedente con una nuova epoca e conserva la candidata per il prossimo tentativo. |
+| Pubblicazione, ACK o indici in attesa | La copia rimane selezionata. Il guardiano continua a sorvegliare gli altri servizi. |
+
+La costruzione settimanale richiede almeno 1.536 MiB di memoria disponibile
+prima di partire. Il servizio usa priorità ridotta e un limite di 1.024 MiB
+senza swap. Le due JVM sequenziali hanno ciascuna un heap massimo di 512 MiB.
 
 #### Selezione della copia e ripresa
 
@@ -198,11 +204,9 @@ questa configurazione e i programmi aggiornati di rinnovo TLS e salvataggio.
 Il file `release.json` è il giornale del rinnovatore. La ricevuta distingue
 l'ultima copia confermata, la precedente e la candidata. Le fasi sono le seguenti.
 
-1. In `PREPARED` la copia è completa e verificata. Il cambio prende il blocco
-   dell'avvio ordinato e quello esclusivo dell'esecutore A2, condiviso con
-   rilasci, rinnovi TLS e salvataggi A5. Se occupati, il timer riprende dalla
-   candidata al giro seguente. Il rinnovatore osserva per un minuto al massimo
-   se ci sono sessioni applicative impegnate nelle banche dei moduli.
+1. In `PREPARED` la copia è completa e verificata. Prima di prendere i
+   blocchi delle ricevute e dell'esecutore A2, il rinnovatore osserva per
+   un minuto al massimo se ci sono sessioni applicative impegnate.
    PostgreSQL restituisce un booleano da `pg_stat_activity`. Non si leggono
    query o pratiche. Una pausa tra due transazioni può sembrare un momento
    tranquillo e anche un lavoro periodico può risultare attivo. Alla scadenza
@@ -215,40 +219,33 @@ l'ultima copia confermata, la precedente e la candidata. Le fasi sono le seguent
    del digest D-144. Se ci sono lavori discovery pendenti la transazione
    si annulla e si riprova al prossimo giro. L'evento ACTIVATE permette di
    riconoscere una transazione già conclusa dopo la perdita della risposta.
-3. Il rinnovatore salva l'identità di avvio e sostituisce atomicamente
-   `current.properties`, che seleziona insieme directory, impronta e file dei
-   pin. Le copie e i pin precedenti rimangono disponibili. Il piano D-229
-   controlla identità, ricevute, gate, avvio Java e readiness. Se Semantic
-   è fermo riprende dall'avvio. Se è già ripartito verifica quel processo.
-   Il controllo orario e il boot riprendono il lavoro senza riscaricare la copia.
-4. Si richiedono due letture SQL concordi di frame, pubblicazione D-180,
-   ACK di Onboarding, catalogo, termini e indici v2/v3 con manifesti e pagine.
-   Si attende fino a 15 minuti per gli esiti transitori, oltre al tempo della
-   lettura in corso. Solo la conferma porta a `CURRENT`. A parità di commit
-   si aggiorna la scadenza settimanale senza riavviare.
-5. In `RETURN` si applica lo stesso procedimento alla copia precedente con
-   un altro frame e una nuova epoca. Se la candidata non è arrivata a D-180,
-   la pubblicazione precedente può essere ancora la testa. Si verifica
-   l'identità della pubblicazione e della generazione già confermate.
-   Una risposta incerta lascia il ritorno in verifica. In `REJECTED` il
-   rinnovatore controlla il ramo ogni settimana e salta il commit rifiutato.
-
-**Limite di Semantic 2a738def.** Se la candidata ha già pubblicato, il ritorno
-al vecchio manifesto può ripristinare il provider ma D-180 risponde
-`ONTOPIA_SUPERSEDED`. In questo caso il rinnovatore segnala la mancata
-ripubblicazione e conserva anche la copia rifiutata. Riprende con la versione
-successiva solo dopo avere riscontrato il rifiuto specifico, il frame e il
-catalogo ricaricato. Per un ritorno completo Semantic deve ammettere una
-nuova pubblicazione del manifesto precedente associata alla nuova generazione
-D-141, conservando lo storico. Le revisioni e i riferimenti pubblicati
-rimangono sotto il controllo di Semantic.
+3. Prima del commit il rinnovatore salva l'identificativo di avvio.
+   Dopo il commit sostituisce atomicamente `current.properties` con directory,
+   manifesto e file dei pin. Al boot, dopo PostgreSQL e prima di Semantic,
+   D-229 controlla la generazione. Se il frame precedente risulta ancora attivo,
+   avvia quella copia e lascia la candidata pronta. Altrimenti verifica
+   l'evento di attivazione e completa la selezione. Se Semantic non parte,
+   D-229 esegue il ritorno, verifica la ripartenza e prosegue con gli altri
+   livelli. Il completamento dell'avvio abilita il guardiano.
+4. Dopo il riavvio il rinnovatore libera entrambi i blocchi e attende fino
+   a 15 minuti per due letture concordi di pubblicazione D-180, catalogo,
+   termini, ACK e indici v2/v3 con manifesti e pagine. Prima di registrare
+   la conferma ricontrolla sotto blocco ricevuta, avvio, selettore, frame,
+   epoca e pubblicazione corrente. Se manca la conferma riprova.
+5. In `RETURN` il manifesto precedente usa una nuova generazione D-141 e
+   una nuova epoca. Serve Semantic con V58 e ripubblicazione governata D-180.
+   Se la candidata aveva pubblicato, il ritorno richiede una nuova pubblicazione
+   confermata. Se non era arrivata a D-180, la pubblicazione precedente
+   resta valida solo con catalogo e generazione degli indici invariati.
+   Dopo la verifica il timer riesamina il ramo e riusa la candidata se
+   il commit coincide. In `REJECTED` controlla il ramo ogni settimana.
 
 `ouf-stato` e `ouf-collaudo leggi ROOT` indicano commit, impronta, date UTC,
 motivo dell'attesa e versione rifiutata. Controllare anche
 `journalctl -u ouf-ontopia.service`. Il codice 75 indica attesa o avviso.
 
 Per la prova isolata su Linux servono immagini locali PostgreSQL 17 e JDK 21
-con Git e sh. Il programma avvia tre JVM sullo stesso PostgreSQL temporaneo,
+con Git e sh. Il programma prova A, B, A e ancora B sullo stesso PostgreSQL temporaneo,
 usa il costruttore del JAR, pilota i worker di Semantic e simula il destinatario
 Onboarding. Non espone porte. Un ritorno D-180 respinto dà esito non riuscito.
 

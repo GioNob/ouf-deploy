@@ -661,7 +661,7 @@ def finish_recovery(profile):
         for package, modules in {
             "site_profile": "__init__ schema recovery window renewal_state",
             "module_release": "__init__ contract frame public_output fingerprints supervised_gate history messages",
-            "platform_restart": "__init__ profile controller docker identity recovery install",
+            "platform_restart": "__init__ profile controller docker identity recovery install mirror",
         }.items():
             paths.extend(f"tools/{package}/{module}.py" for module in modules.split())
         for name in paths:
