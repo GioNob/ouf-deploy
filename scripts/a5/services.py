@@ -681,9 +681,15 @@ class Host:
         raise Stop("Sequenza A2 oltre la finestra prevista")
 
     def activate_tokens(self, timers):
-        base.refresh(self.draft)
-        for name in timers:
-            enabled(name)
+        state = self.root/"renewals"
+        state.mkdir(mode=0o700, exist_ok=True)
+        profile.private_dir(state)
+        try:
+            base.refresh(self.draft, installed=self.root)
+        finally:
+            # Even a failed first grant must leave every retry timer armed.
+            for name in timers:
+                enabled(name)
 
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
@@ -705,12 +711,11 @@ class Host:
                 self.approve_iam()
             proof = service.iam(expected)
             if self.c["iamKind"] == "keycloak-ouf":
-                base.install_issuer(load(self.draft/"storage.json"), self.work/"issuer.pem")
                 self.activate_tokens(done["materiali"])
             return proof
         if step == "materiali":
             external = self.c["iamKind"] == "existing-iam"
-            base.provision(self.root, self.work/"issuer.pem" if external else None,
+            base.provision(self.root,
                            Path(self.cfg["sources"]["gateway"]), self.draft, self.issue)
             from tools.site_profile import control
             control.prepare(self.site, Path(self.cfg["sources"]["gateway"]), self.work, self.issue)

@@ -1,6 +1,7 @@
 """Compile the D-213 recovery inventory and seal it once the opening has succeeded."""
 import json
 import os
+import shlex
 from pathlib import Path
 import stat
 import subprocess
@@ -152,7 +153,12 @@ def launchers(meta):
     for name, mode in (("ouf-accendi", "start"), ("ouf-spegni", "stop"), ("ouf-stato", "status")):
         script = "#!/bin/sh\nset -eu\n" + verify + "\n"
         if mode == "status":
-            script += 'test "$#" = 0\nexec ' + command.replace("MODE", "status")
+            script += 'test "$#" = 0\n'
+            if "renewals" in meta:
+                script += ("rc=0\n" + shlex.join([py, "-I", "-B", *meta["renewals"]]) +
+                           " || rc=1\n" + command.replace("MODE", "status") + ' || rc=1\nexit "$rc"')
+            else:
+                script += 'exec ' + command.replace("MODE", "status")
         else:
             script += ('case "$#:$*" in 0:) m=auto;; 1:--prova) m=plan;; *) exit 2;; esac\nexec '
                        + command.replace("MODE", '"$m" --action ' + mode))
@@ -170,6 +176,8 @@ def launchers(meta):
 
 def activate(args, commit):
     meta = window.load(DEST / "installation.json")
+    if hasattr(args, "renewals"):
+        meta["renewals"] = args.renewals
     files = launchers(meta)
     for path, data in files.items():
         profile.custody(path.parent, stat.S_ISDIR)
@@ -267,5 +275,9 @@ def finish(folder):
         args.mode = "verify"
         install.administer(args, DEST, commit)
         check_handoff(state/parent["run"], proposal)
+        # A2 imports this package from an ephemeral, commit-verified checkout.
+        reader = STATE / "renewal_state.py"
+        install.publish(reader, Path(__file__).with_name(reader.name).read_bytes(), 0o600)
+        args.renewals = [str(reader), str(folder.resolve()), install.filehash(folder/"d213.json")]
         activate(args, commit)
 

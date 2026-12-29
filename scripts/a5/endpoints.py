@@ -1,5 +1,4 @@
 """Servizi locali della generazione D-213. La pubblicazione delle rotte spetta ad A2."""
-import base64
 import http.client
 import ipaddress
 import json
@@ -10,7 +9,7 @@ import ssl
 import time
 from urllib.parse import urlsplit
 
-from scripts.a5.machine import require, seed
+from scripts.a5.machine import require
 from tools.cert_autorenew import runtime
 from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
@@ -46,9 +45,9 @@ def issuer_key(site, ip):
     discovery = get(issuer+"/.well-known/openid-configuration")
     keys = issuer+"/protocol/openid-connect/certs"
     require(discovery["issuer"] == issuer and discovery["jwks_uri"] == keys, "Verificare issuer e JWKS IAM")
-    rsa, = [k for k in get(keys)["keys"] if k["alg"] == "RS256" and k["use"] == "sig"]
-    return seed.run("openssl","x509","-inform","DER","-pubkey","-noout",
-                    data=base64.b64decode(rsa["x5c"][0],validate=True))
+    # Discovery pins the endpoint. The signed catalog grant selects the key,
+    # including at bootstrap, under the same lock as subsequent renewals.
+    return keys
 
 
 def ingress(host, role, ip, port):
@@ -136,7 +135,7 @@ class Services:
             port = self.s["iamPort"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
             ingress(self.h,"iam",ip,port)
-        base.put(self.work/"issuer.pem",issuer_key(self.s,ip))
+        issuer_key(self.s, ip)
         if self.h.c["iamKind"] == "keycloak-ouf":
             keycloak.verify(self.s, peer)
         return proof

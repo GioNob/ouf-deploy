@@ -15,7 +15,6 @@ import email.utils
 import hashlib
 import http.client
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -101,8 +100,9 @@ def retry_after(value, now):
     """Seconds asked by the server; an unreadable value only means no request from it."""
     value = str(value or "").strip()
     try:
-        if value.isdecimal():
-            return int(value) if len(value) < 10 else math.inf  # The caller has its own maximum.
+        if value.isascii() and value.isdecimal():
+            seconds = int(value)
+            return seconds if seconds < 253402300800 - now else 0
         return max(0, email.utils.parsedate_to_datetime(value).timestamp() - now)
     except (TypeError, ValueError, OverflowError, OSError):
         return 0
@@ -160,7 +160,7 @@ class Keeper:
             except Exception as error:  # No input can end the process that also renews the tokens.
                 raise Wait("UNEXPECTED_" + type(error).__name__) from None
         except Wait as wait:
-            pause = min(max(self.delay, wait.delay), self.c["maxDelaySeconds"])
+            pause = max(min(self.delay, self.c["maxDelaySeconds"]), wait.delay)
             self.next, self.delay = now + pause, min(self.delay * 2, self.c["maxDelaySeconds"])
             self.last = {"state": wait.state, "reason": wait.reason}
         else:
@@ -196,7 +196,22 @@ class Keeper:
             raise Wait("TOKEN_ALGORITHM_UNSUPPORTED", state="REFUSED")
         return token, kid, algorithm
 
-    def issuer_key(self, kid):
+    def verified_key(self, token):
+        """For the D-213 publisher, verify each candidate before it reaches disk."""
+        try:
+            head, _, _ = token.split(".")
+            header = json.loads(unbase64(head))
+            kid = header["kid"]
+            if header["alg"] != "RS256" or not isinstance(kid, str) or not kid:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise Wait("TOKEN_ALGORITHM_UNSUPPORTED", state="REFUSED") from None
+        n, e = self.issuer_key(kid, "RS256")
+        if not verifies(token, "RS256", n, e):
+            raise Wait("KEY_DOES_NOT_VERIFY_TOKEN", state="REFUSED")
+        return pem(n, e)
+
+    def issuer_key(self, kid, algorithm=None):
         try:
             context = self.context or ssl.create_default_context(cafile=self.c["caFile"])
             status, pause, raw = fetch(self.c["issuer"] + self.c["certsPath"], context,
@@ -209,7 +224,9 @@ class Keeper:
             if len(raw) > self.c["maxResponseBytes"]:
                 raise ValueError
             keys = [key for key in json.loads(raw)["keys"] if key.get("kid") == kid
-                    and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"]
+                    and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
+                    and (algorithm is None or key.get("alg", algorithm) == algorithm)
+                    and "verify" in key.get("key_ops", ["verify"])]
             pairs = {tuple(int.from_bytes(unbase64(key[name]), "big") for name in ("n", "e")) for key in keys}
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise Wait("ISSUER_KEYS_UNREADABLE") from None
@@ -221,7 +238,7 @@ class Keeper:
             raise Wait("ISSUER_KEY_UNSUPPORTED", state="REFUSED")
         return n, e
 
-    def publish(self, raw):
+    def publish(self, raw, guard=lambda: None):
         path = Path(self.c["publicKeyFile"])
         temporary = None
         try:
@@ -236,6 +253,7 @@ class Keeper:
                         os.fchown(stream.fileno(), -1, self.c["groupId"])
                     os.fchmod(stream.fileno(), int(self.c["fileMode"], 8))
                 os.fsync(stream.fileno())
+            guard()
             os.replace(temporary, path)  # Readers see the old key or the new one, never a part.
             temporary = None
             if os.name == "posix":

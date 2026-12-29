@@ -1,6 +1,5 @@
 """D-213 rehearsal on a dedicated, offline Linux Docker Engine (never Desktop's shared daemon)."""
 import argparse
-import base64
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -522,10 +521,8 @@ def start_iam(root, site, cfg, out, label):
     args = keycloak.prepare(site, peer, root, addresses(site)[site["iamHost"]], cfg["keycloak"], "lab", doc)
     container(label, root.name+"-iam", args)
     lab = Lab(root, site)
-    keys = lab.send(lab.issuer+"/protocol/openid-connect/certs").json()["keys"]
-    rsa, = [k for k in keys if k["alg"] == "RS256" and k["use"] == "sig"]
-    issuer = run("openssl","x509","-inform","DER","-pubkey","-noout",data=base64.b64decode(rsa["x5c"][0]))
-    put(root/"issuer.pem", (issuer+"\n").encode())
+    from scripts.a5.endpoints import issuer_key
+    issuer_key(site, addresses(site)[site["iamHost"]])
     lab.iam_state(load(out/"authorization.json"))
     keycloak.verify(site, peer)
 
@@ -534,7 +531,7 @@ def provision(root, site, cfg, out):
     expect(sea.g.run(load(out/"storage.json")), "READY")
     from tools.site_profile import control
     control.prepare(site, Path(cfg["sources"]["gateway"]), root, lambda *args: tls(root, *args))
-    foundation.provision(root/"new", root/"issuer.pem", Path(cfg["sources"]["gateway"]), out,
+    foundation.provision(root/"new", Path(cfg["sources"]["gateway"]), out,
                          lambda *args: tls(root, *args))
     refresh(out)
 
@@ -1073,7 +1070,12 @@ def main():
             from tools.collaudo import checks as audit
             from tools.collaudo.report import Report, display
             report = Report("percorso")
-            audit.human(report, prova_percorso.run(root, site, reader, refresh, phase))
+            from prova_iam import Lab
+            from tools.collaudo.readers import Installed
+            from tools.collaudo.rotation import rotation
+            from tools.collaudo.wire import Patience
+            with rotation(Installed(root, bench=True), Lab(root, site), Patience()):
+                audit.human(report, prova_percorso.run(root, site, reader, refresh, phase))
             doc = report.result()
             display(doc)
             require(doc["codice"] == 0, "Verificare il percorso umano")

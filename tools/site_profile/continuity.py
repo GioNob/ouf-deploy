@@ -91,8 +91,12 @@ def token(site, staging, plan, role, member, scope, mount):
             and row["ca"] == a["certificates"]["iam"]["chain"]
             and row["endpoint"] == row["issuer"]+"/protocol/openid-connect/token"
             and row["issuer"] == access.origins(site)["issuer"], "Credenziale "+role+"/"+member)
+    if role == "onboarding":
+        from .renewal import keeper_profile
+        require(row.get("keeper") == keeper_profile(a["storage"]) and "catalog" in row["files"],
+                "Custode chiave IAM")
     expected = renew.units(site["root"], a["codeRoot"], row["generation"]+"-"+path.stem, path.name,
-                           sha256(path.read_bytes()).hexdigest(), row["interval"], directory)
+                           sha256(path.read_bytes()).hexdigest(), row["interval"], directory, row.get("keeper"))
     for name, body in expected.items():
         require((staging/name).read_bytes() == body.encode("ascii"), "Rinnovo "+role)
 

@@ -1,0 +1,253 @@
+"""One private record and one stable invocation lock per published file.
+
+The timer is only a wake-up source. All states have an automatic exit.
+No response body, grant, client secret, token, or key appears in the record.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import stat
+import sys
+import tempfile
+import time
+
+CURRENT, WAITING, REFUSED, REQUESTING = "CURRENT", "WAITING", "REFUSED", "REQUESTING"
+DELAYS = (5, 15, 60, 120, 300)
+REASONS = {
+    "OK": "aggiornato",
+    "IN_FLIGHT": "richiesta iniziata, esito ancora incerto",
+    "IAM": "IAM temporaneamente indisponibile o risposta persa",
+    "RATE": "IAM ha chiesto di rallentare",
+    "CLIENT": "IAM ha respinto la credenziale del client",
+    "DENIED": "IAM ha rifiutato il client o lo scope",
+    "CONFIG": "controllare configurazione, credenziale e fiducia TLS",
+    "CHANGED": "ingressi cambiati durante il rinnovo",
+    "CLAIMS": "token incompatibile con il profilo",
+    "CLOCK": "tempi del token o orologio incoerenti",
+    "STALE": "risposta tardiva o token precedente",
+    "KEY": "chiave di firma assente o ambigua",
+    "SIGNATURE": "firma o algoritmo non confermato",
+    "STORAGE": "file non disponibile",
+}
+
+
+class Retry(Exception):
+    def __init__(self, reason, *, refused=False, after=0):
+        self.reason, self.refused, self.after = reason, refused, after
+        super().__init__(reason)
+
+
+def clock():
+    # A monotonic deadline survives service restarts and NTP steps on the same host.
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if sys.platform == "linux" else "test"
+    return time.time(), time.monotonic(), boot
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def record(profile, member):
+    root = Path(profile["credential"]).parent.parent
+    identity = fingerprint([profile["generation"], profile["directory"], member])
+    return root / "renewals" / (identity + ".json")
+
+
+@contextmanager
+def locked(path):
+    # A separate inode: replacing the JSON never releases another worker.
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    s = path.parent.lstat()
+    if not stat.S_ISDIR(s.st_mode) or os.name == "posix" and (s.st_uid != os.geteuid() or s.st_mode & 0o077):
+        raise PermissionError
+    fd = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def save(path, row):
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            json.dump(row, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def remaining(row, now):
+    wall, mono, boot = now
+    if row["boot"] == boot:
+        return row["mono"] + row["delay"] - mono
+    # After a reboot, a clock set back must not add years to an existing wait.
+    return min(row["delay"], row["next"] - wall)
+
+
+def stamp(state, reason, delay, now, since=None, **fields):
+    wall, mono, boot = now
+    return dict(state=state, reason=reason, at=wall, since=wall if since is None else since,
+                next=wall+delay, delay=delay, mono=mono, boot=boot, **fields)
+
+
+def transition(path, inputs, work, intact):
+    """Lock from the first observation through verification and both atomic replaces."""
+    with locked(path):
+        now = clock()
+        try:
+            row = json.loads(path.read_bytes())
+            left = remaining(row, now)
+            if row["boot"] != now[2] and left > 0:
+                row.update(boot=now[2], mono=now[1], delay=left, next=now[0]+left)
+                save(path, row)
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            row, left = {}, 0
+        changed = row.get("inputs") != inputs
+        if left > 0 and (not changed or row.get("serverWait")):
+            if row["state"] != CURRENT:
+                return False
+            if intact(row) and now[0] < row["exp"] - 15:
+                return True
+        previous = row.get("state")
+        since = row.get("since") if previous and previous != CURRENT else now[0]
+        failures = 0 if changed else row.get("failures", 0)
+        # A killed client has no usable reply. Client credentials issue independent
+        # bearer tokens. Never replay a response or reuse a refresh token.
+        pending = stamp(REQUESTING, "IN_FLIGHT", 30, now, since, inputs=inputs, failures=failures,
+                        iat=row.get("iat", 0), exp=row.get("exp", 0))
+        save(path, pending)
+        try:
+            issued, expires, delay, files = work(pending)
+        except Retry as error:
+            failure = error
+        except OSError:
+            failure = Retry("STORAGE")
+        except Exception:
+            failure = Retry("CONFIG", refused=True)
+        else:
+            save(path, stamp(CURRENT, "OK", delay, clock(), inputs=inputs, failures=0,
+                             iat=issued, exp=expires, files=files))
+            return True
+
+        now = clock()
+        base = 3600 if failure.refused else DELAYS[min(failures, len(DELAYS)-1)]
+        delay = base * random.uniform(.85, 1.15)
+        if not failure.refused and pending["exp"] > now[0]:
+            delay = min(delay, max(5, (pending["exp"]-now[0])/3))
+        after = failure.after if math.isfinite(failure.after) else 0
+        state = REFUSED if failure.refused else WAITING
+        save(path, stamp(state, failure.reason, max(after, delay), now, since,
+                         inputs=inputs, failures=failures+1, serverWait=after > 0,
+                         iat=pending["iat"], exp=pending["exp"]))
+        return False
+
+
+def pinned(path, expected):
+    """A changed job cannot be trusted even for its state or credential paths."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raw = None
+    fault = path.parent/"renewals"/path.name
+    if raw is not None and hashlib.sha256(raw).hexdigest() == expected:
+        if fault.exists():
+            with locked(fault):
+                fault.unlink(missing_ok=True)
+        return raw
+    # The service path and expected digest come from the installed unit.
+    def refuse(_):
+        raise Retry("CONFIG", refused=True)
+
+    transition(fault, expected, refuse, lambda _: False)
+    return None
+
+
+def describe(profile, member, *, fault=None):
+    """Render only fixed labels and numeric dates, even if a record is damaged."""
+    def date(seconds):
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+
+    row = json.loads((fault or record(profile, member)).read_bytes())
+    state = row["state"]
+    if state not in (CURRENT, WAITING, REFUSED, REQUESTING):
+        raise ValueError
+    now = clock()
+    left = remaining(row, now)
+    healthy = state == CURRENT and row["exp"] > now[0] and left >= -60
+    reason = REASONS[row["reason"]] if state != CURRENT or healthy else "rinnovo in ritardo"
+    return healthy, f"{state} · {reason} dal {date(row['since'])} · prossimo tentativo {date(now[0]+left)}"
+
+
+def reason(path):
+    try:
+        return json.loads(path.read_bytes())["reason"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def summaries(profile, name):
+    """Report one shared refusal for the client and independent per-scope outcomes."""
+    root = Path(profile["credential"]).parent.parent
+    fault = root/"renewals"/name
+    role = name[7:-5]
+    if fault.exists():
+        yield role, *describe(profile, None, fault=fault)
+        return
+    members = sorted(profile["files"])
+    for member in members:
+        if reason(record(profile, member)) == "CLIENT":
+            yield role, *describe(profile, member)
+            return
+    for member in members:
+        title = role+"/"+member
+        if member == profile.get("keeper", {}).get("member"):
+            title += " e chiave IAM"
+        try:
+            yield title, *describe(profile, member)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            yield title, False, "stato non disponibile"
+
+
+def status(folder, pin):
+    raw = (folder/"d213.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise ValueError
+    good = True
+    for name, expected in sorted(json.loads(raw)["access"]["files"].items()):
+        if not name.startswith("tokens-") or not name.endswith(".json"):
+            continue
+        data = (folder/name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError
+        profile = json.loads(data)
+        for title, ok, detail in summaries(profile, name):
+            print("Rinnovo" if ok else "AVVISO rinnovo", title, detail)
+            good &= ok
+    return 0 if good else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(status(Path(sys.argv[1]), sys.argv[2]))
+    except Exception:
+        sys.exit("Rinnovi IAM non verificabili, controllare la distinta")
