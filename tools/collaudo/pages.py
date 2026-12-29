@@ -148,7 +148,7 @@ def review_denials(session):
            "Scope della pagina mancante o offerto alla chat")
     for scope in sorted(reserved):
         session.patience(lambda: person.authorize(["mcp.connect", scope], session.users[NOBODY], reject=True))
-    session.report.add(1, "permessi di tabelle, significati, dubbi e recuperi negati alla chat", OK)
+    session.report.add(1, "permessi delle pagine protette negati alla chat", OK)
 
 
 def review_routes(session):

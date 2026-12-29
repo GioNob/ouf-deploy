@@ -120,7 +120,8 @@ class Readers(unittest.TestCase):
             self.assertEqual(props["ouf.onboarding.csv-terms."+key], value)
         prefix = "ouf.workflow.table-review."
         self.assertEqual({k:v for k,v in props.items() if k.startswith(prefix)},
-                         {prefix+"mcp-url": self.ctx["urls"]["services"]+"/api/internal/v1/mcp/table-review"})
+                         {prefix+"mcp-url": self.ctx["urls"]["services"]+"/api/internal/v1/mcp/table-review"}
+                         if human.TABLE_ROUTES else {})
         reader = evidence.properties(self.site, self.ctx, "ingestion-acquisition-reader")
         self.assertEqual(reader["ouf.ingestion.acquisition-reader"], "true")
         rights = {*human.PROPOSALS.values(), "ouf.semantic.search", "ouf.semantic.reject", "ouf.semantic.approve",
@@ -129,6 +130,28 @@ class Readers(unittest.TestCase):
                   "udp.materialization.retry", human.DISCOVERY+"read", human.DISCOVERY+"resume"}
         self.assertLessEqual(rights, set(props["spring.security.oauth2.client.registration.ouf-ths.scope"].split(",")))
         self.assertFalse((rights-{"ouf.semantic.search"}) & set(self.ctx["scopes"]["human"]))
+
+    def test_first_site_decisions(self):
+        from tools.site_profile import first_features
+        for name, (enabled, ref, _, _) in first_features.FEATURES.items():
+            if enabled:
+                with self.subTest(feature=name):
+                    self.assertRegex(ref, r"^(?:D-[0-9]{3}|(?:task )?[1-9][0-9]{2,})$")
+
+    def test_excel_uses_csv(self):
+        from tools.site_profile import csv_config, first_features, human, surfaces
+        props = csv_config.properties(self.site, self.ctx, "onboarding")
+        self.assertEqual(set(props.get("ouf.onboarding.files.media-types", "").split(",")),
+                         {"text/csv", "application/vnd.ms-excel",
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})
+        env = csv_config.mcp(self.site, self.ctx)
+        self.assertEqual(env["MCP_TABLE_REVIEW_ORIGIN"], self.ctx["urls"]["public"])
+        self.assertFalse(first_features.enabled("tableReview"))
+        self.assertEqual(env["OUF_MCP_TABLE_REVIEW_ENABLED"], "false")
+        self.assertFalse(human.TABLE_ROUTES)
+        self.assertNotIn("table-review", surfaces.ACTIONS)
+        self.assertFalse(any(k.startswith("ths-table-review-") for k in surfaces.ROUTES))
+        self.assertFalse(any(k.startswith("ouf.workflow.table-review.") for k in props))
 
     def test_features(self):
         from tools.site_profile import csv_config, first_features
@@ -140,7 +163,7 @@ class Readers(unittest.TestCase):
                             in first_features.FEATURES.values()))
         env = csv_config.mcp(self.site, self.ctx)
         self.assertEqual(env["OUF_ANALYSIS_CSV_LOCAL_LINKS_ENABLED"], "true")
-        self.assertEqual(env["OUF_MCP_TABLE_REVIEW_ENABLED"], "true")
+        self.assertEqual(env["OUF_MCP_TABLE_REVIEW_ENABLED"], str(first_features.enabled("tableReview")).lower())
         self.assertEqual(env["OUF_ANALYSIS_RUN_ENABLED"], "false")
         actual = {}
         for role in ("onboarding", "ingestion", "udp"):
@@ -208,6 +231,8 @@ class Readers(unittest.TestCase):
             self.assertEqual(page in human.PAGES, decisions[key])
             for cap in required:
                 self.assertEqual(cap in caps, decisions[key])
+                if key == "tableReview":
+                    self.assertEqual(cap in ctx["scopes"]["ths"], decisions[key])
                 self.assertNotIn(cap, ctx["scopes"]["human"])
         self.assertEqual("certificates" in a["clients"], decisions["certificates"])
         self.assertEqual("client-certificates" in site["secrets"], decisions["certificates"])

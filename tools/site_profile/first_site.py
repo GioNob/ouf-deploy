@@ -21,7 +21,8 @@ def gateway_defaults(names):
                 udpReadOwnerKeyEnv="UDP_OWNER_KEY", gatewayOperationalOwnerKeyEnv="GATEWAY_SUMMARY_KEY",
                 ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
     values = {"gateway."+name:value for name,value in refs.items()}
-    values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
+    values.update({"gateway.managedUploadMediaTypes":first_features.FILE_MEDIA_TYPES,
+                   "revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
                    "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
                    "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
     for name in names:
@@ -198,6 +199,9 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     with zipfile.ZipFile(inbox/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
         placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
     values = gateway_defaults(placeholders) | a["gateway"]["values"]
+    if "gateway.managedUploadMediaTypes" in placeholders:
+        require(values["gateway.managedUploadMediaTypes"] == first_features.FILE_MEDIA_TYPES,
+                "Gateway, formati di caricamento diversi dal primo sito")
     missing = placeholders - computed.keys() - values.keys() - {access.META, access.CHALLENGE}
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)

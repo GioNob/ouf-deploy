@@ -26,6 +26,7 @@ MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observatio
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def library_sources(*, ordinary=False):
+    yield "first_features.py", "tools/site_profile/first_features.py"
     shared = {"mandate", "store", "queue_inventory", "module_operation", "module_receipt", "gateway_policy",
               "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "d213",
               "apisix_runtime_key", "vertical_mock_admin"}

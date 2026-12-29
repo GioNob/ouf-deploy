@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 
 from prova_iam import Lab
 from tools.row_model_profiles import load, require
-from tools.site_profile import ontopia, ontopia_check
+from tools.site_profile import first_features, ontopia, ontopia_check
 
 PICKER = "/trusted-human/managed-files/"
 REVIEW = "/trusted-human/onboarding/"
@@ -64,6 +64,7 @@ class Sample:
         csv.writer(stream).writerows([HEADER, *self.rows])
         self.raw = stream.getvalue().encode()
         self.digest = "sha256:"+hashlib.sha256(self.raw).hexdigest()
+        self.table_digest = self.digest
         self.hidden = [OMIT, INVALID, "2025-02-31", *[r[1] for r in self.rows[-2:]],
                        *(r[i] for r in self.rows for i in (0,4,5))]
 
@@ -250,6 +251,8 @@ class Pilot:
             r = self.chat.send(self.base+"/mcp", "POST", json=body, headers=self.auth | headers)
             raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
             result = json.loads(raw)
+            if not first_features.enabled("tableReview"):
+                require("/trusted-human/table-review/" not in json.dumps(result), "Rinvio MCP a table-review")
             if expect_error:
                 require(result.get("id") == body["id"] and
                         (result.get("error", {}).get("code") == -32602 or
@@ -288,7 +291,7 @@ class Pilot:
             return r.json()
         return self.retry(read)
 
-    def post(self, path, view, body, upload=False, *, preview=False):
+    def post(self, path, view, body, upload=False, *, preview=False, excel_choice=None):
         headers = {"Origin":self.base, view["csrfHeader"]:view["csrfToken"], "Accept":"application/json"}
         args = dict(json=body)
         if upload or preview:
@@ -296,6 +299,9 @@ class Pilot:
                             "X-Content-SHA256":self.sample.digest})
             if upload and self.sample.mime == "text/csv":
                 headers["X-Confirmed-CSV"] = self.sample.digest
+            elif upload:
+                require(excel_choice, "Scelta Excel assente")
+                headers["X-Excel-Choice"] = excel_choice
             args = dict(data=body)
 
         def send():
@@ -326,6 +332,26 @@ class Pilot:
             return self.retry(decide)
         return self.retry(send)
 
+    def preview(self, ref, session):
+        path = PICKER+"upload?preview=1&handoff="+ref
+        preview = self.post(path, session, self.sample.raw, preview=True)
+        if self.sample.mime == "text/csv":
+            require(preview["columns"] == self.sample.header, "Intestazioni anteprima CSV")
+            return None
+
+        # The synthetic workbook has a known sheet and its header is on row one.
+        sheets = [s["index"] for s in preview["sheets"]
+                  if s["selectable"] and s["name"] == self.sample.markers["foglio"]]
+        require(len(sheets) == 1, "Foglio della prova non disponibile")
+        index, = sheets
+        selected = self.post(path+f"&sheet={index}&header=1", session, self.sample.raw, preview=True)
+        choice = selected.get("choice") or {}
+        require(not selected.get("rejection") and selected["sheetIndex"] == choice.get("sheetIndex") == index
+                and selected["headerRow"] == choice.get("headerRow") == 1
+                and re.fullmatch("sha256:[0-9a-f]{64}", choice.get("fingerprint", ""))
+                and [c["name"] for c in selected["columns"]] == self.sample.header, "Anteprima Excel cambiata")
+        return f"{index}:1:"+choice["fingerprint"]
+
     def human(self, human):
         picker = human["decisionKind"] == "CHOOSE_FILE"
         require(picker or human["decisionKind"] == "APPROVE_OR_REJECT", "Azione THS")
@@ -340,11 +366,10 @@ class Pilot:
             self.mark("selettore")
             path = PICKER+"upload?handoff="+ref
             session = self.get(PICKER+"session")
-            preview = self.post(path+"&preview=true", session, self.sample.raw, preview=True)
-            require(preview["columns"] == self.sample.header, "Intestazioni anteprima CSV")
-            answer = self.post(path, session, self.sample.raw, upload=True)
+            choice = self.preview(ref, session)
+            answer = self.post(path, session, self.sample.raw, upload=True, excel_choice=choice)
             if answer:
-                require(answer["status"] == "STAGED" and answer["mediaType"] == self.sample.mime, "Staging CSV")
+                require(answer["status"] == "STAGED" and answer["mediaType"] == "text/csv", "Staging CSV")
                 self.asset = str(UUID(answer["assetId"]))
             self.mark("upload")
         else:
@@ -365,7 +390,7 @@ class Pilot:
                 and card["lockVersion"] == progress["lockVersion"], "Sfida THS")
         require(card["reviewSnapshot"]["file"]["assetId"] == self.asset
                 and source["unitProfileRef"] == self.unit
-                and source["observed"]["fileHash"] == self.sample.digest
+                and source["observed"]["fileHash"] == self.sample.table_digest
                 and source["observed"]["rowCount"] == len(self.sample.rows)
                 and source["projection"]["header"] == self.sample.header, "Profilo CSV")
         require((card["source_id"],card["onboarding_version_id"]) == self.practice
@@ -463,6 +488,7 @@ class Pilot:
                 self.asset = args["assetId"]
             if name == "source.analysis.plan":
                 self.unit = args["unitProfileRef"]
+                require(self.unit["unitRef"] == "table:0", "Attesa la tabella CSV della pratica")
                 self.mark("profilo")
             if name == "source.onboarding.review.prepare":
                 # V2 hides practice IDs on ROW_MODEL. The offered command binds them to the analysis.

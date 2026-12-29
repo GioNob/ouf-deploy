@@ -10,7 +10,7 @@ from .generate import _write
 # A new tool must have its possible handoffs reviewed, including a deliberate empty list.
 PRACTICE = ("onboarding", "published-data", "ingestion-run-recovery", "resolution")
 ANALYSIS = ("managed-files/recovery", "onboarding", "semantic", "codelist-doubts")
-if first_features.enabled("tableReview"):
+if "table-review" in h.PAGES:
     ANALYSIS += ("table-review",)
 TOOLS = {
     **dict.fromkeys("""
@@ -34,9 +34,7 @@ TOOLS = {
 
 # Relative to the page. A wildcard route alone does not establish a working controller.
 ACTIONS = {
-    "table-review": ("review.js review.css api/x api/x/semantic",
-                     "api/x/patch api/x/submit api/x/confirm api/x/semantic/decision"),
-    "managed-files": ("session", "upload rejection"),
+    "managed-files": ("session picker.js", "upload rejection"),
     "managed-files/expiry": ("expiry.js expiry.css api/term api/preview", "api/term"),
     "managed-files/recovery": ("recovery.js recovery.css api/x/y api/x/y/ownership",
                                "api/x/y/resume api/x/y/budget api/x/y/cancel api/x/y/ownership"),
@@ -59,6 +57,9 @@ ACTIONS = {
     "codelist-doubts": ("review.js review.css api/page", "api/approve"),
     "onboarding/certificate-settings": ("settings.js settings.css api/settings", "api/preview api/settings"),
 }
+if "table-review" in h.PAGES:
+    ACTIONS["table-review"] = ("review.js review.css api/x api/x/semantic",
+                               "api/x/patch api/x/submit api/x/confirm api/x/semantic/decision")
 NEW_SCOPES = {
     **h.PROPOSAL_ROUTES,
     **h.TABLE_ROUTES,
@@ -94,6 +95,8 @@ SCOPES = {
 
 def check_review_routes(routes, client):
     require(bool(client), "Client THS assente")
+    require({rid for rid in routes if rid.startswith("ths-table-review-")} == h.TABLE_ROUTES.keys(),
+            "Rotte table-review discordanti")
     for rid, scope in NEW_SCOPES.items():
         body = routes.get(rid, {})
         labels, plugins = body.get("labels", {}), body.get("plugins", {})
@@ -148,6 +151,8 @@ def page_routes(name, routes, handlers):
 
 OUTSIDE = {"source-api": "Acquisizioni da gestionali e variazioni di schema",
            "csv-version": "Sostituzione di un elenco pubblicato"}
+if "table-review" not in h.PAGES:
+    OUTSIDE["table-review"] = first_features.FEATURES["tableReview"][2]
 
 
 def disabled(site, routes, props):
@@ -191,8 +196,11 @@ def check(site, staging, plan, routes, handlers, service, result):
     client = "spring.security.oauth2.client.registration.ouf-ths."
     require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
             and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")
-    expected = {"ouf.workflow.table-review."+key:value
-                for key, value in csv_config.table_review_urls(urls["services"]).items()}
+    prefix = "ouf.workflow.table-review."
+    expected = {prefix+key:value for key, value in csv_config.table_review_urls(urls["services"]).items()
+                if "table-review" in h.PAGES}
+    require({k:v for k,v in onb.items() if k.startswith(prefix)} == expected, "Configurazione table-review")
+    require(onb.get("ouf.onboarding.files.media-types") == first_features.FILE_MEDIA_TYPES, "Formati CSV ed Excel")
     terms = csv_config.term_settings(site["domain"], site["access"]["csvTerms"])
     expected.update({"ouf.onboarding.csv-terms."+k:v for k,v in terms.items()})
     expected.update({

@@ -27,6 +27,7 @@ def flatten(values, prefix=""):
 
 def mcp(site, ctx):
     urls = ctx["urls"]
+    # CSVTable, the picker and published-data links also validate this origin.
     env = dict(MCP_CSV_GATEWAY_AUDIENCE=site["audience"],
                MCP_GATEWAY_PRIVATE_ENDPOINT=urls["private"], MCP_GATEWAY_PRIVATE_CA_FILE="/config/ca.pem",
                MCP_GATEWAY_PRIVATE_CERT_FILE="/config/mcp.pem", MCP_GATEWAY_PRIVATE_KEY_FILE="/config/mcp.key",
@@ -181,6 +182,7 @@ def properties(site, ctx, role):
         if "nativeMode" in a["control"] and first_features.enabled("tableReview"):
             root["ouf.workflow.table-review"] = table_review_urls(urls["services"])
         if "nativeMode" in a["control"]:
+            root["ouf.onboarding.files.media-types"] = first_features.FILE_MEDIA_TYPES
             root["ouf.onboarding"]["csv_terms"] = term_settings(site["domain"], a["csvTerms"])
         if "tlsRows" in ctx and "certificateSettings" in a:
             rows = {k: dict(days=v["days"], advance=v["advance"]) if v["adapter"] == "storage"

@@ -148,7 +148,8 @@ def collect(root, source, cfg, run=run):
                 gateway_inventory(bundle)
                 names = {p["name"] for p in bundle["placeholders"]}
                 require("gateway.managedUploadMediaTypes" not in names or
-                        "gateway.managedUploadMediaTypes" in row["values"], "Manca gateway.managedUploadMediaTypes")
+                        row["values"].get("gateway.managedUploadMediaTypes") == first_features.FILE_MEDIA_TYPES,
+                        "Gateway, formati di caricamento diversi dal primo sito")
             continue
         d213._package(dict(module=name, ci=ci), name)
         with tempfile.TemporaryFile() as archive:
@@ -355,10 +356,7 @@ def bundle(cfg):
 
 
 def media_types(cfg):
-    import yaml
-    src = Path(cfg["sources"]["gateway"])
-    key = "gateway.managedUploadMediaTypes"
-    cfg["gateway"]["values"][key] = yaml.safe_load((src/"config/environments/dev.yaml").read_bytes())["values"][key]
+    cfg["gateway"]["values"]["gateway.managedUploadMediaTypes"] = first_features.FILE_MEDIA_TYPES
 
 
 def storage(cfg):

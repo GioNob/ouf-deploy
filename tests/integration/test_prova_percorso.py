@@ -62,7 +62,7 @@ class PathTest(unittest.TestCase):
                 continue
             p.human(handoff)
             preview, upload = p.ths.send.call_args_list
-            self.assertIn("preview", preview.args[0])
+            self.assertEqual(preview.args[0], p.base+pilot.PICKER+"upload?preview=1&handoff="+ref)
             self.assertNotIn("X-Confirmed-CSV", preview.kwargs["headers"])
             self.assertEqual(upload.args[0], p.base+pilot.PICKER+"upload?handoff="+ref)
             self.assertEqual(upload.kwargs["headers"]["X-Confirmed-CSV"], p.sample.digest)
@@ -70,6 +70,57 @@ class PathTest(unittest.TestCase):
             self.assertNotIn("X-OUF-File-Name", upload.kwargs["headers"])
             self.assertEqual(preview.kwargs["data"], upload.kwargs["data"])
             self.assertEqual(p.asset, asset)
+
+    def test_picker_confirms_selected_sheet_as_csv(self):
+        from tools.collaudo.sentinelle import Fixture
+        for ext, mime in (("xls", "application/vnd.ms-excel"),
+                          ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")):
+            for changed in (True, False):
+                with self.subTest(ext=ext, changed=changed):
+                    p = self.pilot()
+                    p.sample = Fixture("xlsx")
+                    # Transport only. The reader and its preview are doubles.
+                    p.sample.mime = mime
+                    p.sample.filename = "sample."+ext
+                    ref, asset = str(pilot.uuid4()), str(pilot.uuid4())
+                    p.get = Mock(return_value=dict(csrfHeader="X-CSRF", csrfToken="synthetic"))
+                    p.ths = Mock()
+                    sheets = [dict(index=0, name="other", selectable=True),
+                              dict(index=1, name=p.sample.markers["foglio"], selectable=True)]
+                    choice = dict(sheetIndex=0 if changed else 1, headerRow=1, fingerprint="sha256:"+"a"*64)
+                    selected = dict(sheetIndex=1, headerRow=1, choice=choice, rejection=None,
+                                    columns=[dict(name=k) for k in p.sample.header])
+                    p.ths.send.side_effect = [
+                        Mock(status_code=200, **{"json.return_value":dict(sheets=sheets, sheetIndex=-1)}),
+                        Mock(status_code=200, **{"json.return_value":selected}),
+                        Mock(status_code=201, **{"json.return_value":dict(status="STAGED", mediaType="text/csv", assetId=asset)})]
+                    action = dict(decisionKind="CHOOSE_FILE", reviewUrl=p.base+pilot.PICKER+"?handoff="+ref)
+                    if changed:
+                        with self.assertRaises(ValueError):
+                            p.human(action)
+                        self.assertEqual(p.ths.send.call_count, 2)
+                        continue
+                    p.human(action)
+                    first, preview, upload = p.ths.send.call_args_list
+                    self.assertEqual(first.args[0], p.base+pilot.PICKER+"upload?preview=1&handoff="+ref)
+                    self.assertEqual(preview.args[0], first.args[0]+"&sheet=1&header=1")
+                    headers = upload.kwargs["headers"]
+                    self.assertEqual(headers["X-Excel-Choice"], "1:1:"+choice["fingerprint"])
+                    self.assertNotIn("X-Confirmed-CSV", headers)
+                    self.assertEqual(headers["X-Content-SHA256"], p.sample.digest)
+                    self.assertNotEqual(p.sample.table_digest, p.sample.digest)
+                    self.assertEqual(p.asset, asset)
+
+    def test_chat_must_not_offer_old_table_review(self):
+        import json
+        p = self.pilot()
+        p.login, p.chat, p.auth = Mock(), Mock(), {}
+        def reply(url, method, **kwargs):
+            link = p.base+"/trusted-human/table-review/"
+            return Mock(text=json.dumps(dict(id=kwargs["json"]["id"], result=dict(content=[dict(text=link)]))))
+        p.chat.send.side_effect = reply
+        with self.assertRaisesRegex(ValueError, "table-review"):
+            p.rpc("tools/call", name=pilot.READ)
 
     def test_follow_wait_receipt_reopen(self):
         p = self.pilot()

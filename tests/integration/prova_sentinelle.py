@@ -76,7 +76,7 @@ class Pilot(path.Pilot):
             where = "mcp"
         elif route.startswith(path.PICKER):
             where = "ths_selettore"
-            if "preview=true" in url and response.status_code == 200:
+            if url.startswith(self.base+path.PICKER+"upload?preview=1&") and response.status_code == 200:
                 positive = ("intestazione",)
         elif route.startswith(path.REVIEW):
             where = "ths_scheda"
