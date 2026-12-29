@@ -1,0 +1,47 @@
+name: Certificati con servizi veri
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-tls.yml
+      - tests/integration/prova_tls.py
+      - tools/cert_autorenew/**
+      - tools/site_profile/renew.py
+      - tools/module_release/supervised_gate.py
+
+permissions:
+  contents: read
+
+jobs:
+  certificati:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Ambiente Linux
+        run: |
+          set -eu
+          test "${{ runner.environment }}" = github-hosted
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y openjdk-21-jdk-headless python3-yaml python3-requests python3-jsonschema
+          sudo update-alternatives --set keytool /usr/lib/jvm/java-21-openjdk-amd64/bin/keytool
+          sudo python3 - <<'PY'
+          import json, pathlib
+          path = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(path.read_bytes()) if path.exists() else {}
+          cfg.setdefault("labels", []).append("ouf.rehearsal=tls968")
+          path.write_text(json.dumps(cfg))
+          PY
+          sudo systemctl restart docker
+          apisix=$(python3 -c 'import json; print(json.load(open("tests/integration/prova-generale.json"))["images"]["apisix"])')
+          echo "APISIX=$apisix" >> "$GITHUB_ENV"
+          for image in "$apisix" python:3.12-slim; do
+            docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
+          done
+      - name: Prima emissione, rinnovo e cambio di autorità
+        run: sudo /usr/bin/python3 -B tests/integration/prova_tls.py --apisix "$APISIX"
+      - name: Giornale delle unità
+        if: failure()
+        run: sudo journalctl --no-pager -n 80 -u 'ouf-*' | cut -c1-240

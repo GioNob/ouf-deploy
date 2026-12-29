@@ -519,6 +519,8 @@
         "unitPatterns": [
           "ouf-authority-mandate-renewal.service",
           "ouf-authority-mandate-renewal.timer",
+          "ouf-catalog-egress.service",
+          "ouf-catalog-egress.timer",
           "ouf-certificati.service",
           "ouf-certificati.timer",
           "ouf-certificati@.service",
