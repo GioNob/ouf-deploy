@@ -50,7 +50,7 @@ Le stringhe vuote sono ammesse solo nelle opzioni del ramo IAM non scelto.
 | `sources` | Directory delle sorgenti revisionate di Onboarding, MCP e Gateway con i contratti e il costruttore SQLite M8. |
 | `a2Base` | JSON del custode per `--a2-base`, con repository, repositoryId, environmentId, reviewerIds, environment, branch, commit, runner, runnerName, socket, gateway e modules vuoto. |
 | `routes` | Proiezione privata `ouf.install-routes.v1` di `tools.site_profile.runner.routes`. Usare gli stessi ID logici dei workflow e gli stessi nomi ed etichette dei runner per ciascun host. |
-| `semanticService` | Nome del servizio libpq di sola lettura per il catalogo vivo. Predisporre la connessione con verifica completa di CA e nome e ruolo distinto dal proprietario, prima del passo catalogo. |
+| `semanticService` | Nome del servizio libpq temporaneo per il catalogo vivo. A5 verifica CA e nome e usa un ruolo di sola lettura distinto dal proprietario. |
 | `images` | ID locali completi `sha256:…` di APISIX, etcd, M8, control e, se gestito da OUF, Keycloak. Nessun pull automatico. |
 | `addresses` | IP statici liberi per gateway, public e iam sulla rete dei moduli, etcd sulla rete dedicata. Per IAM esterno lasciare vuoti indirizzo e immagine di Keycloak. |
 | `runner` | Percorsi dell'archivio Linux x64 fissato da `bootstrap-runner.sh` e di `tokenFile`, etichetta `label-…` e nome univoco di unità terminante in `.service`. L'archivio deve essere leggibile dall'account runner. |
@@ -172,10 +172,9 @@ Non aggiungere URL, credenziali o opzioni Git. Il ramo non modifica i pin inizia
 La fase `avvio` richiede la distinta di apertura ACKED e installa
 `ouf-ontopia.service` e `ouf-ontopia.timer`. Non occorre raggiungere Internet
 per avviare i servizi. Conservare il checkout verificato, l'inbox della generazione,
-il JDK 21, Git e il servizio libpq di lettura Semantic. Il lettore deve poter
-leggere le tabelle di `ontopia_check.HEAD`, inclusa `semantic_artifact`
-per riconciliare le mappe di valori delle pubblicazioni locali. Il laboratorio usa
-il lettore temporaneo A5. Il timer persistente si attiva al boot e ogni ora
+il JDK 21, Git e il client PostgreSQL. Anche con runner registrato, A5
+prepara la connessione temporanea con la proiezione `ontopia_check.HEAD`
+e revoca il lettore al termine della verifica. Il timer persistente si attiva al boot e ogni ora
 dopo l'avvio ordinato D-229. Il limite di sette giorni decorre dalla prima
 consegna o dall'ultimo controllo riuscito, anche se il commit era invariato.
 
@@ -359,7 +358,10 @@ le verifiche delle ricevute e le sonde avvengono in `prepara`. Il giornale
    dominio, token, consensi e mandati.
 5. Con apertura verificata, `finish` installa l'avvio ordinato e il guardiano. `ouf-accendi.service`
    è un alias dell'unica unità `ouf-platform-start.service`. Evitare due avviatori concorrenti.
-   Prima di finish il recupero dell'installazione richiede il rilancio. Il guardiano copre i
+   Per l'installazione da kit, `ouf-salvataggio-ripresa.service` riprende automaticamente
+   al boot e dopo le attese. Conservare il kit privato allo stesso percorso.
+   Il servizio rispetta le approvazioni HUMAN e le ricevute A2. Riparte dai CID
+   ammessi e termina quando installazione e programmazione sono concluse. Il guardiano copre i
    servizi della generazione attiva dopo finish. Per host distinti servono i rispettivi runner,
    connettività, trust e ricevute. La verifica di avvio esistente controlla i CID sul motore locale.
 

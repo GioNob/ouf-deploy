@@ -602,9 +602,18 @@ class Host:
                 from tools.site_profile import ontopia_check
                 seen = ontopia_check.publication(dict(self.site, bootstrapReceipts=batch["receipts"]),
                                                   cfg["semanticService"], batch["ontopia"])
-                require(all(batch["ontopia"][k] == v for k,v in seen.items()), "Catalogo cambiato")
+                opening = self.state["done"].get("apertura")
+                if not opening and self.state["pending"] == "apertura":
+                    if window.window(batch, A2/"state")["steps"][-2]["done"]:
+                        opening = contract.digest(batch)
+                if opening:
+                    require(contract.digest(batch) == opening, "Distinta di apertura cambiata")
+                    ontopia_check.continuity(batch["ontopia"], seen)
+                else:
+                    require(all(batch["ontopia"][k] == v for k,v in seen.items()), "Catalogo cambiato")
             recovery.check_memory(recovery.limits(batch["recovery"]))
             return batch
+        require(folder != self.live or "catalogo" not in self.state["done"], "Manca il sigillo di apertura")
         args = ["--require-access","--ontopia",cfg["policy"],"--authorization-sources",
                 *(cfg["sources"][k] for k in ("onboarding","mcp","gateway")),
                 "--a2-base", self.created/"a2.json" if folder == self.live else cfg["a2Base"]]
@@ -872,7 +881,7 @@ class Host:
                     "Verificare le cinque ricevute di bootstrap")
             base.database_files(batch)
             service.postgres(batch["instanceReceipt"]["postgresCid"])
-            if self.local and pending in ("moduli", "catalogo"):
+            if pending == "catalogo" or (self.local and pending == "moduli"):
                 # Power may have failed before the reader's finally block.
                 # Close it as soon as PostgreSQL is back, even if IAM must wait.
                 from scripts.a5 import lettura
@@ -881,8 +890,14 @@ class Host:
                 install_executor(self.created, self.work)
             return contract.digest(batch)
         if step == "moduli":
-            if expected:
-                return service.m8(expected)
+            roles = set(profile.GATED)-{"mcp"}
+            installed = {role for role in roles if (A2/"state"/("module-"+role+".installed")).exists()}
+            if expected or installed and (A2/"state/gateway-head").exists():
+                batch = self.compile(self.created)
+                require(contract.digest(batch) == done["banche"], "Distinta delle banche cambiata")
+                recovery.resume_modules(batch, A2/"state", roles=roles if expected else installed)
+                if expected:
+                    return service.m8(expected)
             batch = load(self.created/"d213.json")
             self.local_steps(batch, opening=False)
             return service.m8(expected)
@@ -891,15 +906,16 @@ class Host:
             return evidence.start(service, load(self.created/"d213.json"), expected)
         if step == "catalogo":
             from scripts.a5 import lettura
-            reader = (lettura.service(self.root, load(self.created/"d213.json"), "semantic",
-                                      self.cfg["semanticService"]) if self.local else contextlib.nullcontext())
-            with reader:
+            with lettura.service(self.root, load(self.created/"d213.json"), "semantic", self.cfg["semanticService"]):
                 batch = self.compile(self.live)
             if batch["ontopia"]["phase"] != "ACKED":
                 raise TimeoutError
             return install_executor(self.live,self.work)
         if step == "apertura":
             batch = load(self.live/"d213.json")
+            # MCP dipende dai lettori e dal profilo installato nella fase catalogo.
+            if expected or (A2/"state/module-mcp.installed").exists():
+                recovery.resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
             return contract.digest(batch)
         if step == "caddy":
@@ -1028,7 +1044,7 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         return 0
     except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError) as exc:
         print("Motivo", diagnostics.reason(exc), file=sys.stderr)
-        print("In attesa del servizio o della ricevuta. Ripetere lo stesso comando", file=sys.stderr)
+        print("In attesa del servizio o della ricevuta", file=sys.stderr)
         return 75
     except Stop as exc:
         if exc.args and diagnostics.code(exc.args[0]):

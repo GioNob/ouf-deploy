@@ -90,6 +90,58 @@ def limits(spec):
                 memoryBytes={s["name"]: s["memoryBytes"] for s in spec["services"].values()})
 
 
+TRANSIENT = {"OPERATION_BUSY", "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT"}
+
+
+def resume_modules(batch, state, *, roles):
+    """Riaccende soltanto i moduli della fase già ammessi da A2."""
+    from tools.platform_restart import controller, identity
+    require(roles and roles <= set(profile.GATED), "Fase moduli non riconosciuta")
+    for directory in (STATE, STATE/"receipts", STATE/"incidents"):
+        profile.custody(directory.parent, stat.S_ISDIR)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        profile.private_dir(directory)
+    with identity.maintenance_lock(site=True):
+        active, levels = {}, []
+        for group in profile.ORDER:
+            members = []
+            for role in group:
+                if role not in roles:
+                    continue
+                proof = window.install_receipt(batch, state, role)
+                require(proof, "Ricevuta modulo mancante "+role)
+                p = batch["modules"][role]
+                name = p["container"]
+                require(batch["recovery"]["services"][role]["name"] == name, "Modulo discordante")
+                active[name] = proof["cid"]
+                members.append(window.module_member(state, role, p, dict(timeoutSeconds=3, budgetSeconds=240)))
+            if members:
+                levels.append(dict(timeoutSeconds=300, containers=members))
+        binary = "/usr/bin/docker"
+        cfg = dict(docker=dict(path=binary, sha256=install.filehash(binary)),
+                   dockerSocket=batch["instance"]["dockerSocket"], receipts=str(STATE/"receipts"),
+                   incidents=str(STATE/"incidents"), inventoryTimeoutSeconds=120, stopTimeoutSeconds=180,
+                   governedElsewhere=[], generation=dict(active=active, retained={}),
+                   recovery=limits(batch["recovery"]), levels=levels)
+        check_memory(cfg["recovery"])
+        ctl = controller.Controller(cfg, profile.sha(profile.canonical(cfg)), Docker(cfg))
+        # Entrambi i lock sono già esclusivi. Non riaprirli passando da run().
+        ctl.allow_start()
+        plan = ctl.plan("start")
+        if plan["reasons"]:
+            raise profile.Held(plan["reasons"][0][0])
+        report = dict(schema="ouf.platform-restart-receipt.v1", mode="apply", action="start",
+                      startedAt=controller.stamp(), profileSha256=ctl.profile_hash, plan=plan,
+                      planSha256=profile.sha(profile.canonical(plan)), recovery=True, events=[])
+        try:
+            ctl.execute(plan, report, False)
+        except profile.Held as error:
+            if str(error) in TRANSIENT:
+                raise TimeoutError from None
+            raise
+        controller.receipt(cfg["receipts"], dict(report, status="SUCCEEDED"))
+
+
 def compile_profile(batch, state, binary, docker_factory=Docker):
     flow = window.window(batch, state)
     require(flow["steps"][-2]["done"] and batch["ontopia"]["phase"] == "ACKED", "Apertura incompleta")
@@ -244,7 +296,7 @@ def activate(args, commit):
         except (ValueError, TypeError):
             result = None
         if (error.returncode == 1 and isinstance(result, dict) and result.get("status") == "HELD"
-                and result.get("reason") in ("OPERATION_BUSY", "READINESS_TIMEOUT", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT")):
+                and result.get("reason") in TRANSIENT):
             raise TimeoutError from None
         raise
     started = json.loads(output)

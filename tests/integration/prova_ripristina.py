@@ -170,19 +170,68 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(host,"wake"))
         self.use(patch.object(host,"ingress",gate))
         self.use(patch.object(host,"verify_site",side_effect=[cli.SiteHeld("SAMPLE_DRIFT"),None,None]))
-        self.use(patch.object(host,"notice",side_effect=lambda path,on:None))
-        for _ in range(len(failures)+2):
+        from scripts.a5 import ripresa, services
+        rescue = self.root/"support"
+        rescue.mkdir()
+        for filename in cli.FILES:
+            (rescue/filename).touch()
+        key = rescue/"custode"
+        key.touch(mode=0o600)
+        binary = self.root/"age"
+        binary.touch()
+        self.use(patch.multiple(host, ISSUE=self.root/"issue",NOTICE=self.root/"notice"))
+        self.use(patch.multiple(cli,ROOT=self.root/"backups"))
+        self.use(patch.object(cli,"locked"))
+        self.use(patch.object(cli,"custody"))
+        self.use(patch.object(cli,"schedule"))
+        self.use(patch.object(cli.shutil,"which",return_value=str(binary)))
+        self.use(patch.object(cli,"private_identity"))
+        opening = self.use(patch.object(cold,"opened"))
+        opening.return_value.__enter__.return_value = (data,type("Tar",(),dict(size=1))())
+        self.use(patch.object(services,"install_units"))
+        self.use(patch.object(services,"run",return_value="enabled"))
+        self.use(patch.object(ripresa,"MARKER",host.RESUME))
+        self.use(patch.object(ripresa,"digest",return_value="b"*64))
+        self.use(patch.object(ripresa,"trusted"))
+        self.use(patch("tools.platform_restart.profile.custody"))
+        self.use(patch("tools.platform_restart.profile.sync_dir"))
+        self.use(patch.object(ripresa.subprocess,"check_output",
+            side_effect=lambda args,**kw: data["revision"].encode() if "HEAD" in args else b""))
+        finish = cold.Journal.finish
+        def final_cut(journal):
+            finish(journal)
+            raise InterruptedError
+        self.use(patch.object(cold.Journal,"finish",final_cut))
+        def launch(args):
+            self.assertEqual(args[3],cli.SCRIPT)
+            cli.run(list(map(str,args[4:])))
+            return 0
+        self.use(patch.object(ripresa.subprocess,"call",side_effect=launch))
+        # Un solo comando operatore. Il boot successivo vede il supporto
+        # smontato. Nessun nuovo passo finché non ricompare nello stesso punto.
+        with self.assertRaises(InterruptedError):
+            cli.run(["ripristina",str(rescue),str(key),"d"*64])
+        key.rename(rescue/"offline")
+        with self.assertRaises(TimeoutError):
+            ripresa.dispatch(read_json(host.RESUME))
+        (rescue/"offline").rename(key)
+        for _ in range(len(failures)+3):
             try:
-                host.restore(data,type("Tar",(),dict(size=1))(),"d"*64,lambda cfg:None)
+                ripresa.dispatch(read_json(host.RESUME))
             except (InterruptedError,cli.SiteHeld) as error:
                 if isinstance(error,cli.SiteHeld):
                     self.assertEqual(str(error),"SAMPLE_DRIFT")
                 journal = read_json(host.JOURNAL)
-                self.assertFalse(journal["finished"])
+                if journal["finished"]:
+                    self.assertTrue(host.NOTICE.exists())
+                    opening.reset_mock()
+                    key.unlink()
                 if "verified" not in journal["done"]:
                     self.assertNotIn(False,closed)
             else:
                 break
+        opening.assert_not_called()
+        self.assertFalse(host.RESUME.exists() or host.ISSUE.exists() or host.NOTICE.exists())
         self.assertFalse(failures)
         self.assertTrue(read_json(host.JOURNAL)["finished"])
         self.assertFalse(closed[-1])

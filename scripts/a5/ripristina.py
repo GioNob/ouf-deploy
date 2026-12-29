@@ -20,7 +20,7 @@ from capture import cold, transfer
 from capture.contract import Held, MIB, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from tools.platform_restart.profile import Held as SiteHeld
-from scripts.a5 import sito_freddo as host
+from scripts.a5 import sito_freddo as host, ripresa
 from scripts.a5.campione import CHECKS, compare
 
 ROOT = Path("/var/backups/ouf-a5")
@@ -78,7 +78,8 @@ def units(script=None):
     files = {}
     for suffix, calendar, action in [("", "*-*-* 02:30:00", "salva"), ("-controllo", "hourly", "controlla")]:
         label = NAME+suffix
-        post = "" if suffix else f"ExecStopPost=/usr/bin/systemctl --no-block start {NAME}-riaccendi.service\n"
+        post = "" if suffix else ("RestartMode=direct\nRestartForceExitStatus=76\nRestartSec=15min\n"
+                                  f"ExecStopPost=/usr/bin/systemctl --no-block start {ripresa.UNIT}\n")
         alarm = "" if suffix else f"OnFailure={NAME}-avviso.service\n"
         files[label+".service"] = (
             "[Unit]\nAfter=network-online.target docker.service ouf-platform-start.service\n"
@@ -88,21 +89,11 @@ def units(script=None):
         files[label+".timer"] = (
             f"[Timer]\nOnCalendar={calendar}\nPersistent={persistent}\n[Install]\nWantedBy=timers.target\n")
     files[NAME+"-riaccendi.path"] = (
-        f"[Path]\nPathExists={host.RESUME}\n[Install]\nWantedBy=multi-user.target\n")
-    files[NAME+"-riaccendi.service"] = (
-        f"[Unit]\nAfter={host.BOOT}\nStartLimitIntervalSec=0\nConditionPathExists={host.RESUME}\n"
-        f"[Service]\nType=oneshot\nTimeoutStartSec=infinity\nExecStart={command} riaccendi\n"
-        "Restart=on-failure\nRestartSec=30s\n")
-    # A missed night must never trigger another outage during boot.
-    files[NAME+"-ripresa.service"] = (
-        f"[Unit]\nAfter={host.BOOT}\nBefore={NAME}.service {NAME}-controllo.service\n"
-        f"[Service]\nType=oneshot\nExecStart={command} scarta\n"
-        "Restart=on-failure\nRestartSec=60s\nRestartPreventExitStatus=2\n"
-        "[Install]\nWantedBy=multi-user.target\n")
+        f"[Path]\nPathExists={host.RESUME}\nUnit={ripresa.UNIT}\n[Install]\nWantedBy=multi-user.target\n")
     files[NAME+"-avviso.service"] = (
         "[Service]\nType=oneshot\nExecStart=/usr/bin/logger -p daemon.alert -- "+ALARM+"\n"
         "ExecStart=/usr/bin/wall -n "+ALARM+"\n")
-    return {host.UNITS/k:v.encode() for k,v in files.items()}
+    return {host.UNITS/k:v.encode() for k,v in files.items()} | {host.UNITS/ripresa.UNIT:ripresa.unit()}
 
 
 def schedule(cfg):
@@ -117,9 +108,9 @@ def schedule(cfg):
     if not CONFIG.exists():
         save(CONFIG, cfg)
     require(config(CONFIG) == cfg, "PROFILE_CHANGED")
-    services.install_units(units(script))
-    services.run("systemctl", "enable", NAME+"-ripresa.service")
-    require(services.run("systemctl", "is-enabled", NAME+"-ripresa.service") == "enabled", "BOOT_CLEANUP")
+    services.install_units(units(script) | ripresa.files(host.UNITS))
+    services.run("systemctl", "enable", ripresa.UNIT)
+    require(services.run("systemctl", "is-enabled", ripresa.UNIT) == "enabled", "BOOT_CLEANUP")
     services.enabled(NAME+"-riaccendi.path")
     for name in (NAME, NAME+"-controllo"):
         services.enabled(name+".timer")
@@ -213,6 +204,29 @@ def discard_partial():
 
 
 def save_site():
+    path = ROOT/"tentativo.json"
+    previous = read_json(path) if path.exists() else {}
+    start = time.time()
+    # La morte del processo lascia una prova negativa finché una copia
+    # verificata non viene pubblicata. Mai modificare la conferma del PC.
+    pending = dict(state="RUNNING", since=start, failure=previous.get("failure"))
+    save(path, pending)
+    try:
+        result = capture()
+    except host.MirrorBusy:
+        since = previous["since"] if previous.get("state") == "DEFERRED" else start
+        save(path, dict(pending, state="DEFERRED", since=since))
+        print("Copia rinviata durante il cambio OntoPiA", file=sys.stderr)
+        raise
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc,(Held,SiteHeld)) and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__
+        save(path, dict(state="FAILED", since=start, failure=reason))
+        raise
+    save(path, dict(state="OK", since=start))
+    return result
+
+
+def capture():
     cfg = cipher(config(CONFIG))
     partial = discard_partial()
     previous = list_runs()
@@ -228,6 +242,7 @@ def publish(partial, cfg):
     require(not os.path.lexists(ROOT/name), "RUN_COLLISION")
     partial.rename(ROOT/name)
     sync_dir(ROOT)
+    save(ROOT/"pubblicata.json", dict(folder=name, when=time.time()))
     if not ACK.exists():
         return
     record = read_json(ACK)
@@ -326,6 +341,21 @@ def pc_task(arguments, sid):
     return xml.tostring(task, encoding="utf-16", xml_declaration=True)
 
 
+def verify_recipient(folder, identity, keygen):
+    from scripts.a5 import consegna
+    require(identity.is_file() and not identity.resolve().is_relative_to(folder.resolve()), "PRIVATE_IDENTITY")
+    consegna.build(folder)
+    key = read_json(folder/"servizi.json").get("backupRecipient")
+    require(key and re.fullmatch(RECIPIENT, key), "PUBLIC_RECIPIENT")
+    ssh = key.startswith("ssh-")
+    command = ["ssh-keygen","-y","-f",str(identity)] if ssh else [keygen,"-y",str(identity)]
+    public = subprocess.check_output(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     timeout=15).decode().strip()
+    require(len(public.splitlines()) == 1 and
+            (key.split()[:2] == public.split()[:2] if ssh else key == public), "RECIPIENT_MISMATCH")
+    return "Destinatario del kit verificato"
+
+
 def schedule_pc(peer, generation, folder, identity, age):
     import csv
     import tempfile
@@ -406,11 +436,20 @@ def locked(*, wait=False):
         os.close(fd)
 
 
+def private_identity(path):
+    custody(path)
+    require(not path.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
+
+
 def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action",required=True)
     for name in ("salva","ultima","controlla","riaccendi","scarta"):
         subs.add_parser(name)
+    check = subs.add_parser("verifica-prelievo")
+    check.add_argument("folder", type=Path)
+    check.add_argument("identity", type=Path)
+    check.add_argument("--age-keygen", default="age-keygen")
     subs.add_parser("programma").add_argument("profilo", type=Path)
     ack = subs.add_parser("conferma")
     ack.add_argument("folder")
@@ -427,6 +466,8 @@ def run(argv):
             sub.add_argument("pin")
         sub.add_argument("--age", default="age")
     a = parser.parse_args(argv)
+    if a.action == "verifica-prelievo":
+        return verify_recipient(a.folder,a.identity,a.age_keygen)
     if a.action == "programma-prelievo":
         return schedule_pc(a.peer,a.generation,a.folder,a.identity,a.age)
     if a.action == "preleva":
@@ -444,19 +485,38 @@ def run(argv):
             return "Controllo rinviato, operazione in corso"
     with locked(wait=a.action == "riaccendi"):
         if a.action == "ripristina":
-            custody(a.identity)
-            require(not a.identity.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
+            if host.cleanup_finished(a.pin):
+                if host.RESUME.exists():
+                    marker = read_json(host.RESUME)
+                    require(marker["phase"] == "RESTORE" and marker["pin"] == a.pin, "OTHER_RESTORE")
+                    ripresa.transition(host.RESUME, "IDLE")
+                return "OK"
+            if not a.identity.exists() or not all((a.folder/name).is_file() for name in FILES):
+                print("ATTESA supporto protetto assente. Rimontarlo nello stesso percorso.",file=sys.stderr)
+                raise TimeoutError
+            private_identity(a.identity)
             if not host.JOURNAL.exists():
                 require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
-            with cold.opened(a.folder,a.pin,a.identity,a.age,off_host=True) as (data,tar):
-                host.restore(data,tar,a.pin,schedule)
+            binary = Path(shutil.which(a.age) or a.age).resolve(strict=True)
+            custody(binary)
+            with cold.opened(a.folder,a.pin,a.identity,binary,off_host=True) as (data,tar):
+                def arm():
+                    custody(SCRIPT)
+                    ripresa.arm("RESTORE", a.folder, a.pin, data["revision"], code=str(REPO),
+                                identity=str(a.identity.resolve()), age=str(binary))
+                host.restore(data,tar,a.pin,schedule,arm=arm)
+            ripresa.transition(host.RESUME, "IDLE")
             return "OK"
         if a.action == "riaccendi":
-            return host.resume()
+            host.resume()
+            private_dir(ROOT)
+            discard_partial()
+            return
         if a.action == "programma":
             return schedule(config(a.profilo))
         private_dir(ROOT)
         if a.action == "scarta":
+            require(not host.RESUME.exists(), "RESUME_SITE_FIRST")
             discard_partial()
             return
         if a.action == "salva":
@@ -474,13 +534,15 @@ def main(argv):
         result = run(argv)
         print(json.dumps(result or "OK"))
         return 0
+    except host.MirrorBusy:
+        return 76
     except (TimeoutError, BlockingIOError, ConnectionError, http.client.IncompleteRead, subprocess.TimeoutExpired):
-        print("ATTESA, ripetere lo stesso comando",file=sys.stderr)
+        print("ATTESA", file=sys.stderr)
         return 75
     except Exception as exc:
         if (isinstance(exc,socket.gaierror) and exc.errno == socket.EAI_AGAIN or
                 isinstance(exc,subprocess.CalledProcessError) and exc.returncode == 75):
-            print("ATTESA, ripetere lo stesso comando",file=sys.stderr)
+            print("ATTESA",file=sys.stderr)
             return 75
         # Never pass through paths, process arguments, SQL, identities or service payloads.
         reason = str(exc) if isinstance(exc,(Held,SiteHeld)) and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__

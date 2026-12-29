@@ -284,6 +284,38 @@ class Delivery(unittest.TestCase):
                     live=live, terms=self.policy["terms"],
                     run=["run","sha256:gen","DONE",True,True], schemes=schemes)
 
+    def test_sealed_after_opening(self):
+        from scripts.a5 import services
+        row = self.observation()
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        delivery.update(check.reconcile(row,"tenant",delivery))
+        batch = dict(ontopia=delivery, receipts=dict(semantic=dict(status="CREATED")), instanceReceipt={}, recovery={})
+        original = digest(batch)
+        host = services.Host.__new__(services.Host)
+        host.work, host.live = self.root, self.root/"live"
+        host.created, host.draft = self.root/"created", self.root/"draft"
+        host.cfg, host.site, host.plan = dict(semanticService="semantic"), dict(tenant="tenant"), "plan"
+        host.live.mkdir()
+        (host.live/"d213.json").write_text(json.dumps(batch))
+        from scripts.a5.consegna import hashes
+        (host.work/"live.files").write_text(digest([host.plan,hashes(host.live)]))
+        row.update(head="human",preserved=True)
+        catalog = dict(json.loads(row["live"]["manifest"]), publicationSetId="human")
+        row["live"].update(epoch=4, publication_set_id="human",event_id="human-event",
+                           manifest=json.dumps(catalog),catalog_hash=ontopia.hash_json(catalog))
+        with patch.object(services.m,"checked_file"), patch.object(services,"load",return_value=batch), \
+                patch.object(d213,"database_result",return_value=dict(instanceReceipt={},bootstrapReceipts=batch["receipts"])), \
+                patch.object(services.recovery,"limits"), patch.object(services.recovery,"check_memory"), \
+                patch.object(check,"query",return_value=row):
+            host.state = dict(done={}, pending="catalogo")
+            with self.assertRaises(services.Stop):
+                host.compile(host.live)
+            host.state["done"]["apertura"] = original
+            self.assertEqual(digest(host.compile(host.live)),original)
+            row["preserved"] = False
+            with self.assertRaises(ValueError):
+                host.compile(host.live)
+
     def test_weekly_human_head_keeps_release_indices_and_acks_its_own_event(self):
         row = self.observation()
         row["frame"][1] = row["release"][2] = 1
@@ -322,6 +354,31 @@ class Delivery(unittest.TestCase):
             proof()
         row["prior_ack"] = True
         self.assertEqual(proof()["publicationSetId"], "human")
+
+    def test_restored_current_release_and_later_human_ack(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 4
+        active = dict(frameGeneration=4, epoch=2, publicationSetId="new", generation="sha256:gen",
+                      catalogHash=row["live"]["catalog_hash"], releaseSetId="new", publishedFrame=4)
+        delivery = dict(policy=self.policy,frame="frame",destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"],baseEpoch=1)
+        site = dict(tenant="tenant",bootstrapReceipts=dict(semantic=dict(status="CREATED")))
+        def read():
+            with patch.object(check,"query",return_value=row):
+                return check.publication(site,"semantic",delivery,current=active)
+        self.assertEqual(read()["publicationSetId"],"new")
+        row.update(head="human",preserved=True)
+        catalog = dict(json.loads(row["live"]["manifest"]), publicationSetId="human")
+        row["live"].update(epoch=4, publication_set_id="human",event_id="human-event",
+                           manifest=json.dumps(catalog),catalog_hash=ontopia.hash_json(catalog))
+        self.assertEqual(read()["publicationSetId"],"human")
+        row["live"]["state"] = "READY"
+        with self.assertRaises(TimeoutError):
+            read()
+        row["live"]["state"] = "ACKED"
+        active["epoch"] = 5
+        with self.assertRaises(ValueError):
+            read()
 
     def test_weekly_waits_for_stable_index_run(self):
         row = self.observation()

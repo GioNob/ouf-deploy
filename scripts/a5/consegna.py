@@ -47,6 +47,10 @@ come riferimento locale. Il DNS della rete deve risolvere macchina, API e IAM.
 Il comando **python3 scripts/a5/consegna.py funzioni** elenca le decisioni.
 In parametri.json backupRecipient è la chiave pubblica age per il sito dedicato
 con Keycloak, anche con runner registrato. Senza chiave ouf-salute segnala le copie spente.
+Prima della consegna, sul PC del custode eseguire dalla revisione del kit
+**python -I -B scripts/a5/ripristina.py verifica-prelievo CARTELLA_KIT IDENTITA**.
+Conservare la chiave privata fuori dal kit. In caso di discordanza correggere il destinatario
+e ricomporre il kit prima di trasferirlo o programmare il prelievo.
 In parametri.json postgres accetta memoryMiB, sharedBuffersMiB e maxConnections.
 Il sito nel pacchetto contiene i minimi per la verifica offline. La destinazione
 calcola il piano effettivo prima di preparare la macchina. Predisporre DNS e
@@ -54,7 +58,8 @@ fiducia TLS dei client. Trasferire la cartella intera in un percorso privato roo
 Verificare l'impronta di SHA256SUMS con quella ricevuta dal custode separatamente.
 Dalla cartella eseguire come root **sh installa.sh --piano-postgres** per
 vedere le risorse e i valori senza installare. Per installare, **sh installa.sh**. Conservare cartella e giornali.
-75 indica attesa. Dopo la decisione o il ripristino ripetere lo stesso comando.
+75 indica attesa. La ripresa è automatica anche al riavvio. Lasciare la cartella
+disponibile allo stesso percorso fino al completamento.
 2 richiede una correzione. Non ripetere manualmente machine.py dopo i servizi.
 
 Per ogni decisione esaminare il piano indicato. Solo dopo l'approvazione umana,

@@ -584,8 +584,52 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
             self.assertEqual((args.mode, args.receipt), ("enable", start["receipt"]))
             system.assert_any_call(meta["systemctl"],"enable","--now","ouf-guardian.timer")
 
+    def test_a5_only_receipted_modules_before_boot(self):
+        roles = profile.GATED
+        modules = {k:dict(container=k, journal="/journal/"+k, resilience=dict(restart=True),
+                          readiness=dict(port=8443,path="/ready")) for k in roles}
+        batch = dict(modules=modules,instance=dict(dockerSocket="/run/docker.sock"),
+                     recovery=dict(reserveMiB=1,services={k:dict(name=k,memoryBytes=64<<20) for k in roles}))
+        engine = Engine(dict(levels=[dict(containers=[dict(containerName=k) for k in roles])],governedElsewhere=[]))
+        for row in engine.rows.values():
+            row["memory"] = 64<<20
+        receipts = {k:dict(cid=engine.rows[k]["cid"]) for k in roles}
+        mcp = receipts.pop("mcp")
+        def gate(gate, name, row, docker, context, **options):
+            self.assertTrue(options["locked"])
+            self.assertEqual(gate["identity"]["module"], name)
+            context.update(planSha256=row["cid"])
+            return dict(command=["app"],imageId="image",entrypoint=["gate"])
+        def state(step,gate,deadline):
+            row = engine.rows[step["containerName"]]
+            return (row["startedAt"], 123), "application" if row.get("open") else "armed"
+        def signal(step, *args):
+            engine.rows[step["containerName"]]["open"] = True
+        engine.gate_state = state
+        self.enterContext(patch.object(site,"STATE",self.root))
+        self.enterContext(patch.object(profile,"custody"))
+        self.enterContext(patch.object(profile,"private_dir"))
+        self.enterContext(patch.object(identity,"maintenance_lock"))
+        self.enterContext(patch.object(identity,"resolve",side_effect=gate))
+        self.enterContext(patch.object(window,"install_receipt",side_effect=lambda b,s,k:receipts.get(k)))
+        self.enterContext(patch.object(site,"Docker",return_value=engine))
+        self.enterContext(patch.object(install,"filehash",return_value="a"*64))
+        self.enterContext(patch.object(Controller,"signal_gate",side_effect=signal))
+        probe = self.enterContext(patch("tools.platform_restart.controller.application_ready",return_value=True))
+        site.resume_modules(batch,self.root,roles=set(roles)-{"mcp"})
+        self.assertEqual(engine.changes,[("start",role) for role in roles if role != "mcp"])
+        receipts["mcp"] = mcp
+        site.resume_modules(batch,self.root,roles={"mcp"})
+        self.assertEqual(engine.changes,[("start",role) for role in roles])
+        self.assertEqual(probe.call_count,5)
+        receipts["mcp"] = dict(cid="b"*64)
+        with self.assertRaisesRegex(profile.Held,"GENERATION_CID_DRIFT"):
+            site.resume_modules(batch,self.root,roles={"mcp"})
+        self.assertEqual(len(engine.changes),5)
+
     def test_first_start_retries_only_temporary_failures(self):
-        for reason, expected in (("READINESS_TIMEOUT", TimeoutError), ("TARGET_CHANGED", subprocess.CalledProcessError)):
+        for reason, expected in (("READINESS_TIMEOUT", TimeoutError), ("READINESS_NOT_UP", TimeoutError),
+                                 ("TARGET_CHANGED", subprocess.CalledProcessError)):
             failure = subprocess.CalledProcessError(1, ["ouf-accendi"], json.dumps(dict(status="HELD", reason=reason)))
             with patch.object(window, "load", return_value=dict(systemctl="/bin/systemctl")), \
                     patch.object(site,"launchers",return_value={}), patch.object(install,"systemctl"), \
@@ -595,6 +639,22 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
                     site.activate(SimpleNamespace(), "a"*40)
                 self.assertLess(start.call_args.kwargs["timeout"], 3600)
                 enable.assert_not_called()
+
+    def test_finish_two_readiness_delays_then_success(self):
+        error = subprocess.CalledProcessError(1, ["ouf-accendi"],
+            json.dumps(dict(status="HELD",reason="READINESS_NOT_UP")))
+        started = json.dumps(dict(status="SUCCEEDED", receipt="apply-"+"b"*32+".json"))
+        with patch.object(window,"load",return_value=dict(systemctl="/bin/systemctl")), \
+                patch.object(site,"launchers",return_value={}), \
+                patch.object(install,"systemctl",side_effect=["","","","","enabled","active"]), \
+                patch.object(install,"administer") as enable, \
+                patch.object(site.subprocess,"check_output",side_effect=[error,error,started]):
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    site.activate(SimpleNamespace(),"a"*40)
+                enable.assert_not_called()
+            site.activate(SimpleNamespace(),"a"*40)
+            enable.assert_called_once()
 
     def test_failed_first_start_never_enables(self):
         meta = dict(systemctl="/bin/systemctl", python="/usr/bin/python3", receipts="/a", incidents="/b",

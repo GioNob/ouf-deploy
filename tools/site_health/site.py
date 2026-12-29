@@ -103,7 +103,7 @@ def reconstruction():
         journal = load(path)
         if journal["finished"] is not True or journal["pending"] is not None:
             return Result(1, "ricostruzione a metà · il ripristino non è concluso",
-                          "OUF conserva i passi completati", "riprendere il ripristino dalla stessa copia")
+                          "OUF conserva i passi completati", "lasciare il supporto protetto montato per la ripresa automatica")
     return Result(0, "nessuna ricostruzione in sospeso")
 
 
@@ -111,20 +111,72 @@ def night(folder, now):
     path = STATE/"ouf-riaccensione.json"
     if not path.exists():
         return Result(0, "nessuna copia in corso")
-    enabled = load(path)
-    if not isinstance(enabled, list) or "ouf-platform-start.service" not in enabled:
+    marker = load(path)
+    legacy = isinstance(marker,list)
+    if legacy:
+        marker = dict(phase="COPY", enabled=marker)
+    phase = marker["phase"]
+    if phase in ("INSTALL","RESTORE"):
+        return Result(0, "nessuna copia in corso")
+    if phase not in ("COPY","WAKE") or "ouf-platform-start.service" not in marker["enabled"]:
         raise ValueError
-    start = path.stat().st_mtime
+    start = marker.get("since", path.stat().st_mtime)
     fresh(start, now, now)
-    # capture_locked salva il promemoria prima del fermo. restart_until_ready
-    # toglie la pausa prima di wake e il promemoria solo al successo.
-    waking = not recovery.COPY_PAUSE.exists() and (folder/".in-corso/manifest.json").is_file()
-    cause = ("riaccensione in corso dopo la copia · OUF riprova automaticamente" if waking else
-             "copia notturna · moduli fermi per il salvataggio")
+    if phase == "WAKE":
+        reason = marker.get("failure")
+        if reason:
+            if not re.fullmatch(r"[a-zA-Z0-9_]{1,64}(?: [a-zA-Z0-9_.-]{1,80})?", reason):
+                raise ValueError
+            return Result(2, "riaccensione fallita · "+reason, "OUF riprova automaticamente",
+                          "verificare il servizio e la ricevuta di avvio", since=start)
+        return Result(int(now-start >= 3600), "riaccensione in corso dopo la copia", since=start)
+    if not legacy and not recovery.COPY_PAUSE.exists():
+        return Result(int(now-start >= 6*3600), "copia in attesa di arresto o ripresa", since=start)
+    cause = "copia notturna · moduli fermi per il salvataggio"
     if now-start >= 6*3600:  # TimeoutStartSec di ouf-salvataggio.service
         return Result(1, cause+" · oltre il tempo previsto di 6 ore", maintenance=True,
                       human="controllare i servizi di salvataggio e riaccensione", since=start)
     return Result(0, cause, since=start, maintenance=True)
+
+
+def attempt(folder, now):
+    path = folder/"tentativo.json"
+    if not path.exists():
+        return None
+    row = load(path)
+    since = row["since"]
+    fresh(since, now, now)
+    if row.get("failure"):
+        if not re.fullmatch("[A-Za-z0-9_]+", row["failure"]):
+            raise ValueError
+        return Result(1, "ultimo salvataggio fallito · "+row["failure"], since=since)
+    if row["state"] == "DEFERRED":
+        if now-since < 6*3600:
+            return None
+        return Result(1, "copia rinviata da oltre 6 ore per cambio OntoPiA", since=since)
+    if row["state"] == "RUNNING":
+        if now-since < 6*3600:
+            return None
+        return Result(1, "salvataggio interrotto o oltre 6 ore", since=since)
+    if row["state"] != "OK":
+        raise ValueError
+    return Result(0, "ultimo salvataggio verificato e pubblicato")
+
+
+def permissions(root):
+    path = root/"journal/policy/status.json"
+    if not path.exists():
+        return Result(1, "osservazione della politica assente")
+    row = load(path)
+    if row.get("state") == "REVIEW":
+        detail = "Permesso tecnico revocato o identità di servizio diversa"
+        cause = detail if row.get("reason") == detail else "politica o ruoli da verificare"
+        return Result(1, "REVIEW · "+cause, human="verificare la decisione sui permessi")
+    if row.get("state") == "WAIT":
+        return Result(1, "lettura dei permessi in attesa")
+    if "completedAt" not in row:
+        raise ValueError
+    return Result(0, "permessi tecnici verificati")
 
 
 def altered():
@@ -169,6 +221,11 @@ def integrity(folder, now):
             return Result(1, "verifica di integrità incoerente con le copie conservate",
                           human="controllare le date e le impronte delle copie")
     # Fra pubblicazione e primo controllo orario può esserci anche una rotazione.
+    published = folder/"pubblicata.json"
+    if published.exists():
+        row = load(published)
+        if row["folder"] == names[-1] and latest <= row["when"] <= now:
+            latest = row["when"]
     if 0 <= now-latest < 3600:
         return None
     return Result(1, "verifica di integrità assente o riferita ad altre copie",
@@ -395,6 +452,7 @@ class Site:
                 binding != dict(root=root.as_posix(), batchSha256=digest(batch))):
             raise ValueError
         self.receipts = batch["receipts"]
+        self.check("Permessi CSV", permissions, root)
         self.check("Gateway", gateway, root)
         self.check("OntoPiA", mirror, root, batch)
         files = batch["access"]["files"]
@@ -432,6 +490,7 @@ class Site:
             # L'assenza delle sonde sospese non chiude gli episodi già aperti.
             return self.rows
         if "directory" in spec:
+            self.check("Tentativo di copia", attempt, Path(spec["directory"]), self.now)
             self.check("Programmazione copie", schedule)
             self.check("Integrità copie", integrity, Path(spec["directory"]), self.now)
         self.check("Generazione", self.generation)

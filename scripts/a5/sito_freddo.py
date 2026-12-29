@@ -9,9 +9,9 @@ import sys
 import time
 
 from capture import cold
-from capture.contract import canonical, digest_file, read_json, require, sha
+from capture.contract import Held, canonical, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
-from scripts.a5 import machine as m, campione
+from scripts.a5 import machine as m, campione, ripresa
 from tools.platform_restart import recovery
 
 UNITS = Path("/etc/systemd/system")
@@ -20,7 +20,7 @@ BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
 JOURNAL = m.RESTORE
 STAGE = Path("/.ouf-ripristino")
-RESUME = Path("/var/lib/ouf-riaccensione.json")
+RESUME = ripresa.MARKER
 
 
 def command(*args, wait=False, timeout=600, locks=None):
@@ -34,9 +34,25 @@ def command(*args, wait=False, timeout=600, locks=None):
         env = dict(env, OUF_COPY_SITE_FD=str(site), OUF_COPY_EXECUTOR_FD=str(executor))
     result = subprocess.run(args, **options, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=timeout)
     if result.returncode:
+        if args == ("/usr/local/sbin/ouf-accendi",):
+            # Il plan scrive FERMO <codice> e apply la ricevuta JSON.
+            stopped = re.match(rb"FERMO ([A-Z0-9_]{1,64})(?:\s|$)", result.stdout)
+            if stopped:
+                raise WakeFailure(stopped.group(1).decode())
         if b"RELEASE_TRANSACTION_OPEN" in result.stdout:
             print("Rilascio in corso, manutenzione non disponibile",file=sys.stderr)
             raise BlockingIOError
+        if args == ("/usr/local/sbin/ouf-accendi",):
+            try:
+                report = json.loads(result.stdout)
+                code = report["reason"]
+                if report["status"] == "HELD" and re.fullmatch("[A-Z0-9_]{1,64}", code):
+                    name = report.get("container") or ""
+                    if re.fullmatch("[a-zA-Z0-9_.-]{1,80}", name):
+                        code += " "+name
+                    raise WakeFailure(code)
+            except (TypeError, ValueError, KeyError):
+                pass
         if wait or result.returncode == 75 or any(k in result.stdout for k in (
                 b"OPERATION_BUSY", b"READINESS_TIMEOUT", b"LEVEL_TIMEOUT", b"DOCKER_TIMEOUT")):
             raise TimeoutError
@@ -76,18 +92,34 @@ def roots(gen):
     return dict(paths=paths, units=units, enabled=enabled)
 
 
-def mirror(root, batch, services):
+class WakeFailure(Exception):
+    pass
+
+
+class MirrorBusy(BlockingIOError):
+    pass
+
+
+def mirror(root, batch, services, *, verify=False):
     from tools.site_profile import ontopia_refresh
     row = ontopia_refresh.Update(root, batch, services["semanticService"],
                                  services["runner"].get("mode") == "locale").read()
+    if row.get("reason") in ("SWITCH", "RETURN"):
+        raise MirrorBusy
+    if verify:
+        active = row["active"]
+        ontopia_refresh.publication(root, batch, services["semanticService"], active, active["frame"],
+                                    active["baseEpoch"], current=active)
     return {key:row[key] for key in ("active","previous")}
 
 
-def catalogue(root):
+def catalogue(root, *, verify=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
     from tools.module_release import instance
     from tools.site_profile import keycloak, d213
     batch = read_json(root/"servizi/live/d213.json")
+    delivery = read_json(Path("/opt")/(root.name+"-media")/"servizi.json")
+    current_mirror = mirror(root, batch, delivery, verify=verify)
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     services = batch["recovery"]["services"]
@@ -128,9 +160,9 @@ def catalogue(root):
             "GATEWAY_PARTIAL")
     versions = {name:m.checked_file(Path(name)) for name in m.BINARIES}
     require(sha(canonical(versions)) == read_json(m.STATE)["done"]["docker"], "RUNTIME_VERSION")
-    delivery = read_json(Path("/opt")/(site["access"]["installationId"]+"-media")/"servizi.json")
+    require(site["access"]["installationId"] == root.name, "A5_GENERATION")
     return dict(images=images, databases=sorted(databases), system=peer["system"],
-                mirror=mirror(root,batch,delivery),
+                mirror=current_mirror,
                 gateway=sha(canonical(sorted([row["key"], row["value"]] for row in data["kvs"]))),
                 public=digest_file(root/"public/apisix.yaml"))
 
@@ -142,20 +174,26 @@ def companions(enabled):
 def wake(enabled, locks=None):
     command("systemctl","start","containerd.service","docker.service", wait=True)
     command("/usr/local/sbin/ouf-accendi", timeout=3600, locks=locks)
-    if companions(enabled):
-        command("systemctl","start",*companions(enabled),wait=True)
+    auxiliaries(enabled)
+
+
+def auxiliaries(enabled):
+    # L'osservatore scrive REVIEW prima di uscire con 2. Non rieseguire
+    # l'accensione né sovrascrivere la decisione per quell'esito.
+    for unit in companions(enabled):
+        try:
+            command("systemctl", "start", unit, wait=True, timeout=90)
+        except Exception as exc:
+            print("Servizio ausiliario da verificare", unit, type(exc).__name__, file=sys.stderr)
 
 
 def resume(locks=None):
-    # Acceso -> riservato -> pausa in /run -> copia -> riaccensione -> acceso.
-    # Il marcatore precede il primo stop. Il finally mantiene entrambi i lock
-    # durante i tentativi. Se muore il processo, la .path avvia solo la
-    # riaccensione, appena si libera /srv. Al reboot la pausa sparisce e
-    # subentra l'avvio ordinato, con la richiesta ancora su disco.
-    # Uno stop esplicito ha sempre la precedenza.
     from tools.platform_restart.identity import maintenance_lock
     if not RESUME.exists():
         return
+    marker = read_json(RESUME)
+    if isinstance(marker,dict) and marker["phase"] not in ("COPY","WAKE"):
+        raise BlockingIOError
     if locks is None:
         with maintenance_lock(site=True) as owned:
             return restart_until_ready(owned)
@@ -167,7 +205,14 @@ def restart_until_ready(locks):
     while RESUME.exists():
         try:
             custody(RESUME)
-            enabled = read_json(RESUME)
+            marker = read_json(RESUME)
+            enabled = marker if isinstance(marker,list) else marker["enabled"]
+            if isinstance(marker,list) or marker["phase"] == "COPY":
+                try:
+                    ripresa.transition(RESUME, "WAKE", since=time.time(), failure=None)
+                except OSError:
+                    # Anche con il disco pieno la piattaforma deve riaccendersi.
+                    print("Fase di riaccensione non registrata", file=sys.stderr)
             recovery.COPY_PAUSE.unlink(missing_ok=True)
             # Il registro salute è nell'archivio. Solo a tar chiuso può tornare
             # a scrivere, anche se wake deve ancora riprovare per ore.
@@ -181,13 +226,18 @@ def restart_until_ready(locks):
             if recovery.stopping("/var/lib/ouf-platform/receipts"):
                 # Anche lo spegnimento esplicito ha bisogno del motore.
                 command("systemctl","start","containerd.service","docker.service", wait=True)
-                if companions(enabled):
-                    command("systemctl","start",*companions(enabled),wait=True)
+                auxiliaries(enabled)
             else:
                 wake(enabled, locks)
-            RESUME.unlink()
-            sync_dir(RESUME.parent)
+            ripresa.transition(RESUME, "IDLE", woken=True)
         except Exception as exc:
+            safe = isinstance(exc,WakeFailure) or (isinstance(exc, Held)
+                                                  and re.fullmatch("[A-Z0-9_]{1,64}",str(exc)))
+            reason = str(exc) if safe else type(exc).__name__
+            try:
+                ripresa.transition(RESUME, "WAKE", failure=reason)
+            except Exception:
+                print("Scrittura esito riaccensione non riuscita", file=sys.stderr)
             print("Riaccensione in attesa", type(exc).__name__, "nuovo tentativo fra", delay, "s",
                   file=sys.stderr, flush=True)
             time.sleep(delay)
@@ -208,7 +258,7 @@ def executables(gen, machine):
     from scripts.a5.consegna import encode
     files = {f"opt/{gen}-deploy/{path}":digest_file(base/path) for path in (
         "scripts/a5/machine.py", "scripts/a5/install-docker.sh", "scripts/a5/ripristina.py",
-        "scripts/a5/sito_freddo.py", "tools/capture/cold.py")}
+        "scripts/a5/sito_freddo.py", "scripts/a5/ripresa.py", "tools/capture/cold.py")}
     files[f"opt/{gen}-media/macchina.json"] = sha(encode(machine))
     return files
 
@@ -244,11 +294,12 @@ def backup(cfg, folder):
     require(Path(store["root"]).is_relative_to(root) and
             any((Path(store["root"])/store["dataDir"]).iterdir()), "MISSING_STORAGE")
     require(not RESUME.exists(), "RESUME_SITE_FIRST")
+    measured = catalogue(root)
     sample = cfg["sample"]
     if sample is None:
         sample = campione.choose(read_json(root/"servizi/live/d213.json"))
     info.update(generation=gen, sample=sample, account=m.accounts(machine, True),
-                catalogue=catalogue(root), witnesses=campione.measure(root, sample))
+                catalogue=measured, witnesses=campione.measure(root, sample))
     require(info["account"], "ACCOUNTS")
     # Refuse the outage if even the allocated source blocks would consume the reserve.
     size = int(command("du","-scx","-B1","--",*info["paths"],timeout=1800).splitlines()[-1].split()[0])
@@ -256,7 +307,7 @@ def backup(cfg, folder):
     pin = stopped_copy(cfg, folder, info)
     cold.verify_archives(folder, pin)
     # Reject a witness that changed while draining requests.
-    verify_site(root, info)
+    verify_site(root, info, restoring=False)
     return pin
 
 
@@ -265,17 +316,32 @@ def stopped_copy(cfg, folder, info):
     try:
         with maintenance_lock(site=True) as locks:
             return capture_locked(cfg, folder, info, locks)
+    except MirrorBusy:
+        raise
     except BlockingIOError:
+        # Il timer potrebbe avere acquisito i blocchi fra misura e prenotazione.
+        # Una transizione già registrata mantiene la stessa scadenza di rinvio.
+        check_mirror(info)
         print("Manutenzione occupata, copia rinviata", file=sys.stderr)
         raise
+
+
+def check_mirror(info):
+    if "catalogue" in info:
+        root = generation(info["generation"])
+        batch = read_json(root/"servizi/live/d213.json")
+        current = mirror(root, batch, read_json(Path(info["paths"][0])/"servizi.json"))
+        if current != info["catalogue"]["mirror"]:
+            raise MirrorBusy
 
 
 def capture_locked(cfg, folder, info, locks):
     enabled = info["enabled"]
     require(not recovery.stopping("/var/lib/ouf-platform/receipts"), "STOP_REQUESTED")
+    check_mirror(info)
     # Anche un rilascio interrotto può avere un giornale aperto senza un processo.
     command("/usr/local/sbin/ouf-spegni","--prova",timeout=600,locks=locks)
-    save(RESUME, enabled)
+    ripresa.transition(RESUME, "COPY", enabled=enabled, generation=info.get("generation"))
     begin = time.monotonic()
     stopped = sealed = None
     try:
@@ -307,8 +373,8 @@ def capture_locked(cfg, folder, info, locks):
                   f"riavvio {end-sealed:.2f}s · fermo complessivo {end-begin:.2f}s", file=sys.stderr)
 
 
-def verify_site(root, data):
-    require(catalogue(root) == data["catalogue"], "CATALOGUE_DRIFT")
+def verify_site(root, data, *, restoring=True):
+    require(catalogue(root, verify=restoring) == data["catalogue"], "CATALOGUE_DRIFT")
     campione.compare(data["witnesses"], campione.measure(root, data["sample"]))
 
 
@@ -376,8 +442,7 @@ def inventory(data):
     campione.compare(data["witnesses"], data["witnesses"])
 
 
-NOTICE = Path("/etc/motd.d/90-ouf-ripristino")
-ISSUE = Path("/etc/issue.d/90-ouf-ripristino.issue")
+NOTICE, ISSUE = ripresa.NOTICE, ripresa.ISSUE
 RULES = Path("/var/lib/ouf-ripristino.nft")
 
 
@@ -386,10 +451,8 @@ def notice(path, pending):
     if pending:
         path.parent.mkdir(mode=0o755, exist_ok=True)
         sync_dir(path.parent.parent)
-        put(path, ("OUF - ricostruzione a metà, rimonta il supporto e rilancia questo comando "
-                   "dalla stessa revisione con gli stessi parametri\n"
-                   'python3 -I -B scripts/a5/ripristina.py ripristina "$COPIA" "$IDENTITA" "$PIN"\n'
-                   ).encode(), mode=0o644)
+        put(path, ("OUF - ricostruzione in corso. Ripresa automatica. Se manca il supporto protetto, "
+                   "ripristinare il montaggio nello stesso percorso.\n").encode(), mode=0o644)
     elif path.exists():
         path.unlink()
         sync_dir(path.parent)
@@ -426,7 +489,21 @@ def ingress(root, closed):
         sync_dir(RULES.parent)
 
 
-def restore(data, tar, pin, schedule):
+def cleanup_finished(pin):
+    if not os.path.lexists(JOURNAL):
+        return False
+    custody(JOURNAL)
+    journal = read_json(JOURNAL)
+    require(journal["binding"][:2] == [pin,digest_file(Path("/etc/machine-id"))], "OTHER_OR_FINISHED_RESTORE")
+    if journal["finished"] is not True:
+        return False
+    require(journal["pending"] is None, "RESTORE_INCOMPLETE")
+    notice(ISSUE, False)
+    notice(NOTICE, False)
+    return True
+
+
+def restore(data, tar, pin, schedule, *, arm=None):
     inventory(data)
     require(data.get("revision") == revision(), "DEPLOY_REVISION")
     gen = data["generation"]
@@ -440,17 +517,19 @@ def restore(data, tar, pin, schedule):
         require(p.parent.resolve() == p.parent, "TARGET_LINK")
     machine_id = digest_file(Path("/etc/machine-id"))
     if not os.path.lexists(JOURNAL):
-        require(not list(Path("/srv").glob("*/machine.json")) and not list(UNITS.glob("ouf-*"))
+        require(not list(Path("/srv").glob("*/machine.json")) and not any(p.name != ripresa.UNIT for p in UNITS.glob("ouf-*"))
                 and not list(Path("/opt").glob("*-media")), "SITE_EXISTS")
-        require(not any(os.path.lexists(p) for p in [*paths, STAGE, RESUME]), "SITE_EXISTS")
+        require(not any(os.path.lexists(p) for p in [*paths, STAGE]), "SITE_EXISTS")
         m.runtime({}, False)
         m.account_ids(machine, data["account"], False)
         m.accounts(machine, False)
-        notice(ISSUE, True)
-        notice(NOTICE, True)
     else:
         custody(JOURNAL)
+    if arm:
+        arm()
     journal = cold.begin(JOURNAL, pin, [*paths, STAGE], machine_id)
+    notice(ISSUE, True)
+    notice(NOTICE, True)
     def extract():
         if os.path.lexists(STAGE):
             private_dir(STAGE)
@@ -492,5 +571,4 @@ def restore(data, tar, pin, schedule):
         STAGE.rmdir()
     journal.state["transfer"] = data["transfer"]
     journal.finish()
-    notice(ISSUE, False)
-    notice(NOTICE, False)
+    cleanup_finished(pin)

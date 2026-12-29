@@ -87,10 +87,11 @@ class Night(unittest.TestCase):
         def retry(seconds):
             self.command.assert_any_call("systemctl", "start", "ouf-salute.timer", wait=True, timeout=15)
             self.now += seconds
-            self.sample(0, "riaccensione in corso dopo la copia")
-            self.generation.assert_not_called()
+            self.sample(2, "riaccensione fallita")
+            self.generation.assert_called()
 
-        with patch.object(host.cold, "seal", side_effect=capture), \
+        with patch.object(host.time, "time", side_effect=lambda:self.now), \
+                patch.object(host.cold, "seal", side_effect=capture), \
                 patch.object(host, "wake", side_effect=[TimeoutError, TimeoutError, None]) as wake, \
                 patch.object(host.time, "sleep", side_effect=retry):
             host.capture_locked({}, partial, dict(enabled=[host.BOOT, "ouf-salute.timer"]), (1, 2))
@@ -99,7 +100,63 @@ class Night(unittest.TestCase):
         self.sample(0, "in attesa di prelievo")
         backup.integrity(self.ack, self.now)
         self.assertEqual(self.sample(0, "OUF — sano"), {})
-        self.assertEqual(self.mail, [])
+        self.assertEqual(len(self.mail), 2)
+
+    def test_failed_attempt_does_not_replace_yesterdays_success(self):
+        self.now += 86400
+        backup.integrity(self.ack, self.now)
+        with patch.object(backup, "config", side_effect=backup.Held("CAPTURE_FREE_SPACE")), \
+                patch.object(backup.time, "time", return_value=self.now), self.assertRaises(backup.Held):
+            backup.save_site()
+        self.assertEqual(site.load(backup.ACK), self.ack)
+        self.sample(1, "CAPTURE_FREE_SPACE")
+        with patch.object(backup, "config"), patch.object(backup, "cipher", return_value=dict(minFreeMiB=0,keep=3)), \
+                patch.object(host, "backup", side_effect=lambda cfg,path:self.seal(path)), \
+                patch.object(backup, "status"), patch.object(backup.time, "time", return_value=self.now):
+            backup.save_site()
+        self.assertEqual(self.sample(0, "in attesa di prelievo"), {})
+        self.assertEqual(len(self.mail), 2)
+
+    def test_deferral_does_not_move_deadline_or_erase_failure(self):
+        with patch.object(backup.time,"time",side_effect=lambda:self.now), \
+                patch.object(backup,"capture",side_effect=host.MirrorBusy):
+            for delay in (0, 900, 6*3600-901):
+                self.now += delay
+                with self.assertRaises(host.MirrorBusy):
+                    backup.save_site()
+                self.assertIsNone(site.attempt(self.root, self.now))
+            self.now += 1
+            self.sample(1,"copia rinviata")
+            backup.save(self.root/"tentativo.json", dict(state="FAILED",since=self.now,failure="ENCRYPT"))
+            with self.assertRaises(host.MirrorBusy):
+                backup.save_site()
+            self.sample(1,"ENCRYPT")
+
+    def test_long_capture_grace_starts_at_publication(self):
+        self.now += 86400
+        self.seal(self.root/".in-corso")
+        captured = self.now
+        self.now += 65*60
+        with patch.object(backup.time, "time", return_value=self.now):
+            backup.publish(self.root/".in-corso", dict(keep=3))
+        self.assertEqual(int(backup.list_runs()[-1])//1000000, captured)
+        self.assertIsNone(site.integrity(self.root, self.now+60))
+        self.assertEqual(site.integrity(self.root, self.now+3600).level, 1)
+
+    def test_no_manifest_three_wake_failures(self):
+        def retry(seconds):
+            self.now += seconds
+            result = site.night(self.root, self.now)
+            self.assertFalse(result.maintenance)
+            self.assertEqual(result.level, 2)
+            self.assertIn("READINESS_NOT_UP", result.cause)
+        with patch.object(host.cold, "seal", side_effect=backup.Held("CAPTURE_FREE_SPACE")), \
+                patch.object(host, "wake", side_effect=[backup.Held("READINESS_NOT_UP")]*3+[None]), \
+                patch.object(host.time, "time", side_effect=lambda:self.now), \
+                patch.object(host.time, "sleep", side_effect=retry) as wait, self.assertRaises(backup.Held):
+            host.capture_locked({}, self.root, dict(enabled=[host.BOOT]), (1, 2))
+        self.assertEqual(wait.call_count, 3)
+        self.assertFalse(host.RESUME.exists())
 
     def test_existing_episode_survives_pause(self):
         path = self.root/"integrita.json"
@@ -274,6 +331,14 @@ class Automatic(unittest.TestCase):
         salute.configure(root, root, backup)
         self.assertEqual(cfg.read_bytes(), initial)
         self.assertIn(str(storage), json.loads(initial)["volumes"])
+        configured = dict(json.loads(initial), smtp=dict(host="relay.example", to="a@example.org"))
+        cfg.write_text(json.dumps(configured, indent=2))
+        salute.configure(root, root, backup)
+        self.assertEqual(json.loads(cfg.read_bytes()), configured)
+        self.assertEqual(salute.receipt(configured), contract.digest(json.loads(initial)))
+        cfg.write_text(json.dumps(dict(configured, reserveMiB=999)))
+        with self.assertRaises((services.Stop, ValueError)):
+            salute.configure(root, root, backup)
 
     def test_installer_always_starts_monitor(self):
         batch = {"status":"CREATED"}
