@@ -180,4 +180,9 @@ if __name__ == "__main__":
         import traceback
         for frame in traceback.extract_tb(exc.__traceback__)[-3:]:
             print(Path(frame.filename).name, frame.lineno, type(exc).__name__)
+        # The PostgreSQL proof already closes its own vocabulary. Print only its exact record.
+        sys.path.insert(0, str(kit.REPO/"tests/integration"))
+        from prova_postgres import RECORD
+        if RECORD.fullmatch(str(exc)):
+            print(exc)
         sys.exit(2)
