@@ -1,15 +1,15 @@
 {
   "runs": {
-    "gateway": ["ouf-api-gateway", "4ab925b45149949647c336aeec89c04b8d0605c4", 52275571521, "gateway-authority-image"],
-    "udp": ["ouf-udp-object-resolution", "7e84d41884d6d7e966b680981a829140a77f3b06", 52258551000, "udp-governed-image"],
-    "ingestion": ["ouf-ingestion-runtime", "2c10c1fe40a18a6f44e604685f2cc7421f254e92", 52275568290, "ingestion-governed-image"],
-    "mcp": ["ouf-mcp-server", "638104d02459dcec4fb15cf0e1c585ff5482f10d", 52295406061, "acquisition-mcp-image", "mcp-release-evidence"],
-    "onboarding": ["ouf-source-onboarding", "64a3c5f0a2aed0ab979f69682a1297efd2f23814", 52298955408, "source-onboarding-governed-image"],
-    "semantic": ["ouf-semantic-registry", "48753d10c6d49b755d41191fa6db5199ff53f6fc", 52261761560, "semantic-registry-governed-image"]
+    "gateway": ["ouf-api-gateway", "818ee0f6c3662238f54270ddbd8cc8108fde1327", 52550959209, "gateway-authority-image"],
+    "udp": ["ouf-udp-object-resolution", "22f70e9353c9edb570af467ac8c32c39581fc224", 52564146673, "udp-governed-image"],
+    "ingestion": ["ouf-ingestion-runtime", "1eb26009604f2ba9f834284c5e5e34dab2cab02e", 52563580258, "ingestion-governed-image"],
+    "mcp": ["ouf-mcp-server", "dc47d836499e7bab2f4a2316ccca1998a8467246", 52567280823, "acquisition-mcp-image", "mcp-release-evidence"],
+    "onboarding": ["ouf-source-onboarding", "7cf0c254f20b142b43908bf79bec5a1ba44ef6db", 52565967376, "source-onboarding-governed-image"],
+    "semantic": ["ouf-semantic-registry", "69d1d588719e80ed43b873caf1160825e978b66d", 52560465425, "semantic-registry-governed-image"]
   },
   "sha256": {
-    "gateway": null, "m8": "5dcb19328f54c7bd3075f1ea6aa2d6edb63bd7b9f366c3334a48b779ac8e1bdf", "udp": "dc5b8ecc263f18b04881e2f5e2a549dd01fee964854e255bbdd8a9ad36bf2575", "ingestion": "03569f528fc690906aa2ac1b64a068bbd6dc3deff253fc44a3bfb090247c7685", "mcp": "e6cd28590b2ead23aeeb69fa678f754770e2e082ea4411f30de6ba2f24f571cd",
-    "evidence": "997415c161c8a7d28bd66b20ab1b26d52d7f62a5703496e27c5f899f7e5b34a5", "onboarding": "1b93f3f0910d3a90aa4886185754b3de300c500a1abee5b4326fc9146087ed79", "semantic": "63fba57dc14e8ef1c2461419cdbdb30829f08767e7bcd5d51ea79e21d23f786e", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+    "gateway": null, "m8": "57434148669ef767f52ea1beec73def2c85beb3f8b56806ed5ced4c3f00ed55a", "udp": "5277eedd63514382a157c3d5fbdf041c5505fee0192e711e7fe0bffc12c80184", "ingestion": "fe519ca6fa3f577f91f2eddda7a58790528cf38d69525fd3b01d5870794e104c", "mcp": "a258e3879d909f3e829f2970508dec439c54c0488308751b24451c3946993156",
+    "evidence": "556b5d0faa41e6d86ff7f72edfbb3b8d10494623446b91485ae5887805c97e4a", "onboarding": "5fbb994178cd64d6f5e4ec82ff34ade4be4b704ca54504c5a75c5975203eebbd", "semantic": "d4e57557a3257fa6cf9c9c802c3d572867418238e20633f55a9fa924151deb08", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
   },
   "images": {
     "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
