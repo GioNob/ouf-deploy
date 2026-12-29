@@ -209,11 +209,15 @@ class Controller:
                         source = gate["identity"]
                         context = step["release"] = dict(owner=source.get("module", source["source"]))
                         try:
-                            gate = identity.resolve(gate, name, target, self.docker, context)
+                            gate = identity.resolve(gate, name, target, self.docker, context, locked=True)
                         except Held as error:
                             if isinstance(error, identity.OpenTransaction):
                                 context["residual"] = error.residue
-                            reasons.append([str(error), name])
+                                context["message"] = str(error)
+                            else:
+                                detail = identity.ReleaseError("journal", context.get("planSha256"))
+                                context["message"] = str(detail.describe(context["owner"]))
+                            reasons.append([error.code if isinstance(error, identity.ReleaseError) else str(error), name])
                             steps.append(step)
                             continue
                     self.gates[name] = gate
@@ -276,6 +280,10 @@ class Controller:
             raise GateHeld("UNEXPECTED_GATE_RELEASE")
         if self.clock() >= deadline:
             raise GateHeld("GATE_VERIFICATION_TIMEOUT")
+        self.signal_gate(step, generation, deadline, event)
+        return generation
+
+    def signal_gate(self, step, generation, deadline, event):
         cid = step["observation"]["cid"]
         event["gate"] = "signal_unconfirmed"
         try:
@@ -283,7 +291,6 @@ class Controller:
         except Held:
             raise GateHeld("SIGNAL_UNCONFIRMED") from None
         event["gate"] = "signal_issued"
-        return generation
 
     def gated_ready(self, step, member, generation, deadline, *, check_started=False):
         require(self.clock() < deadline, "READINESS_NOT_UP")
@@ -324,6 +331,9 @@ class Controller:
                 report["container"] = name
                 raise Held("READINESS_NOT_UP")
 
+    def change(self, action, step, deadline):
+        self.docker.change(action, step["observation"]["cid"], deadline)
+
     def level(self, action, steps, report, generations, gate_deadlines, started):
         number = steps[0]["level"]
         deadline = self.clock() + self.cfg["levels"][number - 1]["timeoutSeconds"]
@@ -356,7 +366,7 @@ class Controller:
                             peer = self.docker.inspect(excluded["cid"], deadline)
                             require(peer["name"] == excluded["name"], "GOVERNED_CONTAINER_CHANGED")
                             require(not peer["running"], "GOVERNED_CONTAINER_RUNNING")
-                    self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
+                    self.change(action, step, gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
                     raise
@@ -469,6 +479,7 @@ class Controller:
             except identity.OpenTransaction as error:
                 report.update(owners=sorted({s.get("module", s["source"]) for s in sources}),
                               residual=error.residue)
+                report["message"] = str(error.describe(", ".join(report["owners"])))
                 raise
             plan = self.plan(action)
             report["plan"] = plan
@@ -481,6 +492,9 @@ class Controller:
                 reason, name, *_ = plan["reasons"][0]
                 report["container"] = name
                 report["level"] = next((s["level"] for s in plan["steps"] if s["containerName"] == name), None)
+                for step in plan["steps"]:
+                    if step["containerName"] == name and "message" in step.get("release", {}):
+                        report["message"] = step["release"]["message"]
                 raise Held(reason)
             if mode != "plan":
                 if is_boot:
@@ -490,7 +504,7 @@ class Controller:
                 self.execute(plan, report, is_boot)
             report["status"] = "PLAN_READY" if mode == "plan" else "SUCCEEDED"
         except Held as error:
-            report["reason"] = str(error)
+            report["reason"] = error.code if isinstance(error, identity.ReleaseError) else str(error)
             if isinstance(error, GateHeld):
                 report["gateReason"] = error.detail
         except (ValueError, OSError):
@@ -506,5 +520,7 @@ class Controller:
 def incident(directory, report):
     entry = dict(schema="ouf.platform-restart-incident.v1", code="PLATFORM_BOOT_START_FAILED",
                  at=stamp(), level=report["level"], container=report["container"], reason=report["reason"])
+    if "message" in report:
+        entry["message"] = report["message"]
     print("<3>" + canonical(entry).decode(), file=sys.stderr, flush=True)
     persist(directory, f"incident-{uuid.uuid4().hex}.json", entry)
