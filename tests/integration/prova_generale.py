@@ -161,7 +161,10 @@ def prepare(root, cfg, label):
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
     aux = prefix+"-store"
-    deposit = cfg.get("storageSubnet", "172.29.233.0/24")
+    deposit = cfg.get("storageSubnet", "172.29.234.0/24")
+    # Docker refuses overlapping networks with the same answer as a passing fault.
+    require(not any(ipaddress.IPv4Network(deposit).overlaps(other) for other in
+                    (subnet, ipaddress.IPv4Network(ETCD_SUBNET))), "Rete del deposito separata")
     storage_id = network(prefix+"-s3", deposit, label)
     save(root/"networks.json", {prefix:net, aux:network(aux, ETCD_SUBNET, label), prefix+"-s3":storage_id})
     recovery = dict(cfg["recovery"], etcd=dict(name=prefix+"-etcd", port=2379, network=aux, memoryMiB=256))
