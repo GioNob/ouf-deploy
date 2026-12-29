@@ -233,6 +233,22 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(any(g["capabilityId"] == ROW and g.get("servicePrincipalId") ==
                             case.plan["clients"]["onboarding"] for g in case.db["active"]["grants"]))
 
+    def test_installed_tls_timer_runs_after_mcp(self):
+        from tools.site_profile import operations
+        f = fixtures.Generation()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        batch = f.build()
+        state = f.root/"state"
+        state.mkdir()
+        flow = window.window(batch, state)
+        batch["access"] = dict(files={"ouf-certificati.timer":"a"*64})
+        with patch.object(window, "window", return_value=flow):
+            steps = operations.plan(batch, state)["steps"]
+        self.assertIn("MCP", steps[15]["change"])
+        self.assertEqual(steps[16]["commands"][:2], [
+            "systemctl enable --now ouf-certificati.timer", "systemctl start ouf-certificati.service"])
+
     def test_operational(self):
         from tools.site_profile import operations
         f = fixtures.Generation()

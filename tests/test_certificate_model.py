@@ -243,36 +243,14 @@ class Model(unittest.TestCase):
             self.assertEqual(effects.count(m.DISCARD), int(back))
 
     def test_quorum_requires_one_current_snapshot(self):
-        from unittest.mock import patch
         from tools.cert_autorenew import ack
-        roles = {r:ack.observation(r, "new", ["old","new"]) for r in ("a","b")}
-        def ask(loaded):
-            def probe(query):
-                self.assertEqual(set(query), {"schema","challenge","roles","authority"})
-                return dict(query, status="running", loaded=loaded)
-            with patch.object(ack, "exchange", side_effect=probe):
-                ack.quorum("ca", roles)
-        for partial in ({"a":roles["a"]}, {"b":roles["b"]},
-                        dict(roles, a=ack.observation("stale","old",["old"]))):
+        for stale in ("a", "b"):
+            roles = {"a": 1, "b": 1}
+            def change():
+                roles[stale] += 1
+            samples = {k: lambda k=k:roles[k] for k in roles}
             with self.assertRaises(ack.MissingAck):
-                ask(partial)
-        ask(roles)
-
-    def test_local_challenge(self):
-        from unittest.mock import patch
-        from tools.cert_autorenew import ack
-        def ask(staging=False):
-            ack.confirm("udp", "ca", "leaf", "issuer", ["issuer"], challenge="nonce", staging=staging)
-        query = ack.request("udp", "ca", "nonce")
-        with patch.object(ack, "exchange") as send:
-            send.return_value = dict(query, status="running", issuerSha256="issuer",
-                                     leafSha256="leaf", anchors=["issuer"])
-            ask()
-            send.assert_called_with(query)
-            for key in ("challenge", "role", "issuerSha256", "leafSha256", "anchors"):
-                with patch.dict(send.return_value, {key:"stale"}), self.assertRaises((ack.NegativeAck, ack.MissingAck)):
-                    ask()
-            send.return_value = dict(query, status="stopped-fenced", anchors=["issuer"])
-            ask(True)
-            with self.assertRaises(ack.MissingAck):
-                ask()
+                ack.quorum(samples, change)
+            ack.quorum(samples, lambda: None)
+        with self.assertRaises(ack.MissingAck):
+            ack.quorum({}, lambda: None)

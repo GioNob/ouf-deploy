@@ -145,6 +145,29 @@ class StartupTest(unittest.TestCase):
         with patch.multiple(probes, get=get, tls=tls, sleep=self.sleep, monotonic=lambda: self.time):
             return probes.accept(self.ctx, Path("ca.pem"), "old", set(), **kwargs)
 
+    def test_java_store_requires_each_active_anchor_even_at_first_boot(self):
+        import stores
+        pem = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+        other = pem.replace(b"YQ==", b"Yg==")
+        listing = b"Your keystore contains 1 entry\nAlias name: lab\nEntry type: trustedCertEntry\n"+pem
+        with TemporaryDirectory() as tmp, patch("common.run", return_value=Mock(stdout=listing)):
+            path = Path(tmp).resolve()/"store"
+            path.touch()
+            stores.check_anchors(path, pem)
+            for bundle in (other, pem+other, b""):
+                with self.assertRaises(Held):
+                    stores.check_anchors(path, bundle)
+
+    def test_spring_structured_log_requires_current_start_message(self):
+        since = "2026-12-06T12:21:00.1Z"
+        row = dict(cid="fixture", application="UdpApplication")
+        line = b' {"message":"Started UdpApplication in 5.2 seconds","level":"INFO"}'
+        with patch.object(change, "docker", return_value=Mock(stderr=b"")) as logs:
+            logs.return_value.stdout = b"2026-12-06T12:21:00.01Z"+line+b"\n"+since.encode()+line.replace(b"message", b"error")
+            self.assertIsNone(change.started_log(row, since, None))
+            logs.return_value.stdout = since.encode()+line
+            self.assertEqual(change.started_log(row, since, None), dict(application="UdpApplication", time=since))
+
     def test_transient_failures_retry_only_pending_probes(self):
         for use_jvm in (False, True):
             with self.subTest(use_jvm=use_jvm):

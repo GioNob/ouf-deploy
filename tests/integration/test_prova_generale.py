@@ -136,6 +136,15 @@ class Rehearsal(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lab.verified_delegates(self.root, table)
 
+    def test_renewal_uses_workflow_budget_and_shutdown_stops_its_timer(self):
+        script = (lab.HERE/"prova_step.sh").read_text()
+        self.assertIn("$step != rinnova", script)
+        (self.root/"authority-start.json").touch()
+        with patch.object(lab, "stop_label"), patch.object(lab, "run") as run:
+            lab.stop(self.root, "fixture")
+        run.assert_any_call("systemctl", "stop", "ouf-certificati.timer")
+        run.assert_any_call("systemctl", "stop", "ouf-certificati.service")
+
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
         minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])
@@ -153,15 +162,21 @@ class Rehearsal(unittest.TestCase):
             lab.refresh(self.root)
         renew.assert_not_called()
 
-    def test_missing_initial_ack_has_a_closed_diagnostic(self):
+    def test_initial_observation_retries_without_a_supervisor(self):
         from tools.cert_autorenew import manager
         (self.root/"new").mkdir()
         lab.save(self.root/"new/tls.json", dict(rows={"semantic":dict(adapter="internal")}))
         state = dict(initial=True, phase=manager.WAIT, reason="MissingAck")
         with patch.object(lab, "transaction", return_value=state), \
                 patch.object(lab, "certificate_command", return_value=state), \
-                self.assertRaisesRegex(TimeoutError, "^TLS_INITIAL_ACK_MISSING$"):
+                self.assertRaisesRegex(TimeoutError, "^TLS_INITIAL_PENDING$"):
             lab.rotate(self.root)
+
+    def test_no_fabricated_rejection_for_postgres(self):
+        source = Path(lab.__file__).read_text()
+        self.assertNotIn("fail_once(root)", source)
+        self.assertNotIn('"status":"rejected"', source)
+        self.assertIn('"ritorna"', source)
 
     def test_lab_truststore_for_semantic_and_ingestion(self):
         expected = {"-Djavax.net.ssl.trustStore=/trust/cacerts",
@@ -176,7 +191,8 @@ class Rehearsal(unittest.TestCase):
             binds = []
             env = lab.d213.application(site, "semantic", {"port":8080}, self.root, binds, ctx)
             self.assertIn(dict(source="/new/truststore", target="/trust/cacerts", mode="ro", sha256="b"*64), binds)
-            self.assertEqual(set(env["JDK_JAVA_OPTIONS"].split()), expected)
+            self.assertEqual(env["JDK_JAVA_OPTIONS"], "")
+            self.assertEqual(set(env["_JAVA_OPTIONS"].split()), expected)
         with self.subTest("ingestion"), patch("tools.site_profile.csv_config.properties", return_value={}):
             binds = []
             env = lab.d213.application(site, "ingestion", {"port":8443}, self.root, binds, ctx)
@@ -593,7 +609,7 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("ouf-certificati.timer", units)
         self.assertFalse(any("r3" in unit or "tokens-" in unit for unit in units))
         self.assertEqual(lab.delegates(rows), {"storage":"storage-ca"})
-        self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["java", "-jar", "/app/application.jar"])
+        self.assertEqual(batch["modules"]["semantic"]["gate"]["command"], ["/opt/java/openjdk/bin/java", "-jar", "/app/application.jar"])
         self.assertEqual(11, sum(row["adapter"] == "internal" for row in rows.values()))
         for role, value in a["pins"].items():
             self.assertEqual(value, hashlib.sha256(rows[role]["uri"].encode("ascii")).hexdigest())
@@ -636,23 +652,22 @@ class Rehearsal(unittest.TestCase):
         leaves = dict.fromkeys(rows, "first")
         states = {r:dict(phase=manager.DONE, initial=True, result="RINNOVATO") for r in rows}
         calls = []
-        def change(root, role):
+        def change(root, role, *args, returning=False):
             calls.append(role)
             previous = leaves[role]
-            returning = previous == "next"
+            self.assertEqual(returning, previous == "next")
             if role == "postgres" and len(calls) == 2:
                 raise TimeoutError
             if not returning:
                 leaves[role] = "next"
             else:
-                (root/"injected").mkdir()
-            states[role] = dict(phase=manager.DONE, old=previous, new="candidate" if returning else "next",
+                leaves[role] = states[role]["old"]
+            states[role] = dict(phase=manager.DONE, old="first", new="next",
                                 result="RITORNO" if returning else "RINNOVATO")
             return states[role]
         self.enterContext(patch.object(lab, "transaction", side_effect=lambda root, role:states[role]))
         self.enterContext(patch.object(lab, "certificate_command", side_effect=change))
         self.enterContext(patch.object(lab, "measure", side_effect=lambda table, role, entry:nullcontext(entry.update(seconds=0.25))))
-        self.enterContext(patch.object(lab, "fail_once"))
         self.enterContext(patch.object(identity, "fingerprint", side_effect=lambda path:leaves[path.name]))
         self.enterContext(patch.object(runtime, "ready", side_effect=lambda table, role, seconds:leaves[role]))
         with self.assertRaises(TimeoutError):
@@ -660,6 +675,7 @@ class Rehearsal(unittest.TestCase):
         lab.rotate(self.root)
         lab.rotate(self.root)
         self.assertEqual(calls, ["mcp", "postgres", "postgres", "postgres"])
+        self.assertEqual(leaves, dict(mcp="next", postgres="first"))
         self.assertTrue(all(entry["done"] for entry in json.loads((self.root/"rinnova.json").read_bytes()).values()))
 
     def test_gateway_values_are_derived(self):

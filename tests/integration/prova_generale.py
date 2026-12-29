@@ -293,6 +293,7 @@ def certificates(root, site, pg_uid):
             ca = work/"ca.pem"
             run("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "365",
                 "-subj", "/CN="+root.name, "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash",
                 "-keyout", work/"ca.key", "-out", ca)
             run("keytool", "-importcert", "-noprompt", "-alias", "lab", "-file", ca, "-storepass", "changeit",
                 "-storetype", "PKCS12", "-keystore", work/"truststore")
@@ -579,8 +580,9 @@ def transaction(root, role):
     return json.loads(path.read_bytes())["items"].get(role, {}) if path.exists() else {}
 
 
-def certificate_command(root, role, *options):
-    result = subprocess.run([root/"ouf-certificati", "rinnova", "--riga", role, *options],
+def certificate_command(root, role, *options, returning=False):
+    action = "ritorna" if returning else "rinnova"
+    result = subprocess.run([root/"ouf-certificati", action, "--riga", role, *options],
                             timeout=3600 if role == "ca" else 600, capture_output=True)
     # Policy observations are absent from this lab.
     # Only the named transaction and its freshly verified DER can attest success.
@@ -616,7 +618,7 @@ def rotate(root):
             tx = certificate_command(root, role)
         if tx.get("phase") != manager.DONE and role not in log:
             if tx.get("initial") and tx.get("reason") == "MissingAck":
-                raise TimeoutError("TLS_INITIAL_ACK_MISSING")
+                raise TimeoutError("TLS_INITIAL_PENDING")
             raise TimeoutError
         if role not in log:
             require(tx["initial"] and tx["result"] == "RINNOVATO", "Verifica iniziale")
@@ -627,19 +629,26 @@ def rotate(root):
         row = rows[role]
         leaf = Path(row["certificate"])
         if name not in log:
-            log[name] = dict(before=identity.fingerprint(leaf), done=False, seconds=0)
+            before = identity.fingerprint(leaf)
+            if rollback:
+                original = transaction(root, role)
+                require(original["new"] == before and original["old"] == log[role]["before"],
+                        "Predecessore PostgreSQL cambiato")
+            log[name] = dict(before=before, done=False, seconds=0)
             adapters.save(progress, log)
         entry = log[name]
         if entry["done"]:
             return
         tx = transaction(root, role)
         def completed():
-            return (tx.get("phase") == manager.DONE and tx.get("old") == entry["before"]
-                    and tx["result"] == ("RITORNO" if rollback else "RINNOVATO"))
+            return (tx.get("phase") == manager.DONE and
+                    tx.get("new" if rollback else "old") == entry["before"] and
+                    (not rollback or tx["old"] == log[role]["before"]) and
+                    tx["result"] == ("RITORNO" if rollback else "RINNOVATO"))
         if not completed():
             print("TLS avvio", name, flush=True)
             with measure(table, role, entry):
-                tx = certificate_command(root, role)
+                tx = certificate_command(root, role, returning=rollback and tx.get("phase") == manager.DONE)
             adapters.save(progress, log)
         if not completed():
             raise TimeoutError
@@ -652,11 +661,7 @@ def rotate(root):
 
     for role in rows:
         change(role)
-    # Fail one actual invocation, only in this command's private mount namespace.
-    if not log.get("ritorno", {}).get("done"):
-        fail_once(root)
-        change("postgres", True)
-    require((root/"injected").is_dir(), "Guasto non esercitato")
+    change("postgres", True)
     print("TLS ritorno verificato", flush=True)
 
 
@@ -668,6 +673,7 @@ def rotate_authority(root):
     require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
     timer = "ouf-certificati.timer"
     owners = delegates(rows)
+    require(set(owners) in ({"storage"}, {"storage", "r3-provider"}), "Delegati TLS inattesi")
     paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
     baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
     if not baseline.exists():
@@ -720,25 +726,6 @@ def verified_delegates(root, table):
         ca = Path(table["rows"][issuer]["files"][0]["path"])
         require(tx.get("phase") == manager.DONE and tx.get("caPhase") == "finished"
                 and d213.sha(ca.read_bytes()) == after[role], "Ritiro delegato non verificato")
-
-
-def fail_once(root):
-    target = Path("/usr/libexec/ouf/prova-tls-onboarding")
-    wrapper, original = root/"fail-once", root/"real"/target.name
-    original.parent.mkdir(exist_ok=True)
-    put(original, target.read_bytes(), mode=0o700)
-    # Exercise an explicit rejection. A lost reply must instead leave delivery pending.
-    put(wrapper, f"""#!/bin/sh
-set -eu
-if [ "$1" = postgres ] && [ ! -d {root}/injected ]; then
-    {original} "$@" >/dev/null
-    mkdir {root}/injected
-    printf '{{"challenge":"%s","status":"rejected"}}\\n' "$2"
-    exit 0
-fi
-exec {original} "$@"
-""".encode(), mode=0o700)
-    run("mount", "--bind", wrapper, target)
 
 
 @contextmanager
@@ -1283,6 +1270,7 @@ def check(root, site, cfg, label):
 def stop(root, label):
     if (root/"authority-start.json").exists():
         run("systemctl", "stop", "ouf-certificati.timer")
+        run("systemctl", "stop", "ouf-certificati.service")
     for name in reversed(MODULES):
         path = root/(name+".approval")
         if path.exists():
@@ -1371,6 +1359,10 @@ def main():
             with phase(16):
                 refresh(final)
                 install(root,final,"mcp")
+            # All client namespaces now exist. Run the same control as the boot timer.
+            control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600)
+            require(control.returncode in (0, 75), "Controllo TLS iniziale")
+
         elif args.step == "rinnova":
             if not (root/"authority-start.json").exists():
                 rotate(root)

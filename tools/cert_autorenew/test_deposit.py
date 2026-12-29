@@ -26,6 +26,7 @@ class Deposit(unittest.TestCase):
         def openssl(label, *args, data=b""):
             return subprocess.run([shutil.which("openssl"), *args], input=data, capture_output=True, check=True)
         self.enterContext(patch.object(d.certs, "ssl", openssl))
+        self.live_quorum = d.ack.quorum
         self.quorum = self.enterContext(patch.object(d.ack, "quorum"))
         self.enterContext(patch.multiple(d, sync_dir=Mock(), private_dir=Mock(),
                           atomic_json=lambda path,obj,mode:path.write_text(json.dumps(obj))))
@@ -46,6 +47,28 @@ class Deposit(unittest.TestCase):
         result = {}
         d.cycle(Mock(), result, "profile", self.pending, self.timing)
         return result
+
+    def test_storage_observes_both_jvms_and_checks_tls_and_s3(self):
+        self.quorum.side_effect = self.live_quorum
+        d.site.SERVER.update(destination="/storage", tlsDir="tls", cid="server")
+        for client in d.site.CLIENTS:
+            client.update(cid=client["label"], trust="/storage/store")
+        with patch.object(d.site, "inspect", return_value=(10, {}, {})), \
+                patch.object(d.common, "docker"), patch.object(d.ack, "epoch", return_value=1), \
+                patch.object(d.change, "java_pids", return_value=[42]) as java, \
+                patch.object(d.change, "restart_container", return_value=None) as restart, \
+                patch.object(d.probes, "wait_listener", return_value=True), \
+                patch.object(d.probes, "tls", return_value=None) as tls, \
+                patch.object(d.probes, "get", return_value=None) as get:
+            self.assertEqual(self.advance()["caPhase"], d.m.HOLD)
+            for check in (get, tls):
+                self.assertEqual({call.args[1]["label"] for call in check.call_args_list}, {"udp","onboarding"})
+            self.assertTrue(all(call.args[4] is True for call in tls.call_args_list))
+            java.return_value = [42, 43]
+            with patch.object(d.common, "overlap_time", return_value=float("inf")), self.assertRaises(d.ack.Reload):
+                self.advance()
+            self.assertTrue(restart.called)
+            self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
 
     def test_ordinary_interrupted_before_first_issue_promotes_expired_ca(self):
         from datetime import timedelta
@@ -76,6 +99,17 @@ class Deposit(unittest.TestCase):
         with patch.object(d, "utc_now", return_value=d.utc_now()+timedelta(days=31)), \
                 patch.object(d.ack, "confirm", side_effect=probe), self.assertRaises(d.flow.MissingAck):
             self.advance()
+        self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
+
+    def test_changed_process_during_final_s3_checks_keeps_both_anchors(self):
+        with patch.object(d.ack, "confirm"):
+            self.advance()
+            self.quorum.side_effect = d.flow.MissingAck
+            with patch.object(d.common, "overlap_time", return_value=float("inf")), \
+                    self.assertRaises(d.flow.MissingAck):
+                self.advance()
+        self.assertEqual(set(self.quorum.call_args.args[0]), {"storage", "udp", "onboarding"})
+        self.assertEqual(d.read_json(self.pending)["phase"], d.m.PROVE)
         self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
 
     def test_stopped_client_does_not_block_server_renewal(self):

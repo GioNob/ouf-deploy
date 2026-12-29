@@ -15,6 +15,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.cert_autorenew import ack
 from tools.cert_autorenew.adapters import atomic, run, save
 from tools.cert_autorenew.identity import fingerprint
 from tools.site_profile.expiry import read
@@ -29,13 +30,15 @@ def docker(inv, *args):
     return run("/usr/bin/docker", "--host", "unix://" + inv["socket"], *args, timeout=90)
 
 
-def inspect(table, role):
+def inspect(table, role, *, allow_stopped=False):
     inv = table["inventory"]
     service = inv["docker"][role]
     fmt = ("[{{json .Id}},{{json .Name}},{{json .State.Pid}},"
            "{{json .NetworkSettings.Networks}},{{json .Mounts}}]")
     cid, name, pid, networks, mounts = json.loads(docker(inv, "inspect", "-f", fmt, service["name"]))
     require(name == "/" + service["name"] and re.fullmatch("[a-f0-9]{64}", cid))
+    if allow_stopped and pid == 0:
+        return None
     net = networks[inv["network"]]
     require(net["NetworkID"] == inv["networkId"] and pid > 0 and net["IPAddress"])
     folder = PurePosixPath(table["rows"][role]["certificate"]).parent
@@ -45,8 +48,8 @@ def inspect(table, role):
     return cid, pid, net["IPAddress"], binds
 
 
-def exchange(ctx, address, host, role, path, application=None):
-    with socket.create_connection(address, timeout=15 if application else 3) as raw:
+def exchange(ctx, address, host, role, path):
+    with socket.create_connection(address, timeout=3) as raw:
         if role == "postgres":
             raw.sendall(bytes.fromhex("0000000804d2162f"))
             require(raw.recv(1) == b"S")
@@ -59,8 +62,6 @@ def exchange(ctx, address, host, role, path, application=None):
             relay = role in ("authorization", "anonymous")
             method = "POST" if relay else "GET"
             length = "Content-Length: 0\r\n" if relay else ""
-            if application:
-                length += "OUF-TLS-Challenge: "+application["challenge"]+"\r\n"
             channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}Connection: close\r\n\r\n".encode("ascii"))
             with http.client.HTTPResponse(channel) as response:
                 response.begin()
@@ -72,9 +73,6 @@ def exchange(ctx, address, host, role, path, application=None):
                     require(response.status == 204)
                 elif path == "/actuator/health/readiness":
                     require(response.status == 200 and json.loads(response.read(65536))["status"] == "UP")
-                    if application:
-                        for name, value in application.items():
-                            require(response.headers.get_all("OUF-TLS-"+name) == [value])
                 elif role in ("public", "iam"):
                     require(response.status == 200)
                 else:
@@ -91,7 +89,7 @@ def connect(job):
     require(hashlib.sha256(ca).hexdigest() in job["caPins"])
     ctx = ssl.create_default_context(cadata=ca.decode("ascii"))
     def request(role):
-        return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"], job.get("application"))
+        return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
     if job["role"] == "authorization":
         require(request("anonymous") == job["receiver"])
     if "cert" in job:
@@ -106,7 +104,17 @@ def connect(job):
     return observed
 
 
-def probe(table, role, *, application=False):
+def module_ready(service, pid):
+    from tools.module_release.docker import Docker
+    config = service["readiness"]
+    rt = Docker(dict(nsenter="/usr/bin/nsenter", readiness=config))
+    status, body = rt.probe({"State": {"Pid": pid}})
+    require(status in config["acceptStatus"])
+    if "jsonStatus" in config:
+        require(json.loads(body)["status"] == config["jsonStatus"])
+
+
+def probe(table, role):
     inv, rows = table["inventory"], table["rows"]
     client = rows[role]["verify"]
     peer = "m8" if role == "authorization" else role
@@ -115,10 +123,7 @@ def probe(table, role, *, application=False):
     _, peer_pid, ip, _ = inspect(table, peer)
     service = inv["docker"][peer]
     if peer == "mcp":
-        from tools.module_release.docker import Docker
-        rt = Docker(dict(nsenter="/usr/bin/nsenter", readiness=service["readiness"]))
-        status, _ = rt.probe({"State": {"Pid": peer_pid}})
-        require(status in service["readiness"]["acceptStatus"])
+        module_ready(service, peer_pid)
     files = rows[identity]["files"]
     mount = inv["docker"][client]["mount"]
     require(Path(files[0]["path"]).parent == Path(binds[mount]))
@@ -128,12 +133,6 @@ def probe(table, role, *, application=False):
             "authorization": "/internal/analysis-batch/v1/revoke"}.get(role, "/actuator/health/readiness")
     job = dict(role=role, peer=peer, host=rows[peer]["names"][0], ip=ip, port=service["port"],
                uid=files[0]["uid"], caPins=inv.get("caPins", [inv["caSha256"]]), path=path)
-    if application:
-        require(role == "semantic" and client == "gateway")
-        # A readiness response alone says nothing about a cached Java client.
-        # The mTLS peer must bind fresh outbound calls to this challenge.
-        job["application"] = dict(challenge=os.urandom(16).hex(), **{
-            name: fingerprint(Path(rows[name]["certificate"])) for name in ("iam", "gateway")})
     # Pin the live mount before dropping privileges. No key bytes in argv, stdin or stdout.
     with ExitStack() as stack:
         net = stack.enter_context(open(f"/proc/{pid}/ns/net", "rb"))
@@ -157,7 +156,7 @@ def probe(table, role, *, application=False):
             return subprocess.run(["/usr/bin/nsenter", "--net=/proc/self/fd/"+str(net.fileno()),
                                    sys.executable, "-I", "-B", __file__, "connect"],
                                   input=json.dumps(job).encode(), pass_fds=(directory, net.fileno(), ca.fileno()),
-                                  check=True, timeout=25 if application else 12, capture_output=True).stdout.decode().strip()
+                                  check=True, timeout=12, capture_output=True).stdout.decode().strip()
         finally:
             os.close(directory)
 
@@ -187,7 +186,9 @@ def update_apisix(row, role):
     if role == "gateway":
         listener["client"]["ca"] = (leaf.parent/"ca.pem").read_text("ascii")
     listener.update(cert=leaf.read_text("ascii"), key=key.read_text("ascii"))
-    atomic(path, (yaml.safe_dump(doc)+"#END\n").encode(), row["files"][0]["uid"])
+    raw = (yaml.safe_dump(doc)+"#END\n").encode()
+    if path.read_bytes() != raw:
+        atomic(path, raw, row["files"][0]["uid"])
 
 
 def installed(inv, app, cid):
@@ -234,34 +235,146 @@ def restart_module(inv, app, cid):
     docker(inv, "kill", "--signal=USR1", cid)
 
 
-def reload_service(table, role):
+def restart_service(table, service):
     inv = table["inventory"]
-    service = "onboarding" if role == "authorization" else role
     cid = inspect(table, service)[0]
-    if role == "postgres":
-        docker(inv, "kill", "--signal=HUP", cid)
-        return
-    if role in ("onboarding", "udp", "ingestion", "semantic", "mcp"):
-        try:
-            ready(table, role, 10)
-            return
-        except TimeoutError:
-            pass
-    if role in ("gateway", "public"):
-        update_apisix(table["rows"][role], role)
     app = inv["docker"][service]
     if "command" in app:
         restart_module(inv, app, cid)
     else:
         docker(inv, "restart", "--time", "40", cid)
-    if role == "gateway" and "public" in inv["docker"]:
-        public, _, _, binds = inspect(table, "public")
-        if "/upstream" in binds:
-            require(binds["/upstream"] == str(Path(table["rows"][role]["certificate"]).parent))
-            ready(table, role)
-            docker(inv, "kill", "--signal=HUP", public)
-            ready(table, "public", 35)
 
+
+def sample(table, role, *, trust_only=False):
+    from tools.module_release import supervised_gate
+    service = "onboarding" if role == "authorization" else role
+    inv, rows = table["inventory"], table["rows"]
+    cid, pid, _, binds = inspect(table, service)
+    app = inv["docker"][service]
+    if "journal" in app:
+        installed(inv, app, cid)
+    if "command" in app:
+        task = Path("/proc")/str(pid)
+        gate = dict(entrypoint=supervised_gate.ENTRY, command=app["command"])
+        state = supervised_gate.pid1_state(task, gate)
+        if state in ("armed", "arming"):
+            raise ack.Reload
+        if state != "application":
+            require("journal" not in app and (task/"cmdline").read_bytes() ==
+                    supervised_gate.command_line(app["command"]))
+    mount = app["mount"]
+    folder = Path(binds[mount])
+    files = []
+    if not trust_only or service == "postgres":
+        for entry in rows[role]["files"]:
+            path = Path(entry["path"])
+            require(path.parent == folder)
+            files.append((path, mount+"/"+path.name))
+    if service != "postgres":
+        root = Path(inv["root"])
+        ca = folder/"ca.pem"
+        require(hashlib.sha256(read(ca)).hexdigest() == inv["caSha256"])
+        files.append((ca, mount+"/ca.pem"))
+        if service in ("gateway", "public"):
+            import yaml
+            # APISIX copies both files at boot. Its inbound trust is embedded
+            # in the listener, separate from the outbound CA file.
+            for name in ("config.yaml", "apisix.yaml"):
+                files.append((folder/name, mount+"/"+name))
+            listener, = yaml.safe_load(read(folder/"apisix.yaml"))["ssls"]
+            require(listener["id"] == service and listener["snis"] == rows[service]["names"])
+            if service == "gateway":
+                require(listener["client"]["ca"].encode("ascii") == read(ca))
+        if service == "public" and "/upstream" in binds:
+            for entry in rows["gateway"]["files"]:
+                path = Path(entry["path"])
+                files.append((path, "/upstream/"+path.name))
+        if service == "mcp" or "command" in app:
+            require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
+        if service == "mcp":
+            files.append((root/"ca.pem", "/trust/ca.pem"))
+        elif "command" in app:
+            home = "onboarding" if service == "onboarding" else "ouf"
+            files.append((root/"ca.pem", "/home/"+home+"/.postgresql/root.crt"))
+            if service in inv["stores"]:
+                store = Path(inv["stores"][service])
+                files.append((store, "/storage/"+store.name))
+            else:
+                files.append((root/"truststore", "/trust/cacerts"))
+    raw = docker(inv, "inspect", "-f", ack.FRAME, cid)
+    require(json.loads(raw)[2] == pid)
+    return ack.epoch(raw, cid, files, postmaster=service == "postgres")
+
+
+def loaded(table, role, *, trust_only=False):
+    service = "onboarding" if role == "authorization" else role
+    def restart():
+        restart_service(table, service)
+        deadline = time.monotonic()+100
+        while True:
+            try:
+                sample(table, role, trust_only=trust_only)
+                app = table["inventory"]["docker"].get(service, {})
+                if "readiness" in app:
+                    module_ready(app, inspect(table, service)[1])
+                return
+            except (ack.MissingAck, ValueError, FileNotFoundError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+    ack.confirm(role, lambda:sample(table, role, trust_only=trust_only), lambda:None, restart)
+
+
+def reload_service(table, role):
+    inv = table["inventory"]
+    service = "onboarding" if role == "authorization" else role
+    if role == "postgres":
+        cid = inspect(table, role)[0]
+        docker(inv, "kill", "--signal=HUP", cid)
+        try:
+            ready(table, role, 10)
+        except TimeoutError:
+            inspect(table, table["rows"][role]["verify"])
+            restart_service(table, role)
+            ready(table, role)
+        return
+    if role in ("gateway", "public"):
+        update_apisix(table["rows"][role], role)
+    loaded(table, role)
+    ready(table, role)
+    if service == "gateway" and "public" in inv["docker"]:
+        # A stopped proxy has no old workers. It will mount the new pair at
+        # start. Retirement still takes a mandatory sample of every service.
+        public = inspect(table, "public", allow_stopped=True)
+        if public and "/upstream" in public[3]:
+            update_apisix(table["rows"]["public"], "public")
+            loaded(table, "public")
+            ready(table, "public")
+
+
+def check_java_trust(inv, service):
+    # The same PKCS12 reader is installed with the standalone storage owner.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from stores import check_anchors
+    root = Path(inv["root"])
+    bundle = read(root/"ca.pem")
+    require(hashlib.sha256(bundle).hexdigest() == inv["caSha256"])
+    check_anchors(Path(inv["stores"].get(service, root/"truststore")), bundle)
+
+
+def verify_live(table, role, actual):
+    peers = {role, table["rows"][role]["verify"]}
+    if role == "authorization":
+        peers.add("m8")
+    def verify():
+        inv = table["inventory"]
+        services = {"onboarding" if name == "authorization" else name for name in peers}
+        for service in services:
+            if service != "mcp" and "command" in inv["docker"].get(service, {}):
+                check_java_trust(inv, service)
+        require(ready(table, role, 60) == actual)
+    ack.quorum({name: lambda name=name: sample(table, name, trust_only=name != role)
+                for name in peers}, verify)
 
 
 def main(path, digest, op, *args):
@@ -291,35 +404,21 @@ def main(path, digest, op, *args):
         name, _, challenge = args
         require(name == "prova-tls-"+row["verify"] and re.fullmatch("[0-9a-f]{32}", challenge))
         save(job, challenge)
-        run("systemctl", "start", "ouf-prova-tls@"+role+".service", timeout=145)
+        run("systemctl", "start", "ouf-prova-tls@"+role+".service", timeout=300)
         proof = json.loads(read(result))
         require(proof["challenge"] == challenge)
         print(json.dumps(proof))
     elif op == "verify":
         challenge = json.loads(read(job))
-        from tools.cert_autorenew.ack import confirm, MissingAck, NegativeAck
         from tools.cert_autorenew.identity import validate
         leaf = Path(row["certificate"])
         actual = validate(row, leaf)
-        chain = Path(row["chain"])
-        require(hashlib.sha256(read(chain)).hexdigest() == inv["caSha256"])
-        anchors = [fingerprint(state/"previous.pem" if inv["caSha256"] == tx.get("dual") else chain)]
-        signer = anchors[0]
-        if inv["caSha256"] == tx.get("dual"):
-            old, new = state/"previous.pem", state/"successor.pem"
-            require(all(hashlib.sha256(read(path)).hexdigest() == tx[k]
-                        for path, k in ((old, "old"), (new, "new"))))
-            anchors = [fingerprint(old), fingerprint(new), *map(fingerprint, authority.retained(state, tx))]
-            try:
-                validate(dict(row, chain=str(new)), leaf)
-                signer = anchors[1]
-            except subprocess.CalledProcessError:
-                validate(dict(row, chain=str(old)), leaf)
+        require(hashlib.sha256(read(Path(row["chain"]))).hexdigest() == inv["caSha256"])
         try:
-            confirm(role, "ca", actual, signer, anchors, challenge=challenge)
-        except (MissingAck, NegativeAck) as error:
-            status = "waiting" if isinstance(error, MissingAck) else "rejected"
-            save(result, dict(challenge=challenge, status=status))
+            loaded(table, role)
+            verify_live(table, role, actual)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            save(result, dict(challenge=challenge, status="waiting"))
             return
         save(result, dict(role=role, client=row["verify"], challenge=challenge,
                           leafSha256=actual, ok=True))

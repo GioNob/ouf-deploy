@@ -120,6 +120,17 @@ class Rotation(unittest.TestCase):
         self.tick(387*DAY, "udp")
         self.assertEqual(self.fixture.actions.count("pause"), pauses)
 
+    def test_day_366_and_367_after_ordinary_delivery_and_candidate_replacement(self):
+        self.fenced = False
+        self.ends[self.fixture.pin] = 600*DAY
+        self.tick(0, "ca")
+        for day in (300, 366, 367):
+            tx = self.tick(day*DAY, "udp")
+            self.assertTrue(tx["forwardOnly"])
+            self.assertEqual(tx["phase"], ca.DUAL)
+            self.assertEqual(self.live["udp"], (self.fixture.pin, (day+90)*DAY))
+        self.assertNotIn("finish", self.fixture.actions)
+
     def test_no_previous_after_first_switch(self):
         self.tick(0, "ca")
         self.fenced = False

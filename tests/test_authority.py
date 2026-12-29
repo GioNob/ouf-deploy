@@ -203,42 +203,39 @@ class Authority(unittest.TestCase):
             with self.assertRaises(OSError):
                 adapter.verify()
 
-    def test_application_challenge_rejects_plain_readiness(self):
-        from tools.cert_autorenew import runtime
-        with patch.object(runtime.socket, "create_connection"), patch.object(runtime.http.client, "HTTPResponse") as http:
-            ctx = http.return_value
-            response = ctx.__enter__.return_value
-            response.status = 200
-            response.read.return_value = b'{"status":"UP"}'
-            ctx.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = b"leaf"
-            expected = dict(challenge="abc", iam="a", gateway="b")
-            def probe():
-                return runtime.exchange(ctx, ("fixture", 0), "semantic", "semantic",
-                                        "/actuator/health/readiness", expected)
-            with self.assertRaises(ValueError):
-                probe()
-            response.headers.get_all.side_effect = lambda name: [expected[name[8:]]]
-            self.assertEqual(probe(), ca.digest(b"leaf"))
+    def test_plain_readiness_does_not_prove_semantic_trust(self):
+        from tools.cert_autorenew import runtime, ack
+        table = dict(inventory=dict(docker={}))
+        with patch.object(runtime, "sample", side_effect=ack.Reload), \
+                patch.object(runtime, "restart_service", side_effect=OSError), \
+                patch.object(runtime, "ready", return_value="leaf") as ready:
+            with self.assertRaises(OSError):
+                runtime.reload_service(table, "semantic")
+            ready.assert_not_called()
 
-    def test_gateway_leaf_does_not_restart_public_and_mcp_reloads(self):
+    def test_gateway_without_upstream_and_already_loaded_mcp_need_no_restart(self):
         from tools.cert_autorenew import runtime
         table = dict(inventory=dict(docker=dict(gateway={}, public={}, mcp=dict(command=[]))),
                      rows=dict(gateway={}))
-        with patch.object(runtime, "inspect", side_effect=lambda t, r: (r, 1, None, {})), \
+        with patch.object(runtime, "inspect", side_effect=lambda t, r, **kw: (r, 1, None, {})) as inspect, \
                 patch.object(runtime, "docker") as command, patch.object(runtime, "ready"), \
-                patch.object(runtime, "update_apisix"), patch.object(runtime, "restart_module") as restart:
+                patch.object(runtime, "update_apisix"), patch.object(runtime, "sample", return_value=1), \
+                patch.object(runtime, "restart_module") as restart:
             runtime.reload_service(table, "gateway")
             runtime.reload_service(table, "mcp")
-            self.assertFalse(any("public" in call.args for call in command.call_args_list))
+            inspect.assert_called_once_with(table, "public", allow_stopped=True)
+            command.assert_not_called()
             restart.assert_not_called()
 
     def test_rehearsal_uses_timer_and_checks_all_owners(self):
         source = (Path(__file__).parent/"integration/prova_generale.py").read_text("utf8")
-        block = source.split("def rotate_authority(")[1].split("def fail_once")[0]
+        block = source.split("def rotate_authority(")[1].split("def measure(")[0]
         self.assertNotIn("authority.advance(", block)
         self.assertNotIn("certificate_command(", block)
-        for marker in ("ouf-certificati.timer", "storage", "r3-provider"):
-            self.assertIn(marker, block)
+        self.assertIn("ouf-certificati.timer", block)
+        self.assertIn("owners = delegates(rows)", block)
+        self.assertIn("for k in owners", block)
+        self.assertIn("verified_delegates(root, table)", block)
 
     def simulate(self):
         def dates(path, **kw):

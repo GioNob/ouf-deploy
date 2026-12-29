@@ -204,11 +204,12 @@ class Internal:
             raise ValueError("Certificato inatteso")
         if not self.tx.get("initial"):
             unit = self.row["reload"]
-            run("systemctl", "start" if unit.startswith("ouf-tls@") else "try-reload-or-restart", unit)
-        # The installed worker authenticates the local probe, independently of TLS.
+            run("systemctl", "start" if unit.startswith("ouf-tls@") else "try-reload-or-restart",
+                unit, timeout=420)
+        # Bind the installed worker response to this invocation and exact DER.
         challenge = os.urandom(16).hex()
         client = self.row["verify"]
-        proof = json.loads(run(self.probe_path(), self.role, challenge))
+        proof = json.loads(run(self.probe_path(), self.role, challenge, timeout=330))
         if proof == dict(challenge=challenge, status="waiting"):
             raise MissingAck
         if proof == dict(challenge=challenge, status="rejected"):

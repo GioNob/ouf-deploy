@@ -6,9 +6,9 @@ import stat
 from . import runtime
 from .adapters import atomic
 from .authority import digest, TRUST, REMOVE, UNDO, DUAL, SINGLE, OLD, retained, bundle
-from .ack import confirm, NegativeAck, quorum, observation
+from .ack import quorum
 from .model import PROVE
-from .identity import fingerprint
+from .identity import validate
 from .runtime import require
 from tools.site_profile.expiry import read
 
@@ -30,6 +30,26 @@ def update_store(store, previous, successor, mode, extra):
     replace(store, reconcile(store, previous, successor, mode, extra))
 
 
+def check_store(store, previous, successor, mode, extra):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from stores import reconcile
+    require(reconcile(store, previous, successor, mode, extra) == read(store))
+
+
+def snapshot(table, tx, successor, check_stores=None):
+    leaves = {name for name, row in table["rows"].items() if row["adapter"] == "internal"}
+    require(leaves == set(tx["leaves"]) == tx["completed"].keys())
+    def verify():
+        if check_stores:
+            check_stores()
+        for name in tx["leaves"]:
+            row = table["rows"][name]
+            actual = validate(dict(row, chain=str(successor)), *(Path(f["path"]) for f in row["files"]))
+            require(actual == tx["completed"][name]["new"] == runtime.probe(table, name))
+    quorum({name:lambda name=name:runtime.sample(table, name) for name in tx["leaves"]}, verify)
+
+
 def deploy(table, folder, tx, job):
     inv, rows = table["inventory"], table["rows"]
     role, mode = job["role"], job["mode"]
@@ -40,31 +60,23 @@ def deploy(table, folder, tx, job):
     require(all(digest(raw) == tx[k] for k, raw in anchors.items()))
     if mode == "quorum":
         require(role == "root" and tx["phase"] == PROVE and inv["caSha256"] == tx["dual"])
-        signer = fingerprint(successor)
-        pins = [fingerprint(previous), signer, *map(fingerprint, extra)]
-        quorum("ca", {name: observation(tx["completed"][name]["new"], signer, pins)
-                      for name in tx["leaves"]})
+        def check_stores():
+            require(digest(read(Path(inv["root"])/"ca.pem")) == tx["dual"])
+            for store in {Path(inv["root"])/"truststore", *map(Path, inv["stores"].values())}:
+                check_store(store, previous, successor, "dual", extra)
+        snapshot(table, tx, successor, check_stores)
         return
     if mode in ("stage", "loaded"):
-        require(role in tx["leaves"] and (tx["phase"] == DUAL if mode == "stage" else tx["phase"] in (SINGLE, OLD)))
-        old, new = fingerprint(previous), fingerprint(successor)
-        leaf = fingerprint(Path(rows[role]["certificate"]))
-        def check():
-            staging = mode == "stage"
-            issuer = new if tx["phase"] == SINGLE or leaf == tx["completed"][role].get("new") else old
-            confirm(role, "ca", leaf, issuer, [old, new, *map(fingerprint, extra)] if staging else [issuer],
-                    staging=staging)
-        try:
-            check()
-        except NegativeAck:
-            service = "onboarding" if role == "authorization" else role
-            cid = runtime.inspect(table, service)[0]
-            app = inv["docker"][service]
-            if "command" in app:
-                runtime.restart_module(inv, app, cid)
-            else:
-                runtime.docker(inv, "restart", "--time", "40", cid)
-            check()
+        staging = mode == "stage"
+        require(role in tx["leaves"] and (tx["phase"] == DUAL if staging else tx["phase"] in (SINGLE, OLD)))
+        side = "dual" if staging else "new" if tx["phase"] == SINGLE else "old"
+        require(inv["caSha256"] == tx[side])
+        if role in inv["stores"] or role in ("semantic", "ingestion"):
+            store = Path(inv["stores"].get(role, Path(inv["root"])/"truststore"))
+            check_store(store, previous, successor, side, extra)
+        if staging and role == "postgres":
+            return  # Server only, no client CA.
+        runtime.loaded(table, role, trust_only=staging)
         return
     require(role in tx["services"] and mode == {TRUST:"dual", REMOVE:"new", UNDO:"old"}[tx["phase"]])
     root = Path(inv["root"])

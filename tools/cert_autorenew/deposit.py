@@ -12,6 +12,7 @@ import change
 import common
 import flow
 import model as m
+import probes
 import rotation
 import site_profile as site
 import stores
@@ -122,11 +123,6 @@ def cycle(ctx, result, profile_hash, pending, timing):
     def extra():
         return [window/name/"ca.pem" for name in tx.get("expired", [])]
 
-    def anchors(mode):
-        paths = {"new":[window/tx["issuer"]/"ca.pem"], "old":[window/"backup/ca.pem"]}
-        paths["dual"] = paths["old"]+paths["new"]+extra()
-        return [certs.fingerprint(file(path).read_bytes()) for path in paths[mode]]
-
     def batch(fn):
         flow.each(tx, clients, fn, save, epoch, timing["retryMinutes"])
 
@@ -173,23 +169,58 @@ def cycle(ctx, result, profile_hash, pending, timing):
             rotation.replace(origin/name, path, window)
             need(rotation.frame(path, uid, 0o600) == expected, "STORE_READBACK")
 
+    def sample(row):
+        site.inspect(row)
+        if row is site.SERVER:
+            dest = row["destination"]+"/"+row["tlsDir"]
+            files = [(site.TARGETS[k][0], dest+"/"+k) for k in ("server.pem", "server.key", "ca.pem")]
+        else:
+            files = [(site.TARGETS[row["label"]+".p12"][0], row["trust"])]
+            if len(change.java_pids(row)) != 1:
+                raise ack.Reload
+        raw = common.docker("STORAGE_EPOCH", "inspect", "-f", ack.FRAME, row["cid"]).stdout
+        return ack.epoch(raw, row["cid"], files)
+
+    def verify_store(row, mode):
+        store = site.TARGETS[row["label"]+".p12"][0]
+        desired = stores.reconcile(store, window/"backup/ca.pem", window/tx["issuer"]/"ca.pem", mode, extra())
+        need(desired == file(store).read_bytes(), "STORE_DRIFT")
+
+    def checks(row, mode, leaf, staging=False):
+        ca = site.TARGETS["ca.pem"][0]
+        if row is site.SERVER:
+            certs.verify(ca, site.TARGETS["server.pem"][0])
+            need(observed()[0] == leaf, "LEAF_DRIFT")
+            need(probes.wait_listener(ctx, ca, leaf), "TLS_LISTENER")
+            if not authority or tx["phase"] == m.DUAL:
+                # An ordinary renewal can use either available client.
+                # A stopped client never votes in a CA retirement snapshot.
+                for client in clients.values():
+                    pid, _, _ = site.inspect(client, running=False)
+                    if pid > 0:
+                        client_checks(client, ca, leaf)
+            return
+        verify_store(row, mode)
+        if not staging:
+            client_checks(row, ca, leaf)
+
+    def client_checks(row, ca, leaf):
+        opaque = {tuple(info[:2]) for info in tx["old"].values()}
+        opaque.update(tuple(info[:2]) for info in tx["frames"].values())
+        pending = [(probes.tls, (row, ca, leaf, True)), (probes.get, (row, ca, leaf, opaque))]
+        need(probes.await_startup(ctx, row["label"], pending), "CLIENT_TLS")
+
     def confirm(row, mode, staging=False, expected=None):
         server = row is site.SERVER
-        leaf = observed()[0] if server else None
-        if server:
-            expected = expected or (tx["previous"]["leafSha256"] if tx["phase"] in m.BACKWARD else tx["next"])
-            need(leaf == expected, "LEAF_DRIFT")
-        issuer = certs.fingerprint(file(site.TARGETS["ca.pem"][0]).read_bytes()) if server else None
-        def probe():
-            ack.confirm("storage" if server else row["label"], "storage-ca", leaf, issuer,
-                        [issuer] if server else anchors(mode), staging=staging)
-        try:
-            probe()
-        except flow.NegativeAck:
+        leaf = expected or (tx["previous"]["leafSha256"] if tx["phase"] in m.BACKWARD else tx["next"])
+        def restart():
             site.inspect(row)
             evidence = None if server else dict(gateOpened=False, javaStarted=False, startedLogLine=None)
             need(not change.restart_container(ctx, row, evidence), "RELOAD_FAILED")
-            probe()
+            if server:
+                need(probes.wait_listener(ctx, site.TARGETS["ca.pem"][0], leaf), "TLS_LISTENER")
+        ack.confirm("storage" if server else row["label"], lambda:sample(row),
+                    lambda:checks(row, mode, leaf, staging), restart)
 
     def ordinary():
         # A stopped client cannot prevent refreshing the still-trusted server.
@@ -232,10 +263,15 @@ def cycle(ctx, result, profile_hash, pending, timing):
             for row in clients.values():
                 confirm(row, mode)
             if tx["phase"] == m.PROVE:
-                signer, = anchors("new")
-                expected = {role: ack.observation(None, None, anchors("dual")) for role in clients}
-                expected["storage"] = ack.observation(tx["next"], signer, [signer])
-                ack.quorum("storage-ca", expected)
+                def verify():
+                    need(observed()[0] == tx["next"] and
+                         file(site.TARGETS["ca.pem"][0]).read_bytes() ==
+                         file(window/tx["issuer"]/"ca.pem").read_bytes(), "ISSUER_DRIFT")
+                    for row in (site.SERVER, *clients.values()):
+                        checks(row, "dual", tx["next"])
+                cohort = {"storage": lambda:sample(site.SERVER)}
+                cohort.update({k:lambda row=row:sample(row) for k,row in clients.items()})
+                ack.quorum(cohort, verify)
 
     phase = tx["phase"]
     if phase not in (*m.TERMINAL, m.DISCARD, m.FINISH) and ("issuer" in tx or not authority):

@@ -322,7 +322,11 @@ class Owner:
                  and mount["Source"] == str(store), "R3_STORE_BIND")
             return os.path.samefile(Path(f"/proc/{pid}/root")/target.lstrip("/"), store)
         row = dict(cid=cid, application="SemanticRegistryApplication")
-        if not observe():
+        mounted = observe()
+        if mounted and tx.get("reloadSemantic") and "semanticStart" in tx:
+            # Lost before restart or after it? Never signal the old epoch.
+            mounted = change.startup_frame(row, None)[2] != tx["semanticStart"]
+        if not mounted or (tx.get("reloadSemantic") and "semanticStart" not in tx):
             gated, pid, stamp = change.startup_frame(row, None)
             need(pid > 1, "R3_SEMANTIC_ABSENT")
             if gated:
@@ -376,35 +380,43 @@ class Owner:
             if role == "adapter":
                 # Southbound is still serving the previous pair under dual trust.
                 if tx["phase"] == m.DUAL:
-                    ack.confirm("r3-provider", "r3-ca", None, None,
-                                ca_anchors(WORK/tx["runId"], "dual"), staging=True, trust_only=True)
+                    self.provider_sample("adapter", ca_anchors(WORK/tx["runId"], "dual"), True)
                 else:
                     self.verify(expected, adapter_only=True)
             progress.update(index=progress["index"]+1, before=current)
             atomic_json(journal_path, tx, 0o600)
 
-    def confirm(self, expected, anchors=None, staging=False):
-        if staging:
-            # Even a torn installation or expired disk leaf must not force a
-            # TLS handshake. Only the local process can attest its trust set.
-            for role in ("r3-provider", "r3-southbound"):
-                ack.confirm(role, "r3-ca", None, None, anchors, staging=True, trust_only=True)
-            return
-        raw = live(tls.select(self.policies))
-        need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
-        issuer = certs.fingerprint(tls.read_file(CA))
-        for role, (cert, _) in zip(("r3-provider", "r3-southbound"), pairs(raw)):
-            ack.confirm(role, "r3-ca", certs.fingerprint(cert), issuer, anchors or [issuer], staging=staging)
+    def provider_sample(self, role, anchors, staging=False):
+        cid = self.head["roles"][role]["containerId"]
+        files = []
+        for entry in self.policies[role]["sources"]:
+            path = Path(entry["source"])
+            if path.name == "trust-bundle.pem":
+                if anchors:
+                    raw = tls.read_file(path, 0, 0o644, entry["maxBytes"])
+                    actual = [certs.fingerprint(pem.group()) for pem in certs.PEM.finditer(raw)]
+                    need(actual[-len(anchors):] == anchors, "R3_TRUST_DRIFT")
+            elif staging or (path.name not in ("server.crt", "server.key") and
+                             entry["target"] != "/run/ouf-semantic-provider/historical-apisix.yaml"):
+                continue
+            files.append((path, entry["target"]))
+        need(any(path.name == "trust-bundle.pem" for path, _ in files), "R3_TRUST_SCOPE")
+        return epoch(cid, files)
 
-    def quorum(self, expected, anchors, client_anchors):
-        raw = live(tls.select(self.policies))
-        need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
-        issuer = certs.fingerprint(tls.read_file(CA))
-        need(issuer == anchors[1], "R3_CA_DRIFT")
-        cohort = {role: ack.observation(certs.fingerprint(cert), issuer, anchors)
-                  for role, (cert, _) in zip(("r3-provider", "r3-southbound"), pairs(raw))}
-        cohort["semantic"] = ack.observation(None, None, client_anchors)
-        ack.quorum("r3-ca", cohort)
+    def confirm(self, expected, anchors=None, staging=False):
+        if not staging:
+            raw = live(tls.select(self.policies))
+            need(hashes(raw) == expected == read_json(ACTIVE), "R3_PAIR_CHANGED")
+        for role in ("adapter", "southbound"):
+            self.provider_sample(role, anchors, staging)
+
+    def quorum(self, expected, anchors, tx):
+        def verify():
+            need(certs.fingerprint(tls.read_file(CA)) == anchors[1], "R3_CA_DRIFT")
+            self.verify(expected)
+        ack.quorum({"adapter":lambda:self.provider_sample("adapter", anchors),
+                    "southbound":lambda:self.provider_sample("southbound", anchors),
+                    "semantic":lambda:semantic_sample(tx, "dual")}, verify)
 
     def verify(self, expected, *, application=True, adapter_only=False):
         import probes
@@ -698,6 +710,27 @@ def ca_anchors(window, mode):
     return [certs.fingerprint(tls.read_file(window/name)) for name in names[mode]]
 
 
+def epoch(cid, files):
+    try:
+        raw = docker("R3_EPOCH", "inspect", "-f", ack.FRAME, cid).stdout
+        return ack.epoch(raw, cid, files)
+    except ack.Reload:
+        raise
+    except (Held, OSError) as exc:
+        raise flow.MissingAck from exc
+
+
+def semantic_sample(tx, mode):
+    profile = json.loads(tls.read_file(CONFIG/"client.json"))
+    store = Path(tx["store"])
+    need(profile["store"] == str(store) and tls.digest(read_store(store)) == tx["stores"][mode],
+         "R3_STORE_DRIFT")
+    frame = epoch(tx["semantic"], [(store, profile["trust"])])
+    if len(change.java_pids(dict(cid=tx["semantic"]))) != 1:
+        raise ack.Reload
+    return frame
+
+
 def ca_step(tx, owner, now):
     """Publish a complete triplet before admitting any restart to the signed observer."""
     need(renewal.WINDOW_NAME.fullmatch(tx["runId"]), "R3_CA_WINDOW")
@@ -735,25 +768,33 @@ def ca_step(tx, owner, now):
     def anchors(mode):
         return ca_anchors(window, mode)
 
-    def client_anchors(mode):
-        pins = list(anchors(mode))
-        if mode == "dual":
-            pins.extend(certs.fingerprint(tls.read_file(WORK/name/"ca.pem")) for name in tx.get("expired", []))
-        return pins
-
-    def client(mode, staging=False):
-        def confirm():
-            ack.confirm("semantic", "r3-ca", None, None, client_anchors(mode), staging=staging)
-        try:
-            confirm()
-        except flow.NegativeAck:
+    def client(mode):
+        def sample():
             if "semantic" not in tx:
                 obs = owner.proposal(owner.book(), "probe")["observation"]
                 owner.check(obs["r3"])
-                tx["semantic"] = obs["semantic"]["containerId"]
+                tx["semantic"] = owner.semantic = obs["semantic"]["containerId"]
                 save()
+            return semantic_sample(tx, mode)
+        try:
+            if "semanticStart" in tx:
+                # A replacement is admitted only by a fresh owner plan.
+                epoch(tx["semantic"], [(Path(tx["store"]), json.loads(
+                    tls.read_file(CONFIG/"client.json"))["trust"])])
+                owner.remount(tx, mode)
+            ack.confirm("semantic", sample, lambda:None)
+        except (ack.Reload, flow.NegativeAck):
+            tx["reloadSemantic"] = True
             owner.remount(tx, mode)
-            confirm()
+            tx.pop("reloadSemantic", None)
+            ack.confirm("semantic", sample, lambda:None)
+        except flow.MissingAck:
+            # Only a fresh signed probe plan may rebind a replaced Semantic.
+            tx.pop("semantic", None)
+            tx.pop("semanticStart", None)
+            tx.pop("reloadSemantic", None)
+            save()
+            raise
 
     def ordinary():
         days, advance = timing()[:2]
@@ -784,21 +825,28 @@ def ca_step(tx, owner, now):
         save()
         roll(job["new"])
         owner.confirm(job["new"], anchors("dual"))
+        owner.verify(job["new"])
         job["done"] = True
         save()
 
     def stage():
         try:
-            client("dual", True)
+            client("dual")
             expected = tx.get("current", tx.get("files"))
             try:
                 owner.confirm(expected, anchors("dual"), staging=True)
-            except flow.NegativeAck:
+            except (ack.Reload, flow.NegativeAck):
                 roll(expected)
                 owner.confirm(expected, anchors("dual"), staging=True)
         except (flow.MissingAck, TimeoutError, BlockingIOError):
             ordinary()
             raise
+        except Held as error:
+            if failure_kind(error) == "RETRY":
+                ordinary()
+            raise
+        if "interim" in tx and not tx["interim"].get("done"):
+            ordinary()
         tx["switched"] = True
 
     def valid():
@@ -829,7 +877,7 @@ def ca_step(tx, owner, now):
         client(mode)
         owner.verify(expected)
         if tx["phase"] == m.PROVE:
-            owner.quorum(expected, anchors(mode), client_anchors(mode))
+            owner.quorum(expected, anchors(mode), tx)
         atomic_json(MANAGED, scope if tx["phase"] in m.BACKWARD else tx["leaf"]["scope"], 0o600)
 
     def cleanup():
@@ -853,8 +901,6 @@ def ca_step(tx, owner, now):
     if phase in (m.RETURN, m.BACK, m.UNDO, m.OLD) and not valid():
         flow.move(tx, m.maintenance(phase, previous_expired=True))
         save()
-    if phase == m.DUAL and "interim" in tx and not tx["interim"].get("done"):
-        ordinary()
     if "leaf" in tx and phase not in (*m.BACKWARD, *m.TERMINAL, m.FINISH, m.PRODUCE):
         job = timing()
         forced = (phase == m.HOLD and len(job) > 5 and job[2] and not job[5]
@@ -958,7 +1004,7 @@ def tick(cfg, now):
 
 def failure_kind(error):
     reason = renewal.reason(error)
-    retry = (isinstance(error, (ConnectionError, TimeoutError, BlockingIOError, InterruptedError,
+    retry = (isinstance(error, (flow.MissingAck, ConnectionError, TimeoutError, BlockingIOError, InterruptedError,
                                 subprocess.TimeoutExpired))
              or isinstance(error, OSError) and error.errno in {
                  errno.EBUSY, errno.EIO, errno.ENOSPC, errno.ENOMEM, errno.EMFILE, errno.ENFILE,

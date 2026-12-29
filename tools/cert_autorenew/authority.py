@@ -185,7 +185,8 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         items[role] = dict(child, binding=binding(rows[role]), slot=settings.slot(now, config[role]))
 
     def verify():
-        batch(leaves, confirm)
+        # The relay checks the M8 receiver pin as well as its own client identity.
+        batch(sorted(leaves, key=lambda role:role == "authorization"), confirm)
         tx.setdefault("until", deadline(now, tx["overlapDays"], tx["latest"]))
 
     def deploy(mode):
@@ -197,9 +198,10 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
 
     def proofs():
         # A partial previous sweep is never a fresh quorum.
-        for role in leaves:
-            if tx["phase"] in (SINGLE, OLD):
+        if tx["phase"] in (SINGLE, OLD):
+            for role in leaves:
                 trust(folder, role, "loaded")
+        for role in leaves:
             proof(folder, table, role, active_pin(log, table["inventory"]),
                   old if tx["phase"] == OLD else new)
         if tx["phase"] == PROVE:
@@ -216,7 +218,7 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         REMOVE: lambda: deploy("new"), SINGLE: proofs,
         FINISH: lambda: custody(folder, tx, "finish"),
         RETURN: lambda: batch(leaves, lambda k: publish(k, True)),
-        BACK: lambda: batch(leaves, lambda k: confirm(k, True)),
+        BACK: lambda: batch(sorted(leaves, key=lambda role:role == "authorization"), lambda k: confirm(k, True)),
         UNDO: lambda: deploy("old"), OLD: proofs,
         DISCARD: lambda: custody(folder, tx, "revert"),
     }

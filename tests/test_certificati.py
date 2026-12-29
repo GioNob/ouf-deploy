@@ -61,25 +61,96 @@ class Certificates(unittest.TestCase):
             for role in rows:
                 self.assertEqual(manager.cycle(table, self.root, role, initial=True), 75)
             adapter.return_value.verify.assert_not_called()
-            for role in rows:
-                manager.cycle(table, self.root, role)
+            # The next timer tick closes all initial deliveries without a command per role.
+            manager.cycle(table, self.root)
             self.assertEqual(adapter.return_value.issue.call_count, 2)
             self.assertEqual(adapter.return_value.verify.call_count, 2)
 
+    def test_gateway_requires_the_embedded_client_ca_and_mounted_configuration(self):
+        import sys
+        app = dict(mount="/lab")
+        inv = dict(root=str(self.root), docker=dict(gateway=app), caSha256=hashlib.sha256(b"dual").hexdigest())
+        row = dict(names=["gateway.test"])
+        table = dict(inventory=inv, rows=dict(gateway=row))
+        for name in ("ca.pem", "apisix.yaml", "config.yaml"):
+            (self.root/name).write_bytes(b"dual")
+        listener = dict(id="gateway", snis=row["names"], client=dict(ca="previous"))
+        yaml = Mock()
+        yaml.safe_load.return_value = dict(ssls=[listener])
+        with patch.dict(sys.modules, yaml=yaml), \
+                patch.object(runtime, "inspect", return_value=("cid", 42, None, {"/lab":str(self.root)})), \
+                patch.object(runtime, "docker", return_value=b'["cid","running",42]'), \
+                patch.object(runtime.ack, "epoch") as epoch:
+            with self.assertRaises(ValueError):
+                runtime.sample(table, "gateway", trust_only=True)
+            listener["client"]["ca"] = "dual"
+            runtime.sample(table, "gateway", trust_only=True)
+            self.assertIn((self.root/"config.yaml", "/lab/config.yaml"), epoch.call_args.args[2])
+
+    def test_trust_restart_waits_for_current_module_readiness(self):
+        from tools.module_release.docker import Docker
+        app = dict(readiness=dict(acceptStatus=[200]))
+        table = dict(inventory=dict(docker=dict(udp=app)))
+        with patch.object(runtime, "sample", side_effect=[runtime.ack.Reload(), *([1]*8)]), \
+                patch.object(runtime, "inspect", return_value=("cid", 42, None, {})), \
+                patch.object(runtime, "restart_service") as restart, patch.object(runtime.time, "sleep"), \
+                patch.object(Docker, "probe", side_effect=[(503,b""),(200,b"")]) as probe:
+            runtime.loaded(table, "udp", trust_only=True)
+            restart.assert_called_once()
+            self.assertEqual(probe.call_count, 2)
+
+    def test_stopped_public_proxy_does_not_block_gateway_renewal(self):
+        inv = dict(docker=dict(public=dict(name="public")), network="net")
+        table = dict(inventory=inv, rows=dict(gateway={}))
+        raw = json.dumps(["a"*64, "/public", 0, {}, []])
+        with patch.object(runtime, "docker", return_value=raw), patch.object(runtime, "update_apisix"), \
+                patch.object(runtime, "loaded") as loaded, patch.object(runtime, "ready"):
+            runtime.reload_service(table, "gateway")
+            loaded.assert_called_once_with(table, "gateway")
+            with self.assertRaises((KeyError, ValueError)):
+                runtime.inspect(table, "public")  # Still mandatory for retirement.
+
+    def test_initial_delivery_checks_java_store_before_accepting_tls(self):
+        row = dict(verify="gateway")
+        inv = dict(root=str(self.root), stores=dict(udp="udp.p12"), docker=dict(udp=dict(command=["java"])))
+        table = dict(inventory=inv, rows=dict(udp=row))
+        with patch.object(runtime, "sample", return_value=1), \
+                patch.object(runtime, "check_java_trust", side_effect=ValueError) as check, \
+                patch.object(runtime, "ready", return_value="leaf") as ready, self.assertRaises(ValueError):
+            runtime.verify_live(table, "udp", "leaf")
+        check.assert_called_once_with(inv, "udp")
+        ready.assert_not_called()
+
+    def test_relay_probe_brackets_receiver_and_sender(self):
+        table = dict(inventory=dict(docker={}), rows=dict(authorization=dict(verify="onboarding")))
+        def observe(table, name, **kwargs):
+            return next(receiver) if name == "m8" else 1
+        receiver = iter([1, 2])
+        with patch.object(runtime, "sample", side_effect=observe), \
+                patch.object(runtime, "ready", return_value="leaf"), self.assertRaises(runtime.ack.MissingAck):
+            runtime.verify_live(table, "authorization", "leaf")
+
     def test_reload_and_wait(self):
-        inv = dict(docker={"onboarding": dict(command=["java"])})
-        table = dict(inventory=inv)
-        with patch.object(runtime, "inspect", return_value=("cid", 1, None, {})), \
-                patch.object(runtime, "docker") as docker, patch.object(runtime, "ready") as ready, \
-                patch.object(runtime, "restart_module") as restart:
-            runtime.reload_service(table, "postgres")
-            docker.assert_called_once_with(inv, "kill", "--signal=HUP", "cid")
-            docker.reset_mock()
+        table = dict(inventory=dict(docker={}), rows=dict(postgres=dict(verify="onboarding")))
+        with patch.object(runtime,"inspect",return_value=("cid",1,None,{})), \
+                patch.object(runtime,"docker") as docker, patch.object(runtime,"ready") as ready:
+            runtime.reload_service(table,"postgres")
+            docker.assert_called_once_with(table["inventory"], "kill", "--signal=HUP", "cid")
+            ready.assert_called_once_with(table, "postgres", 10)
+            ready.side_effect = [TimeoutError, "leaf"]
+            with patch.object(runtime,"restart_service") as restart:
+                runtime.reload_service(table,"postgres")
+                restart.assert_called_once_with(table, "postgres")
+        for role in ("onboarding", "authorization"):
+            with patch.object(runtime, "sample", side_effect=[runtime.ack.Reload(), 2, 2, 2]), \
+                    patch.object(runtime, "ready") as ready, patch.object(runtime,"restart_service") as restart:
+                runtime.reload_service(table, role)
+                restart.assert_called_once_with(table, "onboarding")
+                ready.assert_called_once_with(table, role)
+        with patch.object(runtime,"sample",return_value=1), patch.object(runtime,"ready"), \
+                patch.object(runtime,"restart_service") as restart:
             runtime.reload_service(table, "onboarding")
             restart.assert_not_called()
-            ready.side_effect = TimeoutError
-            runtime.reload_service(table, "onboarding")
-            restart.assert_called_once_with(inv, inv["docker"]["onboarding"], "cid")
 
     def test_supervisor_admits_only_new_armed_epoch(self):
         from tools.module_release import supervised_gate
@@ -178,7 +249,7 @@ class Certificates(unittest.TestCase):
         def local(obj, *args):
             actual(obj, *args)
             obj.new = [leaf, key]
-        def run(*cmd):
+        def run(*cmd, **kwargs):
             if cmd[0] == "systemctl":
                 return b""
             return json.dumps(dict(client="gateway", role="mcp", challenge=cmd[-1], ok=True,

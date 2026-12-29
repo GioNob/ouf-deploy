@@ -85,6 +85,18 @@ def assemble(window, row, old_ca=None):
     return len(expected)
 
 
+def check_anchors(store, bundle):
+    """Also check the initial delivery, when there is no predecessor journal."""
+    from certs import PEM
+    from common import run
+    wanted = {fingerprint(match.group()) for match in PEM.finditer(bundle)}
+    need(wanted and not PEM.sub(b"", bundle).strip(), "SITE_CA_FORMAT")
+    raw = run("KEYTOOL_TRUST", "/usr/bin/keytool", "-J-Duser.language=en", "-J-Duser.country=US",
+              "-list", "-rfc", "-keystore", file(store), "-storetype", "PKCS12",
+              "-storepass", PASSWORD, timeout=60).stdout
+    need(wanted.issubset(listed(raw).values()), "TRUSTSTORE_CONTENT")
+
+
 def reconcile(store, previous, successor, mode, extra=()):
     # Work on an offline copy. No module is given the CA key or a writable mount.
     import tempfile

@@ -64,7 +64,17 @@ def started_log(row, started_at, deadline):
     since = timestamp_key(started_at.encode("ascii"))
     for line in result.stdout.splitlines() + result.stderr.splitlines():
         stamp, _, body = line.partition(b" ")
-        if TIMESTAMP.fullmatch(stamp) and timestamp_key(stamp) >= since and message.search(body):
+        if not TIMESTAMP.fullmatch(stamp) or timestamp_key(stamp) < since:
+            continue
+        if body.lstrip().startswith(b"{"):
+            try:
+                entry = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or not isinstance(entry.get("message"), str):
+                continue
+            body = entry["message"].encode()
+        if message.search(body):
             return {"application": app, "time": stamp.decode("ascii")}
     return None
 

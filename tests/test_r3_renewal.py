@@ -112,6 +112,7 @@ class Interruptions(unittest.TestCase):
         self.assertEqual(self.live, self.new)
         self.assertTrue(tx["interim"]["done"])
         self.owner.confirm.assert_called_once_with(self.tx["new"], ["old","new"])
+        self.owner.verify.assert_called_once_with(self.tx["new"])
 
     def test_stopped_provider_cannot_block_install_of_ordinary_triplet(self):
         tx = dict(phase=r3.m.DUAL, runId="rotation-abcd1234", scope=self.tx["scope"],
@@ -290,6 +291,26 @@ class Interruptions(unittest.TestCase):
                 patch.object(r3.certs, "create_authority") as create, self.assertRaisesRegex(r3.Held, "SIGNED_CA"):
             r3.authority_window(self.owner, dict(pins=dict(ca=r3.tls.digest(b"old"))), self.old, self.now, {})
         create.assert_not_called()
+
+    def test_semantic_cannot_vote_at_an_armed_gate(self):
+        cid = "a"*64
+        tx = dict(semantic=cid, store=str(Path("/trusted")), stores=dict(dual=r3.tls.digest(b"store")))
+        with patch.object(r3, "read_store",return_value=b"store"), \
+                patch.object(r3.tls, "read_file",return_value=json.dumps(dict(trust="/client",store=tx["store"]))), \
+                patch.object(r3, "epoch",return_value=1), patch.object(r3.change, "java_pids",return_value=[]), \
+                self.assertRaises(r3.ack.Reload):
+            r3.semantic_sample(tx, "dual")
+
+    def test_r3_quorum_brackets_live_checks_including_semantic(self):
+        owner = object.__new__(r3.Owner)
+        owner.provider_sample = Mock(return_value=1)
+        owner.verify = Mock()
+        with patch.object(r3, "semantic_sample", side_effect=[2,3]), \
+                patch.object(r3.tls,"read_file",return_value=b"fixture"), \
+                patch.object(r3.certs,"fingerprint",return_value="new"), self.assertRaises(r3.flow.MissingAck):
+            owner.quorum(self.tx["new"], ["old","new"], {})
+        owner.verify.assert_called_once_with(self.tx["new"])
+        self.assertEqual(owner.provider_sample.call_count,4)
 
     def test_ca_retirement_requires_fresh_live_proof(self):
         self.owner.version, self.owner.sha = 1, "head"

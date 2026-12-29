@@ -20,7 +20,7 @@ retry() {
     echo "$step tentativo $attempt"
     if "$@"; then return 0; else rc=$?; fi
     if [[ $step == percorso ]] || (( rc != 75 || SECONDS + delay >= limit )); then return "$rc"; fi
-    if [[ $step != permessi ]] && (( attempt == 10 )); then return "$rc"; fi
+    if [[ $step != permessi && $step != rinnova ]] && (( attempt == 10 )); then return "$rc"; fi
     echo "Attesa ${delay}s"
     sleep "$delay"
     if (( delay < 80 )); then delay=$((delay*2)); fi

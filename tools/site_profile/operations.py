@@ -168,8 +168,13 @@ def plan(batch, state, routes=None, folder=None):
          BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
         "M8 pronto, CSV recintato, MCP 204 e maintenance riuscita", "apply.result e maintenance.proof",
         isolate, retry)
-    add("gestore catalogo", "Verificare pubblicazione OntoPiA e indici del passo 16",
-        [status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
+    # All client namespaces exist after MCP. The first cycle resumes the
+    # published pairs and the persistent timer retries any unavailable peers.
+    tls = (["systemctl enable --now ouf-certificati.timer", "systemctl start ouf-certificati.service"]
+           if "ouf-certificati.timer" in files else [])
+    add("gestore catalogo", ("Attivare il rinnovo TLS e verificare pubblicazione OntoPiA e indici del passo 16"
+                            if tls else "Verificare pubblicazione OntoPiA e indici del passo 16"),
+        [*tls, status], "Catalogo ACKED e indici verificati", "Distinta ACKED",
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
     add("responsabile CSV", "Verificare worker, poi aprire chatbot e THS e provare la pratica privata fino a UDP",
         [status,
