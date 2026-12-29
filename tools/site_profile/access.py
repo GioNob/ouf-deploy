@@ -313,7 +313,7 @@ def java_truststore(path):
 
 def truststore_environment(role, path):
     options = java_truststore(path)
-    if role in ("udp", "ingestion"):
+    if role in ("udp", "ingestion", "semantic"):
         # On Alpine the launcher can re-exec with JDK_JAVA_OPTIONS in argv.
         # Override the image default (resilience already supplies ExitOnOOM)
         # and let HotSpot alone read the trust settings, after any re-exec.

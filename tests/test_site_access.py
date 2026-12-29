@@ -550,7 +550,7 @@ class Access(unittest.TestCase):
 
         def temurin(p, archive=None, **kw):
             facts = package(p, archive, **kw)
-            if "image_defaults" in kw and p["ci"]["imageName"] in ("ouf-udp", "ouf-ingestion"):
+            if "image_defaults" in kw and p["ci"]["imageName"] in ("ouf-udp", "ouf-ingestion", "ouf-semantic"):
                 kw["image_defaults"].update(image)
             return facts
 
@@ -567,11 +567,11 @@ class Access(unittest.TestCase):
             return parent if args == ("/proc", "42") else Path(*args)
 
         self.enterContext(patch.object(docker, "Path", side_effect=proc))
-        for role in ("udp", "ingestion", "onboarding", "mcp"):
+        for role in ("udp", "ingestion", "semantic", "onboarding", "mcp"):
             with self.subTest(role=role):
                 p = modules[role]
                 cmd = p["gate"]["command"]
-                alpine = role in ("udp", "ingestion")
+                alpine = role in ("udp", "ingestion", "semantic")
                 cfg = dict(Cmd=cmd, Env=[r["name"]+"="+r["value"] for r in p["install"]["env"]])
                 resilience.launch(p, cfg, {})
                 frame.merge_image(cfg, image if alpine else {})
@@ -579,7 +579,8 @@ class Access(unittest.TestCase):
                 # Model musl re-exec after JLI expanded the launcher options, before HotSpot.
                 prefix = env["JDK_JAVA_OPTIONS"].split() if alpine else []
                 if alpine:
-                    self.assertEqual(cmd, ["/opt/java/openjdk/bin/java", "-jar", "/app/app.jar"])
+                    self.assertEqual(cmd, ["/opt/java/openjdk/bin/java", "-jar", "/app/" + d213.MODULES[role][3]])
+                    self.assertEqual(load(self.stage/"tls.json")["inventory"]["docker"][role]["command"], cmd)
                     self.assertIn(resilience.EXIT, env["JAVA_TOOL_OPTIONS"])
                 if role == "mcp":
                     self.assertEqual(cmd, ["/usr/local/bin/ouf-mcp", "server"])

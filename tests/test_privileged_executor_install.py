@@ -174,6 +174,11 @@ class Bootstrap(unittest.TestCase):
     def test_existing_executor_retained_before_ordinary_install(self):
         self.install_fixture()
         inst = self.inst
+        renewal = inst.ROOT/"lib/r3_cert/r3.py"
+        renewal.parent.mkdir(exist_ok=True)
+        renewal.write_bytes(b"fixture")
+        inventory = inst.ROOT/"managed-files.json"
+        inventory.write_text(json.dumps(sorted(set(json.loads(inventory.read_bytes())) | {"lib/r3_cert/r3.py"})))
         previous = inst.ROOT/"profile.json"
         legacy = json.loads(previous.read_bytes())
         legacy["semanticT2Base"] = dict(releases={"history":{}})
@@ -195,12 +200,20 @@ class Bootstrap(unittest.TestCase):
         active.unlink()
         plan = inst.manifest(files)
         self.assertIn("preserve", plan[str(previous)])
+        self.assertEqual(plan[str(renewal)]["action"], "unchanged")
+        self.assertEqual(inst.manifest(files), plan)
         inst.install(files, plan)
         saved = json.loads((inst.ROOT/"pre-d213.json").read_bytes())
         self.assertEqual(json.loads(bytes.fromhex(saved[str(previous)]["content"])), legacy)
         self.assertIn(str(inst.ROOT/"lib"/"pipeline.py"), saved)
         self.assertFalse((inst.ROOT/"lib"/"pipeline.py").exists())
         self.assertEqual(json.loads(previous.read_bytes()), cfg)
+        self.assertEqual(renewal.read_bytes(), b"fixture")
+        self.assertEqual(json.loads((renewal.parent/"profile.json").read_bytes()), legacy)
+        self.assertTrue((renewal.parent/"pipeline.py").is_file())
+        self.assertTrue((renewal.parent/"runbooks.py").is_file())
+        self.assertTrue(all(Path(r["path"]).is_file() for r in legacy["runbooks"].values()))
+        self.assertTrue(all(v["action"] == "unchanged" for v in inst.manifest(inst.inspect(self.path)).values()))
         self.assertTrue(all(v["action"] == "unchanged" for v in inst.manifest(files).values()))
 
     def test_complete_duplicate_profile_key_precedes_invalid_delta(self):

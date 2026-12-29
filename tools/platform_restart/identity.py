@@ -274,7 +274,8 @@ def install_approval(state, run, req, plan, stamp, review):
     request = proposal["request"]
     records = read(parent / "bootstrap.result")
     claim = read(parent / (module + ".run"))
-    return (claim == dict(run=run.name, window=digest(proposal), databases=digest(records),
+    return (not (parent/"guard-retirement/returning.json").exists()
+            and claim == dict(run=run.name, window=digest(proposal), databases=digest(records),
                           intent=digest({k: v for k, v in req.items() if k not in ("phase", "digest")}))
             and read(state / "d213-active") == dict(run=parent.name, digest=digest(proposal))
             and review == digest(dict(claim=claim, request=req))

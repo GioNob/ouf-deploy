@@ -324,7 +324,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
             command = ["java", "-Djavax.net.ssl.trustStore=/trust/cacerts", "-jar", "/app/" + jar]
             if "JDK_JAVA_OPTIONS" in env:
                 command = ["java", "-jar", "/app/" + jar]
-            if ctx and module in ("udp", "ingestion"):
+            if module in ("udp", "ingestion", "semantic"):
                 # Pin argv[0] across a musl launcher re-exec. The supervisor
                 # checks both the exact child command and its executable.
                 homes = [v.removeprefix("JAVA_HOME=") for v in defaults.get("Env") or []

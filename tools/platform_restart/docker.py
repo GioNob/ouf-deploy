@@ -23,7 +23,7 @@ INSPECT = (
     '{{with index $e "IPAMConfig"}}{{json (index . "IPv4Address")}}{{else}}null{{end}}]{{end}}'
 )
 
-MEMORY_INSPECT = INSPECT.replace("null{{end}}]", "null{{end}},{{json .HostConfig.Memory}}]")
+MEMORY_INSPECT = INSPECT.replace("null{{end}}]", "null{{end}},{{json .HostConfig.Memory}}]", 1)
 GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .State.StartedAt}},'
                 '{{json .State.Pid}},{{json .Image}},{{json .Config.Entrypoint}},{{json .Config.Cmd}}]')
 BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")

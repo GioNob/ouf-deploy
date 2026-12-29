@@ -276,6 +276,11 @@ class Controller:
             stability[row["cid"]] = (row["startedAt"], self.clock())
         return self.clock() - stability[row["cid"]][1] >= probe["stableSeconds"]
 
+    def allow_start(self):
+        if "recovery" in self.cfg:
+            from .recovery import stopping
+            require(not stopping(self.cfg["receipts"]), "STOP_REQUESTED")
+
     def open_gate(self, step, member, operation, deadline, event):
         gate = self.gates[step["containerName"]]
         generation, state = self.docker.gate_state(step, gate, deadline)
@@ -292,6 +297,7 @@ class Controller:
             # A running shell may belong to an upgrade that has yet to migrate.
             raise GateHeld("GATE_START_NOT_OWNED")
         while state == "arming":
+            self.allow_start()
             remaining = deadline - self.clock()
             if remaining <= 0:
                 raise GateHeld("HANDLER_NOT_ARMED")
@@ -304,6 +310,12 @@ class Controller:
         if self.clock() >= deadline:
             raise GateHeld("GATE_VERIFICATION_TIMEOUT")
         cid = step["observation"]["cid"]
+        if "recovery" in self.cfg and member["gate"].get("identity", {}).get("source") == "module-install":
+            from .recovery import save
+            stamp = step["release"]["planSha256"]
+            save(Path(self.cfg["receipts"])/("restart-"+stamp+".json"),
+                 dict(cid=cid, planSha256=stamp, startedAt=since, pid=generation[1]))
+        self.allow_start()
         event["gate"] = "signal_unconfirmed"
         try:
             self.docker.command("kill", "--signal=USR1", cid, deadline=deadline)
@@ -387,6 +399,8 @@ class Controller:
                             require(not peer["running"] and not peer["restarting"], "GOVERNED_CONTAINER_RUNNING")
                             if "generation" in self.cfg:
                                 require(peer["restartPolicy"]["name"] == "no", "RETAINED_WRITER_ENABLED")
+                    if action == "start":
+                        self.allow_start()
                     self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
@@ -400,6 +414,7 @@ class Controller:
         if action == "stop":
             return
         while True:
+            self.allow_start()
             waiting = []
             for step in steps:
                 self.check_gate_deadlines(gate_deadlines, report)
@@ -457,6 +472,8 @@ class Controller:
             generations = {}
             gate_deadlines = {}
             for attempt in range(len(delays) + 1):
+                if action == "start":
+                    self.allow_start()
                 try:
                     if attempt:
                         self.check_gate_deadlines(gate_deadlines, report)
@@ -479,21 +496,37 @@ class Controller:
                     delay = delays[attempt]
                     if gate_deadlines:
                         delay = min(delay, min(gate_deadlines.values()) - self.clock())
-                    self.sleep(max(0, delay))
+                    if "recovery" in self.cfg:
+                        until = self.clock() + delay
+                        while self.clock() < until:
+                            self.allow_start()
+                            self.sleep(max(0, min(0.25, until-self.clock())))
+                    else:
+                        self.sleep(max(0, delay))
                 else:
                     report["events"].append(dict(at=stamp(), level=number, outcome="verified"))
                     break
 
     def run(self, mode, action, requested=None, boot_id=None):
-        retry = False
-        while True:
-            result = self._attempt(mode, action, requested, boot_id, retry)
+        # Level retries already consume the configured readiness budget. Only
+        # contention on the executor lock merits another complete attempt.
+        delays = self.cfg["bootRetryDelaysSeconds"]
+        for index in range(len(delays)+1):
+            result = self._attempt(mode, action, requested, boot_id, index > 0)
             if result["status"] != "RETRY":
                 return result
-            # Reacquire the release locks and revalidate every CID on wake.
-            # Running applications are only observed, never signalled again.
-            retry = True
-            self.sleep(self.cfg["bootRetryDelaysSeconds"][-1])
+            if index == len(delays):
+                result.update(status="HELD")
+                incident(self.cfg["incidents"], result)
+                result["receipt"] = receipt(self.cfg["receipts"], result)
+                return result
+            until = self.clock() + delays[index]
+            while self.clock() < until:
+                if "recovery" in self.cfg:
+                    from .recovery import stopping
+                    if stopping(self.cfg["receipts"]):
+                        break
+                self.sleep(max(0, min(.25, until-self.clock())))
 
     def _attempt(self, mode, action, requested, boot_id, retry):
         require(mode in ("boot", "plan", "apply"), "MODE_INVALID")
@@ -508,6 +541,8 @@ class Controller:
                 report["bootId"] = boot_id
                 if not retry:
                     claim_boot(self.cfg["receipts"], boot_id)
+            if action == "start" and mode != "plan":
+                self.allow_start()
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
             try:
                 locks.enter_context(identity.release_locks(sources))
@@ -536,6 +571,8 @@ class Controller:
                     require(sha(canonical(self.plan(action))) == requested, "PLAN_CHANGED")
                 require(digest == requested, "PLAN_CHANGED")
                 self.execute(plan, report, is_boot)
+                if action == "start":
+                    self.allow_start()
             report["status"] = "PLAN_READY" if mode == "plan" else "SUCCEEDED"
         except Held as error:
             report["reason"] = str(error)
@@ -545,11 +582,9 @@ class Controller:
             report["reason"] = "OBSERVATION_OR_IO_FAILED"
         finally:
             locks.close()
-        if is_boot and "generation" in self.cfg and (report.get("reason") in {
-            "READINESS_NOT_UP", "READINESS_TIMEOUT", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT", "DOCKER_COMMAND_FAILED"
-        } or report.get("residual") == "executor-lock"):
+        if is_boot and "generation" in self.cfg and report.get("residual") == "executor-lock":
             report["status"] = "RETRY"
-        elif is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED"):
+        elif is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED", "STOP_REQUESTED"):
             incident(self.cfg["incidents"], report)
         filename = receipt(self.cfg["receipts"], report)
         return {**report, "receipt": filename}

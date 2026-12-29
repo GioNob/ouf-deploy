@@ -83,6 +83,101 @@ ROLLBACK;"""
     return value
 
 
+def source_ids(batch):
+    """Pin names to immutable CIDs before approval, while the old line may still serve."""
+    rt = Docker(batch["instance"])
+    ids = {}
+    for module, row in batch["origin"]["modules"].items():
+        doc = rt.inspect(row["container"])
+        require(doc["Name"] == "/" + row["container"] and matches(SHA, doc["Id"])
+                and doc["Image"] == row["imageId"], "PREDECESSOR_CHANGED")
+        ids[module] = doc["Id"]
+    require(len(set(ids.values())) == len(ids), "PREDECESSOR_CHANGED")
+    return ids
+
+
+def source_history(p, cid, module, database):
+    from .flyway import HISTORY_QUERY
+    schemas = dict(onboarding="ouf_onboarding", udp="ouf_udp", ingestion="ouf_ingestion", semantic="ouf_sem")
+    if module == "mcp":
+        history = """SELECT json_build_object('history',json_agg(json_build_object(
+            'version',version,'checksum',checksum) ORDER BY version)) FROM ouf_mcp.schema_migration"""
+    else:
+        history = HISTORY_QUERY.replace(':"schema"', schemas[module])
+    queue = ""
+    if module == "mcp":
+        queue = """ AND NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_column WHERE state IN ('PENDING','RUNNING'))
+ AND NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_choice WHERE effect_state='PENDING')
+ AND NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_mandate
+                 WHERE state='PENDING' OR control_fence IS NOT NULL OR control_due IS NOT NULL)"""
+    if module == "semantic":
+        queue = " AND NOT EXISTS (SELECT FROM ouf_sem.discovery_request WHERE state IN ('PENDING','RUNNING'))"
+    sql = f"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SET LOCAL row_security=off;
+SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+                   AND backend_type='client backend')
+ AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database=current_database()){queue};
+{history};
+ROLLBACK;"""
+    result = subprocess.run(local(p, cid) + ["-d", database], input=sql.encode(), timeout=15,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+    idle, raw = result.stdout.splitlines()
+    require(idle == b"t", "PREDECESSOR_BUSY")
+    rows = json.loads(raw)["history"]
+    if module != "mcp":
+        if rows and rows[0]["type"] == "SCHEMA":
+            marker = rows[0]
+            schema = schemas[module]
+            require(marker["success"] is True and marker["checksum"] is None and marker["version"] in (None, "0")
+                    and marker["script"] in (schema, '"'+schema+'"'), "PREDECESSOR_HISTORY")
+            rows = rows[1:]
+        require(rows and all(r["success"] is True and r["type"] == "SQL" for r in rows), "PREDECESSOR_HISTORY")
+    return rows
+
+
+def source_frame(batch, ids, *, online=False):
+    from .frame import configuration
+    origin = batch["origin"]
+    rt = Docker(batch["instance"])
+    frames = {}
+    for name, row in {**origin["modules"], "postgres": dict(imageId=origin["image"])}.items():
+        pg = name == "postgres"
+        cid = origin["sourceCid"] if pg else ids[name]
+        doc = rt.inspect(cid if pg else row["container"])
+        state, host = doc["State"], doc["HostConfig"]
+        running = pg and online
+        config = digest(configuration(doc))
+        require(doc["Id"] == cid and doc["Image"] == row["imageId"]
+                and (pg or doc["Name"] == "/" + row["container"] and config == row["configSha256"])
+                and host["RestartPolicy"]["Name"] == "no" and not state["Restarting"]
+                and state["Running"] is running
+                and (state["Status"] == "running" and state["Pid"] > 0 if running
+                     else state["Status"] == "exited" and state["Pid"] == 0), "PREDECESSOR_NOT_ISOLATED")
+        frames[name] = dict(cid=cid, name=doc["Name"][1:], startedAt=state["StartedAt"],
+                            restarts=doc["RestartCount"], config=config,
+                            mounts=digest(sorted(doc["Mounts"], key=lambda m: m["Destination"])))
+    return frames
+
+
+def source_proof(batch, ids):
+    p, origin = batch["instance"], batch["origin"]
+    frames = source_frame(batch, ids, online=True)
+    cid = origin["sourceCid"]
+    require(system_id(p, cid) == origin["sourceSystem"], "PREDECESSOR_DATABASE")
+    for module, row in origin["modules"].items():
+        history = source_history(p, cid, module, row["database"])
+        require(history and digest(history) == row["historySha256"], "PREDECESSOR_HISTORY")
+    require(frames == source_frame(batch, ids, online=True), "PREDECESSOR_CHANGED")
+    return frames
+
+
+def verify_stopped(batch, proof):
+    ids = {k:v["cid"] for k,v in proof.items()}
+    require(source_frame(batch, ids) == proof, "PREDECESSOR_CHANGED")
+
+
 def validate_profile(p, path=Path):
     fresh = p.get("sourceCid") is None
     require(set(p) == ({"initialImage"} if fresh else set()) | {"journal", "dockerSocket", "sourceCid", "container", "volume", "network", "subnet",

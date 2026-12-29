@@ -70,7 +70,7 @@ def manifest_binding(root, files, public_binding, protected, previous):
     def bind(path, data, mode):
         # A declared secret source on either side takes precedence over its managed role.
         private = path in sources
-        if path == profile and not private:
+        if path in (profile, root/"lib/r3_cert/profile.json") and not private:
             content = json.loads(data)
             try:
                 private = (any(contract.private_profile(p) for p in content["modules"].values())

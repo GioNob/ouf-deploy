@@ -25,11 +25,34 @@ def save(path, state):
         out.flush()
         os.fsync(out.fileno())
     os.replace(out.name, path)
+    if os.name != "posix":
+        return
     fd = os.open(path.parent, os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def request_stop(directory):
+    """Independent of the long-running platform lock. Each stop owns its own marker."""
+    import uuid
+    marker = Path(directory)/("stop-"+uuid.uuid4().hex+".pending")
+    from .controller import persist
+    persist(directory, marker.name, {"action":"stop"})
+    return marker
+
+
+def resume_after_stop(directory, previous):
+    """Only an explicit start issued after the completed stop can clear it."""
+    marker = Path(directory)/"stopped"
+    if previous is not None and marker.exists() and os.path.samestat(previous, marker.stat()):
+        marker.unlink()
+
+
+def stopping(directory):
+    root = Path(directory)
+    return (root/"stopped").exists() or any(root.glob("stop-*.pending"))
 
 
 def transition(row, sample, now):
@@ -165,6 +188,10 @@ def monitor(controller, mode, boot):
     now = int(time.time())
     if state.get("boot") != boot or state.get("profile") != controller.profile_hash:
         state = dict(boot=boot, profile=controller.profile_hash, enabled=False, services={})
+    if stopping(controller.cfg["receipts"]):
+        state["enabled"] = False
+        if mode == "start":
+            mode = "stop"
     if mode == "status":
         print(*describe(state), sep="\n")
         if not state["enabled"]:

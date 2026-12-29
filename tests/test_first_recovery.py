@@ -33,6 +33,75 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(recovery.os, "sysconf", create=True,
                                        side_effect=lambda key:4096 if key == "SC_PAGE_SIZE" else 1 << 19))
 
+    def test_waiting_start_cannot_clear_a_later_stop(self):
+        marker = self.root/"stopped"
+        recovery.request_stop(self.root).replace(marker)
+        previous = marker.stat()
+        recovery.request_stop(self.root).replace(marker)
+        recovery.resume_after_stop(self.root, previous)
+        self.assertTrue(recovery.stopping(self.root))
+        recovery.resume_after_stop(self.root, marker.stat())
+        self.assertFalse(recovery.stopping(self.root))
+
+    def test_stop_preempts_a_blocked_boot(self):
+        self.engine.rows[self.names[0]]["health"] = "starting"
+        def stop(delay):
+            recovery.request_stop(self.root)
+            self.clock.sleep(delay)
+            self.assertLess(self.clock.now, 1)
+        self.ctl.sleep = stop
+        result = self.ctl.run("boot", "start", boot_id=str(uuid.uuid4()))
+        self.assertEqual(result["reason"], "STOP_REQUESTED")
+        self.assertEqual(self.engine.changes, [("start", self.names[0])])
+        self.assertTrue(recovery.stopping(self.root))
+        self.assertEqual(self.ctl.run("boot", "start", boot_id=str(uuid.uuid4()))["reason"], "STOP_REQUESTED")
+
+    def test_fault_is_finite_and_never_stops_healthy_peers(self):
+        self.engine.rows[self.names[1]]["health"] = "starting"
+        def wait(delay):
+            self.clock.sleep(delay)
+            self.assertLess(self.clock.now, 1000)
+        self.ctl.sleep = wait
+        result = self.ctl.run("boot", "start", boot_id=str(uuid.uuid4()))
+        self.assertEqual(result["status"], "HELD")
+        self.assertTrue(list(self.root.glob("incident-*.json")))
+        self.assertTrue(self.engine.rows[self.names[0]]["running"])
+        self.assertFalse(any(action == "stop" for action, name in self.engine.changes))
+
+    def test_loaded_old_launcher_or_return_blocks_finish(self):
+        work = self.root/"guard-retirement"
+        work.mkdir()
+        proposal = dict(detachPredecessor=True, sourceIds={"semantic":"a"*64})
+        saved = dict(evidence=dict(window=window.digest(proposal), source=dict(semantic=dict(cid="a"*64))))
+        (work/"backup.json").write_text(json.dumps(saved))
+        (work/"detached.json").write_text(json.dumps(dict(plan=window.digest(saved))))
+        with patch.object(install, "systemctl", return_value="enabled") as ctl:
+            with self.assertRaisesRegex(ValueError, "LAUNCHER"):
+                site.check_handoff(self.root, proposal)
+            ctl.side_effect = lambda *args: dict(UnitFileState="disabled", ActiveState="inactive",
+                                                MainPID="0", ControlPID="0")[args[3]]
+            site.check_handoff(self.root, proposal)
+            (work/"returning.json").touch()
+            with self.assertRaisesRegex(ValueError, "RETURN"):
+                site.check_handoff(self.root, proposal)
+
+    def test_restart_witness_is_written_before_signal(self):
+        name = self.names[0]
+        member = self.ctl.members[name]
+        member["gate"] = dict(identity=dict(source="module-install"))
+        self.ctl.gates = {name:{}}
+        cid = self.engine.rows[name]["cid"]
+        stamp = "b"*64
+        step = dict(containerName=name, observation=dict(cid=cid, startedAt="before"),
+                    release=dict(planSha256=stamp))
+        self.engine.gate_state = Mock(return_value=(("after", 170), "armed"))
+        def signal(*args, **kw):
+            witness = json.loads((self.root/("restart-"+stamp+".json")).read_bytes())
+            self.assertEqual(witness, dict(cid=cid, planSha256=stamp, startedAt="after", pid=170))
+        self.engine.command = Mock(side_effect=signal)
+        self.ctl.open_gate(step, member, "start", 9, {})
+        self.engine.command.assert_called_once()
+
     def test_idle_and_interrupted_replacement_never_start(self):
         self.engine.rows[self.names[0]]["cid"] = "b"*64
         result = self.ctl.run("boot", "start", boot_id=str(uuid.uuid4()))
@@ -174,6 +243,9 @@ class Recovery(unittest.TestCase):
                      origin=dict(sourceCid=rows["old-pg"]["cid"],
                                  modules={r:dict(container="old-"+r) for r in modules}))
         engine = Mock()
+        evidence = dict(source={r:rows["old-"+r] for r in modules})
+        self.enterContext(patch.object(window, "load", side_effect=lambda path:
+            dict(run="25") if path.name == "d213-active" else dict(evidence=evidence)))
         engine.inventory.return_value = list(rows.values())
         engine.inspect.return_value = rows["old-pg"]
         self.enterContext(patch.object(window, "install_receipt", side_effect=lambda b,s,m:rows[m]))

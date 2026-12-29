@@ -73,6 +73,8 @@ def proposal_for(cfg, req, batch, gateway=None):
                 instanceSha256=digest(batch["instancePlan"]), target=target(cfg), draft=cfg["d213"],
                 order=list(ORDER), bootstrapOrder=list(MODULES), rules=RULES,
                 detachPredecessor="modules" in batch["origin"])
+    if proposal["detachPredecessor"]:
+        proposal["sourceIds"] = instance.source_ids(batch)
     if gateway is not None:
         proposal["gateway"] = gateway
     return proposal
@@ -208,8 +210,13 @@ def verify_retirement(parent, proposal):
         return
     work = parent / "guard-retirement"
     need((work/"detached.json").is_file() and (work/"backup.json").is_file()
-         and not (work/"restoring.json").exists() and not (work/"restored.json").exists(), "PREDECESSOR_NOT_DETACHED")
+         and not (work/"returning.json").exists() and not (work/"restoring.json").exists() and not (work/"restored.json").exists(), "PREDECESSOR_NOT_DETACHED")
     saved = read(work/"backup.json")
+    batch = json.loads(bound(proposal["draft"]).read_bytes())
+    proof = saved["evidence"]["source"]
+    need({k:v["cid"] for k,v in proof.items() if k != "postgres"} == proposal["sourceIds"],
+         "PREDECESSOR_CHANGED")
+    instance.verify_stopped(batch, proof)
     need(saved["evidence"]["window"] == digest(proposal)
          and read(work/"detached.json") == dict(plan=digest(saved)), "DETACH_RECEIPT_DRIFT")
 

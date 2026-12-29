@@ -192,6 +192,23 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(doc["NetworkSettings"]["Networks"], {})
         self.assertEqual(doc["Mounts"][0]["Source"], "/srv/fixture/data")
 
+    def test_return_requires_restart_witness_for_exact_epoch(self):
+        stamp = self.plan()
+        self.assertEqual(self.apply(stamp)["status"], "READY")
+        doc = self.rt.docs[fixture.OLD]
+        doc["State"].update(StartedAt="second", Pid=234)
+        self.assertEqual(install.rollback(self.p, stamp, self.rt)["reason"], "GENERATION_CHANGED")
+        root = self.root/stamp
+        witness = dict(cid=fixture.OLD, planSha256=stamp, startedAt="second", pid=234)
+        self.enterContext(patch.object(install, "RESTART_RECEIPTS", root))
+        self.enterContext(patch.object(install, "restart_custody"))
+        filename = "restart-"+stamp+".json"
+        operation.record(root, filename, dict(witness, pid=233))
+        self.assertEqual(install.rollback(self.p, stamp, self.rt)["reason"], "GENERATION_CHANGED")
+        (root/filename).unlink()
+        operation.record(root, filename, witness)
+        self.assert_parked(stamp)
+
     def test_never_started_returns(self):
         self.assert_parked(self.interrupt("before-start"))
         self.assertNotIn("signal:1", self.rt.events)
