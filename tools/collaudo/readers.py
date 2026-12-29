@@ -287,6 +287,17 @@ class Installed:
             if not evidence.readonly(mounts, spec):
                 return False
         if role in self.batch["modules"]:
+            storage = self.site["access"]["storage"]
+            if role in ("onboarding", "udp"):
+                private = storage["renewal"]["network"]
+                expected.add(private)
+                binding = d213.storage_endpoint(storage, role, self.site["modules"][role]["container"])
+                other = networks.get(private, {})
+                if (other.get("NetworkID") != storage["networkId"] or other.get("IPAddress") != binding["ipv4"]
+                        or not set(binding["aliases"]) <= set(other.get("Aliases") or [])):
+                    return False
+            if self.batch["modules"][role]["networks"].keys() != expected:
+                return False
             wanted = self.batch["modules"][role]["networks"][inv["network"]]
             if not set(wanted["aliases"]) <= set(net.get("Aliases") or []):
                 return False
@@ -401,6 +412,10 @@ class Installed:
         name = self.batch["recovery"]["services"][role]["name"]
         return runtime.docker(dict(socket=self.site["dockerSocket"]), *args, name)
 
+    def isolated_storage(self):
+        from .storage_network import check
+        return check(self, self.document("storage.json"))
+
     def isolated_etcd(self):
         services = self.batch["recovery"]["services"]
         network = services["etcd"]["network"]
@@ -438,8 +453,7 @@ class Installed:
         elif "iam" in services:
             host["iam"] = self.site["iamPort"]
         cfg = self.document("storage.json")
-        services.setdefault("storage", set()).update(
-            [cfg["renewal"]["port"], *(cfg[k] for k in ("master", "volume", "filer"))])
+        services.setdefault("storage", set()).add(cfg["renewal"]["port"])
         return dict(host=host, services=services)
 
     def listeners(self, role=None):

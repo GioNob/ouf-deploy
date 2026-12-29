@@ -152,7 +152,7 @@ class Composition(TestCase):
             minima.gateway_config(config, "gateway", self.readers)
         self.assertEqual(config["apisix"]["lua_module_hook"], "ouf_json_precision")
         self.assertEqual(config["nginx_config"]["http"]["client_max_body_size"], str(csv_limits.BYTES))
-        with self.assertRaises(ValueError):
+        with self.assertRaises((ValueError, contract.Held)):
             minima.applications(site, profiles, self.readers, stage, routes, dict(pg, evidenceRoles={}))
         for r in routes["resources"]:
             if r["id"] in csv_limits.FILE_ROUTES:

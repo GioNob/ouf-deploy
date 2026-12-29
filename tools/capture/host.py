@@ -15,7 +15,8 @@ DB_LIST = (
 CONTAINER = (
     '[{{json .Id}},{{json .Name}},{{json .Image}},{{json .Mounts}}]'
     '{{range $n,$e := .NetworkSettings.Networks}}{{println}}'
-    '[{{json $n}},{{json $e.IPAddress}},{{json (index $e "Aliases")}}]{{end}}'
+    '[{{json $n}},{{if $e.IPAddress}}{{json $e.IPAddress}}{{else if $e.IPAMConfig}}'
+    '{{json (index $e.IPAMConfig "IPv4Address")}}{{else}}""{{end}},{{json (index $e "Aliases")}}]{{end}}'
 )
 # The container owns its etcdctl authentication settings. Reject the username-only form
 # before etcdctl can try to prompt for a password.
@@ -118,7 +119,7 @@ class Host:
         networks = []
         for nid in self.ids("network", "ls", "--no-trunc", "--format", "{{.ID}}"):
             networks.append(json.loads(self.read("network", "inspect", "--format",
-                '[{{json .Id}},{{json .Name}},{{json .Driver}},{{json .IPAM.Config}}]', nid)))
+                '[{{json .Id}},{{json .Name}},{{json .Driver}},{{json .IPAM.Config}},{{json .Internal}}]', nid)))
         containers, images = [], {}
         parameters = {}
         for cid in self.ids("ps", "-a", "--no-trunc", "--format", "{{.ID}}"):
@@ -126,7 +127,8 @@ class Host:
                 raw, = json.loads(self.read("container", "inspect", "--size", cid))
                 found, name, image, mounts = (raw[k] for k in ("Id", "Name", "Image", "Mounts"))
                 nets = raw["NetworkSettings"].get("Networks") or {}
-                endpoints = [(n, v.get("IPAddress"), v.get("Aliases")) for n, v in nets.items()]
+                endpoints = [(n, v.get("IPAddress") or (v.get("IPAMConfig") or {}).get("IPv4Address", ""),
+                              v.get("Aliases")) for n, v in nets.items()]
             else:
                 lines = self.read("container", "inspect", "--format", CONTAINER, cid).splitlines()
                 header, *endpoints = map(json.loads, lines)

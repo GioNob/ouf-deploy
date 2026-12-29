@@ -42,6 +42,8 @@ def inventory(site, modules, tls):
 
     add("postgres", pg["container"], pg["memoryMiB"] << 20)
     add("storage", renewal["server"]["name"], storage["memoryBytes"], renewal["port"], renewal["network"])
+    if "networkId" in storage:
+        services["storage"]["networkId"] = storage["networkId"]
     for role, p in modules.items():
         spec = p["resilience"]
         require(spec["restart"] and spec["memory"], "Guardiano e limite obbligatori")

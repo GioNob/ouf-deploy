@@ -86,7 +86,7 @@ jobs:
               sudo tee /etc/apt/sources.list.d/ouf-pgdg.list >/dev/null
             sudo apt-get -o Acquire::Retries=4 update -qq
           fi
-          sudo apt-get -o Acquire::Retries=4 install -y postgresql-client-17 openjdk-21-jdk-headless maven python3-yaml python3-requests python3-jsonschema
+          sudo apt-get -o Acquire::Retries=4 install -y busybox-static postgresql-client-17 openjdk-21-jdk-headless maven python3-yaml python3-requests python3-jsonschema
           for tool in java javac keytool; do
             sudo update-alternatives --set "$tool" "/usr/lib/jvm/java-21-openjdk-amd64/bin/$tool"
           done

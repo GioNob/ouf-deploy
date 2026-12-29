@@ -23,6 +23,7 @@ def binding(site, peer, ip):
             and peer["journal"] == str(Path(site["root"])/"journal")
             and peer["dockerSocket"] == site["dockerSocket"]
             and all(pg[k] == peer[k] for k in pg)
+            and peer.get("databaseClients", {}).get("iam", ip) == ip
             and IPv4Address(ip) in IPv4Network(pg["subnet"]), "Istanza IAM discordante")
     profile = dict(module="iam", database=DATABASE, role=ROLE, ip=ip, source=None,
                    journal=peer["journal"], instanceSha256=peer["planSha256"])
@@ -45,7 +46,7 @@ def arguments(site, ip, image, config, realm):
             image, "start", "--db=postgres", "--db-url="+url, "--db-username="+ROLE,
             "--db-pool-initial-size=1", "--db-pool-min-size=1", "--db-pool-max-size=10",
             "--cache=local", "--import-realm", "--hostname", f"https://{host}"+("" if port == 443 else f":{port}"),
-            "--https-port="+str(port), "--https-certificate-file=/lab/iam.pem",
+            "--http-host="+ip, "--https-port="+str(port), "--https-certificate-file=/lab/iam.pem",
             "--https-certificate-key-file=/lab/iam.key", "--http-enabled=false"]
 
 

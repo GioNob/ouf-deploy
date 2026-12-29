@@ -161,7 +161,9 @@ def prepare(root, cfg, label):
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
     aux = prefix+"-store"
-    save(root/"networks.json", {prefix:net, aux:network(aux, ETCD_SUBNET, label)})
+    deposit = cfg.get("storageSubnet", "172.29.233.0/24")
+    storage_id = network(prefix+"-s3", deposit, label)
+    save(root/"networks.json", {prefix:net, aux:network(aux, ETCD_SUBNET, label), prefix+"-s3":storage_id})
     recovery = dict(cfg["recovery"], etcd=dict(name=prefix+"-etcd", port=2379, network=aux, memoryMiB=256))
     origin = dict(image=pg, networkId=net)
     jdk = {}
@@ -176,10 +178,11 @@ def prepare(root, cfg, label):
             jdk[name] = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
     pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
                     "--entrypoint", "id", pg, "-u", "postgres")
-    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet), recovery=recovery), proof, origin, jdk, int(pg_uid),
+    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox",
                            dict(zone=prefix+".test", tenant="lab", realm="lab", observer="lab_reader",
                                 adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
+    site["access"]["storage"]["networkId"] = storage_id
     certificates(root, site, int(pg_uid))
     mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
     for path in [mirror, *mirror.rglob("*")]:
@@ -886,14 +889,22 @@ def separation(root, site, label):
     net, = json.loads(docker("network","inspect",root.name))
     require(net["Id"] == origin["networkId"] and net["Internal"], "Rete cambiata")
     found = set()  # Report everything at once. One rehearsal costs half an hour.
-    for cid in net["Containers"]:
+    storage = site["access"]["storage"]
+    private = storage["renewal"]["network"]
+    deposit, = json.loads(docker("network","inspect",private))
+    require(deposit["Id"] == storage["networkId"] and deposit["Internal"] and
+            {v["Name"] for v in deposit["Containers"].values()} ==
+            {root.name, *(root.name+"-"+r for r in sea.g.ROLES)}, "Rete del deposito cambiata")
+    for cid, peer in (net["Containers"] | deposit["Containers"]).items():
         networks, mounts = json.loads(docker("inspect","-f",
             '[{{json .NetworkSettings.Networks}},{{json .Mounts}}]',cid))
-        who = net["Containers"][cid]["Name"].removeprefix(root.name+"-")
-        wanted = {root.name}
+        who = peer["Name"].removeprefix(root.name+"-")
+        expected = {private} if who == root.name else {root.name}
+        if who in sea.g.ROLES:
+            expected.add(private)
         if who == "gateway":
-            wanted.add(site["recovery"]["etcd"]["network"])
-        if set(networks) != wanted:
+            expected.add(site["recovery"]["etcd"]["network"])
+        if set(networks) != expected:
             found.add("Altra rete "+who)
         for m in mounts:
             if m["Type"] == "volume":

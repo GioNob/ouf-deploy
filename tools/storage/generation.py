@@ -212,8 +212,7 @@ def validate(cfg, path=None):
                   n.lower() for n in old["names"] + old["hosts"])
               and ip not in old["ips"] and cfg["generation"] != old["generation"],
               "SHARED_GENERATION_IDENTITY")
-    for key in ("bindIp", "advertiseIp"):
-        ipaddress.IPv4Address(cfg[key])
+    check(cfg["bindIp"] == cfg["advertiseIp"] == "127.0.0.1", "STORAGE_LOCAL_BIND")
     for key in ("memoryBytes", "pids", "tmpBytes", "volumeMB", "maxVolumes", "cpus", "timeout"):
         site.integer(cfg[key], 1, 2**63 - 1)
     ports = [site.integer(p, 1, 65535) for p in (cfg["master"], cfg["volume"], cfg["filer"], data["port"])]
@@ -347,22 +346,72 @@ def docker(*args):
     return common.docker("STORAGE_ENGINE_" + args[0].upper(), *args).stdout.decode().strip()
 
 
+# One weed server, including its auxiliary RPC listeners, on loopback.
+# Forward only the TLS stream inside this namespace. The A5 Docker archive
+# already supplies the static TCP proxy. No host listener or published port.
+BUSYBOX = "/usr/bin/busybox"
+PROXY = "/usr/bin/docker-proxy"
+SUPERVISE = """set -eu
+address=$1
+port=$2
+shift 2
+/usr/local/bin/weed "$@" &
+backend=$!
+trap 'kill "$backend" 2>/dev/null || :; wait "$backend" || :; exit 0' TERM INT
+hex=$(printf '%04X' "$port")
+until /busybox grep -q "0100007F:$hex 00000000:0000 0A " /proc/net/tcp; do
+    kill -0 "$backend" 2>/dev/null || exit 1
+    /busybox sleep 1
+done
+# fd 3 carries the proxy startup notification, not application data.
+/docker-proxy -proto tcp -host-ip "$address" -host-port "$port" -container-ip 127.0.0.1 -container-port "$port" 3>/dev/null &
+frontend=$!
+stop() {
+    trap '' TERM INT
+    kill "$frontend" 2>/dev/null || :
+    wait "$frontend" || :
+    kill "$backend" 2>/dev/null || :
+    wait "$backend" || :
+}
+trap 'stop; exit 0' TERM INT
+while kill -0 "$frontend" 2>/dev/null && kill -0 "$backend" 2>/dev/null; do
+    /busybox sleep 1
+done
+stop
+exit 1
+"""
+
+
+def command(cfg, server, port):
+    target = server["destination"]
+    tls = target + "/" + server["tlsDir"]
+    return ["sh", "-c", SUPERVISE, "storage", cfg["ip"], str(port),
+            "-logtostderr=true", "server", "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
+            "-dir=" + cfg["dataTarget"], f"-master.port={cfg['master']}",
+            f"-master.volumeSizeLimitMB={cfg['volumeMB']}", f"-volume.port={cfg['volume']}",
+            f"-volume.max={cfg['maxVolumes']}", "-filer", f"-filer.port={cfg['filer']}",
+            "-s3", f"-s3.port={port}", "-s3.port.https=0", "-s3.port.iceberg=0",
+            "-s3.port.lance=0", "-s3.config=" + target + "/s3.json",
+            "-s3.key.file=" + tls + "/server.key", "-s3.cert.file=" + tls + "/server.pem"]
+
+
 def launch(cfg, root, owner):
     from tools.module_release import protections
     spec = protections.host("storage", cfg["memoryBytes"])
     check(cfg["cpus"] * 10**9 == spec["NanoCpus"] and cfg["pids"] == spec["PidsLimit"], "STORAGE_LIMITS")
     server = site.SERVER
+    if "networkId" in cfg:
+        fmt = "[{{json .Id}},{{json .Internal}},{{json .Driver}},{{json .IPAM.Config}},{{json .Containers}}]"
+        ident, internal, driver, subnets, peers = json.loads(docker("network", "inspect", "-f", fmt, site.NETWORK))
+        allowed = {server["name"], *(row["name"] for row in cfg["renewal"]["clients"].values())}
+        check(ident == cfg["networkId"] and internal is True and driver == "bridge"
+              and [s["Subnet"] for s in subnets] == [cfg["subnet"]]
+              and all(row["Name"] in allowed for row in (peers or {}).values()), "STORAGE_NETWORK_DRIFT")
     uid, target = server["uid"], server["destination"]
-    tls = target + "/" + server["tlsDir"]
-    cmd = ["-logtostderr=true", "server", "-ip=" + cfg["advertiseIp"], "-ip.bind=" + cfg["bindIp"],
-           "-dir=" + cfg["dataTarget"], f"-master.port={cfg['master']}",
-           f"-master.volumeSizeLimitMB={cfg['volumeMB']}", f"-volume.port={cfg['volume']}",
-           f"-volume.max={cfg['maxVolumes']}", "-filer", f"-filer.port={cfg['filer']}",
-           "-s3", f"-s3.port={site.PORT}", "-s3.port.https=0", "-s3.port.iceberg=0",
-           "-s3.port.lance=0", "-s3.config=" + target + "/s3.json",
-           "-s3.key.file=" + tls + "/server.key", "-s3.cert.file=" + tls + "/server.pem"]
+    cmd = command(cfg, server, site.PORT)
     mounts = {(str(root / cfg["dataDir"]), cfg["dataTarget"], True),
-              (str(server["source"]), target, False)}
+              (str(server["source"]), target, False), (BUSYBOX, "/busybox", False),
+              (PROXY, "/docker-proxy", False)}
     path = root / "cid"
     if not path.exists():
         found = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/" + re.escape(server["name"]) + "$")
@@ -375,23 +424,28 @@ def launch(cfg, root, owner):
                            "--tmpfs", cfg["tmpTarget"] + ":rw,noexec,nosuid,nodev,size=" + str(cfg["tmpBytes"]) + ",mode=1777",
                            "--mount", f"type=bind,src={root / cfg['dataDir']},dst={cfg['dataTarget']}",
                            "--mount", f"type=bind,src={server['source']},dst={target},readonly",
-                           server["image"], *cmd)
+                           "--mount", f"type=bind,src={BUSYBOX},dst=/busybox,readonly",
+                           "--mount", f"type=bind,src={PROXY},dst=/docker-proxy,readonly",
+                           "--entrypoint", "/busybox", server["image"], *cmd)
     else:
         found = path.read_text()
     check(site.HEX.fullmatch(found), "INVALID_STORAGE_CID")
     fields = ("Id", "Name", "Image", "Config.User", "Config.Labels", "Config.Cmd", "Mounts",
-              "NetworkSettings.Networks", "State.Running", "HostConfig.PortBindings")
+              "NetworkSettings.Networks", "State.Running", "HostConfig.PortBindings",
+              "HostConfig.PublishAllPorts", "Config.Entrypoint")
     fmt = "[" + ",".join("{{json ." + field + "}}" for field in fields) + "]"
-    cid, name, image, user, labels, args, actual, nets, running, ports = json.loads(
+    cid, name, image, user, labels, args, actual, nets, running, ports, publish_all, entry = json.loads(
         docker("inspect", "--type", "container", "--format", fmt, found))
     check((cid, name, image, user, args) == (found, "/" + server["name"], server["image"], f"{uid}:{uid}", cmd)
-          and labels.get(LABEL) == owner["nonce"] and not ports and len(actual) == 2
+          and labels.get(LABEL) == owner["nonce"] and not ports and not publish_all
+          and entry == ["/busybox"] and len(actual) == len(mounts)
           and {(m["Source"], m["Destination"], m["RW"]) for m in actual if m["Type"] == "bind"} == mounts
           and set(nets) == {site.NETWORK}, "STORAGE_OWNER_DRIFT")
     endpoint = nets[site.NETWORK]
     check((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == cfg["ip"]
           and site.HOST in (endpoint.get("Aliases") or [])
-          and (not running or endpoint["IPAddress"] == cfg["ip"]), "STORAGE_ENDPOINT_DRIFT")
+            and (not running or endpoint["IPAddress"] == cfg["ip"]
+                 and ("networkId" not in cfg or endpoint["NetworkID"] == cfg["networkId"])), "STORAGE_ENDPOINT_DRIFT")
     protections.inspect(docker, "storage", cfg["memoryBytes"], cid)
     if not path.exists():
         publish(path, cid.encode())

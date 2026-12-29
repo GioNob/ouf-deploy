@@ -183,7 +183,7 @@ class Generation(unittest.TestCase):
             self.assertEqual((mount["mode"], mount["sha256"]), ("ro", d213.sha(raw)))
             for key in ("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_DATASOURCE_URL", "SPRING_FLYWAY_URL"):
                 with self.assertRaises(contract.Held):
-                    d213.admit(p, {"Env": [key + "=other"]}, "1"*64)
+                    d213.admit(p, {"Env": [key + "=other"]}, {"apps": "1"*64})
         self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1"])
 
     def test_drift(self):
@@ -225,6 +225,9 @@ def install_plan(p, batch, root):
     rt = Mock()
     rt.inspect.return_value = None
     net = dict(NetworkID=db["networkId"], ips=[], aliases=[])
+    inventory = {"apps": net}
+    if "new-s3" in p["networks"]:
+        inventory["new-s3"] = dict(NetworkID="d"*64, ips=[], aliases=[])
     host = batch["instance"]["container"]
     peer = dict(Id=db["postgresCid"], Name="/" + host, State=dict(Running=True),
                 NetworkSettings=dict(Networks={"apps": dict(net, IPAddress="192.0.2.90")}))
@@ -240,7 +243,7 @@ def install_plan(p, batch, root):
         return frame_spec.bind_shape(row, roots, kw["profile"]), {k: row[k] for k in row if k == "sha256"}
 
     with (patch.object(install, "package", package),
-          patch.object(install, "network_inventory", return_value={"apps": net}),
+          patch.object(install, "network_inventory", return_value=inventory),
           patch.object(install.public_output, "fingerprint", return_value="1"*64),
           patch.object(frame_spec, "bind_facts", bind),
           patch.object(generation.instance, "password", return_value="offline"),

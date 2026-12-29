@@ -151,6 +151,8 @@ def install(folder):
     load_images(folder, site, data)
     if "caddy" in site["recovery"]:
         kit.tls.install_names(site, cfg)
+    storage = site["access"]["storage"]
+    storage["networkId"] = owner.state["done"]["reti"][storage["renewal"]["network"]]
     issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))
     return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
 

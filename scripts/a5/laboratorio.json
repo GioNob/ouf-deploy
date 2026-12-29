@@ -19,6 +19,7 @@
   },
   "dnsName": "host.ouf.test",
   "etcdSubnet": "10.76.1.0/24",
+  "storageSubnet": "10.76.2.0/24",
   "generation": "ouf-lab",
   "ipaCode": "test_a",
   "observer": "lab_reader",

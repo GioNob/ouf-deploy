@@ -39,6 +39,18 @@ def digest(value):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def install_networks(batch, profile, receipt):
+    primary = batch["instance"]["network"]
+    expected = {primary: {"NetworkID": receipt["networkId"]}}
+    storage = batch.get("recovery", {}).get("services", {}).get("storage", {})
+    if "networkId" in storage and profile["module"] in ("onboarding", "udp"):
+        require(storage["network"] != primary and matches(SHA, storage["networkId"])
+                and storage["networkId"] != receipt["networkId"], "NETWORK_CHANGED")
+        expected[storage["network"]] = {"NetworkID": storage["networkId"]}
+    require(expected.keys() == profile["networks"].keys(), "NETWORK_SET_CHANGED")
+    return expected
+
+
 def ordinary_batch(batch):
     """The first-install contract never accepts a cutover profile or its materials."""
     try:

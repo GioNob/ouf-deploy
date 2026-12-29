@@ -348,11 +348,20 @@ class Access(unittest.TestCase):
         self.assertNotEqual(fingerprint(vectors/"primo.pem"), fingerprint(vectors/"rinnovato.pem"))
         self.assertEqual(*snapshots)
 
+    def private_storage(self):
+        storage = self.a["storage"]
+        storage.update(previous={"absent": True}, subnet="192.0.3.0/24", ip="192.0.3.61", networkId="d"*64)
+        storage["renewal"]["network"] = "new-s3"
+
     def test_from_empty_without_gateway_history(self):
         self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
         del self.a["previousGateway"]
-        self.a["storage"]["previous"] = {"absent": True}
+        self.private_storage()
         batch = self.build()
+        for role, row in batch["modules"].items():
+            expected = {"apps", "new-s3"} if role in ("onboarding", "udp") else {"apps"}
+            self.assertEqual(row["networks"].keys(), expected)
+        self.assertEqual(batch["recovery"]["services"]["storage"]["networkId"], "d"*64)
         self.assertEqual(load(self.stage/"storage.json")["previous"], {"absent": True})
         self.assertEqual(load(self.stage/"gateway-return.json"), {"resources":[]})
         self.assertTrue(all(row["restore"] is None for row in load(self.stage/"gateway-inverse.json")))
@@ -363,12 +372,31 @@ class Access(unittest.TestCase):
                          {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()})
         self.assertNotIn("iamPostgres", load(self.stage/"tls.json")["inventory"])
 
+    def test_storage_return(self):
+        from test_site_generation import Generation, return_proof
+        from tools.row_model_profiles import release
+        self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
+        del self.a["previousGateway"]
+        self.private_storage()
+        with patch.object(self, "build", lambda: Generation.build(self)):
+            batch = Generation.complete(self)
+        observations = return_proof(batch, self.root)
+        def verify():
+            approved = dict(batchSha256=digest(batch), observations={k:digest(v) for k,v in observations.items()})
+            release.separate_return(batch, approved, observations)
+        verify()
+        for role in ("onboarding", "udp"):
+            ids = observations[role]["plan"]["preconditions"]["networks"]
+            self.assertEqual(ids["new-s3"]["NetworkID"], "d"*64)
+            with patch.dict(ids, {"new-s3":ids["apps"]}), self.assertRaisesRegex(ValueError, "piano"):
+                verify()
+
     def test_managed_iam_from_empty(self):
         from tools.module_release import instance
         from tools.site_profile import keycloak
         self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
         del self.a["previousGateway"]
-        self.a["storage"]["previous"] = {"absent": True}
+        self.private_storage()
         self.a["iamKind"] = "keycloak-ouf"
         self.a["certificates"]["iam"] = dict(chain=self.site["root"]+"/ca.pem",
             certificate=self.site["root"]+"/iam/iam.pem", uid=1000)
@@ -378,7 +406,7 @@ class Access(unittest.TestCase):
         self.assertEqual(plan["databaseRoles"]["iam"], [keycloak.DATABASE, keycloak.ROLE])
         init = instance.initialization(plan)
         self.assertNotIn("hostssl all all", init)
-        self.assertIn('hostssl "ouf_iam" "ouf_keycloak" 192.0.2.0/24 scram-sha-256', init)
+        self.assertIn('hostssl "ouf_iam" "ouf_keycloak" 192.0.2.13/32 scram-sha-256', init)
         self.assertEqual(init.count("/^ouf_read_"), 2)
         self.assertIn("host all all all reject", init)
         self.assertIn("local all postgres peer map=ouf_local", init)

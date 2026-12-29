@@ -446,8 +446,16 @@ def spaces(site, uids):
     require(cfg["renewal"]["clients"].keys() == set(storage.ROLES)
             and cfg["renewal"]["clients"]["onboarding"]["credentialFiles"][0]["env"] ==
             "OUF_ONBOARDING_STAGING_ACCESS_KEY_FILE", "Storage credentials order")
+    if old is None or "subnet" in cfg:
+        from ipaddress import IPv4Network
+        subnet = IPv4Network(cfg["subnet"])
+        require(subnet.prefixlen <= 24 and not subnet.overlaps(IPv4Network(site["postgres"]["subnet"]))
+                and cfg["ip"] == str(subnet[61]) and cfg["renewal"]["network"] == cfg["generation"]+"-s3"
+                and cfg["renewal"]["network"] not in (site["postgres"]["network"],
+                    site.get("recovery", {}).get("etcd", {}).get("network")), "Rete privata del deposito")
+    else:
+        require(cfg["renewal"]["network"] == site["postgres"]["network"], "Rete del predecessore")
     require(root.parent == frame_spec.path(site["root"]) and cfg["modules"] == uids
-            and cfg["renewal"]["network"] == site["postgres"]["network"]
             and (old is None or frame_spec.disjoint(root, [frame_spec.path(p) for p in old["paths"]])),
             "Storage root, network or UID")
     mounts = storage.bindings(cfg, root, frame_spec.path)

@@ -676,7 +676,8 @@ class Rehearsal(unittest.TestCase):
             if args[0]=="volume":
                 return "abc"
             return image if args[0]=="inspect" else "999"
-        for name, value in dict(network="a"*64, schema_proof=mcp["schemaProofSha256"]).items():
+        self.enterContext(patch.object(lab,"network",side_effect=lambda name,*a:hashlib.sha256(name.encode()).hexdigest()))
+        for name, value in dict(schema_proof=mcp["schemaProofSha256"]).items():
             self.enterContext(patch.object(lab,name,return_value=value))
         self.enterContext(patch.object(lab,"docker",side_effect=engine))
         self.enterContext(patch.object(lab.sea.g, "docker", return_value=""))
@@ -764,7 +765,7 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(docker[role]["name"], reader["container"])
             module = reader["module"]
             line, = [line for line in hba.splitlines() if '"evidence_'+module+'"' in line]
-            self.assertTrue(line.startswith(f'hostssl "new_{module}" "app_{module}",'))
+            self.assertEqual(line, f'hostssl "new_{module}" "evidence_{module}" {reader["ip"]}/32 scram-sha-256')
             self.assertIn(lab.access.origins(generated)["services"]+"/internal/", (out/(role+".properties")).read_text())
         self.assertEqual(14, sum(row["adapter"] == "internal" for row in rows.values()))
         producers = lab.foundation.token_units(batch["access"]["files"])

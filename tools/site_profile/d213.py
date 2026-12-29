@@ -385,16 +385,30 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
              fingerprintKeyFile=root + "/fingerprint", gate=dict(command=command), generation=gen,
              networks={plan["network"]: dict(ipv4=db["ip"], aliases=[row["container"]])},
              readiness=ready, migration=migration, resilience=dict(restart=True, memory=memory))
+    ids = {plan["network"]: plan["networkId"]}
+    if ctx:
+        storage = site["access"]["storage"]
+        if "subnet" in storage and module in storage["renewal"]["clients"]:
+            name = storage["renewal"]["network"]
+            require(matches(SHA, storage.get("networkId")) and storage["networkId"] != plan["networkId"],
+                    "ID della rete del deposito assente o duplicato")
+            p["networks"][name] = storage_endpoint(storage, module, row["container"])
+            ids[name] = storage["networkId"]
     if module == "semantic":
         require(ci["repository"].endswith("/ouf-semantic-registry")
                 and ci["artifactPrefix"] == "semantic-registry-governed-image", "Publisher Semantic — CI")
         require(all(r["version"] == str(i) for i, r in enumerate(rows, 1)), "Inventario Semantic discordante")
-    admit(p, defaults, plan["networkId"])
+    admit(p, defaults, ids)
     facts.pop("migrations", None)
     return p, rows, facts
 
 
-def admit(p, defaults, network_id):
+def storage_endpoint(storage, module, container):
+    address = ipaddress.IPv4Network(storage["subnet"])[{"onboarding": 62, "udp": 63}[module]]
+    return dict(ipv4=str(address), aliases=[container])
+
+
+def admit(p, defaults, ids):
     if p["generation"]["bootstrapSha256"] is None:
         # As in install_contract.validate, placeholders exist only in the grammar check.
         key = "database" if p["module"] == "mcp" else "flyway"
@@ -402,7 +416,7 @@ def admit(p, defaults, network_id):
         p = dict(p, generation=dict(p["generation"], bootstrapSha256="0"*64),
                  migration={**migration, key: dict(migration[key], postgresCid="0"*64)})
     install_contract.validate(p)
-    live = {k: dict(NetworkID=network_id, ips=[], aliases=[]) for k in p["networks"]}
+    live = {k: dict(NetworkID=ids[k], ips=[], aliases=[]) for k in p["networks"]}
     facts = dict(imageId=p["ci"]["imageId"], Config=defaults, networks=live)
     request = frame_spec.create_request(p, facts, digest(p))
     # Same merge and selectors as plan_binding. Never read a bootstrap password.
@@ -441,23 +455,31 @@ def check_delivery(site, folder, policy, sources):
     # admit(). They must never be serialized into the delivery or used to start A2.
     projected = first_site.issue(ontopia.initial(copy.deepcopy(site), policy), datetime.now(timezone.utc))
     projected["origin"]["networkId"] = digest(["unbound", "network"])
+    projected["access"]["storage"]["networkId"] = digest(["unbound", "storage"])
     projected["files"] = {k: digest(["unbound", k]) for k in ("ca.pem", "truststore")}
     with tempfile.TemporaryDirectory() as tmp:
         _compose(projected, folder, Path(tmp), site["access"], sources, None, None, folder, None)
 
 
 def database_roles(site):
-    pg = {}
-    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
-    if "access" in site and site["origin"].get("sourceCid") is None and site["access"].get("iamKind") == "keycloak-ouf":
-        from .keycloak import DATABASE, ROLE
-        pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
-        require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
-    if "access" in site:
-        from . import evidence
-        pg["evidenceRoles"] = {row["module"]: evidence.PROFILES[role].database_user
-                               for role, row in evidence.profiles(site).items()}
-    return pg
+    from . import evidence, keycloak
+    pairs = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
+    access = site.get("access", {})
+    if site["origin"].get("sourceCid") is None and access.get("iamKind") == "keycloak-ouf":
+        pairs["iam"] = [keycloak.DATABASE, keycloak.ROLE]
+        require(site["observer"] != keycloak.ROLE, "Separare il ruolo IAM dall'osservatore")
+    result = dict(databaseRoles=pairs)
+    readers = evidence.profiles(site) if access else {}
+    if access:
+        result["evidenceRoles"] = {row["module"]: evidence.PROFILES[role].database_user for role, row in readers.items()}
+    if "subnet" in access.get("storage", {}):
+        clients = {name: row["ip"] for name, row in site["modules"].items()}
+        if "iam" in pairs:
+            clients["iam"] = str(ipaddress.IPv4Network(site["postgres"]["subnet"])[13])
+        for reader in readers.values():
+            clients["evidence_"+reader["module"]] = reader["ip"]
+        result["databaseClients"] = clients
+    return result
 
 
 def _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,

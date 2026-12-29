@@ -88,7 +88,7 @@ def storage_profile(base, name, ip, image, jdk, previous, host):
                    network=base.name, region="us-east-1", server=server, clients=clients,
                    caCommonName=name + " CA", leafDays=2, leafThresholdDays=1, caDays=365, caThresholdDays=60)
     return dict(generation=name, root=str(base / name), previous=previous, modules=modules, spaces=spaces, renewSeconds=3600,
-                renewal=renewal, ip=ip, advertiseIp="127.0.0.1", bindIp="0.0.0.0", dataDir="volume",
+                renewal=renewal, ip=ip, advertiseIp="127.0.0.1", bindIp="127.0.0.1", dataDir="volume",
                 configDir="weed-config", dataTarget="/data", tmpTarget="/tmp", memoryBytes=1 << 30,
                 tmpBytes=64 << 20, pids=256, cpus=2, timeout=10, volumeMB=32, maxVolumes=128,
                 volume=18082, master=19332, filer=18882, clientDirs={r: r + "-s3" for r in g.ROLES},
@@ -146,10 +146,12 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                               memoryMiB=1024, sharedBuffersMiB=256, maxConnections=100))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
     site["reprocessing"] = settings.get("reprocessing", {"enabled": False})
-    storage = storage_profile(base, prefix, ip(61), cfg["weed"], {}, {"absent": True}, "storage."+zone)
+    deposit = ipaddress.IPv4Network(cfg["storageSubnet"])
+    storage = storage_profile(base, prefix, str(deposit[61]), cfg["weed"], {}, {"absent": True}, "storage."+zone)
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
     renewal = storage["renewal"]
-    renewal.update(network=network, leafDays=90, leafThresholdDays=30, caThresholdDays=120)
+    storage["subnet"] = str(deposit)
+    renewal.update(network=prefix+"-s3", leafDays=90, leafThresholdDays=30, caThresholdDays=120)
     for i, name in enumerate(sorted(MODULES), 1):
         row = cfg["modules"][name]
         m = site["modules"][name] = dict(row, database="new_"+name, role="app_"+name,
