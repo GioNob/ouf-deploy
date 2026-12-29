@@ -154,6 +154,59 @@ class ReleaseFrontier(unittest.TestCase):
                 self.row["cid"] = self.base
                 self.verify_paths()
 
+    def early(self, tx, *, run=True):
+        """The shape written before the journal kept every plan (first releases, November 2026)."""
+        (tx / "plan.json").unlink()
+        receipt = identity.read(tx / "receipt.json")
+        receipt.pop("successorFrameSha256", None)
+        save(tx / "receipt.json", receipt)
+        folder, = (run for run in self.state.iterdir() if (run / "plan").is_file()
+                   and identity.read(run / "plan")["planSha256"] == tx.name)
+        save(folder / "apply.result", receipt)
+        if not run:
+            for path in folder.iterdir():
+                path.unlink()
+
+    def test_early_releases_are_closed_by_their_receipt(self):
+        for run in (True, False):
+            with self.subTest(run=run):
+                self.prepare("onboarding")
+                self.early(self.dispatch(), run=run)
+                self.early(self.dispatch("HELD"))
+                self.early(self.dispatch(), run=run)
+                self.dispatch()
+                self.dispatch()
+                self.row["cid"] = self.base
+                self.verify_paths()
+
+    def test_early_release_cannot_be_the_served_one(self):
+        self.prepare("onboarding")
+        self.dispatch()
+        self.early(self.dispatch())
+        self.row["cid"] = self.base
+        with self.assertRaisesRegex(Held, "RELEASE_(TRANSACTION_OPEN|JOURNAL_UNVERIFIED)"):
+            self.power.run_cycle("photo", dry=True)
+
+    def test_early_release_without_outcome_stays_open(self):
+        self.prepare("onboarding")
+        tx = self.dispatch()
+        self.dispatch()
+        self.serve()
+        self.early(tx, run=False)
+        (tx / "receipt.json").unlink()
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN.*" + tx.name[:12]):
+            self.power.run_cycle("photo", dry=True)
+
+    def test_past_edge_must_agree_with_its_receipt(self):
+        self.prepare()
+        tx = self.dispatch()
+        self.dispatch()
+        self.serve()
+        receipt = identity.read(tx / "receipt.json")
+        save(tx / "receipt.json", dict(receipt, predecessorCid="d"*64))
+        with self.assertRaises(Held):
+            self.power.run_cycle("photo", dry=True)
+
     def test_latest_held(self):
         self.prepare()
         self.dispatch()

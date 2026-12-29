@@ -143,6 +143,19 @@ def install_head(state, module, root, tip, plan, receipt, read):
             "INSTALL_RECEIPT_DRIFT")
 
 
+def recorded_edge(module, source, receipt):
+    """What the terminal receipt of an early release proves on its own.
+
+    The first releases without a migration left no plan. Their receipt still names both
+    generations: enough for a step of the past, never for the served release.
+    """
+    if (receipt.get("status") in ("READY", "HELD") and receipt.get("operation") == RELEASE
+            and receipt.get("planSha256") == source
+            and HEX.fullmatch(str(receipt.get("predecessorCid")))):
+        return dict(module=module, operation=RELEASE, oldCid=receipt["predecessorCid"], edgeOnly=True)
+    return {}
+
+
 def optional(path, read):
     return read(path) if exists(path) else {}
 
@@ -361,10 +374,12 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
                                                 and not exists(root / "return-intent.json")):
             h.block("stage.json", source)
             continue
+        if not plan and not current:
+            plan = recorded_edge(module, source, result)
         if not plan:
             h.block("unpublished-plan", source)
             continue
-        require(plan["module"] == module and digest(plan) == source and plan["operation"] in (RELEASE, INSTALL),
+        require(plan["module"] == module and ("edgeOnly" in plan or digest(plan) == source) and plan["operation"] in (RELEASE, INSTALL),
                 "MODULE_RECEIPT_DRIFT")
         h.plans[source] = plan
         if result:
@@ -494,7 +509,9 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
     for source, base in failed.items():
         result = h.results[source]
         candidate = result.get("successorCid")
-        if (base in ancestors and source not in h.warnings and candidate != h.active
+        # A gap in the older documents is harmless when the receipt itself names the base.
+        if (base in ancestors and (source not in h.warnings or result.get("predecessorCid") == base)
+                and candidate != h.active
                 and candidate not in ancestors and not exists(journal / source / "return-intent.json")):
             h.states[source] = SUPERSEDED
             h.closed_by[source] = ancestors[base]
