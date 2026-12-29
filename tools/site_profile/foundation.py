@@ -127,6 +127,11 @@ def refresh(out):
         require(result == 0, path.name)
 
 
+def install_issuer(storage, issuer):
+    dest = Path(storage["root"])/storage["spaces"]["onboarding.config"]["name"]
+    put(dest/"issuer.pem", issuer.read_bytes(), MODULES["onboarding"][0])
+
+
 def provision(base, issuer, gateway, out, tls):
     storage = load(out/"storage.json")
     m8 = load(out/"m8-init.json")
@@ -144,7 +149,8 @@ def provision(base, issuer, gateway, out, tls):
             put(dest/"owner", (base/(role+"-owner")).read_bytes(), uid)
         if role == "onboarding":
             put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
-            put(dest/"issuer.pem", issuer.read_bytes(), uid)
+            if issuer is not None:
+                install_issuer(storage, issuer)
             put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
             put(dest/"cursors", (base/"cursors").read_bytes(), uid)
         if role == "semantic":

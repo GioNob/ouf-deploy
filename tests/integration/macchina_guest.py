@@ -73,6 +73,14 @@ def effect(root, phase):
     if phase == "deposito":
         cid = Path(read(draft/"storage.json")["root"])/"cid"
         return cid.is_file() and bool(re.fullmatch("[a-f0-9]{64}", cid.read_text()))
+    if phase == "iam":
+        # The approval wait is not a cut. Wait for the real first startup,
+        # after the database receipt and the read-only configuration.
+        if not (root/"servizi/keycloak.conf").is_file():
+            return False
+        name = read(draft/"d213.json")["recovery"]["services"]["iam"]["name"]
+        return bool(re.fullmatch("[a-f0-9]{64}", run("docker", "ps", "-q", "--no-trunc",
+                                                    "--filter", "name=^/"+name+"$")))
     if phase == "materiali":
         m8 = Path(read(draft/"m8-init.json")["root"])
         return (m8/"generation").is_file() and (m8/"state/operations.db").is_file()
@@ -118,7 +126,7 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
                     return 75
                 if small:
                     pending = Path("/run/prova977-deposito").exists()
-                elif phase in ("deposito", "materiali"):
+                elif phase in ("deposito", "materiali", "iam"):
                     pending = effect(root, phase)
                 else:
                     pending = any(p.is_file() and read(p)["pending"] == phase for p in journals)
@@ -317,6 +325,10 @@ def site_checks(root):
             status, body = request(cfg["addresses"]["etcd"], etcd["port"], "/health")
             require(status == 200 and str(json.loads(body)["health"]).lower() == "true")
             point = 33
+            from scripts.a5.endpoints import issuer_key
+            from tools.site_profile import keycloak
+            keycloak.verify(site, batch["instanceReceipt"])
+            require(issuer_key(site, cfg["addresses"]["iam"]) == (work/"issuer.pem").read_bytes())
             class User(Lab):
                 def read(self, role):
                     if role.startswith("user-"):

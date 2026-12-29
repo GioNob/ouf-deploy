@@ -346,3 +346,128 @@ class Services(unittest.TestCase):
                 host.approve_iam()
             path.write_text(s.contract.digest(dict(plan=host.plan,changes=["b"*64])))
             host.approve_iam()
+
+
+class ManagedKeycloak(unittest.TestCase):
+    def setUp(self):
+        from tools.site_profile import keycloak as kc
+        self.kc = kc
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = self.root/"servizi"
+        self.work.mkdir()
+        (self.root/"clients").mkdir()
+        (self.root/"clients/master").write_text("a"*64)
+        pg = dict(container="new-pg", network="apps", subnet="192.0.2.0/24")
+        self.site = dict(root=str(self.root), postgres=pg, realm="test", iamHost="id.example.test",
+                         iamPort=8443, dockerSocket="/local", recovery=dict(iam=1536),
+                         access=dict(iamKind="keycloak-ouf", certificates=dict(iam=dict(uid=1000))))
+        image = "sha256:"+"c"*64
+        plan = dict(pg, operation="postgres-instance", sourceSystem=None, sourceCid=None, networkId="b"*64,
+                    image=image, initialImage=image, databaseRoles=dict(iam=[kc.DATABASE, kc.ROLE]),
+                    journal=str(self.root/"journal"), dockerSocket="/local")
+        stamp = kc.digest(plan)
+        self.peer = dict(plan, system="456", postgresCid="c"*64, planSha256=stamp, status="READY")
+        journal = self.root/"journal"/("instance-"+stamp)
+        journal.mkdir(parents=True)
+        for name, row in (("plan", plan), ("receipt", self.peer)):
+            (journal/(name+".json")).write_text(json.dumps(row))
+        self.ip = "192.0.2.13"
+
+    def test_interrupted_iam_bootstrap_and_readback(self):
+        kc = self.kc
+        profile, body, folder = kc.binding(self.site, self.peer, self.ip)
+        stamp = kc.digest(body)
+        facts = dict(system="456", roleOid=None, databaseOid=None, owner=None, safe=None,
+                     open=False, enabled=False, login=False, pristine=True)
+        calls = []
+        b = kc.bootstrap
+        def sql(query):
+            if query == b.CATALOG:
+                return facts.copy()
+            calls.append(query)
+            if query == b.ROLE:
+                facts.update(roleOid="71", safe=True)
+            elif query == b.DATABASE:
+                facts.update(databaseOid="43", owner="71")
+                raise KeyboardInterrupt
+            else:
+                self.assertEqual(query, b.OPEN)
+                facts.update(open=True, enabled=True, pristine=False)
+
+        with patch.object(b, "prepare_database", side_effect=lambda *a: facts.update(login=True)):
+            with self.assertRaises(KeyboardInterrupt):
+                b.apply(profile, stamp, sql)
+            first = (folder/"password").read_bytes()
+            receipt = b.apply(profile, stamp, sql)
+            self.assertEqual(receipt["status"], "CREATED")
+            self.assertEqual(receipt, b.apply(profile, stamp, sql))
+            self.assertEqual(calls, [b.ROLE, b.DATABASE, b.OPEN])
+            self.assertEqual(first, (folder/"password").read_bytes())
+            facts.update(databaseOid="99")
+            self.assertEqual(b.apply(profile, stamp, sql)["status"], "HELD")
+        with patch.object(kc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"t")) as run:
+            kc.verify(self.site, self.peer)
+            self.assertIn("oid=43", run.call_args.args[0])
+            self.assertIn("rid=71", run.call_args.args[0])
+            self.assertIn(b"pg_stat_ssl", run.call_args.kwargs["input"])
+            self.assertNotIn(first.decode(), str(run.call_args))
+            run.return_value.stdout = b"f"
+            with self.assertRaises(ValueError):
+                kc.verify(self.site, self.peer)
+
+    def test_only_configuration_file_contains_passwords(self):
+        kc = self.kc
+        # Simulate root-owned publication on unprivileged test hosts.
+        def put(path, data, gid=0):
+            if path.exists():
+                self.assertEqual(data, path.read_bytes())
+            path.write_bytes(data)
+        original = Path.lstat
+        def info(path):
+            current = original(path)
+            if path.parent == self.work:
+                return SimpleNamespace(st_mode=0o100440, st_uid=0, st_gid=1000, st_nlink=1)
+            return current
+        with patch.object(kc.bootstrap, "apply", return_value=dict(status="CREATED")), \
+                patch.object(kc.instance, "password", return_value="b"*64), \
+                patch.object(f, "put", side_effect=put), patch.object(Path, "lstat", info):
+            args = kc.prepare(self.site, self.peer, self.work, self.ip, "image", "admin", {})
+            with self.assertRaisesRegex(ValueError, "ricevuta"):
+                kc.prepare(self.site, self.peer, self.work, self.ip, "image", "admin", {})
+            _, _, journal = kc.binding(self.site, self.peer, self.ip)
+            journal.mkdir()
+            (journal/"receipt.json").write_text("{}")
+            self.assertEqual(args, kc.prepare(self.site, self.peer, self.work, self.ip, "image", "admin", {}))
+        self.assertIn("--db=postgres", args)
+        self.assertIn("--cache=local", args)
+        self.assertIn("--db-pool-max-size=10", args)
+        self.assertIn("1536m", args)
+        self.assertIn("--db-url=jdbc:postgresql://new-pg:5432/ouf_iam?sslmode=verify-full&sslrootcert=/lab/ca.pem", args)
+        self.assertIn("dst=/opt/keycloak/conf/keycloak.conf,readonly", " ".join(args))
+        self.assertNotIn("dst=/opt/keycloak/data,", " ".join(args))
+        self.assertFalse(any(arg.startswith("--env") for arg in args))
+        for value in ("a"*64, "b"*64):
+            self.assertIn(value, (self.work/"keycloak.conf").read_text())
+            self.assertNotIn(value, (self.work/"iam.env").read_text()+str(args))
+
+    def test_order_and_pre_bootstrap_recovery(self):
+        self.assertLess(s.STEPS.index("gateway"), s.STEPS.index("banche"))
+        self.assertLess(s.STEPS.index("banche"), s.STEPS.index("iam"))
+        external = SimpleNamespace(c=dict(iamKind="existing-iam"))
+        self.assertLess(s.steps(external).index("iam"), s.steps(external).index("banche"))
+        host = s.Host.__new__(s.Host)
+        host.c, host.draft = self.site["access"], self.root
+        host.state = dict(done={}, pending="banche")
+        db = dict(journal=self.peer["journal"], instanceSha256=self.peer["planSha256"])
+        draft = dict(databases=dict(mcp=db))
+        (host.draft/"d213.json").write_text(json.dumps(draft))
+        events = []
+        def resume(batch):
+            events.append("bootstrap")
+            raise TimeoutError
+        host.next_job = resume
+        with patch.object(endpoints, "Services") as services, patch.object(s.d213, "database_result", side_effect=TimeoutError):
+            services.return_value.postgres.side_effect = events.append
+            with self.assertRaises(TimeoutError):
+                host.reconcile("banche", None)
+        self.assertEqual(events, [self.peer["postgresCid"], "bootstrap"])

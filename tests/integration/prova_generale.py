@@ -510,23 +510,19 @@ def start_iam(root, site, cfg, out, label):
     base = root/"new/clients"
     doc = realm(site, out, lambda role:key(base/role).decode())
     tls(root, folder, 1000, "iam")
-    put(folder/"lab-realm.json", json.dumps(doc, sort_keys=True).encode(), 1000)
     os.chown(folder, 0, 1000)
     folder.chmod(0o750)
-    env = root/"iam.env"
-    put(env, b"KC_BOOTSTRAP_ADMIN_USERNAME=lab\nKC_BOOTSTRAP_ADMIN_PASSWORD="+key(base/"master")+b"\n")
-    hostname = site["iamHost"]
-    container(label, root.name+"-iam", ["--memory",str(site.get("recovery", DEFAULTS)["iam"])+"m","--network",root.name,"--ip",addresses(site)[hostname],
-        "--network-alias",hostname,"--group-add","1000","--env-file",str(env),*mount(folder,"/lab"),
-        *mount(folder/"lab-realm.json","/opt/keycloak/data/import/lab-realm.json"),
-        cfg["keycloak"],"start","--import-realm","--hostname","https://"+hostname+":"+str(site["iamPort"]),
-        "--https-certificate-file=/lab/iam.pem","--https-certificate-key-file=/lab/iam.key","--http-enabled=false"])
+    from tools.site_profile import keycloak
+    peer = load(out/"d213.json")["instanceReceipt"]
+    args = keycloak.prepare(site, peer, root, addresses(site)[site["iamHost"]], cfg["keycloak"], "lab", doc)
+    container(label, root.name+"-iam", args)
     lab = Lab(root, site)
     keys = lab.send(lab.issuer+"/protocol/openid-connect/certs").json()["keys"]
     rsa, = [k for k in keys if k["alg"] == "RS256" and k["use"] == "sig"]
     issuer = run("openssl","x509","-inform","DER","-pubkey","-noout",data=base64.b64decode(rsa["x5c"][0]))
     put(root/"issuer.pem", (issuer+"\n").encode())
     lab.iam_state(load(out/"authorization.json"))
+    keycloak.verify(site, peer)
 
 
 def provision(root, site, cfg, out):
@@ -886,7 +882,9 @@ def check(root, site, cfg, label):
 
     checks = {name:lambda name=name:health(out if name=="mcp" else root/"created",name) for name in MODULES}
     def postgres():
+        from tools.site_profile import keycloak
         peer = load(out/"d213.json")["instanceReceipt"]
+        keycloak.verify(site, peer)
         require(instance.system_id(peer,peer["postgresCid"]) == peer["system"] != peer["sourceSystem"], "PostgreSQL")
 
     def storage():

@@ -499,8 +499,15 @@ class Rehearsal(unittest.TestCase):
 
     def test_iam_can_read_group_mount(self):
         import prova_iam
-        site = dict(iamHost="iam.lab.test", iamPort=8443)
+        from tools.site_profile import keycloak
+        site = dict(iamHost="iam.lab.test", iamPort=8443, root=str(self.root/"new"), realm="lab",
+                    recovery=dict(iam=1536), postgres=dict(container="lab-pg", network="lab"),
+                    access=dict(certificates=dict(iam=dict(uid=1000))))
         (self.root/"new/clients").mkdir(parents=True)
+        lab.save(self.root/"d213.json", dict(instanceReceipt={}))
+        def prepared(site, peer, work, ip, image, admin, doc):
+            return keycloak.arguments(site, ip, image, work/"keycloak.conf", work/"realm.json")
+        self.enterContext(patch.object(keycloak, "prepare", side_effect=prepared))
         self.enterContext(patch.object(prova_iam, "realm", return_value={}))
         self.enterContext(patch.object(lab, "addresses", return_value={site["iamHost"]:"192.0.2.1"}))
         self.enterContext(patch.object(lab.os, "chown", create=True))
@@ -510,6 +517,9 @@ class Rehearsal(unittest.TestCase):
             lab.start_iam(self.root, site, dict(keycloak="image"), self.root, "lab")
         args = start.call_args.args[2]
         self.assertEqual(args[args.index("--group-add")+1], "1000")
+        self.assertIn("--db=postgres", args)
+        self.assertIn("--cache=local", args)
+        self.assertNotIn("--env-file", args)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -218,6 +218,9 @@ def generate(site, ctx, inv, staging, profiles, plan):
                                 readiness=profile["readiness"])
             if "install" in profile:
                 docker[role]["journal"] = profile["journal"]
+    if "iam" in plan.get("databaseRoles", {}):
+        require("iam" in docker, "Keycloak locale assente")
+        inv["iamPostgres"] = True
     inv["stores"] = {role: a["storage"]["root"]+"/"+a["storage"]["clientDirs"][role]+"/"+spec["truststore"]
                      for role, spec in a["storage"]["renewal"]["clients"].items()}
     inv.update(docker=docker, network=site["postgres"]["network"], networkId=site["origin"]["networkId"],

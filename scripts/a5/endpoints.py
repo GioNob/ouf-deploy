@@ -126,26 +126,18 @@ class Services:
             proof = digest(private(opt["receipt"]))
             ip = self.s["iamHost"]
         else:
-            folder, clients = self.root/"iam", self.root/"clients"
+            from tools.site_profile import keycloak
+            batch = load(self.h.created/"d213.json")
+            peer = batch["instanceReceipt"]
+            clients = self.root/"clients"
             doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"],sample_users=False)
-            env = self.work/"iam.env"
-            base.put(env,("KC_BOOTSTRAP_ADMIN_USERNAME="+opt["admin"]+"\nKC_BOOTSTRAP_ADMIN_PASSWORD="
-                          +(clients/"master").read_text()+"\n").encode())
-            realm = self.work/"realm.json"
-            uid = self.a["certificates"]["iam"]["uid"]
-            base.put(realm,seed.canonical(doc),uid)
-            hostname, port = self.s["iamHost"], self.s["iamPort"]
-            args = ["--network",self.net,"--ip",ip,"--network-alias",hostname,
-                    "--memory",str(self.s["recovery"]["iam"])+"m","--env-file",str(env),
-                    "--group-add",str(uid), *base.mount(folder,"/lab"),
-                    "--mount",f"type=bind,src={self.data('iam',uid)},dst=/opt/keycloak/data",
-                    *base.mount(realm,"/opt/keycloak/data/import/"+self.s["realm"]+"-realm.json"),
-                    self.images["keycloak"],"start","--import-realm","--cache=local","--hostname",f"https://{hostname}:{port}",
-                    "--https-port="+str(port),"--https-certificate-file=/lab/iam.pem",
-                    "--https-certificate-key-file=/lab/iam.key","--http-enabled=false"]
+            args = keycloak.prepare(self.s, peer, self.work, ip, self.images["keycloak"], opt["admin"], doc)
+            port = self.s["iamPort"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
             ingress(self.h,"iam",ip,port)
         base.put(self.work/"issuer.pem",issuer_key(self.s,ip))
+        if self.h.c["iamKind"] == "keycloak-ouf":
+            keycloak.verify(self.s, peer)
         return proof
 
     def etcd(self, expected):

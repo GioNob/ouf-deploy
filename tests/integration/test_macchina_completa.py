@@ -46,7 +46,7 @@ class Lab(unittest.TestCase):
             return banco.execute(command)
         go("immagine")
         go("crea", "--consegna", str(kit), "--custode-sintetico")
-        for stage in ("deposito", "materiali"):
+        for stage in ("deposito", "materiali", "iam"):
             args = ("installa", "--stacca-durante", stage)
             with patch.object(vm, "ssh", return_value=(255, "APPROVATO iam "+PIN)):
                 self.assertEqual(go(*args), 75)
@@ -70,12 +70,26 @@ class Lab(unittest.TestCase):
             go("verifica")
         record = bench.report(banco.s)
         self.assertTrue(record["staccoVerificato"])
-        self.assertEqual(record["tagli"], ["deposito","materiali"])
+        self.assertEqual(record["tagli"], ["deposito","materiali","iam"])
         self.assertEqual(len(record["secondiDalBoot"]), 4)
-        self.assertEqual(vm.events.count("cut"), 3)
+        self.assertEqual(vm.events.count("cut"), 4)
         vm.digest = "b"*64
         with self.assertRaises(ValueError):
             go("verifica")
+
+    def test_iam_cut_waits_for_running_keycloak(self):
+        (self.work/"journal").mkdir()
+        (self.work/"journal/servizi.json").write_text(json.dumps(dict(pending="iam")))
+        (self.work/"servizi/draft").mkdir(parents=True)
+        (self.work/"servizi/draft/d213.json").write_text(json.dumps(
+            dict(recovery=dict(services=dict(iam=dict(name="lab-iam"))))))
+        with patch.object(guest, "run", side_effect=["", PIN]) as ps:
+            self.assertFalse(guest.effect(self.work, "iam"))
+            ps.assert_not_called()
+            (self.work/"servizi/keycloak.conf").touch()
+            self.assertFalse(guest.effect(self.work, "iam"))
+            self.assertTrue(guest.effect(self.work, "iam"))
+            self.assertIn("name=^/lab-iam$", ps.call_args.args)
 
     def test_pending_alone_is_never_an_effect(self):
         for p in ("journal", "servizi/draft", "state"):

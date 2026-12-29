@@ -359,6 +359,37 @@ class Access(unittest.TestCase):
         self.assertNotIn("semanticR3", batch)
         self.assertIn("install", batch["modules"]["semantic"])
 
+        self.assertNotIn("databaseRoles", batch["instance"])
+        self.assertNotIn("iamPostgres", load(self.stage/"tls.json")["inventory"])
+
+    def test_managed_iam_from_empty(self):
+        from tools.module_release import instance
+        from tools.site_profile import keycloak
+        self.site["origin"] = {k:self.site["origin"][k] for k in ("image", "networkId")}
+        del self.a["previousGateway"]
+        self.a["storage"]["previous"] = {"absent": True}
+        self.a["iamKind"] = "keycloak-ouf"
+        self.a["certificates"]["iam"] = dict(chain=self.site["root"]+"/ca.pem",
+            certificate=self.site["root"]+"/iam/iam.pem", uid=1000)
+        batch = self.build()
+        plan = batch["instancePlan"]
+        self.assertEqual(len(batch["databases"]), 5)
+        self.assertEqual(plan["databaseRoles"]["iam"], [keycloak.DATABASE, keycloak.ROLE])
+        init = instance.initialization(plan)
+        self.assertNotIn("hostssl all all", init)
+        self.assertIn('hostssl "ouf_iam" "ouf_keycloak" 192.0.2.0/24 scram-sha-256', init)
+        self.assertEqual(init.count("/^ouf_read_"), 2)
+        self.assertIn("host all all all reject", init)
+        self.assertIn("local all postgres peer map=ouf_local", init)
+        self.assertIn("ouf_local root postgres", init)
+        self.assertIn("host all postgres all reject", init)
+        self.assertIn("REVOKE ALL ON DATABASE postgres, template1, template0 FROM PUBLIC", init)
+        self.assertTrue(load(self.stage/"tls.json")["inventory"]["iamPostgres"])
+        self.assertEqual(set(plan["databaseRoles"]), set(batch["modules"]) | {"iam"})
+        for pair in ([keycloak.DATABASE, "other"], ["other", keycloak.ROLE]):
+            with self.assertRaisesRegex(d213.contract.Held, "INVALID_DATABASE_ROLES"):
+                instance.hba_rules(dict(plan, databaseRoles=dict(plan["databaseRoles"], mcp=pair)))
+
     def test_storage_absence_incompatible_with_predecessors(self):
         self.a["storage"]["previous"] = {"absent": True}
         with self.assertRaisesRegex(ValueError, "predecessor"):

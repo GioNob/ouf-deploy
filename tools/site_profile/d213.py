@@ -453,6 +453,11 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
+        if pg["sourceCid"] is None and site["access"].get("iamKind") == "keycloak-ouf":
+            from .keycloak import DATABASE, ROLE
+            pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
+            pg["databaseRoles"]["iam"] = [DATABASE, ROLE]
+            require(site["observer"] != ROLE, "Separare il ruolo IAM dall'osservatore")
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)
