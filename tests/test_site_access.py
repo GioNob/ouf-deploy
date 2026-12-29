@@ -360,8 +360,8 @@ class Access(unittest.TestCase):
         self.assertNotIn("semanticR3", batch)
         self.assertIn("install", batch["modules"]["semantic"])
 
-        # Every module logs in only to its own database. An existing IAM has none here.
-        self.assertEqual(set(batch["instancePlan"]["databaseRoles"]), set(batch["modules"]))
+        self.assertEqual(batch["instance"]["databaseRoles"],
+                         {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()})
         self.assertNotIn("iamPostgres", load(self.stage/"tls.json")["inventory"])
 
     def test_managed_iam_from_empty(self):

@@ -239,8 +239,8 @@ def application_identity(p, candidate, url, address):
     """Use the gated netns, the approved peer IP and the application's credentials."""
     g = p["generation"]
     db = p["migration"].get("flyway")
-    from .generation import environment
-    password = (environment(p)[db["passwordEnv"]] if db
+    from .generation import bootstrap_password
+    password = (bootstrap_password(p) if db
                 else unquote(url.password or ""))
     # Use the same pinned CA the installed application receives, including
     # inside nsenter. The Debian trust store need not include this site's CA.

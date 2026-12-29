@@ -174,8 +174,7 @@ class Installed:
                "istanza SQL diversa, verificare la generazione")
         acl = self.sql(module, ACL)
         pg = self.site["postgres"]
-        pairs = {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()}
-        expected = instance.hba_rules(dict(pg, databaseRoles=pairs))+"\n"
+        expected = instance.hba_rules(dict(pg, **d213.database_roles(self.site)))+"\n"
         expect(acl.pop("hba") == d213.sha(expected.encode()) and acl.pop("hbaValid") is True,
                "pg_hba diverso dal profilo o non valido, controllare le coppie banca e ruolo")
         return facts, acl

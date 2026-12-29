@@ -14,6 +14,10 @@ class Reader:
     journal: str = ""
 
     @property
+    def database_user(self):
+        return "evidence_" + self.module
+
+    @property
     def role(self):
         return self.module + "-acquisition-reader"
 
@@ -34,7 +38,7 @@ PROFILES = {p.role: p for p in (
 def profiles(site):
     from .d213 import MODULES
     a = site["access"]
-    if "sources" not in a["control"]:
+    if "sources" not in a.get("control", {}):
         return {}
     network = IPv4Network(site["postgres"]["subnet"])
     return {role: dict(module=p.module, container=a["installationId"]+"-"+role,
@@ -54,10 +58,10 @@ def properties(site, ctx, role):
     props.update({"server.port": profiles(site)[role]["port"], "server.ssl.client-auth": "need",
         "spring.config.import": "configtree:/database/",
         "spring.datasource.url": "jdbc:postgresql://"+site["postgres"]["container"]+"/"+module["database"]+"?sslmode=verify-full",
-        "spring.datasource.username": "evidence_"+p.module,
+        "spring.datasource.username": p.database_user,
         "spring.datasource.hikari.read-only": "true", "spring.flyway.enabled": "false",
         "spring.sql.init.mode": "never", "ouf."+p.module+".execution.enabled": "false",
-        "ouf.authorization.registry-url": ctx["urls"]["public"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
+        "ouf.authorization.registry-url": ctx["urls"]["services"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
         "ouf.authorization.registry-token-file": "/tokens/"+role+"/policy"})
     if p.journal:
         props["ouf.ingestion.mapping-bundle.directory"] = a["storage"]["spaces"][p.journal]["target"]
@@ -67,6 +71,7 @@ def properties(site, ctx, role):
 
 
 def compile_profiles(site, ctx, staging, mains):
+    from tools.module_release.protections import cli
     from . import access, d213, foundation
     root, storage = site["root"], site["access"]["storage"]
     result = {}
@@ -82,8 +87,8 @@ def compile_profiles(site, ctx, staging, mains):
         raw = d213.properties_bytes(properties(site, ctx, role))
         d213.private_bytes(staging/(role+".properties"), raw)
         args = ["--network", site["postgres"]["network"], "--ip", row["ip"], "--network-alias", row["container"],
-                "--memory", str(row["memoryMiB"])+"m", "--user", "{uid}:{uid}".format(**row),
-                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                *cli(role, row["memoryMiB"] << 20), "--user", "{uid}:{uid}".format(**row),
+                "--read-only",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
         for source, target in mounts:
             args.extend(foundation.mount(source, target))

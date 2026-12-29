@@ -139,8 +139,8 @@ def network(name, subnet, label):
     return net["Id"]
 
 
-def container(label, name, args, start=True):
-    return foundation.container(docker, label, name, args, start)
+def container(role, label, name, args, start=True):
+    return foundation.container(docker, label, name, args, start, role=role)
 
 
 def prepare(root, cfg, label):
@@ -481,14 +481,16 @@ def databases(root, cfg):
         planned = generate(root, cfg, "planned", instanceReceipt=peer)
         receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
                     for name in MODULES}
-        return generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
+        created = generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
+        foundation.database_files(load(created/"d213.json"))
+        return created
 
 
 def addresses(site):
     a = site["access"]
     subnet = ipaddress.ip_network(site["postgres"]["subnet"])
-    return {site["iamHost"]:str(subnet[40]), site["domain"]:str(subnet[42]), a["privateHost"]:str(subnet[43]),
-            a["exchangeHost"]:str(subnet[43]), a["m8Host"]:a["m8Ip"]}
+    return {site["iamHost"]:str(subnet[40]), site["domain"]:str(subnet[12]), a["privateHost"]:str(subnet[11]),
+            a["exchangeHost"]:str(subnet[11]), a["m8Host"]:a["m8Ip"]}
 
 
 def hostnames(root, site):
@@ -519,7 +521,7 @@ def start_iam(root, site, cfg, out, label):
     from tools.site_profile import keycloak
     peer = load(out/"d213.json")["instanceReceipt"]
     args = keycloak.prepare(site, peer, root, addresses(site)[site["iamHost"]], cfg["keycloak"], "lab", doc)
-    container(label, root.name+"-iam", args)
+    container("iam", label, root.name+"-iam", args)
     lab = Lab(root, site)
     from scripts.a5.endpoints import issuer_key
     issuer_key(site, addresses(site)[site["iamHost"]])
@@ -533,6 +535,10 @@ def provision(root, site, cfg, out):
     control.prepare(site, Path(cfg["sources"]["gateway"]), root, lambda *args: tls(root, *args))
     foundation.provision(root/"new", Path(cfg["sources"]["gateway"]), out,
                          lambda *args: tls(root, *args))
+    from scripts.a5 import evidence
+    from types import SimpleNamespace
+    host = SimpleNamespace(root=root/"new", draft=out, issue=lambda *args: tls(root, *args))
+    evidence.prepare(host, load(out/"d213.json"))
     refresh(out)
 
 
@@ -563,10 +569,10 @@ def gateway(root, site, cfg, out, label):
                                          addresses(site)[site["domain"]] if private else None)
         put(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
         put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
-        container(label, root.name+"-"+role, ["--network",root.name,"--memory",str(site["recovery"][role])+"m","--ip",addresses(site)[names[0]],
+        container(role, label, root.name+"-"+role, ["--network",root.name,*foundation.protections.cli(role, site["recovery"][role] << 20),"--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
-            "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
+            *foundation.apisix_mounts(folder, cfg["apisix"]), "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec",foundation.APISIX_START if private else foundation.PUBLIC_START])
     for name, port in ((a["privateHost"],a["privatePort"]), (site["domain"],site["gatewayPort"])):
         listening(root.name+("-gateway" if name == a["privateHost"] else "-public"), addresses(site)[name], port)
@@ -594,11 +600,24 @@ def start_control(root, site, label):
         run("systemctl", "daemon-reload")
         run("systemctl", "start", name)
     control.observed(root/"new", time.time(), ("APISIX",))
-    container(label, root.name+"-control", control.args(site))
+    container("control", label, root.name+"-control", control.args(site))
+
+
+def start_readers(root, out, label):
+    from scripts.a5 import evidence
+    from types import SimpleNamespace
+    batch = load(out/"d213.json")
+    host = SimpleNamespace(root=root/"new", docker=docker)
+
+    def start(role, args, image, expected):
+        reader = batch["readers"][role]
+        return container(role, label, reader["container"], args)
+
+    evidence.start(SimpleNamespace(h=host, start=start), batch, None)
 
 
 def start_m8(root, site, cfg, out, label):
-    container(label, root.name+"-m8", foundation.m8_args(site, cfg["m8"], out))
+    container("m8", label, root.name+"-m8", foundation.m8_args(site, cfg["m8"], out))
 
 
 def install(root, out, name):
@@ -923,6 +942,8 @@ def check(root, site, cfg, label):
             audit.routes(src, report, files_only=True)
         with report.reading(6, "deposito"):
             audit.storage(src, report)
+        with report.reading(7, "protezioni contenitori"):
+            audit.containers(src, report)
         doc = report.result()
         display(doc)
         if doc["codice"] == 2:
@@ -1040,6 +1061,7 @@ def main():
                 refresh(out)
                 permissions(root,site,out,prepare_after=args.prepare_after)
             with phase(16):
+                start_readers(root,out,label)
                 start_control(root,site,label)
                 start_m8(root,site,cfg,out,label)
             with phase(17):

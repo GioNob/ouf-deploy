@@ -104,7 +104,8 @@ class Audit(unittest.TestCase):
         self.src = Site()
 
     def audit(self, mode="leggi", permissions=True):
-        with patch("tools.collaudo.checks.permissions", return_value=permissions):
+        with patch("tools.collaudo.checks.permissions", return_value=permissions), \
+             patch("tools.site_profile.minima.installed", return_value=15):
             return main.run(None, mode, factory=lambda *_: self.src)
 
     def drift(self, message, **kwargs):

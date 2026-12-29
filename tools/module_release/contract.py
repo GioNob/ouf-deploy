@@ -695,7 +695,15 @@ def valid_source_version(p, value):
 def validate_generation(p):
     g = p["generation"]
     m = p["migration"]
-    require(isinstance(g, dict) and set(g) - {"previousWritablePaths"} == {
+    optional = {"previousWritablePaths"}
+    if p.get("module") == "mcp" and "install" in p and isinstance(g, dict) and "reprocessing" in g:
+        option = g["reprocessing"]
+        require(isinstance(option, dict) and set(option) == {"installation", "tenant", "option"}
+                and all(matches(NAME, option[k]) for k in ("installation", "tenant"))
+                and isinstance(option["option"], dict) and option["option"].get("enabled") is True,
+                "REPROCESSING_APPROVAL")
+        optional.add("reprocessing")
+    require(isinstance(g, dict) and set(g) - optional == {
                 "mode", "database", "role", "observer", "environment", "bootstrapSha256"}
             and matches(SHA, g["bootstrapSha256"])
             and g["mode"] == "new" and all(matches(r"[a-z_][a-z0-9_]{0,62}", g[k])

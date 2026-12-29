@@ -7,7 +7,7 @@ import secrets
 import tempfile
 
 from tools.analysis_mandate_deploy import fresh
-from tools.module_release import contract, generation
+from tools.module_release import contract, generation, protections
 from tools.row_model_profiles import load, require
 from tools.site_profile import authorization_step as step, renew
 from tools.site_profile.d213 import MODULES
@@ -66,13 +66,15 @@ def expect(result, status):
     return result
 
 
-def container(docker, label, name, args, start=True, expected=None):
+def container(docker, label, name, args, start=True, expected=None, *, role):
+    memory = protections.check_cli(role, args)
     ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/"+name+"$", "--filter", "label="+label)
     require(expected is None or expected == ids, "Identità cambiata " + name)
     if not ids:
-        swap = ["--memory-swap", args[args.index("--memory")+1]] if "--memory" in args else []
-        ids = docker("create", "--pull=never", "--restart=no", *swap, "--label", label, "--name", name, *args)
+        ids = docker("create", "--pull=never", "--restart=no", "--label", label, "--name", name, *args)
     require(contract.matches(contract.SHA, ids), "Identità " + name)
+    if start:
+        protections.inspect(docker, role, memory, ids)
     if start and docker("inspect", "-f", "{{.State.Running}}", ids) != "true":
         docker("start", ids)
     return ids
@@ -134,6 +136,16 @@ def refresh(out, *, quiet=False, installed=None):
         raise TimeoutError
 
 
+def database_files(batch):
+    for role in generation.FILE_MODULES:
+        profile = batch["modules"][role]
+        source = generation.file_source(profile)
+        require(source and profile["generation"]["bootstrapSha256"] == batch["receipts"][role]["planSha256"],
+                "Ricevuta banca " + role)
+        put(source, generation.bootstrap_password(profile).encode("ascii"), MODULES[role][0])
+        generation.environment(profile)  # Recheck ownership, mode and contents even after resume.
+
+
 def provision(base, gateway, out, tls):
     storage = load(out/"storage.json")
     m8 = load(out/"m8-init.json")
@@ -167,8 +179,8 @@ def m8_args(site, image, out):
     init = load(out/"m8-init.json")
     uid = init["uid"]
     a = site["access"]
-    return ["--network",site["postgres"]["network"],"--memory",str(site["recovery"]["m8"])+"m","--ip",a["m8Ip"],
-        "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
+    return ["--network",site["postgres"]["network"],*protections.cli("m8", site["recovery"]["m8"] << 20),"--ip",a["m8Ip"],
+        "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--read-only",
         # The image declares a volume here. Without this Docker keeps an anonymous one on disk.
         "--tmpfs","/tmp:rw,nosuid,nodev,noexec,mode=1777",
         *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
@@ -291,12 +303,50 @@ def key_path(root, name):
     return root/name
 
 
-# The copies inherit the read-only mode of the sources. Without -f every start after the first one fails.
-APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
-# The standalone watcher must follow atomic replacements inside the directory mount.
-PUBLIC_START = ("cp -f /lab/config.yaml /usr/local/apisix/conf/; "
-                "ln -sf /lab/apisix.yaml /usr/local/apisix/conf/apisix.yaml; "
+# APISIX 3.18.0-debian, linux/amd64. Index, selected manifest and config
+# are distinct digests. See chatbot-gateway-numeric-qualification-20261016.
+APISIX_REF = "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281"
+APISIX_IDS = ("sha256:84e6b5e787e9f889ebff88161cb9a16599bafcffa236c6b54c7f779a0655940d",
+              "sha256:b6fd21b8c341f3bf274ddabbad2e3c1bbb6a17566f0e41bf618166e63e4641e4")
+CONFIG = "/usr/local/apisix/conf/config.yaml"
+LUA = {
+    "/usr/local/apisix/deps/share/lua/5.1/jsonschema.lua":
+        "f8c1fa8f9e8535467d4e8880312d769cdbf5e047d32593ab73d2fefb71e44364",
+    "/usr/local/apisix/conf/ouf_json_precision.lua":
+        "0444d8b4d6cab03ccc4b6cf47364d606b81ec11a843f7ab4714208d79dfb1eaa",
+}
+ASSETS = Path(__file__).resolve().parents[1]/"chatbot_file_cohort/assets/apisix"
+
+
+def numeric_assets(image, ref=APISIX_REF):
+    from .d213 import sha
+    require(ref == APISIX_REF and image in APISIX_IDS, "Versione APISIX non qualificata")
+    assets = {}
+    for target, expected in LUA.items():
+        path = ASSETS/Path(target).name
+        require(not path.is_symlink() and sha(path.read_bytes()) == expected, "Impronta Lua "+path.name)
+        assets[target] = path
+    return assets
+
+
+def apisix_mounts(folder, image):
+    files = {CONFIG: folder/"config.yaml", **numeric_assets(image)}
+    return [arg for target, path in files.items() for arg in mount(path, target)]
+
+
+def verify_apisix(folder, image, mounts):
+    expected = {CONFIG: folder/"config.yaml", **numeric_assets(image), "/lab": folder}
+    binds = {m["Destination"]: m for m in mounts}
+    require(all(target in binds and binds[target]["Type"] == "bind" and not binds[target]["RW"]
+                and binds[target]["Source"] == str(path) for target, path in expected.items()),
+            "Montaggi APISIX discordanti")
+
+
+# The static config is a read-only file mount. The watcher must instead
+# follow atomic replacements of routes and renewed listeners under /lab.
+PUBLIC_START = ("ln -sf /lab/apisix.yaml /usr/local/apisix/conf/apisix.yaml; "
                 "exec /docker-entrypoint.sh docker-start")
+APISIX_START = PUBLIC_START
 
 
 def ingress_rows(site, resources):
@@ -319,7 +369,9 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
                f"proxy_ssl_name {tls_name};\nproxy_ssl_server_name on;\n"
                f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
                "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
-    config = dict(apisix=dict(node_listen=[], enable_admin=False, dns_resolver_valid=5,
+    from . import csv_limits
+    config = dict(apisix=dict(extra_lua_path="/usr/local/apisix/conf/?.lua", lua_module_hook="ouf_json_precision",
+        node_listen=[], enable_admin=False, dns_resolver_valid=5,
         ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
@@ -327,6 +379,7 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
         nginx_config=dict(worker_processes=1,
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    config["nginx_config"]["http"] = dict(client_max_body_size=str(csv_limits.BYTES))
     if keys:  # APISIX refuses to start with an empty list.
         config["nginx_config"]["envs"] = list(keys)
     if private:
@@ -337,7 +390,8 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
         require(type(port) is int and 0 < port <= 65535 and port != a["privatePort"]
                 and all(re.fullmatch("[a-z0-9.-]+", h) for h in (site["domain"], a["privateHost"])),
                 "Gateway service listener")
-        peers = list(site["modules"].values())
+        from .evidence import profiles
+        peers = [*site["modules"].values(), *profiles(site).values()]
         if "ip" in a["control"]:
             peers.append(a["control"])
         allow = "".join(f'allow {IPv4Address(row["ip"])};\n' for row in peers)
@@ -360,6 +414,8 @@ server {{
     }}
 }}"""
     if ingress:
-        config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
+        config["nginx_config"]["http"].update(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
                                               real_ip_from=[ingress+"/32", "127.0.0.1/32"])
+    from .minima import gateway_config
+    gateway_config(config, role, profiles(site) if private else {})
     return config, cert

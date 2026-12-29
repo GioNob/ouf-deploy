@@ -59,8 +59,8 @@ def args(site):
         "ouf.authorization.registry-token-file": "/tokens/control/policy",
     }
     return ["--network", site["postgres"]["network"], "--ip", c["ip"], "--network-alias", c["container"],
-            "--memory", str(site["recovery"]["control"])+"m", "--user", f"{uid}:{uid}",
-            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            *foundation.protections.cli("control", site["recovery"]["control"] << 20), "--user", f"{uid}:{uid}",
+            "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
             *foundation.mount(root+"/control", "/config"), *foundation.mount(root+"/control-store", "/store"),
             *foundation.mount(root+"/control-tokens", "/tokens"), *foundation.mount(root+"/truststore", "/trust/cacerts"),
             "--env", "JAVA_TOOL_OPTIONS="+access.java_truststore("/trust/cacerts"),

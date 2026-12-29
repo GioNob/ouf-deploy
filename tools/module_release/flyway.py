@@ -436,10 +436,14 @@ def valid_query(binding, query):
 def spring_properties(binding, values):
     url = values[binding["urlEnv"]]
     user = values[binding["userEnv"]]
-    password = values[binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD")]
-    pool = {"jdbc-url": url, "username": user, "password": password}
-    return {"datasource": dict(url=url, username=user, password=password, hikari=pool),
-            "flyway": dict(url=url, user=user, password=password)}
+    # In file mode all three properties are exact configtree leaves.
+    key = binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD")
+    files = binding.get("passwordFiles", False)
+    require(type(files) is bool and files == (key not in values), "FLYWAY_DATASOURCE_UNPROVEN")
+    auth = {} if files else {"password": values[key]}
+    pool = {"jdbc-url": url, "username": user, **auth}
+    return {"datasource": dict(url=url, username=user, hikari=pool, **auth),
+            "flyway": dict(url=url, user=user, **auth)}
 
 
 def checked_spring_properties(obj, binding, values, walk):
@@ -450,7 +454,6 @@ def checked_spring_properties(obj, binding, values, walk):
     if pinned:
         url = values.get(binding["urlEnv"], "")
         require("sslmode=verify-full" in url.partition("?")[2].split("&")
-                and binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD") in values
                 and binding["userEnv"] in values, "FLYWAY_DATASOURCE_UNPROVEN")
         for key, expected in spring_properties(binding, values).items():
             require(spring.pop(key) == expected, "FLYWAY_DATASOURCE_UNPROVEN")

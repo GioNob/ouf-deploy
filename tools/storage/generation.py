@@ -348,6 +348,9 @@ def docker(*args):
 
 
 def launch(cfg, root, owner):
+    from tools.module_release import protections
+    spec = protections.host("storage", cfg["memoryBytes"])
+    check(cfg["cpus"] * 10**9 == spec["NanoCpus"] and cfg["pids"] == spec["PidsLimit"], "STORAGE_LIMITS")
     server = site.SERVER
     uid, target = server["uid"], server["destination"]
     tls = target + "/" + server["tlsDir"]
@@ -368,10 +371,7 @@ def launch(cfg, root, owner):
             found = docker("create", "--name", server["name"], "--network", site.NETWORK,
                            "--ip", cfg["ip"], "--network-alias", site.HOST, "--pull=never",
                            "--label", LABEL + "=" + owner["nonce"], "--restart=no", "--read-only",
-                           "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", f"{uid}:{uid}",
-                           "--memory", str(cfg["memoryBytes"]), "--memory-swap", str(cfg["memoryBytes"]),
-                           "--cpus", str(cfg["cpus"]),
-                           "--pids-limit", str(cfg["pids"]), "--workdir", target,
+                           "--user", f"{uid}:{uid}", *protections.cli("storage", cfg["memoryBytes"]), "--workdir", target,
                            "--tmpfs", cfg["tmpTarget"] + ":rw,noexec,nosuid,nodev,size=" + str(cfg["tmpBytes"]) + ",mode=1777",
                            "--mount", f"type=bind,src={root / cfg['dataDir']},dst={cfg['dataTarget']}",
                            "--mount", f"type=bind,src={server['source']},dst={target},readonly",
@@ -392,6 +392,7 @@ def launch(cfg, root, owner):
     check((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == cfg["ip"]
           and site.HOST in (endpoint.get("Aliases") or [])
           and (not running or endpoint["IPAddress"] == cfg["ip"]), "STORAGE_ENDPOINT_DRIFT")
+    protections.inspect(docker, "storage", cfg["memoryBytes"], cid)
     if not path.exists():
         publish(path, cid.encode())
     if not running:

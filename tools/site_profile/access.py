@@ -187,6 +187,8 @@ def transport(site, bundle):
                 "Gateway control identity")
         ids = [r["id"] for r in projected["resources"] if r["kind"] == "routes"]
         require(len(ids) == len(ROUTES) and set(ids) == ROUTES.keys(), "Gateway route inventory")
+        from . import csv_limits
+        csv_limits.gateway(projected["resources"], project=True)
     require((ctrl["container"], ctrl["port"]) not in destinations, "Control and module listener collision")
     destinations[ctrl["container"], ctrl["port"]] = "control"
     for role, row in evidence.profiles(site).items():
@@ -473,6 +475,7 @@ def spaces(site, uids):
             store = storage.component(client["truststore"])
             require("/storage/" + store not in env[role].values(), "S3 truststore conflict")
             require(len(client["credentialFiles"]) == len(expected) and env[role].keys() == expected and len(set(env[role].values())) == len(expected), "S3 credentials")
+            env[role]["AWS_EC2_METADATA_DISABLED"] = "true"
             env[role].update(truststore_environment(role, "/storage/" + store))
     for key, target in dict(index="/stato/indice", exports="/tmp", journal="/stato/giornale",
                             authority="/stato/autorita").items():

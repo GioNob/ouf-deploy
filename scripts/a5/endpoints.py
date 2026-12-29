@@ -77,21 +77,25 @@ class Services:
         self.root, self.work = host.root, host.work
 
     def start(self, role, args, image, expected):
+        memory = int(args[args.index("--memory")+1])
         name = self.store["name"] if role == "etcd" else self.gen+"-"+role
         label = "ouf.a5.services="+digest([self.h.plan, role, args])
-        cid = base.container(self.docker, label, name, args, start=False, expected=expected)
+        cid = base.container(self.docker, label, name, args, start=False, expected=expected, role=role)
         network = args[args.index("--network")+1]
         address = args[args.index("--ip")+1]
         aliases = {args[i+1] for i,v in enumerate(args) if v == "--network-alias"}
-        fields = ["Id","Name","Image","HostConfig.RestartPolicy.Name","HostConfig.Memory",
+        fields = ["Id","Name","Image","HostConfig.RestartPolicy.Name","HostConfig",
                   "NetworkSettings.Networks","State.Running","HostConfig.PortBindings"]
         fmt = "["+",".join("{{json ."+k+"}}" for k in fields)+"]"
         def inspect(attach=True):
-            ident, actual, source, policy, limit, nets, running, ports = json.loads(
+            ident, actual, source, policy, host, nets, running, ports = json.loads(
                 self.docker("inspect","--type","container","-f",fmt,cid))
-            memory = int(args[args.index("--memory")+1].removesuffix("m")) << 20
-            require((ident, actual, source, policy, limit) == (cid, "/"+name, image, "no", memory)
+            base.protections.verify(role, memory, host)
+            require((ident, actual, source, policy) == (cid, "/"+name, image, "no")
                     and not ports, "Controllare identità e limiti di "+role)
+            if role in ("gateway", "public"):
+                mounts = json.loads(self.docker("inspect", "-f", "{{json .Mounts}}", cid))
+                base.verify_apisix(self.root/role, image, mounts)
             wanted = {network, self.store["network"]} if role == "gateway" else {network}
             if attach and role == "gateway" and set(nets) == {network} and not running:
                 self.docker("network","connect",self.store["network"],cid)
@@ -144,9 +148,12 @@ class Services:
         store, ip = self.store, self.ips["etcd"]
         image = self.images["etcd"]
         url = f"http://{ip}:{store['port']}"
-        args = ["--network",store["network"],"--ip",ip,"--memory",str(store["memoryMiB"])+"m",
-                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",
+        peer = "http://127.0.0.1:2380"
+        args = ["--network",store["network"],"--ip",ip,*base.protections.cli("etcd", store["memoryMiB"] << 20),
+                "--user","10001:10001","--mount",f"type=bind,src={self.data('etcd',10001)},dst=/data",
                 "--env","ETCDCTL_ENDPOINTS="+url,"--entrypoint","/usr/local/bin/etcd",image,
+                "--name="+store["name"], "--listen-peer-urls="+peer, "--initial-advertise-peer-urls="+peer,
+                "--initial-cluster="+store["name"]+"="+peer, "--initial-cluster-state=new",
                 "--data-dir=/data","--listen-client-urls="+url,"--advertise-client-urls="+url]
         cid = self.start("etcd",args,image,expected)
         code, body = request(ip,store["port"],"/health")
@@ -162,7 +169,7 @@ class Services:
         ip, image = self.ips[role], self.images["apisix"]
         uid = a["certificates"][role]["uid"]
         names = [a["privateHost"],a["exchangeHost"]] if private else [self.s["domain"]]
-        args = ["--network", self.net,"--ip",ip,"--memory",str(self.s["recovery"][role])+"m",
+        args = ["--network", self.net,"--ip",ip,*base.protections.cli(role, self.s["recovery"][role] << 20),
                 *(arg for name in names for arg in ("--network-alias",name)), *base.mount(folder,"/lab"),
                 "--group-add",str(uid)]
         if private:
@@ -196,7 +203,7 @@ class Services:
         else:
             # The first publication belongs to A2. Start closed, including on an interrupted create.
             base.put(path, (yaml.safe_dump(dict(routes=[], ssls=[cert]))+"#END\n").encode(), uid)
-        args += ["--entrypoint","/bin/sh",image,"-ec",
+        args += [*base.apisix_mounts(folder, image), "--entrypoint","/bin/sh",image,"-ec",
                  base.APISIX_START if private else base.PUBLIC_START]
         cid = self.start(role,args,image,expected)
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
@@ -248,6 +255,7 @@ class Services:
         name = self.s["postgres"]["container"]
         current = self.docker("inspect","--type","container","-f","{{.Id}}",name)
         require(cid == current, "Istanza PostgreSQL diversa dalla ricevuta")
+        base.protections.inspect(self.docker, "postgres", self.s["postgres"]["memoryMiB"] << 20, cid)
         if self.docker("inspect","-f","{{.State.Running}}",cid) != "true":
             self.docker("start",cid)
         if self.docker("inspect","-f","{{.State.Health.Status}}",cid) != "healthy":

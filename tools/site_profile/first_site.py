@@ -35,7 +35,7 @@ def gateway_defaults(names):
 
 def publisher_template():
     modules = {}
-    memory = dict(onboarding=1536, udp=1536, ingestion=1024, semantic=3072, mcp=384)
+    memory = dict(onboarding=1024, udp=1024, ingestion=2048, semantic=2048, mcp=384)
     for name in MODULES:
         fields = contract.MCP_CI_COORDINATES+("transportSha256",) if name=="mcp" else contract.CI_COORDINATES+("artifactPrefix",)
         ci = dict.fromkeys(fields)
@@ -128,7 +128,9 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                 domain="api."+zone, realm=settings["realm"], tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
                 iamHost="iam."+zone, iamPort=8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
-                              memoryMiB=2048, sharedBuffersMiB=512, maxConnections=100))
+                              memoryMiB=1024, sharedBuffersMiB=256, maxConnections=100))
+    site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
+    site["reprocessing"] = settings.get("reprocessing", {"enabled": False})
     storage = storage_profile(base, prefix, ip(61), cfg["weed"], {}, {"absent": True}, "storage."+zone)
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
     renewal = storage["renewal"]

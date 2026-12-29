@@ -209,6 +209,9 @@ def verify_frame(p, doc, req, defaults, networks, cid, *, parking=False):
                         (False,)),
     }, "INSTALL_CONFIG_CHANGED")
     host, want = dict(doc["HostConfig"]), dict(req["HostConfig"])
+    if "SecurityOpt" in want:
+        from .protections import verify
+        host = verify(p["module"], want["Memory"], host)
     for field, empty in (("Mounts", []), ("GroupAdd", []), ("Tmpfs", {})):
         if host.get(field) is None:
             host[field] = empty

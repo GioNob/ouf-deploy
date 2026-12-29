@@ -166,7 +166,7 @@ class Readers(unittest.TestCase):
             profiles[role] = dict(install=dict(env=[dict(name=k,value=v) for k,v in env.items()], binds=mounts),
                                   journal=site["root"]+"/journal", gate=dict(command=["java"]), ci=module["ci"],
                                   readiness=dict(port=module["port"]), container=module["container"],
-                                  resilience=dict(restart=True, memory=dict(limitBytes=512 << 20)))
+                                  resilience=dict(restart=True, memory=dict(limitBytes=module["memoryMiB"] << 20)))
         access.write_producers(site, ctx, stage)
         access.jobs(site, stage, ctx, None, profiles, dict(certFile=site["root"]+"/postgres-tls/server.crt"))
         extra = dict(readers=self.readers, recovery=recovery.inventory(site, profiles, load(stage/"tls.json")["inventory"]))

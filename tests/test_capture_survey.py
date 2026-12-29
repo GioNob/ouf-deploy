@@ -128,14 +128,17 @@ class Survey(unittest.TestCase):
         obs["databases"].pop(2)
         self.live["gateway"]["routes"]["x"]["plugins"]["limit-count"]["count"] += 1
         self.live["keycloak"]["lab"]["enabled"] = False
+        # A secret stays on the server and is regenerated: its value is no part of the decision.
         obs["parameters"]["fixture-pg"]["Env"]["PASSWORD"] = "different-hidden-value"
+        obs["parameters"]["fixture-pg"]["Env"]["MODE"] = "different-visible-value"
         with self.assertRaises(Held) as err:
             self.f.apply(digest)
         message = str(err.exception)
+        self.assertNotIn("PASSWORD", message)
         for item in ("nuovo-pg aggiunto", "senza-regola", "nuova_banca aggiunto", "template1 rimosso",
-                     "PASSWORD modificato", "limit-count/count modificato", "lab/enabled modificato"):
+                     "MODE aggiunto", "limit-count/count modificato", "lab/enabled modificato"):
             self.assertIn(item, message)
-        for value in (old.SECRET, "different-hidden-value"):
+        for value in (old.SECRET, "different-hidden-value", "different-visible-value"):
             self.assertNotIn(value, message)
         self.assertFalse(list(self.f.output.iterdir()))
 

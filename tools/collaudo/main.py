@@ -87,7 +87,8 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None):
         for area, name, check in (
                 (1, "policy e catalogo", checks.policy), (2, "inventario Gateway", checks.routes),
                 (4, "cataloghi SQL", checks.databases), (3, "inventario TLS", checks.tls),
-                (5, "produttori", checks.tokens), (6, "deposito e M8", checks.storage)):
+                (5, "produttori", checks.tokens), (6, "deposito e M8", checks.storage),
+                (7, "protezioni contenitori", checks.containers)):
             with report.reading(area, name):
                 check(src, report)
         if mode == "prova":

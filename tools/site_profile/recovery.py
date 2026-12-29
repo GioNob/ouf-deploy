@@ -18,7 +18,7 @@ DEST = Path("/opt/ouf-platform")
 STATE = Path("/var/lib/ouf-platform")
 UNITS = Path("/etc/systemd/system")
 COMMANDS = Path("/usr/local/sbin")
-DEFAULTS = dict(reserveMiB=2048, iam=1536, gateway=384, public=384, m8=256, control=512)
+DEFAULTS = dict(reserveMiB=2048, iam=2048, gateway=640, public=384, m8=256, control=512)
 
 
 def inventory(site, modules, tls):
@@ -70,6 +70,9 @@ def inventory(site, modules, tls):
             require(isinstance(item, dict) and item.keys() == {"name", "port", "network", "memoryMiB"}
                     and type(item["memoryMiB"]) is int, "Servizio opzionale non valido")
             add(role, item["name"], item["memoryMiB"] << 20, item["port"], item["network"])
+    from tools.module_release.protections import host
+    for role, spec in services.items():
+        host(role, spec["memoryBytes"])
     require(set(modules) == set(profile.GATED), "Moduli della generazione discordanti")
     require(len({s["name"] for s in services.values()}) == len(services), "Nomi dei servizi duplicati")
     return dict(services=services, reserveMiB=cfg["reserveMiB"])

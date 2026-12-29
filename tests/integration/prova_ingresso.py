@@ -25,7 +25,7 @@ IPS = dict(public="10.231.77.10", gateway="10.231.77.11", module="10.231.77.20",
 CALLS = """
 import http.client, json, ssl, sys
 out = {}
-for key, ip, port, host, method, path, extra in json.loads(sys.argv[1]):
+for key, ip, port, host, method, path, extra, *data in json.loads(sys.argv[1]):
     ctx = ssl.create_default_context(cafile="/lab/ca.pem")
     try:
         c = http.client.HTTPSConnection(host, port, timeout=5, context=ctx)
@@ -34,7 +34,11 @@ for key, ip, port, host, method, path, extra in json.loads(sys.argv[1]):
         c.putrequest(method, path, skip_host="Host" in extra)
         for k, v in extra.items():
             c.putheader(k, v)
-        c.endheaders()
+        raw = json.dumps(data[0]).encode() if data else None
+        if data:
+            c.putheader("Content-Type", "application/json")
+            c.putheader("Content-Length", str(len(raw)))
+        c.endheaders(raw)
         r = c.getresponse()
         out[key] = [r.status, r.read().decode(errors="replace").strip()[:200]]
     except Exception as exc:
@@ -87,7 +91,9 @@ def start(folder, role, rows, image):
         path.chmod(0o644)
     host = names[0]
     run("docker","run","-d","--name",NAME+"-"+role,"--network",NAME,"--ip",IPS[role],"--network-alias",host,
-        "--memory","384m","-v",f"{dest}:/lab:ro",*([] if private else ["-v",f"{folder/'gateway'}:/upstream:ro"]),
+        *foundation.protections.cli(role, 640 << 20),
+        *foundation.apisix_mounts(dest, run("docker","image","inspect","-f","{{.Id}}",image).strip()),
+        "-v",f"{dest}:/lab:ro",*([] if private else ["-v",f"{folder/'gateway'}:/upstream:ro"]),
         "-e","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",image,"-ec",
         foundation.APISIX_START if private else foundation.PUBLIC_START)
     return dest, cert
@@ -105,6 +111,35 @@ def ask(folder, image, source, calls):
                           image,"python","-c",CALLS,json.dumps(calls)))
 
 
+# Same data-plane vectors as scripts/diagnose-gateway-route-package-native.py.
+VECTORS = (0, 1, 9007199254740990, 9007199254740991, 9007199254740992, -1, True, 1.5)
+
+
+def numeric_route():
+    version = dict(type="integer", minimum=0, maximum=9007199254740991)
+    schema = dict(type="object", required=["version"], properties=dict(version=version))
+    echo = ("return function(conf,ctx) ngx.req.read_body(); ngx.header.content_type='application/json'; "
+            "ngx.print(ngx.req.get_body_data()); return ngx.exit(200) end")
+    return dict(id="ci-number-roundtrip", uri="/ci-number-roundtrip", methods=["POST"],
+                plugins={"request-validation": dict(body_schema=schema),
+                         "serverless-post-function": dict(phase="access", functions=[echo])},
+                upstream=dict(type="roundrobin", nodes={"127.0.0.1:9":1}))
+
+
+def numeric_check(folder, python, private):
+    calls = []
+    for i, value in enumerate(VECTORS):
+        payload = dict(version=value, nested=[[],{},True,False,None,{"text":"9007199254740991"}])
+        calls.append([str(i), *private, "POST", "/ci-number-roundtrip", {}, payload])
+    seen = ask(folder, python, "module", calls)
+    for call in calls:
+        code, raw = seen[call[0]]
+        value = call[-1]["version"]
+        valid = type(value) is int and 0 <= value <= 9007199254740991
+        if code != (200 if valid else 400) or valid and json.loads(raw) != call[-1]:
+            raise ValueError("APISIX, vettore numerico "+call[0])
+
+
 def main(apisix, python):
     p, g, d = (IPS["public"], 443, SITE["domain"]), (IPS["gateway"], 443, SITE["domain"]), SITE["domain"]
     private = (IPS["gateway"], 443, SITE["access"]["privateHost"])
@@ -120,12 +155,13 @@ def main(apisix, python):
         certificates(folder)
         run("docker","network","create","--internal","--subnet","10.231.77.0/24",NAME)
         try:
-            start(folder, "gateway", gateway, apisix)
+            start(folder, "gateway", [*gateway, numeric_route()], apisix)
             dest, cert = start(folder, "public", foundation.ingress_rows(SITE, rows), apisix)
             for _ in range(20):
                 if ask(folder, python, "stranger", [["x",*p,"GET","/trusted-human/a",{}]])["x"][0] == 200:
                     break
                 time.sleep(1)
+            numeric_check(folder, python, private)
             seen = ask(folder, python, "stranger", [
                 ["pagina",*p,"GET","/trusted-human/a",{}],
                 ["indirizzo falso",*p,"GET","/trusted-human/a",{"X-Forwarded-For":IPS["module"]}],

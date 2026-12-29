@@ -106,6 +106,8 @@ def validate(p):
             and isinstance(a["reviewerIds"], list) and a["reviewerIds"]
             and all(type(i) is int and i > 0 for i in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]]),
             "parametri.json — completare deploy")
+    from tools.site_profile import csv_config
+    csv_config.retention(p)
     access.native_sources(p["nativeSources"])
     if p["runner"]:
         require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
@@ -234,6 +236,9 @@ def local_hosts(c, site, services):
 
 
 def render(p, folder, data):
+    from tools.site_profile import csv_limits, foundation
+    foundation.numeric_assets(data["images"]["apisix"], read(LOCK)["images"]["apisix"])
+    csv_limits.compiled_columns({role: folder/"sorgenti/csv"/role for role in ("semantic", "mcp")})
     gen, net, aux = p["generation"], p["generation"]+"-net", p["generation"]+"-store"
     root, media, code = "/srv/"+gen, "/opt/"+gen+"-media", "/opt/"+gen+"-deploy"
     paths = dict(root=root, bundle=media+"/pacchetti", runner="/home/"+p["runnerAccount"],
@@ -249,6 +254,8 @@ def render(p, folder, data):
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
                            data["jdk"], data["pgUid"], code, folder/"inbox", p)
+    from tools.module_release import reprocessing
+    reprocessing.options(site, [])
     a = site["access"]
     require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
     # Validate the empty-origin shape without inventing an engine identity.

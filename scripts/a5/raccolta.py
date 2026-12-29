@@ -192,6 +192,11 @@ def collect(commit, use_runner):
                 continue
             require(src.is_file() and not src.is_symlink(), "Sorgente mancante "+part)
             shutil.copyfile(src,dest)
+    from tools.site_profile import csv_limits
+    for module, path in csv_limits.compiled_columns(cfg["sources"]).items():
+        target = sources/"csv"/module
+        target.mkdir(parents=True)
+        shutil.copyfile(path, target/path.name)
     shutil.copytree(cfg["snapshot"],export/"ontopia")
     uid = ci.docker("run","--rm","--pull=never","--network=none","--entrypoint","id",cfg["postgres"],"-u","postgres")
     data.update(pgUid=int(uid), modules=modules, gateway=gateway, schema=proof, exchange=exchange,
