@@ -7,6 +7,7 @@ on:
       - .github/workflows/prova-macchina-completa.yml
       - tests/integration/**
       - tests/test_a5_*.py
+      - tests/test_collaudo.py
       - tests/test_first_recovery.py
       - ops/vps/systemd/ouf-platform-start.service
       - tests/vm/fetch-image.sh
@@ -76,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa \
-            test_vps_workflows_manual_only test_configuration_register test_first_recovery \
+            test_collaudo test_vps_workflows_manual_only test_configuration_register test_first_recovery \
             test_a5_machine test_a5_services test_a5_consegna |
             xargs -P 4 -n 1 bash -ec 'timeout 59 "$PY" -B -m unittest discover -s "tests/$(dirname "$1")" -p "$(basename "$1").py"' _
       - name: Modello per il DHCP del banco
@@ -141,6 +142,9 @@ jobs:
       - name: Verifica iniziale
         timeout-minutes: 22
         run: '"$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"'
+      - name: Collaudo in lettura dopo l'avvio
+        timeout-minutes: 7
+        run: '"$PY" -I -B "$PROVA" collaudo'
       - name: Due riavvii ordinati e stacco durante le scritture
         timeout-minutes: 78
         run: |
@@ -152,6 +156,9 @@ jobs:
           "$PY" -I -B "$PROVA" diagnosi | jq -e '
             .tagli == ["deposito","materiali"] and .riavvii == 2 and .staccoVerificato
             and .stato == "verificata" and (.secondiDalBoot | length == 4)'
+      - name: Collaudo in lettura dopo lo stacco
+        timeout-minutes: 7
+        run: '"$PY" -I -B "$PROVA" collaudo'
       - name: Ultime righe e contenitori filtrati
         if: always()
         timeout-minutes: 2

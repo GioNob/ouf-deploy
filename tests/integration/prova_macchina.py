@@ -30,7 +30,7 @@ from macchina_motori import Qemu, HyperV, require
 
 PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati iam "
           "etcd gateway proxy a2 runner banche moduli catalogo apertura avvio").split()
-COMMANDS = "immagine crea installa riavvia stacca verifica diagnosi distruggi".split()
+COMMANDS = "immagine crea installa riavvia stacca verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
@@ -82,7 +82,7 @@ def parser():
     create.add_argument("--porta", type=int, default=2222)
     commands.add_parser("installa").add_argument("--stacca-durante", choices=PHASES)
     commands.add_parser("verifica").add_argument("--timeout", type=int, default=900)
-    for name in ("riavvia", "stacca", "diagnosi", "distruggi"):
+    for name in ("riavvia", "stacca", "collaudo", "diagnosi", "distruggi"):
         commands.add_parser(name)
     return cli
 
@@ -262,6 +262,25 @@ class Bench:
         elif cmd == "verifica":
             require(state in ("verifica", "verificata"))
             return self.verify(args.timeout)
+        elif cmd == "collaudo":
+            require(state == "verificata" and s["mode"] == "completa")
+            code, value = self.vm.ssh("collaudo", timeout=350)
+            if code == 255:
+                return 75
+            require(code in (0, 2, 75))
+            counts = json.loads(value)
+            require(type(counts) is list and len(counts) == 9 and all(
+                type(row) is list and len(row) == 3 and all(type(n) is int and 0 <= n < 1000000 for n in row)
+                for row in counts))
+            require(code == (2 if any(r[1] for r in counts) else 75 if any(r[2] for r in counts) else 0))
+            require(any(sum(row) for row in counts))
+            areas = ("Distinta", "Ruoli e permessi", "Rotte", "Certificati", "Grant database",
+                     "Token", "Deposito e reti", "Segreti", "Percorso umano")
+            self.audit = {area: dict(conformi=a, difformi=b, nonVerificabili=c)
+                          for area, (a, b, c) in zip(areas, counts, strict=True)}
+            if code == 2:
+                self.save(result="errore")
+            return code
         elif cmd == "riavvia":
             require(state == "verificata" and s["reboots"] < 2)
             self.save(state="attesa", event=cmd, past=[*s.get("past", []), s["boot"]])
@@ -311,7 +330,10 @@ def main(argv=None, engines=MOTORS):
             except Exception:
                 bench.save(result="errore")
                 raise
-            print(json.dumps(report(bench.s)))
+            summary = report(bench.s)
+            if args.command == "collaudo" and hasattr(bench, "audit"):
+                summary["collaudo"] = bench.audit
+            print(json.dumps(summary))
             return code
     except Exception:
         # The minimal machine holds only invented data: say exactly where it stopped.

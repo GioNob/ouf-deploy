@@ -878,7 +878,26 @@ def check(root, site, cfg, label):
         doc = load(folder/profile["configDir"]/"s3.json")
         sea.g.verify(profile,doc,False)
 
-    checks.update(postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
+    def collaudo():
+        # Gli ingressi del banco sono standalone. Confrontare i file installati
+        # senza attribuire al risultato il valore di una lettura Admin APISIX.
+        from tools.collaudo import checks as audit
+        from tools.collaudo.readers import Installed
+        from tools.collaudo.report import Report, display
+        src = Installed(root, bench=True)
+        report = Report("configurazione installata")
+        with report.reading(2, "file Gateway"):
+            audit.routes(src, report, files_only=True)
+        with report.reading(6, "deposito"):
+            audit.storage(src, report)
+        doc = report.result()
+        display(doc)
+        if doc["codice"] == 2:
+            raise ValueError("Configurazione diversa dalla distinta")
+        if doc["codice"] == 75:
+            raise TimeoutError
+
+    checks.update(configurazione_installata=collaudo, postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
                       site, root/"new", successor=verified_authority(root, site)),
                   tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
@@ -1006,8 +1025,14 @@ def main():
         elif args.step == "percorso":
             import prova_percorso
             verified_authority(root, site)
-            lot = prova_percorso.run(root, site, reader, refresh, phase)
-            print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
+            from tools.collaudo import checks as audit
+            from tools.collaudo.report import Report, display
+            report = Report("percorso")
+            audit.human(report, prova_percorso.run(root, site, reader, refresh, phase))
+            doc = report.result()
+            display(doc)
+            require(doc["codice"] == 0, "Verificare il percorso umano")
+            print("Fine", contract.digest(load(root/"live/d213.json")), report.pins["lotto"], flush=True)
 
 
 def reason(text):

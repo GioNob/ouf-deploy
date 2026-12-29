@@ -57,7 +57,7 @@ def directory(path, gid):
         os.chmod(path, 0o750)
 
 
-def check_claims(token, profile, scope, now):
+def check_claims(token, profile, scope, now, *, at_issue=True):
     """Consistency of the direct TLS response. Consumers still verify the signature."""
     header, body, signature = token.split(".")
     claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
@@ -70,7 +70,7 @@ def check_claims(token, profile, scope, now):
             or claims.get("azp", claims.get("client_id")) != profile["client"]
             or claims.get("client_id", profile["client"]) != profile["client"]
             or set(claims["scope"].split()) != set(scope.split())
-            or claims["exp"] <= now + profile["interval"] + 30 or claims.get("nbf", 0) > now):
+            or claims["exp"] <= now + (profile["interval"] + 30 if at_issue else 0) or claims.get("nbf", 0) > now):
         raise ValueError("Unexpected IAM claims")
 
 
