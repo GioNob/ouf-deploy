@@ -36,6 +36,17 @@ def version(image):
     return UNAVAILABLE
 
 
+def event_time(receipt):
+    for key in ("eventAt", "occurredAt", "decidedAt", "approvedAt", "revokedAt", "utc"):
+        try:
+            stamp = datetime.fromisoformat(receipt.get(key))
+            if stamp.tzinfo:
+                return stamp.astimezone(timezone.utc).isoformat(), key
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return UNAVAILABLE, "data evento assente o non valida"
+
+
 def module_record(policy, state, module, profile):
     journal = Path(profile["journal"])
     identity.custody(journal, stat.S_ISDIR)
@@ -67,9 +78,8 @@ def module_record(policy, state, module, profile):
         image = (h.plans[source].get("ci", {}).get("imageId") if source else h.plans[h.head].get("oldImage"))
         run = h.runs.get(source)
         path = journal / h.head / h.terminal
-        # Older receipts have no event clock. Label the file time as such.
-        since = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
-        current = dict(versione=version(image), da=since, fonteData="modifica della ricevuta",
+        since, field = event_time(identity.read(path))
+        current = dict(versione=version(image), da=since, fonteData=field,
                        run=run, approvatore=approval(policy, state, run) if run and source not in h.warnings
                        else UNAVAILABLE)
         ci = h.plans.get(source, {}).get("ci", {})
@@ -108,7 +118,9 @@ def render(doc):
     for row in doc["moduli"]:
         current = row["inUso"]
         if current:
-            yield (f'{row["modulo"]} — {current["versione"]} dal {current["da"]} ({current["fonteData"]}), '
+            when = (f'dal {current["da"]} ({current["fonteData"]})'
+                    if current["da"] != UNAVAILABLE else current["fonteData"])
+            yield (f'{row["modulo"]} — {current["versione"]} {when}, '
                    f'run {current["run"] or UNAVAILABLE}, approvatore {current["approvatore"]}')
         else:
             yield row["modulo"] + " — versione in uso non documentata"

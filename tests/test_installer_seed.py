@@ -244,6 +244,13 @@ class Observations(unittest.TestCase):
         self.enterContext(patch.object(guest, "ROOT", root))
         self.cfg = contents(compile_one(root, fixture(root, profile=v1())))[1]
 
+    def test_only_site_public_origins_on_this_host(self):
+        profile = dict(endpoints=dict(api=dict(hostId="local", publicOrigin="https://api.test"),
+                                     other=dict(hostId="remote", publicOrigin="https://remote.test")),
+                       modules=dict(gw=dict(enabled=True, module="gateway", hostId="local")),
+                       openData=dict(publicOrigin="https://data.test"))
+        self.assertEqual(seed.public_names(profile, "local"), ["api.test", "data.test"])
+
     def test_clock_pidfd_network_and_dns(self):
         cfg = self.cfg
         os_stub = SimpleNamespace(pidfd_open=lambda pid: 7, getpid=lambda: 1,
@@ -251,15 +258,14 @@ class Observations(unittest.TestCase):
                                   uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
         self.enterContext(patch.object(guest, "os", os_stub))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
-        dns = self.enterContext(patch.object(guest.socket, "getaddrinfo",
-                                    return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
+        dns = self.enterContext(patch.object(guest, "site_dns"))
         addr = c4_bytes([{"ifname": "uplink", "addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
         cmd = self.enterContext(patch.object(guest, "run", side_effect=[b"yes", addr]))
         guest.preflight(cfg)
         for responses, code in (([b"no"], "TIME"), ([b"yes", b"[]"], "NETWORK"),
                                 ([b"yes", addr], "DNS")):
             cmd.side_effect = responses
-            dns.return_value = []
+            dns.side_effect = guest.Held("SEED_DNS")
             with self.assertRaisesRegex(guest.Held, "SEED_" + code):
                 guest.preflight(cfg)
         os_stub.pidfd_open = lambda pid: self.fail("unsupported Python accepted")
@@ -273,8 +279,7 @@ class Observations(unittest.TestCase):
                                   uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
         self.enterContext(patch.object(guest, "os", os_stub))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
-        self.enterContext(patch.object(guest.socket, "getaddrinfo",
-                                    return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
+        self.enterContext(patch.object(guest, "site_dns"))
         uplink = dict(ifname="uplink", addr_info=[dict(local=cfg["address"], prefixlen=24)])
         subnet = ipaddress.IPv4Network(cfg["cidr"])
         internal = ipaddress.IPv4Network((int(subnet.network_address) + 256, 24))

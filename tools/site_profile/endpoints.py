@@ -7,6 +7,7 @@ from io import BytesIO
 from zipfile import ZipFile
 from tools.row_model_profiles import require
 from .evidence import PROFILES
+from .first_features import check_reference_condition
 
 MVC = "Lorg/springframework/web/bind/annotation/"
 
@@ -91,6 +92,17 @@ def inventory(module, content, mains):
             name, = entries
             require("org/springframework/boot/loader/launch/PropertiesLauncher.class" in jar.namelist()
                     and b"AcquisitionEvidenceApi;" in jar.read(name), "Avvio lettore "+module)
+            if module == "udp":
+                feeds = [s for s in jar.namelist()
+                         if s.startswith(root) and s.endswith("/LotReferenceFeed.class")]
+                require(len(feeds) == 1, "Distinta UDP: LotReferenceFeed assente o ambiguo")
+                condition, _ = annotations(jar.read(feeds[0]))
+                check_reference_condition(condition)
+            if module == "ingestion":
+                lots = [s for s in jar.namelist()
+                        if s.startswith(root) and s.endswith("/AcquisitionLotEvidence.class")]
+                require(len(lots) == 1 and jar.read(lots[0]).startswith(bytes.fromhex("cafebabe")),
+                        "Distinta incompleta: AcquisitionLotEvidence")
             mains[module] = name[len(root):-6].replace("/", ".")
         for name in jar.namelist():
             if not name.startswith(root) or not name.endswith(".class"):

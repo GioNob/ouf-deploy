@@ -144,6 +144,38 @@ class Decisions(unittest.TestCase):
         for name in ("platform_restart/register", "module_release/history", "module_release/messages"):
             self.assertTrue(files["tools/" + name + ".py"])
 
+    def test_return_has_its_own_clock(self):
+        from tools.platform_restart import register
+        self.dispatch()
+        self.serve()
+        tx = self.dispatch()
+        self.return_to_base(tx, True)
+        path = tx/"return-receipt.json"
+        restored = dict(identity.read(path), eventAt="2026-03-04T13:14:15+00:00")
+        for target in (path, self.state/"7/rollback.result"):
+            fixture.save(target, restored)
+        current = next(r["inUso"] for r in register.collect()["moduli"] if r["modulo"] == self.module)
+        self.assertEqual(current["da"], restored["eventAt"])
+
+    def test_receipt_time_survives_copy(self):
+        import os
+        from tools.platform_restart import register
+        tx = self.dispatch()
+        self.row["cid"] = self.base
+        self.serve()
+        def current():
+            return next(r["inUso"] for r in register.collect()["moduli"] if r["modulo"] == self.module)
+
+        path = tx/"receipt.json"
+        self.assertEqual(current()["da"], register.UNAVAILABLE)
+        result = dict(identity.read(path), eventAt="2026-01-03T12:15:27Z")
+        for target in (path, self.state/"499/apply.result"):
+            fixture.save(target, result)
+        os.utime(path, (1, 1))
+        self.assertEqual(current()["da"], "2026-01-03T12:15:27+00:00")
+        os.utime(path, (1000000, 1000000))
+        self.assertEqual(current()["da"], "2026-01-03T12:15:27+00:00")
+
     def test_register_never_exports_free_text(self):
         self.dispatch("HELD")
         self.dispatch()

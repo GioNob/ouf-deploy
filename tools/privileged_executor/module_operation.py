@@ -79,6 +79,7 @@ def verify_successor(profile, rt, root, plan, run, phase, receipt, reviewed):
     else:
         need(plan["migrationMode"] == "none" and not history.exists(root / "stage.json"),
              "MIGRATION_REVIEW_UNPROVEN")
+    expected.update(operation.event_fields(receipt))
     need(receipt == expected and receipt["readyHttp"] in profile["readiness"]["acceptStatus"],
          "MODULE_RECEIPT_DRIFT")
 
@@ -87,7 +88,7 @@ def verify_install(profile, rt, root, plan, run, receipt):
     from module_release import install_operation as install
     doc = rt.inspect(profile["container"])
     cid = receipt["cid"]
-    need(set(receipt) == {"operation", "status", "cid", "imageId", "frameSha256", "planSha256", "readyHttp"}
+    need(set(receipt) - operation.event_fields(receipt).keys() == {"operation", "status", "cid", "imageId", "frameSha256", "planSha256", "readyHttp"}
          and doc["Id"] == cid and doc["State"]["Running"] and doc["Image"] == receipt["imageId"]
          and install.snapshot(doc) == receipt["frameSha256"]
          and receipt["readyHttp"] in profile["readiness"]["acceptStatus"], "INSTALL_POINTER_DRIFT")
@@ -118,6 +119,7 @@ def verify_rollback(profile, rt, root, plan, result):
     if return_operation.is_batch_return(profile):
         expected.update(predecessorImageId=plan["oldImage"], targetSchemaSha256=plan["targetSchemaSha256"],
                         batchAdmissionsClosed=True, batchQueueDrained=True, batchWriterFenced=True)
+    expected.update(operation.event_fields(result))
     need(result == expected and status in profile["readiness"]["acceptStatus"]
          and doc["Id"] == plan["oldCid"] and doc["State"]["Running"] and doc["Image"] == plan["oldImage"],
          "MODULE_RETURN_DRIFT")

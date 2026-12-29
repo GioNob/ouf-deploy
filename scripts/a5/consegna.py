@@ -17,9 +17,9 @@ if __name__ == "__main__":
 
 from scripts.a5 import machine as m, services, tls_pubblico as tls
 from scripts.a5.machine import require, Stop
-from tools.module_release import contract
+from tools.module_release import contract, pg_capacity
 from tools.privileged_executor.gateway_policy import valid_profile
-from tools.site_profile import access, authorization, d213, first_site, ontopia, recovery, runner
+from tools.site_profile import access, authorization, d213, first_features, first_site, ontopia, recovery, runner
 
 LOCK = REPO/"tests/integration/prova-generale.json"
 RAW = "raccolta.json"
@@ -41,10 +41,15 @@ README = """# Prima installazione A5 senza R3
 Usare Debian 13 amd64 dedicata con Python 3.13, systemd, ip, nome completo,
 indirizzo e orologio sincronizzato. La transazione locale verifica anche la
 versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
-come riferimento per la risoluzione locale. Predisporre DNS e
+come riferimento locale. Il DNS della rete deve risolvere macchina, API e IAM.
+Il comando **python3 scripts/a5/consegna.py funzioni** elenca le decisioni.
+In parametri.json postgres accetta memoryMiB, sharedBuffersMiB e maxConnections.
+Il sito nel pacchetto contiene i minimi per la verifica offline. La destinazione
+calcola il piano effettivo prima di preparare la macchina. Predisporre DNS e
 fiducia TLS dei client. Trasferire la cartella intera in un percorso privato root.
 Verificare l'impronta di SHA256SUMS con quella ricevuta dal custode separatamente.
-Dalla cartella eseguire come root **sh installa.sh**. Conservare cartella e giornali.
+Dalla cartella eseguire come root **sh installa.sh --piano-postgres** per
+vedere le risorse e i valori senza installare. Per installare, **sh installa.sh**. Conservare cartella e giornali.
 75 indica attesa. Dopo la decisione o il ripristino ripetere lo stesso comando.
 2 richiede una correzione. Non ripetere manualmente machine.py dopo i servizi.
 
@@ -65,7 +70,7 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 
 def model():
-    return read(HERE/"laboratorio.json")
+    return dict(read(HERE/"laboratorio.json"), postgres={})
 
 
 def parameters(path):
@@ -73,7 +78,7 @@ def parameters(path):
     require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
     defaults = model()
     if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() | {"tls"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+        require(supplied.keys() | {"tls", "postgres"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
     if isinstance(supplied.get("tls"), dict):
         supplied["tls"] = tls.MODEL | supplied["tls"]
     if isinstance(supplied["zone"], str):
@@ -115,6 +120,10 @@ def validate(p):
     csv_config.retention(p)
     access.native_registry(p["nativeMode"], p["nativeSources"])
     tls.options(p)
+    try:
+        pg_capacity.preview(p.get("postgres", {}))
+    except ValueError as exc:
+        raise Stop(str(exc)) from None
     if p["runner"]:
         require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
                 "parametri.json — sostituire gli ID di esempio per il runner GitHub")
@@ -263,7 +272,7 @@ def render(p, folder, data):
              networks={net:p["subnet"], aux:p["etcdSubnet"], gen+"-s3":p["storageSubnet"]},
              **{k:data[k] for k in ("packages","docker","containerd","python")})
     m.validate(c)
-    cfg = dict(control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"],
+    cfg = dict(offlineDelivery=True, control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"],
                subnet=p["subnet"], storageSubnet=p["storageSubnet"], weed=data["images"]["weed"],
                recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
@@ -381,6 +390,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("modello")
+    commands.add_parser("funzioni")
     for action in ("raccogli","componi","controlla"):
         sub = commands.add_parser(action)
         if action != "controlla":
@@ -388,9 +398,11 @@ def main(argv=None):
         sub.add_argument("cartella",type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.action == "modello":
+        if args.action == "funzioni":
+            print(*first_features.lines(), sep="\n")
+        elif args.action == "modello":
             defaults = model()
-            print(encode({k:defaults[k] for k in (*SITE, "tls")}).decode(), end="")
+            print(encode({k:defaults[k] for k in (*SITE, "tls", "postgres")}).decode(), end="")
         elif args.action == "raccogli":
             from scripts.a5.raccolta import gather
             p = parameters(args.parametri)

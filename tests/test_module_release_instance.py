@@ -82,6 +82,52 @@ class Instance(unittest.TestCase):
         self.assertEqual(result["plan"]["image"], self.rt.image)
         return result["planSha256"]
 
+    def a5(self):
+        names = ("onboarding", "udp", "ingestion", "semantic", "mcp", "iam")
+        self.p.update(sourceCid=None, initialImage=self.rt.image, maxConnections=88,
+                      databaseRoles={k: ["db_"+k, "role_"+k] for k in names},
+                      evidenceRoles=dict(udp="evidence_udp", ingestion="evidence_ingestion"))
+
+    def test_a5_connection_budget(self):
+        self.a5()
+        self.p["maxConnections"] = 79
+        self.assertEqual(instance.plan(self.p, self.rt)["reason"], "POSTGRES_CONNECTION_BUDGET")
+        self.assertFalse(self.rt.events)
+
+    def test_a5_settings_and_no_restart(self):
+        self.a5()
+        stamp = self.plan()
+        with patch.object(instance, "verify_settings") as verify:
+            result = instance.apply(self.p, stamp, self.rt)
+            self.assertEqual(result["status"], "READY", result)
+            self.assertIn("max_wal_size=1024MB", result["settings"])
+            self.assertEqual(instance.apply(self.p, stamp, self.rt), result)
+            self.assertEqual(self.rt.events.count("start"), 1)
+            self.assertEqual(verify.call_count, 2)
+
+    def test_a5_paused_is_never_parked(self):
+        self.a5()
+        stamp = self.plan()
+        with patch.object(instance, "verify_settings", side_effect=Held("POSTGRES_SETTINGS_DRIFT")):
+            instance.apply(self.p, stamp, self.rt)
+        self.rt.doc["State"].update(Status="paused", Paused=True)
+        self.rt.stop = lambda cid: self.fail("stopped paused instance")
+        self.assertEqual(instance.abandon(self.p, stamp, self.rt)["reason"], "POSTGRES_PAUSED")
+        self.assertFalse((Path(self.p["journal"])/("instance-"+stamp)/"abandon-intent.json").exists())
+
+    def test_a5_drift_returns_to_empty(self):
+        self.a5()
+        stamp = self.plan()
+        with patch.object(instance, "verify_settings", side_effect=Held("POSTGRES_SETTINGS_DRIFT")):
+            self.assertEqual(instance.apply(self.p, stamp, self.rt)["reason"], "POSTGRES_SETTINGS_DRIFT")
+        self.assertFalse((Path(self.p["journal"])/("instance-"+stamp)/"receipt.json").exists())
+        self.rt.stop = lambda cid: self.rt.doc["State"].update(Status="exited", Running=False, Pid=0)
+        self.rt.disconnect = lambda *a: self.rt.doc["NetworkSettings"]["Networks"].clear()
+        self.rt.rename = lambda cid, name: self.rt.doc.update(Name="/" + name)
+        self.assertEqual(instance.abandon(self.p, stamp, self.rt)["status"], "ABANDONED")
+        self.assertIsNotNone(self.rt.volume)
+        self.assertFalse(self.rt.doc["NetworkSettings"]["Networks"])
+
     def test_no_origin(self):
         self.p.update(sourceCid=None, initialImage=self.rt.image)
         stamp = self.plan()

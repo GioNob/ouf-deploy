@@ -1,0 +1,111 @@
+"""Decisioni della prima installazione A5. L'abilitazione non pubblica dati."""
+import re
+
+from tools.row_model_profiles import require
+
+# Stato, decisione e motivo. Ogni gruppo ha la stessa decisione per tutte le voci.
+FEATURES = {
+    "openData": (True, "A5", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
+                 "semantic udp gateway mcp onboarding"),
+    "references": (False, "D-227", "Riferimenti fra elenchi rinviati al binario 2.",
+                   "ouf.udp.references.enabled"),
+    "csvVersion": (False, "A5", "La prima acquisizione non sostituisce un CSV pubblicato.",
+                   "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "
+                   "ingestion.mapping-bundle.csv-version-enabled"),
+    "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
+                 "authorization.row-control.periodic-enabled onboarding.row-control.periodic-enabled "
+                 "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
+    "external": (False, "D-233", "Il catalogo proviene dal mirror locale.", "schema_gov R3"),
+    "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
+    "analysis": (True, "A5", "Analisi per lotto e collegamenti interni al CSV.",
+                 "FILE_UNIT_BATCH ROW_MODEL ROW_MODEL_V2 CSV_LOCAL_KEY CSV_MISSING_TERMS CSV_LOCAL_LINKS CSV_ROW_NUMBER"),
+    "mcp": (True, "A5", "Vocabolari, significati e prove di lettura per la revisione.",
+            "CODELIST_V1 CODELIST_V2 CODELIST_V3 CODELIST_DOUBTS COLUMN_MEANING CSV_MEANING_REVIEW "
+            "CSV_READER_PROOFS_V1 CSV_READER_PROOFS_V2 CSV_READER_PROOFS_V3"),
+    "csv": (True, "A5", "Caricamento da selettore, controllo e visibilità dei lotti.",
+            "authorization.ths.enabled authorization.analysis-mandate.enabled onboarding.row-control.enabled "
+            "onboarding.row-model.enabled onboarding.row-model.v2-enabled onboarding.row-model.csv-column-access-v1 "
+            "onboarding.row-model.csv-local-key-enabled onboarding.row-model.csv-row-number-enabled "
+            "onboarding.row-model.csv-lot-bulk-enabled onboarding.row-model.csv-reader-proofs-v1 "
+            "onboarding.row-model.visibility-enabled onboarding.row-model.links-choice "
+            "onboarding.csv-meaning-review-enabled onboarding.published-data.enabled"),
+    "ingest": (True, "A5", "Eseguire e controllare sia i lotti ordinari sia i massivi.",
+               "ingestion.activation.enabled ingestion.execution.enabled ingestion.lot-bulk.enabled "
+               "ingestion.gateway-read.enabled ingestion.mapping-bundle.enabled ingestion.mapping-bundle.controls-enabled "
+               "ingestion.mapping-bundle.csv-local-key-enabled ingestion.mapping-bundle.links-choice summary.enabled"),
+    "udp": (True, "A5", "Materializzare, collegare e recuperare le righe nel grafo.",
+            "udp.lake.required udp.lake.s3.path-style udp.execution.enabled udp.visibility.enabled "
+            "udp.deferred-visibility.enabled udp.deferred-visibility.csv-local-key-enabled udp.links-choice "
+            "udp.lot-bulk.enabled udp.published-data.enabled udp.materialization-recovery.enabled "
+            "udp.csv-row-number.enabled"),
+    "semantic": (True, "A5", "Proposte e verifica sul catalogo locale.",
+                 "row-model v2 remote live-catalog families column-meaning review-batch ontopia-publication"),
+    "picker": (True, "A5", "Caricamento gestito dal selettore.", "MCP_MANAGED_UPLOAD_ENABLED=picker"),
+    "certificates": (False, "A5", "Impostazioni utente dei certificati assenti dal profilo iniziale.",
+                     "certificateSettings"),
+    "readers": (True, "A5", "Verifica dell'acquisizione senza scritture.", "Ingestion UDP"),
+    "vocabularies": (True, "A5", "Prima acquisizione, verifica e recupero dei vocabolari.",
+                     "onboarding.row-model.codelist-v1-enabled onboarding.row-model.codelist-v2-enabled "
+                     "onboarding.row-model.codelist-v3-enabled onboarding.codelist-doubts.enabled "
+                     "udp.codelist-v1-enabled udp.codelist-v2-enabled udp.codelist-v3-enabled "
+                     "udp.codelist-recovery-enabled udp.codelist-doubts.enabled "
+                     "ingestion.codelist-v1-enabled ingestion.codelist-v2-enabled ingestion.codelist-v3-enabled "
+                     "ingestion.codelist-semantic-enabled ingestion.codelist-first-lot-enabled "
+                     "ingestion.codelist-recovery-enabled"),
+    "territory": (True, "A5", "Identificatori e metadati degli open data.", "stableRowIds includeTerritorial"),
+    "publication": (False, "HUMAN", "Un servizio pronto non autorizza la pubblicazione.", "pubblicazione-automatica"),
+    "reprocessing": (False, "A5", "Serve un permesso separato, assente nel pacchetto.", "MCP"),
+    "run": (False, "A5", "Avvio autonomo non previsto nel profilo iniziale.", "OUF_ANALYSIS_RUN_ENABLED"),
+}
+
+
+def lines():
+    for group, (state, decision, reason, members) in FEATURES.items():
+        status = "ON" if state else "OFF"
+        yield f"{status:3} {group} [{decision}] {members} — {reason}"
+
+
+def enabled(name):
+    return FEATURES[name][0]
+
+
+def switches(name):
+    state, _, _, members = FEATURES[name]
+    return dict.fromkeys(members.split(), state)
+
+
+def open_data(template):
+    values = switches("openData")
+    require(template.keys() == values.keys(), "Interruttore open data senza decisione")
+    return values
+
+
+def csv_decisions():
+    values = {}
+    for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies"):
+        for name, state in switches(group).items():
+            require("ouf."+name not in values, "Decisione CSV duplicata")
+            values["ouf."+name] = state
+    values.update(switches("references"))
+    values["ouf.udp.open-data.catalog-territorial"] = enabled("territory")
+    for role in ("udp", "onboarding"):
+        values["ouf."+role+".open-data.enabled"] = switches("openData")[role]
+    return values
+
+
+def check_reference_condition(annotations):
+    key, = switches("references")
+    spring = "Lorg/springframework/boot/autoconfigure/condition/ConditionalOn"
+    expression = annotations.get(spring+"Expression;", {}).get("value", "")
+    prop = annotations.get(spring+"Property;", {})
+    prefix = prop.get("prefix", "").rstrip(".")
+    names = {prefix+"."+name if prefix else name for name in prop.get("name", prop.get("value", []))}
+    # Only a positive conjunct gates the feed. A negation or an OR would
+    # permit it to run even when the property has been explicitly disabled.
+    conjuncts = re.split(r"\s*(?:&&|\band\b)\s*", expression.strip(), flags=re.I)
+    positive = r"\$\{([a-z0-9.-]+)(?::true|:false)?\}"
+    tests = [re.fullmatch(positive, term) for term in conjuncts]
+    matches = all(tests) and key in {test[1] for test in tests}
+    require(not enabled("references") and
+            (matches or key in names and prop.get("havingValue", "true") == "true"),
+            "Distinta UDP: verificare la condizione LotReferenceFeed e "+key)

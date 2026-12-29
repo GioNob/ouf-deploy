@@ -7,6 +7,7 @@ import subprocess
 
 from scripts.a5.machine import require, seed
 from tools.module_release import contract, instance
+from tools.module_release.pg_capacity import CONNECTIONS
 from tools.site_profile import d213, evidence, foundation
 
 
@@ -47,7 +48,7 @@ def predicate(batch, module):
     return f"""EXISTS (SELECT FROM pg_roles u WHERE u.rolname='{user}'
  AND shobj_description(u.oid,'pg_authid')='{marker}' AND u.rolcanlogin AND NOT u.rolsuper
  AND NOT u.rolcreaterole AND NOT u.rolcreatedb AND NOT u.rolinherit AND NOT u.rolreplication
- AND NOT u.rolbypassrls AND u.rolconfig @> ARRAY['default_transaction_read_only=on']
+ AND u.rolconnlimit={CONNECTIONS[user]} AND NOT u.rolbypassrls AND u.rolconfig @> ARRAY['default_transaction_read_only=on']
  AND NOT EXISTS (SELECT FROM pg_auth_members WHERE u.oid IN (member,roleid))
  AND has_database_privilege(u.oid,current_database(),'CONNECT')
  AND NOT has_database_privilege(u.oid,current_database(),'CREATE,TEMP')
@@ -76,7 +77,7 @@ SELECT 1 / count(*) AS bound FROM pg_database WHERE datname=current_database() A
  AND shobj_description(datdba,'pg_authid')='module-bootstrap/{rec["planSha256"]}' \gset
 SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}') AS fresh \gset
 \if :fresh
-CREATE ROLE {user} NOLOGIN NOINHERIT;
+CREATE ROLE {user} NOLOGIN NOINHERIT CONNECTION LIMIT {CONNECTIONS[user]};
 COMMENT ON ROLE {user} IS '{marker}';
 ALTER ROLE {user} SET default_transaction_read_only=on;
 ALTER ROLE {user} LOGIN PASSWORD '{password}';
