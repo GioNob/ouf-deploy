@@ -131,6 +131,22 @@ def verify_signature(binding, receipt, returning, context):
     context[field] = "verified"
 
 
+def recorded_plan(directory, module):
+    """The plan, or what an early receipt proves on its own.
+
+    The first releases without a migration left no plan.json. Their terminal receipt still
+    names both generations: enough for an edge of the past, never for the served release.
+    """
+    source = directory.name
+    if (directory / "plan.json").is_file():
+        return read(directory / "plan.json")
+    receipt = read(directory / "receipt.json") if (directory / "receipt.json").is_file() else {}
+    if (receipt.get("status") not in ("READY", "HELD") or receipt.get("operation") != "module-release"
+            or receipt.get("planSha256") != source or not HEX.fullmatch(str(receipt.get("predecessorCid")))):
+        raise OpenTransaction("unpublished-plan", source)
+    return dict(module=module, operation="module-release", oldCid=receipt["predecessorCid"], edgeOnly=True)
+
+
 def journal_entries(journal, module):
     transactions = {}
     pending = []
@@ -140,9 +156,7 @@ def journal_entries(journal, module):
         source = directory.name
         if not HEX.fullmatch(source):
             continue
-        if not (directory / "plan.json").is_file():
-            raise OpenTransaction("unpublished-plan", source)
-        plan = read(directory / "plan.json")
+        plan = recorded_plan(directory, module)
         if plan["module"] != module:
             continue
         returning = os.path.lexists(directory / "return-intent.json")
@@ -162,13 +176,14 @@ def journal_entries(journal, module):
             returned.add(source)
         else:
             forward[source] = result
-        require(digest(plan) == source and plan["operation"] == "module-release" and HEX.fullmatch(plan["oldCid"]),
+        require(("edgeOnly" in plan or digest(plan) == source)
+                and plan["operation"] == "module-release" and HEX.fullmatch(plan["oldCid"]),
                 "MODULE_RECEIPT_DRIFT")
         transactions[source] = plan, terminal
     return transactions, forward, returned, pending
 
 
-def dispatches(state, module, transactions, forward, returned, head):
+def dispatches(state, module, transactions, forward, returned):
     # authorize() records approvals before the executor dispatches a phase.
     # An approval alone has no effect. Reviews and results bind actual dispatches.
     pending = []
@@ -176,7 +191,6 @@ def dispatches(state, module, transactions, forward, returned, head):
     returns = set()
     primary_runs = {}
     partial_apply = {}
-    publishers = {}
     for run in state.iterdir():
         if not RUN.fullmatch(run.name):
             continue
@@ -211,11 +225,6 @@ def dispatches(state, module, transactions, forward, returned, head):
                 source = proposal["plan"].get("sourcePlan", source)
                 if not (run / "apply.result").is_file():
                     partial_apply[source] = run.name
-                if source in forward and source != head:
-                    for final in ("apply", "migrate"):
-                        result = run / (final + ".result")
-                        if result.is_file() and read(result) == forward[source]:
-                            publishers[source] = dict(run=run.name, phase=final, planSha256=source)
             if source not in transactions:
                 if phase == "apply" and "sourcePlan" not in proposal["plan"]:
                     pending.append((proposal["plan"]["oldCid"], OpenTransaction("apply.review", run=run.name)))
@@ -237,20 +246,26 @@ def dispatches(state, module, transactions, forward, returned, head):
         if source in transactions and len(primary_runs.get(source, ())) != 1:
             base = forward[source]["successorCid"] if source in forward else transactions[source][0]["oldCid"]
             pending.append((base, OpenTransaction("apply.review", run=run)))
-    return represented, returns, publishers, pending
+    return represented, returns, pending
 
 
-def ready_ancestors(state, module, transactions, forward, returned, publishers, tip):
-    """Only proven forward edges can supersede an earlier attempt."""
+def ready_ancestors(state, module, transactions, forward, returned, tip):
+    """Prove the served release in full, then walk back over the receipts it rests on.
+
+    A past release closed itself with its receipt. Its other documents changed shape over
+    time and decide nothing about the present, so an edge asks only for that receipt.
+    """
     head = tip["planSha256"] if tip is not None else None
     active = None
     ancestors = set()
+    past = set()
     if tip is not None:
         if head not in forward and head not in returned:
             if head in transactions:
                 raise OpenTransaction(transactions[head][1].name, head)
             raise Held("MODULE_RELEASE_HEAD_DRIFT")
         plan, terminal = transactions[head]
+        require("edgeOnly" not in plan, "MODULE_RELEASE_HISTORY_UNPROVEN")
         ready = read(terminal.parent / "receipt.json")
         ready_head(state, module, head, plan, ready, tip=tip)
         active = plan["oldCid"] if head in returned else ready["successorCid"]
@@ -266,8 +281,11 @@ def ready_ancestors(state, module, transactions, forward, returned, publishers, 
             source = by_successor.pop(cursor)
             previous = transactions[source][0]
             if source != head:
-                require(source in publishers, "MODULE_RELEASE_HISTORY_UNPROVEN")
-                ready_head(state, module, source, previous, forward[source], tip=publishers[source])
+                receipt = forward[source]
+                require(receipt["planSha256"] == source and receipt["readiness"] == "UP"
+                        and receipt["predecessorCid"] == previous["oldCid"]
+                        and HEX.fullmatch(receipt["successorCid"]), "MODULE_RELEASE_HISTORY_UNPROVEN")
+                past.add(source)
             cursor = previous["oldCid"]
             require(cursor != active and cursor not in ancestors, "MODULE_RELEASE_HISTORY_UNPROVEN")
             ancestors.add(cursor)
@@ -275,7 +293,7 @@ def ready_ancestors(state, module, transactions, forward, returned, publishers, 
             raise OpenTransaction("ready-pointer", next(iter(by_successor.values())))
     elif forward:
         raise OpenTransaction("ready-pointer", next(iter(forward)))
-    return active, ancestors
+    return active, ancestors, past
 
 
 def module_history(state, journal, module, *, allow_empty=False, cid=None, context=None):
@@ -301,14 +319,14 @@ def module_history(state, journal, module, *, allow_empty=False, cid=None, conte
             context.update(planSha256=head)
 
     transactions, forward, returned, pending = journal_entries(journal, module)
-    represented, returns, publishers, incomplete = dispatches(state, module, transactions, forward, returned, head)
-    active, ancestors = ready_ancestors(state, module, transactions, forward, returned, publishers, tip)
+    represented, returns, incomplete = dispatches(state, module, transactions, forward, returned)
+    active, ancestors, past = ready_ancestors(state, module, transactions, forward, returned, tip)
     for base, error in pending + incomplete:
         if base not in ancestors:
             raise error
     if allow_empty and not transactions and tip is None:
         return None
-    require(represented == transactions.keys() and represented, "MODULE_RELEASE_HISTORY_UNPROVEN")
+    require(represented and transactions.keys() <= represented | past, "MODULE_RELEASE_HISTORY_UNPROVEN")
     require(returns == returned, "MODULE_RETURN_DRIFT")
 
     # A completed return of an interrupted apply may have no forward receipt.
