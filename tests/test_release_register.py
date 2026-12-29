@@ -314,3 +314,25 @@ class Decisions(unittest.TestCase):
         for key in ("approvals", "plan"):
             fixture.save(run / key, identity.read(original / key))
         self.assertTrue(self.classify().problems)
+
+    def test_approval_without_lock_or_plan_directory_had_no_effect(self):
+        self.dispatch()
+        self.serve()
+        before = self.classify()
+        run, plan = self.state / "18", dict(self.classify().plans[self.pointer_plan()], extra="new")
+        run.mkdir()
+        source = identity.digest(plan)
+        request = dict(identity.read(self.state / "499/apply.review")["request"], run="18", digest=source)
+        fixture.save(run / "plan", dict(status="PLANNED", planSha256=source, plan=plan))
+        fixture.save(run / "apply.review", dict(request=request, review="b"*64))
+        after = self.classify()
+        self.assertFalse(after.problems)
+        self.assertEqual((after.clean_runs["18"], after.active), ("INTERRUPTED_BEFORE_EFFECT", before.active))
+        # Anything recorded past that point needs its journal.
+        for name in ("apply.result", "apply.retry", "migrate.review"):
+            with self.subTest(name):
+                fixture.save(run / name, dict(status="RETRY", planSha256=source))
+                self.assertTrue(self.classify().problems)
+                (run / name).unlink()
+        (self.root / self.module / source).mkdir()
+        self.assertTrue(self.classify().problems)

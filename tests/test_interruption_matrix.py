@@ -698,7 +698,7 @@ def wait_scenario(trace):
     with fixture(Review) as f, patch.object(install_operation, "engine"), patch.object(
             install_operation, "plan", return_value=dict(status="RETRY", reason="DATABASE_CONNECTION_UNAVAILABLE")):
         req = f.install_request()
-        f.cfg["modules"]["mcp"].update(module="mcp", generation={}, readiness=dict(
+        f.cfg["modules"]["mcp"].update(module="mcp", journal=str(f.state), generation={}, readiness=dict(
             functionsPath=None, path="/health/ready", acceptStatus=[204]))
         review = f.install_call(req)
         def run():

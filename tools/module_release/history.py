@@ -489,6 +489,13 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
                         and source in h.plans and result.get("reason") in
                         ("PLAN_CHANGED", "MIGRATION_ROLLBACK_BLOCKED", "SERVICE_EXISTS", "ARTIFACT_CHANGED")):
                     h.states[source] = CLEAN
+                elif not result and not exists(journal / source) and not any(
+                        exists(run / (phase + suffix)) for phase in ("apply", "migrate", "rollback")
+                        for suffix in (".result", ".retry", ".held")) and not any(
+                        exists(run / (phase + ".review")) for phase in ("migrate", "rollback")):
+                    # Lock and plan directory precede every effect, and the directory is never
+                    # removed. Both absent: the process died between approval and first effect.
+                    h.clean_runs[run.name] = "INTERRUPTED_BEFORE_EFFECT"
                 else:
                     h.block("apply.review", source, run.name)
             elif len(runs) > 1 and not exists(run / "apply.result") and not any(
