@@ -84,7 +84,11 @@ def view(table, config):
 ADAPTERS = {"internal": Internal, "storage": Delegate, "r3": Delegate}
 
 
-def cycle(table, directory, request=None, returning=False, now=None, initial=False):
+def cycle(table, directory, request=None, returning=False, now=None, initial=False,
+          *, internal=None, monitor=None, defer_probes=False):
+    # Optional inventories can own their issuer and observations without
+    # registering global adapters or introducing dependencies on the main site.
+    internal = internal or ADAPTERS["internal"]
     renew_ca = request == "storage-ca"
     request = {"storage-ca": "storage", "r3-southbound": "r3-provider"}.get(request, request)
     now = time.time() if now is None else now
@@ -162,7 +166,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         if request and active and returning:
             if row["adapter"] != "internal" or state.get("resume", state["phase"]) not in (LIVE, ISSUED, RETURN):
                 raise ValueError("Ritorno non disponibile in questa fase")
-            if not Internal(directory, role, row, inv, state).valid_old():
+            if not internal(directory, role, row, inv, state).valid_old():
                 raise ValueError("Predecessore scaduto")
             state["phase"] = RETURN
         if not active:
@@ -171,7 +175,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             if returning:
                 if row["adapter"] != "internal" or state.get("result") != "RINNOVATO":
                     raise ValueError("Nessun predecessore disponibile")
-                if not Internal(directory, role, row, inv, state).valid_old():
+                if not internal(directory, role, row, inv, state).valid_old():
                     raise ValueError("Predecessore scaduto")
                 state["phase"] = RETURN
             else:
@@ -212,10 +216,13 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             continue
         dirty = True
         checkpoint()
-        adapter = ADAPTERS[row["adapter"]]
-        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"], publish_only=initial)
+        adapter = internal if row["adapter"] == "internal" else ADAPTERS[row["adapter"]]
+        transition(state, adapter(directory, role, row, inv, state), checkpoint, now, cfg["retryMinutes"],
+                   publish_only=initial or defer_probes)
         if initial and state["phase"] == LIVE:
             return 75
+        if defer_probes and state["phase"] == LIVE:
+            continue
         if state["phase"] == WAIT:
             outcomes[role] = WAIT
         else:
@@ -241,7 +248,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
             profile["phases"][member] = items[group]["phase"]
     if source:
         profile["settings"] = status
-    result = expiry.monitor(profile, directory, outcomes)
+    result = (monitor or expiry.monitor)(profile, directory, outcomes)
     return 75 if result or pending or (request and items[request].get("due")) else 0
 
 
