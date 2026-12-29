@@ -64,7 +64,9 @@ def advance(host, batch, flow):
         try:
             execute(host, cfg, batch, flow, A2/"state")
         except mandate.Held as exc:
-            raise m.Stop("A2 locale — controllare il giornale "+str(A2/"state")+" ("+str(exc)+")") from None
+            context = getattr(exc, "public_context", None)  # Already free of values.
+            raise m.Stop("A2 locale — controllare il giornale "+str(A2/"state")+" ("+str(exc)+")"+
+                         (". Contesto: "+context if context else "")) from None
 
 
 def execute(host, cfg, batch, flow, state):
