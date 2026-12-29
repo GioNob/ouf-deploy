@@ -104,7 +104,7 @@ class Host:
                 p.kill()
                 p.wait()
                 raise
-            require(p.returncode == 0, "DOCKER_READ_FAILED")
+            require(p.returncode == 0, f"DOCKER_READ_FAILED {args[0]} {p.returncode}")
             return raw.decode("utf-8")
 
     def ids(self, *args):

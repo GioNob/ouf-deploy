@@ -115,7 +115,7 @@ def export_iam(host, binding):
                     "--tmpfs", IAM_PATH + ":rw,mode=1777", "--tmpfs", "/tmp:rw,mode=1777",
                     "--entrypoint", "/bin/sh", binding["image"], "-ec",
                     'mkdir /opt/keycloak/data/h2; cp /source/*.mv.db /opt/keycloak/data/h2/; '
-                    '/opt/keycloak/bin/kc.sh export --file /tmp/realm.json --users realm_file >&2; '
+                    '/opt/keycloak/bin/kc.sh export --file /tmp/realm.json --users same_file >&2; '
                     'cat /tmp/realm.json')
     require(digest_file(db) == binding["sha256"], "IAM_DATA_CHANGED")
     rows = live.load(raw)
