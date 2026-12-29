@@ -231,7 +231,7 @@ class Delivery(unittest.TestCase):
         from tools.cert_autorenew.table import generate
         from tools.platform_restart.profile import ORDER
         docs = kit.render(self.p, self.folder, self.data)
-        site = json.loads(docs["ingressi/sito.json"])
+        site = kit.first_site.issue(json.loads(docs["ingressi/sito.json"]), datetime.fromisoformat(self.data["created"]))
         site["files"]["ca.pem"] = "a"*64
         site["origin"]["networkId"] = "b"*64
         a = site["access"]
