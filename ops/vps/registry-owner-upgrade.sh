@@ -27,7 +27,8 @@ case "$mode" in
   *) echo 'uso: prepare | apply | preflight | issue | install' >&2; exit 2 ;;
 esac
 
-# Claude fills C and the input hashes after review and commit (D-001).
+# After review, replace only C with the full commit containing the pinned
+# sources below (D-001). Keep the zero guard until that commit exists.
 # Every input is pinned; gzip output depends on zlib, so the capsule bytes are not.
 C=0000000000000000000000000000000000000000
 B=512321c614a0988eab7de3b3448a6dfd46991e5759b7a6ebe5eb8142c944c933
@@ -61,7 +62,7 @@ get 5718cf12c08e263f792d2e8db4853f0f501d52afea881956c3fa547f16810187 "$O/guard.p
 get 18f8e1d279d56aeaa6c8dd3e617289133b078b6497d0e945838c8abe7035972e "$O/durable.py"
 get 7b14fdb76b834b800478e49c78b7925e879e37dceeb7ea5fbdb52556d7022990 "$O/adapter.py"
 get 9b4360b51aad4ad9518ca39985093862de97cfb211e1a43a4dcff73ecc0a02a1 "$O/service.py"
-get 2166e851f4256d1071a5387e993bda3d2733dbd1af3c434a6dcd065353a3ef28 "$O/installation.py"
+get 64bf63b4dd8891246528c889666b548cc77f2ebe6efd8525b73c85b576d6c6b0 "$O/installation.py"
 get c9d46a45ef653ccc753b3857eaea932eb96f3cec7ac1f09c02a115786d7a4e9e "$O/upgrade.py"
 get 99b0c647f7ca6182ce8287da095132c02084b8a527809d39a4a507a387377dc4 "$O/entry.py"
 

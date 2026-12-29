@@ -13,6 +13,17 @@ Lo stesso percorso sostituisce anche una v2 con una v2 più recente. Nel resto d
 
 `attempt` deve essere un numero non ancora usato sul sito (1–9), maggiore di tutti quelli usati. Altrimenti il preflight rifiuta, senza effetti, e indica il numero giusto: `UPGRADE_ATTEMPT_ALREADY_USED_PREPARE_ATTEMPT_<n>`.
 
+## Server attuale entro il 2 gennaio 2027, ore 17:16 CET
+
+Verificare quale produttore indica il fence globale. Se è ancora la **v1 senza data firmata**, completare per tempo sul server attuale il passaggio governato a v2 tramite `prepare` e `apply`. Entro le **17:16 CET** verificare l'esito `V2_ACTIVE_PUBLISHED`, il fence globale sulla v2 e la ricevuta v2 con `attestedAt` firmato. La sola preparazione, il rinnovo dei mandati o il ritorno automatico alla v1 lasciano aperto il problema.
+
+- Se la nuova installazione arriva prima, verificare l'effettivo passaggio al nuovo produttore con ricevuta datata e prima pubblicazione. Se la v1 è già fuori servizio e non serve più, evitare un secondo aggiornamento. La sola disponibilità del pacchetto non basta.
+- Se arriva dopo o la data è incerta, aggiornare la v1 sul server attuale senza attendere la nuova installazione. Una v2 già datata potrà essere aggiornata anche dopo la scadenza con mandati validi.
+
+Le 17:16 sono il termine operativo. Con i soli mandati originari il preflight richiede ancora 1.800 secondi e può riuscire al più tardi alle **17:16:57 CET**. Viene ripetuto a `issue`. Un rinnovo può coprire le nuove firme, ma la v1 resta vincolata alla chiave originaria.
+
+Alle **17:46:57 CET** (`1798908417`, 16:46:57 UTC) la verifica della ricevuta v1 fallisce anche con mandati rinnovati. Senza un istante firmato, `upgrade.predecessor` verifica l'attestatore all'ora corrente sulla policy originaria. Da quell'istante il passaggio diretto v1 → v2 è precluso. Anche il controllo del worker v1 (`semantic_registry_operational_owner/guard.py`, `metadata_guard`) fallisce alla verifica successiva e impedisce ulteriori rinnovi. Il token già pubblicato ha una propria scadenza. Se si rimane sulla v1 occorre una nuova installazione autorizzata o un recupero separato. Non retrodatare la ricevuta (D-031).
+
 ## Cosa sostituisce
 Sul VPS gira la v1 `ouf-registry-token-7cb59501000058b5dc5030ad.service` (configurazione `0b72275f…`), che rinnova la credenziale IAM del registry. Due fence le danno l'esclusiva:
 - il **fence v1** (`<v1>/fence/fence.json`, `active: true`);
@@ -32,7 +43,7 @@ La v1 tiene il **lock comune** dell'owner logico per tutta la vita del processo.
 ### Binding della v1 (prepare, e di nuovo a issue e install)
 Tutti questi elementi sono verificati per hash e devono essere identici in ogni fase. Qualsiasi deriva produce STOP prima di qualsiasi effetto.
 - configurazione v1 (`0b72275f…`), nella propria installation root;
-- ricevuta v1 completa, verificata con la semantica v1: finestra corrente dell'attestor, valida fino al 2027-01-02;
+- ricevuta completa, verificata all'ora corrente per la v1 senza data e alla data firmata per la v2;
 - unità che fissa quella configurazione;
 - fence v1 attivo;
 - fence globale uguale al valore v1;
@@ -91,8 +102,8 @@ Non c'è un comando di rollback: finché la v2 non ha pubblicato il ritorno è a
 Il rinnovo si ferma dallo stop della v1 fino alla prima pubblicazione della v2, cioè per la durata della transazione, o fino al ritorno della v1. Il token già pubblicato resta valido fino alla sua scadenza.
 
 ## Runbook `ops/vps/registry-owner-upgrade.sh`
-1. Scarica, a un commit fissato, il builder v2, il cui hash è fissato. Scarica anche la release di dipendenza, che il builder verifica per hash, e gli 11 sorgenti.
-2. Costruisce la capsula in modo deterministico e la accetta solo se il suo sha256 è `K`.
+1. Dopo la revisione, sostituire i 40 zeri di `C` nello script con lo SHA Git completo del commit definitivo dei sorgenti. Finché restano gli zeri, lo script si arresta prima del download.
+2. Lo script verifica le impronte del builder, della dipendenza e dei 12 sorgenti (11 moduli v2 e il registro dei mandati), poi costruisce la capsula. Rigenerare e qualificare capsula e manifesto in CI prima dell'uso.
 3. Esegue l'azione richiesta.
 
 Gli argomenti vengono ripuliti dai CR e validati prima di qualsiasi effetto.
@@ -105,7 +116,7 @@ bash registry-owner-upgrade.sh apply <review> <sha>
 `apply` esegue preflight, issue e install di seguito, senza domande: la finestra firmata dura 900 secondi. Se il preflight rifiuta, il tentativo non è consumato.
 
 ## Scadenza delle chiavi di firma
-Issue e install leggono la finestra delle chiavi nella policy di fiducia originale, non nel registro dei mandati. Dopo la sua scadenza nessuna nuova installazione è possibile; il servizio già installato continua, perché la sua ricevuta vale se la chiave era valida ad `attestedAt`.
+Le identità restano quelle della policy originaria. Le nuove firme usano le finestre effettive del registro dei mandati. Il registro deve esistere. Se è vuoto vale la generazione zero. Per la prima installazione servono tutti i 900 secondi della finestra prima di consumare il tentativo. Per l'aggiornamento il preflight richiede 1.800 secondi. Una ricevuta v2 valida alla data firmata resta verificabile dopo la scadenza, salvo revoca o perdita di integrità del registro.
 
 ## Test
 `test_native_upgrade.py` usa un'installazione v1 sintetica ma reale (firme Ed25519, guard v1 e v2, ledger e fence reali) e simula solo `systemctl`. Copre:

@@ -591,6 +591,8 @@ def issue_installation(review, review_path):
         'authorityHash':hashlib.sha256(raw).hexdigest(),'decision':DECISION,'state':'ACTIVE',
         'issuedAt':now,'expiresAt':now+900}
     root=Path(review_path).parent
+    # Check before consuming the claim. Only the private review directory exists yet.
+    InstallationAuthenticator(review['verification'],root,review['verification']['openssl']).check_window(now,now+900)
     # Stable across code/review directory changes; issuance cannot be reset by
     # regenerating a proposal. The install claim is separate and also stable.
     parent=Path(review['configuration']['destinations']['installationRoot']).parent
