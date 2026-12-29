@@ -1,0 +1,43 @@
+{
+  "roles": [
+    ["postgres", "postgres", 5432],
+    ["etcd", "tcp", 2379],
+    ["minio", "tcp", 9000],
+    ["seaweedfs(?:-stage)?", "tcp", 9002],
+    ["keycloak", "http", 8080, "/realms/master/.well-known/openid-configuration"],
+    ["apisix", "tcp", 9080],
+    ["caddy", "tcp", 443],
+    ["(?:udp|ingestion)-evidence-read", "tcp", 8080],
+    ["gateway-operational-owner", "tcp", 8081],
+    ["onboarding", "java", 8080, "/actuator/health/readiness"],
+    ["udp", "java", 8080, "/actuator/health/readiness"],
+    ["ingestion", "java", 8080, "/actuator/health/readiness"],
+    ["semantic(?:-cutover-[a-zA-Z0-9_.-]+)?", "java", 8080, "/actuator/health/readiness"],
+    ["mcp", "mcp", 8080, "/health/ready"],
+    ["chatbot", "tcp", 8080]
+  ],
+  "dependencies": {
+    "keycloak": ["postgres"],
+    "(?:udp|ingestion)-evidence-read": ["postgres", "keycloak", "caddy"],
+    "gateway-operational-owner": ["keycloak", "caddy"],
+    "apisix": ["etcd"],
+    "onboarding": ["postgres", "keycloak", "caddy"],
+    "udp": ["postgres", "keycloak", "caddy"],
+    "ingestion": ["postgres", "keycloak", "caddy"],
+    "semantic(?:-cutover-[a-zA-Z0-9_.-]+)?": ["postgres"],
+    "mcp": ["postgres"]
+  },
+  "prefix": "(?:[a-zA-Z0-9_]+-)?",
+  "stopSeconds": 180,
+  "runSeconds": 240,
+  "readySeconds": 240,
+  "r3": {
+    "head": 46,
+    "install": "/etc/ouf/deploy-snapshots/semantic-provider-r3-install-v1",
+    "wrapper": "/usr/local/sbin/ouf-semantic-admitted-v2",
+    "pointer": "/etc/ouf/coordinated-boot-installation.json",
+    "volatile-rootfs-result": "/var/lib/ouf-storage-migration/semantic-provider-b1-rootfs-20261116-mountpoint-0711/result.json",
+    "volatile-rootfs-result-sha256": "49a82a05f7f935e63b76cfacdda742f928c112a1de2a61353436ef1cdac3f2b8",
+    "volatile-source": "/etc/ouf/deploy-snapshots/semantic-provider-v2-offline-rootfs-s3BU0nDX/source"
+  }
+}

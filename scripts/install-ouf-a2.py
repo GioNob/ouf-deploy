@@ -39,7 +39,7 @@ def library_sources(*, ordinary=False):
     for name in (("discovery-queue.sql",) if ordinary else ("discovery-queue.sql", "source-api-rate-quota.sql")):
         yield name, f"tools/privileged_executor/{name}"
     release_modules = ("__init__ contract docker flyway frame generation bootstrap instance mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta dossier reviewed public_output fingerprints resilience supervised_gate")
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta dossier reviewed public_output fingerprints resilience supervised_gate history messages")
     for module in release_modules.split():
         name = f"module_release/{module}.py"
         yield name, f"tools/{name}"
@@ -655,7 +655,7 @@ def finish_recovery(profile):
                  "config/site-profile/profile.schema.json", "tools/row_model_profiles/__init__.py"]
         for package, modules in {
             "site_profile": "__init__ schema recovery window",
-            "module_release": "__init__ contract frame public_output fingerprints supervised_gate",
+            "module_release": "__init__ contract frame public_output fingerprints supervised_gate history messages",
             "platform_restart": "__init__ profile controller docker identity recovery install",
         }.items():
             paths.extend(f"tools/{package}/{module}.py" for module in modules.split())

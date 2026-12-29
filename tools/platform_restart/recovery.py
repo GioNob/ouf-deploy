@@ -190,10 +190,10 @@ def monitor(controller, mode, boot):
     if mode == "status":
         print(*describe(state), sep="\n")
         if not state["enabled"]:
-            print("Avvio non confermato o arresto richiesto")
+            print("Sorveglianza sospesa per avvio non confermato o arresto richiesto. Verificare lo stato di avvio.")
             return 1
         if now - state.get("at", 0) > 60:
-            print("ALLARME sorveglianza senza aggiornamenti")
+            print("ALLARME sorveglianza senza aggiornamenti. Verificare il timer e il servizio di controllo.")
             return 1
         return 0
     if mode == "watch":

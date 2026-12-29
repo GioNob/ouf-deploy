@@ -249,7 +249,7 @@ def plan_binding(p, rt, old, request, defaults, *, networks=None, started=False)
         bootstrap.mcp_scripts(p["migration"])
     if old is not None:
         shared = sorted(m.get("Source") or m["Destination"] for m in old["Mounts"] if m.get("RW") is not False)
-        require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
+        require(not shared, "SEPARATE_WRITABLE_PATHS")
     options = request["HostConfig"].get("LogConfig", {}).get("Config") or {}
     private = set(environment(p))
     # Docker uses Go regex syntax. Do not approximate it with Python re.

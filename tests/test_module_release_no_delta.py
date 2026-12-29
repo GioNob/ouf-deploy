@@ -1,4 +1,5 @@
 """DEP-58LF: execute both releases against the same MCP archive, profile and Engine."""
+import ast
 import builtins
 import copy
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -40,6 +41,136 @@ _LOCATION = re.compile(
     rb'(?:FLYWAY_OUTCOME_UNCONFIRMED/)?'
     rb'(?:RELEASE_IO_OR_INPUT_ERROR/|A2_EVIDENCE_UNPROVEN/)[A-Za-z_]\w*@[\w.-]+:)[1-9]\d*(?=$|\s|")'
 )
+
+# The integrated main parent defines the T2 delta. The merge pins its source locations.
+INTEGRATED_REFERENCE = "81c2e261c7c88e2a358920a98514f3ab614d3905"
+T2_SOURCE_REFERENCE = "119a2f31d390f37b37bfa25629ce0ba57ec9ccf4"
+# PR #251 (63s) approved in-place changes to these g3 controllers after T2.
+# Use their merged blobs as the line baseline for subsequent edits.
+G3_DRIVER_SOURCE_REFERENCE = "4686a06828915b99b38640927be4fc52e18aaf19"
+G3_DRIVER_SOURCE_PATHS = frozenset({
+    "tools/semantic_lease_kernel_migration/cli.py",
+    "tools/semantic_lease_kernel_migration/native.py",
+    "tools/semantic_lease_kernel_migration/native_g3.py",
+    "tools/semantic_lease_kernel_migration/transition_g3.py",
+    "tools/semantic_provider_r3/upgrade.py",
+})
+# Semantic T2 deliberately changed these source locations for the noninteractive
+# installer, recovery pipeline and v41/v42 books. Keep each new baseline fixed.
+SEMANTIC_T2_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "3ab58f7a508ee29616ef301a3a4818733d84487d",
+    "tools/privileged_executor/pipeline.py": "febeeebc642971745fea5f5be6b38257dc0abb51",
+    "tools/privileged_executor/runbooks.py": "a53bb82526c4c99b78db5fa15584e8ac0a7e1eaf",
+}
+# The renewal book and mandate were composed with Semantic T2 in the merge.
+CERT_RENEWAL_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "e77867e8cebcd75f74734fd6c463ac417a1f1203",
+    "tools/privileged_executor/host-register.json": "979def51184977752f1ad50a45b02348cb16c300",
+    "tools/privileged_executor/mandate.py": "e77867e8cebcd75f74734fd6c463ac417a1f1203",
+}
+# Reviewed sprint-03 night changes (PR #288 A5 capture, PR #289 governed restart).
+NIGHT_0607_SOURCE_REFERENCES = {
+    "scripts/reboot-receipt.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+    "tools/capture/host.py": "7cc6711eecdfcaceda946fe0cd4dcdcc73283404",
+    "tools/platform_restart/controller.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+    "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+}
+# Sprint 05 tasks 914, 921, 947 (ouf-spegni/ouf-accendi, PR #380): reviewed baseline.
+POWER_SOURCE_REFERENCE = "ef22ce5e1b3f94b7c3e1b8b910cbbb5df0141c88"
+POWER_REGISTER_REFERENCE = "051e0a9f6fc6ce81d1c113726f3741b2817a1d9e"
+POWER_SOURCE_PATHS = frozenset({
+    "tools/platform_restart/controller.py",
+    "tools/platform_restart/identity.py",
+})
+# 07/12: semantic_t2_base reads successorImage.migrations from the archived plan (preflight finding).
+MORNING_0712_SOURCE_REFERENCES = {
+    "tools/privileged_executor/pipeline.py": "c2990faf73c33ed2972c71dbdd6d2481030cc355",
+}
+
+
+# Deploy #312 (review-312, giri 1-4) approved in-place changes to the D-104
+# receiver tools. Use the reviewed blobs as the line baseline for later edits.
+M8_D104_SOURCE_REFERENCES = {
+    "tools/analysis_mandate_deploy/approval.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+    "tools/analysis_mandate_deploy/firewall.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+    "tools/analysis_mandate_deploy/profile.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+}
+
+
+# D-129 APISIX runtime key adds closed A2 policy branches and extends
+# the Gateway dispatch. Bind those hunks to the task's main base.
+APISIX_KEY_SOURCE_REFERENCE = "739cb7485ce50bf804de967a9fbee4e0b370203c"
+APISIX_KEY_SOURCE_HUNKS = {
+    "scripts/install-ouf-a2.py": {(23, 0, 1)},
+    "scripts/ouf-a2-executor": {(23, 1, 1), (34, 2, 2)},
+    "tools/privileged_executor/gateway_policy.py": {(9, 0, 4), (15, 0, 8), (22, 0, 3)},
+}
+
+
+# Sprint 04 task 08 changed bootstrap and the A2 mandate in place. Pin the
+# complete sources, including the earlier D-129 branches in mandate.py.
+RUNNER_SOURCE_REFERENCE = "216833295763a4e810edc6e41e458181e42941fc"
+RUNNER_SOURCE_PATHS = frozenset({
+    "scripts/bootstrap-runner.sh",
+    "tools/privileged_executor/mandate.py",
+})
+
+
+# Sprint 04 task 09 changed the A2 installer and executor in place (operation
+# promotion, review-gpt-09/-c). Pin the complete reviewed sources.
+INSTALLER_09_SOURCE_REFERENCE = "52c37abbec18bed18bed73401637f9e6332cdc8b"
+INSTALLER_09_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "scripts/ouf-a2-executor",
+})
+
+# D-136 (task-53, PR #322) parametrised the T2 return retirement in the
+# installer and the activation preflight. Its reviewed blobs are the new baseline.
+D136_SOURCE_REFERENCE = "f9e8fed69577bfe5755c24a5b88617b20ac682a3"
+D136_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/activation_preflight/installation.py",
+})
+
+
+# Reviewed sources of the D-107 port. Retain the protected lines after
+# re-numbering the books and composing the adapter profile.
+D107_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/privileged_executor/pipeline.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/privileged_executor/runbooks.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/semantic_provider_routes/quota_b1.py": "70a2abde629518b34ec667424ac548fbfeb6371e",
+    "tools/semantic_provider_routes/quota_migration.py": "70a2abde629518b34ec667424ac548fbfeb6371e",
+}
+
+
+# Fixed pre-review locations after tasks 77a and 77b. Keep both release oracles unchanged.
+D139_SOURCE_REFERENCE = "15365bb6a7fc3f9420d1f05981030f8ef609acf1"
+D139_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/privileged_executor/host-register.json",
+    "tools/privileged_executor/pipeline.py",
+    "tools/privileged_executor/semantic.py",
+})
+
+
+# Joint A2 reinstallation (2026-12-14): tasks 09 and 77 both edited the installer
+# and the pipeline. The reviewed combination (review-gpt-a2int-v) supersedes the
+# two separate baselines for these files. Task 88 (row-model ENV guard, reviewed
+# in review-gpt-88 and its fix) moves the reference to its own commit.
+A2_JOINT_SOURCE_REFERENCE = "bb24fdbabf14b3bade17794bb2df851a4a825ff4"
+A2_JOINT_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/privileged_executor/pipeline.py",
+})
+
+# D-144, task 91 (review-gpt-91 … 91-y APPROVATO): drain from SQL and the #88 digest
+# calculator move the reviewed baseline of these files to the approved head.
+D144_SOURCE_REFERENCE = "36fb31d0baf3a1841d0ac562893264c055d43caa"
+D144_SOURCE_PATHS = frozenset({
+    "tools/privileged_executor/pipeline.py",
+    "tools/semantic_application_cutover/gated_creation_plan.py",
+})
 
 
 def parity(value):
@@ -461,11 +592,21 @@ class NoDeltaParity(ReleaseReferences):
     def test_DEP_58LF_05_none(self):
         self.compare("none", interrupted=False)
 
+    def check_operator_line(self, result):
+        # D-239 appends a human explanation. Preserve byte parity for the
+        # complete original protocol line, exit code, stdout and lock counts.
+        from tools.module_release import messages
+        (exit_code, out, err), locks, dispatches = result
+        protocol, explanation = err.splitlines(keepends=True)
+        code = "INSTALLATION_LOCK_UNAVAILABLE" if "/BlockingIOError@" in protocol else protocol.rstrip()
+        self.assertEqual(explanation, messages.describe(code) + "\n")
+        return (exit_code, out, protocol), locks, dispatches
+
     def test_DEP_58LJ_04_busy_lock_public_error_matches_release(self):
         profile = json.loads(fixture.PROFILE.with_name("mcp.example.json").read_bytes())
         self.assertNotIn("configDelta", profile)
         reference = executor_with_busy_lock(self.reference_root, self.reference_mandate, profile)
-        actual = executor_with_busy_lock(fixture.ROOT, mandate, profile)
+        actual = self.check_operator_line(executor_with_busy_lock(fixture.ROOT, mandate, profile))
         self.assertEqual(reference, ((1, "", "A2_EVIDENCE_UNPROVEN/BlockingIOError@ouf-a2-executor:54\n"), 1, 1))
         self.assertEqual(parity(actual), parity(reference))
 
@@ -743,6 +884,65 @@ class NoDeltaParity(ReleaseReferences):
         self.assertEqual(parity(release), parity(release.replace(b':411"', b':432"')))
         self.assertNotEqual(parity(release), parity(release.replace(b"OSError", b"KeyError")))
 
+    def test_DEP_58LO_03_changed_hunks_preserve_release_lines(self):
+        # Last reviewed snapshot before 962 and the transition to byte parity in 708.
+        # Compare Git blobs (also on CRLF checkouts). The tests below exercise the
+        # current checkout against the original executor, including all fault paths.
+        snapshot = "36e34b96"
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=fixture.ROOT)
+
+        def library_module(source):
+            return not any(isinstance(node, ast.If) and
+                           any(isinstance(name, ast.Name) and name.id == "__name__" for name in ast.walk(node.test))
+                           for node in ast.walk(ast.parse(source)))
+
+        # Guard merged T2 source locations, including T2 files added since main.
+        # Also check later edits to files that already existed at the merge.
+        scope = ("--", "tools/", "scripts/", ".github/scripts/")
+        names = ("diff", "--no-renames", "--name-only", "-z")
+        t2_paths = git(*names, "--diff-filter=AMT", INTEGRATED_REFERENCE, T2_SOURCE_REFERENCE, *scope)
+        self.assertTrue(t2_paths)
+        later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, snapshot, *scope)
+        paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
+        # A file reverted byte-for-byte to T2 still needs its later baseline check.
+        references = dict.fromkeys(G3_DRIVER_SOURCE_PATHS, G3_DRIVER_SOURCE_REFERENCE)
+        references.update(SEMANTIC_T2_SOURCE_REFERENCES)
+        references.update(CERT_RENEWAL_SOURCE_REFERENCES)
+        references.update(NIGHT_0607_SOURCE_REFERENCES)
+        references.update(MORNING_0712_SOURCE_REFERENCES)
+        references.update(D107_SOURCE_REFERENCES)
+        references.update(M8_D104_SOURCE_REFERENCES)
+        references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D136_SOURCE_PATHS, D136_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D139_SOURCE_PATHS, D139_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(POWER_SOURCE_PATHS, POWER_SOURCE_REFERENCE))
+        references["tools/privileged_executor/host-register.json"] = POWER_REGISTER_REFERENCE
+        paths.update(references)
+        checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
+        for path, reference in sorted(checks):
+            with self.subTest(path=path, reference=reference):
+                original = git("show", f"{reference}:{path}")
+                diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+                           "--unified=0", reference, snapshot, "--", path)
+                if reference == RUNNER_SOURCE_REFERENCE:
+                    self.assertEqual(diff, b"", path)
+                self.assertNotIn(b"Binary files ", diff)
+                for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
+                    old, removed, added = (int(n or 1) for n in hunk.groups())
+                    if reference == APISIX_KEY_SOURCE_REFERENCE and path in APISIX_KEY_SOURCE_HUNKS:
+                        self.assertIn((old, removed, added), APISIX_KEY_SOURCE_HUNKS[path], hunk[0])
+                        continue
+                    if removed == added:
+                        continue
+                    self.assertEqual((removed, old), (0, len(original.splitlines())), hunk[0])
+                    self.assertTrue(path.endswith(".py") and library_module(original) and
+                                    library_module(git("show", f"{snapshot}:{path}")), hunk[0])
+
     def test_DEP_58LM_02_executor_preserves_malformed_request_errors(self):
         marker = "private-executor-delta"
         request = b'{"request":{"operation":"module-release","module":"mcp"},"token":"fixture"}'
@@ -760,6 +960,8 @@ class NoDeltaParity(ReleaseReferences):
                             result = executor_with_busy_lock(root, policy, profile, raw_request=raw)
                         for guard in guards:
                             guard.assert_not_called()
+                        if root == fixture.ROOT:
+                            result = self.check_operator_line(result)
                         self.assertEqual(parity(result), parity(((1, "", diagnostic + "\n"), 0, 0)))
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux flock")
@@ -776,6 +978,8 @@ class NoDeltaParity(ReleaseReferences):
             fd = os.open(directory, os.O_DIRECTORY)
             result = executor_with_busy_lock(root, policy, {"configDelta": "private-lock-delta"},
                                              raw_request=b" " * 8194, installation_fd=fd)
+            if root == fixture.ROOT:
+                result = self.check_operator_line(result)
             self.assertEqual(result, ((1, "", "REQUEST_LIMIT\n"), 0, 0))
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1121,6 +1325,25 @@ class NoDeltaParity(ReleaseReferences):
         for started in (False, True):
             with self.subTest(started=started):
                 self.compare("none", exercise=exercise)
+
+
+class ReadGroups(unittest.TestCase):
+    """Check that the split CI runners still exercise both complete historical matrices."""
+
+    def modes(self, runners):
+        calls = []
+        for runner in runners:
+            case = runner()
+            with patch.object(case, "read_fault_matrix", side_effect=calls.extend):
+                case.test_DEP_58QG_03_file_reads()
+        return tuple(calls)
+
+    def test_DEP_58QG_03_every_no_delta_file_read(self):
+        self.assertEqual(self.modes((ReadNone, ReadDedicated, ReadFlyway)), ("none", "dedicated", "spring-flyway"))
+
+    def test_DEP_58QG_03_executor_file_reads(self):
+        self.assertEqual(self.modes((ReadExecutorNone, ReadExecutorDedicated, ReadSignedNone, ReadSignedDedicated)),
+                         ("executor-none", "executor-dedicated", "executor-signed-none", "executor-signed-dedicated"))
 
 
 class ReadFaults(ReleaseReferences):

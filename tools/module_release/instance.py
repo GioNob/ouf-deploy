@@ -469,6 +469,9 @@ def cli(plan_fn, apply_fn, abandon_fn=None):
         result = plan_fn(profile) if args.phase == "plan" else commands[args.phase](profile, args.approved)
     except Exception as exc:
         result = {"status": "HELD", "reason": reason(exc)}
+    if result.get("reason"):
+        from .messages import explain
+        result = dict(result, **explain(result["reason"]))
     print(json.dumps(result, sort_keys=True))
     return 75 if result["status"] == "RETRY" else int(result["status"] == "HELD")
 

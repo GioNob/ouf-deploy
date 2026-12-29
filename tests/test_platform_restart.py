@@ -718,6 +718,33 @@ class GatedRestartTests(unittest.TestCase):
                     finally:
                         fixture.doCleanups()
 
+    def test_interruptions_resume_or_hold_without_repeating_effects(self):
+        # A legacy interruption has no durable start witness. Even when
+        # the service is armed a fresh controller must not send USR1.
+        for mode in ("apply", "boot"):
+            with self.subTest(mode=mode):
+                fixture = GatedRestartTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                ctrl, engine = fixture.ctrl, fixture.engine
+                original = engine.change
+                def interrupt(*args, **kwargs):
+                    original(*args, **kwargs)
+                    raise KeyboardInterrupt
+                plan = ctrl.run("plan", "start")
+                with patch.object(engine, "change", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    ctrl.run(mode, "start", plan["planSha256"], boot_id=str(uuid.uuid4()))
+                witness, = Path(ctrl.cfg["receipts"]).glob("gate-*.state")
+                witness.unlink()
+                resumed = Controller(ctrl.cfg, ctrl.profile_hash, engine, clock=ctrl.clock,
+                                     sleep=ctrl.sleep, tcp=ctrl.tcp)
+                plan = resumed.run("plan", "start")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = resumed.run(mode, "start", plan["planSha256"], boot_id=str(uuid.uuid4()))
+                self.assertEqual(result["gateReason"], "GATE_START_NOT_OWNED")
+                self.assertEqual(engine.changes, [("start", "sample-0")])
+                self.assertNotIn(("USR1", "sample-0"), engine.trace)
+
     def test_gate_requires_exact_start_and_epoch(self):
         row = self.engine.rows["sample-0"]
         row.update(status="running", running=True)
@@ -1041,13 +1068,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), signals)
 
-    def test_new_approval_without_terminal_blocks_prior_return(self):
+    def test_unused_approval_does_not_reopen_completed_return(self):
+        # A2 records approval before dispatch. Without apply.review nothing
+        # executed and the proven return still identifies the service.
         self.returned()
         pending = self.journal.state / "3"
         pending.mkdir()
         store_json(pending / "plan.review", self.journal.review("plan", pending.name))
         store_json(pending / "approvals", ["apply"])
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        self.assertIn(("USR1", "sample-0"), self.engine.trace)
+
+    def test_new_approval_without_terminal_blocks_prior_return(self):
+        # Complement the unused approval case. A dispatch without a result
+        # can no longer borrow a different run's terminal receipt.
+        self.returned()
+        pending = self.journal.state / "3"
+        pending.mkdir()
+        store_json(pending / "plan.review", self.journal.review("plan", pending.name))
+        store_json(pending / "approvals", ["apply"])
+        store_json(pending / "plan", identity.read(self.journal.state / "1/plan"))
+        store_json(pending / "apply.review", self.journal.review("apply", pending.name))
         self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertEqual(self.engine.trace, [])
+
+    def test_release_lock_reports_affected_module_without_probing(self):
+        with patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("executor-lock")):
+            result = self.ctrl.run("plan", "stop")
+        self.assertEqual(result["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertIn("example", result["message"])
+        self.assertIn("attendere", result["message"])
         self.assertEqual(self.engine.trace, [])
 
     def test_dynamic_and_static_profile_contract(self):

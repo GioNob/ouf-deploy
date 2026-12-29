@@ -31,7 +31,7 @@ def archive(*, recovery=False):
         files.update({f"platform_restart/{m}.py": SOURCE / f"tools/platform_restart/{m}.py" for m in MODULES})
         if recovery:
             files["platform_restart/recovery.py"] = SOURCE / "tools/platform_restart/recovery.py"
-        for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate"):
+        for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate", "history", "messages"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
         for member, path in files.items():
             delivery.writestr(zipfile.ZipInfo(member), path.read_bytes())
@@ -275,6 +275,8 @@ if __name__ == "__main__":
     try:
         main()
     except (Held, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(canonical(dict(status="HELD", reason=str(error) if isinstance(error, Held) else "INSTALL_IO_FAILED")).decode(),
+        from .identity import messages
+        code = str(error) if isinstance(error, Held) else "INSTALL_IO_FAILED"
+        print(canonical(dict(status="HELD", reason=code, **messages.explain(code))).decode(),
               file=sys.stderr)
         sys.exit(1)

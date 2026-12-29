@@ -14,7 +14,7 @@ if __name__ == "__main__":
         installation = os.open(ROOT.parent, os.O_DIRECTORY)
         fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
-        sys.exit("INSTALLATION_LOCK_UNAVAILABLE")
+        sys.exit("INSTALLATION_LOCK_UNAVAILABLE — Installazione A2 occupata o inaccessibile. Attendere e verificare i permessi.")
 sys.path.insert(0, str(ROOT / "lib"))
 from mandate import Held, authorize, github_reader, need, validate
 from store import trusted
@@ -97,5 +97,9 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         # Neither arbitrary API responses nor subprocess diagnostics are public.
-        print(public_error(error), file=sys.stderr)
+        from module_release import messages
+        diagnostic = public_error(error)
+        print(diagnostic, file=sys.stderr)
+        code = "INSTALLATION_LOCK_UNAVAILABLE" if isinstance(error, BlockingIOError) else diagnostic
+        print(messages.describe(code), file=sys.stderr)
         sys.exit(1)
