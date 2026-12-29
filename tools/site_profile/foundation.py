@@ -343,6 +343,7 @@ server {{
     {allow}deny all;
     location / {{
         proxy_set_header Host {site["domain"]};
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_ssl_trusted_certificate /lab/ca.pem;
         proxy_ssl_verify on;
         proxy_ssl_name {a["privateHost"]};
@@ -354,5 +355,5 @@ server {{
 }}"""
     if ingress:
         config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
-                                              real_ip_from=[ingress+"/32"])
+                                              real_ip_from=[ingress+"/32", "127.0.0.1/32"])
     return config, cert

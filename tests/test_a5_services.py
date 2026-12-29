@@ -233,7 +233,7 @@ class Services(unittest.TestCase):
         # Without this every person would share the address, and the limits, of the ingress.
         config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
         self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
-                         real_ip_recursive="on", real_ip_from=["192.0.2.7/32"]))
+                         real_ip_recursive="on", real_ip_from=["192.0.2.7/32", "127.0.0.1/32"]))
 
     def test_directories_reach_the_disk_before_their_name(self):
         """A power cut kept the name of a new directory and emptied its files, signing keys included."""
