@@ -384,6 +384,8 @@ def control_image(cfg):
     # The collector runs with umask 077. The unprivileged JVM must be able to read the public jar.
     jar, = (src/"operational-owner/target").glob("gateway-operational-owner-*.jar")
     require(jar.is_file() and not jar.is_symlink(), "Artefatto controllo Gateway")
+    from tools.site_profile import endpoints
+    cfg["controlHandlers"] = sorted(endpoints.inventory("control", jar.read_bytes(), {}))
     jar.chmod(0o644)
     cfg["control"] = docker("build", "--quiet", src/"operational-owner", timeout=600).splitlines()[-1]
     require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")

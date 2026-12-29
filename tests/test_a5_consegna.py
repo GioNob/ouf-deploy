@@ -58,6 +58,16 @@ def publisher(folder, site):
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
         if name in kit.access.NATIVE:
             body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
+        if name == "mcp-authorization-policy-bundle-read":
+            callers = ("mcp", "ingestion", "udp", "semantic")
+            body["labels"] = {"ouf-capability": kit.access.POLICY, **{
+                "ouf-"+k+"-workload": ref("iam.workloadClients."+("mcpServer" if k == "mcp" else k))
+                for k in callers}}
+            body["plugins"]["openid-connect"] = dict(required_scopes=[kit.access.POLICY])
+            guard = "local allowed_services={" + ",".join(
+                '[ctx.matched_route.value.labels["ouf-'+k+'-workload"]]=true' for k in callers)
+            body["plugins"]["serverless-post-function"] = dict(functions=[
+                guard+'}; local allowed_actors={["SERVICE"]=true};'])
         if name in kit.access.CONTROL:
             body["plugins"]["serverless-post-function"] = dict(functions=["X-OUF-Operational-Receipt"])
             body["labels"] = {"ouf-owner-key-env": ref("gateway.gatewayOperationalOwnerKeyEnv")}
@@ -141,7 +151,15 @@ class Delivery(unittest.TestCase):
         kit.save(self.param,kit.encode({k:self.p[k] for k in kit.SITE}))
         self.enterContext(patch("subprocess.run", side_effect=AssertionError("offline")))
 
-    def test_isolated_lab_delivery(self):
+    def test_incomplete_tools_prevent_sealing(self):
+        with patch.object(d213, "check_delivery", side_effect=ValueError("ACTIVE incompleti")) as check:
+            with self.assertRaisesRegex(kit.Stop, "ACTIVE incompleti"):
+                kit.build(self.folder, self.param)
+            check.assert_called_once()
+            self.assertFalse((self.folder/kit.SUMS).exists())
+
+    @patch.object(d213, "check_delivery")
+    def test_isolated_lab_delivery(self, check):
         from tools.release_kit.safety import check_file
         params = dict(kit.read(self.param), address="10.0.2.15/24", dnsName="banco.vm.test")
         self.param.write_bytes(kit.encode(params))
@@ -304,7 +322,8 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(kit.Stop):
             destinazione.issue_site(installed, target, start)
 
-    def test_round_trip(self):
+    @patch.object(d213, "check_delivery")
+    def test_round_trip(self, check):
         folder = self.folder
         kit.check_raw(self.p,folder,self.data,kit.hashes(folder))
         kit.render(self.p,folder,self.data)
@@ -312,6 +331,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(kit.main(["controlla",str(folder)]),0)
         sums = (folder/kit.SUMS).read_bytes()
         kit.build(folder,self.param)
+        self.assertEqual(check.call_count, 3)
         self.assertEqual(sums,(folder/kit.SUMS).read_bytes())
         c = kit.read(folder/"macchina.json")
         s = kit.read(folder/"servizi.json")
@@ -334,7 +354,8 @@ class Delivery(unittest.TestCase):
         self.assertEqual(complete["origin"]["networkId"],"b"*64)
         self.assertFalse({"r3","semanticR3"} & complete.keys())
 
-    def test_aggregate(self):
+    @patch.object(d213, "check_delivery")
+    def test_aggregate(self, check):
         kit.build(self.folder,self.param)
         names = ["macchina.json","ingressi/policy.json","ontopia/LICENSE","immagini/etcd.tar",
                  "pacchetti/git.deb","codice.bundle","sorgenti/avvio.tar","installa.sh","LEGGIMI.md"]

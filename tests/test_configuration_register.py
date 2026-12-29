@@ -71,6 +71,11 @@ class RegisterTest(unittest.TestCase):
                                     for p in s.get("unitPatterns", [])), path)
         for path in (ROOT / "contracts").glob("*profile*.json"):
             self.assertTrue(any(path.name in s.get("profileSchemas", []) for s in selectors), path)
+        from tools.site_profile.evidence import PROFILES
+        for role in (*PROFILES, "onboarding", "control"):
+            for suffix in ("timer", "service"):
+                unit = f"ouf-installation-tokens-{role}.{suffix}"
+                self.assertTrue(any(fnmatchcase(unit, p) for p in self.entries["capture.units"]["selector"]["unitPatterns"]))
         guard = self.entries["capture.boot-guard"]
         self.assertEqual("configurazione", guard["class"])
         for key in ("restore", "test"):

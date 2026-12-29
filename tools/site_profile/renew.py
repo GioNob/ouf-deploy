@@ -133,6 +133,9 @@ def names(site, role):
         return (a["privateHost"], a["exchangeHost"])
     if role == "m8":
         return (a["m8Host"],)
+    from .evidence import profiles
+    if role in profiles(site):
+        return (profiles(site)[role]["container"],)
     if role == "control":
         return (a["control"]["container"],)
     if role == "postgres":

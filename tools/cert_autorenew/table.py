@@ -4,6 +4,7 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from tools.site_profile.evidence import PROFILES, profiles as reader_profiles
 from tools.site_profile.expiry import IMPACT
 from tools.site_profile.renew import names
 from tools.module_release import frame_spec
@@ -96,7 +97,7 @@ def compile_rows(site, ctx, inv, plan):
         key = str(PurePosixPath(leaf).with_suffix(".key"))
         require(key != leaf and leaf.startswith(root+"/") and re.fullmatch(r"/[A-Za-z0-9_./-]+", leaf),
                 f"{role} richiede destinazione nella generazione")
-        purposes = ["client"] if role == "authorization" else ["server"] if role in (*host, "postgres", "control") else [
+        purposes = ["client"] if role == "authorization" else ["server"] if role in (*host, "postgres", "control", *PROFILES) else [
             "server", "client"]
         client = spec.get("client", {"postgres": "onboarding", "gateway": "mcp", "m8": "mcp", "mcp": "m8",
                                      "authorization": "onboarding", "iam": "mcp", "public": "mcp"}.get(role, "gateway"))
@@ -201,6 +202,7 @@ def generate(site, ctx, inv, staging, profiles, plan):
                  iam=site["iamPort"], postgres=5432, mcp=a["statePort"])
     docker = {}
     if "control" in a["pins"]:
+        ports.update({role: row["port"] for role, row in reader_profiles(site).items()})
         ports["control"] = a["control"]["port"]
     for role in sorted(site["modules"].keys() | ports.keys()):
         if rows[role]["adapter"] != "internal":

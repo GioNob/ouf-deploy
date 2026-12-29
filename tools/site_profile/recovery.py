@@ -58,6 +58,11 @@ def inventory(site, modules, tls):
         binding = tls["docker"]["control"]
         require(binding["name"] == ctrl["container"] and binding["port"] == ctrl["port"], "Control TLS")
         add("control", ctrl["container"], cfg["control"] << 20, ctrl["port"])
+        from .evidence import profiles as readers
+        for role, reader in readers(site).items():
+            binding = tls["docker"][role]
+            require(binding["name"] == reader["container"] and binding["port"] == reader["port"], "Reader TLS")
+            add(role, reader["container"], reader["memoryMiB"] << 20, reader["port"])
     for role in ("etcd", "caddy"):
         if role in cfg:
             item = cfg[role]

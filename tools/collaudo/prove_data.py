@@ -34,10 +34,11 @@ objects AS (
   FROM pg_type t JOIN spaces s ON s.oid=t.typnamespace WHERE t.typrelid=0 AND t.typelem=0
  UNION ALL SELECT 'pg_largeobject_metadata'::regclass, l.oid, 0, l.lomowner, l.lomacl, '' FROM pg_largeobject_metadata l),
 granted AS (
- SELECT o.*, a.grantee, a.privilege_type AS privilege FROM objects o CROSS JOIN LATERAL aclexplode(o.acl) a
+ SELECT o.*, a.grantee, a.is_grantable, a.privilege_type AS privilege FROM objects o CROSS JOIN LATERAL aclexplode(o.acl) a
  WHERE a.grantee<>o.owner),
 extra AS (
  SELECT * FROM granted g WHERE (g.grantee=0 OR g.grantee IN (SELECT oid FROM live))
+ /* reader grants */
  AND NOT (g.grantee=0 AND (g.class='pg_proc'::regclass AND g.privilege='EXECUTE'
    OR g.class='pg_type'::regclass AND g.privilege='USAGE'
    OR g.class='pg_namespace'::regclass AND g.nspname='public' AND g.privilege='USAGE'))

@@ -27,7 +27,7 @@ UNITS = recovery.UNITS
 CERT = recovery.COMMANDS/"ouf-certificati"
 INSTALL = REPO/"scripts/install-ouf-a2.py"
 STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
-         "proxy", "control", "a2", "runner", "banche", "moduli", "catalogo", "apertura", "avvio")
+         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio")
 
 
 def model():
@@ -280,7 +280,8 @@ class Host:
                     "Rete sostituita "+name)
         etcd = site["recovery"]["etcd"]["network"]
         require(etcd != c["network"], "Riservare una rete interna a etcd e Gateway")
-        ips = [site["access"]["storage"]["ip"], site["access"]["m8Ip"], site["access"]["control"]["ip"],
+        from tools.site_profile.evidence import profiles
+        ips = [*(r["ip"] for r in profiles(site).values()), site["access"]["storage"]["ip"], site["access"]["m8Ip"], site["access"]["control"]["ip"],
                *(row["ip"] for row in site["modules"].values()), *filter(None,cfg["addresses"].values())]
         require(len(set(ips)) == len(ips), "Separare gli indirizzi dei servizi")
         for ip in ips:
@@ -692,6 +693,8 @@ class Host:
                            self.draft, self.issue)
             from tools.site_profile import control
             control.prepare(self.site, Path(self.cfg["sources"]["gateway"]), self.work, self.issue)
+            from scripts.a5 import evidence
+            evidence.prepare(self, load(self.draft/"d213.json"))
             base.refresh(self.draft)
             timers = sorted(self.draft.glob("ouf-*-tokens-*.timer"))
             require(timers, "Controllare i produttori dei token")
@@ -728,6 +731,9 @@ class Host:
             batch = load(self.created/"d213.json")
             self.local_steps(batch, opening=False)
             return service.m8(expected)
+        if step == "lettori":
+            from scripts.a5 import evidence
+            return evidence.start(service, load(self.created/"d213.json"), expected)
         if step == "catalogo":
             from scripts.a5 import lettura
             reader = (lettura.service(self.root, load(self.created/"d213.json"), "semantic",
@@ -789,6 +795,8 @@ class Host:
         receipt = self.state["done"]["control"]
         require(self.docker("inspect", "-f", "{{.Id}}", self.site["access"]["control"]["container"]) == receipt["cid"],
                 "Identità controllo Gateway cambiata")
+        from scripts.a5 import evidence
+        evidence.verify(self, load(self.live/"d213.json"), self.state["done"]["lettori"])
         for unit in receipt["collectors"]:
             run("systemctl", "is-active", unit, wait=True)
         control.observed(self.root, time.time())

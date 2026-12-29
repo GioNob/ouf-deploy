@@ -15,17 +15,19 @@ from tools.iam_profile import plan
 from tools.module_release import contract, frame_spec
 from tools.row_model_profiles import channels, load, require, fields
 from .generate import _publisher, _write
+from . import evidence
 from .schema import open_data_settings
 from .projections import _open_data_projection
 
 SERVICES = {"ouf-mcp-server": "mcp", "mcp-operational-aggregate": "mcp", "ouf-onboarding": "onboarding",
             "ouf-semantic-registry": "semantic", "ouf-ingestion-runtime": "ingestion",
-            "ingestion-acquisition-reader": "ingestion", "ouf-udp-object-resolution": "udp",
-            "udp-acquisition-reader": "udp", "ouf-gateway-control-plane": "control"}
+            "ouf-udp-object-resolution": "udp",
+            **{key: key for key in evidence.PROFILES}, "ouf-gateway-control-plane": "control"}
 CSV = ("onboarding", "authorization", "ingestion", "udp")
 CALLERS = dict(M="mcp", S="semantic", O="onboarding", I="ingestion", U="udp")
 BASE = "ouf.onboarding.configuration.read ouf.semantic.read"
 POLICY = "authorization.bundle.read"
+IDENTITY = "ouf.udp.identity.attestation.read"
 MANAGE = "ouf.certificate-settings.manage"
 READ = "ouf.certificate-settings.read"
 
@@ -68,7 +70,14 @@ def gateway_values(site, urls, data):
         values["gateway.rowModel.clientCertSha256." + role] = a["pins"][role]
         values["iam.workloadClients." + ("mcpServer" if role == "mcp" else role)] = c[role]
     values["iam.workloadClients.sourceOnboarding"] = c["onboarding"]
+    readers = evidence.profiles(site)
     for service, role in SERVICES.items():
+        if role in evidence.PROFILES:
+            if role not in readers:
+                continue
+            values["services.bindings." + service] = readers[role]["container"]
+            values["services.ports." + service] = readers[role]["port"]
+            continue
         row = a["control"] if role == "control" else site["modules"][role]
         values["services.bindings." + service] = row["container"]
         values["services.ports." + service] = row["port"]
@@ -138,6 +147,25 @@ def verified(folder, candidate, computed):
         raise ValueError("Gateway bundle rejected") from None
 
 
+def policy_callers(body, clients):
+    """Expand only the closed list of SERVICE callers on the signed read route."""
+    labels, plugins = body["labels"], body["plugins"]
+    current = ("mcp", "ingestion", "udp", "semantic")
+    extra = ("control", *evidence.PROFILES)
+    def allow(roles):
+        return "local allowed_services={" + ",".join(
+            '[ctx.matched_route.value.labels["ouf-'+k+'-workload"]]=true' for k in roles) + "};"
+    functions = plugins["serverless-post-function"]["functions"]
+    require(body["methods"] == ["GET"] and labels.get("ouf-capability") == POLICY
+            and plugins["openid-connect"]["required_scopes"] == [POLICY]
+            and all(labels.get("ouf-"+k+"-workload") == clients[k] for k in current)
+            and len(functions) == 1 and functions[0].count(allow(current)) == 1
+            and 'local allowed_actors={["SERVICE"]=true};' in functions[0], "Policy workload guard")
+    for role in extra:
+        labels["ouf-"+role+"-workload"] = clients[role]
+    functions[0] = functions[0].replace(allow(current), allow((*current, *extra)))
+
+
 def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
     projected = copy.deepcopy(bundle)
@@ -159,6 +187,9 @@ def transport(site, bundle):
         require(len(ids) == len(ROUTES) and set(ids) == ROUTES.keys(), "Gateway route inventory")
     require((ctrl["container"], ctrl["port"]) not in destinations, "Control and module listener collision")
     destinations[ctrl["container"], ctrl["port"]] = "control"
+    for role, row in evidence.profiles(site).items():
+        require((row["container"], row["port"]) not in destinations, "Reader listener collision")
+        destinations[row["container"], row["port"]] = role
     for r in projected["resources"]:
         if r["kind"] != "routes":
             continue
@@ -196,6 +227,8 @@ def transport(site, bundle):
         require(owner and upstream.get("scheme", "http") in ("http", "https"), "Gateway destination")
         if managed:
             require(rid in ROUTES and SERVICES.get(ROUTES[rid].service) == owner, "Gateway route owner")
+        if managed and rid == "mcp-authorization-policy-bundle-read":
+            policy_callers(body, site["access"]["clients"])
         if owner == "control" or rid in CONTROL:
             require(managed and body.get("labels", {}).get("ouf-owner-key-env") == "GATEWAY_SUMMARY_KEY"
                     and "X-OUF-Operational-Receipt" in body["plugins"]["serverless-post-function"]["functions"][0],
@@ -209,7 +242,7 @@ def transport(site, bundle):
                                ("/api/internal/v1/ingestion/", "ingestion"),
                                ("/api/internal/v1/semantic/", "semantic")):
             require(not path.startswith(prefix) or owner == target, "Gateway route owner")
-        if owner in ("control", "onboarding", "udp", "ingestion", "semantic"):
+        if owner in (*evidence.PROFILES, "control", "onboarding", "udp", "ingestion", "semantic"):
             # Spring has a single TLS listener. Do not send legacy cleartext to its port.
             upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
     if "certificateSettings" in site["access"]:
@@ -337,6 +370,11 @@ def tokens(site, index, routes, exchange):
         for value in mapping.values():
             scopes[role].update(value.split())
     if "control" in a["clients"]:
+        files["onboarding"]["udp-identity"] = IDENTITY
+        scopes["onboarding"].add(IDENTITY)
+        for role in evidence.profiles(site):
+            files[role] = {"policy": POLICY}
+            scopes[role].add(POLICY)
         files["control"] = {"policy": POLICY}
         scopes["control"].add(POLICY)
     scopes["mcp"].update((POLICY, "mcp.attempt.recover"))
@@ -460,7 +498,7 @@ def prepare(site, folder, staging, uids):
     require(a["statePort"] != site["modules"]["mcp"]["port"] and
             all(0 < m["port"] <= 65535 for m in site["modules"].values()), "Listener port")
     clients, pins = a["clients"], a["pins"]
-    control = " control" if "sources" in a["control"] else ""
+    control = " control " + " ".join(evidence.PROFILES) if "sources" in a["control"] else ""
     fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + control + (" certificates" if cert else ""))
     fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8"+control)
     fields(a["control"], "container port" + (" uid ip image sources" if control else ""))
@@ -510,7 +548,9 @@ def prepare(site, folder, staging, uids):
     producers = {}
     for role in sorted(files):
         owner = "onboarding" if role == "authorization" else role
-        if role == "control":
+        if role in evidence.PROFILES:
+            directory, gid = site["root"]+"/"+role+"-tokens", evidence.profiles(site)[role]["uid"]
+        elif role == "control":
             directory, gid = site["root"]+"/control-tokens", a["control"]["uid"]
         elif role == "certificates":
             directory, gid = tokens_root, cert["gid"]

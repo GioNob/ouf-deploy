@@ -429,7 +429,7 @@ def sample(table, role, *, trust_only=False):
                 require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
         if service == "mcp":
             files.append((root/"ca.pem", "/trust/ca.pem"))
-        elif service == "control":
+        elif service == "control" or service.endswith("-acquisition-reader"):
             files.append((root/"truststore", "/trust/cacerts"))
         elif "command" in app:
             home = "onboarding" if service == "onboarding" else "ouf"
@@ -554,7 +554,7 @@ def verify_live(table, role, actual):
     def verify():
         inv = table["inventory"]
         for service in dict.fromkeys(map(flow.service, participants)):
-            if service == "control" or service != "mcp" and "command" in inv["docker"].get(service, {}):
+            if service == "control" or service.endswith("-acquisition-reader") or service != "mcp" and "command" in inv["docker"].get(service, {}):
                 with checking(service, "JAVA_TRUST"):
                     check_java_trust(inv, service)
         if ready(table, role, 60) != actual:

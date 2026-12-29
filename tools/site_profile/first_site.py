@@ -152,6 +152,8 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                 application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
     clients.update(control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    from .evidence import PROFILES
+    clients.update({role: "ouf-"+role for role in PROFILES})
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
     if "publisher" in settings:
         data.update(publisher=settings["publisher"], ipaCode=settings["ipaCode"],

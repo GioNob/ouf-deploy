@@ -15,6 +15,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from scripts.a5 import evidence
 from scripts.a5.lettura import reader_name
 from tools.cert_autorenew import authority, flow, identity, runtime
 from tools.module_release import flyway, instance, postgres
@@ -122,6 +123,27 @@ class Installed:
                and all(re.fullmatch("[a-z_][a-z0-9_]{0,62}", name) for name in (db, role))
                and (db, role) == tuple(self.site["modules"][module][k] for k in ("database", "role")),
                "destinazione SQL discordante, verificare istanza e ricevute")
+        spec = self.batch.get("readers", {}).get(module+"-acquisition-reader")
+        if spec:
+            username, _, schema, tables = evidence.binding(batch, module)
+            # Only the CONNECT granted to the exact attested read-only role
+            # is compatible with owner isolation. Never exempt PUBLIC.
+            permitted = (f"grantee=(SELECT oid FROM pg_roles WHERE rolname='{username}') "
+                         "AND privilege_type='CONNECT' AND NOT is_grantable")
+            if statement == postgres.GENERATION_SQL:
+                statement = statement.replace("AND grantee<>r.oid)", "AND grantee<>r.oid AND NOT ("+permitted+"))")
+            elif statement == ACL:
+                statement = statement.replace("grantee<>d.datdba)", "grantee<>d.datdba AND NOT ("+permitted+"))"
+                                              +" AND "+evidence.predicate(batch, module))
+            else:
+                from .prove_data import GRANTS
+                if statement == GRANTS:
+                    allowed = f"""AND NOT (g.grantee=(SELECT oid FROM pg_roles WHERE rolname='{username}')
+                      AND NOT g.is_grantable AND g.nspname='{schema}' AND g.sub=0
+                      AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE') OR
+                      (g.class='pg_class'::regclass AND g.privilege='SELECT'
+                       AND g.oid IN (SELECT oid FROM pg_class WHERE relname IN {tables}))))"""
+                    statement = statement.replace("/* reader grants */", allowed)
         reader = "read_"+module if self.bench else reader_name(module, rec)
         args = [*instance.local(peer, cid), "-d", db, "-v", "role="+role,
                 "-v", "reader="+reader, "-v", "oid="+str(rec["databaseOid"])]
@@ -239,6 +261,13 @@ class Installed:
         if role == "gateway" and not self.bench:
             expected.add(self.site["recovery"]["etcd"]["network"])
         net = networks.get(inv["network"], {})
+        if role in self.batch.get("readers", {}):
+            spec = self.batch["readers"][role]
+            if net.get("IPAddress") != spec["ip"] or spec["container"] not in (net.get("Aliases") or []):
+                return False
+            mounts = json.loads(runtime.docker(inv, "inspect", "-f", "{{json .Mounts}}", spec["container"]))
+            if not evidence.readonly(mounts, spec):
+                return False
         if role in self.batch["modules"]:
             wanted = self.batch["modules"][role]["networks"][inv["network"]]
             if not set(wanted["aliases"]) <= set(net.get("Aliases") or []):

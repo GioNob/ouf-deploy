@@ -7,7 +7,7 @@ from uuid import UUID
 from tools.iam_profile.plan import csv_additions
 from tools.module_release.contract import digest
 from tools.row_model_profiles import fields, load, require
-from . import access
+from . import access, evidence
 from .generate import _json, _write
 
 ADMIN = "authorization.policy.admin"
@@ -17,6 +17,11 @@ OPERATIONAL = {cap: (owner, scope)
                for op, scope in (("summary", "operations.status.read"), ("incidents", "operations.incident.read"))
                for owner, cap in (("ingestion", scope), ("mcp", "ouf.operations."+op),
                                   ("gateway", "ouf.gateway.operations."+op), ("ingestion", "ouf.ingestion.operations."+op))}
+ACQUISITION = {
+    "ingestion": ("ingestion.run.read", "ingestion.contract.read", "ingestion.lineage.read"),
+    "udp": ("lineage.object.read", "lineage.property.read", "urban.object.read"),
+}
+DETAIL = ("ingestion.operations.read", "operations.incident.explain")
 FIRST = ("authorization.permissions.read", "authorization.permissions.propose")
 THS_ONLY = {"codelist.doubt.read", "codelist.doubt.decide"}
 ROLES = {
@@ -24,7 +29,8 @@ ROLES = {
                  "Serve per preparare righe, chiavi, colonne e significati.", """
         ouf.managed-source.file.upload ouf.managed-source.file.profile ouf.managed-source.preview
         ouf.managed-source.onboarding.create ouf.managed-source.onboarding.read
-        ouf.managed-source.onboarding.review.prepare ouf.source.analysis.table-review.read
+        ouf.managed-source.onboarding.review.prepare ouf.onboarding.revision.prepare ouf.onboarding.revision.read
+        ouf.source.analysis.table-review.read
         ouf.source.analysis.table-review.patch ouf.source.analysis.table-review.submit
         ouf.source.analysis.table-review.confirm ouf.semantic.search ouf.semantic.search.batch
         ouf.semantic.consultation.read ouf.semantic.discovery ouf.semantic.discovery.status
@@ -172,7 +178,13 @@ def prepare(site, onboarding, mcp, gateway):
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
     if "control" in site["access"]["clients"]:
         manifest = _json((mcp/"internal/manifest/capabilities.json").read_bytes(), "MCP")
-        for cap, (owner, scope) in OPERATIONAL.items():
+        services.add(access.IDENTITY)
+        entries[access.IDENTITY] = dict(ownerRef="udp", descriptor=dict(capabilityId=access.IDENTITY,
+                                       operation="READ", allowedActors=["SERVICE"], requiredScope=access.IDENTITY))
+        reads = {cap: (owner, cap) for owner, caps in ACQUISITION.items() for cap in caps}
+        reads.update({cap: ("ingestion", cap) for cap in DETAIL})
+        reads["ouf.system.status"] = ("mcp", "operations.status.read")
+        for cap, (owner, scope) in (OPERATIONAL | reads).items():
             if owner == "mcp":
                 item, = [v for v in manifest["capabilities"] if v["capabilityId"] == cap]
                 require(item["publicationState"] == "ACTIVE" and item["requiredAuthorizationCapability"] == scope
@@ -270,7 +282,16 @@ def compile_policy(site, plan):
 
     grants = [service(row) for row in BASE]
     if "control" in a["clients"]:
-        grants.append(service(("control", access.POLICY, None, None)))
+        grants.extend(service((role, access.POLICY, None, None)) for role in ("control", *evidence.PROFILES))
+        grants.append(service(("onboarding", access.IDENTITY, "identity-preflight", None)))
+        # Bootstrap governed by the approval of the exact bundle. Both owners
+        # check the detail level, UDP also requires an explicit data label.
+        for cap in (*DETAIL, *(c for group in ACQUISITION.values() for c in group)):
+            limits = {} if cap in DETAIL else dict(allowedDataLabels=["OPEN"])
+            grants.append(grant("d213-evidence-"+cap, cap, externalRoleRef=roles["amministratore"],
+                                allowedDetailLevels=["TENANT_OPERATIONAL"], **limits))
+        grants.append(grant("d213-system-status", "ouf.system.status", externalRoleRef=roles["amministratore"],
+                            allowedDetailLevels=["PUBLIC_OPERATIONAL"]))
         for cap in OPERATIONAL:
             for level in ("base", "detail"):
                 detail = dict(allowedDetailLevels=["TENANT_OPERATIONAL"]) if level == "detail" else {}

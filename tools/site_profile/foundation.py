@@ -37,9 +37,10 @@ def key(path, gid=0, binary=False):
 
 
 def certificate_pins(installation, *, control=True):
+    from .evidence import PROFILES
     from tools.cert_autorenew.identity import pin
     return {role: pin(f"spiffe://{installation}/ouf/{role}")
-            for role in (*MODULES, "authorization", "gateway", "m8", *(["control"] if control else []))}
+            for role in (*MODULES, "authorization", "gateway", "m8", *(["control", *PROFILES] if control else []))}
 
 
 def certificate_inputs(site, pg_uid):
@@ -48,6 +49,9 @@ def certificate_inputs(site, pg_uid):
     specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
                                  for role in (*roles, "iam", "public", "postgres")}
     if "control" in roles:
+        from .evidence import profiles
+        for role, reader in profiles(site).items():
+            specs[role].update(uid=reader["uid"], certificate=f"{site['root']}/{role}/{role}.pem")
         specs["control"].update(uid=a["control"]["uid"], certificate=site["root"]+"/control/control.pem")
     specs["postgres"]["uid"] = pg_uid
     for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):

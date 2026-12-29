@@ -71,6 +71,8 @@ def properties(site, ctx, role):
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
+        if "control" in c:
+            root["ouf.onboarding.udp-identity"] = dict(gateway_url=public, token_file=tokens+"udp-identity")
         root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,

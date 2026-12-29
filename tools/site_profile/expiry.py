@@ -14,6 +14,8 @@ CSV_DAYS, CSV_NOTICE = 90, 30
 UNKNOWN = "da verificare"
 R3 = Path("/var/lib/ouf-r3-cert-renewal/status.json")
 IMPACT = {
+    "ingestion-acquisition-reader": "il chatbot non può verificare le consegne",
+    "udp-acquisition-reader": "il chatbot non può verificare la materializzazione",
     "control": "il chatbot non riceve stato e incidenti del Gateway",
     "gateway": "si interrompono le chiamate interne tra servizi",
     "public": "gli utenti non raggiungono il sito in HTTPS",
@@ -38,7 +40,11 @@ R3_ROLES = {"r3-provider", "r3-southbound", "r3-ca"}
 
 
 def required(rows):
-    return IMPACT.keys() - R3_ROLES if R3_ROLES.isdisjoint(rows) else IMPACT.keys()
+    expected = set(IMPACT)
+    readers = {name for name in expected if name.endswith("-acquisition-reader")}
+    if readers.isdisjoint(rows):
+        expected -= readers
+    return expected - R3_ROLES if R3_ROLES.isdisjoint(rows) else expected
 
 
 def threshold(seconds, alerts=(7, 14, 30, 60)):

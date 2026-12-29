@@ -22,7 +22,8 @@ def request(address, port, path, context=None, hostname=None, method="GET"):
         with socket.create_connection((address, port), timeout=5) as raw:
             with context.wrap_socket(raw, server_hostname=hostname) if context else raw as channel:
                 host = hostname or address
-                channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
+                media = "Content-Type: application/json\r\n" if method == "POST" else ""
+                channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{media}Content-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
                 with http.client.HTTPResponse(channel) as response:
                     response.begin()
                     if response.status >= 500 or response.status in (408, 425, 429):

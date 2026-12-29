@@ -180,7 +180,7 @@ def certificates(src, report, patience):
         if rows[role].get("verify") not in rows or role in ("public", "iam", "postgres"):
             continue
         client = "authorization" if role == "m8" and "authorization" in rows else rows[role]["verify"]
-        path, method = (REVOKE, "POST") if role == "m8" else (READY if role in modules and role != "mcp" else "/", "GET")
+        path, method = (REVOKE, "POST") if role == "m8" else (READY if (role in modules or role in src.batch.get("readers", {})) and role != "mcp" else "/", "GET")
         point = "ascolto "+role
         with report.reading(3, point), stranger(["URI:"+rows[client]["uri"], "DNS:"+client]) as forged:
             own = src.listener(table, role, client)

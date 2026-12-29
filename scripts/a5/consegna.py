@@ -29,10 +29,12 @@ IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8", "control")
 SOURCES = {
     "onboarding": ["contracts/row-control-routes.schema.json",
                    *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
-    "gateway": ["contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
+    "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
                 "tools/gateway_operational_collector.py",
                 *("ouf-config/capabilities/"+n+".yaml" for n in authorization.GATEWAY_CAPABILITIES)],
-    "mcp": ["internal/manifest/capabilities.json"],
+    "mcp": ["internal/manifest/capabilities.json", "internal/manifest/codelist_doubts.json",
+            "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
+            "internal/kernel/profile_analysis.go", "internal/kernel/kernel.go", "internal/kernel/wait.go"],
 }
 README = """# Prima installazione A5 senza R3
 
@@ -320,6 +322,9 @@ def build(folder, param=None):
         data = read(folder/RAW)
         check_raw(p, folder, data, files)
         generated = render(p, folder, data)
+        d213.check_delivery(json.loads(generated["ingressi/sito.json"]), folder/"inbox",
+                            json.loads(generated["ingressi/policy.json"]),
+                            [folder/"sorgenti"/k for k in ("onboarding", "mcp", "gateway")])
         for name in files.keys() - data["files"].keys() - generated.keys() - {RAW}:
             errors.append(name+" — rimuovere il file estraneo alla consegna")
         for name, raw in generated.items():
