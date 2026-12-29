@@ -55,7 +55,7 @@ def args(site):
         "ouf.summary.receipt-key-file": "/config/receipt", "ouf.summary.tenant-id": site["tenant"],
         "ouf.summary.issuer": urls["issuer"], "ouf.summary.audience": site["audience"],
         "ouf.summary.workload": site["client"],
-        "ouf.authorization.registry-url": urls["public"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
+        "ouf.authorization.registry-url": urls["services"]+"/internal/capabilities/v1/authorization/policy-bundle/active",
         "ouf.authorization.registry-token-file": "/tokens/control/policy",
     }
     return ["--network", site["postgres"]["network"], "--ip", c["ip"], "--network-alias", c["container"],

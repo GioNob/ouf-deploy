@@ -130,6 +130,8 @@ def validate_profile(p, path=Path):
 def validate(p):
     validate_profile(p)
     peer = instance.approved(p)
+    require(peer.get("databaseRoles", {}).get(p["module"]) == [p["database"], p["role"]],
+            "DATABASE_ROLE_NOT_ADMITTED")
     check_source(peer)
     return peer
 

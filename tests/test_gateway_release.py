@@ -2330,6 +2330,32 @@ class Phases(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(token.encode(), path.read_bytes())
 
+    def test_ingress_follows_reviewed_selectors_and_return(self):
+        binding = dict(port=8443)
+        values = {operation.PUBLIC: "site.invalid", operation.INTERNAL: "private.invalid"}
+        def body(uri, exposure):
+            return dict(uri=uri, methods=["GET"], labels={"ouf-exposure": exposure})
+
+        plan = dict(ingress=binding, rows=[
+            dict(kind="routes", id="added", before=None, after=body("/new", "public")),
+            dict(kind="routes", id="removed", before=body("/old", "public"), after=None),
+            dict(kind="routes", id="private", before=None, after=body("/private", "internal"))])
+        for phase, path in (("apply", "/new"), ("return", "/old")):
+            release = operation.GatewayRelease.__new__(operation.GatewayRelease)
+            release.req = dict(phase=phase, run="10", releaseRun="9")
+            release.root, release.path, release.head = self.root, self.root, self.root/"head"
+            release.profile, release.projection = dict(values=values), dict(ingress=binding)
+            events = []
+            release.writes = Mock(return_value=[])
+            release.check_state = lambda *a: events.append("verified")
+            def publish(pin, routes, domain):
+                self.assertEqual((pin, domain), (binding, "site.invalid"))
+                events.append([r["uri"] for r in routes])
+            with patch.object(operation, "publish_ingress", publish), patch.object(operation, "save"), \
+                    patch("module_release.operation.confirm"):
+                release.transition(Mock(), plan, {}, {}, {})
+            self.assertEqual(events, [[], "verified", [path]])
+
     def test_apply_then_separately_reviewed_return(self):
         req = self.plan()
         def check_snapshot(*_):

@@ -52,6 +52,8 @@ WITH objects AS (
  WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','f','S')
 )
 SELECT json_build_object(
+ 'hba',encode(sha256(pg_read_binary_file(current_setting('hba_file'))),'hex'),
+ 'hbaValid',NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL),
  'ownerOnly',d.datallowconn AND d.datacl IS NOT NULL AND
    (SELECT array_agg(privilege_type ORDER BY privilege_type COLLATE "C")
     FROM aclexplode(d.datacl) WHERE grantee=d.datdba) = ARRAY['CONNECT','CREATE','TEMPORARY']
@@ -140,7 +142,13 @@ class Installed:
         facts = self.sql(module, postgres.GENERATION_SQL)
         expect(facts["system"] == self.batch["instanceReceipt"]["system"],
                "istanza SQL diversa, verificare la generazione")
-        return facts, self.sql(module, ACL)
+        acl = self.sql(module, ACL)
+        pg = self.site["postgres"]
+        pairs = {name: [m["database"], m["role"]] for name, m in self.site["modules"].items()}
+        expected = instance.hba_rules(dict(pg, databaseRoles=pairs))+"\n"
+        expect(acl.pop("hba") == d213.sha(expected.encode()) and acl.pop("hbaValid") is True,
+               "pg_hba diverso dal profilo o non valido, controllare le coppie banca e ruolo")
+        return facts, acl
 
     def schema_matches(self, module):
         migration = self.batch["modules"][module]["migration"]
@@ -164,17 +172,16 @@ class Installed:
         return self.sql("onboarding", ACTIVE)
 
     def routes(self, bundle):
+        from tools.site_profile.foundation import ingress_rows
+        _, public, _ = runtime.apisix_document(self.base/"public/apisix.yaml", "public")
+
+        def check_public():
+            expect(set(public) == {"routes", "ssls"} and public["routes"] == ingress_rows(self.site, bundle["resources"]),
+                   "filtro pubblico diverso dal catalogo, verificare anche host, metodi e destinazione")
         if self.bench:
-            rows = []
-            for role in ("public", "gateway"):
-                _, config, _ = runtime.apisix_document(self.base/role/"apisix.yaml", role)
-                allowed = ({self.site["domain"]} if role == "public" else
-                           {self.site["access"][key] for key in ("privateHost", "exchangeHost")})
-                for body in config["routes"]:
-                    expect(body.get("host", self.site["domain"]) in allowed,
-                           "rotta sull'ingresso diverso, verificare la configurazione del banco")
-                    rows.append((body["id"], {k: v for k, v in body.items() if k != "id"}))
-            return rows
+            check_public()
+            _, config, _ = runtime.apisix_document(self.base/"gateway/apisix.yaml", "gateway")
+            return [(body["id"], {k: v for k, v in body.items() if k != "id"}) for body in config["routes"]]
 
         # A2 ha import assoluti come programma autonomo.
         tools = Path(__file__).resolve().parents[1]
@@ -195,6 +202,9 @@ class Installed:
             chatbot_routes(bundle, profile["values"], "APERTO")
         except GatewayHeld:
             raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
+        self.disabled_routes = {r["id"] for r in bundle["resources"]
+                                if r["kind"] == "routes" and r["body"].get("status") == 0}
+        check_public()
         with connect(profile) as (admin, _):
             return [(key, body_of(body)) for key, body in admin.list_routes().items()]
 
@@ -336,12 +346,37 @@ class Installed:
         name = self.batch["recovery"]["services"][role]["name"]
         return runtime.docker(dict(socket=self.site["dockerSocket"]), *args, name)
 
+    def isolated_etcd(self):
+        services = self.batch["recovery"]["services"]
+        network = services["etcd"]["network"]
+        if network != self.site["recovery"]["etcd"]["network"] or network == services["gateway"]["network"]:
+            return False
+        fmt = ("[{{json .Id}},{{json .Name}},{{json .Driver}},{{json .Internal}},"
+               "{{json .Containers}}]")
+        ident, name, driver, internal, members = json.loads(runtime.docker(
+            dict(socket=self.site["dockerSocket"]), "network", "inspect", "-f", fmt, network))
+        if (name != network or driver != "bridge" or internal is not True
+                or not re.fullmatch("[0-9a-f]{64}", ident) or len(members) != 2):
+            return False
+        for role in ("gateway", "etcd"):
+            fmt = ("[{{json .Id}},{{json .State.Running}},{{json .NetworkSettings.Networks}},"
+                   "{{json .HostConfig.PortBindings}},{{json .HostConfig.PublishAllPorts}}]")
+            cid, running, networks, ports, publish = json.loads(self.service(role, "inspect", "-f", fmt))
+            expected = {network} if role == "etcd" else {network, services["gateway"]["network"]}
+            if (not running or ports or publish or networks.keys() != expected
+                    or networks[network]["NetworkID"] != ident
+                    or members.get(cid, {}).get("Name") != services[role]["name"]):
+                return False
+        return True
+
     def declared_ports(self):
         ssh = subprocess.run(["/usr/sbin/sshd", "-T"], capture_output=True, check=True, timeout=10).stdout.decode()
         host = {"ssh": int(re.search(r"(?m)^port (\d+)$", ssh)[1]), "public": self.site["gatewayPort"]}
         services = {role: {row["port"]} for role, row in self.batch["recovery"]["services"].items() if "port" in row}
         for role, row in self.document("tls.json")["inventory"]["docker"].items():
             services.setdefault(role, set()).add(row["port"])
+        if "gateway" in services:
+            services["gateway"].add(self.site["gatewayPort"])
         if "iam" in services:
             host["iam"] = self.site["iamPort"]
         cfg = self.document("storage.json")
@@ -391,9 +426,36 @@ class Installed:
             except (FileNotFoundError, ProcessLookupError):
                 pass
 
+    def variable_inputs(self, role):
+        """Only the exact assignment for the original service may be reported as expected."""
+        from tools.module_release import generation
+        if role in self.batch["modules"]:
+            profile = self.batch["modules"][role]
+            stamp = profile["generation"]["bootstrapSha256"]
+            expect(re.fullmatch("[a-f0-9]{64}", stamp) and stamp == self.batch["receipts"][role]["planSha256"],
+                   "riferimento bootstrap diverso")
+            value = read(self.base/"journal"/("bootstrap-"+stamp)/"password").decode("ascii")
+            projected = generation.project_environment(profile, value)
+            return [k+"="+v for k, v in projected.items() if value and value in v]
+        folder = self.iam_environment().parent
+        files = {"iam": ["iam.env"], "gateway": ["gateway.env"] if self.bench else ["gateway.env", "admin.env"]}
+        return [line for name in files.get(role, ()) for line in read(folder/name).decode().splitlines()
+                if line.partition("=")[0] in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "OIDC_SECRET", "OUF_ADMIN")
+                or role == "gateway" and line.partition("=")[0].endswith("_KEY")]
+
     def variables(self, role):
-        return self.service(role, "inspect", "-f",
-                            "{{json .Config.Env}} {{json .Config.Cmd}} {{json .Config.Labels}} {{json .Args}}")
+        fmt = "[{{json .Config.Env}},{{json .Config.Cmd}},{{json .Config.Labels}},{{json .Args}}]"
+        env, *other = json.loads(self.service(role, "inspect", "-f", fmt))
+        expected = {digest(line) for line in self.variable_inputs(role)}
+        remaining, matched = [], 0
+        for line in env or []:
+            stamp = digest(line)
+            if stamp in expected:
+                matched += 1
+                expected.remove(stamp)
+            else:
+                remaining.append(line)
+        return json.dumps([remaining, *other]).encode(), matched
 
 
 def sockets(name, table, first_free):

@@ -552,7 +552,7 @@ def gateway(root, site, cfg, out, label):
         private = role == "gateway"
         # Same shape as the server: the Gateway holds every route, the ingress only forwards.
         rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"] if private \
-            else foundation.ingress_rows(site)
+            else foundation.ingress_rows(site, routes)
         require(rows, "Rotte "+role)
         folder = base/role
         folder.mkdir(exist_ok=True)
@@ -569,7 +569,7 @@ def gateway(root, site, cfg, out, label):
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
-            "-ec",foundation.APISIX_START])
+            "-ec",foundation.APISIX_START if private else foundation.PUBLIC_START])
 
 
 def start_control(root, site, label):

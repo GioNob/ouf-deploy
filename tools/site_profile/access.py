@@ -35,6 +35,7 @@ def origins(site):
     issuer = "https://" + site["iamHost"] + ("" if site["iamPort"] == 443 else ":" + str(site["iamPort"]))
     public = "https://" + site["domain"] + ("" if site["gatewayPort"] == 443 else ":" + str(site["gatewayPort"]))
     return dict(issuer=issuer + "/realms/" + site["realm"], public=public,
+                services=f"https://{a['privateHost']}:{site['gatewayPort']}",
                 private=f"https://{a['privateHost']}:{a['privatePort']}",
                 exchange=f"https://{a['exchangeHost']}:{a['privatePort']}",
                 m8=f"https://{a['m8Host']}:{a['m8Port']}")
@@ -140,6 +141,8 @@ def verified(folder, candidate, computed):
 
 def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
+    from .foundation import ingress_rows
+    ingress_rows(site, bundle["resources"])
     projected = copy.deepcopy(bundle)
     destinations = {(row["container"], row["port"]): name for name, row in site["modules"].items()}
     ctrl = site["access"].get("control")
@@ -262,7 +265,7 @@ def route_index(resources, site, data):
         if path == data["path"] + "/*":
             require(labels.get("ouf-file-stem") == data["fileStem"] and body["host"] == site["domain"],
                     "Open data route")
-        if body.get("host", site["domain"]) == site["domain"]:
+        if labels.get("ouf-exposure") == "public" and body.get("status", 1) == 1:
             public.add(path)
         if body.get("host") not in (a["privateHost"], a["exchangeHost"]):
             continue
@@ -580,7 +583,7 @@ def check(site, ctx, profiles, staging):
         expected = dict(ctx["env"][role])
         if role == "mcp":
             expected.update(csv_config.mcp(site, ctx))
-            base = ctx["urls"]["public"] + "/internal/capabilities/v1/"
+            base = ctx["urls"]["services"] + "/internal/capabilities/v1/"
             expected.update(MCP_GATEWAY_ENDPOINT=base+"execute", MCP_GATEWAY_RECOVERY_ENDPOINT=base+"recovery",
                             MCP_AUTHORIZATION_BUNDLE_ENDPOINT=base+"authorization/policy-bundle/active",
                             MCP_OIDC_CLIENT_ID=site["client"],
@@ -604,7 +607,7 @@ def check(site, ctx, profiles, staging):
             if role == "onboarding":
                 baseline["ouf.runtime-publications.tenant-id"] = site["tenant"]
             else:
-                baseline["ouf.authorization.registry-url"] = (ctx["urls"]["public"] +
+                baseline["ouf.authorization.registry-url"] = (ctx["urls"]["services"] +
                     "/internal/capabilities/v1/authorization/policy-bundle/active")
             if role == "udp":
                 baseline["ouf.udp.codelist-index-directory"] = "/stato/indice"

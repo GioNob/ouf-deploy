@@ -8,7 +8,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, public_routes
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -406,6 +406,50 @@ class RowAttempt:
         need(self.current() == self.record, WINDOW_DRIFT)
         self.record = dict(self.key, attempt=attempt, target=side, observed=stamp)
         save(self.receipt, self.record, replace=True)
+
+
+def ingress_selection(rows, side, values, port):
+    resources = [dict(kind="routes", id=r["id"], body=r[side]) for r in rows
+                 if r["kind"] == "routes" and r[side] is not None]
+    return public_routes(resources, values[PUBLIC], values[INTERNAL], port)
+
+
+def publish_ingress(binding, routes, domain):
+    """Update the standalone file under the same directory lock as certificate renewal."""
+    import fcntl
+    import os
+    from pathlib import Path
+    import stat
+    import tempfile
+    import yaml
+    path = Path(binding["path"])
+    need(path.is_absolute() and path.resolve() == path, "GATEWAY_INGRESS_PATH")
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o027, "GATEWAY_INGRESS_FILE")
+        doc = yaml.safe_load(path.read_bytes())
+        listener, = doc["ssls"]
+        need(set(doc) == {"routes", "ssls"} and listener["id"] == "public"
+             and listener["snis"] == [domain], "GATEWAY_INGRESS_LISTENER")
+        if doc["routes"] == routes:
+            return
+        doc["routes"] = routes
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            tmp = Path(out.name)
+            try:
+                out.write((yaml.safe_dump(doc)+"#END\n").encode())
+                out.flush()
+                os.fchown(out.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+                os.fsync(out.fileno())
+                os.replace(tmp, path)
+                os.fsync(directory)
+            finally:
+                tmp.unlink(missing_ok=True)
+    finally:
+        os.close(directory)
 
 
 class GatewayRelease:
@@ -871,6 +915,10 @@ class GatewayRelease:
             if photo:
                 plan["windowSnapshot"] = digest(photo)
             if self.projection:
+                if "ingress" in self.projection:
+                    plan["ingress"] = self.projection["ingress"]
+                    for side in ("before", "after"):
+                        ingress_selection(rows, side, self.profile["values"], plan["ingress"]["port"])
                 prior = current
                 if prior and not pending:
                     previous = read(self.root / prior["run"] / "gateway.snapshot")
@@ -994,7 +1042,19 @@ class GatewayRelease:
         admin.before_write = None
         old, new = ("before", "after") if forward else ("after", "before")
         attempted = []
+
+        def select(side):
+            return ingress_selection(rows, side, self.profile["values"], plan["ingress"]["port"])
+
+        def publish(selected):
+            need(plan["ingress"] == self.projection["ingress"], WINDOW_DRIFT)
+            publish_ingress(plan["ingress"], selected, self.profile["values"][PUBLIC])
+
         try:
+            if "ingress" in plan:
+                # Close removed selectors before changing their destination. Open additions last.
+                target = select(new)
+                publish([r for r in select(old) if r in target])
             for index, row in self.writes(rows, forward):
                 exact = row["action"] == "delete"
                 live, stamp = self.row_observation(admin, "pre-write-get", row, raw)
@@ -1025,6 +1085,8 @@ class GatewayRelease:
             self.check_state(admin, rows, new)
             if forward and "beforeRaw" in plan:
                 self.check_window_state(admin, plan)
+            if "ingress" in plan:
+                publish(target)
         except Exception as exc:
             if (self.projection and unavailable(exc, True)) or (isinstance(exc, Held) and str(exc) == WINDOW_DRIFT):
                 raise
@@ -1053,6 +1115,8 @@ class GatewayRelease:
                     if attempt:
                         attempt.close(old, stamp)
                 self.check_state(admin, rows, old)
+                if "ingress" in plan:
+                    publish(select(old))
                 save(self.path / (prefix + ".failure"), {"status": "RESTORED"})
                 self.finish_restoration(admin, plan, parent)
             except Exception as exc:

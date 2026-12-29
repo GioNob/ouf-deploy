@@ -205,7 +205,7 @@ def application(site, module, row, staging, binds, ctx=None):
     issuer = f"https://{site['iamHost']}{port}/realms/{site['realm']}"
     base = f"https://{site['domain']}:{site['gatewayPort']}/internal/capabilities/v1/"
     if ctx:
-        base = ctx["urls"]["public"] + "/internal/capabilities/v1/"
+        base = ctx["urls"]["services"] + "/internal/capabilities/v1/"
     policy = base + "authorization/policy-bundle/active"
 
     def mount(name, target, pin=None):
@@ -453,6 +453,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         pg["initialImage"] = old["image"]
     if "access" in site:
         pg.update(certFile=root + "/postgres-tls/server.crt", keyFile=root + "/postgres-tls/server.key")
+    pg["databaseRoles"] = {name: [m["database"], m["role"]] for name, m in site["modules"].items()}
     instance.validate_profile(pg, PurePosixPath)
     subnet = ipaddress.IPv4Network(pg["subnet"])
     plan = instance.instance_plan(pg, old["image"], old["networkId"], old.get("sourceSystem"), None)
@@ -664,6 +665,8 @@ def main(argv=None, *, baseline_frame=None):
                     cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":
                         cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
+                        cfg["d213Gateway"]["ingress"] = dict(path=site["root"]+"/public/apisix.yaml",
+                                                             port=a["privatePort"])
                 if args.semantic_service:
                     previous = copy.deepcopy(cfg)
                     previous["modules"].pop("mcp")
