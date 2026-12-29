@@ -219,7 +219,8 @@ class Services(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name in ("gateway.key","gateway.pem","ca.pem"):
             (folder/name).write_text("synthetic")
-        site = dict(access=dict(privatePort=9443))
+        site = dict(domain="x.example.test", gatewayPort=443, modules=dict(udp=dict(ip="192.0.2.3")),
+                    access=dict(privateHost="p.example.test", privatePort=9443, control=dict(ip="192.0.2.4")))
         config, listener = f.apisix(site,"gateway",folder,["x.example.test"],[],[])
         self.assertEqual(listener["client"]["ca"],"synthetic")
         self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])

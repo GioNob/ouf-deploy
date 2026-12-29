@@ -35,7 +35,10 @@ def publisher(folder, site):
         types[name] = kind
         return {"$installation": name}
     for name, spec in sorted(ROUTES.items()):
-        body = dict(methods=spec.methods.split(), plugins={})
+        # The Gateway catalogue declares this on every route. The ingress refuses a silent one.
+        body = dict(methods=spec.methods.split(), plugins={}, labels={"ouf-exposure":
+                    "internal" if spec.host or any(p.startswith(("/internal/","/api/internal/")) for p in spec.paths)
+                    else "public"})
         if spec.host:
             body["host"] = ref(spec.host)
         if len(spec.paths) == 1:
@@ -51,16 +54,16 @@ def publisher(folder, site):
         if name == "public-mcp-endpoint":
             body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
         if name == "public-open-data":
-            body["labels"] = {"ouf-file-stem":kit.access.open_data_settings(a["openData"])["fileStem"]}
+            body["labels"] |= {"ouf-file-stem":kit.access.open_data_settings(a["openData"])["fileStem"]}
         if spec.host == "gateway.sourceApi.internalHost" and body.get("uri") in controls:
             row = controls[body["uri"]]
-            body["labels"] = {"ouf-caller":row["producer"].lower()}
+            body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
         if name in kit.access.NATIVE:
             body["plugins"]["serverless-post-function"] = dict(functions=["OUF_CODELIST_NATIVE_BINDINGS"])
         if name in kit.access.CONTROL:
             body["plugins"]["serverless-post-function"] = dict(functions=["X-OUF-Operational-Receipt"])
-            body["labels"] = {"ouf-owner-key-env": ref("gateway.gatewayOperationalOwnerKeyEnv")}
+            body["labels"] |= {"ouf-owner-key-env": ref("gateway.gatewayOperationalOwnerKeyEnv")}
         rows.append(dict(kind="routes", id=name, body=body))
     return package(folder, rows, "c", types=types)
 
