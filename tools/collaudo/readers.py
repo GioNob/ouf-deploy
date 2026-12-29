@@ -1,6 +1,7 @@
 """Lettori locali. Le connessioni sono quelle della generazione installata."""
 import base64
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -10,15 +11,17 @@ import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
 from scripts.a5.lettura import reader_name
-from tools.cert_autorenew import authority, identity, runtime
+from tools.cert_autorenew import authority, flow, identity, runtime
 from tools.module_release import flyway, instance, postgres
 from tools.module_release.contract import Held, digest
 from tools.site_profile import access, d213, renew
 from .report import Drift, expect
+from .wire import Endpoint
 
 
 def read(path, limit=32 << 20):
@@ -290,6 +293,122 @@ class Installed:
         cfg = self.site["access"]["storage"]
         key = Path(cfg["root"])/cfg["spaces"]["onboarding.config"]["name"]/"issuer.pem"
         verify_token(token, profile, scope, key, time.time())
+
+    # Used by prova only. Nothing below runs in leggi.
+    def ingress(self, role):
+        parsed = urlsplit(access.origins(self.site)["issuer" if role == "iam" else role])
+        return Endpoint(parsed.hostname, parsed.port or 443, parsed.hostname,
+                        self.site["access"]["certificates"][role]["chain"])
+
+    def pair(self, table, role):
+        return tuple(spec["path"] for spec in table["rows"][role]["files"][:2])
+
+    def listener(self, table, role, owner):
+        row = table["rows"][role]
+        return Endpoint(runtime.inspect(table, role)[2], table["inventory"]["docker"][role]["port"], row["names"][0],
+                        str(self.base/"ca.pem"), self.pair(table, owner) if owner else ())
+
+    def store_listener(self, rows):
+        cfg, row = self.document("storage.json"), rows["storage"]
+        return Endpoint(cfg["ip"], cfg["renewal"]["port"], row["names"][0], rows[row["authority"]]["files"][0]["path"])
+
+    def deposit(self, cfg, auth, method, bucket, key, body):
+        from tools.storage import generation
+        generation.site.configure(Path(cfg["root"])/"site.json")
+        return generation.request(cfg, auth, method, bucket, key, body)
+
+    def optional_certificate(self, role):
+        name = role+".properties"
+        if name not in self.files:
+            return False
+        data = read(self.out/name)
+        expect(d213.sha(data) == self.files[name], "impronta diversa, riconciliare il file con D-213")
+        return re.search(rb"(?m)^server\.ssl\.client-auth\s*=\s*want\s*$", data) is not None
+
+    def iam_environment(self):
+        return self.base.parent/"iam.env" if self.bench else self.base/"servizi/iam.env"
+
+    def people(self, plan, patience):
+        from .people import People
+        return People(self, plan, patience)
+
+    def service(self, role, *args):
+        name = self.batch["recovery"]["services"][role]["name"]
+        return runtime.docker(dict(socket=self.site["dockerSocket"]), *args, name)
+
+    def declared_ports(self):
+        ssh = subprocess.run(["/usr/sbin/sshd", "-T"], capture_output=True, check=True, timeout=10).stdout.decode()
+        host = {"ssh": int(re.search(r"(?m)^port (\d+)$", ssh)[1]), "public": self.site["gatewayPort"]}
+        services = {role: {row["port"]} for role, row in self.batch["recovery"]["services"].items() if "port" in row}
+        for role, row in self.document("tls.json")["inventory"]["docker"].items():
+            services.setdefault(role, set()).add(row["port"])
+        if "iam" in services:
+            host["iam"] = self.site["iamPort"]
+        cfg = self.document("storage.json")
+        services.setdefault("storage", set()).update(
+            [cfg["renewal"]["port"], *(cfg[k] for k in ("master", "volume", "filer"))])
+        return dict(host=host, services=services)
+
+    def listeners(self, role=None):
+        pid = "self" if role is None else str(int(self.service(role, "inspect", "-f", "{{.State.Pid}}")))
+        if pid == "0":
+            raise TimeoutError
+        first_free = int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+        folder = Path("/proc")/pid/"net"
+        return {row for name in ("tcp", "tcp6", "udp", "udp6") if (folder/name).exists()
+                for row in sockets(name, (folder/name).read_text(), first_free)}
+
+    def secret_folders(self):
+        cfg, m8 = self.document("storage.json"), self.document("m8-init.json")
+        return sorted({self.base, Path(cfg["root"]), Path(m8["root"])}), {Path(cfg["root"])/cfg["dataDir"]}
+
+    def identifiers(self):
+        inv = dict(socket=self.site["dockerSocket"])
+        return set(runtime.docker(inv, "ps", "-aq", "--no-trunc").split())
+
+    def logs(self):
+        return [*sorted(self.batch["recovery"]["services"]), *([] if self.bench else ["sistema"])]
+
+    def log(self, name):
+        args = (["journalctl", "--boot", "--no-pager", "--output=cat", "--unit=ouf-*"] if name == "sistema" else
+                ["/usr/bin/docker", "--host", "unix://"+self.site["dockerSocket"], "logs",
+                 self.batch["recovery"]["services"][name]["name"]])
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            limit = threading.Timer(300, process.kill)
+            limit.start()
+            try:
+                yield from iter(lambda: process.stdout.readline(1 << 20), b"")
+            finally:
+                limit.cancel()
+                process.stdout.close()
+        if process.returncode:
+            raise TimeoutError
+
+    def commands(self):
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                yield path.read_bytes().replace(b"\0", b" ")
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+    def variables(self, role):
+        return self.service(role, "inspect", "-f",
+                            "{{json .Config.Env}} {{json .Config.Cmd}} {{json .Config.Labels}} {{json .Args}}")
+
+
+def sockets(name, table, first_free):
+    """Listeners in a kernel table, whose addresses are 32-bit words in host order."""
+    rows = set()
+    for line in table.splitlines()[1:]:
+        fields = line.split()
+        if fields[3] == ("0A" if name.startswith("tcp") else "07"):
+            host, port = fields[1].split(":")
+            raw = bytes.fromhex(host)
+            address = ipaddress.ip_address(b"".join(raw[i:i+4][::-1] for i in range(0, len(raw), 4)))
+            # An unbound UDP client looks like a listener on a temporary port.
+            if name.startswith("tcp") or int(port, 16) < first_free:
+                rows.add((name[:3], getattr(address, "ipv4_mapped", None) or address, int(port, 16)))
+    return rows
 
 
 def decode(value):

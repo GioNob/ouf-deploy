@@ -82,7 +82,8 @@ def parser():
     create.add_argument("--porta", type=int, default=2222)
     commands.add_parser("installa").add_argument("--stacca-durante", choices=PHASES)
     commands.add_parser("verifica").add_argument("--timeout", type=int, default=900)
-    for name in ("riavvia", "stacca", "collaudo", "diagnosi", "distruggi"):
+    commands.add_parser("collaudo").add_argument("modo", nargs="?", choices=("leggi", "prova"), default="leggi")
+    for name in ("riavvia", "stacca", "diagnosi", "distruggi"):
         commands.add_parser(name)
     return cli
 
@@ -264,11 +265,13 @@ class Bench:
             return self.verify(args.timeout)
         elif cmd == "collaudo":
             require(state == "verificata" and s["mode"] == "completa")
-            code, value = self.vm.ssh("collaudo", timeout=350)
+            probing = args.modo == "prova"
+            code, value = self.vm.ssh("collaudo", "prova", timeout=2760) if probing else self.vm.ssh("collaudo", timeout=350)
             if code == 255:
                 return 75
             require(code in (0, 2, 75))
-            counts = json.loads(value)
+            doc = json.loads(value)
+            counts = doc["conteggi"] if probing else doc
             require(type(counts) is list and len(counts) == 9 and all(
                 type(row) is list and len(row) == 3 and all(type(n) is int and 0 <= n < 1000000 for n in row)
                 for row in counts))
@@ -278,6 +281,15 @@ class Bench:
                      "Token", "Deposito e reti", "Segreti", "Percorso umano")
             self.audit = {area: dict(conformi=a, difformi=b, nonVerificabili=c)
                           for area, (a, b, c) in zip(areas, counts, strict=True)}
+            if probing:
+                left = {k: doc[k] for k in ("attese", "incomplete")}
+                require(all(type(n) is int and 0 <= n < 1000000 for n in left.values()))
+                self.audit.update(left)
+                # Constant messages and declared names, readable only for the invented site.
+                if s.get("synthetic"):
+                    require(all(row[0] in areas and row[2] in ("difforme", "non verificabile") and all(
+                        type(t) is str and len(t) <= 300 and t.isprintable() for t in row) for row in doc["righe"]))
+                    self.audit["righe"] = [" · ".join(row) for row in doc["righe"]]
             if code == 2:
                 self.save(result="errore")
             return code

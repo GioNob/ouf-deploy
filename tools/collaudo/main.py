@@ -1,28 +1,69 @@
 """Collaudo locale di una generazione D-213 installata."""
 import argparse
 import json
+import signal
+import sys
 from pathlib import Path
 
 from tools.module_release.contract import digest
 from . import checks
 from .readers import Installed
 from .report import AREAS, OK, UNKNOWN, Report, display
+from .wire import Patience
 
 
-# Questi requisiti non hanno un osservatore completo nella distinta attuale.
+# Che cosa resta fuori da leggi. La prova dichiara i propri limiti voce per voce.
 LIMITS = {
-    1: "effetti IAM, revoca, separazione HUMAN e tenant richiedono identità dedicate",
-    2: "manca la verifica applicativa per metodo, percorso e identità su ciascuna rotta",
-    3: "mancano prove di rifiuto TLS e continuità del rinnovo",
-    4: "mancano ACL attese per oggetto SQL e verifica delle connessioni applicative",
-    5: "mancano esiti dei consumatori, rotazione, refresh e logout",
-    6: "mancano autorizzazioni effettive S3, isolamento etcd e inventario completo degli ascolti",
-    7: "controllo limitato ai file dichiarati, log e processi non coperti",
+    1: "decisioni per ruolo, attore ed ente, provate solo con prova",
+    2: "risposte a rotte e metodi non dichiarati, provate solo con prova",
+    3: "rifiuto dei certificati estranei, provato solo con prova. La continuità del rinnovo non è coperta",
+    4: "tentativi fuori dallo schema e ACL per oggetto, provati solo con prova",
+    5: "rifiuto dei token non validi, revoca e uscita, provati solo con prova",
+    6: "isolamento degli spazi del deposito e porte in ascolto, provati solo con prova",
+    7: "registri, righe di comando e variabili, letti solo con prova",
     8: "la prova con effetti persistenti è separata nel passo percorso del banco",
 }
 
 
-def run(root, mode, bench=False, *, factory=Installed):
+def prove(src, report, patience):
+    """The temporary users exist only inside this block, whatever stops it."""
+    from . import prove_access, prove_data, prove_network
+    marker = ""
+
+    def local():
+        nonlocal marker
+        with report.reading(2, "ingresso pubblico"):
+            marker = prove_network.routes(src, report, patience)
+        for area, name, check in ((3, "certificati dei servizi", prove_network.certificates),
+                                  (6, "porte in ascolto", prove_network.ports),
+                                  (4, "privilegi dei ruoli", prove_data.databases),
+                                  (6, "spazi del deposito", prove_data.deposit)):
+            with report.reading(area, name):
+                check(src, report, patience)
+
+    done, access = False, None
+    with report.reading(1, "utenti di prova"):
+        access = prove_access.Access(src, report, patience)
+        with access.open():
+            with report.reading(1, "matrice dei permessi"):
+                access.matrix()
+            with report.reading(5, "token"):
+                access.tokens()
+            with report.reading(3, "legame token e certificato"):
+                access.workloads()
+            done = True
+            local()
+            # Last, because it waits for the end of the declared lifetime.
+            with report.reading(5, "scadenza"):
+                access.expiry()
+    if not done:
+        local()
+    with report.reading(7, "ricerca dei valori riservati"):
+        prove_data.confidential(src, report, patience, marker,
+                                access.people.known() if access else ())
+
+
+def run(root, mode, bench=False, *, factory=Installed, patience=None):
     report = Report(mode)
     src = None
     with report.reading(0, "profilo e distinta"):
@@ -41,11 +82,12 @@ def run(root, mode, bench=False, *, factory=Installed):
             with report.reading(1, "metadati pubblici"):
                 src.discovery()
                 report.add(1, "metadati pubblici IAM e MCP", OK)
+            prove(src, report, patience or Patience())
     for i, area in enumerate(AREAS[1:], 1):
         if i != 8 and not any(r["area"] == area for r in report.rows):
             report.add(i, "copertura", UNKNOWN, "mancano gli input o il lettore dell'area")
-        if mode == "prova":
-            report.add(i, "D-241", UNKNOWN, LIMITS[i])
+    if mode == "prova":
+        report.add(8, "percorso completo", UNKNOWN, LIMITS[8])
     return dict(report.result(), limiti={AREAS[k]: v for k, v in LIMITS.items()})
 
 
@@ -56,7 +98,16 @@ def main(argv=None):
     cli.add_argument("--banco", action="store_true", help="struttura della prova generale")
     cli.add_argument("--json", action="store_true", help="sola ricevuta su stdout")
     args = cli.parse_args(argv)
-    doc = run(args.radice.absolute(), args.modo, args.banco)
+    if args.modo == "prova":
+        # A stop from systemd, SSH or the keyboard still removes the temporary users.
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.default_int_handler)
+    try:
+        doc = run(args.radice.absolute(), args.modo, args.banco)
+    except KeyboardInterrupt:
+        print("Collaudo interrotto, ripetere", file=sys.stderr)
+        return 75
     if args.json:
         print(json.dumps(doc, allow_nan=False))
     else:

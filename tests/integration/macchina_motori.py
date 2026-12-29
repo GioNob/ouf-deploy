@@ -82,7 +82,7 @@ class Engine:
             try:
                 p.stdin.write(GUEST)
                 p.stdin.close()
-                line = p.stdout.readline(4096).strip()
+                line = p.stdout.readline(1 << 20).strip()
                 if cut and line == b"TAGLIO" and p.poll() is None:
                     cut()
                     return 0, ""

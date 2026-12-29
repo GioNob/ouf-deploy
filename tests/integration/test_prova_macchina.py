@@ -219,6 +219,19 @@ class Scenario(unittest.TestCase):
                 self.assertEqual(result["stato"], "verificata")
         with patch.object(self.vm, "ssh", return_value=(0, json.dumps([["NEVER_RENDER",0,0]]*9))):
             self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", rc=2)))
+        row = ["Rotte", "rotta x", "difforme", "motivo"]
+        doc = dict(conteggi=[[1,1,0]]*9, attese=0, incomplete=2, righe=[row])
+        with patch.object(self.vm, "ssh", return_value=(2, json.dumps(doc))) as ssh:
+            result = self.cli("collaudo", "prova", rc=2)["collaudo"]
+            self.assertEqual(ssh.call_args.args, ("collaudo", "prova"))
+            self.assertEqual((result["attese"], result["incomplete"]), (0, 2))
+            self.assertNotIn("righe", result)
+            state = self.work/"stato.json"
+            state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(synthetic=True)))
+            self.assertEqual(self.cli("collaudo", "prova", rc=2)["collaudo"]["righe"], [" · ".join(row)])
+            row[1] = "NEVER_RENDER\n"
+            ssh.return_value = (2, json.dumps(doc))
+            self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", "prova", rc=2)))
 
     def test_diagnostics_positive_list(self):
         self.ready()

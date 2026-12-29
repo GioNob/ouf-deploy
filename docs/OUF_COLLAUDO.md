@@ -2,8 +2,9 @@
 
 Il comando confronta una generazione D-213 installata con il suo profilo.
 Usarlo sull'host della generazione, dopo l'apertura del Gateway e dopo ogni
-rilascio che aggiorna la distinta. La versione 1 copre un sottoinsieme di D-241.
-La ricevuta distingue il risultato delle letture dai requisiti ancora da provare.
+rilascio che aggiorna la distinta. `leggi` confronta lo stato installato,
+`prova` aggiunge le richieste che devono essere respinte (D-241). La ricevuta
+distingue ciò che è provato da ciò che resta da provare, voce per voce.
 
 ## Esecuzione
 
@@ -30,11 +31,63 @@ certificati presentati. Servono gli strumenti locali dell'installazione,
 compresi OpenSSL, il runtime dei servizi e i relativi permessi di lettura.
 Durante un cambio di generazione ripetere la lettura dopo la stabilizzazione.
 
-**prova** aggiunge la lettura HTTPS dei metadati IAM e OAuth di MCP.
-Non crea identità e non modifica sessioni o ruoli. In questa versione restituisce
-75 se mancano prove D-241 e 2 se rileva una difformità. Non rilascia
-un'attestazione completa. Le operazioni con effetti restano nei passi separati
-del banco.
+**prova** esegue prima gli stessi confronti di `leggi`, poi le prove di rifiuto
+descritte sotto. Crea utenti temporanei in IAM e li toglie alla fine, anche dopo
+un errore, Ctrl+C, la chiusura della sessione SSH o un arresto ordinato. Dura
+almeno quanto un token, di norma 15 minuti, perché aspetta una scadenza vera.
+Non lanciarla durante un cambio di generazione o insieme a un'altra `prova`.
+
+## Prove di rifiuto
+
+Ogni rifiuto vale solo insieme alla richiesta gemella che deve riuscire. Se la
+gemella non riesce, la voce non è conforme. Capacità, ruoli, rotte, servizi,
+porte, banche e chiavi vengono dalla distinta e dai contratti.
+
+| Area | Prova | Limite dichiarato nella ricevuta |
+| --- | --- | --- |
+| Ruoli | Ogni capacità destinata a persone con ogni ruolo esterno, un utente senza ruoli del sito, uno di un altro ente, un account di servizio, nessun token e un token con chiave estranea | Le capacità che si esercitano solo creando dati, perché la prova positiva lascerebbe effetti. Restano al passo `percorso` del banco |
+| Token | Mancante, firma alterata, chiave estranea anche con scadenza, destinatario ed emittente diversi, destinatario diverso emesso da IAM, ruolo revocato, rinnovo dopo l'uscita, token dopo l'uscita alla scadenza | Emittente diverso con firma valida, perché servirebbe la chiave privata di IAM. Destinatario diverso quando il rifiuto è 403, perché può dipendere da attore o scope |
+| Rotte | Percorso casuale, ogni metodo non dichiarato, ogni rotta interna chiesta all'ingresso pubblico | Percorsi che non si ricostruiscono dal modello |
+| Certificati | Nessun certificato, certificato di un altro servizio, certificato di un'autorità creata sul momento, TLS precedente a 1.2, PostgreSQL senza TLS, token di un servizio con il certificato di un altro | La versione TLS minima non è dichiarata nella distinta. Un ascolto che chiede il certificato senza imporlo è segnalato |
+| Database | Per ogni ruolo accesso alle altre banche, privilegi e proprietari di ogni oggetto, tentativi di lettura, scrittura e creazione fuori dallo schema | I ruoli inerti, senza login e senza membri, sono contati in `copertura.grantRuoliInerti` |
+| Deposito e reti | Lettura e scrittura con la chiave di un altro modulo, chiave errata, porte in ascolto sull'host e nei contenitori | Porte interne ai contenitori senza dichiarazione. Accesso a etcd, separato solo dalla rete |
+| Segreti | Impronte dei valori installati e di quelli della prova cercate in registri, righe di comando e configurazione dei contenitori | Memoria dei processi e copie di sicurezza |
+
+I token non validi usano una chiave generata sul momento e cancellata subito.
+La chiave di IAM non viene letta. Un token già emesso resta valido fino alla sua
+scadenza anche dopo l'uscita, perché il Gateway lo verifica senza chiamare IAM.
+La prova misura durata e tolleranza in `copertura`.
+
+I tentativi SQL stanno in transazioni annullate. Nel deposito la prova riscrive
+gli stessi byte dell'oggetto sintetico creato dall'installazione. Se una scrittura
+vietata riesce, l'oggetto di prova viene tolto e la voce è difforme.
+
+La ricerca dei segreti confronta solo lunghezze e impronte. La ricevuta riporta
+il nome del file di origine e il punto in cui il valore compare, mai il valore.
+Il percorso casuale chiesto al Gateway deve comparire nei registri, altrimenti
+la ricerca non è dimostrata.
+
+### Utenti temporanei
+
+| Nome | Ruoli | Ente |
+| --- | --- | --- |
+| `ouf-collaudo-1`, `ouf-collaudo-2` e successivi | Uno per ogni ruolo IAM distinto del profilo, in ordine alfabetico. Con il profilo attuale sono cinque | Quello del sito |
+| `ouf-collaudo-senza-ruolo` | Nessuno | Quello del sito |
+| `ouf-collaudo-altro-ente` | Tutti i ruoli del profilo | `ouf-collaudo-altro-ente` |
+| `ouf-collaudo-revoca` | Un ruolo, tolto durante la prova | Quello del sito |
+| `ouf-collaudo-uscita` | Un ruolo, sessione chiusa durante la prova | Quello del sito |
+
+Con il profilo attuale sono nove. Hanno l'indirizzo `<nome>@collaudo.invalid`,
+il cognome `Utente temporaneo del collaudo` e una password casuale tenuta solo in
+memoria. Durante la prova uno di loro ha il ruolo di amministratore del sito.
+La rimozione riguarda solo gli utenti con nome, indirizzo e cognome di questo
+elenco. Un utente estraneo con lo stesso nome ferma la prova senza modifiche.
+Dopo un'interruzione forzata la `prova` successiva toglie i resti prima di
+iniziare. Gli eventi restano nei registri di IAM e dei servizi.
+
+Servono l'amministratore iniziale di IAM conservato dall'installazione e i
+permessi di root. Con un IAM preesistente le prove che richiedono utenti sono
+dichiarate non verificabili e le altre proseguono.
 
 ## Origine dei confronti
 
@@ -53,14 +106,14 @@ Il prodotto cartesiano usa i riferimenti di ruolo esterni distinti e tutte
 le capacità della policy dichiarata. Due ruoli locali con lo stesso riferimento
 IAM condividono la stessa riga. Una coppia senza grant indica l'assenza
 dell'assegnazione nel documento attivo. La decisione del servizio su una richiesta
-richiede una prova separata. Il confronto integrale della policy comprende
+è verificata da `prova`. Il confronto integrale della policy comprende
 anche i grant di servizio e i vincoli.
 
 Per i moduli Flyway il confronto riguarda versioni, script ed esiti con checksum.
 Per MCP comprende anche l'impronta dello schema. Il campo
 `copertura.oggettiSenzaMatriceACL` quantifica per modulo gli oggetti per i quali
 manca una dichiarazione completa dei privilegi. I conteggi non sono prove di
-conformità delle singole ACL.
+conformità delle singole ACL. Le verifica `prova`.
 
 ## Interpretazione
 
@@ -76,16 +129,22 @@ di copertura sono in `limiti`. Non salva ricevute su disco.
 | 75 | Attesa o controllo non verificabile | Leggere il motivo. Ripetere solo se la causa è transitoria o è stato ripristinato il lettore |
 | 2 | Una o più difformità, anche in presenza di attese | Confrontare il punto indicato con il contratto della stessa generazione |
 
-Una riga con zero prove non certifica l'area. I tempi di rinnovo e revoca,
-le decisioni di accesso, la continuità durante la rotazione e il percorso
-umano completo richiedono riscontri dedicati. Il comando non interpreta
+In 75 il campo `attese` conta i controlli da ripetere e `incomplete` quelli
+fermati da un lettore da riparare. Se sono entrambi zero restano solo limiti
+dichiarati, che una ripetizione non cambia. `prova` dichiara sempre almeno
+un limite, quindi non restituisce 0.
+
+Una riga con zero prove non certifica l'area. La continuità durante la rotazione
+e il percorso umano completo richiedono riscontri dedicati. Il comando non interpreta
 una risposta inattesa, un servizio indisponibile o una rotta assente come
 prova di rifiuto per autorizzazione.
 
 ## Integrazione
 
 La prova macchina completa richiama `leggi` dopo la verifica iniziale e dopo
-la verifica dell'ultimo stacco. Dal guest escono solo conteggi per area.
+la verifica dell'ultimo stacco. Per ultimo esegue `prova`, che fallisce per ogni
+difformità, attesa o lettura incompleta. Dal guest escono i conteggi per area e,
+solo con il custode sintetico, i punti non conformi con il loro motivo.
 La verifica già esistente usa la proiezione IAM della sessione sintetica
 per controllare anche lo scope di avvio.
 

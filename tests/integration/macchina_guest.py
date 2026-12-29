@@ -455,12 +455,17 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
         require(not small)
         root = Path(path)
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
-        result = sp.run([sys.executable, "-I", "-B", code/"scripts/ouf-collaudo", "leggi", root, "--json"],
-                        timeout=330, capture_output=True)
+        kind = "leggi" if phase == "-" else phase
+        # prova waits for the real end of a token, so it needs more than its declared lifetime.
+        result = sp.run([sys.executable, "-I", "-B", code/"scripts/ouf-collaudo", kind, root, "--json"],
+                        timeout=330 if kind == "leggi" else 2700, capture_output=True)
         doc = json.loads(result.stdout)
         require(doc["versione"] == "ouf.collaudo.v1" and doc["codice"] == result.returncode)
-        print(json.dumps([[row[k] for k in ("conforme", "difforme", "non verificabile")]
-                          for row in doc["aree"].values()]))
+        counts = [[row[k] for k in ("conforme", "difforme", "non verificabile")] for row in doc["aree"].values()]
+        print(json.dumps(counts if kind == "leggi" else dict(
+            conteggi=counts, attese=doc["attese"], incomplete=doc["incomplete"],
+            righe=[[r[k] for k in ("area", "punto", "esito", "motivo")]
+                   for r in doc["controlli"] if r["esito"] != "conforme"])))
         return result.returncode
     elif action == "verifica":
         if not small:
