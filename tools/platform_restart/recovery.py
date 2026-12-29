@@ -15,7 +15,7 @@ ALARM = 3
 def retry_boot(report):
     """Only transient failures release the lock for another systemd invocation."""
     return (report.get("reason") in {
-        "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT",
+        "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT", "APPLICATION_EXITED",
         "DOCKER_COMMAND_FAILED", "OBSERVATION_OR_IO_FAILED",
     } or report.get("residual") == "executor-lock" or report.get("gateReason") in {
         "HANDLER_NOT_ARMED", "GATE_VERIFICATION_TIMEOUT", "PROCESS_UNAVAILABLE",
@@ -139,7 +139,9 @@ def crash(docker, cid, end, now):
 
 def recover(controller, name, end, now):
     sources = [m["gate"]["identity"] for m in controller.members.values() if "gate" in m]
-    with identity.release_locks(sources):
+    weekly = ("ontopia" in controller.cfg.get("recovery", {})
+              and name == controller.cfg["generation"]["roles"]["semantic"])
+    with identity.release_locks(sources, exclusive=weekly):
         plan = controller.plan("start")
         if plan["reasons"]:
             raise Held(plan["reasons"][0][0])
@@ -149,6 +151,10 @@ def recover(controller, name, end, now):
         current = sample(controller, name)
         if current.get("failed") and current["end"] == end and crash(controller.docker, row["cid"], end, now):
             report = dict(plan=plan, events=[], recovery=True)
+            if weekly:
+                from . import mirror
+                if mirror.ordered(controller, step, report, set()):
+                    return True
             controller.level("start", [step], report, {}, {}, set())
             return True
     return False

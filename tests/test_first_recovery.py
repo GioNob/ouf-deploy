@@ -511,7 +511,18 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         batch["origin"] = {}
         empty = site.compile_profile(batch, Path("/opt/a2/state"), cfg["docker"], lambda _:engine)
         self.assertEqual(empty["generation"]["retained"], {})
+        batch["ontopia"].update(policy=dict(weekly={}), snapshot="/site/ontopia/initial")
+        weekly = site.compile_profile(batch, Path("/opt/a2/state"), cfg["docker"], lambda _:engine)
+        self.assertEqual(weekly["recovery"]["ontopia"], dict(root="/site", batchSha256=identity.digest(batch)))
         self.assertIn("platform_restart/recovery.py", zipfile.ZipFile(io.BytesIO(install.archive(recovery=True))).namelist())
+
+    def test_isolated_boot_archive_can_resolve_handoff(self):
+        import sys
+        archive = self.root/"platform.pyz"
+        archive.write_bytes(install.archive(recovery=True))
+        subprocess.run([sys.executable, "-I", "-B", "-c",
+                        "import sys; sys.path.insert(0,sys.argv[1]); from platform_restart.mirror import ordered",
+                        str(archive)], check=True)
 
     def test_only_successful_start_receipt_goes_to_enable(self):
         meta = dict(systemctl="/bin/systemctl")

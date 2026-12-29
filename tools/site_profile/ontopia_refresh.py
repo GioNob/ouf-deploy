@@ -14,6 +14,8 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.module_release import contract
+from tools.platform_restart import mirror
+from tools.platform_restart.mirror import selector_bytes
 from tools.row_model_profiles import load, require
 from tools.site_profile import d213, ontopia, ontopia_check, renewal_state as state
 from tools.site_profile.ontopia_restart import NotReady, activate, maintenance, quiet
@@ -95,7 +97,11 @@ def checkout(source, commit, path):
         raise DownloadFailed from None
     git("fsck", "--strict", "--no-dangling", cwd=path, timeout=300)
     paths = ("Ontologie", "VocabolariControllati", "LICENSE.md")
-    check_tree(git("ls-tree", "-rlz", "HEAD", "--", *paths, cwd=path))
+    tree = git("ls-tree", "-rlz", "HEAD", "--", *paths, cwd=path)
+    try:
+        check_tree(tree)
+    except ValueError:
+        raise ontopia.Incompatible from None
     git("restore", "--source=HEAD", "--worktree", "--", *paths, cwd=path, timeout=300)
 
 
@@ -130,14 +136,18 @@ def build(root, batch, commit, work):
     delivery = batch["ontopia"]
     src = work/"source"
     checkout(delivery["policy"]["weekly"], commit, src)
+    ontopia.check_memory()
     jar = builder(root, batch)
     artifact = work/"builder.jar"
     artifact.write_bytes(jar)
     mirror = work/"mirror"
     main = "it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder"
-    result = subprocess.run(["java", "-Xmx4g", "-Dloader.main="+main, "-cp", str(artifact),
+    ontopia.check_memory()
+    result = subprocess.run(["java", *ontopia.JVM, "-Dloader.main="+main, "-cp", str(artifact),
                              "org.springframework.boot.loader.launch.PropertiesLauncher", str(src), str(mirror)],
                             check=True, cwd=work, env=ENV, timeout=1200, capture_output=True)
+    if ontopia.file_hash(src/"LICENSE.md") != delivery["policy"]["licenseSha256"]:
+        raise ontopia.Incompatible
     shutil.copyfile(src/"LICENSE.md", mirror/"LICENSE")
     candidate = ontopia.inventory(mirror)
     pin = candidate["manifestSha256"]
@@ -162,10 +172,10 @@ def confirm(root, batch, row):
     candidate = row["candidate"]
     returning = row["reason"] == "RETURN"
     target = row["active"] if returning else candidate["inventory"]
-    policy = dict(delivery["policy"], **{k: target[k] for k in candidate["inventory"]})
+    policy = dict(delivery["policy"], **{k: target[k] for k in
+                                        ("manifestSha256", "commit", "labelsSha256", "licenseSha256")})
     expected = dict(delivery, initialManifest=delivery["policy"]["manifestSha256"],
                     policy=policy, baseEpoch=row["baseEpoch"], returning=returning,
-                    failedManifest=candidate["inventory"]["manifestSha256"],
                     frame=row["active"]["frame"] if returning else candidate["frame"])
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=batch["receipts"])
     with reader:
@@ -253,8 +263,6 @@ class Update:
         keep = {r["manifestSha256"] for r in (row["active"], row["previous"]) if r}
         if row["candidate"]:
             keep.add(row["candidate"]["inventory"]["manifestSha256"])
-        if row.get("unpublished"):
-            keep.add(row["unpublished"])
         for path in self.path.parent.iterdir():
             if contract.matches(contract.SHA, path.name) and path.name not in keep:
                 require(path.resolve() == path, "Directory non regolare")
@@ -269,6 +277,7 @@ class Update:
             shutil.rmtree(self.work)
 
     def stage(self, commit):
+        ontopia.check_memory()
         self.work.mkdir(mode=0o700)
         try:
             inventory, probe = build(self.root, self.batch, commit, self.work)
@@ -303,115 +312,156 @@ class Update:
 
     def tick(self):
         row = self.read()
-        self.collect(row)
+        # A pre-V58 cursor advanced the frame but not the publication. Never
+        # report CURRENT just because upstream now points at the original commit.
+        if row.get("unpublished"):
+            return self.resume_publication(row)
+        if row["reason"] not in ("SWITCH", "RETURN"):
+            self.collect(row)
         now = clock()
         remaining = state.remaining(row, now)
-        if remaining > 0:
+        legacy_refusal = row["reason"] == "REJECTED" and row["rejected"]["cause"] != "CONTENT"
+        if remaining > 0 and not legacy_refusal:
             if row["boot"] != now[2]:
                 # Anchor the bounded remainder to the new monotonic clock only once.
-                self.save(dict(row, boot=now[2], mono=now[1], delay=remaining, next=now[0]+remaining))
+                pending = row["reason"] in ("SWITCH", "RETURN")
+                with maintenance(self.root, self.batch) if pending else contextlib.nullcontext():
+                    require(self.read() == row, "Ricevuta cambiata")
+                    self.save(dict(row, boot=now[2], mono=now[1], delay=remaining, next=now[0]+remaining))
             return 75 if row["state"] == "WAITING" else 0
-        if row["candidate"]:
+        if row["candidate"] and (row["reason"] != "PREPARED" or not row.get("failures")):
             return self.rotate(row)
-        reason = "NETWORK"
         try:
             commit = latest(self.source)
             require(re.fullmatch("[0-9a-f]{40}", commit), "Riferimento inatteso")
-            if commit == (row.get("rejected") or {}).get("commit") or (
-                    row.get("unpublished") and commit == row["active"]["commit"]):
-                return self.reject(row, row["rejected"])
+        except Exception:
+            return self.defer(row, "PREPARED" if row["candidate"] else "NETWORK")
+        if row["candidate"]:
+            # A failed start must not keep a fixed branch on a broken build.
+            if commit == row["candidate"]["inventory"]["commit"]:
+                return self.rotate(row)
+            row = dict(row, candidate=None)
+        reason = "BUILD"
+        try:
+            rejected = row.get("rejected") or {}
+            if commit == rejected.get("commit") and rejected.get("cause") == "CONTENT":
+                return self.reject(row, rejected)
             if commit == row["active"]["commit"]:
                 return self.finish(row)
-            reason = "BUILD"
+            # Persist the next deadline before the cgroup can kill the entire
+            # job. A successful build replaces it immediately with PREPARED.
+            self.save(self.waiting(row, reason))
             candidate = self.stage(commit)
+        except ontopia.Incompatible:
+            return self.reject(row, dict(commit=commit, cause="CONTENT"))
         except Exception as error:
             if isinstance(error, DownloadFailed):
                 reason = "NETWORK"
-            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            elif isinstance(error, MemoryError):
+                reason = "MEMORY"
+            elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
                 reason = "SPACE"
-            if reason == "BUILD" and isinstance(error, (ValueError, EOFError, subprocess.CalledProcessError)):
-                return self.reject(row, dict(commit=commit, cause=reason))
-            now = clock()
-            since = row["since"] if row["state"] == "WAITING" and row["reason"] == reason else now[0]
-            if since == now[0] or int((now[0]-since)//WEEK) > int((row["at"]-since)//WEEK):
-                print("AVVISO OntoPiA", state.MIRROR_REASONS[reason])
-            delay = 86400 if reason == "BUILD" else HOUR
-            self.save(row | state.stamp("WAITING", reason, delay, now, since))
-            return 75
-        row = dict(row, candidate=candidate) | state.stamp("WAITING", "PREPARED", 0, clock())
+            return self.defer(row, reason)
+        row = dict(row, candidate=candidate, rejected=None, failures=0) | state.stamp("WAITING", "PREPARED", 0, clock())
         self.save(row)
         return self.rotate(row)
 
+    def resume_publication(self, row):
+        active = row["active"]
+        if row["reason"] == "SEMANTIC" and state.remaining(row, clock()) > 0:
+            return 75
+        # Old RETURN already committed both D-141 moves. Check V58 at that
+        # exact successor without replaying either activation or the restart.
+        previous = dict(active, frameGeneration=active["frameGeneration"]-2)
+        pending = dict(row, active=previous, reason="RETURN", baseEpoch=active["baseEpoch"])
+        try:
+            proof = confirm(self.root, self.batch, pending)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return self.defer(row, "SEMANTIC")
+        with maintenance(self.root, self.batch) as service:
+            service.started()
+            require(self.read() == row and proof["frameGeneration"] == active["frameGeneration"]
+                    and proof["publicationSetId"] != active["publicationSetId"]
+                    and mirror.current_publication(self.batch, active["frame"], proof), "Ritorno cambiato")
+            row.pop("unpublished")
+            return self.finish(dict(row, active=active | proof))
+
+    def waiting(self, row, reason):
+        now = clock()
+        failures = min(row.get("failures", 0), 5)
+        delay = min(24, 2**failures)*HOUR
+        since = row["since"] if row["reason"] == reason else now[0]
+        return row | state.stamp("WAITING", reason, delay, now, since, failures=failures+1)
+
+    def defer(self, row, reason):
+        result = self.waiting(row, reason)
+        since = result["since"]
+        if since == result["at"] or (result["at"]-since)//WEEK > (row["at"]-since)//WEEK:
+            print("AVVISO OntoPiA", state.MIRROR_REASONS[reason])
+        self.save(result)
+        return 75
+
     def reject(self, row, rejected):
-        result = dict(row, candidate=None, rejected=rejected) | state.stamp("WAITING", "REJECTED", WEEK, clock())
+        result = dict(row, candidate=None, rejected=rejected, failures=0) | state.stamp("WAITING", "REJECTED", WEEK, clock())
         self.save(result)
         self.collect(result)
         return 75
 
     def rotate(self, row):
+        if row["reason"] == "PREPARED":
+            self.verify(row["candidate"]["inventory"])
+            deadline = time.monotonic() + QUIET_SECONDS
+            while time.monotonic() < deadline:
+                try:
+                    if quiet(self.batch):
+                        break
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                time.sleep(min(2, max(0, deadline-time.monotonic())))
         with maintenance(self.root, self.batch) as service:
-            if row["reason"] not in ("SWITCH", "RETURN"):
-                self.verify(row["candidate"]["inventory"])
+            require(self.read() == row, "Ricevuta cambiata")
+            if row["reason"] == "PREPARED":
                 service.started()
-                deadline = time.monotonic() + QUIET_SECONDS
-                while time.monotonic() < deadline:
-                    try:
-                        if quiet(self.batch):
-                            break
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        pass
-                    time.sleep(min(2, max(0, deadline-time.monotonic())))
-                row = dict(row, baseEpoch=row["active"].get("baseEpoch", 1)+1, before=None)
+                row = dict(row, baseEpoch=row["active"]["baseEpoch"]+1, before=None)
                 row.update(state.stamp("WAITING", "SWITCH", 0, clock()))
                 self.save(row)
-            return self.switch(row, service)
+            while True:
+                row = mirror.select(self.root, self.batch, row, service.started(), GID, activate)
+                try:
+                    service.restart(row["before"])
+                    after = service.started()
+                    break
+                except NotReady:
+                    if row["reason"] == "RETURN":
+                        return self.defer(row, "RETURN")
+                    row = mirror.rollback(row, clock())
+                    self.save(row)
 
-    def switch(self, row, service):
-        active, candidate = row["active"], row["candidate"]
-        returning = row["reason"] == "RETURN"
-        target = active if returning else candidate["inventory"]
-        old, new = (candidate, active) if returning else (active, candidate)
-        self.verify(target)
-        epoch = row["baseEpoch"]
-        directory = self.directory(target["manifestSha256"])
-        pins = self.path.parent/f"pins-{epoch}.json"
-        _, base = ontopia.base(self.delivery["tenant"], self.delivery["policy"]["manifestSha256"])
-        record = dict(base, epoch=epoch, mirrorManifestSha256=directory.name)
-        if pins.exists():
-            require(pins.resolve() == pins and load(pins) == record, "Pin di avvio cambiati")
-        else:
-            state.save(pins, record, reader_gid=GID)
-        selector = self.path.parent/"current.properties"
-        raw = selector_bytes(directory, pins)
-        if not selector.exists() or selector.read_bytes() != raw:
-            row = dict(row, before=service.started())
-            self.save(row)
-            activate(self.batch, old["frame"], new["frame"], active["frameGeneration"]+int(returning))
-            state.save_bytes(selector, raw, reader_gid=GID)
-        require(row["before"] and selector.resolve() == selector, "Scambio senza ricevuta")
+        # The job lock still excludes a second timer, but D-229 can now repair
+        # dependencies. Only publish a proof for the very same receipt and JVM.
+        target = mirror.target(row)
         try:
-            service.restart(row["before"])
             proof = self.verify_publication(row, target)
-        except (NotReady, ValueError, TimeoutError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError):
+            proof = None
+        with maintenance(self.root, self.batch) as service:
+            require(self.read() == row and service.started() == after, "Riavvio o ricevuta cambiati")
+            active, candidate = row["active"], row["candidate"]
+            returning = row["reason"] == "RETURN"
+            frame = active["frame"] if returning else candidate["frame"]
+            try:
+                if (proof is None or not mirror.selected(self.root, self.batch, target, row["baseEpoch"])
+                        or not mirror.current_publication(self.batch, frame, proof)):
+                    return self.defer(row, row["reason"])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return self.defer(row, row["reason"])
+            require(proof["frameGeneration"] == active["frameGeneration"]+1+int(returning)
+                    and proof["epoch"] > active["epoch"], "Generazione cambiata")
+            installed = target | proof | dict(frame=frame, baseEpoch=row["baseEpoch"], installed=clock()[0])
+            row = {k:v for k,v in row.items() if k not in ("before", "baseEpoch", "rejected")}
             if returning:
-                # Never attest an older publication merely because its files are back.
-                return 75
-            cause = "READINESS" if isinstance(error, NotReady) else "VERIFY"
-            rejected = dict(commit=target["commit"], cause=cause)
-            row = dict(row, rejected=rejected, before=None, baseEpoch=epoch+1)
-            row.update(state.stamp("WAITING", "RETURN", 0, clock()))
-            self.save(row)
-            return self.switch(row, service)
-        row = {k:v for k,v in row.items() if k not in ("before", "baseEpoch")}
-        if returning and proof.get("unpublished"):
-            cursor = dict(active, baseEpoch=epoch, epoch=proof["epoch"], frameGeneration=proof["frameGeneration"],
-                          publishedFrame=active.get("publishedFrame", active["frameGeneration"]))
-            return self.reject(dict(row, active=cursor, unpublished=candidate["inventory"]["manifestSha256"]),
-                               row["rejected"])
-        installed = target | proof | dict(frame=new["frame"], baseEpoch=epoch, installed=clock()[0])
-        if returning:
-            return self.reject(dict(row, active=installed), row["rejected"])
-        return self.finish(dict(row, previous=active, active=installed, candidate=None, rejected=None, unpublished=None))
+                return self.defer(dict(row, active=installed), "PREPARED")
+            return self.finish(dict(row, previous=active, active=installed, candidate=None))
 
     def verify_publication(self, row, target):
         deadline = time.monotonic() + VERIFY_SECONDS
@@ -427,18 +477,10 @@ class Update:
         return proof
 
     def finish(self, row):
-        result = row | state.stamp("CURRENT", "OK", WEEK, clock())
+        result = dict(row, candidate=None, failures=0, rejected=None) | state.stamp("CURRENT", "OK", WEEK, clock())
         self.save(result)
         self.collect(result)
         return 0
-
-
-def selector_bytes(directory, pins):
-    return d213.properties_bytes({
-        "ouf.semantic.providers.ontopia-mirror.snapshot-directory": str(directory),
-        "ouf.semantic.providers.ontopia-mirror.manifest-sha256": directory.name,
-        "ouf.semantic.row-model.remote.release-file": str(pins),
-    })
 
 
 def describe(root, batch):
@@ -464,6 +506,7 @@ def units(root, code, pin, service, local):
         "ouf-ontopia.service": (
             "[Unit]\nAfter=ouf-platform-start.service network-online.target\n"
             "[Service]\nType=oneshot\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
+            f"Nice=15\nCPUWeight=10\nIOWeight=10\nMemoryMax={ontopia.MEMORY_MAX}M\nMemorySwapMax=0\n"
             "PrivateTmp=yes\nSuccessExitStatus=75\nTimeoutStartSec=150min\nLimitFSIZE=6G\n"
             f"ReadWritePaths={root}/renewals {root}/ontopia-updates /var/lib/ouf-platform/receipts\n"
             f"ExecStart=/usr/bin/python3 -I -B {program} {root} {pin} {service} {int(local)}\n").encode(),

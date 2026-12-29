@@ -44,7 +44,8 @@ class Build(unittest.TestCase):
             batch = dict(ontopia=dict(policy=policy, snapshot=str(base), propertiesSha256=refresh.d213.sha(raw)))
 
             def java(command, **kw):
-                self.assertIn("OntopiaSnapshotBuilder", command[2])
+                self.assertIn("OntopiaSnapshotBuilder", " ".join(command))
+                self.assertIn("-Xmx512m", command)
                 output = Path(command[-1])
                 pin = mirror(output, "b"*40)["manifestSha256"]
                 return subprocess.CompletedProcess(command, 0, ("manifestSha256="+pin+"\n").encode())
@@ -95,6 +96,7 @@ class Weekly(unittest.TestCase):
         self.mock("maintenance", return_value=contextlib.nullcontext(self))
         self.mock("quiet", return_value=True)
         self.mock("activate")
+        self.mock("current_publication", module=refresh.mirror, return_value=True)
         self.job.initialize()
 
     def started(self):
@@ -121,7 +123,7 @@ class Weekly(unittest.TestCase):
         if not self.ready:
             raise TimeoutError
         return dict(epoch=row["active"]["epoch"]+1, generation="sha256:"+"2"*64,
-                    frameGeneration=row["active"]["frameGeneration"]+1,
+                    frameGeneration=row["active"]["frameGeneration"]+1+int(row["reason"] == "RETURN"),
                     publicationSetId="new", catalogHash="new")
 
     def tick(self, advance=604801):
@@ -140,7 +142,7 @@ class Weekly(unittest.TestCase):
                 self.assertGreater(state["next"], self.clock)
                 self.assertNotIn("private", str(state))
                 self.assertIn("rete", refresh.describe(self.root, self.batch)[1])
-        self.assertEqual(self.tick(3601), 0)
+        self.assertEqual(self.tick(86400), 0)
         self.assertEqual(self.state()["active"]["commit"], self.commit)
 
     def test_incomplete_or_disk_full(self):
@@ -216,75 +218,114 @@ class Weekly(unittest.TestCase):
             self.assertEqual(self.state()["active"]["commit"], self.commit)
         self.assertEqual(len(self.starts), 2)
 
-    def test_interruption_during_return_and_unconfirmed_publication(self):
-        restart = self.restart
-        def lost_reply(before):
-            restart(before)
-            if len(self.starts) == 2:
-                raise PowerLoss
-        with patch.object(self, "restart", side_effect=lost_reply), \
-                patch.object(refresh, "confirm", side_effect=ValueError), self.assertRaises(PowerLoss):
-            self.tick()
-        with patch.object(refresh, "confirm", side_effect=ValueError):
-            self.assertEqual(self.tick(1), 75)
-        self.assertEqual(self.state()["reason"], "RETURN")
-        self.assertIn("ritorno", refresh.describe(self.root, self.batch)[1])
-        self.assertEqual(self.tick(1), 75)
-        self.assertEqual(self.state()["reason"], "REJECTED")
-        self.assertEqual(len(self.starts), 2)
-        self.assertEqual(self.calls, [self.commit])
+    def test_retry_operational_failure_without_blacklisting(self):
+        for error in (subprocess.CalledProcessError(-9, "java"), MemoryError(),
+                      subprocess.CalledProcessError(1, "java"), subprocess.TimeoutExpired("java", 1),
+                      TimeoutError(), OSError(), ValueError()):
+            with self.subTest(error=type(error)), patch.object(refresh, "build", side_effect=error):
+                self.assertEqual(self.tick(), 75)
+                self.assertFalse(self.state().get("rejected"))
+        self.assertEqual(self.tick(), 0)
 
-    def test_publication_timeout_and_readiness_failure(self):
-        with patch.object(refresh, "VERIFY_SECONDS", 0), \
-                patch.object(refresh, "confirm", side_effect=[TimeoutError, self.confirm(None,None,self.state())]):
+    def test_backoff_survives_reboot_and_caps_at_one_day(self):
+        with patch.object(refresh, "latest", side_effect=TimeoutError):
+            for hours in (1, 2, 4, 8, 16, 24, 24):
+                self.assertEqual(self.tick(), 75)
+                self.assertEqual(self.state()["delay"], hours*3600)
+                self.boot += "x"
+                self.assertEqual(self.tick(100), 75)
+        self.assertEqual(self.tick(86400), 0)
+
+    def test_ack_wait_without_platform_locks_and_recheck(self):
+        locked = False
+        @contextlib.contextmanager
+        def maintenance(*args):
+            nonlocal locked
+            locked = True
+            try:
+                yield self
+            finally:
+                locked = False
+
+        samples = []
+        def check(*args):
+            samples.append(locked)
+            if len(samples) == 1:
+                raise TimeoutError
+            return self.confirm(*args)
+
+        with patch.object(refresh, "maintenance", maintenance), patch.object(refresh, "confirm", check), \
+                patch.object(refresh, "VERIFY_SECONDS", 0):
             self.assertEqual(self.tick(), 75)
-        self.assertEqual(len(self.starts), 2)
-        self.commit = "c"*40
+            self.assertEqual(samples, [False])
+            self.assertEqual(self.state()["reason"], "SWITCH")
+            self.assertEqual(self.tick(), 0)
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.calls, [self.commit])
+        self.assertEqual(samples, [False, False])
+
+    def test_return_only_on_failed_start_then_retry_same_copy(self):
         restart = self.restart
         def unavailable(before):
             restart(before)
-            if len(self.starts) == 3:
+            if len(self.starts) == 1:
                 raise refresh.NotReady
-        with patch.object(self, "restart", side_effect=unavailable):
+        with patch.object(self, "restart", side_effect=unavailable), \
+                patch.object(refresh, "confirm", side_effect=ValueError):
             self.assertEqual(self.tick(), 75)
-        self.assertEqual(len(self.starts), 4)
-        self.assertEqual(self.state()["rejected"]["cause"], "READINESS")
-
-    def test_bad_build_is_not_replayed(self):
-        self.ready = "bad"
-        self.assertEqual(self.tick(), 75)
-        self.assertEqual(self.tick(), 75)
-        self.assertEqual(self.calls, [self.commit])
-        self.assertEqual(self.starts, [])
-
-    def test_superseded_return_preserves_warning_until_next_version(self):
-        proof = dict(unpublished=True, frameGeneration=2, epoch=5)
-        with patch.object(refresh, "confirm", side_effect=[ValueError, proof]):
-            self.assertEqual(self.tick(), 75)
-        self.assertIn("ripubblicazione", refresh.describe(self.root, self.batch)[1])
-        self.assertEqual(self.tick(), 75)
-        self.assertEqual(len(self.starts), 2)
-        self.commit = "d"*40
-        with patch.object(refresh, "activate") as transition:
-            self.assertEqual(self.tick(), 0)
-            self.assertEqual(transition.call_args.args[-1], 2)
-        self.assertEqual(len(self.starts), 3)
-        self.assertTrue(refresh.describe(self.root, self.batch)[0])
-
-    def test_failed_verification_restores_and_skips_rejected_commit(self):
-        with patch.object(refresh, "confirm", side_effect=[ValueError("private"), self.confirm(None,None,self.state())]):
-            self.assertEqual(self.tick(), 75)
-        self.assertEqual(len(self.starts), 2)
+        self.assertEqual(self.state()["reason"], "RETURN")
         self.assertIn(self.initial["manifestSha256"], self.starts[1])
         self.assertEqual(self.tick(), 75)
-        self.assertEqual(self.calls, [self.commit])
-        detail = refresh.describe(self.root, self.batch)[1]
-        self.assertIn("rifiutata", detail)
-        self.assertIn(self.commit, detail)
-        self.assertNotIn("private", detail)
-        self.commit = "c"*40
+        self.assertEqual(self.state()["active"]["frameGeneration"], 2)
+        self.assertFalse(self.state().get("rejected"))
         self.assertEqual(self.tick(), 0)
         self.assertEqual(len(self.starts), 3)
+        self.assertEqual(self.calls, [self.commit])
+
+    def test_loss_of_entire_builder_preserves_retry_deadline(self):
+        with patch.object(refresh, "build", side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.tick()
+        self.assertEqual(self.state()["delay"], 3600)
+        self.assertEqual(self.tick(10), 75)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.tick(3600), 0)
+
+    def test_pre_v58_cursor_requires_new_publication(self):
+        row = self.state()
+        active = dict(row["active"], frameGeneration=2, baseEpoch=3, publishedFrame=0)
+        self.job.save(dict(row, active=active, reason="REJECTED", state="WAITING",
+                           unpublished="e"*64, rejected=dict(commit=self.commit, cause="VERIFY")))
+        with patch.object(refresh, "confirm", side_effect=TimeoutError):
+            self.assertEqual(self.tick(1), 75)
+        self.assertEqual(self.state()["reason"], "SEMANTIC")
+        self.assertEqual(self.tick(), 0)
+        self.assertNotIn("unpublished", self.state())
+        self.assertEqual(self.state()["active"]["frameGeneration"], 2)
+        self.assertEqual(self.state()["active"]["publicationSetId"], "new")
+        self.assertFalse(self.starts)
+
+    def test_old_build_refusal_does_not_skip_this_week(self):
+        self.job.save(dict(self.state(), state="WAITING", reason="REJECTED",
+                           rejected=dict(commit=self.commit, cause="BUILD")))
+        self.assertEqual(self.tick(1), 0)
+        self.assertEqual(self.calls, [self.commit])
+
+    def test_incompatible_content_is_not_replayed(self):
+        with patch.object(refresh, "build", side_effect=ontopia.Incompatible) as build:
+            self.assertEqual(self.tick(), 75)
+            self.assertEqual(self.tick(), 75)
+            build.assert_called_once()
+        self.assertIn("rifiutata", refresh.describe(self.root, self.batch)[1])
+        self.commit = "d"*40
+        self.assertEqual(self.tick(), 0)
+
+    def test_stale_ack_does_not_replace_changed_receipt(self):
+        def changed(root, batch, row):
+            self.job.save(dict(row, binding="0"*64))
+            return self.confirm(root, batch, row)
+        with patch.object(refresh, "confirm", side_effect=changed):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.state()["binding"], "0"*64)
 
     def test_interruption_during_atomic_swap(self):
         save = renewal_state.save
@@ -332,7 +373,35 @@ class Weekly(unittest.TestCase):
         self.assertIn(b"Persistent=true", files[refresh.TIMER])
         self.assertIn(b"ouf-platform-start.service", files["ouf-ontopia.service"])
         self.assertIn(pin.encode(), files["ouf-ontopia.service"])
+        for setting in (b"Nice=15", b"MemoryMax=1024M", b"MemorySwapMax=0"):
+            self.assertIn(setting, files["ouf-ontopia.service"])
+
         self.assertEqual(self.calls, [])
+
+    def test_selector_changes_during_ack(self):
+        def changed(*args):
+            (self.job.path.parent/"current.properties").write_bytes(b"changed")
+            return self.confirm(*args)
+        with patch.object(refresh, "confirm", changed):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.state()["reason"], "SWITCH")
+        self.assertEqual(self.state()["active"]["commit"], self.initial["commit"])
+
+    def test_frame_changes_during_ack(self):
+        with patch.object(refresh.mirror, "current_publication", return_value=False):
+            self.assertEqual(self.tick(), 75)
+        self.assertEqual(self.state()["reason"], "SWITCH")
+        self.assertEqual(self.state()["active"]["commit"], self.initial["commit"])
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(len(self.starts), 1)
+
+    def test_busy_host_does_not_build(self):
+        with patch.object(ontopia, "available_mib", return_value=1024):
+            self.assertEqual(self.tick(), 75)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.state()["reason"], "MEMORY")
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.calls, [self.commit])
 
     def test_save_failed_after_swap(self):
         save = renewal_state.save
@@ -454,7 +523,7 @@ class OrderedRestart(unittest.TestCase):
                 self.fail("Manutenzione concorrente")
 
     def test_activity_is_boolean_only_and_activation_binds_replay(self):
-        from tools.site_profile import ontopia_restart as adapter
+        from tools.platform_restart import mirror as adapter
         batch = dict(modules={"semantic":dict(generation=dict(database="demo"))}, ontopia={})
         with patch.object(adapter, "local", return_value=[b"1", b"t"]) as local:
             self.assertTrue(adapter.quiet(batch))

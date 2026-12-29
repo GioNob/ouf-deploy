@@ -394,7 +394,8 @@ def snapshot(cfg):
         checkout(repo, commit, src)
         with tempfile.TemporaryDirectory(dir="/lab") as work:
             stage = Path(work)/"snapshot"
-            run("java", "-Xmx4g", "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder",
+            ontopia.check_memory()
+            run("java", *ontopia.JVM, "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder",
                     "-cp", CI/"semantic.jar", "org.springframework.boot.loader.launch.PropertiesLauncher",
                     src, stage, timeout=1200)
             shutil.copyfile(src/"LICENSE.md", stage/"LICENSE")

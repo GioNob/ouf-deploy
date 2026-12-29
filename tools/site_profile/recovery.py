@@ -92,6 +92,9 @@ def compile_profile(batch, state, binary, docker_factory=Docker):
     services = spec["services"]
     memory = limits(spec)
     check_memory(memory)
+    if "weekly" in batch["ontopia"].get("policy", {}):
+        root = Path(batch["ontopia"]["snapshot"]).parent.parent
+        memory["ontopia"] = dict(root=root.as_posix(), batchSha256=profile.sha(profile.canonical(batch)))
     cfg = dict(schema=profile.SCHEMA, docker=binary, dockerSocket=batch["instance"]["dockerSocket"],
                receipts=(STATE / "receipts").as_posix(), incidents=(STATE / "incidents").as_posix(),
                inventoryTimeoutSeconds=120, stopTimeoutSeconds=180, bootRetryDelaysSeconds=[2, 10, 30],
@@ -193,10 +196,13 @@ def launchers(meta):
             script += ('case "$#:$*" in 0:) m=auto;; 1:--prova) m=plan;; *) exit 2;; esac\nexec '
                        + command.replace("MODE", '"$m" --action ' + mode))
         files[COMMANDS / name] = (script + "\n").encode()
+    writable = meta["receipts"]
+    if "ontopia" in meta:
+        writable += " " + meta["ontopia"] + "/ontopia-updates"
     files[UNITS / "ouf-guardian.service"] = (
         "[Unit]\nAfter=docker.service ouf-platform-start.service\n[Service]\nType=oneshot\n"
         "TimeoutStartSec=10min\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
-        f"ReadWritePaths={meta['receipts']}\nExecStartPre={verify}\n"
+        f"ReadWritePaths={writable}\nExecStartPre={verify}\n"
         f"ExecStart={command.replace('MODE', 'watch')}\n").encode()
     files[UNITS / "ouf-guardian.timer"] = (
         "[Timer]\nOnBootSec=5s\nOnUnitInactiveSec=5s\nAccuracySec=1s\n"

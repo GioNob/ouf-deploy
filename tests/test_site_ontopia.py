@@ -120,7 +120,8 @@ class Delivery(unittest.TestCase):
 
         def run(cmd, cwd, **_):
             self.assertEqual((cwd/"BOOT-INF/classes/META-INF/build-info.properties").read_bytes(), b"build.version=1")
-            if "-Xmx4g" in cmd:
+            if cmd[0] == "/java":
+                self.assertIn("-Xmx512m", cmd)
                 self.assertIn("-Dd213.required=true", cmd)
                 self.assertEqual(load(cwd/"required.json"), self.policy["terms"])
             return subprocess.CompletedProcess(cmd, 0, b"D213-LOCAL\nD144="+b"1"*64+b"\n", b"")
@@ -267,7 +268,7 @@ class Delivery(unittest.TestCase):
             schemes.append(dict(iri=ontopia.CITIES, version=v, state="READY", reason=None, hash=m["indexHash"],
                                 manifest=m, pages=[page], samples=[["old",[{"from":None,"until":"2000-01-01"}]],
                                                                   ["now",[{"from":"2000-01-01","until":None}]]]))
-        return dict(frame=["frame",0,"ACTIVE",False], external=False, rejected=False, head="new",
+        return dict(frame=["frame",0,"ACTIVE",False], external=False, head="new",
                     release=[pin,self.policy["commit"],0,"D-180","new",[ontopia.ONTO],"D-187/v1"],
                     live=live, terms=self.policy["terms"],
                     run=["run","sha256:gen","DONE",True,True], schemes=schemes)
@@ -304,12 +305,26 @@ class Delivery(unittest.TestCase):
             row["live"]["state"] = state
             result = check.reconcile(row, "tenant", delivery, successor=previous)
             self.assertEqual((result["frameGeneration"], result["publishedFrame"]), (2, 0))
-        row.update(head="refused", rejected=True, superseded=True)
+        row.update(head="refused")
         row["release"][0], row["release"][2], row["release"][4] = "f"*64, 1, "refused"
         row["live"].update(state="ACKED", publication_set_id="refused")
+        with self.assertRaises(TimeoutError):
+            check.reconcile(row, "tenant", delivery, successor=previous)
+
+    def test_republication_on_a_new_frame_and_new_generation(self):
+        row = self.observation()
+        row["frame"][1] = row["release"][2] = 2
+        row["live"].update(base_epoch=3, epoch=5)
+        previous = dict(frameGeneration=0, generation="old", publicationSetId="old", epoch=2,
+                        catalogHash="old")
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback",
+                        initialManifest=self.policy["manifestSha256"], baseEpoch=3, returning=True)
         proof = check.reconcile(row, "tenant", delivery, successor=previous)
-        self.assertEqual(proof, dict(unpublished=True, epoch=5, frameGeneration=2))
-        row["live"]["mirror_hash"] = "f"*64
+        self.assertEqual(proof["publishedFrame"], 2)
+        row["live"]["state"] = "BLOCKED"
+        with self.assertRaises(TimeoutError):
+            check.reconcile(row, "tenant", delivery, successor=previous)
+        row["live"]["state"] = "BASELINE"
         with self.assertRaises(ValueError):
             check.reconcile(row, "tenant", delivery, successor=previous)
 
@@ -344,7 +359,7 @@ class Delivery(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 check.publication(site, "service", delivery)
             self.assertEqual(expected, check.publication(site, "service", delivery))
-        for change in (dict(external=True), dict(terms=[]), dict(frame=["wrong"]), dict(rejected=True),
+        for change in (dict(external=True), dict(terms=[]), dict(frame=["wrong"]),
                        dict(live=dict(row["live"], destination_hash="old")),
                        dict(live=dict(row["live"], catalog_hash="sha256:" + "0"*64)), dict(schemes=[])):
             with self.assertRaises(ValueError):
