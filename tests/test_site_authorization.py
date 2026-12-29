@@ -14,13 +14,8 @@ from tools.site_profile import permission
 from tools.site_profile import authorization as auth
 from tools.site_profile.authorization_step import check_policy, next_action
 
-# Synthetic D-213 publications, independently pinned with Java MessageDigest
-# over compact JSON in record order extracted from AuthorizationPolicy.java
-# (Onboarding a55c7f25). The shared SDK vectors below cover the wire contract.
-INSTALLED = "289b01f074571b3595ac7aa1e79251bd957c721bf158ec6882fe34d9fbe94cf1"
-REVOKED = "314e5043bd3a03d11ae1f244cf908c93135560528bc56178f6e7d1b452ab2137"
-REMOVED = "1318319009a77a90a391f9505a4c367fd3a0b71435dac99428a440ffb8f7aced"
-TEMPORARY = "211d5d5ab8ede890403816bbcba3cd8497201be629764fda50361d706599036c"
+# CanonicalHash.of(PolicyBundle) computed by Onboarding (Java) on fixtures/published-policy.json.
+PUBLISHED = "96e11f918e7fc9bf6b68347e9a638f112bf19581d54d70962b05737a6bfff03f"
 
 ROLES = dict(titolare="csv", vocabolari="esperto", openData="csv",
              scadenza="archivio", amministratore="custode", lettore="lettura")
@@ -89,8 +84,16 @@ class Authorization(unittest.TestCase):
                           if g["capabilityId"] == auth.access.MANAGE],
                          [ROLES["amministratore"]])
 
+    def test_policy_hash_matches_onboarding(self):
+        from tools.site_profile import permission
+        path = Path(__file__).with_name("fixtures")/"published-policy.json"
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(permission.policy_hash(bundle), PUBLISHED)
+        bundle["grants"][0]["capabilityId"] += "x"
+        self.assertNotEqual(permission.policy_hash(bundle), PUBLISHED)
+
     def installed(self):
-        from tools.site_profile import first_site
+        from tools.site_profile import first_site, permission
         from tools.module_release.contract import digest
         start = datetime(2032, 1, 1, 12, tzinfo=timezone.utc)
         self.site = first_site.issue(self.site, start)
@@ -116,7 +119,7 @@ class Authorization(unittest.TestCase):
         def snapshot(day):
             now = start + timedelta(days=day)
             row = dict(auth.access.installed_policy(self.plan), closed=True, latest=2,
-                       contentHash=INSTALLED,
+                       contentHash=permission.policy_hash(self.db["active"]),
                        completedAt=now.isoformat(), active=self.db["active"], roles=self.db["roles"],
                        bindings=self.db["bindings"])
             return now.timestamp(), copy.deepcopy(row)
@@ -203,33 +206,35 @@ class Authorization(unittest.TestCase):
         state["bindings"][0].update(revision=2, role="nuovo")
         revoked = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
         active["grants"].remove(revoked)
-        def observe(pin):
-            state["contentHash"] = pin
+        def observe():
+            # The published bundle changes at each step. Its fingerprint follows it,
+            # as Onboarding writes both together.
+            state["contentHash"] = permission.policy_hash(active)
             return policy.observe(self.plan, state, self.routes, now)
-        self.assertEqual(observe(REVOKED)["grants"], len(active["grants"]))
+        self.assertEqual(observe()["grants"], len(active["grants"]))
         assignment = state["roles"][0]["payload"]["assignments"].pop()
         with self.assertRaisesRegex(ValueError, "revoca del ruolo"):
-            observe(REVOKED)
+            observe()
         active["grants"] = [g for g in active["grants"]
                             if g["grantId"] != auth.role_grant_id(self.plan["tenant"], assignment["assignmentId"],
                                                                   g["capabilityId"])]
-        self.assertEqual(observe(REMOVED)["assignments"], len(auth.ROLES)-1)
+        self.assertEqual(observe()["assignments"], len(auth.ROLES)-1)
         self.assertNotIn(revoked, active["grants"])
         temporary = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
         temporary["validUntil"] = "2033-01-03T00:00:00Z"
         service = active["grants"][0]
         service["validUntil"] = "2033-01-02T00:00:00Z"
-        self.assertEqual(observe(TEMPORARY)["temporary"], [service["validUntil"], temporary["validUntil"]])
+        self.assertEqual(observe()["temporary"], [service["validUntil"], temporary["validUntil"]])
         # Exercise invalid windows without changing the pinned bundle.
         temporary = dict(assignment, assignmentId="extra")
         state["roles"][0]["payload"]["assignments"].append(temporary)
         for end in (None, "", "forever", "2033-01-01", "2030-01-01T00:00:00Z", "2098-12-31T23:00:00-01:00"):
             temporary["validUntil"] = end
             with self.assertRaises(ValueError):
-                observe(TEMPORARY)
+                observe()
         del temporary["validUntil"]
         with self.assertRaises(ValueError):
-            observe(TEMPORARY)
+            observe()
 
     def test_observer_rejects_drift(self):
         from scripts.a5 import policy
