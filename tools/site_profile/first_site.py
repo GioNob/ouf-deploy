@@ -119,6 +119,19 @@ def issue(site, start):
     return dict(site, access=dict(site["access"], eligibleFrom=stamp))
 
 
+def addresses(subnet, etcd_subnet):
+    network = ipaddress.IPv4Network(subnet)
+    return dict(gateway=str(network[11]), public=str(network[12]), iam=str(network[13]),
+                etcd=str(ipaddress.IPv4Network(etcd_subnet)[10]))
+
+
+def gateway_admin(site):
+    ci = site["access"]["gateway"]["ci"]
+    return dict(source={k:ci[k] for k in ("repository", "workflow")}, values=access.executor_values(site),
+                container=site["access"]["installationId"]+"-gateway", dockerSocket=site["dockerSocket"],
+                keyFile=site["root"]+"/servizi/admin", host="127.0.0.1", port=9180, adminPath="/apisix/admin")
+
+
 def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, settings):
     subnet = ipaddress.IPv4Network(cfg["subnet"])
     ip = lambda i: str(subnet[i])

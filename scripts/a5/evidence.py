@@ -105,15 +105,32 @@ def verify(host, batch, receipts):
         require(readonly(actual, row), "Montaggi lettore "+role)
 
 
-def start(service, batch, expected):
+def gateway_context(root):
+    ctx = ssl.create_default_context(cafile=root/"ca.pem")
+    ctx.load_cert_chain(root/"gateway/gateway.pem", root/"gateway/gateway.key")
+    return ctx
+
+
+def check_reader(row, ctx, observe=None):
     from scripts.a5.endpoints import request
+    def probe(path, method="GET"):
+        status, body = request(row["ip"], row["port"], path, ctx, row["container"], method)
+        if observe:
+            observe(body or str(status))
+        return status, body
+    status, body = probe("/actuator/health/readiness")
+    if status != 200 or json.loads(body)["status"] != "UP":
+        raise TimeoutError
+    require(probe(row["endpoint"], "POST")[0] in (401, 403), "Lettore senza ricevuta "+row["module"])
+
+
+def start(service, batch, expected):
     host = service.h
     peer = batch["instanceReceipt"]
     cid = peer["postgresCid"]
     require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
             and instance.system_id(peer, cid) == peer["system"], "Istanza lettori")
-    ctx = ssl.create_default_context(cafile=host.root/"ca.pem")
-    ctx.load_cert_chain(host.root/"gateway/gateway.pem", host.root/"gateway/gateway.key")
+    ctx = gateway_context(host.root)
     receipts = {}
     for role, row in batch["readers"].items():
         module = row["module"]
@@ -128,11 +145,6 @@ def start(service, batch, expected):
         require(not result.returncode and result.stdout.strip() == b"1", "Ruolo SQL lettore "+module)
         reader = service.start(role, row["args"], row["image"], expected and expected[role]["cid"])
         receipts[role] = dict(cid=reader, profile=contract.digest(row))
-        def probe(path, method="GET"):
-            return request(row["ip"], row["port"], path, ctx, row["container"], method)
-        status, body = probe("/actuator/health/readiness")
-        if status != 200 or json.loads(body)["status"] != "UP":
-            raise TimeoutError
-        require(probe(row["endpoint"], "POST")[0] in (401, 403), "Lettore senza ricevuta "+role)
+        check_reader(row, ctx)
     verify(host, batch, receipts)
     return receipts

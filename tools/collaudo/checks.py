@@ -96,7 +96,7 @@ def policy(src, report):
                            "grant in più, verificare revoca e ruolo")
 
 
-def routes(src, report, *, files_only=False):
+def routes(src, report):
     bundle = src.document("gateway.json")
     rows = src.routes(bundle)
     wanted = [(r["id"], r["body"]) for r in bundle["resources"] if r["kind"] == "routes"]
@@ -116,8 +116,6 @@ def routes(src, report, *, files_only=False):
                        "rotta diversa, verificare metodo, percorso, stato, destinazione e plugin")
     if live:
         report.add(2, "inventario APISIX", BAD, "rotta in più, riconciliare l'inventario con il rilascio", len(live))
-    if src.bench and not files_only:
-        report.add(2, "stato attivo APISIX", UNKNOWN, "il banco espone solo i file YAML dei due ingressi")
 
 
 def databases(src, report):

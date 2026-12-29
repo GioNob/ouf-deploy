@@ -63,6 +63,10 @@ def ingress(host, role, ip, port):
     enabled(unit+".socket")
 
 
+def service_label(plan, role, args):
+    return digest([plan, role, args])
+
+
 class Services:
     def __init__(self, host):
         self.h = host
@@ -76,10 +80,13 @@ class Services:
         self.store = self.s["recovery"]["etcd"]
         self.root, self.work = host.root, host.work
 
+    def expose(self, role, ip, port):
+        ingress(self.h, role, ip, port)
+
     def start(self, role, args, image, expected):
         memory = int(args[args.index("--memory")+1])
         name = self.store["name"] if role == "etcd" else self.gen+"-"+role
-        label = "ouf.a5.services="+digest([self.h.plan, role, args])
+        label = "ouf.a5.services="+service_label(self.h.plan, role, args)
         cid = base.container(self.docker, label, name, args, start=False, expected=expected, role=role)
         network = args[args.index("--network")+1]
         address = args[args.index("--ip")+1]
@@ -123,6 +130,10 @@ class Services:
         os.chown(path,uid,uid)
         return path
 
+    def realm(self, callback):
+        clients = self.root/"clients"
+        return base.realm(self.s, self.h.draft, lambda k:(clients/k).read_text(), callback, sample_users=False)
+
     def iam(self, expected):
         ip, opt = self.ips["iam"], self.h.cfg["iam"]
         if self.h.c["iamKind"] == "existing-iam":
@@ -133,15 +144,14 @@ class Services:
             from tools.site_profile import keycloak
             batch = load(self.h.created/"d213.json")
             peer = batch["instanceReceipt"]
-            clients = self.root/"clients"
-            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"],sample_users=False)
+            doc = self.realm(opt["callback"])
             args = keycloak.prepare(self.s, peer, self.work, ip, self.images["keycloak"], opt["admin"], doc)
             if "tls" in self.h.cfg:
                 args += ["--proxy-headers=xforwarded", "--proxy-trusted-addresses="+self.ips["caddy"]]
             port = self.s["iamPort"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
             if "tls" not in self.h.cfg:
-                ingress(self.h,"iam",ip,port)
+                self.expose("iam",ip,port)
         issuer_key(self.s, ip)
         if self.h.c["iamKind"] == "keycloak-ouf":
             keycloak.verify(self.s, peer)
@@ -227,7 +237,7 @@ class Services:
                 raise
             raise TimeoutError from None
         if not private and "tls" not in host.cfg:
-            ingress(host,role,ip,port)
+            self.expose(role,ip,port)
         return cid
 
     def control(self, expected):

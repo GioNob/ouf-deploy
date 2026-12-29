@@ -215,8 +215,7 @@ class Access(unittest.TestCase):
 
     def test_certificate_download(self):
         from tools.cert_autorenew import manager, settings
-        if os.name == "posix" and os.geteuid():
-            self.enterContext(patch.object(os, "fchown"))
+        self.enterContext(patch.object(os, "fchown", create=True))
         public = self.root/"public"
         public.mkdir()
         inv = dict(root=str(self.root), certificateSettings=dict(host="example", address="192.0.2.1", token="unused",

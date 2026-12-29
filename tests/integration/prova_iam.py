@@ -1,20 +1,12 @@
 """Synthetic users on an isolated .test realm. No direct grants for the OUF clients."""
 from urllib.parse import urlsplit
 
-from tools.row_model_profiles import load, require, uuid
+from tools.row_model_profiles import require, uuid
 from tools.collaudo.people import Session
 from tools.site_profile import authorization_step as step
 from site_authorization_iam import project
 
 RETURN = "http://127.0.0.1/return"
-
-
-def realm(site, out, read):
-    from tools.site_profile.foundation import realm as build
-    result = build(site, out, read, RETURN)
-    users = result["users"]
-    plan = load(out/"authorization.json")
-    return result
 
 
 class Lab(Session):

@@ -285,13 +285,10 @@ def render(p, folder, data):
     gw = a["gateway"]
     values = access.gateway_values(site, access.origins(site), access._open_data_projection(access.open_data_settings(a["openData"])))
     access.transport(site, access.verified(folder/"inbox", gw, values))
-    values = access.executor_values(site)
     socket = site["dockerSocket"]
     a2 = dict(p["deploy"], environment="ouf-vps-privileged", runner=c["runnerAccount"], runnerName=gen+"-a2",
               commit=data["commit"], socket=socket, modules={},
-              gateway=dict(source={k:gw["ci"][k] for k in ("repository", "workflow")}, values=values,
-                           container=gen+"-gateway", dockerSocket=socket, keyFile=root+"/servizi/admin",
-                           host="127.0.0.1", port=9180, adminPath="/apisix/admin"))
+              gateway=first_site.gateway_admin(site))
     require(valid_profile(a2["gateway"]), "ingressi/a2Base.json ? verificare le impostazioni del Gateway")
     label, unit = "label-"+gen, gen+"-runner.service"
     runner.binding(dict(c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
@@ -305,8 +302,7 @@ def render(p, folder, data):
              snapshot=media+"/ontopia", a2Base=media+"/ingressi/a2Base.json", routes=media+"/ingressi/routes.json",
              semanticService=p["semanticService"], sources={k:media+"/sorgenti/"+k for k in SOURCES},
              images={k:data["images"][k] for k in s["images"]},
-             addresses=dict(gateway=str(ip[11]), public=str(ip[12]), iam=str(ip[13]),
-                            etcd=str(ipaddress.IPv4Network(p["etcdSubnet"])[10])))
+             addresses=first_site.addresses(p["subnet"], p["etcdSubnet"]))
     s["iam"].update(callback=p["callback"], admin=p["admin"])
     if "caddy" in site.get("recovery", {}):
         s["tls"] = settings | dict(ambiente=p["ambiente"])

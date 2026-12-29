@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/prova-generale.yml
+      - scripts/a5/**
+      - tests/test_a5_*.py
+      - tests/test_site_*.py
+      - tests/test_collaudo*.py
+      - tests/integration/test_macchina_completa.py
       - tests/integration/prova*
       - tests/integration/test_prova*.py
       - tests/integration/test_postgres_generation.py
@@ -28,16 +33,43 @@ permissions:
   actions: read
 
 jobs:
-  laboratorio:
+  offline:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 12
     env:
-      STEP: tests/integration/prova_step.sh
+      PYTHONPATH: tests/integration:tests:tools:.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Dipendenze dei test
+        run: sudo apt-get -o Acquire::Retries=4 update -qq && sudo apt-get install -y python3-yaml python3-jsonschema python3-requests
+      - name: Simulazioni senza privilegi
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -B -m unittest test_prova_generale test_prova_percorso test_prova_sentinelle test_macchina_completa
+          for group in 'test_a5_*.py' 'test_site_*.py' 'test_collaudo*.py'; do
+            /usr/bin/python3 -B -m unittest discover -s tests -p "$group"
+          done
+
+  laboratorio:
+    strategy:
+      fail-fast: false
+      matrix:
+        prova: [tls, funzionale]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      STEP: tests/integration/prova_step.sh
+      PROVA: ${{ matrix.prova }}
+    # Each runner owns its engine, receipts, IAM and CA. No live state crosses jobs.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
       - name: Ambiente Linux
+        timeout-minutes: 8
         run: |
           set -eu
           test "${{ runner.environment }}" = github-hosted
@@ -71,57 +103,62 @@ jobs:
           sudo systemctl restart docker
           DOCKER_API_VERSION=1.44 docker version
       - name: raccogli
-        timeout-minutes: 40
+        timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash "$STEP" raccogli
       - name: prepara
-        timeout-minutes: 25
+        timeout-minutes: 20
         run: bash "$STEP" prepara
       - name: distinta
-        timeout-minutes: 18
+        timeout-minutes: 5
         run: bash "$STEP" distinta
       - name: accendi
-        timeout-minutes: 25
+        timeout-minutes: 12
         run: bash "$STEP" accendi
       - name: permessi
         timeout-minutes: 45
         run: bash "$STEP" permessi
       - name: rinnova
+        if: matrix.prova == 'tls'
         timeout-minutes: 50
         run: bash "$STEP" rinnova
       - name: controlla
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: bash "$STEP" controlla
       - name: percorso
+        if: matrix.prova == 'funzionale'
         timeout-minutes: 33
         run: bash "$STEP" percorso
       - name: sentinelle
+        if: matrix.prova == 'funzionale'
         timeout-minutes: 5
-        run: |
-          /usr/bin/python3 -B -m unittest discover -s tests/integration -p test_prova_sentinelle.py
-          bash "$STEP" sentinelle
+        run: bash "$STEP" sentinelle
       - name: Simulazione della finestra
+        if: matrix.prova == 'funzionale'
         timeout-minutes: 2
         run: |
           sudo /usr/bin/python3 -B -m tools.site_profile.operations simulate /var/lib/ouf-lab-csv732/live \
             < "$RUNNER_TEMP/prova.log"
       - name: Diagnostica prima dello spegnimento
+        timeout-minutes: 2
         if: failure()
         run: sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs
       - name: spegni
         if: always()
-        timeout-minutes: 8
+        timeout-minutes: 4
         run: bash "$STEP" spegni
       - name: Stato e conteggi dei log
+        timeout-minutes: 1
         if: failure()
         run: |
           sudo test -f /lab/status.json || sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs
           sudo cat /lab/status.json > "$RUNNER_TEMP/status.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: failure()
+        timeout-minutes: 1
         with:
-          name: diagnostica-${{ github.run_attempt }}
+          name: diagnostica-${{ matrix.prova }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/status.json
           retention-days: 1
           if-no-files-found: warn

@@ -208,9 +208,8 @@ class Installed:
             expect(set(public) == {"routes", "ssls"} and public["routes"] == ingress_rows(self.site, bundle["resources"]),
                    "filtro pubblico diverso dal catalogo, verificare anche host, metodi e destinazione")
         if self.bench:
-            check_public()
-            _, config, _ = runtime.apisix_document(self.base/"gateway/apisix.yaml", "gateway")
-            return [(body["id"], {k: v for k, v in body.items() if k != "id"}) for body in config["routes"]]
+            from tools.site_profile.first_site import gateway_admin
+            profile = gateway_admin(self.site)
 
         # A2 ha import assoluti come programma autonomo.
         tools = Path(__file__).resolve().parents[1]
@@ -222,15 +221,17 @@ class Installed:
             from mandate import Held as GatewayHeld
         finally:
             del sys.path[:2]
-        cfg = json.loads(read(self.out/"a2.json"))
-        profile = cfg["gateway"]
-        expect(valid_profile(profile) and profile["dockerSocket"] == self.site["dockerSocket"]
-               and cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
+        if not self.bench:
+            cfg = json.loads(read(self.out/"a2.json"))
+            profile = cfg["gateway"]
+            expect(cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
+                   "profilo Gateway diverso, controllare A2")
+            try:
+                chatbot_routes(bundle, profile["values"], "APERTO")
+            except GatewayHeld:
+                raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
+        expect(valid_profile(profile) and profile["dockerSocket"] == self.site["dockerSocket"],
                "profilo Gateway diverso, controllare A2")
-        try:
-            chatbot_routes(bundle, profile["values"], "APERTO")
-        except GatewayHeld:
-            raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
         self.disabled_routes = {r["id"] for r in bundle["resources"]
                                 if r["kind"] == "routes" and r["body"].get("status") == 0}
         check_public()
@@ -275,7 +276,7 @@ class Installed:
         if running is not True:
             raise TimeoutError
         expected = {inv["network"]}
-        if role == "gateway" and not self.bench:
+        if role == "gateway":
             expected.add(self.site["recovery"]["etcd"]["network"])
         net = networks.get(inv["network"], {})
         if role in self.batch.get("readers", {}):
@@ -390,7 +391,7 @@ class Installed:
         return re.search(rb"(?m)^server\.ssl\.client-auth\s*=\s*want\s*$", data) is not None
 
     def iam_environment(self):
-        return self.base.parent/"iam.env" if self.bench else self.base/"servizi/iam.env"
+        return self.base/"servizi/iam.env"
 
     def people(self, plan, patience):
         from .people import People
@@ -495,7 +496,7 @@ class Installed:
             projected = generation.project_environment(profile, value)
             return [k+"="+v for k, v in projected.items() if value and value in v]
         folder = self.iam_environment().parent
-        files = {"iam": ["iam.env"], "gateway": ["gateway.env"] if self.bench else ["gateway.env", "admin.env"]}
+        files = {"iam": ["iam.env"], "gateway": ["gateway.env", "admin.env"]}
         return [line for name in files.get(role, ()) for line in read(folder/name).decode().splitlines()
                 if line.partition("=")[0] in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "OIDC_SECRET", "OUF_ADMIN")
                 or role == "gateway" and line.partition("=")[0].endswith("_KEY")]

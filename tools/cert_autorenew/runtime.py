@@ -436,13 +436,16 @@ def sample(table, role, *, trust_only=False):
             for entry in rows["gateway"]["files"]:
                 path = Path(entry["path"])
                 files.append((path, "/upstream/"+path.name))
-        if service == "mcp" or "command" in app:
+        reader = service.endswith("-acquisition-reader")
+        if service == "mcp" or reader or "command" in app:
             with checking(service, "CA"):
                 require(hashlib.sha256(read(root/"ca.pem")).hexdigest() == inv["caSha256"])
         if service == "mcp":
             files.append((root/"ca.pem", "/trust/ca.pem"))
-        elif service == "control" or service.endswith("-acquisition-reader"):
+        elif service == "control" or reader:
             files.append((root/"truststore", "/trust/cacerts"))
+            if reader:
+                files.append((root/"ca.pem", "/home/ouf/.postgresql/root.crt"))
         elif "command" in app:
             home = "onboarding" if service == "onboarding" else "ouf"
             files.append((root/"ca.pem", "/home/"+home+"/.postgresql/root.crt"))

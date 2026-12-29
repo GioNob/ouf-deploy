@@ -188,7 +188,7 @@ ALLOW = {
     "anteprima": {"aperto"},
     "log": set(), "etichette": set(), "metriche": set(), "tabelle": set(),
     "deposito": set(), "http": set(), "percorso": set(),
-    **{"tabelle_"+name: set() for name in ("semantic", "onboarding", "udp", "ingestion", "mcp")},
+    **{"tabelle_"+name: set() for name in ("semantic", "onboarding", "udp", "ingestion", "mcp", "iam")},
 }
 STAGES = ("caricamento", "domande", "errore", "conferma", "pubblicazione",
           "ripresa", "opendata", "lettori", "ritiro")

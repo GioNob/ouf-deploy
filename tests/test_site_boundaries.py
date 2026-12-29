@@ -1,4 +1,6 @@
 """Offline D-213 boundaries. No engine, sockets, credentials or external catalogue."""
+from contextlib import nullcontext
+import sys
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +12,7 @@ from tools.collaudo import prove_network, readers
 from tools.collaudo.report import BAD, OK, UNKNOWN, Report
 from tools.module_release import instance
 from tools.module_release.contract import Held
-from tools.site_profile import foundation
+from tools.site_profile import first_site, foundation
 
 SITE = dict(domain="api.invalid", access=dict(privateHost="private.invalid", privatePort=8443,
                                              exchangeHost="exchange.invalid"))
@@ -66,15 +68,19 @@ class Boundaries(unittest.TestCase):
 
     def test_bench_compares_proxy_and_gateway_separately(self):
         src = readers.Installed.__new__(readers.Installed)
-        src.base, src.site, src.bench = Path("fixture"), SITE, True
+        src.base, src.site, src.bench = Path("fixture"), dict(SITE, dockerSocket="/fixture"), True
         rows = [route("page", "/page"), route("service", "/service", "internal")]
         public = foundation.ingress_rows(SITE, rows)
-        gateway = [dict(r["body"], id=r["id"]) for r in rows]
-
-        def document(path, role):
-            return None, dict(routes=public if role == "public" else gateway, ssls=[]), None
-        with patch.object(readers.runtime, "apisix_document", document):
+        admin = Mock()
+        admin.list_routes.return_value = {r["id"]: dict(r["body"], id=r["id"]) for r in rows}
+        profile = dict(dockerSocket="/fixture")
+        with patch.object(readers.runtime, "apisix_document", return_value=(None, dict(routes=public, ssls=[]), None)), \
+                patch.object(first_site, "gateway_admin", return_value=profile), \
+                patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]/"tools/privileged_executor"), *sys.path]), \
+                patch("gateway_policy.valid_profile", return_value=True), \
+                patch("gateway_admin.connect", return_value=nullcontext((admin, {}))):
             self.assertEqual(dict(src.routes(dict(resources=rows))), {r["id"]: r["body"] for r in rows})
+            admin.list_routes.assert_called_once()
             public[0]["uri"] = "/*"
             with self.assertRaises(readers.Drift):
                 src.routes(dict(resources=rows))

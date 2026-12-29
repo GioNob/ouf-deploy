@@ -31,13 +31,15 @@ def interruption(effect, when):
     return interrupted
 
 
-def instance_profile(root, socket="/fixture", *, fresh=False):
+def instance_profile(root, socket="/fixture", *, fresh=False, roles=None):
     from tools.module_release.contract import digest
     plan = dict(sourceCid="3"*64, sourceSystem="123", dockerSocket=socket, container="nextpg",
                 operation="postgres-instance", networkId="1"*64)
     if fresh:
         image = "sha256:" + "b"*64
         plan.update(sourceCid=None, sourceSystem=None, image=image, initialImage=image)
+    if roles:
+        plan.update(databaseRoles=roles)
     stamp = digest(plan)
     directory = Path(root) / ("instance-" + stamp)
     directory.mkdir(exist_ok=True)
@@ -461,7 +463,7 @@ class Generation(unittest.TestCase):
         from tools.module_release import bootstrap
         import tempfile
         with tempfile.TemporaryDirectory() as root:
-            profile = dict(instanceSha256=instance_profile(root)[0],
+            profile = dict(instanceSha256=instance_profile(root, roles=dict(udp=["fresh", "writer"]))[0],
                            module="udp", source="udp", ip="192.0.2.10",
                            database="fresh", role="writer", journal=root)
             facts = dict(system="456", roleOid=None, databaseOid=None, owner=None, safe=None, pristine=True, open=None, enabled=False, login=False)

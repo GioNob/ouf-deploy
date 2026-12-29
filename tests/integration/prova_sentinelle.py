@@ -174,14 +174,21 @@ class Pilot(path.Pilot):
             self.audit.issue("etichette")
         self.containers = ids
         try:
-            labels = self.lab.docker("inspect", "-f", "{{json .Config.Labels}}", *sorted(ids))
-            require(len(labels.splitlines()) == len(ids), "Etichette mancanti")
+            labels = self.lab.docker("inspect", "-f", "[{{json .Id}},{{json .Config.Labels}}]", *sorted(ids))
             self.audit.inspect("etichette", labels)
+            rows = [json.loads(line) for line in labels.splitlines()]
+            require(len(rows) == len(ids) and dict(rows).keys() == ids, "Etichette mancanti")
+            self.reader_labels(dict(rows))
         except Exception:
             self.audit.issue("etichette")
         until = int(time.time()) - 1
         for cid in sorted(ids):
             try:
+                # instance.request deliberately disables the Docker log driver for this one CID.
+                if cid == getattr(self, "batch", {}).get("instanceReceipt", {}).get("postgresCid"):
+                    require(self.lab.docker("inspect", "-f", "{{.HostConfig.LogConfig.Type}}", cid) == "none",
+                            "Log PostgreSQL inatteso")
+                    continue
                 result = prova_ci.container_logs(cid, since=self.since)
                 if result.returncode:
                     self.audit.issue("log")
@@ -190,6 +197,44 @@ class Pilot(path.Pilot):
             except Exception:
                 self.audit.issue("log")
         self.since = until
+
+    def reader_labels(self, labels):
+        from scripts.a5.endpoints import service_label
+        from tools.module_release.contract import digest
+        from tools.site_profile.evidence import PROFILES
+        receipts = load(self.root/"lettori.json")
+        require(receipts.keys() == self.batch["readers"].keys() == PROFILES.keys(), "Inventario lettori")
+        owner = load(self.root/"owner")
+        plan = digest(["ouf.lab="+owner, self.chat.site])
+        for role, row in self.batch["readers"].items():
+            actual = labels[receipts[role]["cid"]]
+            require(actual["ouf.lab"] == owner and actual["ouf.a5.services"] == service_label(plan, role, row["args"]),
+                    "Etichette lettore discordanti")
+
+    def reader_routes(self):
+        from tools.collaudo.readers import Installed
+        from tools.privileged_executor.gateway_policy import ROUTES
+        from tools.site_profile.evidence import PROFILES
+        src = Installed(self.root, bench=True)
+        active = dict(src.routes(src.document("gateway.json")))
+        policy = active["mcp-authorization-policy-bundle-read"]["labels"]
+        self.audit.inspect("etichette", json.dumps(policy))
+        seen = set()
+        for name, spec in ROUTES.items():
+            role = spec.service
+            if role not in PROFILES:
+                continue
+            row = active[name]
+            self.audit.inspect("etichette", json.dumps(row["labels"]))
+            require(row["labels"]["ouf-exposure"] == "internal" and row.get("status", 1) == 1
+                    and policy["ouf-"+role+"-workload"] == self.chat.site["access"]["clients"][role],
+                    "Etichette Gateway del lettore")
+            for uri in spec.paths:
+                self.anonymous.http.cookies.clear()
+                response = self.anonymous.send(self.base+uri, "POST", expected=(404,))
+                require(response.status_code == 404, "Lettore raggiungibile sul relay pubblico")
+            seen.add(role)
+        require(seen == PROFILES.keys(), "Rotte lettori mancanti")
 
     def metrics(self):
         self.audit.read("metriche", lambda: self.lab.docker("stats", "--no-stream", "--format", "{{json .}}"))
@@ -209,10 +254,13 @@ class Pilot(path.Pilot):
         peer = self.batch["instanceReceipt"]
         cid = peer["postgresCid"]
         require(self.lab.instance.system_id(peer, cid) == peer["system"], "Identita PG")
-        for module in self.lab.MODULES:
+        from tools.site_profile import keycloak
+        require(peer["databaseRoles"]["iam"] == [keycloak.DATABASE, keycloak.ROLE], "Banca IAM")
+        for module in (*self.lab.MODULES, "iam"):
             try:
-                db = self.batch["receipts"][module]["database"]
-                require(db == "new_"+module, "Generazione")
+                db = peer["databaseRoles"][module][0]
+                if module != "iam":
+                    require(db == self.batch["receipts"][module]["database"] == "new_"+module, "Generazione")
                 # Only typed matches and inventory counts cross the PG boundary.
                 output = self.lab.run(*self.lab.instance.local(peer, cid), "-d", db,
                                       data=table_query(self.audit.finder).encode(), timeout=12)
@@ -221,7 +269,7 @@ class Pilot(path.Pilot):
                 for kind in set(lines[1:-1]):
                     # OPEN may persist in the publication after THS approval.
                     # Withdrawal concerns anonymous and chatbot reachability.
-                    if kind == "aperto" and STAGES.index(self.audit.stage) >= STAGES.index("pubblicazione"):
+                    if module != "iam" and kind == "aperto" and STAGES.index(self.audit.stage) >= STAGES.index("pubblicazione"):
                         continue
                     self.audit.issue("tabelle_"+module, kind, "FUGA")
                 self.audit.seen.add((self.audit.stage, "tabelle"))
@@ -327,6 +375,14 @@ class Pilot(path.Pilot):
         self.public()
         self.checkpoint()
         self.audit.stage = "lettori"
+        try:
+            self.reader_routes()
+        except Exception:
+            self.audit.issue("etichette")
+        try:
+            self.lab.verify_readers(self.root, self.batch, observe=lambda raw: self.audit.inspect("lettori", raw))
+        except Exception:
+            self.audit.issue("lettori")
         try:
             path.receipts(self.root, self.lab.reader, self, observe=lambda raw: self.audit.inspect("lettori", raw))
         except Exception:
