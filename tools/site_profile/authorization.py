@@ -13,6 +13,8 @@ from .permission import UNTIL_REVOKED, instant, window
 
 ADMIN = "authorization.policy.admin"
 BOOT = "authorization.bootstrap"
+# The first publication needs BOOT and ADMIN in one token. Only THS may request ADMIN.
+BOOT_CLIENT = "ths"
 # Aggregate, workload and producer checks all use the same tenant decision.
 OPERATIONAL = {cap: (owner, scope)
                for op, scope in (("summary", "operations.status.read"), ("incidents", "operations.incident.read"))
@@ -24,7 +26,7 @@ ACQUISITION = {
 }
 DETAIL = ("ingestion.operations.read", "operations.incident.explain")
 FIRST = ("authorization.permissions.read", "authorization.permissions.propose")
-THS_ONLY = {"codelist.doubt.read", "codelist.doubt.decide"}
+THS_ONLY = human.THS_ONLY
 ROLES = {
     "titolare": ("Titolare CSV", "Carica, verifica e consulta il proprio elenco",
                  "Serve per preparare righe, chiavi, colonne e significati.", """
@@ -187,6 +189,31 @@ def human_ids(roles=None):
     return {ADMIN, *FIRST, *(cap for *_, caps in role_specs(roles or {}).values() for cap in caps.split())}
 
 
+def tool_scopes(tools, descriptors):
+    """Independent check of HUMAN decisions, shared transport and compound reads."""
+    required = {"mcp.connect"}
+    for row in tools:
+        cap = row["requiredAuthorizationCapability"]
+        name = row["toolName"]
+        if name == "ouf.wait" and cap == "BOUND_READ":
+            continue
+        needs = {cap}
+        if name == "semantic.get":
+            required.add("ouf.semantic.read")
+        if name in ("semantic.discovery.status", "semantic.discovery.candidates"):
+            needs.add("ouf.semantic.discovery")
+        if name in ("urban.acquisition.read", "ouf.ingestion.acquisition.read"):
+            needs.update(ACQUISITION[row["owner"]])
+        for key in sorted(needs):
+            desc = descriptors.get(key)
+            require(desc and desc["allowedActors"] == ["HUMAN"], "Manca descrittore HUMAN "+key)
+            scope = desc["requiredScope"]
+            expected = row.get("requiredScope", key) if key == cap else key
+            require(scope == expected, "Scope discordanti "+scope+" / "+expected)
+            required.add(scope)
+    return sorted(required)
+
+
 def prepare(site, onboarding, mcp, gateway):
     fields(site["authorization"], "roles")
     roles = site["authorization"]["roles"]
@@ -242,10 +269,11 @@ def prepare(site, onboarding, mcp, gateway):
     matrix = load(gateway / "contracts/ouf.codelist-exchange.v1/routes.json")
     require(matrix["routes"] and digest(matrix) == a["exchangeSha256"],
             "Matrice degli scambi discordante")
-    scopes = {entries[k]["descriptor"]["requiredScope"] for k in humans - {access.MANAGE}} | {"mcp.connect", "ouf.semantic.read"}
-    scopes -= human.THS_ONLY if first else THS_ONLY
-    require(set(a["humanScopes"]) <= scopes, "Scope HUMAN estraneo")
-    site = dict(site, access=dict(a, humanScopes=sorted(scopes)))
+    from .continuity import publication
+    from .csv_config import mcp_features
+    _, tools = publication(mcp/"internal/manifest/capabilities.json", mcp_features())
+    required = tool_scopes(tools, {k: entries[k]["descriptor"] for k in humans})
+    access.same_scopes(required, a["humanScopes"], "Authorization e chatbot")
     schema = load(onboarding / "contracts/row-control-routes.schema.json")
     rules = schema["properties"]["routes"]["items"]["then"]["oneOf"]
     keys = ("operation", "producer", "recipient", "scope")
@@ -408,6 +436,8 @@ def finish(site, ctx, staging, plan):
     # access.tokens sees the labelled callers. MCP also uses private delegated
     # routes with no ouf-caller, and some service grants predate those labels.
     scopes = {k: set(v) for k, v in ctx["scopes"].items()}
+    access.same_scopes(access.published(load(staging/"gateway.json")["resources"]), scopes["human"],
+                       "Gateway e Authorization")
     scopes["mcp"].update(("ouf.semantic.discovery", "ouf.semantic.consultation.read"))
     if "control" in site["access"]["clients"]:
         scopes["mcp"].update(scope for _, scope in OPERATIONAL.values())
@@ -425,7 +455,10 @@ def finish(site, ctx, staging, plan):
     for change in load(staging / "iam-additions.json")["additions"]:
         facts[change["path"]] = change["value"]
     plan["iamAfterAccess"] = csv_additions(plan["iamKind"], plan["issuer"], dict(observed, facts=facts),
-        plan["clients"], scopes, site["audience"], plan["tenant"], ctx["urls"]["public"]+"/login/oauth2/code/ouf-ths")
+        plan["clients"], scopes, site["audience"], plan["tenant"], ctx["urls"]["public"]+"/login/oauth2/code/ouf-ths",
+        temporary=dict(client=plan["clients"][BOOT_CLIENT], scope=BOOT,
+                       istruzioni="Creare se assente, assegnare come facoltativo solo per la prima pubblicazione. "
+                                  "Rimuovere al passo REMOVE_TEMPORARY_SCOPE e chiudere la sessione."))
     plan["audience"] = site["audience"]
     _write(staging / "authorization.json", plan)
 

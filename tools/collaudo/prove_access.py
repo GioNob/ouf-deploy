@@ -9,16 +9,32 @@ import time
 from typing import Callable, NamedTuple
 from uuid import uuid4
 
+from tools.site_profile import access
 from tools.site_profile.authorization import ADMIN
 from . import gateway, samples
 from .readers import decode
-from .report import UNKNOWN, expect
+from .report import OK, UNKNOWN, expect
 from .wire import ADMITTED, REFUSED, UNCLEAR, entitled, outsider, twin
 
 PROTOCOL = "2026-07-28"
 READING = ("READ", "SEARCH")
 NOBODY, FOREIGN = "senza-ruolo", "altro-ente"
 SKEW = 150
+FAMILIES = {
+    "semantica": ("semantic.search", "semantic.get"),
+    "discovery": ("semantic.discovery.status", "semantic.discovery.candidates"),
+    "proposte": ("semantic.proposal.read",),
+    "file": ("source.file.upload.status", "source.file.preview"),
+    "analisi": ("source.analysis.read",),
+    "onboarding": ("source.onboarding.read", "source.onboarding.revision.read"),
+    "stato": ("ouf.system.status", "ouf.operations.summary"),
+    "incidenti": ("ouf.operations.incidents", "ouf.operations.explain"),
+    "storico": ("ouf.ingestion.history", "ouf.ingestion.status"),
+    "ricerca urbana": ("urban.object.search", "urban.object.related_search"),
+    "acquisizioni": ("ouf.ingestion.acquisition.read", "urban.acquisition.read"),
+    "permessi": ("authorization.permissions.read", "authorization.proposal.read"),
+    "dubbi": ("source.values.doubts.read",),
+}
 
 
 class Probe(NamedTuple):
@@ -81,6 +97,7 @@ class Access:
         self.public = src.ingress("public")
         self.routes = [r for r in gateway.declared(src.document("gateway.json"), src.site) if r.human]
         self.people = src.people(self.plan, patience)
+        self.declared = None
         roles = self.plan["roles"]
         self.refs = sorted(set(roles.values()))
         self.names = {ref: "/".join(sorted(k for k, v in roles.items() if v == ref)) for ref in self.refs}
@@ -109,9 +126,71 @@ class Access:
     def scopes(self, client, reading=False):
         """What each session asks. The same set for every user, so only role, tenant or actor can differ."""
         offered = set(self.plan["scopes"].get(client, []))
-        wanted = ({"mcp.connect", "ouf.semantic.read"} | {c["requiredScope"] for c in self.capabilities.values()
-                  if c["operation"] in READING} if reading else {s for r in self.routes for s in r.scopes})
-        return frozenset(wanted & offered)
+        if reading and client == "human":
+            if self.declared is None:
+                reply = self.patience(self.public.call, "GET", "/.well-known/oauth-protected-resource")
+                expect(reply.status == 200, "Metadati MCP indisponibili")
+                metadata = json.loads(reply.body)
+                expected = access.oauth(self.people.issuer, self.people.public,
+                                        access.published(self.src.document("gateway.json")["resources"]))
+                expect(metadata == json.loads(expected[access.META]), "Metadati MCP diversi dal Gateway")
+                scopes = frozenset(metadata["scopes_supported"])
+                expect(scopes == offered, "Scope di Keycloak diversi dagli strumenti pubblicati")
+                self.declared = scopes
+            return self.declared
+        return frozenset({s for r in self.routes for s in r.scopes} & offered)
+
+    def connector_token(self, role):
+        scopes = self.scopes("human", reading=True)
+        token = self.people.token(self.users[role], "human", scopes)
+        _, claims = self.parts(token)
+        expect(set(claims.get("scope", "").split()) - {"openid"} == scopes,
+               "Il token della chat non contiene esattamente gli scope pubblicati")
+        return token
+
+    def connector(self):
+        """Use the installed tool census, independent of the denial returned by MCP."""
+        nobody = self.connector_token(NOBODY)
+        private = "codelist.doubt.decide"
+        expect(private in self.plan["scopes"]["ths"], "Scope della pagina dei dubbi assente")
+        with self.report.reading(1, "scope THS richiesto dal chatbot"):
+            self.patience(lambda: self.people.authorize([*sorted(self.declared), private],
+                          self.users[NOBODY], reject=True))
+            self.report.add(1, "scope THS richiesto dal chatbot", OK)
+        census = self.src.document("strumenti.json")
+        listed = self.list_tools(nobody)
+        rows = {r["name"]: r for r in listed}
+        expect(len(listed) == len(rows) and rows.keys() == census.keys(), "Inventario MCP diverso da quello pubblicato")
+        for family, names in FAMILIES.items():
+            present = [name for name in names if name in census]
+            if not present:
+                continue
+            with self.report.reading(1, "chatbot "+family):
+                for name in present:
+                    row, expected = rows[name], census[name]
+                    if row.get("annotations", {}).get("readOnlyHint") is not True:
+                        continue
+                    given = samples.instance(row["inputSchema"])
+                    if given is None:
+                        continue
+                    permission = expected["permission"]
+                    holder = expected["roles"][0]
+                    params = dict(name=name, arguments=given)
+                    token = self.connector_token(holder)
+                    status, result = self.patience(lambda: self.rpc(token, "tools/call", **params))
+                    outcome = refusal(result)[0] if status == 200 else status
+                    expect(outcome not in (401, 403), "Lettura MCP negata al ruolo previsto")
+                    if outcome != 200 or result.get("isError") or not (result.get("content") or
+                                                                     "structuredContent" in result):
+                        continue
+                    status, denial = self.patience(self.invoke, nobody, name, given)
+                    self.report.compare(1, "chatbot "+family+" "+name+" richiede "+permission,
+                        status == 403 and denial.get("requiredCapability") == permission
+                        and denial.get("reasonCode") == "NO_APPLICABLE_GRANT",
+                        "Manca il rifiuto MCP con il permesso richiesto")
+                    break
+                else:
+                    self.report.add(1, "chatbot "+family, UNKNOWN, "nessuna lettura riuscita con dati sintetici")
 
     def http(self, cap):
         """Declared routes for the capability, reads first."""
@@ -150,22 +229,25 @@ class Access:
         document = json.loads("".join(s[5:] for s in text.splitlines() if s.startswith("data:")) or text)
         return (200, document["result"]) if "result" in document else (None, {})
 
+    def list_tools(self, token):
+        rows, seen, args = [], set(), {}
+        while True:
+            status, page = self.rpc(token, "tools/list", **args)
+            expect(status == 200, "elenco degli strumenti respinto a una sessione valida, verificare MCP")
+            rows += page["tools"]
+            if not page.get("nextCursor"):
+                return rows
+            expect(page["nextCursor"] not in seen, "paginazione MCP ripetuta")
+            seen.add(page["nextCursor"])
+            args = dict(cursor=page["nextCursor"])
+
     def tool(self, cap):
         """Read-only tools. The refusal to a user without roles names the capability that the tool requires."""
         scopes = self.scopes("human", reading=True)
         if self.tools is None:
-            self.tools, args = {}, {}
-            token = self.people.token(self.users[NOBODY], "human", scopes)
-            rows, seen = [], set()
-            while True:
-                status, page = self.rpc(token, "tools/list", **args)
-                expect(status == 200, "elenco degli strumenti respinto a una sessione valida, verificare MCP")
-                rows += page["tools"]
-                if not page.get("nextCursor"):
-                    break
-                expect(page["nextCursor"] not in seen, "paginazione MCP ripetuta")
-                seen.add(page["nextCursor"])
-                args = dict(cursor=page["nextCursor"])
+            self.tools = {}
+            token = self.connector_token(NOBODY)
+            rows = self.list_tools(token)
             if "nativeMode" in self.src.site.get("access", {}).get("control", {}):
                 self.report.compare(1, "strumenti pubblicati e pagine",
                                     sorted(row["name"] for row in rows) == sorted(self.src.document("strumenti.json")),

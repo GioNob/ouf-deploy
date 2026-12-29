@@ -58,6 +58,9 @@ def publisher(folder, site):
             body["plugins"]["serverless-post-function"] = dict(functions=[
                 "if #length > 8 or tonumber(length) > 10485760 then return end"])
         if name == "public-mcp-endpoint":
+            body["plugins"]["openid-connect"] = dict(scope="mcp.connect ouf.semantic.search")
+            body["plugins"]["response-rewrite"] = dict(headers=dict(set={
+                "WWW-Authenticate": ref("gateway.publicMcpChallenge")}))
             body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
         if name == "public-open-data":
             body["labels"] |= {"ouf-file-stem":kit.access.open_data_settings(a["openData"])["fileStem"]}

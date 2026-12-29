@@ -96,25 +96,57 @@ def gateway_values(site, urls, data):
     for key, value in data["bindings"]["gateway.rateLimits.openData"].items():
         values["gateway.rateLimits.openData." + key] = value
     values["gateway.rowModel.semanticOriginUrl"] = peer(site, "semantic")
-    return values | oauth(urls["issuer"], urls["public"])
+    return values | {"gateway.publicApiBaseUrl": urls["public"]}
 
 
 def executor_values(site):
     a = site["access"]
     data = _open_data_projection(open_data_settings(a["openData"]))
     values = a["gateway"]["values"] | gateway_values(site, origins(site), data)
+    values.update(oauth(values["gateway.issuerUrl"], values.pop("gateway.publicApiBaseUrl"), a["humanScopes"]))
     if "gateway.analysisStartKeyEnv" in values:
         values["gateway.analysisStartKeyFile"] = site["root"]+"/m8-"+a["installationId"]+"/config/startKey"
     return values
 
 
-def oauth(issuer, public):
+META = "gateway.publicMcpMetadataJson"
+CHALLENGE = "gateway.publicMcpChallenge"
+
+
+def check_scopes(scopes):
+    from .human import THS_ONLY
+    require(isinstance(scopes, list) and "mcp.connect" in scopes, "Manca scope mcp.connect")
+    seen = set()
+    for scope in scopes:
+        require(isinstance(scope, str) and re.fullmatch(r"[a-z][a-z0-9._-]*", scope), "Scope MCP non valido")
+        require(scope not in seen, "Scope MCP duplicato "+scope)
+        require(scope not in THS_ONLY | {READ, "authorization.bootstrap", "profile"}
+                and not scope.startswith("ouf.source.analysis.table-review."), "Scope riservato "+scope)
+        seen.add(scope)
+    return scopes
+
+
+def published(resources):
+    endpoints = [r["body"] for r in resources if r["kind"] == "routes" and r["id"] == "public-mcp-endpoint"]
+    require(len(endpoints) == 1 and endpoints[0].get("uri") == "/mcp", "Gateway public-mcp-endpoint")
+    raw = endpoints[0].get("plugins", {}).get("openid-connect", {}).get("scope")
+    require(isinstance(raw, str), "Gateway scope MCP")
+    return check_scopes(raw.split(" "))
+
+
+def same_scopes(expected, actual, label):
+    check_scopes(list(actual))
+    diff = set(expected) ^ set(actual)
+    require(not diff, label+" - scope discordanti "+", ".join(sorted(diff)))
+
+
+def oauth(issuer, public, scopes):
     # RFC 9728, checked against release_family_public_mcp.oauth_profile_values in the integration test.
     metadata = dict(authorization_servers=[issuer], bearer_methods_supported=["header"],
-                    resource=public+"/mcp", resource_name="OUF MCP Server", scopes_supported=["mcp.connect"])
-    return {"gateway.publicMcpMetadataJson": json.dumps(metadata, sort_keys=True, separators=(",", ":")),
-            "gateway.publicMcpChallenge": 'Bearer resource_metadata="' + public +
-            '/.well-known/oauth-protected-resource", scope="mcp.connect"'}
+                    resource=public+"/mcp", resource_name="OUF MCP Server", scopes_supported=check_scopes(scopes))
+    return {META: json.dumps(metadata, sort_keys=True, separators=(",", ":")),
+            CHALLENGE: 'Bearer resource_metadata="' + public +
+                       '/.well-known/oauth-protected-resource", scope="' + " ".join(scopes) + '"'}
 
 
 def peer(site, module):
@@ -132,11 +164,21 @@ def verified(folder, candidate, computed):
         del sys.path[:2]
     fields(candidate, "ci values")
     ci, values = candidate["ci"], candidate["values"]
-    if not computed and "gateway.publicMcpMetadataJson" in values:
-        metadata = json.loads(values["gateway.publicMcpMetadataJson"])
-        computed = oauth(values["gateway.issuerUrl"], metadata["resource"].removesuffix("/mcp"))
-        require(computed.pop("gateway.publicMcpMetadataJson") == values["gateway.publicMcpMetadataJson"],
-                "Previous MCP metadata")
+
+    def bindings(resources, supplied):
+        if computed:
+            require(not {META, CHALLENGE} & values.keys(), "Gateway OAuth override")
+            public = supplied["gateway.publicApiBaseUrl"]
+        elif META in supplied:
+            public = json.loads(supplied[META])["resource"].removesuffix("/mcp")
+        else:
+            require(CHALLENGE not in supplied, "Previous MCP metadata")
+            return supplied
+        projected = oauth(supplied["gateway.issuerUrl"], public, published(resources))
+        for key in projected.keys() & supplied.keys():
+            require(supplied[key] == projected[key], "Previous MCP metadata or challenge")
+        return supplied | projected
+
     _publisher(ci, "$.access.gateway.ci")
     require(ci["repository"] == "GioNob/ouf-api-gateway" and not values.keys() & computed.keys(),
             "Gateway source or binding override")
@@ -149,7 +191,7 @@ def verified(folder, candidate, computed):
     path = folder / (ci["zipSha256"] + ".zip")
     require(not path.is_symlink() and path.stat().st_size <= gateway_bundle.LIMIT, "Gateway ZIP")
     try:
-        return gateway_bundle.verify(path.read_bytes(), ci, values | computed)
+        return gateway_bundle.verify(path.read_bytes(), ci, values | computed, bindings=bindings)
     except gateway_bundle.Held:
         raise ValueError("Gateway bundle rejected") from None
 
@@ -177,6 +219,9 @@ def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
     from .foundation import ingress_rows
     ingress_rows(site, bundle["resources"])
+    scopes = published(bundle["resources"])
+    urls = origins(site)
+    expected = oauth(urls["issuer"], urls["public"], scopes)
     projected = copy.deepcopy(bundle)
     destinations = {(row["container"], row["port"]): name for name, row in site["modules"].items()}
     ctrl = site["access"].get("control")
@@ -207,13 +252,15 @@ def transport(site, bundle):
         body = r["body"]
         if managed:
             require(body.get("status", 1) == 1, "Gateway route disabled")
+        if r["id"] == "public-mcp-endpoint":
+            challenge = body["plugins"].get("response-rewrite", {}).get("headers", {}).get("set", {})
+            require(challenge.get("WWW-Authenticate") == expected[CHALLENGE], "Gateway OAuth challenge")
         if "upstream" not in body:
-            urls = origins(site)
             require(r["id"] == "public-mcp-oauth-protected-resource"
                     and body.get("uri") == "/.well-known/oauth-protected-resource"
                     and body.get("host", site["domain"]) == site["domain"]
                     and body.get("plugins", {}).get("mocking", {}).get("response_example")
-                    == oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"],
+                    == expected[META],
                     "Gateway local response")
             continue
         upstream = body["upstream"]
@@ -289,6 +336,9 @@ def gateway(site, folder, staging, urls, data):
     a = site["access"]
     before = verified(folder, a["previousGateway"], {}) if "modules" in site["origin"] else dict(resources=[])
     materialized = verified(folder, a["gateway"], gateway_values(site, urls, data))
+    scopes = published(materialized["resources"])
+    same_scopes(scopes, a["humanScopes"], "Gateway e client chatbot")
+    a["humanScopes"] = scopes
     _write(staging / "gateway-materialized.json", materialized)
     after = transport(site, materialized)
     require(before != after, "Gateway generation unchanged")
@@ -408,15 +458,15 @@ def tokens(site, index, routes, exchange):
         files["control"] = {"policy": POLICY}
         scopes["control"].add(POLICY)
     scopes["mcp"].update((POLICY, "mcp.attempt.recover"))
-    require(isinstance(a["humanScopes"], list) and "mcp.connect" in a["humanScopes"], "MCP human scope")
-    scopes["human"].update(a["humanScopes"])
-    scopes["ths"].update(set(a["humanScopes"]) - {"mcp.connect", "authorization.bootstrap"})
-    scopes["ths"].update(("profile", "ouf.analysis.mandate.revoke", "codelist.doubt.read", "codelist.doubt.decide"))
-    if "nativeMode" in a["control"]:
-        from .human import THS_ONLY
-        require(not scopes["human"] & THS_ONLY, "Intervento riservato alla THS")
-        scopes["ths"].update(THS_ONLY)
-    require(not scopes["human"] & {"codelist.doubt.read", "codelist.doubt.decide"}, "THS only")
+    from . import human
+    scopes["human"].update(check_scopes(a["humanScopes"]))
+    # Page permissions and shared reads are independent of MCP publication.
+    scopes["ths"].update(("profile", "ouf.analysis.mandate.revoke"))
+    for page in human.MATRIX.values():
+        scopes["ths"].update((*page.read, *page.decide, *page.transport))
+        if page.link:
+            scopes["ths"].add(page.link)
+    scopes["ths"].discard(MANAGE)
     require(not any({READ, MANAGE} & values for values in scopes.values()), "Reserved certificate scopes")
     if "certificateSettings" in a:
         scopes["ths"].add(MANAGE)

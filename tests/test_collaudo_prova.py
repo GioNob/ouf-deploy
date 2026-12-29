@@ -62,6 +62,9 @@ ROUTES = [
 ]
 
 
+CHAT_SCOPES = ["mcp.connect", "search", "approve", "upload", "count"]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -111,7 +114,9 @@ class Handler(BaseHTTPRequestHandler):
         path, method = self.path, self.command
         internal = self.headers["Host"].startswith("private.test")
         if path == prove_network.METADATA and method == "GET":
-            return self.reply(200, {})
+            from tools.site_profile import access
+            return self.reply(200, json.loads(access.oauth("https://iam.test", "https://public.test",
+                                                         CHAT_SCOPES)[access.META]))
         if path == "/api/internal/pin" and (self.server.private or "internal" in flaws):
             return self.reply(401)
         if not internal:
@@ -172,6 +177,7 @@ class Directory(people.People):
     def __init__(self, src, plan, patience):
         self.base, self.site = Path("unused"), src.site
         self.public = "https://public.test"
+        self.issuer = "https://iam.test"
         self.callback, self.clients = "https://chat.test/return", plan["clients"]
         self.plan, self.patience = plan, patience
         self.passwords, self.tokens, self.issued = {}, {}, []
@@ -206,7 +212,7 @@ class Directory(people.People):
         row, = [u for u in self.users["rows"] if u["username"] == user]
         if row["credentials"][0]["value"] != self.password(user):
             raise ValueError
-        token = issue(self.claims(actor="HUMAN", tenant=row["attributes"]["tenant_id"][0], roles=row["roles"]))
+        token = issue(self.claims(actor="HUMAN", scope=" ".join(scopes), tenant=row["attributes"]["tenant_id"][0], roles=row["roles"]))
         return dict(access_token=token, refresh_token=user, expires_in=self.life)
 
     def renew(self, client, document):
@@ -239,7 +245,7 @@ class Installation:
             return dict(capabilityId=key, operation=operation, requiredScope=key, allowedActors=[actor])
         def grant(key, role):
             return dict(capabilityId=key, tenantId="A", constraints=dict(externalRoleRef=role))
-        scopes = ["mcp.connect", "search", "approve", "upload", "count"]
+        scopes = CHAT_SCOPES
         plan = dict(tenant="A", audience="app", roles=dict(amministratore="one", lettore="two"),
                     clients=dict.fromkeys(("human", "ths", "identity", "ingestion", "udp"), "client"),
                     scopes=dict(human=scopes, ths=["search"], ingestion=["svc"], udp=["svc"]),
@@ -247,7 +253,11 @@ class Installation:
                                               cap("count"), cap("svc", actor="SERVICE")],
                                 grants=[grant("search", "one"), grant("search", "two")]),
                     proposals=[dict(members=[grant("approve", "one"), grant("upload", "one"), grant("count", "two")])])
-        self.docs = {"authorization.json": plan, "gateway.json": dict(resources=ROUTES)}
+        routes = json.loads(json.dumps(ROUTES))
+        endpoint, = [r for r in routes if r["body"].get("uri") == "/mcp"]
+        endpoint["id"] = "public-mcp-endpoint"
+        endpoint["body"]["plugins"]["openid-connect"] = {"scope":" ".join(scopes)}
+        self.docs = {"authorization.json": plan, "gateway.json": dict(resources=routes)}
         self.table = dict(rows=dict(gateway=dict(verify="ingestion")), inventory=dict(docker={}))
 
     def document(self, name):

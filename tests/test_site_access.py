@@ -90,6 +90,10 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
                          plugins={"openid-connect": {"required_scopes": scopes or []}})))
 
     route(site["domain"], "/mcp")
+    rows[0]["id"] = "public-mcp-endpoint"
+    rows[0]["body"]["plugins"]["openid-connect"]["scope"] = "mcp.connect"
+    rows[0]["body"]["plugins"]["response-rewrite"] = dict(headers=dict(set={
+        "WWW-Authenticate": access.oauth(urls["issuer"], urls["public"], a["humanScopes"])[access.CHALLENGE]}))
     rows[0]["body"]["plugins"]["serverless-post-function"] = {"functions": ["ouf-analysis-batch-start-v2. tableMandate"]}
     route(site["domain"], "/trusted-human/managed-files/")
     if certificates:
@@ -261,12 +265,16 @@ class Access(unittest.TestCase):
         self.site["domain"] = "api.lab.test"
         urls = access.origins(self.site)
         body = dict(uri="/.well-known/oauth-protected-resource", methods=["GET"], labels={"ouf-exposure": "public"}, plugins={"mocking": {
-            "response_example": access.oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"]}})
+            "response_example": access.oauth(urls["issuer"], urls["public"], self.a["humanScopes"])["gateway.publicMcpMetadataJson"]}})
         metadata = dict(kind="routes", id="public-mcp-oauth-protected-resource", body=body)
         adapter = dict(kind="routes", id="codelist-snapshot", body=dict(
             uri="/api/internal/v1/sources/codelist/snapshot", host=self.a["exchangeHost"],
             upstream=dict(nodes=[dict(host="non-configurato.invalid", port=8443)])))
-        bundle = dict(resources=[metadata, adapter])
+        endpoint = access.verified(self.root, self.a["previousGateway"], {})["resources"][0]
+        endpoint["body"]["host"] = self.site["domain"]
+        endpoint["body"]["plugins"]["response-rewrite"]["headers"]["set"]["WWW-Authenticate"] = (
+            access.oauth(urls["issuer"], urls["public"], self.a["humanScopes"])[access.CHALLENGE])
+        bundle = dict(resources=[endpoint, metadata, adapter])
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)
         bundle["resources"].pop()

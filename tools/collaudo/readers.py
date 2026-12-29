@@ -317,8 +317,10 @@ class Installed:
         for role, url, fields in (
             ("iam", urls["issuer"]+"/.well-known/openid-configuration",
              {"issuer": urls["issuer"], "token_endpoint": urls["issuer"]+"/protocol/openid-connect/token"}),
-            ("public", urls["public"]+"/.well-known/oauth-protected-resource",
-             json.loads(access.oauth(urls["issuer"], urls["public"])["gateway.publicMcpMetadataJson"]))):
+            ("public", urls["public"]+"/.well-known/oauth-protected-resource", None)):
+            if role == "public":
+                scopes = access.published(self.document("gateway.json")["resources"])
+                fields = json.loads(access.oauth(urls["issuer"], urls["public"], scopes)[access.META])
             parsed = urlsplit(url)
             if "caddy" in self.site.get("recovery", {}):
                 reply = self.ingress(role).call("GET", parsed.path)

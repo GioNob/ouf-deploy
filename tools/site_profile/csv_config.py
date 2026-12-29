@@ -34,6 +34,11 @@ def mcp(site, ctx):
                MCP_TABLE_REVIEW_ORIGIN=urls["public"], MCP_CODELIST_GATEWAY_ENDPOINT=urls["exchange"],
                MCP_OPEN_DATA_PUBLIC_BASE_URL=ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"],
                OUF_ANALYSIS_TABLE_CATALOG_HASH=site["access"]["catalogHash"])
+    return env | mcp_features()
+
+
+def mcp_features():
+    env = {}
     for family, options in (("ANALYSIS", "FILE_UNIT_BATCH ROW_MODEL ROW_MODEL_V2 CSV_LOCAL_KEY CSV_MISSING_TERMS "
                              "CSV_LOCAL_LINKS CSV_ROW_NUMBER"),
                             ("MCP", "CODELIST_V1 CODELIST_V2 CODELIST_V3 CODELIST_DOUBTS COLUMN_MEANING "

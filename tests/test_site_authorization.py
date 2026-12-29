@@ -321,7 +321,8 @@ class Authorization(unittest.TestCase):
             self.advance()
         self.published()
         self.iam["bootstrap"] = True
-        self.assertEqual(self.advance()["action"], "REMOVE_TEMPORARY_SCOPE")
+        self.assertEqual(self.advance(), dict(action="REMOVE_TEMPORARY_SCOPE", scope=auth.BOOT,
+                                              client=self.plan["clients"]["ths"]))
 
     def test_no_blind_registration(self):
         item = dict(ownerRef="authorization", descriptor=dict(capabilityId=auth.ADMIN))
@@ -606,15 +607,16 @@ class Authorization(unittest.TestCase):
                 return [{"name": query.split("=")[1]}]
             if path == "clients":
                 name = query.split("=")[1]
-                return [dict(clientId=name, id=clients[name], enabled=True, attributes=attributes)]
+                return [dict(clientId=name, id=clients[name], enabled=True, consentRequired=False, attributes=attributes)]
             if path.endswith("default-client-scopes"):
                 return []
             return [dict(name=v) for v in optional[path.split("/")[1]]]
 
         chat = optional[clients[self.plan["clients"]["human"]]]
-        chat.append(auth.BOOT)
+        pages = optional[clients[self.plan["clients"]["ths"]]]
+        pages.append(auth.BOOT)
         self.assertTrue(project(self.plan, get)["bootstrap"])
-        chat.remove(auth.BOOT)
+        pages.remove(auth.BOOT)
         self.assertFalse(project(self.plan, get)["bootstrap"])
         attributes["tls.client.certificate.bound.access.tokens"] = "true"
         with self.assertRaises(ValueError):

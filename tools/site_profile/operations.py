@@ -111,6 +111,7 @@ def plan(batch, state, routes=None, folder=None):
     timers = sorted(k for k in files if re.fullmatch(r"ouf-[a-z0-9-]+-tokens-[a-z0-9-]+\.timer", k))
     add("amministratore IAM", "Applicare le sole aggiunte mancanti e verificare il rinnovo",
         ['cat "$BATCH/iam-additions.json"', 'jq .iamAfterAccess "$BATCH/authorization.json"',
+         *(['jq .iamAfterAccess.keycloak "$BATCH/authorization.json"'] if auth and auth["iamAfterAccess"].get("keycloak") else []),
          *["systemctl is-active "+t for t in timers]],
         "Rileggere IAM dopo il primo delta, verificare la base del secondo, gli scope e i token", "approvalSha256 e prova produttori",
         "Ritirare solo le aggiunte nuove inutilizzate", "Ricalcolare il delta sullo stato corrente.",
