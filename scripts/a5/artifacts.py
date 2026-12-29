@@ -250,8 +250,8 @@ def publisher(cfg, role, repo, commit, run, prefix, *extra):
         return request("https://api.github.com/repos/"+repo+path)
 
     meta = get(f"/actions/runs/{run}")
-    prs = meta["pull_requests"] or get("/commits/"+commit+"/pulls")
-    pr, = [p for p in prs if p["head"]["sha"] == commit]
+    # The PR may have newer commits. The run and its branch identify the pinned one.
+    pr, = [p for p in get("/commits/"+commit+"/pulls") if p["head"]["ref"] == meta["head_branch"]]
     artifacts = get(f"/actions/runs/{run}/artifacts?per_page=100")["artifacts"]
     name = "m8" if role == "gateway" else role
     for key, label in [(name, prefix), *(("evidence", x) for x in extra)]:
