@@ -29,7 +29,7 @@ jobs:
         id: distinta
         run: |
           set -eu
-          for role in gateway semantic; do
+          for role in gateway semantic onboarding mcp; do
             ref=$(jq -er --arg r "$role" '.runs[$r][1]' tests/integration/prova-generale.json)
             [[ "$ref" =~ ^[a-f0-9]{40}$ ]]
             echo "$role=$ref" >> "$GITHUB_OUTPUT"
@@ -96,3 +96,41 @@ jobs:
               json.dump(bundle, out)
           PY
           python3 -B tests/integration/prova_keycloak_chatbot.py "$POSTGRES" "$KEYCLOAK" "$PYTHON" "$RUNNER_TEMP/gateway.json"
+
+  # The installer and the three modules it asks permissions of must agree before any long rehearsal.
+  permessi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - *distinta
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-source-onboarding
+          ref: ${{ steps.distinta.outputs.onboarding }}
+          path: .pairwise/onboarding
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-mcp-server
+          ref: ${{ steps.distinta.outputs.mcp }}
+          path: .pairwise/mcp
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.distinta.outputs.gateway }}
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Catalogo, ruoli e proposta iniziale sulle revisioni della distinta
+        env:
+          OUF_AUTHORIZATION_SOURCES: ${{ github.workspace }}/.pairwise/onboarding:${{ github.workspace }}/.pairwise/mcp:${{ github.workspace }}/.pairwise/gateway
+          PYTHONPATH: tests/integration:tests:tools:.
+        run: |
+          set -o pipefail
+          python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema requests cryptography
+          python3 -B -m unittest -k test_bootstrap test_site_authorization 2>&1 | tee "$RUNNER_TEMP/permessi.log"
+          grep -qx 'Ran 1 test in .*' "$RUNNER_TEMP/permessi.log"
+          ! grep -q skipped "$RUNNER_TEMP/permessi.log"

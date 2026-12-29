@@ -116,6 +116,73 @@ class FinderTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def test_restricted_has_no_open_exception_even_on_counts(self):
+        p = self.pilot()
+        p.sample = check.Sample("csv", restricted=True)
+        p.audit = Audit("csv", p.sample.markers, restricted=True)
+        self.assertFalse(p.sample.public_fields)
+        self.assertEqual(p.sample.rows[-1][0], "")
+        self.assertEqual(len(p.sample.accepted),25)
+        p.audit.stage = "opendata"
+        value = p.sample.rows[0][1]
+        for route in ("/mcp",check.path.DATA+"api/rows","/opendata/"+p.sample.name+"/dati.csv"):
+            p.observe(p.base+route, SimpleNamespace(status_code=200,headers={},
+                       content=('{"rowCount":1,"columnTitle":"'+value+'"}').encode()))
+        self.assertEqual({row[2] for row in p.audit.issues if row[-1]=="FUGA"},{"http","mcp","ths_righe"})
+        self.assertNotIn(value,str(p.audit.issues))
+
+    def test_mcp_summary_is_required_and_closed(self):
+        p = self.pilot()
+        p.tools = {"source.values.doubts.read"}
+        body = dict(notice=False,valueCount=0,rowCount=0,doubts=[],next=dict(action="DONE"))
+        p.rpc = Mock(return_value=dict(structuredContent=body))
+        p.counts()
+        p.rpc.assert_called_once_with("tools/call",name="source.values.doubts.read",arguments=dict(view="SUMMARY"))
+        for wrong in (dict(valueCount=True),dict(doubts=[dict(valueCount=1,rowCount=1,values=[])]),
+                      dict(next=dict(action="WAIT"))):
+            p.rpc.return_value = dict(structuredContent=body | wrong)
+            with self.assertRaises(ValueError):
+                p.counts()
+
+    def test_restricted_requires_real_probes_and_denies_anonymous_files(self):
+        p = self.pilot()
+        p.sample = check.Sample("csv",restricted=True)
+        p.audit = Audit("csv",p.sample.markers,restricted=True)
+        p.audit.stage = "lettori"
+        p.anonymous_read = Mock(return_value=SimpleNamespace(content=b"{}",text="{}"))
+        p.public_check()
+        self.assertEqual([c.args[1] for c in p.anonymous_read.call_args_list],[(200,)]*4+[(404,410)]*4)
+        self.assertEqual({row[3] for row in p.audit.finish() if row[4]=="ASSENTE"},set(p.sample.markers))
+
+    def test_single_bad_row_in_both_live_formats(self):
+        for fmt in ("xlsx","csv"):
+            sample = check.Sample(fmt,single=True)
+            self.assertEqual(len(sample.accepted),25)
+            self.assertEqual(sample.reason,"KEY_MISSING")
+            self.assertEqual([r[0] for r in sample.rows if not r[0]],[""])
+            sample.clean(sample.accepted[-1][1])
+            with self.assertRaises(ValueError):
+                sample.clean(sample.markers["quarantena"])
+            if fmt=="xlsx":
+                self.assertNotEqual(sample.table_hash,sample.digest)
+
+    def test_restricted_even_on_human_counts(self):
+        p = self.pilot()
+        p.sample = check.Sample("csv",restricted=True)
+        p.audit = Audit("csv",p.sample.markers,restricted=True)
+        response = dict(card=dict(progress=dict(rowOutcome=dict(reasons=[dict(code=p.sample.markers["colonna"])]))))
+        p.observe(p.base+check.path.REVIEW+"api/id",
+                  SimpleNamespace(status_code=200,headers={},content=json.dumps(response).encode()))
+        self.assertIn(("csv","caricamento","ths_scheda","colonna","FUGA"),p.audit.issues)
+
+    def test_date_in_projection_comes_from_the_fixture(self):
+        sample = check.Sample("csv",single=True)
+        page = [[r[1],"2025-03-"+r[3][:2] if i else ""] for i,r in enumerate(sample.accepted)]
+        sample.contents(page)
+        page[1][1] = "2025-03-01"
+        with self.assertRaises(ValueError):
+            sample.contents(page)
+
     def test_inputs(self):
         seen = set()
         for fmt in ("csv","xlsx","csv","xlsx"):

@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        prova: [tls, funzionale]
+        prova: [tls, funzionale, estensioni]
     runs-on: ubuntu-24.04
     timeout-minutes: 195
     env:
@@ -146,6 +146,10 @@ jobs:
         if: matrix.prova == 'funzionale'
         timeout-minutes: 5
         run: bash "$STEP" sentinelle
+      - name: estensioni
+        if: matrix.prova == 'estensioni'
+        timeout-minutes: 50
+        run: bash "$STEP" estensioni
       - name: Simulazione della finestra
         if: matrix.prova == 'funzionale'
         timeout-minutes: 2

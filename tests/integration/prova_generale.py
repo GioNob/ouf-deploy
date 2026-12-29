@@ -41,7 +41,7 @@ from scripts.a5.artifacts import run, docker, weed_image, copy_pin, schema_proof
 SOCKET = "/var/run/docker.sock"
 MODULES = d213.MODULES
 ETCD_SUBNET = "172.29.233.0/24"
-STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso sentinelle spegni".split()
+STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso sentinelle estensioni spegni".split()
 
 
 @contextmanager
@@ -1103,7 +1103,7 @@ def main():
     parser.add_argument("--initial-ca", action="store_true")
     parser.add_argument("--prepare-after", help="ID della scheda conclusa da sostituire")
     args = parser.parse_args()
-    require(not args.initial_ca or args.step in ("controlla", "percorso", "sentinelle"), "Fase con CA iniziale")
+    require(not args.initial_ca or args.step in ("controlla", "percorso", "sentinelle", "estensioni"), "Fase con CA iniziale")
     import fcntl
     root = lab_root(args.name)
     os.umask(0o077)
@@ -1207,6 +1207,10 @@ def main():
             verify_readers(root, batch)
         elif args.step == "controlla":
             check(root, site, label, verified_authority(root, site, initial=args.initial_ca))
+        elif args.step == "estensioni":
+            import prova_percorso
+            verified_authority(root, site, initial=args.initial_ca)
+            prova_percorso.extended(root, site, sys.modules[__name__])
         elif args.step == "sentinelle":
             import prova_sentinelle
             verified_authority(root, site, initial=args.initial_ca)
@@ -1251,7 +1255,7 @@ def position(exc):
     if sys.argv[1:2] == ["sentinelle"]:
         reason("Verifica sentinelle non superata")
         return
-    if sys.argv[1:2] == ["percorso"]:
+    if sys.argv[1:2] in (["percorso"], ["estensioni"]):
         reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
         return
     reason(message)
