@@ -11,6 +11,7 @@ import tempfile
 import zipfile
 
 from tools.module_release import contract, provenance
+from tools.release_kit import github_retry
 from tools.row_model_profiles import load, require
 from tools.site_profile import d213, endpoints, evidence, first_features, ontopia
 from tools.site_profile.d213 import MODULES
@@ -211,26 +212,88 @@ def pin(name, observed, expected):
     return observed
 
 
-def request(url, target=None, *, public=False):
+def request(url, target=None, *, public=False, page=False):
     import requests
+    github_retry.wait()
     headers = {"Authorization": "Bearer "+TOKEN} if not public and url.startswith("https://api.github.com/") else {}
     try:
         with requests.get(url, headers=headers, timeout=(15, 90), stream=True) as response:
             status = response.status_code
-            if status == 403 and (response.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in response.headers):
-                raise TimeoutError
-            if headers and status in (401, 403, 404):
-                return request(url, target, public=True)
+            if headers and status in (401, 404):
+                return request(url, target, public=True, page=page)
             if status != 200:
                 print("HTTP", status, flush=True)
+                message = response.text[:4096] if status == 403 else ""
+                if github_retry.retry(status, response.headers, message):
+                    raise TimeoutError
+                if page and status == 404:
+                    raise TimeoutError
                 raise SystemExit(http_exit(status))
             if target is None:
-                return response.json()
+                data = response.json()
+                return (data, response.links) if page else data
             with target.open("wb") as stream:
                 for chunk in response.iter_content(1 << 20):
                     stream.write(chunk)
     except requests.RequestException:
         raise TimeoutError from None
+
+
+def pages(url, *, public=False, artifacts=False):
+    """Keep the original repository and filters, never forward a bearer to a Link URL."""
+    if "per_page=" not in url:
+        url += ("&" if "?" in url else "?") + "per_page=100"
+    rows, seen = [], set()
+    total = None
+    number = 1
+    announced = False
+    try:
+        while True:
+            data, links = request(url if number == 1 else f"{url}&page={number}", public=public, page=True)
+            if artifacts:
+                count = data["total_count"]
+                if type(count) is not int or count < 0 or total not in (None, count):
+                    raise TimeoutError
+                total = count
+                data = data["artifacts"]
+            if not isinstance(data, list) or len(data) > 100 or (announced and not data):
+                raise TimeoutError
+            for item in data:
+                ident = item.get("id", item.get("number"))
+                if ident is not None:
+                    if ident in seen:
+                        raise TimeoutError
+                    seen.add(ident)
+            rows.extend(data)
+            announced = "next" in links
+            if artifacts:
+                if len(rows) > total or (announced and len(rows) == total):
+                    raise TimeoutError
+                more = len(rows) < total
+            else:
+                # Without a Link header a full page needs one more probe.
+                more = announced or (not links and len(data) == 100)
+            if not more:
+                return rows
+            if not data:
+                raise TimeoutError
+            number += 1
+    except (TimeoutError, KeyError, TypeError, AttributeError, ValueError):
+        print("Elenco GitHub incompleto, pagina", number, flush=True)
+        raise TimeoutError("Elenco GitHub incompleto") from None
+
+
+def repository_reader(repo):
+    @cache
+    def get(path):
+        url = "https://api.github.com/repos/" + repo + path
+        endpoint = path.partition("?")[0]
+        if endpoint.endswith("/artifacts"):
+            return pages(url, artifacts=True)
+        if endpoint.endswith("/pulls"):
+            return pages(url)
+        return request(url)
+    return get
 
 
 def download(repo, run, artifact, name, expected, *, directory=CI, fetch=request):
@@ -304,14 +367,11 @@ def publisher(cfg, role, repo, commit, run, prefix, *extra):
     src = Path(cfg["sources"][role])
     tree = checkout(repo, commit, src)
 
-    @cache
-    def get(path):
-        return request("https://api.github.com/repos/"+repo+path)
-
+    get = repository_reader(repo)
     meta = get(f"/actions/runs/{run}")
     # The PR may have newer commits. The run and its branch identify the pinned one.
     pr, = [p for p in get("/commits/"+commit+"/pulls") if p["head"]["ref"] == meta["head_branch"]]
-    artifacts = get(f"/actions/runs/{run}/artifacts?per_page=100")["artifacts"]
+    artifacts = get(f"/actions/runs/{run}/artifacts")
     name = "m8" if role == "gateway" else role
     for key, label in [(name, prefix), *(("evidence", x) for x in extra)]:
         matches = [a for a in artifacts if a["name"] == f"{label}-{run}"]
@@ -417,9 +477,8 @@ def hosted_bundle(cfg):
     # GitHub dispatch verifies the release artifact ID itself, never the M8 ID.
     ci = cfg["gateway"]["ci"]
     repo, run_id = ci["repository"], ci["runId"]
-    def get(path):
-        return request("https://api.github.com/repos/"+repo+path)
-    items = get(f"/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+    get = repository_reader(repo)
+    items = get(f"/actions/runs/{run_id}/artifacts")
     matches = [a for a in items if a["name"] == f"gateway-release-bundle-{run_id}"]
     require(len(matches) == 1, "Serve un bundle Gateway pubblicato per il runner GitHub")
     item, = matches
@@ -457,6 +516,7 @@ def control_image(cfg):
 
 def fetch_publishers(cfg, token, *, hosted=False):
     global TOKEN
+    github_retry.wait()
     TOKEN = token
     CI.mkdir(parents=True, exist_ok=True)
     try:

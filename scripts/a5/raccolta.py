@@ -13,6 +13,7 @@ import time
 from scripts.a5 import consegna as kit, machine
 from scripts.a5.machine import require
 from tools.module_release import contract
+from tools.release_kit import github_retry
 from tools.site_profile import first_site, ontopia
 
 
@@ -23,6 +24,12 @@ def gather(p, folder):
         require(machine.matches(kit.tls.PIN, pin), "OUF_CADDY_DIGEST deve essere un'impronta sha256:… di Caddy 2.11.4")
     folder.mkdir(parents=True, exist_ok=True)
     require(not any(folder.iterdir()), "Usare una cartella vuota per raccogli")
+    # A new container and export directory are created on every attempt.
+    resolved = folder.resolve()
+    deadline = resolved.with_name("." + resolved.name + ".github.deadline")
+    require(not deadline.is_symlink(), "File di attesa non valido")
+    deadline.touch(mode=0o600, exist_ok=True)
+    github_retry.wait(deadline)
     git = ["git", "-C", kit.REPO]
     def output(*args):
         return subprocess.check_output([*git,*args]).decode().strip()
@@ -42,6 +49,8 @@ def gather(p, folder):
         script = (kit.HERE/"raccogli.sh").read_text(encoding="utf-8")
         command = ["docker","run","--rm","--platform=linux/amd64","--privileged","-i",
                    "--mount","type=bind,src="+str(stage)+",dst=/export",
+                   "--mount","type=bind,src="+str(deadline)+",dst=/github.deadline",
+                   "--env","OUF_GITHUB_DEADLINE=/github.deadline",
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
                    "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)()),pin]
@@ -56,6 +65,7 @@ def gather(p, folder):
         kit.authorization.prepare(site, *(stage/"sorgenti"/k for k in ("onboarding","mcp","gateway")))
         for path in stage.iterdir():
             path.rename(folder/path.name)
+        deadline.unlink()
 
 
 def packages(target):
@@ -85,7 +95,7 @@ def packages(target):
 
 
 def archives(target, runner):
-    from scripts.a5.artifacts import request, pin
+    from scripts.a5.artifacts import pages, request, pin
     script = (kit.HERE/"install-docker.sh").read_text()
     docker, runtime = re.search(r"docker_version=([\d.]+); runtime_version=([\d.]+)",script).groups()
     docker_pin = re.search(r"docker_sha=([a-f0-9]{64})",script)[1]
@@ -99,7 +109,7 @@ def archives(target, runner):
     if runner:
         body = (kit.REPO/"scripts/bootstrap-runner.sh").read_text()
         expected = re.search(r"([a-f0-9]{64})  \$archive",body)[1]
-        releases = request("https://api.github.com/repos/actions/runner/releases?per_page=100", public=True)
+        releases = pages("https://api.github.com/repos/actions/runner/releases", public=True)
         asset, = [a for release in releases for a in release["assets"]
                   if a.get("digest") == "sha256:"+expected and a["name"].startswith("actions-runner-linux-x64-")]
         get("runner",None,asset["browser_download_url"],expected)
