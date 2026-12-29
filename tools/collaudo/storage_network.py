@@ -22,6 +22,11 @@ print(json.dumps(results))
 """
 
 
+def refuse(reason):
+    print("Rete del deposito —", reason, file=sys.stderr, flush=True)
+    return False
+
+
 def connect(pid, address, ports):
     result = subprocess.run(["/usr/bin/nsenter", "-t", str(pid), "-n", "--", sys.executable,
                              "-I", "-B", "-c", PROBE, str(ipaddress.IPv4Address(address)), *map(str, ports)],
@@ -40,7 +45,7 @@ def check(src, cfg):
     if (private in (ordinary, services.get("etcd", {}).get("network"))
             or cfg["renewal"]["clients"].keys() != CLIENTS or not CLIENTS <= services.keys()
             or services["storage"]["network"] != private or services["storage"]["networkId"] != cfg["networkId"]):
-        return False
+        return refuse(f"configurazione discordante")
 
     def inspect(*args):
         return json.loads(runtime.docker({"socket": src.site["dockerSocket"]}, *args))
@@ -56,11 +61,11 @@ def check(src, cfg):
     ident, driver, internal, ipv6, subnets, members = snapshot
     if (ident != cfg["networkId"] or driver != "bridge" or internal is not True or ipv6
             or [s["Subnet"] for s in subnets] != [cfg["subnet"]] or len(members) != 3):
-        return False
+        return refuse(f"rete diversa da quella dichiarata: {snapshot[1:]}")
     # Network inspect omits reservations of stopped containers.
     for cid in src.identifiers() - members.keys():
         if private in inspect("inspect", "--type", "container", "-f", "{{json .NetworkSettings.Networks}}", cid):
-            return False
+            return refuse(f"un servizio spento occupa la rete: {cid[:12]}")
 
     fmt = ("[{{json .Id}},{{json .State.Pid}},{{json .State.StartedAt}},{{json .NetworkSettings.Networks}},"
            "{{json .HostConfig.PortBindings}},{{json .HostConfig.PublishAllPorts}},{{json .NetworkSettings.Ports}}]")
@@ -75,10 +80,10 @@ def check(src, cfg):
         if pid <= 1:
             raise TimeoutError
         if ports or publish or any((live or {}).values()):
-            return False
+            return refuse(f"{role} pubblica una porta")
         if role not in CLIENTS | {"storage"}:
             if private in nets:
-                return False
+                return refuse(f"{role} non deve stare sulla rete del deposito")
             continue
         name = services[role]["name"]
         expected = {private}
@@ -92,14 +97,14 @@ def check(src, cfg):
                 or ep.get("NetworkID") != ident or ep.get("IPAddress") != address
                 or (ep.get("IPAMConfig") or {}).get("IPv4Address") != address
                 or alias not in (ep.get("Aliases") or [])):
-            return False
+            return refuse(f"{role}: indirizzo, nome o reti diversi da quelli dichiarati: {nets}")
 
     def listening():
         sockets = src.listeners("storage")
         local = {p for kind, a, p in sockets if kind == "tcp" and a.is_loopback}
         exposed = {(kind, str(a), p) for kind, a, p in sockets if not a.is_loopback}
         if exposed - {("tcp", ip, port)}:
-            return False
+            return refuse(f"il deposito ascolta su altre porte: {sorted(exposed)}")
         if not set(inside) <= local or not exposed:
             raise TimeoutError
         return True
@@ -109,7 +114,7 @@ def check(src, cfg):
     for role in sorted(services.keys() - {"storage"}):
         result = connect(frames[role][1], ip, [port, *inside])
         if result != [role in CLIENTS, False, False, False]:
-            return False
+            return refuse(f"da {role} porte raggiungibili {result}, attese solo per chi usa il deposito")
     # A stopped server or a replacement namespace never counts as a rejection.
     if not listening():
         return False
