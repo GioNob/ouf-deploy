@@ -6,7 +6,7 @@ crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
 installa [--stacca-durante deposito]    ripetere installa dopo il taglio o 75
 verifica, riavvia, verifica, riavvia, verifica, stacca, verifica
 oppure, con custode sintetico, verifica, aggiorna, verifica, riavvia,
-verifica, ritorno, copia
+verifica, ritorno, copia, verifica
 diagnosi, distruggi
 
 La verifica misura l'istante di prima osservazione positiva. Lanciarla subito.
@@ -242,12 +242,15 @@ class Bench:
                 digest, uptime = value.split()
                 require(re.fullmatch("[a-f0-9]{64}", digest))
                 updating = s.get("event") == "aggiorna" and not s.get("updates")
-                require((digest != s.get("digest", digest)) == updating)
+                copied = s.get("event") == "copia" and s.get("updates") == "ritorno"
+                require((digest != s.get("digest", digest)) == (updating or copied))
                 seconds = float(uptime)
                 require(math.isfinite(seconds) and seconds >= 0)
                 require(not s.get("synthetic") or not s["reboots"] or seconds <= timeout)
-                recovered = s.get("event") in ("stacca", "aggiorna")
-                if updating:
+                recovered = s.get("event") in ("stacca", "aggiorna", "copia")
+                if copied:
+                    s["updates"] = "copia"
+                elif updating:
                     s["updates"] = "taglio"
                 elif s.get("updates") == "taglio" and s.get("event") == "riavvia":
                     s["updates"] = "riavvio"
@@ -326,9 +329,14 @@ class Bench:
                 self.recover()
             else:
                 require(s.get("updates") == ("riavvio" if cmd == "ritorno" else "ritorno"))
-                rc, value = self.vm.ssh(cmd, timeout=660 if cmd == "ritorno" else 2640)
-                require(rc == 0 and value == "OK")
-                self.save(updates=cmd)
+                if cmd == "copia":
+                    self.vm.ssh(cmd, cut=self.cut, timeout=1980)
+                    require(s["state"] == "spenta")
+                    self.recover()
+                else:
+                    rc, value = self.vm.ssh(cmd, timeout=660)
+                    require(rc == 0 and value == "OK")
+                    self.save(updates=cmd)
         elif cmd == "riavvia":
             require(state == "verificata" and s["reboots"] < 2)
             self.save(state="attesa", event=cmd, past=[*s.get("past", []), s["boot"]])

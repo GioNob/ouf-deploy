@@ -200,6 +200,14 @@ def frame_mounts(doc):
     return doc["Mounts"]
 
 
+def immutable(doc):
+    """Signed across starts. Endpoint and sandbox IDs are allocated at START."""
+    networks = {name: [ep["NetworkID"], ep["IPAddress"], aliases(ep, doc["Id"])]
+                for name, ep in doc["NetworkSettings"]["Networks"].items()}
+    return binding("immutable-frame", [doc["Id"], doc["Name"], doc["Image"], configuration(doc),
+                   doc["HostConfig"], frame_mounts(doc), doc["Path"], doc["Args"], networks])
+
+
 def snapshot(old, *, recorded=False):
     nets = deepcopy(old["NetworkSettings"])
     nets.pop("MacAddress", None)

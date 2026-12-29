@@ -1,5 +1,7 @@
 """R-033 read-only PostgreSQL checks for release and batch return."""
+from contextlib import contextmanager
 import json
+import select
 import subprocess
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -108,6 +110,75 @@ def database_target(binding, old, pg, *, batch_return=False):
                 [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or []), *(ep.get("DNSNames") or [])]
                 for ep in pg["NetworkSettings"]["Networks"].values()), "DATABASE_HOST_CHANGED")
     return url, role, name
+
+
+# A read alone races with a new admission. SHARE conflicts with writers, not
+# with the read-only history checks. No privilege change survives the session.
+ADMISSION = """BEGIN;
+SET LOCAL statement_timeout='5s';
+SET LOCAL idle_in_transaction_session_timeout='90s';
+SET LOCAL row_security=off;
+LOCK TABLE ouf_mcp.tool_attempt, ouf_mcp.budget_reservation,
+ ouf_mcp.analysis_batch_column, ouf_mcp.analysis_batch_choice,
+ ouf_mcp.analysis_batch_mandate, ouf_mcp.analysis_batch_receipt IN SHARE MODE NOWAIT;
+SELECT CASE
+ WHEN EXISTS (SELECT FROM ouf_mcp.budget_reservation WHERE state='RESERVED') THEN 'MCP_RESERVATIONS_PENDING'
+ WHEN EXISTS (SELECT FROM ouf_mcp.tool_attempt WHERE completed_at IS NULL OR state='UNKNOWN')
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_column WHERE state IN ('PENDING','RUNNING'))
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_choice WHERE effect_state='PENDING')
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_mandate
+              WHERE state='PENDING' OR control_fence IS NOT NULL OR control_due IS NOT NULL)
+ THEN 'MCP_WORK_PENDING' ELSE 'DRAINED' END;
+"""
+
+
+@contextmanager
+def admission(rt, old):
+    """WAITING -> DRAINED -> STOPPED. EOF rolls the transaction back on interruption."""
+    from .generation import Retry
+    db = rt.p["migration"]["database"]
+    pg = rt.inspect(db["postgresCid"])
+    url, role, name = database_target(db, old, pg, batch_return=True)
+    require(name == db["database"] and role == db["role"] and url.query == "sslmode=verify-full",
+            "DATABASE_BINDING_CHANGED")
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", "-u", "postgres",
+            pg["Id"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+            "-h", db["socket"], "-p", str(url.port or 5432), "-d", name]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as pgsql:
+        def query(sql):
+            try:
+                pgsql.stdin.write(sql.encode())
+                pgsql.stdin.flush()
+                if select.select([pgsql.stdout], [], [], 12)[0]:
+                    line = pgsql.stdout.readline(128)
+                    if line:
+                        return line.decode("ascii").strip()
+            except OSError:
+                pass
+            raise Retry("MCP_ADMISSION_UNAVAILABLE")
+
+        def confirm():
+            # The same transaction must still own the locks just before STOP.
+            if query("""SELECT count(DISTINCT relation)=6 FROM pg_locks
+ WHERE pid=pg_backend_pid() AND mode='ShareLock' AND granted
+ AND relation IN ('ouf_mcp.tool_attempt'::regclass, 'ouf_mcp.budget_reservation'::regclass,
+                  'ouf_mcp.analysis_batch_column'::regclass, 'ouf_mcp.analysis_batch_choice'::regclass,
+                  'ouf_mcp.analysis_batch_mandate'::regclass, 'ouf_mcp.analysis_batch_receipt'::regclass);
+""") != "t":
+                raise Retry("MCP_ADMISSION_UNAVAILABLE")
+
+        try:
+            state = query(ADMISSION)
+            if state in ("MCP_WORK_PENDING", "MCP_RESERVATIONS_PENDING"):
+                raise Retry(state)
+            require(state == "DRAINED", "MCP_ADMISSION_UNPROVEN")
+            yield confirm
+        finally:
+            try:
+                pgsql.stdin.close()
+                pgsql.wait(timeout=12)
+            except (OSError, subprocess.TimeoutExpired):
+                pgsql.kill()
 
 
 def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None, observer=None):

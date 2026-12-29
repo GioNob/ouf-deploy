@@ -201,27 +201,28 @@ jobs:
             if jq -e '.collaudo | .attese == 0 and .incomplete == 0' <<< "$esito"; then exit 0; fi
           done
           exit 75
-      - name: UDP e Ingestion, taglio in pubblicazione e riavvio ordinato
+      - name: Due consegne A2, taglio prima del puntatore e riavvio ordinato
         if: matrix.percorso == 'aggiornamenti'
-        timeout-minutes: 69
+        timeout-minutes: 59
         run: |
           set -euo pipefail
           "$PY" -I -B "$PROVA" aggiorna
-          "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO" | jq -e '.aggiornamenti == "taglio" and .staccoVerificato'
+          "$PY" -I -B "$PROVA" verifica --timeout 900 | jq -e '.aggiornamenti == "taglio" and .staccoVerificato'
           timeout 240 "$PY" -I -B "$PROVA" riavvia
-          "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO" | jq -e '.aggiornamenti == "riavvio" and .riavvii == 1'
+          "$PY" -I -B "$PROVA" verifica --timeout 900 | jq -e '.aggiornamenti == "riavvio" and .riavvii == 1'
       - name: Ritorno automatico di Onboarding
         if: matrix.percorso == 'aggiornamenti'
         timeout-minutes: 12
         run: |
           set -euo pipefail
           "$PY" -I -B "$PROVA" ritorno | jq -e '.aggiornamenti == "ritorno"'
-      - name: Copia notturna, apertura e confronto versioni
+      - name: Copia, secondo UDP e taglio dopo il puntatore
         if: matrix.percorso == 'aggiornamenti'
-        timeout-minutes: 45
+        timeout-minutes: 55
         run: |
           set -euo pipefail
-          "$PY" -I -B "$PROVA" copia | jq -e '.aggiornamenti == "copia"'
+          "$PY" -I -B "$PROVA" copia
+          "$PY" -I -B "$PROVA" verifica --timeout 900 | jq -e '.aggiornamenti == "copia"'
       - name: Ultime righe e contenitori filtrati
         if: always()
         timeout-minutes: 2

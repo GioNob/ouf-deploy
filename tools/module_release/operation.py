@@ -62,9 +62,10 @@ def observe(p, rt, previous_release=None):
     artifact = package(p, image_defaults=defaults)
     old = rt.inspect(p["container"])
     public_output.begin(p, old, defaults)
-    previous = previous_release() if old["Image"] != p["oldImage"] and previous_release is not None else None
+    released = p.get("sameSchema") and reviewed.OWNER_LABEL in (old["Config"].get("Labels") or {})
+    previous = previous_release() if (released or old["Image"] != p["oldImage"]) and previous_release else None
     if previous:
-        require(old["Id"] == previous["successorCid"] and prior_snapshot(p, old, previous) == previous["successorFrameSha256"],
+        require(old["Id"] == previous["successorCid"] and matches_predecessor(p, old, previous),
                 "PREDECESSOR_CHANGED")
     check_persistent_paths(p, old)
     baseline(p, old, predecessor_image=previous["imageId"] if previous else None)
@@ -104,6 +105,9 @@ def observe(p, rt, previous_release=None):
         migration = p["migration"]
         state = postgres.observe(rt, old)
         require(len(state["history"]) == migration["database"]["version"], "DATABASE_CHANGED")
+        if p.get("sameSchema"):
+            require([dict(version=v, checksum=c) for v, c, _ in state["history"]] == migration["installedHistory"]
+                    and digest(state["schema"]) == migration["installedSchema"], "DATABASE_CHANGED")
         body.update(rollback="IF_DATABASE_UNCHANGED", databaseSha256=digest(state), schemaSha256=digest(state["schema"]),
                     migrations=migration["migrations"], migrationsSha256=digest(migration["migrations"]))
         if migration["migrations"]:
@@ -127,6 +131,9 @@ def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
         body, _ = observe(profile, runtime or Docker(profile), previous_release)
         return {"status": "PLANNED", "planSha256": digest(body), "plan": body}
     except Exception as exc:
+        from .generation import transient
+        if profile.get("sameSchema") and (transient(exc) or reason(exc) == "PREDECESSOR_NOT_READY"):
+            return dict(status="RETRY", reason=reason(exc))
         return {"status": "HELD", "reason": reason(exc), "rollback":
                 "BLOCKED" if reason(exc) == "MIGRATION_ROLLBACK_BLOCKED" else "UNVERIFIED"}
 
@@ -331,6 +338,17 @@ def finish_migration(p, rt, old, cid, root, checked, expected_generation):
     record(root, "migration-complete.json", success)
 
 
+def release_checkpoint(p, rt, checked):
+    """Retry the same read on the same gated CID, before or after approval."""
+    try:
+        return flyway.checkpoint(rt, checked())
+    except Exception as exc:
+        from .generation import transient
+        if p.get("sameSchema") and transient(exc):
+            raise SignalRetry(reason(exc)) from None
+        raise
+
+
 class SignalRetry(Held):
     """Keep the reviewed gate resumable when its final checks fail transiently."""
 
@@ -358,7 +376,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
     else:
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
         if spring and "flyway" in p["migration"]:
-            proof = flyway.checkpoint(rt, checked())
+            proof = release_checkpoint(p, rt, checked)
             require(proof == read(root, "migration-plan.json")["flywayReview"], "FLYWAY_REVIEW_CHANGED")
             confirm(root, "flyway-plan.json", proof)
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
@@ -406,6 +424,9 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
                 try:
                     flyway.verify(rt, checked(), read(root, "flyway-plan.json"))
                 except Exception as exc:
+                    from .generation import transient
+                    if p.get("sameSchema") and transient(exc):
+                        raise SignalRetry(reason(exc)) from None
                     raise Held("FLYWAY_OUTCOME_UNCONFIRMED/" + reason(exc)) from None
             if database_guard:
                 database_guard()
@@ -413,7 +434,13 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
                 verify_database(p, rt, old, root, migrated=not restoring)
             if restoring:
                 verify_flyway_return(p, rt, old, root)
-            return {"successorFrameSha256": snapshot(checked()), "readyHttp": status}
+            live = checked()
+            proof = {"successorFrameSha256": snapshot(live), "readyHttp": status}
+            if p.get("sameSchema") and not restoring:
+                proof["immutableFrameSha256"] = reviewed.frame.immutable(live)
+                if p["module"] == "semantic":
+                    proof["jarSha256"] = read(root, "flyway-plan.json")["jarSha256"]
+            return proof
         rt.pause()
     if spring and (signalled or "flyway" in p["migration"]):
         raise Held("FLYWAY_OUTCOME_UNCONFIRMED")
@@ -514,7 +541,7 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
         stage = {"planSha256": digest(body), "profileSha256": public_output.binding("profile", p), **public_output.run_fields(), "cid": new,
                  "generation": generation, "predecessorFrame": body["oldFrameSha256"], "migration": p["migration"]}
         if "flyway" in p["migration"] and "generation" not in p:
-            proof = flyway.checkpoint(rt, checked())
+            proof = release_checkpoint(p, rt, checked)
             if p.get("sameSchema"):
                 require(proof["pending"] == [] and proof["before"] == proof["after"], "FLYWAY_BASELINE_CHANGED")
             require(all(proof[k] == v for k, v in body["flywayBaseline"].items()), "FLYWAY_BASELINE_CHANGED")
@@ -526,8 +553,19 @@ def finish_apply(p, rt, body, old, new, root, result, defer_migration):
         return
     proof = release(p, rt, old, new, root, expected_generation=start["generation"])
     retained(p, rt, old)
+    if p.get("sameSchema") and p["module"] == "mcp":
+        proof["workerProofSha256"] = rt.release_worker(new, root.name, proof)
+        verify_database(p, rt, old, root)
     result.update(status="READY", readiness="UP")
     result.update(proof)
+
+
+def load_package(p, rt, body, root):
+    with tempfile.TemporaryFile(dir=root) as archive:
+        actual = package(p, archive)
+        require(all(body[k] == v for k, v in actual.items()), "ARTIFACT_CHANGED")
+        archive.seek(0)
+        rt.load(archive, actual)
 
 
 def execute(p, rt, body, old, root, result, defer_migration):
@@ -537,11 +575,8 @@ def execute(p, rt, body, old, root, result, defer_migration):
     saved["State"] = {key: old["State"][key] for key in ("Running", "Pid", "StartedAt")}
     confirm(root, "plan.json", body)
     reviewed.save_frame(root, saved, body) if reviewed.enabled(p) else record(root, "baseline.private.json", saved)
-    with tempfile.TemporaryFile(dir=root) as archive:
-        actual = package(p, archive)
-        require(all(body[k] == v for k, v in actual.items()), "ARTIFACT_CHANGED")
-        archive.seek(0)
-        rt.load(archive, actual)
+    if not (p.get("sameSchema") and p["module"] == "mcp"):
+        load_package(p, rt, body, root)
     require(snapshot(rt.inspect(old["Id"])) == body["oldFrameSha256"], "PRE_STOP_DRIFT")
     image = p["ci"]["imageId"]
     req = reviewed.request(p, old, rt.image_defaults(image) if "candidate" in p else None) if reviewed.enabled(p) else request(old, image, provenance_labels(p), candidate=p.get("candidate"),
@@ -557,6 +592,8 @@ def execute(p, rt, body, old, root, result, defer_migration):
     if "generation" in p: return apply_generation(p, rt, body, old, root, result)
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
+        if p.get("sameSchema") and p["module"] == "mcp":
+            rt.end_admission()
         before_create(p, rt, old, body, req)
         record(root, "create-intent.json", {"requestSha256": public_output.binding("request", req)})
         new = rt.create(p["container"], reviewed.stamp_request(req, root) if reviewed.enabled(p) else req)
@@ -736,11 +773,18 @@ _migrate = migrate
 observe = public_output.release_output(observe)
 
 
-def prior_snapshot(profile, doc, previous):
+def matches_predecessor(profile, doc, previous):
     # The signed predecessor frame belongs to the run that issued its receipt.
     with public_output.scope(dict(profile)):
         public_output.use_plan(previous)
-        return snapshot(doc, recorded=True)
+        if snapshot(doc, recorded=True) == previous["successorFrameSha256"]:
+            return True
+        if not profile.get("sameSchema") or previous.get("immutableFrameSha256") != reviewed.frame.immutable(doc):
+            return False
+        stamp = previous["planSha256"]
+        return (doc["Config"]["Labels"].get(reviewed.OWNER_LABEL) == stamp and
+                previous.get("restart") == dict(cid=doc["Id"], planSha256=stamp,
+                                                startedAt=doc["State"]["StartedAt"], pid=doc["State"]["Pid"]))
 
 
 def bind_plan(p, body, old, rt, request, defaults):

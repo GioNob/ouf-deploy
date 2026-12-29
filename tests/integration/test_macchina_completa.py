@@ -448,7 +448,7 @@ class Lab(unittest.TestCase):
                 commands = "\n".join(step.get("run", "") for step in steps)
                 import re
                 self.assertEqual(re.findall(r'"\$PROVA" (aggiorna|verifica|riavvia|ritorno|copia)\b', commands),
-                                 ["verifica", "aggiorna", "verifica", "riavvia", "verifica", "ritorno", "copia"])
+                                 ["verifica", "aggiorna", "verifica", "riavvia", "verifica", "ritorno", "copia", "verifica"])
         self.assertNotIn("upload-artifact",json.dumps(job))
         self.assertEqual(json.dumps(job).count("github.token"),1)
         commands = "\n".join(step.get("run","") for step in job["steps"])

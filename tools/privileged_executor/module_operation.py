@@ -1,4 +1,7 @@
 """Installed module release phases, serialized by the common root entrypoint."""
+from contextlib import ExitStack
+import json
+import store
 from pathlib import Path
 
 from module_release import history, operation, recovery, retention, return_operation
@@ -6,6 +9,8 @@ from module_release.contract import Held as ReleaseHeld, require
 import module_receipt
 from mandate import Held, digest, hex64, intent, need
 from store import Journal, read, save
+
+RESTART_RECEIPTS = Path("/var/lib/ouf-platform/receipts")
 
 
 def publication_approval(state, run, phase, plan, stamp, reviewed):
@@ -64,6 +69,12 @@ def verify_successor(profile, rt, root, plan, run, phase, receipt, reviewed):
                     successorFrameSha256=start["generation"], readyHttp=receipt["readyHttp"])
     if reviewed:
         expected.update(operation.reviewed.dossier.receipt(plan), releaseRun=run.name)
+    if "custody" in plan:
+        expected["immutableFrameSha256"] = operation.reviewed.frame.immutable(doc)
+        if plan["module"] == "mcp":
+            expected["workerProofSha256"] = digest(read(run/"maintenance.proof"))
+        if plan["module"] == "semantic":
+            expected["jarSha256"] = read(root/"flyway-plan.json")["jarSha256"]
     if phase == "migrate":
         stage = read(root / "migration-plan.json")
         migration = operation.public_output.migration_binding(stage)
@@ -252,12 +263,13 @@ def maintenance_proof(profile, rt, directory, receipt, guard=None):
     from module_release import generation, install_operation as install
     cid = receipt["cid"]
     need(receipt["readyHttp"] == 204 and receipt["imageId"] == profile["ci"]["imageId"]
-         and profile["install"]["user"] == "10005:10005", "WORKER_SCOPE")
+         and (profile.get("sameSchema") or profile["install"]["user"] == "10005:10005"), "WORKER_SCOPE")
     binding = dict(cid=cid, planSha256=receipt["planSha256"], frameSha256=receipt["frameSha256"])
     proof = directory / "maintenance.proof"
     def live():
         doc = rt.inspect(cid)
-        need(doc["Id"] == cid and doc["State"]["Running"] and install.snapshot(doc) == binding["frameSha256"],
+        snapshot = operation.snapshot if profile.get("sameSchema") else install.snapshot
+        need(doc["Id"] == cid and doc["State"]["Running"] and snapshot(doc) == binding["frameSha256"],
              "WORKER_FRAME_DRIFT")
         return doc
     generation.confirm_available(profile, rt, live)
@@ -439,6 +451,33 @@ class ModuleRelease:
         if req["module"] == "onboarding" and peer.get("dockerSocket") == self.profile["dockerSocket"]:
             self.runtime.flyway_peer = peer.get("migration", {}).get("database")
 
+    def release_worker(self, cid, stamp, proof):
+        from module_release.generation import transient
+        receipt = dict(cid=cid, planSha256=stamp, imageId=self.profile["ci"]["imageId"],
+                       frameSha256=proof["successorFrameSha256"], readyHttp=proof["readyHttp"])
+        try:
+            maintenance_proof(self.profile, self.runtime, self.path, receipt)
+        except Exception as error:
+            if transient(error):
+                raise operation.SignalRetry("WORKER_PENDING") from None
+            raise
+        return digest(read(self.path/"maintenance.proof"))
+
+    def apply_candidate(self, stamp):
+        rt, p = self.runtime, self.profile
+        with ExitStack() as locks:
+            if p.get("sameSchema") and p["module"] == "semantic":
+                mirror = Path(p["inbox"]).parent / "ontopia-updates/release.json"
+                if mirror.exists() and json.loads(store.trusted(mirror).read_bytes())["reason"] in ("SWITCH", "RETURN"):
+                    return dict(status="RETRY", planSha256=stamp, reason="ONTOPIA_TRANSITION_PENDING", waiting=True)
+            if p.get("sameSchema") and p["module"] == "mcp":
+                def begin(old):
+                    confirm = locks.enter_context(operation.postgres.admission(rt, old))
+                    confirm()
+                rt.begin_admission = begin
+                rt.end_admission = locks.close
+            return operation.apply(p, stamp, rt, defer_migration=True, previous_release=self.previous_release)
+
     def image_ids(self, plan):
         if "sourcePlan" in plan:
             source = plan["sourcePlan"]
@@ -476,8 +515,16 @@ class ModuleRelease:
         require(plan["module"] == module and plan["operation"] == "module-release"
                 and digest(plan) == source, "MODULE_RECEIPT_DRIFT")
         history.ready_head(self.path.parent, module, source, plan, receipt, read, tip=tip)
-        return {**({"fingerprintRun": plan["fingerprintRun"]} if "fingerprintRun" in plan else {}), "planSha256": source, "imageId": plan["ci"]["imageId"], "successorCid": receipt["successorCid"],
-                "successorFrameSha256": receipt["successorFrameSha256"]}
+        previous = {k: receipt[k] for k in ("planSha256", "successorCid", "successorFrameSha256")}
+        previous["imageId"] = plan["ci"]["imageId"]
+        if "fingerprintRun" in plan:
+            previous["fingerprintRun"] = plan["fingerprintRun"]
+        if "custody" in plan:
+            previous["immutableFrameSha256"] = receipt["immutableFrameSha256"]
+            path = RESTART_RECEIPTS / ("restart-" + source + ".json")
+            if path.is_file():
+                previous["restart"] = read(path)
+        return previous
 
     def last_claim(self, live):
         parent = Path(self.profile["journal"])
@@ -579,7 +626,7 @@ class ModuleRelease:
                 response["returnReceipt"]["receiptSha256"] = digest(operation.receipt_identity(result))
             return response
         if phase == "plan":
-            save(path / "plan.review", {"request": req, "review": review})
+            operation.confirm(path, "plan.review", {"request": req, "review": review})
             lock = Path(self.profile["journal"]) / (req["module"] + ".lock")
             if lock.exists():
                 body = recovery.proposal(self.profile, self.runtime)
@@ -599,6 +646,10 @@ class ModuleRelease:
                 proposal = operation.plan(self.profile, self.runtime, previous_release=previous)
                 if prior.active and proposal["status"] == "PLANNED":
                     need(proposal["plan"]["oldCid"] == prior.active, "PREDECESSOR_CHANGED")
+            if proposal["status"] == "RETRY":
+                pending = dict(proposal, digest=req["digest"], automatic=True)
+                save(path/"plan.retry", pending, replace=True)
+                return pending
             save(path / "plan", proposal)
             need(proposal["status"] == "PLANNED", proposal.get("reason", "MODULE_PLAN_HELD"))
             response = {"digest": proposal["planSha256"], "status": "PLANNED", **self.image_ids(proposal["plan"]), **{k: proposal["plan"][k] for k in ("approvalLines",) if k in proposal["plan"]}}
@@ -628,7 +679,8 @@ class ModuleRelease:
                 save(path / "apply.review", claim)
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
-            if ((path / "apply.retry").is_file() and operation.reviewed.enabled(self.profile)
+            if ((path / "apply.retry").is_file() and not read(path/"apply.retry").get("waiting")
+                    and operation.reviewed.enabled(self.profile)
                     and ("sourcePlan" in proposal["plan"] or "generation" not in self.profile)):
                 source = proposal["plan"].get("sourcePlan", stamp)
                 need(read(path / "apply.retry")["planSha256"] == source, "MODULE_RETRY_DRIFT")
@@ -637,8 +689,7 @@ class ModuleRelease:
             elif "sourcePlan" in proposal["plan"]:
                 result = recovery.resume(self.profile, self.runtime, proposal["plan"])
             else:
-                result = operation.apply(self.profile, stamp, self.runtime, defer_migration=True,
-                                         previous_release=self.previous_release)
+                result = self.apply_candidate(stamp)
         else:
             stage = read(path / "apply.result")
             source = proposal["plan"].get("sourcePlan", stamp)
@@ -657,7 +708,8 @@ class ModuleRelease:
                 result = {"status": "HELD", "reason": str(error)}
         if result["status"] == "RETRY":
             save(path / (phase + ".retry"), result, replace=True)
-            return {"status": "RETRY", "digest": req["digest"], "reason": result["reason"]}
+            return {"status": "RETRY", "digest": req["digest"], "reason": result["reason"],
+                    **({"automatic": True} if self.profile.get("sameSchema") else {})}
         save(path / (phase + ".result"), result)
         if "generation" in self.profile and result["status"] == "ROLLED_BACK":
             return {"status": "ROLLED_BACK", "digest": result["planSha256"]}
@@ -720,6 +772,8 @@ class ModuleRelease(_ModuleRelease):
         self.key_path = cfg.get("fingerprintKeyFile")
         if operation.reviewed.enabled(self.profile):
             self.runtime.release_run = req["run"]
+            if self.profile.get("sameSchema") and req["module"] == "mcp":
+                self.runtime.release_worker = self.release_worker
             if "generation" in self.profile:
                 self.runtime.migration_owner = self.migration_owner
                 self.runtime.defer_ready_unlock = True

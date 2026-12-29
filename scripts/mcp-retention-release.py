@@ -18,10 +18,13 @@ def main():
     phase = env["PHASE"]
     req = dict(run=env["GITHUB_RUN_ID"], attempt=env["GITHUB_RUN_ATTEMPT"], commit=env["GITHUB_SHA"],
                operation="module-release", module="mcp", phase=phase, digest=env["DIGEST"])
-    wire = json.dumps({"request": req, "token": env.pop("REVIEW_TOKEN")}).encode()
-    response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                              input=wire, stdout=subprocess.PIPE, check=True)
-    result = json.loads(response.stdout)
+    if phase == "plan":
+        result = common["module_call"](req)
+    else:
+        wire = json.dumps({"request": req, "token": env.pop("REVIEW_TOKEN")}).encode()
+        response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
+                                  input=wire, stdout=subprocess.PIPE, check=True)
+        result = json.loads(response.stdout)
     stamp = result["digest"]
     if not re.fullmatch("[0-9a-f]{64}", stamp) or result["status"] != {
             "plan": "PLANNED", "mcp-retention-admin-032": "VERIFIED", "analysis-retention-once": "SUCCEEDED"}[phase]:

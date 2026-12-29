@@ -7,6 +7,17 @@ def group(subject, reason, action, codes):
         CATALOG[code] = (subject, reason, action)
 
 
+group("MCP", "lavori o prenotazioni ancora aperti",
+      "il rilascio riprende automaticamente quando la coda si svuota", """
+MCP_RESERVATIONS_PENDING MCP_WORK_PENDING
+""")
+group("MCP", "controllo delle scritture temporaneamente indisponibile",
+      "il rilascio riprova prima di arrestare il servizio", "MCP_ADMISSION_UNAVAILABLE")
+group("MCP", "esito del controllo delle scritture inatteso",
+      "verificare la versione dello schema installato", "MCP_ADMISSION_UNPROVEN")
+group("Semantic", "cambio dello specchio OntoPiA in corso",
+      "il rilascio riprende automaticamente al termine", "ONTOPIA_TRANSITION_PENDING")
+
 group("A2", "fase già autorizzata",
       "verificare la run originale senza ripetere l’approvazione", """
 PHASE_ALREADY_AUTHORIZED

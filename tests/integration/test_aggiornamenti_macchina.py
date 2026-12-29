@@ -12,6 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/"tests"), str(Path(__file__).parent)]
 import test_module_release_java as java
+import test_module_release as native
 from test_module_release import OLD, NEW
 import aggiornamenti_macchina as lab
 import test_prova_macchina as vm
@@ -21,13 +22,14 @@ import module_operation as executor
 import module_receipt
 import store
 from module_release import contract, flyway, frame, history
-from tools.platform_restart import identity, register
+from tools.platform_restart import controller, identity, register
 
 
 class Installed(unittest.TestCase):
     def setUp(self):
         module = self.module
-        p, rt, rows, db = self.enterContext(java.fixture(module))
+        p, rt, rows, db = self.enterContext(java.fixture("udp" if module == "semantic" else module))
+        p["module"] = module
         if module == "ingestion":
             # The legacy fixture starts with a disabled migrator. D-213 uses
             # the same Java command and datasource on both generations.
@@ -54,6 +56,7 @@ class Installed(unittest.TestCase):
         self.enterContext(patch.object(module_receipt, "signing_key"))
         self.enterContext(patch.object(module_receipt, "attest"))
         self.enterContext(patch.object(executor.operation, "Docker", return_value=rt))
+        self.installer = runpy.run_path(str(ROOT/"scripts/install-ouf-a2.py"))
         entry = runpy.run_path(str(ROOT/"scripts/ouf-a2-executor"))
         self.enterContext(patch.object(lab.runpy, "run_path", return_value=entry))
         p.update(schema="ouf.module-install.v1", install={"binds":[]}, generation={},
@@ -100,6 +103,34 @@ class Installed(unittest.TestCase):
                           "generation": dict(cid=OLD, generation="f"*64),
                           "signal": dict(cid=OLD, generation="f"*64)}.items():
             store.save(tx/(key+".json"), data)
+
+
+class Semantic(Installed):
+    module = "semantic"
+
+    def test_weekly_source_follows_signed_semantic_even_with_pending_delivery(self):
+        from tools.site_profile import ontopia_refresh as refresh
+        root = self.state.parent
+        pin = lab.sha(b"active")
+        def inventory(doc, *, jar_digest=None, **kw):
+            if jar_digest is not None:
+                jar_digest.append(pin)
+            return self.db
+        with patch.object(flyway, "inventory", side_effect=inventory):
+            tip = lab.release(self.cfg, self.module)
+        tx = root/tip["planSha256"]
+        self.assertEqual(store.read(tx/"receipt.json")["jarSha256"], pin)
+        active = store.read(tx/"plan.json")["ci"]
+        p = self.cfg["modules"]["semantic"]
+        p["inbox"] = str(root/"inbox")
+        self.cfg["moduleReleases"]["semantic"]["ci"]["zipSha256"] = "d"*64
+        store.save(root/"profile.json", self.cfg, replace=True)
+        with patch.object(identity, "EXECUTOR", root), patch.object(identity, "verify_signature") as verify:
+            with self.assertRaises(identity.Held):
+                refresh.semantic_source(root, self.cfg)
+            (tx/"receipt.ed25519").touch()
+            self.assertEqual(refresh.semantic_source(root, self.cfg), (active, pin))
+            verify.assert_called_once()
 
 
 class Ingestion(Installed):
@@ -186,11 +217,179 @@ class Release(Installed):
         doc["Mounts"][0]["Destination"] = "/app/other"
         self.assertNotEqual(frame.snapshot(doc), expected)
 
+    def test_transient_flyway_read_reuses_gated_process(self):
+        dispatch = lab.dispatch
+        def call(cfg, req, *args, **kw):
+            if req["phase"] in ("apply", "migrate"):
+                with patch.object(flyway, "checkpoint", side_effect=contract.Held("FLYWAY_READ_FAILED")):
+                    retry = dispatch(cfg, req)
+                self.assertEqual((retry["status"], retry["automatic"]), ("RETRY", True))
+                self.assertNotIn("signal:2", self.rt.events)
+            return dispatch(cfg, req, *args, **kw)
+        with patch.object(lab, "dispatch", side_effect=call):
+            tip = lab.release(self.cfg, self.module)
+        self.assertEqual(self.rt.events.count("create"), 1)
+        self.assertEqual(self.rt.events.count("signal:2"), 1)
+        self.assertEqual(store.read(self.state/tip["run"]/"approvals"), ["apply","migrate"])
+
     def test_pending_refused_before_launch(self):
         self.db.pop()
         with self.assertRaisesRegex(mandate.Held, "FLYWAY_BASELINE_CHANGED"):
             lab.release(self.cfg, "udp")
         self.assertNotIn("signal:2", self.rt.events)
+        self.assertEqual(identity.current_generation(self.platform)["generation"],
+                         dict(active={"fixture":OLD}, retained={"failed":NEW}))
+        row = register.module_record(self.cfg, self.state, "udp", self.cfg["modules"]["udp"])
+        self.assertFalse(row["daGuardare"])
+        self.assertIn(history.RETURN, [a["stato"] for a in row["tentativi"]])
+        from tools.site_health import site
+        services = dict(fixture=dict(cid=OLD))
+        status = dict(boot="boot", profile="pin", enabled=True, at=100, services=services)
+        with patch.object(site, "BOOT", Mock(read_text=lambda: "boot")), patch.object(site, "load", return_value=status):
+            self.assertEqual(site.guardian(dict(self.platform, receipts=str(self.state)), "pin", 101), services)
+        self.assert_install_gate(OLD)
+        self.assert_copy_catalogue()
+        tx = next(self.state.parent.glob("*/rollback-intent.json")).parent
+        store.save(tx/"release-signal.json", dict(cid=NEW))
+        with self.assertRaises(identity.Held):
+            identity.current_generation(self.platform)
+
+    def assert_install_gate(self, cid, *, tip=None, previous=()):
+        binding = self.platform["levels"][0]["containers"][0]["gate"]["identity"]
+        docker = Mock(cfg=self.platform)
+        if tip:
+            docker.release_label.return_value = tip["planSha256"]
+        profile = self.cfg["modules"]["udp"]
+        networks = {k:dict(Aliases=v["aliases"]+[prior[:12] for prior in previous],
+                           IPAMConfig=dict(IPv4Address=v["ipv4"]), NetworkID="e"*64)
+                    for k,v in profile["networks"].items()}
+        docker.install_frame.return_value = (cid, store.read(self.state/"module-udp.installed")["planSha256"],
+                                             [], networks)
+        def gate():
+            identity.install_gate(binding, self.state, profile, profile["container"], self.rt.docs[cid], docker, {})
+        gate()
+        next(iter(networks.values()))["Aliases"].append("foreign")
+        with self.assertRaisesRegex(identity.Held, "INSTALL_NETWORK_DRIFT"):
+            gate()
+
+    def assert_copy_catalogue(self):
+        from scripts.a5 import sito_freddo as cold
+        from tools.platform_restart import profile
+        from tools.site_profile import d213
+        from tools.module_release import instance
+        root = self.state.parent
+        peer = dict(postgresCid="a"*64, system="system")
+        batch = dict(instanceReceipt=peer, recovery=dict(services=dict(etcd=dict(name="fixture"))),
+                     receipts={m:dict(database=m) for m in d213.MODULES})
+        image = self.rt.docs[OLD]["Image"]
+        docs = [batch, {}, dict(profileSha256="pin"),
+                dict(postgres=dict(volume="vol"), access=dict(iamKind="local", installationId=root.name)),
+                dict(done=dict(docker=cold.sha(cold.canonical({}))))]
+        responses = ["fixture\nfailed", cold.ENGINE[1], json.dumps([NEW,"exited","no",{}]),
+                     json.dumps([OLD,image,[dict(Type="volume", Name="vol")],True,"no"]), "vol",
+                     json.dumps(dict(kvs=[dict(key="k",value="v")],count=1))]
+        real = Path.read_bytes
+        executor = root/"executor"
+        executor.mkdir(exist_ok=True)
+        store.save(executor/"profile.json", self.cfg)
+        with patch.object(identity,"EXECUTOR",executor), patch.object(identity,"release_locks"), \
+                patch.object(cold,"read_json",side_effect=docs), patch.object(cold,"mirror"), \
+                patch.object(Path,"read_bytes",lambda p: real(p) if p.exists() else b"profile"), patch.object(profile,"load_profile",return_value=self.platform), \
+                patch.object(cold,"command",side_effect=responses), patch.object(instance,"system_id",return_value="system"), \
+                patch.object(cold.campione,"sql",side_effect=lambda peer, db, *_: db.encode()), \
+                patch.object(cold.m,"BINARIES",[]), patch.object(cold,"digest_file"):
+            self.assertEqual(cold.catalogue(root)["images"], dict(fixture=image))
+
+    def test_boot_completes_only_signed_tip(self):
+        pointer = self.state/"module-udp.ready"
+        def loss(tip):
+            self.assertFalse(pointer.exists())
+            self.assertEqual(tip["phase"], "migrate")
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            lab.release(self.cfg, "udp", loss, before_pointer=True)
+        source = next(self.state.glob("*/migrate.result"))
+        tx = self.state.parent/store.read(source)["planSha256"]
+        binding = self.platform["levels"][0]["containers"][0]["gate"]["identity"]
+        with self.assertRaises(identity.Held):
+            controller.reconcile_publications([binding])
+        self.assertFalse(pointer.exists())
+        (tx/"receipt.ed25519").touch()
+        with patch.object(identity, "verify_signature"):
+            stage = store.read(tx/"migration-plan.json")
+            store.save(tx/"migration-plan.json", dict(stage, flywayReview={}), replace=True)
+            with self.assertRaises(identity.Held):
+                controller.reconcile_publications([binding])
+            self.assertFalse(pointer.exists())
+            store.save(tx/"migration-plan.json", stage, replace=True)
+            controller.reconcile_publications([binding])
+            controller.reconcile_publications([binding])
+            self.assertEqual(identity.current_generation(self.platform)["generation"]["active"]["fixture"], NEW)
+        self.assertEqual(store.read(source.parent/"approvals"), ["apply","migrate"])
+        self.assertEqual(self.rt.events.count("signal:2"), 1)
+
+    def test_signed_predecessor_after_copy(self):
+        tip = lab.release(self.cfg, "udp")
+        root = self.state.parent
+        live = self.rt.docs[NEW]
+        live["State"].update(StartedAt="restarted", Pid=71)
+        live["NetworkSettings"]["SandboxID"] = "9"*64
+        spec = self.cfg["moduleReleases"]["udp"]
+        spec.update(retainedName="second", failedName="second-failed")
+        self.rt.blob = native.artifact(spec, root, image_env=["KEEP=fixture"])
+        self.rt.p = p = contract.ordinary_release(self.cfg, "udp")
+        req = dict(module="udp", phase="plan", run="321")
+        op = executor.ModuleRelease(self.cfg, self.state, req)
+        def plan():
+            return executor.operation.plan(p, self.rt, previous_release=op.previous_release)
+        with patch.object(executor, "RESTART_RECEIPTS", root, create=True):
+            self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
+            stamp = tip["planSha256"]
+            store.save(root/("restart-"+stamp+".json"), dict(cid=NEW, planSha256=stamp,
+                                                            startedAt="restarted", pid=71))
+            with patch.dict(live["Config"], Env=["CHANGED=1"]):
+                self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
+            approved = plan()
+            self.assertEqual(approved["status"], "PLANNED", approved)
+            self.assertEqual(approved["plan"]["predecessorPlanSha256"], stamp)
+            with patch.dict(live["State"], Pid=72):
+                self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
+            store.save(root/"profile.json", self.cfg, replace=True)
+            third = "4"*64
+            with patch.multiple(native, OLD=NEW, NEW=third):
+                next_tip = lab.release(self.cfg, "udp", predecessor=live["Image"])
+            for release in (tip, next_tip):
+                (root/release["planSha256"]/"receipt.ed25519").touch()
+            with patch.object(identity, "verify_signature"):
+                generation = identity.current_generation(self.platform)["generation"]
+                self.assertEqual(generation, dict(active=dict(fixture=third),
+                                                  retained=dict(retained=OLD, second=NEW)))
+
+                self.assert_install_gate(third, tip=next_tip, previous=(OLD, NEW))
+
+    def test_second_delivery_keeps_first_signer(self):
+        tip = lab.release(self.cfg, "udp")
+        root = self.state.parent
+        (root/tip["planSha256"]/"receipt.ed25519").touch()
+        merge = self.installer["retain_releases"]
+        old = self.cfg["moduleReleases"]["udp"]
+        modules = dict(self.cfg["modules"], ingestion={})
+        current = dict(modules=modules, moduleReleases=dict(ingestion=old), d213Gateway={})
+        merge(current, self.cfg)
+        self.assertEqual(current["moduleReleases"], dict(udp=old, ingestion=old))
+        store.save(root/"profile.json", current, replace=True)
+        with patch.object(identity, "verify_signature") as verified:
+            self.assertEqual(identity.current_generation(self.platform)["generation"]["active"]["fixture"], NEW)
+            verified.assert_called_once()
+        current["moduleReleases"]["udp"] = dict(old, receiptSigning={})
+        with self.assertRaisesRegex(ValueError, "MODULE_RECEIPT_KEY_CHANGED"):
+            merge(current, self.cfg)
+
+    def test_semantic_installed_release(self):
+        profile = dict(self.cfg["modules"]["udp"], module="semantic")
+        cfg = dict(self.cfg, modules=dict(semantic=profile),
+                   moduleReleases=dict(semantic=self.cfg["moduleReleases"]["udp"]))
+        self.assertTrue(contract.ordinary_release(cfg, "semantic")["sameSchema"])
 
     def test_no_scope_extension(self):
         spec = self.cfg["moduleReleases"]["udp"]
@@ -204,6 +403,124 @@ class Release(Installed):
 
 
 class Machine(unittest.TestCase):
+    def test_weekly_builder_uses_published_artifact_and_signed_jar(self):
+        from tools.site_profile import ontopia_refresh as refresh
+        original = dict(imageId="first")
+        active = dict(imageId="second")
+        batch = dict(modules=dict(semantic=dict(ci=original)), ontopia=dict(jarSha256="a"*64))
+        def unpack(archive, jar, locations, migrations, collect):
+            collect(b"active")
+        with patch.object(refresh, "semantic_source", create=True,
+                          return_value=(active, lab.sha(b"active"))), patch.object(
+                          refresh.contract, "package", return_value={}) as package, patch.object(
+                          refresh.d213, "java_rows", side_effect=unpack):
+            self.assertEqual(refresh.builder(ROOT, batch), b"active")
+            self.assertEqual(package.call_args.args[0]["ci"], active)
+            with patch.object(refresh, "semantic_source", return_value=(active, "b"*64)), self.assertRaises(ValueError):
+                refresh.builder(ROOT, batch)
+
+    def test_mcp_reservations_wait_and_sql_fence_lives_through_stop(self):
+        from module_release import postgres
+        from module_release.generation import Retry
+        from urllib.parse import urlsplit
+        db = dict(postgresCid="a"*64, database="ouf", role="writer", socket="/var/run/postgresql")
+        rt = Mock(p=dict(migration=dict(database=db), dockerSocket="/local"))
+        rt.inspect.return_value = {"Id": db["postgresCid"]}
+        target = urlsplit("postgresql://writer@pg/ouf?sslmode=verify-full"), "writer", "ouf"
+        with patch.object(postgres, "database_target", return_value=target), patch.object(
+                postgres.subprocess, "Popen") as start, patch.object(postgres.select, "select", return_value=([1], [], [])):
+            pg = start.return_value.__enter__.return_value
+            pg.stdout.readline.side_effect = [b"MCP_RESERVATIONS_PENDING\n", b"DRAINED\n", b"t\n"]
+            with self.assertRaisesRegex(Retry, "MCP_RESERVATIONS_PENDING"), postgres.admission(rt, {}):
+                self.fail("reserved")
+            pg.stdin.close.assert_called_once()
+            pg.stdin.close.reset_mock()
+            with postgres.admission(rt, {}) as confirm:
+                confirm()
+                pg.stdin.close.assert_not_called()
+            pg.stdin.close.assert_called_once()
+            self.assertIn("IN SHARE MODE NOWAIT", postgres.ADMISSION)
+            self.assertIn("state='RESERVED'", postgres.ADMISSION)
+
+    def test_mcp_busy_then_release_and_worker_retry(self):
+        import test_module_release_mcp as mcp
+        from module_release import postgres
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        cfg, p, rt = case.cfg, case.p, case.rt
+        root = case.root
+        ci = p["ci"]
+        p.update(schema="ouf.module-install.v1", generation=dict(role="writer"), install=dict(user="10005:10005"),
+                 resilience=dict(restart=True, memory=None), ci=dict(ci, imageId=rt.docs[OLD]["Image"]))
+        p["readiness"]["functionsPath"] = None
+        p["migration"].update(mode="dedicated", command=["/usr/local/bin/ouf-mcp","migrate"],
+                              migrations=[dict(version=v, checksum=c) for v,c,_ in case.db["history"]],
+                              targetSchemaSha256=contract.digest(sorted(map(contract.digest, case.db["schema"]))))
+        p["migration"]["database"]["version"] = 0
+        signer = dict(privateKey=str(root/"key"), publicKey=dict(path=str(root/"pub"), sha256="d"*64))
+        cfg.update(d213Gateway={}, moduleReleases=dict(mcp=dict(ci=ci, receiptSigning=signer,
+                   rollbackCompatible=True, retainedName="retained", failedName="failed")))
+        rt.p = contract.ordinary_release(cfg, "mcp")
+        self.enterContext(patch.object(module_receipt, "signing_key"))
+        self.enterContext(patch.object(module_receipt, "attest"))
+        with patch.object(postgres, "observe", side_effect=ConnectionError):
+            retry = case.planned()
+        self.assertEqual((retry["status"], retry["automatic"]), ("RETRY", True))
+        plan = case.planned()
+        from module_release.generation import Retry
+        before = Mock()
+        before.__enter__ = Mock(side_effect=Retry("MCP_WORK_PENDING"))
+        before.__exit__ = Mock(return_value=False)
+        lost = Mock(side_effect=Retry("MCP_ADMISSION_UNAVAILABLE"))
+        with patch.object(postgres, "admission", side_effect=[before, nullcontext(lost), nullcontext(lambda: None)]):
+            result = case.call("apply", plan["digest"])
+            self.assertEqual(result["status"], "RETRY")
+            self.assertNotIn("stop:1", rt.events)
+            waiting = case.call("apply", plan["digest"], approved=False)
+            self.assertEqual(waiting["reason"], "MCP_ADMISSION_UNAVAILABLE")
+            self.assertEqual(waiting["status"], "RETRY")
+            self.assertNotIn("stop:1", rt.events)
+            api = rt.api
+            states = iter([None, 1, None, 0])
+            def worker(method, path, *args, **kw):
+                if path.endswith("/exec"):
+                    return dict(Id="5"*64)
+                if path.startswith("/exec/"):
+                    if method == "POST":
+                        return
+                    return dict(ContainerID=NEW, ID="5"*64, Running=False, ExitCode=next(states))
+                return api(method, path, *args, **kw)
+            rt.api = worker
+            result = case.call("apply", plan["digest"], approved=False)
+            self.assertEqual(result["status"], "RETRY")
+            self.assertFalse((root/"module-mcp.ready").exists())
+            result = case.call("apply", plan["digest"], approved=False)
+            self.assertEqual(result["status"], "READY")
+            self.assertEqual(store.read(root/"1"/"maintenance.proof")["cid"], NEW)
+            self.assertEqual(rt.events.count("signal:2"), 1)
+            self.assertEqual(rt.events.count("create"), 1)
+            self.assertEqual(store.read(root/"1"/"approvals"), ["apply"])
+
+    def test_mcp_uses_live_schema_without_running_install_migrations(self):
+        p = json.loads((ROOT/"tests/fixtures/module-release/mcp.example.json").read_bytes())
+        p.update(schema="ouf.module-install.v1", generation=dict(role="writer"), install=dict(user="10005:10005"),
+                 inbox="/in", journal="/log", dockerSocket="/docker", nsenter="/nsenter",
+                 networks=dict(db=dict(ipv4="192.0.2.2", aliases=["app"])))
+        p["ci"].update(imageId="sha256:"+"a"*64, zipSha256="b"*64, transportSha256="c"*64,
+                       runId=1, runAttempt=1, artifactId=2)
+        p["migration"]["database"]["socket"] = "/run/postgresql"
+        p["migration"].update(mode="dedicated", command=["/usr/local/bin/ouf-mcp","migrate"],
+                              migrations=[dict(version=1, checksum="1"*64)], targetSchemaSha256="a"*64)
+        p["migration"]["database"].update(version=0, postgresCid="3"*64)
+        spec = dict(ci=p["ci"], rollbackCompatible=True, retainedName="retained", failedName="failed",
+                    receiptSigning=dict(privateKey=str(ROOT/"key"), publicKey=dict(path=str(ROOT/"pub"), sha256="d"*64)))
+        cfg = dict(modules=dict(mcp=p), d213Gateway={}, moduleReleases=dict(mcp=spec))
+        release = contract.ordinary_release(cfg, "mcp")
+        self.assertEqual(release["migration"]["mode"], "none")
+        self.assertEqual(release["migration"]["database"]["version"], 1)
+        self.assertEqual(release["migration"]["migrations"], [])
+
     def test_guardian_detects_mixed_generation(self):
         from tools.site_health import site
         profile = dict(receipts="example", generation=dict(active=dict(udp="old", ingestion="old")),
@@ -257,6 +574,10 @@ class Machine(unittest.TestCase):
         go("verifica")
         with patch.object(engine, "ssh", return_value=(0,"OK")):
             go("ritorno")
-            go("copia")
+        go("copia")
+        with self.assertRaises(ValueError):
+            go("verifica")
+        engine.digest = "c"*64
+        go("verifica")
         self.assertEqual(prova_macchina.report(bench.s)["aggiornamenti"], "copia")
-        self.assertEqual(engine.events.count("cut"), 1)
+        self.assertEqual(engine.events.count("cut"), 2)

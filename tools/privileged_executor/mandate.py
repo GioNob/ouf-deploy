@@ -367,6 +367,15 @@ def authorize(req, policy, get, state):
             return review
         if semantic_retry(req, policy, state / req["run"], review, 0):
             return review
+        if (req.get("operation") == "module-release" and req["module"] in policy.get("moduleReleases", {})
+                and (directory / "plan.retry").is_file()):
+            from store import read
+            retry = read(directory / "plan.retry")
+            need(retry["status"] == "RETRY" and retry["digest"] == req["digest"] and retry["automatic"] is True
+                 and read(directory / "plan.review") == {"request": req, "review": review}
+                 and read(directory / "approvals") == [] and not (directory / "plan").exists()
+                 and not (directory / "plan.held").exists(), "PLAN_RETRY_DRIFT")
+            return review
         if databases or (installing and separate):
             from store import read
             if directory.exists():

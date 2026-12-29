@@ -151,6 +151,8 @@ def install_files(args, dest, commit, profile, cfg):
     if "recovery" in cfg:
         meta["recovery"] = True
     unit = TEMPLATE.read_text(encoding="utf8")
+    if "recovery" in cfg and "generation" in cfg:
+        unit = unit.replace("ReadWritePaths=@RECEIPTS@", "ReadWritePaths=@RECEIPTS@ /opt/ouf-a2/state")
     mirror = cfg.get("recovery", {}).get("ontopia")
     if mirror:
         meta["ontopia"] = mirror["root"]

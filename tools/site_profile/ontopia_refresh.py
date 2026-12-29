@@ -16,7 +16,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.module_release import contract
-from tools.platform_restart import mirror
+from tools.platform_restart import identity, mirror
 from tools.platform_restart.mirror import selector_bytes
 from tools.row_model_profiles import load, require
 from tools.site_profile import d213, ontopia, ontopia_check, renewal_state as state
@@ -107,8 +107,27 @@ def checkout(source, commit, path):
     git("restore", "--source=HEAD", "--worktree", "--", *paths, cwd=path, timeout=300)
 
 
-def builder(root, batch):
-    ci = batch["modules"]["semantic"]["ci"]
+def semantic_source(root, batch):
+    """Caller owns the A2 lock. A staged delivery never selects the builder."""
+    state = identity.EXECUTOR/"state"
+    policy = identity.read(identity.EXECUTOR/"profile.json")
+    profile = identity.publication_profile(policy, "semantic")
+    installed = batch["modules"]["semantic"]
+    require(profile["ci"] == installed["ci"] and profile["journal"] == installed["journal"]
+            and profile["inbox"] == str(root/"inbox"), "Profilo Semantic cambiato")
+    plan, terminal = identity.module_history(state, Path(profile["journal"]), "semantic")
+    if plan["operation"] == "module-install":
+        require(plan["ci"]["imageId"] == installed["ci"]["imageId"], "Installazione Semantic cambiata")
+        return installed["ci"], batch["ontopia"]["jarSha256"]
+    require(terminal.name == "receipt.json" and "receiptSigning" in profile and "custody" in plan,
+            "Pubblicazione Semantic incompleta")
+    receipt = identity.read(terminal)
+    identity.check_publication(profile, plan, terminal, state, "semantic", receipt["successorCid"], {})
+    return plan["ci"], receipt["jarSha256"]
+
+
+def builder(root, batch, source=None):
+    ci, pin = source or semantic_source(root, batch)
     jars = []
     with tempfile.TemporaryFile() as archive:
         facts = contract.package(dict(ci=ci, inbox=str(root/"inbox")), archive, image_defaults={},
@@ -116,7 +135,7 @@ def builder(root, batch):
         d213.java_rows(archive, d213.MODULES["semantic"][3], "classpath:db/migration",
                        facts.get("migrations"), jars.append)
     jar, = jars
-    require(d213.sha(jar) == batch["ontopia"]["jarSha256"], "Costruttore cambiato")
+    require(d213.sha(jar) == pin, "Costruttore cambiato")
     return jar
 
 
@@ -134,12 +153,12 @@ def candidate_properties(raw, delivery, path):
     return raw
 
 
-def build(root, batch, commit, work):
+def build(root, batch, commit, work, source=None):
     delivery = batch["ontopia"]
     src = work/"source"
     checkout(delivery["policy"]["weekly"], commit, src)
     ontopia.check_memory()
-    jar = builder(root, batch)
+    jar = builder(root, batch, source)
     artifact = work/"builder.jar"
     artifact.write_bytes(jar)
     mirror = work/"mirror"
@@ -322,7 +341,11 @@ class Update:
         ontopia.check_memory()
         self.work.mkdir(mode=0o700)
         try:
-            inventory, probe = build(self.root, self.batch, commit, self.work)
+            options = {}
+            if "modules" in self.batch:
+                with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
+                    options["source"] = semantic_source(self.root, self.batch)
+            inventory, probe = build(self.root, self.batch, commit, self.work, **options)
             mirror = self.work/"mirror"
             require(inventory == ontopia.inventory(mirror) and inventory["commit"] == commit
                     and inventory["licenseSha256"] == self.delivery["policy"]["licenseSha256"], "Copia incompleta")
@@ -339,7 +362,10 @@ class Update:
             frame = probe()
             require(contract.matches(contract.SHA, frame), "Ricerca locale non riuscita")
             self.verify(inventory)
-            return dict(inventory=inventory, frame=frame)
+            candidate = dict(inventory=inventory, frame=frame)
+            if options:
+                candidate["builderSha256"] = contract.digest(options["source"])
+            return candidate
         finally:
             shutil.rmtree(self.work)
 
@@ -464,6 +490,9 @@ class Update:
             require(self.read() == row, "Ricevuta cambiata")
             if row["reason"] == "PREPARED":
                 service.started()
+                if "modules" in self.batch and row["candidate"].get("builderSha256") != contract.digest(
+                        semantic_source(self.root, self.batch)):
+                    return self.defer(dict(row, candidate=None), "BUILD")
                 row = dict(row, baseEpoch=row["active"]["baseEpoch"]+1, before=None)
                 row.update(state.stamp("WAITING", "SWITCH", 0, clock()))
                 self.save(row)

@@ -164,16 +164,18 @@ def sql(small):
             "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"]
 
 
-def writes(small, nonce):
+def writes(small, nonce, *, repeat=False):
     # Non chiudere stdin prima del taglio. La seconda sessione non è necessaria:
     # RETURNING conferma l'INSERT, la transazione resta aperta fino al SIGKILL.
     with sp.Popen(sql(small), stdin=sp.PIPE, stdout=sp.PIPE, text=True) as pg:
-        pg.stdin.write(f"""SET synchronous_commit=on;
+        if not repeat:
+            pg.stdin.write(f"""SET synchronous_commit=on;
 BEGIN;
 CREATE TABLE prova_{nonce} (n bigint PRIMARY KEY);
 INSERT INTO prova_{nonce} VALUES (0);
 COMMIT;
-BEGIN;
+""")
+        pg.stdin.write(f"""BEGIN;
 INSERT INTO prova_{nonce} VALUES (1) RETURNING n;
 """)
         pg.stdin.flush()
@@ -535,6 +537,8 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
                     releases.rollback(code)
                 else:
                     releases.backup(root)
+            if action == "copia":
+                releases.next_release(root, code, nonce, lambda: writes(False, nonce, repeat=True))
             print("OK")
     elif action == "diagnosi":
         diagnose(Path(path))
