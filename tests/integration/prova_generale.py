@@ -1004,16 +1004,20 @@ def readiness(root, out):
 
 def separation(root, site, label):
     origin = site["origin"]
-    require(origin.keys() == {"image", "networkId"} and
-            sea.g.predecessor(site["access"]["storage"]) is None, "Origine non vuota")
+    require(origin.keys() == {"image", "networkId"}, "Origine non vuota")
+    require(sea.g.predecessor(site["access"]["storage"]) is None, "Archivio con predecessore")
     net, = json.loads(docker("network","inspect",root.name))
     require(net["Id"] == origin["networkId"] and net["Internal"], "Rete cambiata")
     for cid in net["Containers"]:
         networks, mounts = json.loads(docker("inspect","-f",
             '[{{json .NetworkSettings.Networks}},{{json .Mounts}}]',cid))
-        require(set(networks) == {root.name} and all(
-            m.get("Name") == site["postgres"]["volume"] if m["Type"] == "volume" else
-            not Path(m["Source"]).is_relative_to(root/"old") for m in mounts), "Accesso origine")
+        who = net["Containers"][cid]["Name"].removeprefix(root.name+"-")
+        require(set(networks) == {root.name}, "Altra rete "+who)
+        for m in mounts:
+            if m["Type"] == "volume":
+                require(m.get("Name") == site["postgres"]["volume"], "Volume estraneo "+who+" "+m["Destination"].replace("/", " "))
+            else:
+                require(not Path(m["Source"]).is_relative_to(root/"old"), "Accesso origine "+who)
 
 
 def verified_authority(root, site):
@@ -1064,7 +1068,8 @@ def check(root, site, cfg, label):
             probe()
             print("OK",name)
         except Exception as exc:
-            print("Manca",name,type(exc).__name__,str(exc) if type(exc) is ValueError else "")
+            # Our own messages are fixed texts. Any other exception shows only its type.
+            reason("manca "+name+" "+type(exc).__name__+" "+(str(exc) if type(exc) is ValueError else ""))
             missing.append(exc)
     print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
     if any(isinstance(exc,ValueError) for exc in missing):
