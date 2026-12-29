@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/"tools")]
@@ -74,13 +75,27 @@ def roundtrip(weed, psql, token, ready, first):
         recipient = subprocess.check_output(["age-keygen","-y",private]).decode().strip()
         profile = cipher(dict(recipients=[recipient],minFreeMiB=256))
         info = dict(paths=list(map(str,paths)), frames=frames, sample=witness())
+        begin = time.monotonic()
         for name in reversed(names):
             docker("stop",name)
+        stopped = time.monotonic()
         folder = work/"saved"
-        pin = cold.seal(folder,profile,info,lambda sink: cold.pack(paths,sink))
+        pin = cold.seal(folder,profile,info,lambda sink: cold.pack(paths,sink), defer_verification=True)
+        sealed = time.monotonic()
+        for name in names:
+            docker("start", name)
+            if name == names[0]:
+                ready(lambda: psql("SELECT 1"),60,"-pg")
+        require(witness() == info["sample"], "DIFFERENT_RESTART")
+        end = time.monotonic()
+        print(f"PostgreSQL, Keycloak, SeaweedFS · arresto {stopped-begin:.2f}s · "
+              f"archivio {sealed-stopped:.2f}s · riavvio e sonde {end-sealed:.2f}s · "
+              f"totale {end-begin:.2f}s", flush=True)
+        cold.verify_archives(folder, pin)
         with cold.opened(folder,pin,private,work=work):
             pass
         for name in reversed(names):
+            docker("stop",name)
             docker("rm","-v",name)
         for volume in volumes:
             docker("volume","rm",volume)

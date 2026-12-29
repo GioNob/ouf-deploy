@@ -30,7 +30,7 @@ from tools.site_profile.d213 import FIRST_SECRETS as ACCESS_SECRETS, MODULES
 STATE = Path("/var/lib/ouf-a5.json")
 STEPS = ("pacchetti", "utenti", "docker", "reti", "autorita", "materiali")
 PACKAGES = (*seed.PACKAGES, "ca-certificates", "iproute2", "iptables", "nftables", "diffutils", "busybox-static",
-            "python3", "python3-yaml", "python3-requests", "python3-jsonschema",
+            "python3", "python3-yaml", "python3-requests", "python3-jsonschema", "age",
             "postgresql-client-17", "openjdk-21-jdk-headless", "openssh-server", "curl",
             "procps", "kmod", "e2fsprogs", "xz-utils", "passwd", "systemd", "systemd-sysv",
             "udev", "libpam-systemd", "systemd-timesyncd")

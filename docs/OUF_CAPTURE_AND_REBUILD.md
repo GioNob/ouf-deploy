@@ -18,56 +18,44 @@ e la cifratura di tutti i dati e delle immagini. Il profilo fisico
 avanti restano per il laboratorio. Possono escludere dati e chiavi e non
 sono accettate da `ripristina`.
 
-### Prima copia
+### Attivazione con il kit
 
-Sulla macchina del sito predisporre un file JSON root 0600 fuori dalle
-radici salvate. Sostituire tutti i segnaposto. Usare campioni sintetici
-stabili, ancora disponibili dopo la conservazione ordinaria.
+Nel modello di `parametri.json` indicare in `backupRecipient` la sola chiave
+pubblica age. Senza chiave il sito si installa, le copie rimangono spente e
+`ouf-salute` ne indica il motivo. Con runner esterno o IAM esterno la copia
+fisica non è supportata. L'ultimo passo dei servizi installa i lettori
+PostgreSQL a privilegi limitati, esegue il primo controllo e abilita il timer
+di salute. Per il riepilogo usare `sudo ouf-salute`, per una lettura immediata
+dei soli moduli `sudo ouf-salute moduli`.
 
-```json
-{
-  "generation": "<generazione>",
-  "recipients": ["<destinatario pubblico age>"],
-  "minFreeMiB": 4096,
-  "keep": 3,
-  "sample": {
-    "practice": "<UUID pratica CSV visibile>",
-    "object": "<UUID oggetto urbano attivo con revisione corrente>",
-    "asset": "<UUID file originale conservato, massimo 32 MiB>",
-    "slug": "<nome della distribuzione CSV pubblicata>"
-  }
-}
-```
+Il timer delle 02:30 locali conserva le ultime tre copie in
+`/var/backups/ouf-a5` e quella confermata se è precedente. Occorre spazio
+per una copia aggiuntiva e 2 GiB di riserva. Prima del fermo il programma
+sceglie dai dati disponibili una pratica visibile, un oggetto attivo,
+un originale e una distribuzione pubblicata. Le famiglie assenti vengono
+registrate come tali. Anche a sito vuoto sono verificati accesso, permessi
+e inventario. Alla ripresa e al ripristino si confrontano gli stessi campioni.
 
-Tenere le copie in una directory privata dedicata. Sul server la directory
-è `/var/backups/ouf-a5`. Da root nella versione installata eseguire
-
-```sh
-A5="/opt/$GENERAZIONE-deploy/scripts/a5/ripristina.py"
-python3 -I -B "$A5" programma "$PROFILO"
-python3 -I -B "$A5" salva
-python3 -I -B "$A5" ultima
-systemctl list-timers 'ouf-salvataggio*'
-```
-
-Annotare separatamente il pin del manifest e la cartella restituiti.
-`programma` abilita la copia alle 02:30 locali e il controllo orario.
-Servono spazio per una copia aggiuntiva e il margine configurato.
-Il server conserva le ultime `keep` copie e quella confermata se è più
-vecchia. La rotazione segue la verifica dopo la riaccensione.
-In caso di errore controllare il journal e gli avvisi locali
-(`daemon.alert` e `wall`). Se il processo manuale è stato ucciso usare
-`python3 -I -B "$A5" riaccendi`. Il servizio ha anche un recupero in uscita.
-Un campione ritirato o scaduto impedisce la convalida della nuova copia.
-Per cambiare campioni aggiornare il profilo privato 0600 installato in
-`/var/backups/ouf-a5/profilo.json` e provare subito `salva`.
+Il journal di `ouf-salvataggio.service` distingue arresto, scrittura cifrata
+e riavvio. La seconda lettura dei cifrati avviene a sito riacceso. Solo dopo
+i confronti si pubblica la copia. Un'interruzione di corrente annulla la
+pausa temporanea. Al boot il servizio di pulizia scarta la cartella parziale
+dopo l'avvio ordinato. Un orario saltato non provoca un fermo di recupero.
 
 ### PC del custode
 
 Usare un alias SSH già verificato per l'accesso amministrativo abilitato
-anche a SCP, senza inoltro dell'agente. Sul PC, da una copia fidata del
-deploy, eseguire almeno giornalmente (anche con l'utilità di pianificazione
-del PC). Il percorso remoto è quello assoluto di `$A5` sopra.
+anche a SCP, senza inoltro dell'agente. Sul PC Windows con Python, age e
+OpenSSH disponibili, dalla copia fidata del deploy, programmare una volta
+il prelievo delle 07:30 nella sessione del custode.
+
+```powershell
+python -I -B scripts/a5/ripristina.py programma-prelievo "$AliasSSH" "$Generazione" "$Copie" "$Identita"
+```
+
+Per l'esecuzione singola usare il percorso remoto
+`A5="/opt/$GENERAZIONE-deploy/scripts/a5/ripristina.py"`. Annotare separatamente
+la cartella e il pin restituiti dal prelievo.
 
 ```sh
 python -I -B scripts/a5/ripristina.py preleva "$ALIAS" "$A5" "$COPIE" "$IDENTITA"

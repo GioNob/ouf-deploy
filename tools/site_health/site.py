@@ -1,5 +1,6 @@
 """Lettura della generazione A5 già aperta. Non richiede il socket del motore."""
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -74,6 +75,37 @@ def gateway(root):
     return Result(0, "osservazioni APISIX ed etcd recenti")
 
 
+def copies(spec, now):
+    if spec.get("disabled"):
+        return Result(1, "copie spente · "+spec["disabled"], human="verificare il profilo di salvataggio")
+    folder = Path(spec["directory"])
+
+    def receipt(run):
+        path = folder/run
+        if not re.fullmatch("[0-9]{20}", run) or path.is_symlink():
+            raise ValueError
+        raw = expiry.read(path/"manifest.json")
+        doc = json.loads(raw)
+        if doc["physical"] != "a5" or doc["sealed"] is not True:
+            raise ValueError
+        for name in ("host-files","docker-inventory"):
+            archive = path/(name+".age")
+            if (archive.is_symlink() or not archive.is_file() or
+                    not archive.stat().st_size == doc["archives"][name]["cipherBytes"] > 0):
+                raise ValueError
+        return dict(folder=run, pin=hashlib.sha256(raw).hexdigest())
+
+    latest = max((p.name for p in folder.iterdir() if re.fullmatch("[0-9]{20}", p.name)), default=None)
+    if not latest:
+        return Result(1, "nessuna copia completa prodotta", human="verificare il timer notturno")
+    ack = folder/"prelevata.json"
+    record = load(ack) if ack.exists() else None
+    produced = receipt(latest)
+    if record and record["folder"] != latest and receipt(record["folder"])["pin"] != record["pin"]:
+        return Result(1, "impronta della copia prelevata incoerente")
+    return checks.copies(produced, record, now)
+
+
 def maintenance():
     def props(unit, fields):
         out = subprocess.run(["/usr/bin/systemctl", "show", "ouf-mcp-maintenance."+unit,
@@ -137,10 +169,22 @@ def internal(folder, files, now):
     return at, data["items"]
 
 
+def database_address(cfg, batch, state):
+    peer = batch["instanceReceipt"]
+    name = peer["container"]
+    (network, ident, addr), = state[name]["databaseEndpoints"]
+    if (cfg["generation"]["active"][name] != peer["postgresCid"]
+            or (network, ident) != (peer["network"], peer["networkId"])
+            or ipaddress.IPv4Address(addr) not in ipaddress.IPv4Network(peer["subnet"])):
+        raise ValueError
+    return addr
+
+
 class Site:
     def __init__(self, config, samples, now):
         self.config, self.samples, self.now = config, samples, now
         self.rows = {}
+        self.hostaddr = None
 
     def check(self, key, fn, *args):
         try:
@@ -170,8 +214,24 @@ class Site:
         state = self.check("Guardiano", guardian, cfg, cfg_pin, self.now)
         if state is not None:
             self.rows["Guardiano"] = Result(0, "attivo e aggiornato")
+            if "postgres" in services:
+                self.check("Rete PostgreSQL", self.database_network, batch, cfg, state)
             for role, binding in services.items():
                 self.check("Servizio "+role, checks.service, state[binding["name"]], self.now)
+        self.availability(batch)
+        return Result(0, "inventario dei servizi verificato")
+
+    def database_network(self, batch, cfg=None, state=None):
+        if cfg is None:
+            pin = load(PLATFORM/"installation.json")["profileSha256"]
+            cfg = pinned(PLATFORM/"profile.json", pin)
+            state = guardian(cfg, pin, self.now)
+            if isinstance(state, Result):
+                return state
+        self.hostaddr = database_address(cfg, batch, state)
+        return Result(0, "istanza e rete verificate dal guardiano")
+
+    def availability(self, batch):
         for name in owners.MODULES:
             module = batch["modules"][name]
             key = "Disponibilità "+name
@@ -180,14 +240,28 @@ class Site:
                 self.rows[key], elapsed = result
                 self.check("Latenza "+name, latency, self.samples.setdefault(name, []),
                            self.now, elapsed, self.config.get("latencyMs", 1000))
-        return Result(0, "inventario dei servizi verificato")
 
-    def generation(self):
+    def batch(self):
         folder = Path(self.config["root"])/"servizi/live"
         batch = pinned(folder/"d213.json", self.config["batchSha256"])
         root = folder.parent.parent
         if batch["status"] != "CREATED" or Path(batch["transport"]["inbox"]).parent != root:
             raise ValueError
+        return batch
+
+    def modules(self):
+        """Stesse fonti del riepilogo, utilizzabili anche prima del boot systemd."""
+        batch = self.batch()
+        self.receipts = batch["receipts"]
+        if (PLATFORM/"installation.json").exists():
+            self.check("Rete PostgreSQL", self.database_network, batch)
+        self.availability(batch)
+        return self.incidents()
+
+    def generation(self):
+        batch = self.batch()
+        root = Path(self.config["root"])
+        folder = root/"servizi/live"
         cfg_pin = load(PLATFORM/"installation.json")["profileSha256"]
         cfg = pinned(PLATFORM/"profile.json", cfg_pin)
         binding = cfg["recovery"].get("ontopia")
@@ -232,10 +306,16 @@ class Site:
         self.check("Generazione", self.generation)
         self.check("Manutenzione MCP", maintenance)
         self.check("Rilasci", releases)
-        if "backup" in cfg:
+        if "backup" in cfg and "path" not in cfg["backup"]:
+            self.check("Salvataggi", copies, cfg["backup"], self.now)
+        elif "backup" in cfg:
             self.check("Salvataggi", lambda: checks.backup(Path(cfg["backup"]["path"]), cfg["backup"], self.now))
         else:
-            self.rows["Salvataggi"] = Result(1, "ricevuta non configurata", human="collegare la ricevuta 1080")
+            self.rows["Salvataggi"] = Result(1, "copie spente · chiave pubblica assente")
+        return self.incidents()
+
+    def incidents(self):
+        cfg = self.config
         for module in owners.MODULES:
             specs = cfg.get("modules", {}).get(module, {})
             for field, kind in (("incidents", "incidenti"), ("queue", "lavori fermi")):
@@ -243,7 +323,8 @@ class Site:
                     continue
                 key = kind.capitalize()+" "+module
                 if field in specs:
-                    self.check(key, owners.observe, module, self.receipts.get(module), specs[field], kind, self.now)
+                    self.check(key, owners.observe, module, self.receipts.get(module), specs[field], kind,
+                               self.now, self.hostaddr)
                 else:
                     self.rows[key] = Result(1, "lettura non configurata",
                                             human="associare la proiezione autorizzata del modulo")

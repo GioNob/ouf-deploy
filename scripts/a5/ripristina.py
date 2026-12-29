@@ -29,6 +29,14 @@ NAME = host.BACKUP
 RUN = r"[0-9]{20}"
 SCRIPT = Path(__file__).resolve()
 ALARM = "OUF A5, salvataggio fallito o nessuna copia recente verificata fuori macchina"
+RECIPIENT = r"age1[a-z0-9]{58}|ssh-(rsa|ed25519) [A-Za-z0-9+/=]+(?: [^\r\n]+)?"
+
+
+def automatic(generation, recipient):
+    if not recipient:
+        return None
+    require(re.fullmatch(RECIPIENT, recipient), "PUBLIC_RECIPIENT")
+    return dict(generation=generation, recipients=[recipient], keep=3, minFreeMiB=2048, sample=None)
 
 
 def late(timestamp, now):
@@ -51,13 +59,13 @@ def config(path):
     cfg = read_json(path)
     require(set(cfg) == {"generation","recipients","keep","minFreeMiB","sample"}
             and isinstance(cfg["recipients"],list) and len(cfg["recipients"]) == 1
-            and re.fullmatch(r"age1[a-z0-9]{58}|ssh-(rsa|ed25519) [A-Za-z0-9+/=]+(?: [^\r\n]+)?",
-                             cfg["recipients"][0])
-            and type(cfg["minFreeMiB"]) is int and cfg["minFreeMiB"] >= 1024
-            and set(cfg["sample"]) == {"practice","object","asset","slug"}
-            and re.fullmatch("[a-zA-Z0-9_-]+", cfg["sample"]["slug"]), "A5_PROFILE")
-    for key in ("practice","object","asset"):
-        UUID(cfg["sample"][key])
+            and re.fullmatch(RECIPIENT, cfg["recipients"][0])
+            and type(cfg["minFreeMiB"]) is int and cfg["minFreeMiB"] >= 1024, "A5_PROFILE")
+    if cfg["sample"] is not None:
+        require(set(cfg["sample"]) == {"practice","object","asset","slug"}
+                and re.fullmatch("[a-zA-Z0-9_-]+", cfg["sample"]["slug"]), "A5_PROFILE")
+        for key in ("practice","object","asset"):
+            UUID(cfg["sample"][key])
     host.generation(cfg["generation"])
     retire([],cfg["keep"],None)
     return cfg
@@ -77,8 +85,15 @@ def units(script=None):
             f"OnFailure={NAME}-avviso.service\nStartLimitIntervalSec=1h\nStartLimitBurst=4\n"
             f"[Service]\nType=oneshot\nUMask=0077\n{retry}"
             f"TimeoutStartSec=6h\nTimeoutStopSec=75min\nExecStart={command} {action}\n"+post)
+        persistent = "yes" if suffix else "no"
         files[label+".timer"] = (
-            f"[Timer]\nOnCalendar={calendar}\nPersistent=yes\n[Install]\nWantedBy=timers.target\n")
+            f"[Timer]\nOnCalendar={calendar}\nPersistent={persistent}\n[Install]\nWantedBy=timers.target\n")
+    # A missed night must never trigger another outage during boot.
+    files[NAME+"-ripresa.service"] = (
+        f"[Unit]\nAfter={host.BOOT}\nBefore={NAME}.service {NAME}-controllo.service\n"
+        f"[Service]\nType=oneshot\nExecStart={command} scarta\n"
+        "Restart=on-failure\nRestartSec=60s\nRestartPreventExitStatus=2\n"
+        "[Install]\nWantedBy=multi-user.target\n")
     files[NAME+"-avviso.service"] = (
         "[Service]\nType=oneshot\nExecStart=/usr/bin/logger -p daemon.alert -- "+ALARM+"\n"
         "ExecStart=/usr/bin/wall -n "+ALARM+"\n")
@@ -98,6 +113,8 @@ def schedule(cfg):
         save(CONFIG, cfg)
     require(config(CONFIG) == cfg, "PROFILE_CHANGED")
     services.install_units(units(script))
+    services.run("systemctl", "enable", NAME+"-ripresa.service")
+    require(services.run("systemctl", "is-enabled", NAME+"-ripresa.service") == "enabled", "BOOT_CLEANUP")
     for name in (NAME, NAME+"-controllo"):
         services.enabled(name+".timer")
 
@@ -138,16 +155,23 @@ def monitor():
             "OFFHOST_OVERDUE")
 
 
-def save_site():
-    cfg = cipher(config(CONFIG))
+def discard_partial():
     partial = ROOT/".in-corso"
     # Never retire an older valid copy to make room for an unverified one.
-    if partial.exists():
+    if os.path.lexists(partial):
         private_dir(partial)
         # A seal alone does not attest that wake and the second read succeeded.
-        require({p.name for p in partial.iterdir()} <= {
-            "host-files.age","docker-inventory.age","manifest.new","manifest.json"}, "UNKNOWN_PARTIAL")
+        require(all(p.is_file() and not p.is_symlink() and p.name in {
+            "host-files.age","docker-inventory.age","manifest.new","manifest.json"}
+                    for p in partial.iterdir()), "UNKNOWN_PARTIAL")
         shutil.rmtree(partial)
+        sync_dir(ROOT)
+    return partial
+
+
+def save_site():
+    cfg = cipher(config(CONFIG))
+    partial = discard_partial()
     previous = list_runs()
     size = sum(p.stat().st_size for p in (ROOT/previous[-1]).glob("*.age")) if previous else 0
     require(shutil.disk_usage(ROOT).free > cfg["minFreeMiB"]*MIB + size, "CAPTURE_FREE_SPACE")
@@ -208,6 +232,52 @@ def pc_archive(folder, dest, pin):
             for file in files:
                 (path/file).unlink()
             path.rmdir()
+
+
+def pc_task(arguments, sid):
+    """Attività interattiva del custode. Nessuna password nel pianificatore."""
+    from xml.etree import ElementTree as xml
+    task = xml.Element("Task", version="1.2", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task")
+    daily = xml.SubElement(xml.SubElement(task, "Triggers"), "CalendarTrigger")
+    xml.SubElement(daily, "StartBoundary").text = datetime.now().date().isoformat()+"T07:30:00"
+    xml.SubElement(xml.SubElement(daily, "ScheduleByDay"), "DaysInterval").text = "1"
+    user = xml.SubElement(xml.SubElement(task, "Principals"), "Principal", id="Custode")
+    xml.SubElement(user, "UserId").text = sid
+    xml.SubElement(user, "LogonType").text = "InteractiveToken"
+    settings = xml.SubElement(task, "Settings")
+    xml.SubElement(settings, "StartWhenAvailable").text = "true"
+    retry = xml.SubElement(settings, "RestartOnFailure")
+    xml.SubElement(retry, "Interval").text = "PT1H"
+    xml.SubElement(retry, "Count").text = "3"
+    action = xml.SubElement(xml.SubElement(task, "Actions", Context="Custode"), "Exec")
+    xml.SubElement(action, "Command").text = sys.executable
+    xml.SubElement(action, "Arguments").text = subprocess.list2cmdline(arguments)
+    return xml.tostring(task, encoding="utf-16", xml_declaration=True)
+
+
+def schedule_pc(peer, generation, folder, identity, age):
+    import csv
+    import tempfile
+    require(sys.platform == "win32", "WINDOWS_SCHEDULER")
+    host.generation(generation)
+    transfer.peer(dict(host=peer))
+    binary = shutil.which(age)
+    require(binary and shutil.which("ssh") and shutil.which("scp") and identity.is_file(), "PC_TOOLS")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = folder.resolve(strict=True)
+    require(destination.parent != destination and not identity.resolve().is_relative_to(destination),
+            "DEDICATED_DESTINATION")
+    args = ["-I", "-B", str(SCRIPT), "preleva", peer, f"/opt/{generation}-deploy/scripts/a5/ripristina.py",
+            str(destination), str(identity.resolve()), "--age", str(Path(binary).resolve())]
+    account = subprocess.check_output(["whoami.exe","/user","/fo","csv","/nh"], timeout=10)
+    _, sid = next(csv.reader([account.decode("ascii", errors="replace").strip()]))
+    require(re.fullmatch("S-1-[0-9-]+", sid), "PC_USER")
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work)/"prelievo.xml"
+        path.write_bytes(pc_task(args, sid))
+        subprocess.run(["schtasks.exe", "/Create", "/TN", "OUF-prelievo-"+generation, "/XML", str(path)],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+    return "Prelievo programmato alle 07:30"
 
 
 def fetch(peer, script, folder, identity, age):
@@ -280,23 +350,25 @@ def plaintext(pin):
 def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action",required=True)
-    for name in ("salva","ultima","controlla","riaccendi"):
+    for name in ("salva","ultima","controlla","riaccendi","scarta"):
         subs.add_parser(name)
     subs.add_parser("programma").add_argument("profilo", type=Path)
     ack = subs.add_parser("conferma")
     ack.add_argument("folder")
     ack.add_argument("pin")
-    for name in ("ripristina","verifica","preleva"):
+    for name in ("ripristina","verifica","preleva","programma-prelievo"):
         sub = subs.add_parser(name)
-        if name == "preleva":
+        if name in ("preleva", "programma-prelievo"):
             sub.add_argument("peer")
-            sub.add_argument("script")
+            sub.add_argument("script" if name == "preleva" else "generation")
         sub.add_argument("folder", type=Path)
         sub.add_argument("identity", type=Path)
-        if name != "preleva":
+        if name not in ("preleva", "programma-prelievo"):
             sub.add_argument("pin")
         sub.add_argument("--age", default="age")
     a = parser.parse_args(argv)
+    if a.action == "programma-prelievo":
+        return schedule_pc(a.peer,a.generation,a.folder,a.identity,a.age)
     if a.action == "preleva":
         return fetch(a.peer,a.script,a.folder,a.identity,a.age)
     if a.action == "verifica":
@@ -318,6 +390,9 @@ def run(argv):
         if a.action == "programma":
             return schedule(config(a.profilo))
         private_dir(ROOT)
+        if a.action == "scarta":
+            discard_partial()
+            return
         if a.action == "salva":
             host.resume()
             return save_site()
