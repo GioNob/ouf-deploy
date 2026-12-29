@@ -575,7 +575,7 @@ class ModuleRelease:
                 response["returnReceipt"] = {key: result[key] for key in
                     ("restoredCid", "predecessorImageId", "predecessorReadyHttp", "targetSchemaSha256",
                      "batchAdmissionsClosed", "batchQueueDrained", "batchWriterFenced")}
-                response["returnReceipt"]["receiptSha256"] = digest(result)
+                response["returnReceipt"]["receiptSha256"] = digest(operation.receipt_identity(result))
             return response
         if phase == "plan":
             save(path / "plan.review", {"request": req, "review": review})

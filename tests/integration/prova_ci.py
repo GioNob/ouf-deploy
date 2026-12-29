@@ -192,10 +192,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         {"collect": collect, "logs": diagnostics}[sys.argv[1]]()
-    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError):
+    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError) as exc:
+        lab.position(exc)
         sys.exit(75)
     except Exception as exc:
-        import traceback
-        for frame in traceback.extract_tb(exc.__traceback__)[-4:]:
-            print(Path(frame.filename).name, frame.lineno, type(exc).__name__)
+        lab.position(exc)
         sys.exit(2)

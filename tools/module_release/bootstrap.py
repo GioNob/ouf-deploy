@@ -130,7 +130,8 @@ def validate_profile(p, path=Path):
 def validate(p):
     validate_profile(p)
     peer = instance.approved(p)
-    require(peer.get("databaseRoles", {}).get(p["module"]) == [p["database"], p["role"]],
+    require(peer.get("databaseRoles", {}).get(p["module"]) == [p["database"], p["role"]]
+            and ("databaseClients" not in peer or peer["databaseClients"].get(p["module"]) == p["ip"]),
             "DATABASE_ROLE_NOT_ADMITTED")
     check_source(peer)
     return peer
@@ -147,6 +148,7 @@ def admin_sql(p):
 MCP_INVENTORIES = {
     38: "80a17c8f1feb0f09f74d27ae8251b1ee0f6a32c4815e2d37e0444d9eabda1dcf",
     39: "28667bb3a1ae3b743dd32d99fc6f91b2ca6a6f4dff38f124a59bc5c95a6f6e6f",
+    40: "858c81898423f635f23c4039fa492628296c82b98736ec546e4b5dec2022bbbc",
 }
 
 

@@ -290,12 +290,21 @@ class Lab(unittest.TestCase):
         self.assertNotIn(marker,json.dumps(failed))
         where = ["Posizione services.py 565 KeyError", "Posizione /etc/"+marker+" 1 KeyError", "Posizione a.py 1 "+marker+"=x"]
         self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(where)))["giornale"], where[:1])
+        rejected = guest.diagnostics([*where, "Motivo POSTGRES_MEMORY_BUDGET", "Motivo "+marker+"=x"])
+        self.assertEqual(bench.diagnosis(json.dumps(rejected))["motivo"], "POSTGRES_MEMORY_BUDGET")
+        self.assertNotIn(marker, json.dumps(rejected))
+        self.assertNotIn(marker, json.dumps(bench.diagnosis(json.dumps(dict(rejected, code=marker)))))
         held = ["Fermo. A2 locale — controllare il giornale /a/state ("+x+")" for x in
-                ("GATEWAY_ROUTE_MISSING", "HELD/KeyError@store.py:41", marker+"=x", "/etc/"+marker)]
+                ("GATEWAY_ROUTE_MISSING", "HELD/KeyError@store.py:41", marker, marker+"=x", "/etc/"+marker)]
         held.append("Fermo. A2 locale — controllare il giornale /a/state (GATEWAY_DRIFT). Contesto: owner=gateway routes/a "+"f"*64)
         self.assertEqual([x for x in bench.diagnosis(json.dumps(guest.diagnostics(held)))["giornale"] if x.startswith("Codice")],
                          ["Codice GATEWAY_ROUTE_MISSING", "Codice HELD/KeyError@store.py:41",
-                          "Codice GATEWAY_DRIFT owner=gateway routes/a ..."])
+                          "Codice GATEWAY_DRIFT"])
+        with patch.object(guest.sp, "run", return_value=SimpleNamespace(stdout=b"ERROR PRIVATE\nPSQLException: PRIVATE")):
+            causes = guest.stopped("fixture")
+        self.assertEqual(causes, ["PSQLException", "ERROR"])
+        obj["stopped"] = {"iam": [*causes, marker]}
+        self.assertEqual(bench.diagnosis(json.dumps(obj))["spenti"]["iam"], causes)
         path = self.work/"public.zip"
         with zipfile.ZipFile(path,"w") as archive:
             archive.writestr("nested/.env",b"synthetic")

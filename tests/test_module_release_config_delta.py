@@ -1153,9 +1153,16 @@ class FingerprintPerimeter(unittest.TestCase):
         policy = json.loads(case.path.read_bytes())
         # A managed name that looks like code is also declared as a key source.
         path = case.inst.ROOT / "lib" / "archiveSha256.py"
-        policy["gateway"]["keyFile"] = str(path)
+        policy["gateway"]["keyFile"] = "/fixture/lib/"+path.name if os.name == "nt" else str(path)
         case.path.write_text(json.dumps(policy))
         files = case.inst.inspect(case.path)
+        if os.name == "nt":
+            # Translate the validated POSIX target to the same managed file in the local fixture.
+            profile = case.inst.ROOT / "profile.json"
+            raw, mode = files[profile]
+            local = json.loads(raw)
+            local["gateway"]["keyFile"] = str(path)
+            files[profile] = json.dumps(local).encode(), mode
         data = secrets.token_bytes(32)
         files[path] = data, 0o600
         spec = case.inst.manifest(files)

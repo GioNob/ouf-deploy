@@ -34,7 +34,7 @@ import seaweed_generation as sea
 import site_access
 import prova_postgres
 from tools.site_profile import first_site
-from scripts.a5 import artifacts
+from scripts.a5 import artifacts, diagnostics
 from tools.site_profile.first_site import gateway_defaults
 from scripts.a5.artifacts import run, docker, weed_image, copy_pin, schema_proof, WEED
 
@@ -213,7 +213,9 @@ def generate(root, cfg, phase, **extra):
     with contextlib.redirect_stderr(said):
         result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
     for line in said.getvalue().splitlines()[-3:]:
-        reason(line)
+        code = diagnostics.code(line.rsplit("(", 1)[-1].removesuffix(")"))
+        if code:
+            reason(code)
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
@@ -1006,9 +1008,7 @@ def check(root, site, label, ca):
             probe()
             print("OK",name)
         except Exception as exc:
-            # Our own messages are fixed texts. Any other exception shows only its type.
-            reason("manca "+name+" "+type(exc).__name__+" "+(str(exc) if type(exc) is ValueError
-                   or type(exc) is TimeoutError and re.fullmatch("HTTP_[A-Z0-9_]{1,60}", str(exc)) else ""))
+            reason("manca "+name+" "+prova_postgres.reason(exc))
             missing.append(exc)
     print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
     if any(isinstance(exc,ValueError) for exc in missing):
@@ -1194,18 +1194,17 @@ def position(exc):
             if path.name == "prova_percorso.py" and frame.name.isidentifier():
                 stage = frame.name
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    message = prova_postgres.reason(exc)
+    if prova_postgres.valid(message) or diagnostics.code(message) or message in diagnostics.MESSAGES:
+        print("Motivo", message, flush=True)
+        return
     if sys.argv[1:2] == ["sentinelle"]:
         reason("Verifica sentinelle non superata")
         return
     if sys.argv[1:2] == ["percorso"]:
         reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
         return
-    if isinstance(exc, TimeoutError) and prova_postgres.RECORD.fullmatch(str(exc)):
-        reason(str(exc))
-        return
-    # Our own TimeoutError carries a code. Every other OSError may quote a path.
-    code = str(exc) if isinstance(exc, TimeoutError) and re.fullmatch("[A-Z_]{1,60}", str(exc)) else ""
-    reason(code if isinstance(exc,(OSError,subprocess.SubprocessError)) else str(exc))
+    reason(message)
 
 
 if __name__ == "__main__":
@@ -1216,7 +1215,7 @@ if __name__ == "__main__":
         position(exc)
         if isinstance(exc,contract.Held) and not generation.transient(exc):
             sys.exit(2)
-        print("Attesa, ripetere lo stesso passo",type(exc).__name__,getattr(exc,"filename",None))
+        print("Attesa, ripetere lo stesso passo",type(exc).__name__)
         sys.exit(75)
     except Exception as exc:
         position(exc)

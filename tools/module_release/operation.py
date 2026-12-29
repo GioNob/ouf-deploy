@@ -151,8 +151,17 @@ def event_fields(result):
 
 
 def stamp_event(result):
-    if result["status"] in ("READY", "ROLLED_BACK"):
-        result.setdefault("eventAt", datetime.now(timezone.utc).isoformat())
+    if result["status"] in ("READY", "ROLLED_BACK") and "eventAt" not in result:
+        result["eventAt"] = datetime.now(timezone.utc).isoformat()
+
+
+def receipt_identity(result):
+    """Keep the original signed bytes. Only the logical binding omits the UTC audit time."""
+    if not isinstance(result, dict) or "eventAt" not in result:
+        return result
+    require(result.get("status") in ("READY", "ROLLED_BACK"), "MODULE_RECEIPT_DRIFT")
+    event_fields(result)
+    return {key: value for key, value in result.items() if key != "eventAt"}
 
 
 def record(root, name, data):

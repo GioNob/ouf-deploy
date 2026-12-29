@@ -218,11 +218,10 @@ def collect(commit, use_runner, pin="-"):
 
 
 def report(exc):
-    """The PostgreSQL proof already closes its own vocabulary. Print only its exact record."""
+    """Same public vocabulary as the general rehearsal, including STOP and RETRY."""
     sys.path.insert(0, str(kit.REPO/"tests/integration"))
-    from prova_postgres import RECORD
-    if RECORD.fullmatch(str(exc)):
-        print(exc, flush=True)
+    from prova_postgres import reason
+    print("Motivo", reason(exc), flush=True)
 
 
 if __name__ == "__main__":
@@ -234,6 +233,7 @@ if __name__ == "__main__":
     except Exception as exc:
         import traceback
         for frame in traceback.extract_tb(exc.__traceback__)[-3:]:
-            print(Path(frame.filename).name, frame.lineno, type(exc).__name__)
+            if Path(frame.filename).is_relative_to(kit.REPO):
+                print("Posizione", Path(frame.filename).name, frame.lineno, type(exc).__name__)
         report(exc)
         sys.exit(2)

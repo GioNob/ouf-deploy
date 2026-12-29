@@ -15,7 +15,7 @@ REPO = HERE.parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO))
 
-from scripts.a5 import machine as m
+from scripts.a5 import diagnostics, machine as m
 from scripts.a5.machine import Stop, require, seed
 from tools.module_release import contract
 from tools.platform_restart import profile
@@ -1015,16 +1015,21 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         else:
             print("Avvio e guardiano abilitati")
         return 0
-    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError):
+    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError) as exc:
+        print("Motivo", diagnostics.reason(exc), file=sys.stderr)
         print("In attesa del servizio o della ricevuta. Ripetere lo stesso comando", file=sys.stderr)
         return 75
     except Stop as exc:
+        if exc.args and diagnostics.code(exc.args[0]):
+            print("Motivo", diagnostics.code(exc.args[0]), file=sys.stderr)
+            return 2
         print("Fermo.",exc,file=sys.stderr)
     except Exception as exc:
         # The message may quote a value. Our own file, line and error type never do.
         for frame in traceback.extract_tb(exc.__traceback__):
             if Path(frame.filename).is_relative_to(Path(__file__).resolve().parents[2]):
                 print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__,file=sys.stderr)
+        print("Motivo", diagnostics.reason(exc), file=sys.stderr)
         print("Controllare input e permessi della fase corrente.",type(exc).__name__,file=sys.stderr)
     return 2
 

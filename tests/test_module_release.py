@@ -532,6 +532,9 @@ class ReleaseTest(unittest.TestCase):
         req.update(run="4")
         self.assertEqual(call(1), {"status": "ROLLED_BACK", "digest": stamp})
         receipt = json.loads((journal / "return-receipt.json").read_bytes())
+        from module_release.operation import event_fields
+        self.assertIn("eventAt", event_fields(receipt))
+        receipt.pop("eventAt")
         self.assertEqual(receipt, dict(status="ROLLED_BACK", planSha256=stamp, restoredCid=OLD,
                                        predecessorReadiness="UP", predecessorReadyHttp=200))
         restored = rt.inspect(self.p["container"])

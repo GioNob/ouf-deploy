@@ -40,13 +40,14 @@ class History:
 
     def close(self, save):
         """Under the exclusive A2 lock, publish only independently proved links."""
+        from .operation import receipt_identity
         if self.problems:
             return
         for source, winner in self.closed_by.items():
             path = self.journal / source / "superseded.json"
             body = dict(status="SUPERSEDED", planSha256=source, supersededBy=winner,
-                        receiptSha256=digest(self.results[source]),
-                        readySha256=digest(self.results[winner]))
+                        receiptSha256=digest(receipt_identity(self.results[source])),
+                        readySha256=digest(receipt_identity(self.results[winner])))
             if exists(path):
                 require(self.read(path) == body, "JOURNAL_BINDING_CHANGED")
             else:

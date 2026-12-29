@@ -14,12 +14,12 @@ import unittest
 import uuid
 import zipfile
 from unittest.mock import patch
-import prova_postgres
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import prova_postgres
 from test_module_release import Engine, OLD, NEW, PROFILE, artifact
-from tools.module_release import bootstrap, flyway, generation, instance, operation, postgres, recovery, return_operation
+from tools.module_release import bootstrap, flyway, generation, instance, operation, pg_capacity, postgres, recovery, return_operation
 from tools.module_release.contract import Held, digest, validate_generation
 from tools.module_release.docker import Docker
 
@@ -32,10 +32,44 @@ INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',1
 """
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 123, "126"),
-        "udp": ("UDP", "ouf_udp", 87, "87"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 128, "131"),
+        "udp": ("UDP", "ouf_udp", 92, "92"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
-        "semantic": ("SEM", "ouf_sem", 55, "55")}
+        "semantic": ("SEM", "ouf_sem", 58, "58")}
+
+
+def mcp_checksums():
+    # Independent wantChecksums in MCP internal/adapter/postgres/migrate_test.go.
+    pins = Path(__file__).resolve().parents[1] / "fixtures/mcp-migrations-001-038.json"
+    return json.loads(pins.read_bytes()) + [
+        "05580d81f8d2da55ced7499c2dcda1eadc973488ad93d6fd693fe898cb92b695",
+        "9fe8556bdc313fa29b5f32e5b78af959e01e18e9d0cf9da559a5dac698e54407",
+    ]
+
+
+def mcp_rows(directory):
+    count = len(list(Path(directory).glob("*.sql")))
+    rows = [dict(version=i, checksum=pin) for i, pin in enumerate(mcp_checksums()[:count], 1)]
+    bootstrap.mcp_scripts(dict(sqlDirectory=directory, migrations=rows))
+    return rows
+
+
+def expect_status(result, expected):
+    if result.get("status") != expected:
+        raise prova_postgres.Unexpected(result)
+    return result
+
+
+def instance_resources(*, executor, real_sql):
+    if executor or real_sql:
+        roles = {m: ["fresh_"+m, m+"_writer"] for m in (*JAVA, "mcp")}
+    else:
+        roles = {"udp": ["fresh", "writer"]}
+        if os.getenv("SEMANTIC_JAR"):
+            roles["semantic"] = ["fresh_sem", "sem_writer"]
+    if not executor and (real_sql or os.getenv("MCP_SQL_DIRECTORY")):
+        roles["mcp"] = ["chat", "chat_writer"]
+    return dict(databaseRoles=roles, **pg_capacity.preview({}))
 
 
 def java_sql(module, directories, packaged=None):
@@ -56,7 +90,7 @@ def java_sql(module, directories, packaged=None):
     else:
         matches = rows and rows == packaged
     if not matches:
-        error = ValueError(f"Incomplete {module} SQL inventory")
+        error = ValueError("JAVA_INVENTORY_CHANGED")
         if packaged is not None and rows != packaged:
             actual, expected = next((a, b) for a, b in zip_longest(rows, packaged) if a != b)
             error.migration_version = (expected or actual)["version"]
@@ -212,11 +246,9 @@ class SeparatePostgres(unittest.TestCase):
         prefix, schema, _, _ = JAVA[module]
         locations, rows, scripts = inventory
         db = dict(db, module=module, database="fresh_" + module, role=module + "_writer", source=None)
-        proposal = bootstrap.plan(db)
-        self.assertEqual(proposal["status"], "PLANNED", proposal)
+        proposal = expect_status(bootstrap.plan(db), "PLANNED")
         stamp = proposal["planSha256"]
-        target = bootstrap.apply(db, stamp)
-        self.assertEqual(target["status"], "CREATED", target)
+        target = expect_status(bootstrap.apply(db, stamp), "CREATED")
         key = "OUF_" + prefix + "_DB_"
         binding = dict(schema=schema, urlEnv=key+"URL", userEnv=key+"USER", passwordEnv=key+"PASSWORD",
                        locations=locations, effectiveDatasource="profile-env")
@@ -263,15 +295,10 @@ class SeparatePostgres(unittest.TestCase):
 
     def mcp_round_trip(self, db, cid, directory, client, host):
         db = dict(db, module="mcp", database="chat", role="chat_writer", source=None)
-        proposal = bootstrap.plan(db)
-        self.assertEqual(proposal["status"], "PLANNED", proposal)
+        rows = mcp_rows(directory)
+        proposal = expect_status(bootstrap.plan(db), "PLANNED")
         stamp = proposal["planSha256"]
-        target = bootstrap.apply(db, stamp)
-        self.assertEqual(target["status"], "CREATED", target)
-        # MCP 1387737 internal/adapter/postgres/migrate_test.go, wantChecksums
-        # through 038, the inventory admitted by D-129.
-        pins = Path(__file__).resolve().parents[1] / "fixtures/mcp-migrations-001-038.json"
-        rows = [dict(version=i, checksum=pin) for i, pin in enumerate(json.loads(pins.read_bytes()), 1)]
+        target = expect_status(bootstrap.apply(db, stamp), "CREATED")
         migration = dict(mode="dedicated", database=dict(urlEnv="MCP_DATABASE_URL"),
                          sqlDirectory=directory, migrations=rows)
         p = dict(dockerSocket=SOCKET, generation=dict(bootstrapSha256=stamp), migration=migration)
@@ -294,7 +321,7 @@ class SeparatePostgres(unittest.TestCase):
                 exc.migration_version = prova_postgres.mcp_version(exc.stderr, input, bootstrap.mcp_scripts(migration))
                 raise
 
-        for version in (4, 6, 12, 13, 32, 38):
+        for version in (4, 6, 12, 13, 32, *range(38, len(rows) + 1)):
             # Lose the client before the ledger insert. EOF rolls the transaction back.
             def cut(args, *, input, **options):
                 prefix, marker, _ = input.partition(
@@ -309,7 +336,7 @@ class SeparatePostgres(unittest.TestCase):
                                    "AND to_regrole('ouf_mcp_retention_owner') IS NULL"), "t")
             self.assertEqual(query(privileges), "t")
         # Independently pin the expected shape in a rolled-back rehearsal of
-        # the qualified 38 scripts, before committing on the empty database.
+        # the qualified scripts, before committing on the empty database.
         def rehearse(args, *, input, **options):
             self.assertTrue(input.endswith(b"COMMIT;"))
             sql = input[:-7] + ("RESET ROLE;\n" + postgres.SQL + ");\nROLLBACK;").encode()
@@ -337,7 +364,7 @@ class SeparatePostgres(unittest.TestCase):
         query("CREATE TABLE public.saved AS SELECT 712 AS marker")
         self.assertFalse(bootstrap.migrate_empty(p, target))
         self.assertEqual(query("SELECT marker FROM public.saved"), "712")
-        self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), "38")
+        self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), str(len(rows)))
         return rows, migration["targetSchemaSha256"]
 
     def semantic_round_trip(self, db, old, target, client, cert, jar):
@@ -547,16 +574,8 @@ public class Start {
         key.chmod(0o600)
         os.chown(key, int(uid), -1)
         profile = dict(journal=str(root), dockerSocket=SOCKET, sourceCid=old, container=target,
-                       network=name, subnet=subnet, volume=name + "-data", memoryMiB=512,
-                       sharedBuffersMiB=96, maxConnections=30, certFile=str(cert), keyFile=str(key))
-        if executor or inventories is not None:
-            profile["databaseRoles"] = {m: ["fresh_"+m, m+"_writer"] for m in (*JAVA, "mcp")}
-        else:
-            profile["databaseRoles"] = {"udp": ["fresh", "writer"]}
-            if os.getenv("SEMANTIC_JAR"):
-                profile["databaseRoles"]["semantic"] = ["fresh_sem", "sem_writer"]
-        if not executor and (inventories is not None or os.getenv("MCP_SQL_DIRECTORY")):
-            profile["databaseRoles"]["mcp"] = ["chat", "chat_writer"]
+                       network=name, subnet=subnet, volume=name + "-data", certFile=str(cert), keyFile=str(key),
+                       **instance_resources(executor=executor, real_sql=inventories is not None))
         if fresh:
             profile["initialImage"] = image
         if rotate:
@@ -579,6 +598,19 @@ public class Start {
             root = root/"journal"
             root.mkdir(mode=0o700)
             profile.update(journal=str(root), certFile=str(tls/"server.crt"), keyFile=str(tls/"server.key"))
+        # Let the isolated bridge allocate a distinct client for each admitted role.
+        # Pin its actual address before planning the server and keep the client alive.
+        rt = Docker(dict(dockerSocket=SOCKET))
+        clients = {}
+        if not executor:
+            profile["databaseClients"] = {}
+            for module in profile["databaseRoles"]:
+                client = docker("run", "-d", "--pull=never", "--network", name, "-v", str(cert) + ":/ca.crt:ro",
+                                "--entrypoint", "sleep", image, "1800")
+                self.addCleanup(docker, "rm", "-fv", client)
+                clients[module] = client
+                settings = rt.inspect(client)["NetworkSettings"]
+                profile["databaseClients"][module] = settings["Networks"][name]["IPAddress"]
         # Test-only entrypoint, itself bound into the approved plan. Exit PID 1
         # on either side of real initdb, leaving the staging directory intact.
         def crash_once(edge):
@@ -589,8 +621,7 @@ public class Start {
         init = init.replace("  printf", crash_once("after") + "  printf", 1)
         if not executor:
             self.enterContext(patch.object(instance, "INIT", init))
-        proposal = instance.plan(profile)
-        self.assertEqual(proposal["status"], "PLANNED", proposal)
+        proposal = expect_status(instance.plan(profile), "PLANNED")
         stamp = proposal["planSha256"]
 
         def cleanup_peer():
@@ -626,21 +657,19 @@ public class Start {
                 time.sleep(1)
         peer = instance.apply(profile, stamp)
         if peer.get("status") == "RETRY" and peer.get("reason") in ("POSTGRES_NOT_HEALTHY", "START_UNCONFIRMED"):
-            raise prova_postgres.NotReady()
+            raise prova_postgres.NotReady(peer.get("reason"))
+        expect_status(peer, "READY")
         self.assertEqual(peer.get("postgresCid"), cid, peer)
-        self.assertEqual(peer["status"], "READY", peer)
         self.assertNotEqual(peer["system"], peer["sourceSystem"])
         docker("stop", "-t", "10", cid)
-        self.assertEqual(peer, instance.apply(profile, stamp))
+        self.assertEqual(peer, expect_status(instance.apply(profile, stamp), "READY"))
         self.assertEqual(docker("exec", cid, "sh", "-ec",
                          'test -f "$PGDATA.before" && test -f "$PGDATA.after"; '
                          'ls -d "$PGDATA".init.* | wc -l'), "2")
-        client = docker("run", "-d", "--pull=never", "--network", name, "-v", str(cert) + ":/ca.crt:ro",
-                        "--entrypoint", "sleep", image, "600")
-        self.addCleanup(docker, "rm", "-fv", client)
-        rt = Docker(dict(dockerSocket=SOCKET))
+        client = clients["udp"]
         settings = rt.inspect(client)["NetworkSettings"]
-        ip = settings["Networks"][name]["IPAddress"]
+        addresses = profile["databaseClients"]
+        ip = addresses["udp"]
         db = dict(journal=str(root), instanceSha256=stamp, database="fresh", role="writer",
                   module="udp", source="postgres", ip=ip)
         # A module has a single bootstrap claim per instance. Keep the
@@ -648,9 +677,9 @@ public class Start {
         if inventories is not None:
             for module in JAVA:
                 self.module = module
-                self.java_round_trip(db, module, inventories[module], client, target)
+                self.java_round_trip(dict(db, ip=addresses[module]), module, inventories[module], clients[module], target)
             self.module = "mcp"
-            rows, schema = self.mcp_round_trip(db, cid, inventories["mcp"], client, target)
+            rows, schema = self.mcp_round_trip(dict(db, ip=addresses["mcp"]), cid, inventories["mcp"], clients["mcp"], target)
             self.module = "postgres"
             if fresh:
                 self.assertIsNone(peer["sourceCid"])
@@ -679,9 +708,9 @@ public class Start {
                 print("MCP schemaProofSha256", pin)
             return
         if jar := os.getenv("SEMANTIC_JAR"):
-            self.semantic_round_trip(db, old, target, client, cert, jar)
+            self.semantic_round_trip(dict(db, ip=addresses["semantic"]), old, target, clients["semantic"], cert, jar)
         if directory := os.getenv("MCP_SQL_DIRECTORY"):
-            self.mcp_round_trip(db, cid, directory, client, target)
+            self.mcp_round_trip(dict(db, ip=addresses["mcp"]), cid, directory, clients["mcp"], target)
         planned = bootstrap.plan(db)
         self.assertEqual(planned["status"], "PLANNED", planned)
         approved = planned["planSha256"]

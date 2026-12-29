@@ -74,6 +74,14 @@ class Bootstrap(unittest.TestCase):
         module = cfg["modules"]["onboarding"]
         cfg["gateway"].update(host="127.0.0.1", port=9180, adminPath="/apisix/admin", keyFile=str(tmp/"key"),
                               dockerSocket=cfg["socket"], container="fixture")
+        if os.name == "nt":
+            # The Gateway validates target paths as POSIX, the installer also checks
+            # the socket with the host's Path. Neither of these two files is opened.
+            cfg["socket"] = "/fixture/docker.sock"
+            cfg["gateway"].update(dockerSocket=cfg["socket"], keyFile="/fixture/key")
+            native_absolute = Path.is_absolute
+            stack.enter_context(patch.object(Path, "is_absolute",
+                lambda path: path.as_posix() == cfg["socket"] or native_absolute(path)))
         cfg["gateway"]["source"]["workflow"] = "ci.yml"
         module.update(inbox=str(tmp/"inbox"), journal=str(tmp/"journal"), dockerSocket=cfg["socket"],
                       nsenter=str(tmp/"nsenter"), oldImage="sha256:"+"a"*64)

@@ -404,7 +404,9 @@ def check(small, restart, root, nonce):
 
 POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
-CODE = "Codice [A-Za-z0-9_]{3,60}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?( [A-Za-z0-9 =,~._/@:-]{1,300})?"
+CODE = "Codice [A-Z][A-Z0-9_]{2,59}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
+STOP_CAUSES = ("OutOfMemoryError", "Permission denied", "Connection refused", "SSLHandshakeException",
+               "FlywayException", "PSQLException", "BeanCreationException", "FATAL", "ERROR", "corrupt")
 
 
 def diagnostics(lines):
@@ -427,16 +429,19 @@ def diagnostics(lines):
     result = dict(phase="", reason="fase", log=[], containers={}, stopped={})
     for line in lines:
         if re.fullmatch("Fase [a-z]+", line):
+            result.pop("code", None)
             result["phase"] = line.split()[1]
             result["reason"] = "fase"
             result["log"].append("fase:"+result["phase"])
         if re.fullmatch(POSITION, line):
             result["log"].append(line)
+        if re.fullmatch(r"Motivo [A-Z][A-Z0-9_]{1,59}", line):
+            result["code"] = line.split()[1]
         code = re.search(r"\(([^()]*)\)([.] Contesto: (.*))?$", line) if line.startswith("Fermo. A2") else None
         if code:
             found = "Codice "+code[1]
-            detail = found+" "+re.sub("[A-Za-z0-9+/=_-]{40,}", "...", code[3] or "")
-            result["log"].extend([x for x in (detail, found) if re.fullmatch(CODE, x)][:1])
+            if re.fullmatch(CODE, found):
+                result["log"].append(found)
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
                 result["reason"] = code
@@ -447,12 +452,10 @@ def diagnostics(lines):
 
 
 def stopped(name):
-    """Why a synthetic service left. Long tokens never leave the guest."""
+    """Only fixed categories may leave the guest, even for short error lines."""
     p = sp.run(["docker","logs","--tail","200",name], stdout=sp.PIPE, stderr=sp.STDOUT, timeout=20)
-    lines = [x for x in p.stdout.decode("ascii", "replace").splitlines()
-             if re.search(r"ERROR|FATAL|Exception|Caused by|Error:|denied|corrupt", x)]
-    return [run("docker","inspect","-f","{{.State.ExitCode}}",name).strip(),
-            *(re.sub(r"[^ -~]", "?", re.sub(r"[A-Za-z0-9+/=_-]{32,}", "***", x))[:240] for x in lines[:2]+lines[2:][-4:])]
+    causes = [code for code in STOP_CAUSES if code.encode() in p.stdout]
+    return causes or ["Servizio terminato"]
 
 
 def diagnose(root):
@@ -478,6 +481,7 @@ def diagnose(root):
         except (OSError, sp.SubprocessError):
             pass
     if (root/"journal/servizi.json").exists() and "avvio" in read(root/"journal/servizi.json")["done"]:
+        data.pop("code", None)
         data.update(phase="avvio", reason="installata")
     print(json.dumps(data))
 

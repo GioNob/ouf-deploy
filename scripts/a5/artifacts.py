@@ -36,32 +36,28 @@ def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
         result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as exc:
         if proof:
-            raise ValueError("Prova PostgreSQL " + type(exc).__name__) from None
+            raise ValueError("POSTGRES_PROOF_TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired)
+                             else "POSTGRES_PROOF_UNAVAILABLE") from None
         raise
     if result.returncode:
         if proof:
             sys.path.insert(0, str(HERE))
             import prova_postgres
             raise prova_postgres.failure(result.stderr)
-        if Path(args[0]).name == "java":
-            cause = re.search(rb"\b(?:[a-z]\w*\.)+[A-Z]\w*(?:Error|Exception)\b", result.stderr + result.stdout)
-            print("java", result.returncode, cause[0].decode() if cause else "causa non indicata", flush=True)
-        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
-            raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
         if Path(args[0]).name == "mvn":
             maven(result.stdout.decode(errors="replace"))
-        print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
-        raise TimeoutError
+        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
+            raise ValueError("LOCAL_TOOL_FAILED")
+        raise TimeoutError("LOCAL_TOOL_FAILED")
     return result.stdout.decode().strip()
 
 
 def maven(text):
     """Only an unreachable repository is a wait. A red build of public sources says why and stops here."""
     rows = [line.strip()[:300] for line in text.splitlines() if "ERROR" in line or "FAILURE" in line]
-    for line in rows[:15]:
-        print(line, flush=True)
     if not re.search(r"Could not (?:transfer|resolve|find)|Connection|timed out|Unknown host", "\n".join(rows)):
-        raise ValueError("mvn: "+(rows[0] if rows else "nessun motivo"))
+        raise ValueError("MAVEN_BUILD_FAILED")
+    raise TimeoutError("MAVEN_DEPENDENCY_UNAVAILABLE")
 
 
 def docker(*args, **kw):
@@ -194,7 +190,7 @@ def schema_proof(root, cfg):
         out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
                   "SeparatePostgres.test_real_migrations", env=env, timeout=1200)
         match = re.search(r"MCP schemaProofSha256 ([0-9a-f]{64})", out)
-        require(match, "Prova PostgreSQL assente o saltata")
+        require(match, "MCP_SCHEMA_PROOF_MISSING")
         save(path, match[1])
     return load(path)
 

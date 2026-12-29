@@ -147,7 +147,9 @@ class Release(unittest.TestCase):
         self.assertEqual((receipt["restoredCid"], receipt["predecessorImageId"], receipt["predecessorReadyHttp"]),
                          (OLD, return_operation.MCP_123_IMAGE, 204))
         self.assertEqual(receipt["targetSchemaSha256"], self.p["migration"]["targetSchemaSha256"])
-        self.assertEqual(response["returnReceipt"]["receiptSha256"], digest(receipt))
+        self.assertIn("eventAt", receipt)
+        self.assertEqual(response["returnReceipt"]["receiptSha256"],
+                         digest({k: v for k, v in receipt.items() if k != "eventAt"}))
         self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
         self.assertEqual(self.db, state)
         self.assertTrue(any("stop:2" in events and "gate:1" not in events for events in self.batch_reads))

@@ -173,6 +173,33 @@ D144_SOURCE_PATHS = frozenset({
 })
 
 
+def historical_result(value):
+    if value.get("status") in ("READY", "ROLLED_BACK"):
+        operation.event_fields(value)
+        return {k: v for k, v in value.items() if k != "eventAt"}
+    return value
+
+
+def historical_journal(root):
+    """Keep the original bytes, except the new top-level UTC field on terminal receipts."""
+    files = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if path.name in ("receipt.json", "return-receipt.json", "apply.result", "migrate.result", "rollback.result"):
+            if b'"eventAt":' in raw:
+                row = json.loads(raw)
+                expected = historical_result(row)
+                if "eventAt" in row and "eventAt" not in expected:
+                    field = b'"eventAt":' + json.dumps(row["eventAt"]).encode() + b','
+                    raw = raw.replace(field, b"", 1)
+                    if json.loads(raw) != expected:
+                        raise AssertionError("Unexpected eventAt location")
+        files[path.relative_to(root)] = raw
+    return files
+
+
 def parity(value):
     """Split at diagnostic line numbers without parsing or rewriting journal bytes."""
     if isinstance(value, (bytes, str)):
@@ -367,6 +394,32 @@ class ReleaseReferences(unittest.TestCase):
 
 
 class NoDeltaParity(ReleaseReferences):
+    def test_terminal_clock_is_not_part_of_recovery(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        stamp = operation.plan(p, rt)["planSha256"]
+        with patch.object(operation, "unlock_module"):
+            result = operation.apply(p, stamp, rt)
+        self.assertEqual(result["status"], "READY")
+        self.assertIn("eventAt", result)
+        path = Path(p["journal"]) / stamp / "receipt.json"
+        approved = recovery.proposal(p, rt)
+        for date in (None, "2026-01-01T00:00:00+00:00"):
+            row = historical_result(result)
+            if date:
+                row["eventAt"] = date
+            path.write_bytes(mandate.canonical(row))
+            self.assertEqual(recovery.proposal(p, rt), approved)
+        path.write_bytes(mandate.canonical(dict(result, readyHttp=503)))
+        self.assertNotEqual(recovery.proposal(p, rt), approved)
+        path.write_bytes(mandate.canonical(dict(result, eventAt="invalid")))
+        with self.assertRaisesRegex(operation.Held, "MODULE_RECEIPT_DRIFT"):
+            recovery.proposal(p, rt)
+        path.write_bytes(mandate.canonical(result))
+        self.assertEqual(recovery.resume(p, rt, approved), result)
+
     def complete_release(self, modules, case, rt, stamp, interrupted):
         op, rec, ret = modules
         p = case.p
@@ -431,8 +484,7 @@ class NoDeltaParity(ReleaseReferences):
             self.assertEqual(len(rt.creates), 1)
             return {"plan": json.dumps(planned).encode(), "inspect": json.dumps(case.rt.docs).encode(),
                     "CREATE": rt.creates[0], "planSha256": stamp.encode(), "Docker calls": rt.calls,
-                    "journal": {f.relative_to(journal): f.read_bytes()
-                                for f in journal.rglob("*") if f.is_file()}}
+                    "journal": historical_journal(journal)}
         finally:
             shutil.rmtree(journal)
 
@@ -489,8 +541,8 @@ class NoDeltaParity(ReleaseReferences):
                         ready = op.migrate(p, plan["planSha256"], stage["migrationSha256"], rt)
                     returned = ret.run(p, plan["planSha256"], rt)
                 self.assertEqual((ready["status"], returned["status"]), ("READY", "ROLLED_BACK"))
-                results.append((rt.calls, rt.creates, json.dumps([plan, stage, ready, returned, rt.engine.docs]).encode(),
-                                {f.relative_to(journal): f.read_bytes() for f in journal.rglob("*") if f.is_file()}))
+                results.append((rt.calls, rt.creates, json.dumps([plan, stage, historical_result(ready),
+                                historical_result(returned), rt.engine.docs]).encode(), historical_journal(journal)))
                 del history[1:]
                 shutil.rmtree(journal)
             self.assertEqual(*results)
@@ -519,8 +571,8 @@ class NoDeltaParity(ReleaseReferences):
                     returned = install.rollback(p, plan["planSha256"], rt)
                 self.assertEqual(ready["status"], "READY", ready)
                 self.assertEqual(returned["status"], "ROLLED_BACK", returned)
-                results.append((rt.calls, rt.creates, json.dumps([plan, ready, returned, engine.docs]).encode(),
-                                {f.relative_to(journal): f.read_bytes() for f in journal.rglob("*") if f.is_file()}))
+                results.append((rt.calls, rt.creates, json.dumps([plan, historical_result(ready),
+                                historical_result(returned), engine.docs]).encode(), historical_journal(journal)))
                 shutil.rmtree(journal)
             self.assertEqual(*results)
 
@@ -1552,9 +1604,8 @@ class ReadFaults(ReleaseReferences):
                                 else:
                                     result = {"status": "raised", "reason": op.reason(exc)}
                             try:
-                                journal = {path.relative_to(parent): path.read_bytes()
-                                           for path in parent.rglob("*") if path.is_file()}
-                                return events, (result, journal, engine.events)
+                                journal = historical_journal(parent)
+                                return events, (historical_result(result), journal, engine.events)
                             finally:
                                 shutil.rmtree(parent)
 

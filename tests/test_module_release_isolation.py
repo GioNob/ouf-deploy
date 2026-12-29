@@ -9,11 +9,13 @@ from tools.module_release import bootstrap as b, operation, recovery, docker
 
 
 class Isolation(unittest.TestCase):
+    roles = {"udp": ["fresh", "writer"]}
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.object(b, "check_source"))
-        stamp, self.peer = instance_profile(temp.name)
+        stamp, self.peer = instance_profile(temp.name, roles=self.roles)
         self.p = dict(instanceSha256=stamp,
                       module="udp", source="udp", ip="192.0.2.10",
                       database="fresh", role="writer", journal=temp.name)
@@ -36,7 +38,7 @@ class Isolation(unittest.TestCase):
     def test_all_bootstrap_boundaries(self):
         for event, when in boundaries(("role", "database", "open", "admin")):
             with self.subTest(event=event, when=when), tempfile.TemporaryDirectory() as journal:
-                p = dict(self.p, journal=journal, instanceSha256=instance_profile(journal)[0])
+                p = dict(self.p, journal=journal, instanceSha256=instance_profile(journal, roles=self.roles)[0])
                 facts = self.facts.copy()
                 calls = []
                 def effect(step):
@@ -76,6 +78,21 @@ class Isolation(unittest.TestCase):
     def test_same_instance(self):
         self.facts["system"] = "123"
         self.assertEqual(b.plan(self.p, self.sql).get("reason"), "SAME_POSTGRES_INSTANCE")
+
+    def test_unadmitted_role_never_opens_session(self):
+        with patch.object(b, "session") as session:
+            for change in (dict(module="semantic"), dict(role="other"), dict(database="other")):
+                self.assertEqual(b.plan(dict(self.p, **change))["reason"], "DATABASE_ROLE_NOT_ADMITTED")
+            session.assert_not_called()
+
+    def test_admitted_role_is_bound_to_its_client_when_declared(self):
+        peer = dict(self.peer, databaseClients={"udp": self.p["ip"]})
+        with patch.object(b.instance, "approved", return_value=peer):
+            self.assertEqual(b.plan(self.p, self.sql)["status"], "PLANNED")
+            with patch.object(b, "session") as session:
+                other = dict(self.p, ip="192.0.2.11")
+                self.assertEqual(b.plan(other)["reason"], "DATABASE_ROLE_NOT_ADMITTED")
+                session.assert_not_called()
 
     def test_unknown_database(self):
         stamp = b.plan(self.p, self.sql)["planSha256"]

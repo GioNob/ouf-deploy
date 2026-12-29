@@ -155,6 +155,7 @@ def resume(p, rt, approved):
         if result["status"] == "GATED":
             op.confirm(root, "stage.json", result)
             return result
+    op.stamp_event(result)
     op.record(root, "receipt.json", result)
     op.unlock_module(lock)
     return result

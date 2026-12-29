@@ -1,5 +1,5 @@
 """Solo doppi. Non avvia processi, non apre socket e non richiede privilegi."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -236,7 +236,10 @@ class Scenario(unittest.TestCase):
     def test_diagnostics_positive_list(self):
         self.ready()
         with patch.object(self.vm, "ssh", side_effect=RuntimeError("DONOTPRINT")):
-            self.cli("installa", rc=2)
+            with redirect_stderr(io.StringIO()) as err:
+                failure = self.cli("installa", rc=2)
+            self.assertTrue(failure["motivo"])
+            self.assertNotIn("DONOTPRINT", err.getvalue()+json.dumps(failure))
         state = self.work/"stato.json"
         state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(root="DONOTPRINT", seconds={"x": "DONOTPRINT"})))
         self.assertNotIn("DONOTPRINT", json.dumps(self.cli("diagnosi")))

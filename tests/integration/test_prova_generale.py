@@ -12,13 +12,40 @@ import prova_generale as lab
 
 
 class PostgresProof(unittest.TestCase):
+    def test_fresh_proof_admits_five_distinct_clients_and_covers_their_pools(self):
+        import test_postgres_generation as pg
+        profile = pg.instance_resources(executor=False, real_sql=True)
+        roles = profile["databaseRoles"]
+        self.assertEqual(set(roles), {*pg.JAVA, "mcp"})
+        self.assertEqual(roles["mcp"], ["chat", "chat_writer"])
+        profile.update(sourceCid=None, subnet="192.0.2.0/24",
+                       databaseClients={m: f"192.0.2.{i}" for i, m in enumerate(roles, 5)})
+        pg.pg_capacity.validate(profile)
+        rules = pg.instance.hba_rules(profile)
+        for module, (database, writer) in roles.items():
+            ip = profile["databaseClients"][module]
+            self.assertIn(f'hostssl "{database}" "{writer}" {ip}/32 scram-sha-256', rules.splitlines())
+        for field, value, code in (("maxConnections", 30, "POSTGRES_CONNECTION_BUDGET"),
+                                   ("sharedBuffersMiB", 96, "POSTGRES_MEMORY_BUDGET")):
+            with self.assertRaisesRegex(pg.Held, code):
+                pg.pg_capacity.validate(dict(profile, **{field: value}))
+
+    def test_reviewed_mcp_inventories_include_040(self):
+        import hashlib
+        import test_postgres_generation as pg
+        pins = pg.mcp_checksums()
+        self.assertEqual(len(pins), 40)
+        for count in (38, 39, 40):
+            expected = hashlib.sha256(bytes.fromhex("".join(pins[:count]))).hexdigest()
+            self.assertEqual(pg.bootstrap.MCP_INVENTORIES[count], expected)
+
     def test_inventory_matches_packaged_history_including_checksums(self):
         import test_postgres_generation as pg
         with tempfile.TemporaryDirectory() as folder:
-            for version in range(4, 127):
+            for version in range(4, 132):
                 (Path(folder) / f"V{version}__example.sql").write_bytes(b"SELECT 1;")
             _, rows, _ = pg.java_sql("onboarding", [folder])
-            self.assertEqual((len(rows), rows[-1]["version"]), (123, "126"))
+            self.assertEqual((len(rows), rows[-1]["version"]), (128, "131"))
             self.assertEqual(pg.java_sql("onboarding", [folder], rows)[1], rows)
             (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 2;")
             with self.assertRaises(ValueError) as error:
@@ -27,8 +54,8 @@ class PostgresProof(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pg.java_sql("onboarding", [folder], rows[:-1])
             (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 1;")
-            (Path(folder) / "V127__future.sql").write_bytes(b"SELECT 1;")
-            future = rows + [dict(rows[-1], version="127", script="V127__future.sql")]
+            (Path(folder) / "V132__future.sql").write_bytes(b"SELECT 1;")
+            future = rows + [dict(rows[-1], version="132", script="V132__future.sql")]
             self.assertEqual(pg.java_sql("onboarding", [folder], future)[1], future)
 
     def check_failure(self, stderr, expected):
@@ -52,6 +79,41 @@ class PostgresProof(unittest.TestCase):
         self.assertEqual(record, "PostgreSQL onboarding V124 SQL 17 CalledProcessError SQLSTATE 23505 STOP")
         output = self.check_failure(record.encode() + b"\nPRIVATE", ValueError)
         self.assertIn("Motivo " + record, output)
+
+    def test_rejected_plan_keeps_its_reason_through_both_rehearsals(self):
+        import test_postgres_generation as pg
+        from scripts.a5 import raccolta
+        for code in ("POSTGRES_CONNECTION_BUDGET", "POSTGRES_MEMORY_BUDGET", "DATABASE_ROLE_NOT_ADMITTED"):
+            with self.assertRaises(lab.prova_postgres.Unexpected) as caught:
+                pg.expect_status(dict(status="HELD", reason=code, detail="PRIVATE"), "PLANNED")
+            for error in (caught.exception, lab.contract.Held(code)):
+                record = lab.prova_postgres.diagnostic("postgres", error)
+                self.assertIn(" "+code+" STOP", record)
+                self.assertIn("Motivo "+record, self.check_failure(record.encode(), ValueError))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    raccolta.report(lab.prova_postgres.failure(record.encode()))
+                self.assertEqual(output.getvalue(), "Motivo "+record+"\n")
+
+    def test_opaque_failures_always_have_a_safe_reason(self):
+        from scripts.a5 import raccolta
+        self.assertEqual(lab.prova_postgres.reason(ValueError("Immagine locale")), "Immagine locale")
+        for exc in (ValueError("PRIVATE"), ValueError("Immagine locale PRIVATE"), KeyError("PRIVATE"), RuntimeError("PRIVATE"),
+                    subprocess.CalledProcessError(1, ["PRIVATE"]), TimeoutError("PRIVATE"),
+                    lab.prova_postgres.failure(b"PostgreSQL postgres Python 1 Held SQLSTATE - PRIVATE STOP")):
+            for report in (lab.position, raccolta.report):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    report(exc)
+                self.assertRegex(out.getvalue(), r"Motivo \S")
+                self.assertNotIn("PRIVATE", out.getvalue())
+
+    def test_maven_does_not_publish_build_output(self):
+        for detail, expected in (("Connection", TimeoutError), ("failed", ValueError)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(expected) as caught:
+                lab.artifacts.maven("ERROR PRIVATE "+detail)
+            self.assertNotIn("PRIVATE", out.getvalue()+str(caught.exception))
 
     def test_mcp_transaction_locates_script_even_before_ledger_insert(self):
         scripts = ["SELECT 1;\n", "SELECT\n PRIVATE;\n"]
@@ -360,7 +422,8 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaises(TimeoutError) as caught:
             lab.expect(dict(status="RETRY", reason="READINESS_NOT_UP"), "READY")
         for exc, line in ((caught.exception, "Motivo READINESS_NOT_UP"),
-                          (TimeoutError(110, "timed out", "/private/x"), "Motivo "), (OSError("/private/x"), "Motivo ")):
+                          (TimeoutError(110, "timed out", "/private/x"), "Motivo Tempo di attesa esaurito"),
+                          (OSError("/private/x"), "Motivo Errore di accesso alle risorse locali")):
             with patch("builtins.print") as said:
                 lab.position(exc)
             self.assertEqual(said.call_args.args, ("Motivo", line[7:]))

@@ -3,12 +3,15 @@ import re
 import subprocess
 import traceback
 
+from scripts.a5 import diagnostics
+from tools.module_release import contract, generation
+
 
 class NotReady(RuntimeError):
     """The disposable instance has not finished starting. Carries the last fixed code, if any."""
 
     def __init__(self, code=""):
-        self.code = code if re.fullmatch("[A-Z0-9_]{1,60}", str(code)) else ""
+        self.code = diagnostics.code(code)
         super().__init__(self.code)
 
 
@@ -16,8 +19,7 @@ class Unexpected(RuntimeError):
     """The instance answered with another fixed code of its own state machine."""
 
     def __init__(self, result):
-        code = str(result.get("reason") or result.get("status"))
-        self.code = code if re.fullmatch("[A-Z0-9_]{1,60}", code) else "CODE_UNKNOWN"
+        self.code = diagnostics.code(result.get("reason") or result.get("status")) or "CODE_UNKNOWN"
         super().__init__(self.code)
 
 
@@ -27,7 +29,7 @@ CLASSES = ("AssertionError", "ValueError", "CalledProcessError", "ConnectionRefu
 RECORD = re.compile(
     r"PostgreSQL (postgres|onboarding|udp|ingestion|semantic|mcp)"
     r"(?: V[0-9]{1,6}(?:\.[0-9]{1,6})*)? (?:SQL|Python) [0-9]{1,8} "
-    r"(?:" + "|".join(CLASSES) + r") SQLSTATE (?:[0-9A-Z]{5}|-)(?: [A-Z0-9_]{1,60})? (?:STOP|RETRY)")
+    r"(?:" + "|".join(CLASSES) + r") SQLSTATE (?:[0-9A-Z]{5}|-)(?: (?P<code>[A-Z0-9_]{1,60}))? (?:STOP|RETRY)")
 PSQL = re.compile(r"^(?:psql:<stdin>:([0-9]{1,8}):[ \t]*|psql: error: connection .* failed: )?"
                   r"(?:ERROR|FATAL|PANIC):[ \t]+(?:([0-9A-Z]{5}):)?", re.M)
 
@@ -62,7 +64,7 @@ def diagnostic(module, exc):
             line = number
     location = f"Python {line}"
     version = getattr(exc, "migration_version", None)
-    retry = isinstance(exc, (ConnectionRefusedError, NotReady))
+    retry = isinstance(exc, (ConnectionRefusedError, NotReady, generation.Retry))
     state = "-"
     if isinstance(exc, subprocess.CalledProcessError):
         error = (exc.stderr or b"").decode("utf-8", "replace")
@@ -83,13 +85,29 @@ def diagnostic(module, exc):
         retry = True
     script = f" V{version}" if version is not None else ""
     action = "RETRY" if retry else "STOP"
-    code = " " + exc.code if isinstance(exc, (Unexpected, NotReady)) and exc.code else ""
+    detail = exc.code if isinstance(exc, (Unexpected, NotReady)) else ""
+    if isinstance(exc, (contract.Held, generation.Retry, ValueError)) and exc.args:
+        detail = diagnostics.code(exc.args[0])
+    code = " " + detail if detail else ""
     record = f"PostgreSQL {module}{script} {location} {kind} SQLSTATE {state}{code} {action}"
     return record if RECORD.fullmatch(record) else "PostgreSQL postgres Python 0 Exception SQLSTATE - STOP"
 
 
+def valid(line):
+    match = RECORD.fullmatch(line)
+    return bool(match and (not match["code"] or diagnostics.code(match["code"])))
+
+
+def reason(exc):
+    if type(exc) in (ValueError, TimeoutError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        line = exc.args[0]
+        if valid(line):
+            return line
+    return diagnostics.reason(exc)
+
+
 def failure(stderr):
-    records = [line for line in stderr.decode("ascii", "replace").splitlines() if RECORD.fullmatch(line)]
+    records = [line for line in stderr.decode("ascii", "replace").splitlines() if valid(line)]
     if len(records) != 1:
         return ValueError("Prova PostgreSQL fallita senza diagnostica valida")
     record, = records

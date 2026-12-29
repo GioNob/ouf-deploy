@@ -22,10 +22,11 @@ from pathlib import Path
 import re
 import sys
 import time
-import traceback
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1])]
+from scripts.a5 import diagnostics
 import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
@@ -59,15 +60,22 @@ CONTAINERS = set("created restarting running removing paused exited dead".split(
 def diagnosis(value):
     # No guest free text, command lines, container names or exception messages.
     row = json.loads(value)
-    lines = [REASONS[k] if k in REASONS else k if re.fullmatch(guest.POSITION, k) or re.fullmatch(guest.CODE, k) else "Fase "+k[5:]
-             for k in row["log"][-12:]
-             if k in REASONS or re.fullmatch(guest.POSITION, k) or re.fullmatch(guest.CODE, k) or k.startswith("fase:") and k[5:] in PHASES]
+    lines = []
+    for item in row["log"][-12:]:
+        if item in REASONS:
+            lines.append(REASONS[item])
+        elif re.fullmatch(guest.POSITION, item):
+            lines.append(item)
+        elif re.fullmatch(guest.CODE, item) and diagnostics.code(item.removeprefix("Codice ")):
+            lines.append(item)
+        elif item.startswith("fase:") and item[5:] in PHASES:
+            lines.append("Fase "+item[5:])
+    cause = diagnostics.code(row.get("code"))
     return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
-                motivo=REASONS.get(row["reason"], "verificare l'ultima fase"),
+                motivo=cause or REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
                                             if k in ROLES and v in CONTAINERS},
-                spenti={k:[x for x in v if re.fullmatch("[ -~]{1,240}", x)
-                           and not re.search("[A-Za-z0-9+/=_-]{32}", x)][:7]
+                spenti={k:[x for x in v if x in (*guest.STOP_CAUSES, "Servizio terminato")]
                         for k,v in row.get("stopped", {}).items() if k in ROLES})
 
 
@@ -352,11 +360,10 @@ def main(argv=None, engines=MOTORS):
                 summary["collaudo"] = bench.audit
             print(json.dumps(summary))
             return code
-    except Exception:
-        # The minimal machine holds only invented data: say exactly where it stopped.
-        if bench is None or bench.s.get("mode", "minima") == "minima":
-            traceback.print_exc()
-        print(json.dumps(dict(comando=args.command, esito="errore") if bench is None else report(bench.s)))
+    except Exception as exc:
+        summary = dict(comando=args.command, esito="errore") if bench is None else report(bench.s)
+        summary["motivo"] = diagnostics.reason(exc)
+        print(json.dumps(summary))
         return 2
 
 
