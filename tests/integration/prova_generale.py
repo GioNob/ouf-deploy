@@ -651,6 +651,12 @@ def permissions(root, site, out, initial=False, check=False, prepare_after=None)
             return json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
                                   "-f",HERE/"site_authorization.sql"))
 
+    return align(root, lab, plan, snapshot, initial, check, prepare_after)
+
+
+def align(root, lab, plan, snapshot, initial=False, check=False, prepare_after=None):
+    from tools.site_profile import authorization_step as step
+
     def request(action):
         return step.administrative(action, lab.public, lab.bearer, lab.send)
 
@@ -665,7 +671,6 @@ def permissions(root, site, out, initial=False, check=False, prepare_after=None)
             if check:
                 raise TimeoutError
             if op in ("CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
-                print(json.dumps(action), flush=True)
                 raise TimeoutError
             lab.execute(action, plan)
         raise TimeoutError

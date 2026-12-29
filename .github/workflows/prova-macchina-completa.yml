@@ -1,0 +1,162 @@
+name: Prova macchina completa D-238
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/prova-macchina-completa.yml
+      - tests/integration/**
+      - tests/test_a5_*.py
+      - tests/test_first_recovery.py
+      - ops/vps/systemd/ouf-platform-start.service
+      - tests/vm/fetch-image.sh
+      - scripts/a5/**
+      - scripts/bootstrap-runner.sh
+      - scripts/install-ouf-a2.py
+      - scripts/ouf-*
+      - tools/**
+      - config/site-profile/**
+      - config/iam-profile/**
+      - profiles/row-model/**
+      - releases/seaweedfs-452-generation33-candidate-lock-20261104.json
+
+permissions:
+  contents: read
+  actions: read
+
+# Un solo runner effimero. Nessuna cache o pubblicazione di file, neppure in errore.
+jobs:
+  completa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      OUF_VM: /tmp/ouf-vm-${{ github.run_id }}-${{ github.run_attempt }}
+      PROVA: tests/integration/prova_macchina.py
+      KIT: scripts/a5/consegna.py
+      PY: /usr/bin/python3
+      RAM: 16384
+      DISCO: 64
+      PRONTO: 1200
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 10
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Risorse e dipendenze del banco
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          libero() { df -BM --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc 0-9; }
+          if (( $(libero) < 40960 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
+          free -m
+          df -h "$RUNNER_TEMP" /tmp
+          test "$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)" -ge 14336
+          disponibili=$(awk '/^(MemAvailable|SwapFree):/{n+=$2} END{print int(n/1024)}' /proc/meminfo)
+          extra=$((RAM + 2048 - disponibili))
+          if (( extra > 0 )); then
+            sudo install -m 600 /dev/null "$RUNNER_TEMP/riserva"
+            sudo fallocate -l "${extra}M" "$RUNNER_TEMP/riserva"
+            sudo mkswap "$RUNNER_TEMP/riserva"
+            sudo swapon "$RUNNER_TEMP/riserva"
+          fi
+          test "$(libero)" -ge 35840
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage xorriso \
+            python3-yaml python3-jsonschema python3-requests
+      - name: Contratti offline
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa \
+            test_vps_workflows_manual_only test_configuration_register test_first_recovery \
+            test_a5_machine test_a5_services test_a5_consegna |
+            xargs -P 4 -n 1 bash -ec 'timeout 59 "$PY" -B -m unittest discover -s "tests/$(dirname "$1")" -p "$(basename "$1").py"' _
+      - name: Modello per il DHCP del banco
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          "$PY" -I -B "$KIT" modello |
+            jq -e '.address="10.0.2.15/24" | .dnsName="banco.vm.test" | select(.runner==false and .ambiente=="laboratorio" and .custode=="laboratorio")' \
+            > "$RUNNER_TEMP/parametri.json"
+      - name: Raccolta su Debian 13
+        timeout-minutes: 85
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for n in 1 2 3; do
+            rc=0
+            "$PY" -I -B "$KIT" raccogli "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit" || rc=$?
+            if (( rc != 75 )); then exit "$rc"; fi
+            sleep $((n*15))
+          done
+          exit 75
+      - name: Composizione e controllo offline
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$KIT" componi "$RUNNER_TEMP/parametri.json" "$RUNNER_TEMP/kit"
+          "$PY" -I -B "$KIT" controlla "$RUNNER_TEMP/kit"
+      - name: Ispezione locale del supporto senza esportazione
+        timeout-minutes: 35
+        run: '"$PY" -I -B tests/integration/controlla_supporto.py "$RUNNER_TEMP/kit"'
+      - name: Debian verificata e creazione senza Internet
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$PROVA" immagine
+          mib=$(du -sm --apparent-size "$RUNNER_TEMP/kit" | cut -f1)
+          df -h /tmp
+          free -m
+          test "$(df -BM --output=avail /tmp | tail -1 | tr -dc 0-9)" -ge "$((mib + 20480))"
+          test "$(awk '/^(MemAvailable|SwapFree):/{n+=$2} END{print int(n/1024)}' /proc/meminfo)" -ge "$((RAM+512))"
+          "$PY" -I -B "$PROVA" crea --consegna "$RUNNER_TEMP/kit" --custode-sintetico --ram "$RAM" --disco "$DISCO"
+      - name: Installazione, custode sintetico e due tagli su effetti distinti
+        timeout-minutes: 145
+        run: |
+          set -euo pipefail
+          riprendi() {
+            for ((n=0; n<60; n++)); do
+              rc=0
+              "$PY" -I -B "$PROVA" installa "$@" || rc=$?
+              if (( rc != 75 )); then return "$rc"; fi
+              sleep 5
+            done
+            echo "Attesa esaurita per installa $*"
+            return 75
+          }
+          riprendi --stacca-durante deposito
+          riprendi --stacca-durante materiali
+          riprendi
+      - name: Verifica iniziale
+        timeout-minutes: 22
+        run: '"$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"'
+      - name: Due riavvii ordinati e stacco durante le scritture
+        timeout-minutes: 78
+        run: |
+          set -euo pipefail
+          for evento in riavvia riavvia stacca; do
+            timeout 240 "$PY" -I -B "$PROVA" "$evento"
+            "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"
+          done
+          "$PY" -I -B "$PROVA" diagnosi | jq -e '
+            .tagli == ["deposito","materiali"] and .riavvii == 2 and .staccoVerificato
+            and .stato == "verificata" and (.secondiDalBoot | length == 4)'
+      - name: Ultime righe e contenitori filtrati
+        if: always()
+        timeout-minutes: 2
+        run: '"$PY" -I -B "$PROVA" diagnosi'
+      - name: Distruzione del banco
+        if: always()
+        timeout-minutes: 4
+        run: '"$PY" -I -B "$PROVA" distruggi'

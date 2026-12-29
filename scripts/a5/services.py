@@ -109,8 +109,8 @@ def private(raw):
     return m.parse(path.read_bytes())
 
 
-def run(*args, timeout=180, wait=False):
-    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=seed.ENV, cwd="/")
+def run(*args, timeout=180, wait=False, env=None):
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env or seed.ENV, cwd="/")
     if p.returncode == 75 or (p.returncode and wait):
         raise TimeoutError
     require(not p.returncode, "Comando non riuscito. Controllare "+Path(args[0]).name+" e il profilo della fase")
@@ -140,7 +140,7 @@ def install_executor(batch, approvals):
         require(m.matches(contract.SHA, pin), "Piano A2 non valido")
         approval = approvals/("a2-"+batch.name+".sha256")
         if not approval.exists():
-            print("Verificare il piano A2", pin, "e depositare l'approvazione in", approval)
+            print("Verificare il piano A2", target, "e depositare", pin, "in", approval)
             raise TimeoutError
         m.checked_file(approval, mode=0o600)
         require(approval.read_text().strip() == pin, "Piano A2 diverso. Riesaminare il piano corrente")
@@ -325,7 +325,7 @@ class Host:
         self.check("Verificare i materiali della generazione", lambda: require(
             m.verify_root(c, self.ca, self.root, self.owner) == self.machine_done["materiali"], "Materiali cambiati"))
         self.check("Verificare sincronizzazione e nome macchina", lambda: require(
-            run("timedatectl","show","-p","NTPSynchronized","--value") == "yes" and
+            m.clock(c) is None and
             os.uname().nodename == c["dnsName"], "Correggere orologio o DNS"))
         self.check("Verificare runner e checkout", self.routing)
         self.check("Controllare IAM", self.check_iam)
@@ -449,6 +449,27 @@ class Host:
 
     def compile(self, folder):
         cfg = self.cfg
+        # A vote or a temporary outage must not rerun five archive extractions
+        # and a JVM for each already completed stage. Bind the entire output.
+        seal = self.work/(folder.name+".files")
+        def fingerprint():
+            from scripts.a5.consegna import hashes
+            return contract.digest([self.plan, hashes(folder)])
+        if seal.exists():
+            m.checked_file(seal, mode=0o600)
+            require(seal.read_text() == fingerprint(), "Uscita D-213 cambiata "+folder.name)
+            batch = load(folder/"d213.json")
+            if folder in (self.created, self.live):
+                records = d213.database_result(A2/"state", load(self.draft/"d213.json"))
+                require(records["instanceReceipt"] == batch["instanceReceipt"] and
+                        records["bootstrapReceipts"] == batch["receipts"], "Ricevute cambiate")
+            if folder == self.live:
+                from tools.site_profile import ontopia_check
+                seen = ontopia_check.publication(dict(self.site, bootstrapReceipts=batch["receipts"]),
+                                                  cfg["semanticService"], batch["ontopia"])
+                require(all(batch["ontopia"][k] == v for k,v in seen.items()), "Catalogo cambiato")
+            recovery.check_memory(recovery.limits(batch["recovery"]))
+            return batch
         args = ["--require-access","--ontopia",cfg["policy"],"--authorization-sources",
                 *(cfg["sources"][k] for k in ("onboarding","mcp","gateway")),
                 "--a2-base", self.created/"a2.json" if folder == self.live else cfg["a2Base"]]
@@ -456,8 +477,15 @@ class Host:
             args.extend(["--database-state",A2/"state"])
         if folder == self.live:
             args.extend(["--semantic-service",cfg["semanticService"]])
+        # Reuse D-144 only with its original, journal-bound inputs. prepare()
+        # compares the JAR, properties, policy and actual staged snapshot.
+        baseline = None
+        if "distinta" in self.state["done"]:
+            draft = load(self.draft/"d213.json")
+            require(contract.digest(draft) == self.state["done"]["distinta"], "Distinta cambiata")
+            baseline = draft["ontopia"]
         with contextlib.redirect_stderr(io.StringIO()):
-            result = d213.main(list(map(str, [*args, cfg["site"], folder])))
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline)
         if result == 75:
             raise TimeoutError
         require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")
@@ -465,6 +493,7 @@ class Host:
         recovery.check_memory(recovery.limits(batch["recovery"]))
         for name, pin in batch["access"]["files"].items():
             require(ontopia.file_hash(folder/name) == pin, "File pubblicato diverso dalla distinta")
+        base.put(seal, fingerprint().encode())
         return batch
 
     def distinta(self):
@@ -541,7 +570,7 @@ class Host:
             os.chown(dest, 0, spec["uid"])
             dest.chmod(0o750)
             self.issue(dest, spec["uid"], role)
-        enabled("ouf-certificati.timer")
+        # Do not let a calendar tick renew absent pairs before their clients exist.
         return files["tls.json"]
 
     def register(self):
@@ -588,20 +617,35 @@ class Host:
             self.register()
         raise TimeoutError
 
+    def authorization(self, final):
+        # The operator attests the actual publication, not just receipt of a job.
+        name = "active" if final else "bootstrap"
+        path = self.created/"authorization.json"
+        pin = contract.digest(dict(stage=name, installation=self.plan, authorization=load(path)))
+        approval = self.work/("human-"+name+".sha256")
+        if not approval.exists():
+            print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
+            raise TimeoutError
+        m.checked_file(approval, mode=0o600)
+        require(approval.read_text().strip() == pin, "Riesaminare autorizzazione HUMAN "+name)
+
     def local_steps(self, batch, *, opening):
-        while True:
+        for _ in range(len(d213.MODULES)+3):
             steps = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
             if opening:
                 ready = steps[-2]["done"]
             else:
                 ready = steps[4]["done"] and all(item["done"] for item in steps
                     if item["workflow"] == "module-install.yml" and item["step"] != "mcp")
+            if not opening and steps[4]["done"]:
+                self.authorization(ready)
             if ready:
                 return
             self.next_job(batch)  # Hosted jobs always wait for the operator.
             current = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
             require(sum(r["done"] for r in current) > sum(r["done"] for r in steps),
                     "Riconciliare la ricevuta A2 prima di continuare")
+        raise Stop("Sequenza A2 oltre la finestra prevista")
 
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
@@ -660,7 +704,11 @@ class Host:
             self.local_steps(batch, opening=False)
             return service.m8(expected)
         if step == "catalogo":
-            batch = self.compile(self.live)
+            from scripts.a5 import lettura
+            reader = (lettura.service(self.root, load(self.created/"d213.json"), "semantic",
+                                      self.cfg["semanticService"]) if self.local else contextlib.nullcontext())
+            with reader:
+                batch = self.compile(self.live)
             if batch["ontopia"]["phase"] != "ACKED":
                 raise TimeoutError
             return install_executor(self.live,self.work)
@@ -670,7 +718,18 @@ class Host:
             return contract.digest(batch)
         if step == "avvio":
             if not expected:
-                run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600,wait=True)
+                probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
+                require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
+                # The expiry report also includes the independent, volatile
+                # policy observation. Check every initial TLS ACK directly.
+                directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
+                items = load(directory/"giornale.json")["items"]
+                from tools.cert_autorenew import manager
+                if any(items.get(k, {}).get("phase") != manager.DONE
+                       for k, row in load(self.root/"tls.json")["rows"].items() if row["adapter"] == "internal"):
+                    raise TimeoutError
+                enabled("ouf-certificati.timer")
+                run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600)
             return self.boot()
         raise Stop("Fase sconosciuta")
 

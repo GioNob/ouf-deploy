@@ -40,7 +40,7 @@ def gather(p, folder):
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
                    "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)())]
-        result = subprocess.run(command, input=token+b"\n")
+        result = subprocess.run(command, input=token+b"\n", timeout=4200)
         if result.returncode == 75:
             raise TimeoutError
         require(not result.returncode, "Raccolta interrotta — verificare l'ultima fase indicata")
@@ -116,7 +116,7 @@ def collect(commit, use_runner):
     # Same engine and runtime as the destination, disposable data volumes.
     subprocess.Popen(["dockerd"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(90):
-        if not subprocess.run(["docker","info"],capture_output=True).returncode:
+        if not subprocess.run(["docker","info"],capture_output=True, timeout=15).returncode:
             break
         time.sleep(1)
     else:
@@ -155,7 +155,7 @@ def collect(commit, use_runner):
     sources = export/"sorgenti"
     sources.mkdir()
     ci.run("git","archive","-o",sources/"avvio.tar",commit,"scripts/a5","scripts/bootstrap-runner.sh",
-           "tools","config/site-profile","profiles/row-model","tests/integration/prova-generale.json")
+           "tools","config/site-profile","config/iam-profile","profiles/row-model","tests/integration/prova-generale.json")
     for role, parts in kit.SOURCES.items():
         for part in parts:
             src = Path(cfg["sources"][role])/part

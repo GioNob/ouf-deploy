@@ -36,8 +36,10 @@ SOURCES = {
 }
 README = """# Prima installazione A5 senza R3
 
-Usare Debian 13 amd64 dedicata con Python della versione in macchina.json,
-systemd, ip, nome completo, indirizzo e orologio sincronizzato. Predisporre DNS e
+Usare Debian 13 amd64 dedicata con Python 3.13, systemd, ip, nome completo,
+indirizzo e orologio sincronizzato. La transazione locale verifica anche la
+versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
+come riferimento per la risoluzione locale. Predisporre DNS e
 fiducia TLS dei client. Trasferire la cartella intera in un percorso privato root.
 Verificare l'impronta di SHA256SUMS con quella ricevuta dal custode separatamente.
 Dalla cartella eseguire come root **sh installa.sh**. Conservare cartella e giornali.
@@ -214,6 +216,17 @@ def check_raw(p, folder, data, files):
     require(contract.digest(matrix) == data["exchange"], "inbox/"+data["exchange"]+".json — ripristinare la matrice")
 
 
+def local_hosts(c, site, services):
+    access = site["access"]
+    address = str(ipaddress.IPv4Interface(c["address"]).ip)
+    names = {c["dnsName"]:address, c["domain"]:address, c["iamHost"]:address,
+             access["privateHost"]:services["addresses"]["gateway"],
+             access["exchangeHost"]:services["addresses"]["gateway"], access["m8Host"]:access["m8Ip"]}
+    require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
+            "Servono nomi distinti per la macchina e gli ingressi")
+    return "".join(f"{ipaddress.IPv4Address(ip)} {name}\n" for name, ip in names.items()).encode()
+
+
 def render(p, folder, data):
     gen, net, aux = p["generation"], p["generation"]+"-net", p["generation"]+"-store"
     root, media, code = "/srv/"+gen, "/opt/"+gen+"-media", "/opt/"+gen+"-deploy"
@@ -231,6 +244,10 @@ def render(p, folder, data):
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
                            datetime.fromisoformat(data["created"]), data["jdk"], data["pgUid"], code, folder/"inbox", p)
     a = site["access"]
+    if not p["runner"]:
+        # This installation inventory has no separate operations control plane.
+        # Reserve its routes explicitly in the plan, never on a failed lookup.
+        a["control"]["enabled"] = False
     require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
     # Validate the empty-origin shape without inventing an engine identity.
     access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
@@ -276,6 +293,7 @@ def render(p, folder, data):
     docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
             "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
     return {k:encode(v) for k,v in docs.items()} | {"LEGGIMI.md":README.encode(),
+            "ingressi/hosts":local_hosts(c, site, s),
             "installa.sh":(HERE/"installa.sh").read_text(encoding="utf-8").encode()}
 
 

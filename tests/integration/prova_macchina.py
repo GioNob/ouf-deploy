@@ -14,6 +14,7 @@ tests/integration. L'installatore deve poter operare senza uscita Internet.
 """
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -31,8 +32,38 @@ PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito cer
           "etcd gateway proxy a2 runner banche moduli catalogo apertura avvio").split()
 COMMANDS = "immagine crea installa riavvia stacca verifica diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
-ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres"}
+ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
+          24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
+          29: "HTTPS e API MCP", 30: "letture e separazione S3", 31: "M8 TLS", 32: "etcd",
+          33: "pagina e accesso HUMAN", 34: "policy ACTIVE e scope IAM",
+          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
+VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
+         *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
+                                   "semantic", "udp", "ingestion", "mcp", "apertura"))}
+REASONS = {"iam-voto": "aggiunte IAM da esaminare", "risorse": "spazio o RAM insufficienti nel guest", "installata": "installazione conclusa",
+           "attesa": "servizio o ricevuta in attesa", "custode": "piano o decisione HUMAN rifiutata",
+           "input": "verificare input e permessi", "piano": "verificare piano e ricevute",
+           "apt": "verificare pacchetti Debian", "clock": "verificare ora e nome macchina",
+           "fase": "fase in corso", "comando": "comando della fase fallito",
+           "certificati": "verificare emissione e ACK TLS", "a2": "verificare finestra e giornale A2",
+           "rete": "rete o indirizzo diverso dal piano A5", "motore": "verificare motore, unità e binari A5",
+           "lettore": "accesso SQL del lettore rifiutato", "deposito": "verificare il profilo SeaweedFS",
+           "dipendenza": "manca un file o comando locale", "immagine": "immagine locale assente o diversa",
+           "distinta": "verificare distinta e contratti", "supporto": "verificare supporto e impronte"}
+ROLES = set("postgres storage etcd iam gateway public m8 onboarding semantic udp ingestion mcp".split())
+CONTAINERS = set("created restarting running removing paused exited dead".split())
+
+
+def diagnosis(value):
+    # No guest free text, command lines, container names or exception messages.
+    row = json.loads(value)
+    lines = [REASONS[k] if k in REASONS else "Fase "+k[5:] for k in row["log"][-12:]
+             if k in REASONS or k.startswith("fase:") and k[5:] in PHASES]
+    return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
+                motivo=REASONS.get(row["reason"], "verificare l'ultima fase"),
+                giornale=lines, contenitori={k:v for k,v in row["containers"].items()
+                                            if k in ROLES and v in CONTAINERS})
 
 
 def parser():
@@ -44,6 +75,7 @@ def parser():
     media = create.add_mutually_exclusive_group(required=True)
     media.add_argument("--minima", action="store_true")
     media.add_argument("--consegna", type=Path)
+    create.add_argument("--custode-sintetico", action="store_true", help="Solo QEMU isolato con consegna laboratorio")
     create.add_argument("--switch", help="Hyper-V, switch interno dedicato")
     create.add_argument("--ram", type=int, help="MiB, multipli di 1024")
     create.add_argument("--disco", type=int, default=32, help="GiB virtuali")
@@ -76,7 +108,10 @@ def report(s):
     # Proiezione positiva, mai copiare eccezioni, stdout, percorsi o dati del guest.
     def enum(key, choices):
         return s.get(key) if s.get(key) in choices else "-"
-    return dict(motore=enum("motor", MOTORS), prova=enum("mode", ("minima", "completa")),
+    return dict(tagli=[x for x in s.get("cuts", []) if x in PHASES],
+                custodeSintetico={k:v for k,v in s.get("votes", {}).items()
+                                  if k in VOTES and re.fullmatch("[a-f0-9]{64}", v)},
+                motore=enum("motor", MOTORS), prova=enum("mode", ("minima", "completa")),
                 stato=enum("state", STATES), comando=enum("command", COMMANDS),
                 esito=enum("result", ("ok", "errore", "attesa", "in-corso", "ssh", *ERRORS.values())),
                 riavvii=enum("reboots", (0, 1, 2)), faseInterrotta=enum("cutPhase", PHASES),
@@ -112,6 +147,10 @@ class Bench:
         require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
         require(16 <= args.disco <= 16384 and 1024 <= args.porta <= 65535)
         dns, root = "banco.vm.test", "-"
+        if args.custode_sintetico:
+            require(args.consegna and self.s["motor"] == "qemu")
+            self.s["synthetic"] = True
+            self.s["mediaPin"] = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
         if args.consegna:
             cfg = json.loads((args.consegna/"macchina.json").read_bytes())
             dns, root = cfg["dnsName"], cfg["paths"]["root"]
@@ -132,7 +171,8 @@ class Bench:
         boot = self.vm.boot(previous=s["boot"])
         require(boot not in s["past"])
         if s["event"] == "installa":
-            self.save(state="installazione", boot=boot, cutPhase=s["target"])
+            self.save(state="installazione", boot=boot, cutPhase=s["target"],
+                      cuts=[*s.get("cuts", []), s["target"]], target=None)
         elif s["event"] == "riavvia":
             self.save(state="verifica", boot=boot, reboots=s["reboots"]+1)
         else:
@@ -149,15 +189,28 @@ class Bench:
         if s["state"] == "pronta":
             require(s["mode"] != "minima" or phase in (None, "deposito"))
             self.save(state="installazione", target=phase)
+        if phase and not s["target"]:
+            require(s["mode"] == "completa" and phase not in s.get("cuts", []))
+            self.save(target=phase)
         require(not phase or phase == s["target"])
-        target = s["target"] if "cutPhase" not in s else None
-        code, _ = self.vm.ssh("installa", phase=target or "-", cut=self.cut if target else None, timeout=3600)
+        target = s["target"]
+        code, value = self.vm.ssh("installa", phase=target or "-", cut=self.cut if target else None, timeout=7200)
         if s["state"] == "spenta":
             self.recover()
             return 0
+        if code == 255 and s.get("synthetic"):
+            # SSH transport failure. No vote, cut or progress inferred.
+            return 75
         if code == 75:
+            if value and s.get("synthetic"):
+                label, name, pin = value.split()
+                require(label == "APPROVATO" and name in VOTES and re.fullmatch("[a-f0-9]{64}", pin))
+                votes = s.setdefault("votes", {})
+                require(votes.setdefault(name, pin) == pin)
             return 75
         require(code == 0 and not target)
+        if s.get("synthetic"):
+            require(set(s.get("votes", {})) == VOTES)
         self.save(state="verifica")
         return 0
 
@@ -166,12 +219,13 @@ class Bench:
         require(timeout > 0)
         deadline = time.monotonic() + timeout
         while True:
-            code, value = self.vm.ssh("verifica", timeout=min(timeout, 300))
+            code, value = self.vm.ssh("verifica", timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
             if code == 0:
                 digest, uptime = value.split()
                 require(re.fullmatch("[a-f0-9]{64}", digest) and digest == s.get("digest", digest))
                 seconds = float(uptime)
                 require(math.isfinite(seconds) and seconds >= 0)
+                require(not s.get("synthetic") or not s["reboots"] or seconds <= timeout)
                 recovered = s.get("event") == "stacca"
                 label = "stacco" if recovered else ("riavvio"+str(s["reboots"]) if s["reboots"] else "installazione")
                 s["seconds"].setdefault(label, seconds)
@@ -238,7 +292,17 @@ def main(argv=None, engines=MOTORS):
         with locked(work):
             bench = Bench(work, getattr(args, "motore", "qemu"), engines)
             if args.command == "diagnosi":
-                print(json.dumps(report(bench.s)))
+                summary = report(bench.s)
+                if bench.s.get("synthetic") and "boot" in bench.s:
+                    try:
+                        rc, value = bench.vm.ssh("diagnosi", timeout=30)
+                        require(rc == 0)
+                        summary.update(diagnosis(value))
+                        if summary["comando"] == "verifica" and summary["esito"] != "ok":
+                            summary["motivo"] = "Verifica fallita o oltre il limite, controllo " + summary["esito"]
+                    except Exception:
+                        summary["motivo"] = "Diagnosi guest non disponibile via SSH"
+                print(json.dumps(summary))
                 return 0
             bench.save(command=args.command, result="in-corso")
             try:

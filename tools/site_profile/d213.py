@@ -634,7 +634,8 @@ def main(argv=None, *, baseline_frame=None):
         if args.database_receipts or args.database_state:
             with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
                 draft = build(site, args.distinta.parent, Path(tmp), args.authorization_sources,
-                              load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox)
+                              load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox,
+                              baseline=baseline_frame)
                 records = (database_result(args.database_state, draft) if args.database_state
                            else load(args.database_receipts))
                 site = with_receipts(site, draft, records)

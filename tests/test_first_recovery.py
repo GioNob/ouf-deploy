@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -524,6 +525,18 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
             enable.assert_called_once_with(args, site.DEST, "a"*40)
             self.assertEqual((args.mode, args.receipt), ("enable", start["receipt"]))
             system.assert_any_call(meta["systemctl"],"enable","--now","ouf-guardian.timer")
+
+    def test_first_start_retries_only_temporary_failures(self):
+        for reason, expected in (("READINESS_TIMEOUT", TimeoutError), ("TARGET_CHANGED", subprocess.CalledProcessError)):
+            failure = subprocess.CalledProcessError(1, ["ouf-accendi"], json.dumps(dict(status="HELD", reason=reason)))
+            with patch.object(window, "load", return_value=dict(systemctl="/bin/systemctl")), \
+                    patch.object(site,"launchers",return_value={}), patch.object(install,"systemctl"), \
+                    patch.object(install,"administer") as enable, \
+                    patch.object(site.subprocess,"check_output",side_effect=failure) as start:
+                with self.assertRaises(expected):
+                    site.activate(SimpleNamespace(), "a"*40)
+                self.assertLess(start.call_args.kwargs["timeout"], 3600)
+                enable.assert_not_called()
 
     def test_failed_first_start_never_enables(self):
         meta = dict(systemctl="/bin/systemctl", python="/usr/bin/python3", receipts="/a", incidents="/b",

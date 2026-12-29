@@ -1,0 +1,389 @@
+"""D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path[:0] = [str(REPO), str(HERE)]
+import controlla_supporto as audit
+import custode_macchina as custode
+import macchina_guest as guest
+import prova_macchina as bench
+import test_prova_macchina as fixture
+from scripts.a5 import consegna, destinazione, endpoints, lettura, machine, services
+from tools.module_release import postgres
+from tools.site_profile import access
+
+PIN = "a"*64
+
+
+class Lab(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_synthetic_round_trip_and_vote_barrier(self):
+        vm = fixture.Fake()
+        banco = bench.Bench(self.work, "qemu", {"qemu": vm.engine})
+        kit = self.work/"kit"
+        kit.mkdir()
+        (kit/"SHA256SUMS").write_bytes(b"synthetic")
+        (kit/"macchina.json").write_text(json.dumps(dict(dnsName="host.example.test", address="10.0.2.15/24",
+                                                           paths=dict(root="/srv/demo"))))
+        def go(*args):
+            command = bench.parser().parse_args(list(args))
+            banco.save(command=command.command)
+            return banco.execute(command)
+        go("immagine")
+        go("crea", "--consegna", str(kit), "--custode-sintetico")
+        for stage in ("deposito", "materiali"):
+            args = ("installa", "--stacca-durante", stage)
+            with patch.object(vm, "ssh", return_value=(255, "APPROVATO iam "+PIN)):
+                self.assertEqual(go(*args), 75)
+                self.assertNotIn("votes", banco.s)
+            vm.status = 75
+            self.assertEqual(go(*args), 75)
+            vm.status = 0
+            self.assertEqual(go(*args), 0)
+            with self.assertRaises(ValueError):
+                go(*args)
+        with self.assertRaises(ValueError):
+            go("installa")
+        self.assertEqual(set(custode.VOTES), bench.VOTES)
+        for key in bench.VOTES:
+            with patch.object(vm, "ssh", return_value=(75, "APPROVATO "+key+" "+PIN)):
+                self.assertEqual(go("installa"), 75)
+        go("installa")
+        go("verifica")
+        for event in ("riavvia", "riavvia", "stacca"):
+            go(event)
+            go("verifica")
+        record = bench.report(banco.s)
+        self.assertTrue(record["staccoVerificato"])
+        self.assertEqual(record["tagli"], ["deposito","materiali"])
+        self.assertEqual(len(record["secondiDalBoot"]), 4)
+        self.assertEqual(vm.events.count("cut"), 3)
+        vm.digest = "b"*64
+        with self.assertRaises(ValueError):
+            go("verifica")
+
+    def test_pending_alone_is_never_an_effect(self):
+        for p in ("journal", "servizi/draft", "state"):
+            (self.work/p).mkdir(parents=True)
+        for phase, filename in (("deposito", "storage"), ("materiali", "m8-init")):
+            (self.work/"journal/servizi.json").write_text(json.dumps(dict(pending=phase)))
+            (self.work/"servizi/draft"/(filename+".json")).write_text(json.dumps(dict(root=str(self.work))))
+            self.assertFalse(guest.effect(self.work, phase))
+            if phase == "deposito":
+                (self.work/"cid").write_text(PIN)
+            else:
+                (self.work/"generation").touch()
+                self.assertFalse(guest.effect(self.work, phase))
+                (self.work/"state/operations.db").touch()
+            self.assertTrue(guest.effect(self.work, phase))
+
+    def test_machine_and_site_guard(self):
+        c = dict(iamKind="keycloak-ouf", dnsName="host.lab.test", domain="api.lab.test",
+                 iamHost="id.lab.test", custodian="laboratorio")
+        cfg = dict(runner=dict(mode="locale", ambiente="laboratorio", custode="laboratorio"))
+        ident = uuid.uuid4()
+        args = [ident.hex, str(ident), ident.hex, c["dnsName"], c, cfg]
+        custode.guard(*args)
+        for index, value in enumerate([uuid.uuid4().hex, str(uuid.uuid4()), "other", "other",
+                                       dict(c, domain="api.invalid"), dict(runner=dict(mode="github"))]):
+            copy = args.copy()
+            copy[index] = value
+            with self.assertRaises(ValueError):
+                custode.guard(*copy)
+
+    def test_vote_binds_phase_source_and_digest(self):
+        work = Path("/lab")
+        msg = f"Verificare il piano A2 /lab/draft/a2.json e depositare {PIN} in /lab/a2-draft.sha256"
+        name, source, pin = custode.request(msg, work, "a2")
+        for line, stage in ((msg,"moduli"), (msg+"\n"+msg,"a2"), (msg.replace("in /lab","in /tmp"),"a2")):
+            with self.assertRaises(ValueError):
+                custode.request(line, work, stage)
+        host = SimpleNamespace(work=work)
+        files = {"module":{"action":"install"}}
+        with patch.object(services, "run", return_value=json.dumps(dict(files=files, planSha256=PIN))):
+            with self.assertRaises(ValueError):
+                custode.calculate(host, name, source)
+        actual = custode.digest(files)
+        with patch.object(services, "run", return_value=json.dumps(dict(files=files, planSha256=actual))):
+            self.assertEqual(custode.calculate(host, name, source), actual)
+            with self.assertRaises(ValueError):
+                custode.calculate(host, name, Path("/other"))
+        host.work = self.work
+        with patch.object(custode, "calculate", return_value=actual), patch.object(machine.seed, "sync_directory"):
+            with self.assertRaises(ValueError):
+                custode.approve(host, (name, source, pin))
+            self.assertFalse(list(self.work.iterdir()))
+            custode.approve(host, (name, source, actual))
+            self.assertEqual((self.work/"a2-draft.sha256").read_text().strip(), actual)
+            with self.assertRaises(FileExistsError):
+                custode.approve(host, (name, source, actual))
+
+    def test_iam_module_gateway_bootstrap_and_human(self):
+        change = dict(additions=["città"])
+        delta = dict(change, approvalSha256=custode.iam_digest(change))
+        self.assertEqual(custode.iam_pin(PIN,[delta]), custode.digest(dict(plan=PIN,changes=[delta["approvalSha256"]])))
+        with self.assertRaises(ValueError):
+            custode.iam_pin(PIN, [dict(delta,additions=[])])
+        host = SimpleNamespace(plan=PIN, created=self.work, work=self.work)
+        module = dict(module="udp", version=1)
+        for role, job, filename, record in (
+            ("bootstrap","banche","apply.result",dict(parent=PIN, plans={})),
+            ("gateway","gateway","gateway.plan",dict(stage="AVVIO")),
+            ("apertura","apertura","gateway.plan",dict(stage="APERTO")),
+            ("udp","udp","plan",dict(plan=module, planSha256=custode.digest(module), status="PLANNED"))):
+            source = services.A2/"state"/custode.local_a2.number(PIN, job)/filename
+            with patch.object(services, "private", return_value=record):
+                self.assertEqual(custode.calculate(host, "rilascio-"+role, source),
+                                 custode.digest(record.get("plan", record)))
+        record["plan"]["version"] += 1
+        with patch.object(services, "private", return_value=record), self.assertRaises(ValueError):
+            custode.calculate(host, "rilascio-udp", source)
+        target = self.work/"authorization.json"
+        plan = dict(bundle={}, bundleSha256=custode.digest({}), proposals=[dict(arguments={},sha256=custode.digest({}))])
+        batch = dict(access=dict(files={target.name:PIN}))
+        host.state = {"done":{"banche":custode.digest(batch)}}
+        with patch.object(services,"private",side_effect=[batch,plan]*3), patch.object(machine,"checked_file",return_value=PIN):
+            pin = custode.calculate(host, "human-active", target)
+            with patch.object(custode, "humans", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                custode.approve(host, ("human-active", target, pin))
+            self.assertFalse((self.work/"human-active.sha256").exists())
+            plan["proposals"][0]["arguments"]["x"] = 1
+            with self.assertRaises(ValueError):
+                custode.calculate(host,"human-active",target)
+
+    def test_clock_only_same_boot_fresh_lab(self):
+        site = dict(custodian="laboratorio", dnsName="guest.lab.test")
+        sample = dict(host=site["dnsName"], boot="current", utc=1000, uptime=4)
+        with patch.object(machine,"run",return_value="no"), patch.object(Path,"exists",return_value=True), \
+             patch.object(Path,"read_text",return_value="current"), patch.object(machine.seed,"private_record",return_value=sample), \
+             patch.object(machine.time,"CLOCK_BOOTTIME",1,create=True), patch.object(machine.time,"clock_gettime",return_value=8,create=True), \
+             patch.object(machine.time,"time",return_value=1004):
+            machine.clock(site)
+            with self.assertRaises(TimeoutError):
+                machine.clock(dict(site,custodian="other"))
+            for k, v in (("boot","old"), ("utc",950), ("uptime",9), ("host","other")):
+                with patch.dict(sample,{k:v}), self.assertRaises(TimeoutError):
+                    machine.clock(site)
+
+    def test_dns_and_absent_control_are_explicit(self):
+        c = dict(address="192.0.2.8/24",dnsName="b.test",domain="a.test",iamHost="i.test")
+        a = dict(privateHost="p.test",exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
+                 control=dict(container="control",port=8080,enabled=False))
+        site = dict(access=a,domain=c["domain"],modules={})
+        entries = consegna.local_hosts(c, site, dict(addresses=dict(gateway="192.0.2.3")))
+        self.assertIn(b"192.0.2.8 i.test\n",entries)
+        self.assertIn(b"192.0.2.3 e.test\n",entries)
+        key = "ouf.gateway.operations.summary"
+        body = dict(uri="/internal/capabilities/v1/execute/"+key,upstream=dict(nodes=[dict(host="control",port=8080)]))
+        source = dict(resources=[dict(kind="routes",id="execute-"+key,body=body)])
+        self.assertEqual(access.transport(site,source)["resources"][0]["body"]["status"],0)
+        self.assertNotIn("status",body)
+        with self.assertRaises(ValueError):
+            access.transport(dict(site,domain="example.org"),source)
+        a["control"].pop("enabled")
+        self.assertEqual(access.transport(site,source),source)
+
+    def test_jdk_loaded_and_inspected_before_storage(self):
+        site = dict(access=dict(storage=dict(renewal=dict(clients={"udp":dict(image=PIN)}))),
+                    modules={"udp":dict(ci=dict(imageId=PIN))})
+        calls = []
+        def run(args, **kw):
+            calls.append(args[2])
+            return SimpleNamespace(returncode=0,stdout=PIN.encode() if len(calls)>1 else b"")
+        with patch.object(destinazione.subprocess, "run",side_effect=run), \
+             patch.object(destinazione.tempfile,"TemporaryFile",return_value=io.BytesIO()), \
+             patch.object(destinazione.contract,"package") as package:
+            destinazione.load_images(self.work,site,dict(images={}))
+            self.assertEqual(calls,["inspect","load","inspect"])
+            package.assert_called_once()
+            site["modules"]["udp"]["ci"]["imageId"] = "other"
+            with self.assertRaises(machine.Stop):
+                destinazione.load_images(self.work,site,dict(images={}))
+
+    def test_temporary_reader_released_on_wait(self):
+        peer = dict(postgresCid=PIN,system="1",network="net",networkId=PIN,subnet="192.0.2.0/24",
+                    container="demo",journal="/journal",planSha256=PIN,dockerSocket="/run/mock")
+        row = dict(status="CREATED",postgresCid=PIN,system="1",module="semantic",database="demo_sem",
+                   instanceSha256=PIN,planSha256=PIN,databaseOid="3",roleOid="4")
+        batch = dict(instanceReceipt=peer,receipts=dict(semantic=row))
+        net = dict(NetworkID=PIN, IPAddress="192.0.2.3")
+        doc = dict(Id=PIN,NetworkSettings=dict(Networks=dict(net=net)))
+        with patch.object(lettura.instance,"approved",return_value=peer), \
+             patch.object(lettura.instance,"system_id",return_value="1"), \
+             patch.object(lettura.ontopia,"file_hash",return_value=PIN), \
+             patch.object(lettura.instance,"Docker") as rt, patch.dict(os.environ, PGSERVICEFILE="before"), \
+             patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr=b"")) as run:
+            rt.return_value.inspect.return_value=doc
+            with self.assertRaises(TimeoutError), lettura.service(self.work,batch,"semantic","catalog"):
+                self.assertNotEqual(os.environ["PGSERVICEFILE"], "before")
+                if os.name == "posix":
+                    text = Path(os.environ["PGSERVICEFILE"]).read_text()
+                    self.assertIn("sslmode=verify-full",text)
+                    self.assertIn("default_transaction_read_only=on",text)
+                raise TimeoutError
+            self.assertEqual(os.environ["PGSERVICEFILE"],"before")
+            grant, revoke = [c.kwargs["input"] for c in run.call_args_list]
+            self.assertIn(b"GRANT SELECT ON ouf_sem.", grant)
+            self.assertNotIn(b"GRANT ALL",grant)
+            self.assertIn(b"NOLOGIN PASSWORD NULL",revoke)
+            self.assertIn(b"REVOKE SELECT",revoke)
+            self.assertFalse(list(self.work.iterdir()))
+            row["database"] = "bad;"
+            with self.assertRaises(machine.Stop):
+                lettura.grants(batch,"semantic",PIN)
+
+    def test_database_probe_uses_pinned_ca(self):
+        bind = dict(target="/trust/ca.pem",source="/demo/root.pem",sha256=PIN)
+        p = dict(generation=dict(role="reader",database="demo"),migration={},nsenter="/bin/nsenter",
+                 install=dict(binds=[bind]))
+        with patch.object(subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b"{}")) as run:
+            postgres.application_identity(p,dict(State=dict(Pid=1)),SimpleNamespace(hostname="db",port=1,password=None),"192.0.2.3")
+            env = run.call_args.kwargs["env"]
+            self.assertEqual((env["PGSSLMODE"],env["PGSSLROOTCERT"]),("verify-full",bind["source"]))
+
+    def test_redaction_both_sides_and_archive(self):
+        marker = "DO_NOT_PRINT"
+        obj = guest.diagnostics(["Fase iam", "Fermo. "+marker, "Fase "+marker, "password="+marker])
+        obj["containers"] = {"iam":"running","postgres":marker,marker:"running"}
+        obj["log"].append(marker)
+        report = bench.diagnosis(json.dumps(obj))
+        self.assertNotIn(marker,json.dumps(report))
+        self.assertEqual(report["contenitori"],dict(iam="running"))
+        failed = guest.diagnostics(["Fase catalogo", "Fermo. Verificare i permessi del lettore "+marker])
+        self.assertEqual(bench.diagnosis(json.dumps(failed))["motivo"], "accesso SQL del lettore rifiutato")
+        self.assertNotIn(marker,json.dumps(failed))
+        path = self.work/"public.zip"
+        with zipfile.ZipFile(path,"w") as archive:
+            archive.writestr("nested/.env",b"synthetic")
+        self.assertEqual(audit.examine((path,"inbox/public.zip")), "segnalazione sulle fonti")
+        path.write_text("PASSWORD="+marker)
+        self.assertIn("riservati",audit.examine((path,"ingressi/example.json")))
+        path.write_text("synthetic")
+        self.assertEqual(audit.examine((path,"ingressi/example.json")),"senza segnalazioni")
+
+    def test_certificate_summary_distinguishes_policy_from_tls(self):
+        items = {role:{"level":None} for role in (*bench.ROLES, "ca", "storage-ca", "authorization")}
+        items["policy"] = dict(level="da verificare")
+        def status():
+            return (json.dumps(dict(items=items), indent=2)+"\npolicy da verificare.\n").encode()
+        guest.certificate_status(75, status())
+        for value in (dict(level=7), dict(level="da verificare"), dict(level=None,phase="in attesa")):
+            with patch.dict(items,{"gateway":value}), self.assertRaises(ValueError):
+                guest.certificate_status(75, status())
+        with self.assertRaises(ValueError):
+            guest.certificate_status(75, status()+b"postgres da verificare.\n")
+
+    def test_probe_failure_survives_without_private_details(self):
+        with patch.object(guest,"inventory",return_value=PIN), patch.object(guest,"run",side_effect=["running",""]), \
+             patch.object(guest,"site_checks",side_effect=guest.ProbeFailure(35)):
+            self.assertEqual(guest.check(False,True,self.work,"-"),35)
+            self.assertIn("ouf-rilasci",bench.ERRORS[35])
+
+    def test_two_distinct_human_decisions(self):
+        host = SimpleNamespace(created=self.work, work=self.work, plan=PIN)
+        path = self.work/"authorization.json"
+        path.write_text('{"bundle":{}}')
+        votes = []
+        for final in (False,True):
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream), self.assertRaises(TimeoutError):
+                services.Host.authorization(host,final)
+            vote = stream.getvalue().split("depositare ")[1].split()[0]
+            target = self.work/("human-active.sha256" if final else "human-bootstrap.sha256")
+            target.write_text(vote)
+            with patch.object(machine,"checked_file"):
+                services.Host.authorization(host,final)
+            votes.append(vote)
+        self.assertNotEqual(*votes)
+        path.write_text('{"bundle":{"version":3}}')
+        with patch.object(machine,"checked_file"), self.assertRaises(machine.Stop):
+            services.Host.authorization(host,True)
+
+    def test_seal_never_skips_current_publication_or_changed_output(self):
+        from tools.site_profile import ontopia_check
+        host = SimpleNamespace(cfg=dict(semanticService="reader"),site={},work=self.work,plan=PIN,
+                               draft=self.work/"draft", created=self.work/"created", live=self.work/"live")
+        host.draft.mkdir()
+        host.live.mkdir()
+        (host.draft/"d213.json").write_text("{}")
+        batch = dict(instanceReceipt={},receipts={},ontopia=dict(phase="ACKED",epoch=2),
+                     recovery=dict(services={},reserveMiB=2048))
+        (host.live/"d213.json").write_text(json.dumps(batch))
+        (self.work/"live.files").write_text(custode.digest([PIN,consegna.hashes(host.live)]))
+        records = dict(instanceReceipt={},bootstrapReceipts={})
+        with patch.object(machine,"checked_file"), patch.object(services.recovery,"check_memory"), \
+             patch.object(services.d213,"database_result",return_value=records), \
+             patch.object(ontopia_check,"publication",side_effect=[TimeoutError,dict(epoch=3),dict(epoch=2)]) as read:
+            with self.assertRaises(TimeoutError):
+                services.Host.compile(host,host.live)
+            with self.assertRaises(machine.Stop):
+                services.Host.compile(host,host.live)
+            self.assertEqual(services.Host.compile(host,host.live),batch)
+            (host.live/"foreign").touch()
+            with self.assertRaises(machine.Stop):
+                services.Host.compile(host,host.live)
+            self.assertEqual(read.call_count,3)
+
+    def test_etcd_and_gateway_use_bound_addresses_and_listener(self):
+        host = Mock(draft=self.work,root=self.work,work=self.work,site=dict(network="unused",
+            access=dict(privateHost="private.test",exchangeHost="exchange.test",privatePort=9443,storage={},
+                        certificates=dict(gateway=dict(uid=123))),
+            recovery=dict(gateway=512,etcd=dict(name="data",network="store",port=3001,memoryMiB=128)),
+            gatewayPort=443))
+        host.a2 = dict(gateway=dict(keyFile=str(self.work/"key"),host="127.0.0.1",port=2001))
+        host.c = dict(network="primary", generation="demo")
+        host.cfg = dict(addresses=dict(etcd="192.0.2.9",gateway="192.0.2.10"),images=dict(etcd="image",apisix="proxy"))
+        host.site["postgres"] = dict(network="primary")
+        app = endpoints.Services(host)
+        app.start = Mock(return_value=PIN)
+        app.data = Mock(return_value=self.work)
+        table = dict(test=1)
+        with patch.object(endpoints,"request",return_value=(200,b'{"health":true}')), \
+             patch.object(endpoints.base,"gateway_env",return_value=[]), patch.object(endpoints.base,"key",return_value=b"synthetic"), \
+             patch.object(endpoints.base,"put"), patch.object(endpoints.base,"apisix",return_value=(dict(apisix={}),{})), \
+             patch.object(endpoints,"load",side_effect=lambda p: {"m8-init.json":dict(root=str(self.work)),
+                 "gateway.json":dict(resources=[]),"tls.json":table}[p.name]), \
+             patch.object(endpoints.ssl,"create_default_context",return_value=Mock()), \
+             patch.object(endpoints.runtime,"inspect",return_value=[PIN]), \
+             patch.object(endpoints.runtime,"publish_listener",side_effect=[ConnectionRefusedError,None]) as listener:
+            self.assertEqual(app.etcd(None),PIN)
+            args = app.start.call_args.args[1]
+            self.assertIn("--entrypoint",args)
+            self.assertIn("--listen-client-urls=http://192.0.2.9:3001",args)
+            with self.assertRaises(TimeoutError):
+                app.apisix(True,None)
+            self.assertEqual(app.apisix(True,None),PIN)
+            listener.assert_called_with(table)
+
+    def test_workflow_no_exports(self):
+        import yaml
+        doc = yaml.safe_load((REPO/".github/workflows/prova-macchina-completa.yml").read_text(encoding="utf-8"))
+        triggers = doc.get("on",doc.get(True))
+        self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
+        self.assertEqual(triggers["push"]["branches-ignore"], ["main"])
+        job, = doc["jobs"].values()
+        self.assertEqual(job["runs-on"],"ubuntu-24.04")
+        self.assertTrue(all(step["timeout-minutes"] > 0 for step in job["steps"]))
+        self.assertNotIn("upload-artifact",json.dumps(job))
+        self.assertEqual(json.dumps(job).count("github.token"),1)
+        commands = "\n".join(step.get("run","") for step in job["steps"])
+        self.assertNotIn("console.log",commands)
+        self.assertIn("riavvia riavvia stacca",commands)
+        self.assertIn("--custode-sintetico",commands)
+        for cmd in ("modello","raccogli","componi","controlla"):
+            self.assertIn('"$KIT" '+cmd,commands)

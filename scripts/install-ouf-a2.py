@@ -733,6 +733,9 @@ def main(argv=None) -> None:
 if __name__ == "__main__":
     try:
         main()
+    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired, ConnectionError):
+        print(json.dumps({"status": "WAITING", "reason": "INSTALL_RETRY"}))
+        sys.exit(75)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.CalledProcessError) as error:
         reason = str(error) if isinstance(error, ValueError) else ""
         reason = reason if re.fullmatch("[A-Z][A-Z0-9_]+", reason) else "INSTALL_INPUT_OR_IO_UNPROVEN"

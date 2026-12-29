@@ -168,9 +168,6 @@ def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, in
     with zipfile.ZipFile(inbox/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
         placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
     values = gateway_defaults(placeholders) | a["gateway"]["values"]
-    adapter = "services.bindings.ouf-source-api-adapter"
-    if adapter in values:
-        values[adapter] = "non-configurato."+zone
     missing = placeholders - computed.keys() - values.keys()
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)

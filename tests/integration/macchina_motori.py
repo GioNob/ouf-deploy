@@ -71,7 +71,8 @@ class Engine:
         s = self.s
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
                               s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
-                              "si" if s["reboots"] else "no"])
+                              "si" if s["reboots"] else "no", s["id"] if s.get("synthetic") else "-",
+                              s.get("mediaPin", "-"), str(int(time.time()))])
         # The minimal guest holds only invented data, its messages explain a stop.
         errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica") else sp.DEVNULL
         with sp.Popen([*self.client(), command], stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors) as p:
@@ -81,7 +82,7 @@ class Engine:
             try:
                 p.stdin.write(GUEST)
                 p.stdin.close()
-                line = p.stdout.readline(128).strip()
+                line = p.stdout.readline(4096).strip()
                 if cut and line == b"TAGLIO" and p.poll() is None:
                     cut()
                     return 0, ""
@@ -140,6 +141,21 @@ class Qemu(Engine):
                      users=[dict(name="ouf-lab", shell="/bin/bash", lock_passwd=True,
                                  sudo="ALL=(ALL) NOPASSWD:ALL",
                                  ssh_authorized_keys=[(f/"client.pub").read_text().strip()])])
+        if self.s.get("synthetic"):
+            # This seed is private to the disposable VM. cloud-init regenerates
+            # /etc/hosts on every boot, so supply the local names at its source.
+            cfg = json.loads((delivery/"macchina.json").read_bytes())
+            site = json.loads((delivery/"ingressi/sito.json").read_bytes())
+            svc = json.loads((delivery/"servizi.json").read_bytes())
+            import sys
+            sys.path.insert(0, str(A5.parents[1]))
+            from scripts.a5.consegna import local_hosts
+            entries = local_hosts(cfg, site, svc)
+            require(entries == (delivery/"ingressi/hosts").read_bytes()
+                    and all(line.endswith(b".test") for line in entries.splitlines()))
+            entries = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n" + entries.decode()
+            cloud.update(manage_etc_hosts=False, write_files=[
+                dict(path="/etc/hosts", permissions="0644", content=entries)])
         (f/"meta").write_text("instance-id: "+self.s["id"]+"\n")
         (f/"user").write_text("#cloud-config\n"+json.dumps(cloud)+"\n")
         run("cloud-localds", "seed.img", "user", "meta", cwd=f)

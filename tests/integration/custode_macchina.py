@@ -1,0 +1,186 @@
+"""Solo nel guest QEMU sintetico. Nessuna decisione viene importata dall'installatore."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path[:0] = [str(REPO), str(HERE)]
+
+from scripts.a5 import lettura, local_a2, machine, services
+from tools.iam_profile.profile import digest as iam_digest
+from tools.module_release.contract import digest
+from tools.site_profile import foundation
+
+VOTES = {
+    "iam": "iam", "a2-draft": "a2", "a2-created": "banche", "a2-live": "catalogo",
+    "rilascio-banche": "banche", "rilascio-bootstrap": "banche",
+    "human-bootstrap": "moduli", "human-active": "moduli",
+    **{"rilascio-"+k: "moduli" for k in ("onboarding", "gateway", "semantic", "udp", "ingestion")},
+    "rilascio-mcp": "apertura", "rilascio-apertura": "apertura",
+}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("Custodia sintetica rifiutata")
+
+
+def guard(identity, machine_id, cloud_id, hostname, c, cfg):
+    require(uuid.UUID(identity).version == 4 and uuid.UUID(machine_id).hex == identity == cloud_id
+            and c["dnsName"] == hostname and c["iamKind"] == "keycloak-ouf"
+            and all(c[k].endswith(".test") for k in ("dnsName", "domain", "iamHost"))
+            and cfg["runner"]["mode"] == "locale"
+            and cfg["runner"]["ambiente"] == cfg["runner"]["custode"] == c["custodian"] == "laboratorio")
+
+
+def request(output, work, pending):
+    requests = []
+    for line in output.splitlines():
+        match = re.fullmatch(r"(?:Verificare il piano A2|Esaminare le aggiunte IAM in|Custode laboratorio, esaminare"
+                             r"|Verificare HUMAN (?:bootstrap|active)) (/\S+) e depositare ([a-f0-9]{64}) in (/\S+)", line)
+        if match:
+            source, pin, target = match.groups()
+            name = Path(target).stem
+            require(name in VOTES and VOTES[name] == pending and work/(name+".sha256") == Path(target))
+            requests.append((name, Path(source), pin))
+    if requests:
+        row, = requests
+        return row
+
+
+def iam_pin(plan, deltas):
+    changes = []
+    for delta in deltas:
+        body = {k:v for k,v in delta.items() if k != "approvalSha256"}
+        require(iam_digest(body) == delta["approvalSha256"])
+        if body["additions"]:
+            changes.append(delta["approvalSha256"])
+    require(changes)
+    return digest(dict(plan=plan, changes=changes))
+
+
+def calculate(host, name, source):
+    if name == "iam":
+        require(source == host.draft)
+        batch = services.private(str(source/"d213.json"))
+        require(digest(batch) == host.state["done"]["distinta"])
+        for filename in ("iam-additions.json", "authorization.json"):
+            require(machine.checked_file(source/filename, mode=0o600) == batch["access"]["files"][filename])
+        return iam_pin(host.plan, host.iam_changes())
+    if name.startswith("a2-"):
+        require(source == host.work/name[3:]/"a2.json")
+        result = json.loads(services.run(sys.executable, "-I", "-B", services.INSTALL, "plan", source))
+        pin = digest(result["files"])
+        require(pin == result["planSha256"] and result["files"])
+        return pin
+    if name.startswith("human-"):
+        require(source == host.created/"authorization.json")
+        batch = services.private(str(host.created/"d213.json"))
+        require(digest(batch) == host.state["done"]["banche"])
+        require(machine.checked_file(source, mode=0o600) == batch["access"]["files"][source.name])
+        plan = services.private(str(source))
+        card, = plan["proposals"]
+        require(digest(plan["bundle"]) == plan["bundleSha256"] and digest(card["arguments"]) == card["sha256"])
+        return digest(dict(stage=name[6:], installation=host.plan, authorization=plan))
+    role = name.removeprefix("rilascio-")
+    job = "banche" if role == "bootstrap" else role
+    filename = ("gateway.plan" if job in ("gateway", "apertura") else
+                "apply.result" if role == "bootstrap" else "plan")
+    require(source == services.A2/"state"/local_a2.number(host.plan, job)/filename)
+    record = services.private(str(source))
+    if job in services.d213.MODULES:
+        require(record["plan"]["module"] == job and record["status"] == "PLANNED"
+                and record["planSha256"] == digest(record["plan"]))
+        return digest(record["plan"])
+    if filename == "gateway.plan":
+        require(record["stage"] == ("AVVIO" if job == "gateway" else "APERTO"))
+    return digest(record)
+
+
+def humans(host, initial):
+    import prova_generale
+    from prova_iam import Lab
+    work, site = host.work, host.site
+    plan = services.private(str(host.created/"authorization.json"))
+    batch = services.private(str(host.created/"d213.json"))
+    cfg = host.cfg["iam"]
+
+    class People(Lab):
+        def read(self, role):
+            if role.startswith("user-"):
+                return foundation.key(work/role).decode()
+            return super().read(role)
+
+    lab = People(work, site, base=host.root, admin=cfg["admin"], callback=cfg["callback"])
+    # The normal realm import creates no HUMAN identities. Use the same Keycloak
+    # administrative API as a site administrator, then the real OAuth/THS flow.
+    if initial:
+        realm = foundation.realm(site, host.created, lab.read, lab.callback, sample_users=True)
+        for person in realm["users"]:
+            username = person["username"]
+            if username not in plan["roles"]:
+                continue
+            # Keycloak canonicalizes usernames (notably the openData role).
+            def find():
+                return lab.admin("users?exact=true&username="+username.lower()).json()
+            if not find():
+                record = {k:v for k,v in person.items() if k != "realmRoles"}
+                lab.admin("users", "POST", json=dict(record, username=username.lower(), email=person["email"].lower()))
+            matches = find()
+            if not matches:
+                raise TimeoutError
+            row, = matches
+            account = "users/"+str(uuid.UUID(row["id"]))
+            user = lab.admin(account).json()
+            require(user["enabled"] and user["username"] == username.lower()
+                    and user["email"] == person["email"].lower()
+                    and all(user["attributes"][k] == v for k,v in person["attributes"].items()))
+            path = account+"/role-mappings/realm"
+            role = lab.admin("roles/"+plan["roles"][username]).json()
+            if not any(r["id"] == role["id"] for r in lab.admin(path).json()):
+                lab.admin(path, "POST", json=[role])
+            require({r["name"] for r in lab.admin(path).json()} & set(plan["roles"].values()) == {role["name"]})
+
+    name = host.cfg["semanticService"]
+    def snapshot():
+        return json.loads(services.run("psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
+                                       "-d", "service="+name, "-f", HERE/"site_authorization.sql",
+                                       wait=True, env=dict(machine.seed.ENV, PGSERVICEFILE=os.environ["PGSERVICEFILE"])))
+
+    with lettura.service(host.root, batch, "onboarding", name):
+        prova_generale.align(work, lab, plan, snapshot, initial=initial)
+
+
+def approve(host, request):
+    name, source, pin = request
+    require(calculate(host, name, source) == pin)
+    if name.startswith("human-"):
+        humans(host, name == "human-bootstrap")
+        require(calculate(host, name, source) == pin)
+    target = host.work/(name+".sha256")
+    with target.open("x", encoding="ascii") as out:
+        out.write(pin+"\n")
+        out.flush()
+        os.fsync(out.fileno())
+    machine.seed.sync_directory(target.parent)
+    return name, pin
+
+
+def review(identity, media, log):
+    require(sys.flags.isolated and os.geteuid() == 0)
+    os.umask(0o077)
+    c = machine.parse((media/"macchina.json").read_bytes())
+    cfg = machine.parse((media/"servizi.json").read_bytes())
+    guard(identity, Path("/sys/class/dmi/id/product_uuid").read_text().strip(),
+          Path("/var/lib/cloud/data/instance-id").read_text().strip(), os.uname().nodename, c, cfg)
+    require(not services.parameters(cfg) and cfg == services.private(str(Path(cfg["machine"]).with_name("servizi.json"))))
+    host = services.Host(cfg)
+    require(not host.errors and host.local and host.c == c and host.state["plan"] == host.plan
+            and host.site["access"]["codeRoot"] == str(REPO))
+    choice = request(log, host.work, host.state["pending"])
+    if choice:
+        return approve(host, choice)

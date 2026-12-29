@@ -173,7 +173,19 @@ def activate(args, commit):
             profile.require(prop("FragmentPath") == str(path) and not prop("DropInPaths")
                             and prop("NeedDaemonReload") == "no", "LOADED_UNIT_CHANGED")
     # The installed CLI serializes with boot, manual operations and the timer.
-    output = subprocess.check_output([str(COMMANDS / "ouf-accendi")], env={"LC_ALL": "C"})
+    try:
+        output = subprocess.check_output([str(COMMANDS / "ouf-accendi")], env={"LC_ALL": "C"}, timeout=3000)
+    except subprocess.CalledProcessError as error:
+        # Retry only failures identified by the installed controller. A changed
+        # identity, an open release or an unrecognised response remains held.
+        try:
+            result = json.loads(error.output)
+        except (ValueError, TypeError):
+            result = None
+        if (error.returncode == 1 and isinstance(result, dict) and result.get("status") == "HELD"
+                and result.get("reason") in ("OPERATION_BUSY", "READINESS_TIMEOUT", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT")):
+            raise TimeoutError from None
+        raise
     started = json.loads(output)
     profile.require(started["status"] == "SUCCEEDED", "START_RECEIPT_REQUIRED")
     args.mode, args.receipt = "enable", started["receipt"]

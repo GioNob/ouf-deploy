@@ -150,6 +150,12 @@ def transport(site, bundle):
             continue
         owner = destinations.get((node["host"], node["port"]))
         require(owner and upstream.get("scheme", "http") in ("http", "https"), "Gateway destination")
+        if owner == "control" and ctrl.get("enabled") is False:
+            require(site["domain"].endswith(".test") and r["id"] in {
+                "execute-ouf.gateway.operations.incidents", "execute-ouf.gateway.operations.summary"
+            } and body.get("uri") == "/internal/capabilities/v1/execute/"+r["id"][8:],
+                    "Gateway control reservation")
+            body["status"] = 0
         path = body.get("uri", "")
         require(path != "/mcp" or owner == "mcp", "MCP destination")
         for prefix, target in (("/api/internal/v1/udp/", "udp"),
@@ -398,7 +404,10 @@ def prepare(site, folder, staging, uids):
     clients, pins = a["clients"], a["pins"]
     fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + (" certificates" if cert else ""))
     fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8")
-    fields(a["control"], "container port")
+    fields(a["control"], "container port" + (" enabled" if "enabled" in a["control"] else ""))
+    require("enabled" not in a["control"] or
+            (a["control"]["enabled"] is False and site["domain"].endswith(".test")
+             and site["origin"].keys() == {"image", "networkId"}), "Control reservation")
     require(type(a["control"]["port"]) is int and 0 < a["control"]["port"] <= 65535, "Control port")
     require(site["audience"] not in clients.values() and len(set(clients.values())) == len(clients) and clients["mcp"] == site["client"]
             and all(contract.matches(contract.NAME, s) for s in [*clients.values(), a["control"]["container"],

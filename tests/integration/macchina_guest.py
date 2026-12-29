@@ -3,7 +3,12 @@ from contextlib import redirect_stdout
 import hashlib
 import http.client
 import json
+import os
+import re
+import uuid
+import tempfile
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import subprocess as sp
@@ -38,10 +43,61 @@ def mount():
     require("ro" in run("findmnt", "-nro", "OPTIONS", "-M", MEDIA).split(","))
 
 
-def install(small, phase, prepare=False):
+LOG = LAB/"installazione.log"
+
+
+def lab_session(identity, pin, stamp):
+    cfg = read(MEDIA/"macchina.json")
+    params = read(MEDIA/"ingressi/parametri.json")
+    require(uuid.UUID(identity).version == 4 and uuid.UUID(
+        Path("/sys/class/dmi/id/product_uuid").read_text().strip()).hex == identity
+        and Path("/var/lib/cloud/data/instance-id").read_text().strip() == identity
+        and hashlib.sha256((MEDIA/"SHA256SUMS").read_bytes()).hexdigest() == pin
+        and params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio"
+        and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
+    now = int(stamp)
+    if abs(time.time()-now) > 10:
+        raise TimeoutError
+    sample = dict(utc=now, uptime=time.clock_gettime(time.CLOCK_BOOTTIME),
+                  boot=BOOT.read_text().strip(), host=cfg["dnsName"])
+    with tempfile.NamedTemporaryFile(dir="/run", delete=False) as f:
+        f.write(json.dumps(sample, sort_keys=True, separators=(",", ":")).encode())
+    os.replace(f.name, "/run/ouf-a5-clock.json")
+
+
+def effect(root, phase):
+    path = root/"journal/servizi.json"
+    if not path.exists() or read(path)["pending"] != phase:
+        return False
+    draft = root/"servizi/draft"
+    if phase == "deposito":
+        cid = Path(read(draft/"storage.json")["root"])/"cid"
+        return cid.is_file() and bool(re.fullmatch("[a-f0-9]{64}", cid.read_text()))
+    if phase == "materiali":
+        m8 = Path(read(draft/"m8-init.json")["root"])
+        return (m8/"generation").is_file() and (m8/"state/operations.db").is_file()
+    return True
+
+
+def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
     mount()
-    sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
-           cwd=MEDIA, stdout=sp.DEVNULL, check=True)
+    if identity != "-":
+        require(not small)
+        os.umask(0o077)
+        LAB.mkdir(mode=0o700, exist_ok=True)
+        try:
+            lab_session(identity, pin, stamp)
+        except TimeoutError:
+            LOG.write_text("Attesa preparazione, orologio\n")
+            return 75
+        if not Path("/var/lib/ouf-a5.json").exists():
+            if (shutil.disk_usage("/").free < 20 << 30 or
+                    os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") < 14 << 30):
+                LOG.write_text("Risorse insufficienti\n")
+                return 2
+    else:
+        sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
+               cwd=MEDIA, stdout=sp.DEVNULL, check=True, timeout=600)
     args = ["bash", "./installa.sh"]
     if small:
         args.append("prepara" if prepare else phase)
@@ -49,18 +105,48 @@ def install(small, phase, prepare=False):
     if not small:
         root = Path(read(MEDIA/"macchina.json")["paths"]["root"])
         journals += (root/"journal/servizi.json",)
-    with sp.Popen(args, cwd=MEDIA, stdout=sp.DEVNULL, stdin=sp.DEVNULL) as child:
+    with (LOG.open("wb") if identity != "-" else open(os.devnull, "wb")) as log, sp.Popen(
+            args, cwd=MEDIA, stdout=log, stderr=sp.STDOUT if identity != "-" else None,
+            env=dict(os.environ, PYTHONUNBUFFERED="1"), stdin=sp.DEVNULL) as child:
         if phase != "-":
+            deadline = time.monotonic() + 6600
             while child.poll() is None:
+                if time.monotonic() >= deadline:
+                    child.kill()
+                    if identity != "-":
+                        log.write(b"\nIn attesa del servizio o della ricevuta\n")
+                    return 75
                 if small:
                     pending = Path("/run/prova977-deposito").exists()
+                elif phase in ("deposito", "materiali"):
+                    pending = effect(root, phase)
                 else:
                     pending = any(p.is_file() and read(p)["pending"] == phase for p in journals)
                 if pending and child.poll() is None:
                     print("TAGLIO", flush=True)
                     break
                 time.sleep(.05)
-        rc = child.wait()
+        try:
+            rc = child.wait(timeout=6600)
+        except sp.TimeoutExpired:
+            child.kill()
+            if identity != "-":
+                log.write(b"\nIn attesa del servizio o della ricevuta\n")
+            return 75
+    if rc == 75 and identity != "-" and (root/"journal/servizi.json").exists():
+        code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
+        sys.path.insert(0, str(code/"tests/integration"))
+        import custode_macchina
+        with LOG.open("a") as out, redirect_stdout(out):
+            try:
+                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"))
+            except (TimeoutError, ConnectionError, sp.TimeoutExpired):
+                return 75
+            except Exception:
+                print("Custode sintetico: decisione rifiutata")
+                return 2
+        if vote:
+            print("APPROVATO", *vote)
     return rc if rc in (0, 75) else 2
 
 
@@ -117,6 +203,21 @@ def expected_levels(root, profile):
     return levels
 
 
+def certificate_status(status, output):
+    # 'stato' prints a complete JSON document followed by summary lines.
+    # The volatile policy observation is independent and is verified via
+    # Authorization and IAM below. No TLS row can be missing or pending.
+    text = output.decode()
+    data, end = json.JSONDecoder().raw_decode(text)
+    items = data["items"]
+    require({"ca", "storage", "storage-ca", "gateway", "iam", "public", "postgres", "m8"} <= items.keys())
+    require(all(row["level"] is None and not row.get("pending") and row.get("phase") != "in attesa"
+                for key, row in items.items() if key != "policy"))
+    lines = text[end:].strip().splitlines()
+    require((status == 0 and not lines) or (status == 75 and lines == ["policy da verificare."]
+            and items["policy"]["level"] == "da verificare"))
+
+
 def inventory(small, restart, root=None):
     if small:
         unit = "banco.service"
@@ -129,7 +230,8 @@ def inventory(small, restart, root=None):
             require(run("systemctl", "is-enabled", timer) == "enabled")
             require(run("systemctl", "is-active", timer) == "active")
         run("ouf-stato")
-        run("ouf-certificati", "stato")
+        certs = sp.run(["ouf-certificati", "stato"], capture_output=True, timeout=90)
+        certificate_status(certs.returncode, certs.stdout)
         profile = read(PROFILE)
         ids = profile["generation"]["active"]
         levels = expected_levels(root, profile)
@@ -170,13 +272,76 @@ def web():
                 require(response.status == 200 and response.read(1024) == body)
 
 
+class ProbeFailure(Exception):
+    pass
+
+
 def site_checks(root):
-    site = read(root/"inbox/sito.json")
-    import prova_generale as lab
-    with redirect_stdout(sys.stderr):
-        for module in lab.MODULES:
-            lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module)
-        lab.site_access.live(site, root)
+    # Report the failing probe by its stable number, never its raw exception.
+    point = 22
+    try:
+        site = read(root/"inbox/sito.json")
+        import prova_generale as lab
+        with redirect_stdout(sys.stderr):
+            for module in lab.MODULES:
+                point = 24 + ("onboarding", "semantic", "udp", "ingestion", "mcp").index(module)
+                lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module)
+            point = 29
+            lab.site_access.live(site, root, internet=False)
+            from tools.cert_autorenew import runtime
+            from tools.storage import generation
+            from prova_iam import Lab
+            from tools.site_profile import authorization_step
+            from scripts.a5.endpoints import request
+            work = root/"servizi"
+            batch = read(work/"live/d213.json")
+            point = 30
+            store = read(work/"live/storage.json")
+            base = Path(store["root"])
+            generation.site.configure(base/"site.json")
+            generation.verify(store, read(base/store["configDir"]/"s3.json"), False)
+            point = 31
+            runtime.ready(read(root/"tls.json"), "m8", 5)
+            cfg = read(MEDIA/"servizi.json")
+            point = 32
+            etcd = site["recovery"]["etcd"]
+            status, body = request(cfg["addresses"]["etcd"], etcd["port"], "/health")
+            require(status == 200 and str(json.loads(body)["health"]).lower() == "true")
+            point = 33
+            class User(Lab):
+                def read(self, role):
+                    if role.startswith("user-"):
+                        return (work/role).read_text()
+                    return super().read(role)
+            user = User(work, site, base=root, callback=cfg["iam"]["callback"], admin=cfg["iam"]["admin"])
+            login = user.login(user.public+"/oauth2/authorization/ouf-ths",
+                               user.public+"/login/oauth2/code/ouf-ths")
+            user.send(login)
+            page = user.send(user.public+"/trusted-human/authorization/")
+            require(page.status_code == 200 and "text/html" in page.headers["Content-Type"] and page.content)
+            point = 34
+            plan = read(work/"created/authorization.json")
+            active = authorization_step.administrative(
+                dict(method="GET", path=authorization_step.API+"/policies/active"), user.public, user.bearer, user.send)
+            authorization_step.check_policy(plan, active["policy"], 2)
+            require(user.iam_state(plan)["bootstrap"] is False)
+            point = 35
+            releases = json.loads(run(sys.executable, "-I", "-B", Path(site["access"]["codeRoot"])/"scripts/ouf-rilasci",
+                                      "--json"))
+            require(not releases["errori"] and {r["modulo"] for r in releases["moduli"]} == set(batch["modules"])
+                    and all(r["inUso"] and not r["daGuardare"] for r in releases["moduli"]))
+            point = 36
+            peer = batch["instanceReceipt"]
+            require(lab.instance.system_id(peer, peer["postgresCid"]) == peer["system"])
+            result = run(*lab.instance.local(peer, peer["postgresCid"]), "-d", batch["receipts"]["semantic"]["database"],
+                         "-v", "tenant="+site["tenant"],
+                         data="""SELECT o.state, o.catalog_hash, l.epoch FROM ouf_sem.row_model_live_catalog l
+                             JOIN ouf_sem.row_model_catalog_outbox o USING(tenant_id,epoch,publication_set_id)
+                             WHERE l.tenant_id=:'tenant' ORDER BY l.epoch DESC LIMIT 1;""")
+            delivery = batch["ontopia"]
+            require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}")
+    except Exception:
+        raise ProbeFailure(point) from None
 
 
 def check(small, restart, root, nonce):
@@ -195,6 +360,8 @@ def check(small, restart, root, nonce):
             web()
         else:
             site_checks(root)
+    except ProbeFailure as failure:
+        return failure.args[0]
     except Exception:
         return 22
     try:
@@ -206,7 +373,64 @@ def check(small, restart, root, nonce):
     return 0
 
 
-def main(action, mode, boot, phase, path, nonce, restart):
+def diagnostics(lines):
+    rules = (("Fermo. Verificare reti A5", "rete"), ("Fermo. Reti diverse", "rete"),
+             ("Fermo. Verificare motore", "motore"), ("Fermo. Caricare e verificare", "immagine"),
+             ("Fermo. Uscita D-213 cambiata", "distinta"), ("Fermo. Riconciliare sito", "distinta"),
+             ("Fermo. Verificare i permessi del lettore", "lettore"),
+             ("Fermo. Verificare il profilo del deposito", "deposito"),
+             ("Manca il file o il comando", "dipendenza"),
+             ("Risorse insufficienti", "risorse"), ("Custode sintetico:", "custode"), ("Verificare il comando", "comando"),
+             ("Verifica della macchina", "input"), ("Verificare la consegna", "supporto"),
+             ("Fermo. APT", "apt"), ("Fermo. Verificare distinta", "distinta"),
+             ("Fermo. A2", "a2"), ("Fermo. Comando", "comando"),
+             ("Fermo. Verificare la prima emissione", "certificati"),
+             ("Fermo. Verificare sincronizzazione", "clock"), ("Fermo.", "piano"),
+             ("Controllare input", "input"), ("In attesa", "attesa"),
+             ("Esaminare le aggiunte IAM", "iam-voto"), ("Verificare il piano A2", "a2"),
+             ("Attesa preparazione", "clock"), ("Verificare HUMAN", "custode"),
+             ("Custode laboratorio,", "a2"), ("Prossimo passo", "a2"))
+    result = dict(phase="", reason="fase", log=[], containers={})
+    for line in lines:
+        if re.fullmatch("Fase [a-z]+", line):
+            result["phase"] = line.split()[1]
+            result["reason"] = "fase"
+            result["log"].append("fase:"+result["phase"])
+        for prefix, code in rules:
+            if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
+                result["reason"] = code
+                result["log"].append(code)
+                break
+    result["log"] = result["log"][-12:]
+    return result
+
+
+def diagnose(root):
+    lines = []
+    if LOG.exists():
+        with LOG.open("rb") as stream:
+            stream.seek(max(0, LOG.stat().st_size-65536))
+            lines = stream.read().decode(errors="replace").splitlines()
+    data = diagnostics(lines)
+    for journal in (Path("/var/lib/ouf-a5.json"), root/"journal/servizi.json"):
+        if journal.exists() and read(journal)["pending"]:
+            data["phase"] = read(journal)["pending"]
+    draft = root/"servizi/draft/d213.json"
+    if draft.exists():
+        roles = {v["name"]:k for k,v in read(draft)["recovery"]["services"].items()}
+        try:
+            for row in run("docker","ps","-a","--format","{{.Names}} {{.State}}").splitlines():
+                name, status = row.split()
+                if name in roles:
+                    data["containers"][roles[name]] = status
+        except (OSError, sp.SubprocessError):
+            pass
+    if (root/"journal/servizi.json").exists() and "avvio" in read(root/"journal/servizi.json")["done"]:
+        data.update(phase="avvio", reason="installata")
+    print(json.dumps(data))
+
+
+def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-", stamp="0"):
     small = mode == "minima"
     current = BOOT.read_text().strip()
     if action == "boot":
@@ -218,10 +442,14 @@ def main(action, mode, boot, phase, path, nonce, restart):
     if action in ("reboot", "poweroff"):
         run("systemctl", action)
     elif action in ("installa", "prepara"):
-        return install(small, phase, action == "prepara")
+        return install(small, phase, action == "prepara", identity, pin, stamp)
     elif action == "scrivi":
         writes(small, nonce)
+    elif action == "diagnosi":
+        diagnose(Path(path))
     elif action == "verifica":
+        if not small:
+            mount()
         return check(small, restart == "si", Path(path), nonce)
     else:
         return 2

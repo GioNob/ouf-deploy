@@ -88,6 +88,20 @@ class Delivery(unittest.TestCase):
         kit.save(self.param,kit.encode({k:self.p[k] for k in kit.SITE}))
         self.enterContext(patch("subprocess.run", side_effect=AssertionError("offline")))
 
+    def test_isolated_lab_delivery(self):
+        from tools.release_kit.safety import check_file
+        params = dict(kit.read(self.param), address="10.0.2.15/24", dnsName="banco.vm.test")
+        self.param.write_bytes(kit.encode(params))
+        kit.build(self.folder, self.param)
+        kit.build(self.folder)
+        for filename in set(kit.hashes(self.folder)) - self.data["files"].keys():
+            check_file(self.folder/filename, filename)
+        hosts = (self.folder/"ingressi/hosts").read_text().splitlines()
+        self.assertIn("10.0.2.15 banco.vm.test", hosts)
+        self.assertTrue(all(line.endswith(".test") for line in hosts))
+        self.assertFalse(kit.read(self.folder/"ingressi/sito.json")["access"]["control"]["enabled"])
+        self.assertEqual(kit.read(self.folder/"servizi.json")["runner"]["mode"], "locale")
+
     def test_round_trip(self):
         folder = self.folder
         kit.check_raw(self.p,folder,self.data,kit.hashes(folder))

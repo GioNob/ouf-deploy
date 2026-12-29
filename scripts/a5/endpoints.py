@@ -149,7 +149,8 @@ class Services:
         image = self.images["etcd"]
         url = f"http://{ip}:{store['port']}"
         args = ["--network",store["network"],"--ip",ip,"--memory",str(store["memoryMiB"])+"m",
-                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",image,
+                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",
+                "--entrypoint","/usr/local/bin/etcd",image,
                 "--data-dir=/data","--listen-client-urls="+url,"--advertise-client-urls="+url]
         cid = self.start("etcd",args,image,expected)
         code, body = request(ip,store["port"],"/health")
@@ -197,7 +198,12 @@ class Services:
         cid = self.start(role,args,image,expected)
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
         if private:
-            runtime.publish_listener(load(self.root/"tls.json"),cid)
+            table = load(self.root/"tls.json")
+            require(runtime.inspect(table, "gateway")[0] == cid, "Identità Gateway cambiata")
+            try:
+                runtime.publish_listener(table)
+            except (ConnectionError, http.client.RemoteDisconnected, runtime.flow.Pending):
+                raise TimeoutError from None
             ctx.load_cert_chain(folder/"gateway.pem",folder/"gateway.key")
         port = a["privatePort"] if private else self.s["gatewayPort"]
         try:

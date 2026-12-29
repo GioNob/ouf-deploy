@@ -11,6 +11,7 @@ if __name__ == "__main__":
 
 from scripts.a5 import consegna as kit, machine as m
 from scripts.a5.machine import require, seed
+from tools.module_release import contract
 from tools.site_profile import foundation, ontopia
 
 
@@ -44,7 +45,7 @@ def complete(site, c, receipt):
 def checkout(folder, code, commit):
     def git(path, *args):
         return subprocess.check_output(["git","-C",path,*args], env=dict(seed.ENV, GIT_NO_LAZY_FETCH="1",
-                                        GIT_NO_REPLACE_OBJECTS="1")).decode().strip()
+                                        GIT_NO_REPLACE_OBJECTS="1"), timeout=600).decode().strip()
     if not os.path.lexists(code):
         with tempfile.TemporaryDirectory(dir=code.parent) as tmp:
             stage = Path(tmp)/"deploy"
@@ -61,6 +62,34 @@ def checkout(folder, code, commit):
     seed.trusted(code/".git")
     require(git(code,"rev-parse","HEAD") == commit and not git(code,"status","--porcelain","--","scripts","tools"),
             "Ripristinare il clone deploy approvato")
+
+
+def load_images(folder, site, data):
+    def loaded(ident):
+        p = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", ident],
+                           capture_output=True, timeout=30, env=seed.ENV)
+        return p.returncode == 0 and p.stdout.decode().strip() == ident
+
+    def load(ident, archive):
+        result = subprocess.run(["docker", "image", "load"], stdin=archive, env=seed.ENV,
+                                capture_output=True, timeout=600)
+        if result.returncode:
+            raise TimeoutError
+        require(loaded(ident), "Verificare ID immagine caricata")
+
+    for role, ident in data["images"].items():
+        if not loaded(ident):
+            with (folder/"immagini"/(role+".tar")).open("rb") as archive:
+                load(ident, archive)
+    # SeaweedFS uses the actual client JDKs before A2 creates any modules.
+    for role, client in site["access"]["storage"]["renewal"]["clients"].items():
+        ci = site["modules"][role]["ci"]
+        require(client["image"] == ci["imageId"], "Immagine JDK diversa dal modulo")
+        if not loaded(client["image"]):
+            with tempfile.TemporaryFile(dir="/var/tmp") as archive:
+                contract.package(dict(ci=ci, inbox=str(folder/"inbox")), archive)
+                archive.seek(0)
+                load(client["image"], archive)
 
 
 def install(folder):
@@ -91,7 +120,7 @@ def install(folder):
     if "archive" in cfg["runner"]:
         copy(folder/"pacchetti/runner.tgz", Path(cfg["runner"]["archive"]), 0o644)
     if not os.path.lexists(marker):
-        subprocess.run([sys.executable,"-I","-B",m.HERE/"machine.py","prepara",cfg["machine"]], check=True)
+        subprocess.run([sys.executable,"-I","-B",m.HERE/"machine.py","prepara",cfg["machine"]], check=True, timeout=2700)
         foundation.put(marker, pin)
     m.checked_file(marker, mode=0o600)
     require(marker.read_bytes() == pin, "Verificare la consegna preparata")
@@ -105,15 +134,8 @@ def install(folder):
     for path in (folder/"inbox").iterdir():
         copy(path, root/"inbox"/path.name)
     foundation.put(Path(cfg["site"]), kit.encode(complete(site, c, receipt)))
-    for role, ident in data["images"].items():
-        def loaded():
-            result = subprocess.run(["docker","image","inspect","-f","{{.Id}}",ident],
-                                    capture_output=True, env=seed.ENV)
-            return result.returncode == 0 and result.stdout.decode().strip() == ident
-        if not loaded():
-            seed.run("docker","image","load","--input",folder/"immagini"/(role+".tar"))
-            require(loaded(), "Verificare ID immagine "+role)
-    return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"])
+    load_images(folder, site, data)
+    return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
 
 
 if __name__ == "__main__":

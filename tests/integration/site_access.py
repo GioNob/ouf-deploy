@@ -61,7 +61,7 @@ def bundle(site, folder, checkout):
         print(json.dumps(pins, sort_keys=True))
 
 
-def live(site, folder, *, successor=None):
+def live(site, folder, *, successor=None, internet=True):
     urls = access.origins(site)
     ca = folder / "ca.pem"
     require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
@@ -88,7 +88,10 @@ def live(site, folder, *, successor=None):
     actual = json.loads(request(public+"/.well-known/oauth-protected-resource"))
     require(actual == json.loads(access.oauth(issuer, public)["gateway.publicMcpMetadataJson"]), "APISIX metadata")
     request(public+"/mcp", "POST", (401, 403))
-    request(public+site["access"]["openData"]["path"]+"/", "HEAD")
+    if internet:
+        request(public+site["access"]["openData"]["path"]+"/", "HEAD")
+    else:
+        request(public+site["access"]["openData"]["path"]+"/", "HEAD", (404,))
     print("Keycloak discovery, MCP metadata, denial and open data HEAD verified")
 
 

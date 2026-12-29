@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("a5_guest", HERE / "installer-seed.guest.py")
@@ -30,7 +31,9 @@ STATE = Path("/var/lib/ouf-a5.json")
 STEPS = ("pacchetti", "utenti", "docker", "reti", "autorita", "materiali")
 PACKAGES = (*seed.PACKAGES, "ca-certificates", "iproute2", "iptables", "nftables", "diffutils",
             "python3", "python3-yaml", "python3-requests", "python3-jsonschema",
-            "postgresql-client-17", "openjdk-21-jdk-headless", "openssh-server", "curl")
+            "postgresql-client-17", "openjdk-21-jdk-headless", "openssh-server", "curl",
+            "procps", "kmod", "e2fsprogs", "xz-utils", "passwd", "systemd", "systemd-sysv",
+            "udev", "libpam-systemd", "systemd-timesyncd")
 BINARIES = ("/usr/bin/docker", "/usr/bin/dockerd", "/usr/bin/docker-init", "/usr/bin/docker-proxy",
             "/usr/bin/runc", "/usr/local/bin/containerd", "/usr/local/bin/containerd-shim-runc-v2",
             "/usr/local/bin/ctr", "/etc/systemd/system/docker.service", "/etc/systemd/system/containerd.service")
@@ -179,6 +182,7 @@ def converge(c, host, apply):
             require(current is None, "Risorse preesistenti nella fase " + step)
     if apply:
         for step in STEPS[len(done):]:
+            print("Fase", step, flush=True)
             state["pending"] = step
             host.save(state)
             if host.observe(step) is None:
@@ -262,6 +266,22 @@ def private_directory(path, uid=0, gid=0):
 
 def run(*args):
     return seed.run(*args).decode().strip()
+
+
+def clock(c):
+    if run("timedatectl", "show", "-p", "NTPSynchronized", "--value") == "yes":
+        return
+    # In an isolated lab the custodian can supply a fresh UTC observation over
+    # the authenticated management channel. Never set the clock or fake NTP.
+    ref = Path("/run/ouf-a5-clock.json")
+    if c["custodian"] == "laboratorio" and c["dnsName"].endswith(".test") and ref.exists():
+        sample = seed.private_record(ref)
+        elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - sample["uptime"]
+        if (sample["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                and sample["host"] == c["dnsName"] and 0 <= elapsed <= 3600
+                and abs(time.time() - sample["utc"] - elapsed) <= 10):
+            return
+    raise TimeoutError("Attesa sincronizzazione orologio")
 
 
 def installed():
@@ -486,11 +506,10 @@ class Host:
         release = platform.freedesktop_os_release()
         require(release["ID"] == "debian" and release["VERSION_ID"] == "13"
                 and run("dpkg", "--print-architecture") == "amd64", "Serve Debian 13 amd64")
-        require(sys.version.split()[0] == c["python"], "Serve Python " + c["python"])
+        require(sys.version_info[:2] == (3, 13), "Serve Python 3.13 per il bootstrap Debian")
         os.close(os.pidfd_open(os.getpid()))
         require(os.uname().nodename == c["dnsName"], "Nome macchina diverso da dnsName")
-        require(run("timedatectl", "show", "-p", "NTPSynchronized", "--value") == "yes",
-                "Sincronizzare l’orologio prima di emettere certificati")
+        clock(c)
         ips = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global"))
         check_uplink(c, ips, json.loads(run("ip", "-j", "-4", "route", "show")),
                      "reti" in state["done"] or state["pending"] == "reti")
@@ -521,7 +540,9 @@ class Host:
             current = installed()
             if pending_packages(c, current, started) or packages(c, self.bundle, current):
                 return None
-            run("/usr/bin/python3", "-I", "-B", "-c", "import requests, yaml, jsonschema")
+            require(run("/usr/bin/python3", "-I", "-B", "-c",
+                        "import requests, yaml, jsonschema, platform; print(platform.python_version())")
+                    == c["python"], "Versione Python diversa dopo la transazione APT")
             run("psql", "--version")
             run("javac", "-version")
             return True
@@ -615,8 +636,9 @@ Dopo la consegna ai servizi non ripetere la preparazione della macchina vuota.""
         print("Fermo.", exc, file=sys.stderr)
     except FileNotFoundError as exc:
         print("Manca il file o il comando", exc.filename, file=sys.stderr)
-    except BlockingIOError:
-        print("Preparazione già in corso", file=sys.stderr)
+    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired):
+        print("Attesa preparazione, orologio o comando locale", file=sys.stderr)
+        return 75
     except seed.Held as exc:
         print("Controllo A5 fallito", exc, file=sys.stderr)
     except subprocess.CalledProcessError as exc:
