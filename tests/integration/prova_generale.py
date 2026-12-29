@@ -1073,7 +1073,8 @@ def check(root, site, cfg, label):
             print("OK",name)
         except Exception as exc:
             # Our own messages are fixed texts. Any other exception shows only its type.
-            reason("manca "+name+" "+type(exc).__name__+" "+(str(exc) if type(exc) is ValueError else ""))
+            reason("manca "+name+" "+type(exc).__name__+" "+(str(exc) if type(exc) is ValueError
+                   or type(exc) is TimeoutError and re.fullmatch("HTTP_[A-Z0-9_]{1,60}", str(exc)) else ""))
             missing.append(exc)
     print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
     if any(isinstance(exc,ValueError) for exc in missing):

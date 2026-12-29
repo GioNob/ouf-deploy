@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import sys
@@ -69,12 +70,14 @@ def live(site, folder, *, successor=None):
 
     def request(url, method="GET", statuses=(200,), body=None):
         parsed = urlsplit(url)
+        stage = "ISSUER" if url.startswith(urls["issuer"]) else "PUBLIC_" + (
+            re.sub("[^A-Z]", "_", parsed.path.strip("/").upper())[:30])
         conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=10, context=context)
         try:
             conn.request(method, parsed.path, body and json.dumps(body), {"Content-Type":"application/json"} if body else {})
             response = conn.getresponse()
             if response.status in (408, 429, 500, 502, 503, 504):
-                raise TimeoutError
+                raise TimeoutError(f"HTTP_{response.status}_{method}_{stage}")
             require(response.status in statuses, f"{method} {'issuer' if url.startswith(urls['issuer']) else 'public'}"
                     f"{parsed.path.replace('/', ' ')} HTTP {response.status}")
             return response.read(1048576)
