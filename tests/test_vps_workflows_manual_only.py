@@ -31,6 +31,7 @@ SPARSE_JOBS = {
     "semantic-a2-cutover": "plan apply migrate sign",
     "semantic-database-migration": "plan",
     "source-api-quota": "plan",
+    "semantic-module-release": "plan apply migrate rollback",
     "udp-module-release": "plan apply migrate rollback",
     "vertical-mock-admin": "intent",
     "vertical-mock-module-release": "plan apply",
@@ -126,7 +127,7 @@ class ManualVpsWorkflows(unittest.TestCase):
 
     def test_release_plan_runs_on_vps_and_only_mutations_use_environment(self):
         for name in ("onboarding-module-release", "mcp-module-release", "udp-module-release",
-                     "ingestion-module-release", "vertical-mock-module-release",
+                     "semantic-module-release", "ingestion-module-release", "vertical-mock-module-release",
                      "gateway-authority-module-release", "gateway-iam-adapter-module-release",
                      "gateway-source-api-module-release", "gateway-analysis-batch-module-release", "gateway-release",
                      "semantic-a2-cutover", "semantic-database-migration", "source-api-quota"):
@@ -138,7 +139,7 @@ class ManualVpsWorkflows(unittest.TestCase):
                 if name not in SEPARATE_REVIEWS:
                     for phase in jobs.keys() - {"intent", "plan"}:
                         self.assertEqual(jobs[phase]["environment"], "ouf-vps-privileged", phase)
-                if name in ("onboarding-module-release", "udp-module-release", "ingestion-module-release"):
+                if name in ("onboarding-module-release", "udp-module-release", "semantic-module-release", "ingestion-module-release"):
                     self.assertEqual(jobs["plan"]["if"], "inputs.return_plan == ''")
                     rollback = jobs["rollback"]
                     self.assertEqual(rollback["needs"], "intent")

@@ -36,14 +36,14 @@ def encode(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
 
-def derive(source, destination, ci, tag, broken):
+def derive(source, destination, ci, tag, broken, version):
     """Preserve every layer. Recompute the Docker and OCI descriptors, including tag."""
     metadata, _ = contract.image_metadata(source, False)
     entry, = json.loads(metadata["manifest.json"])
     old = entry["Config"]
     image = json.loads(metadata[old])
     config = image["config"]
-    config["Labels"]["org.opencontainers.image.version"] = "banco-1121"
+    config["Labels"]["org.opencontainers.image.version"] = "banco-"+str(version)
     if broken:
         # Keep the real TLS probe unchanged. The candidate no longer serves that URL.
         config.setdefault("Env", []).append("MANAGEMENT_ENDPOINTS_WEB_BASEPATH=/banco-1121")
@@ -88,9 +88,9 @@ def package(profile, work, number):
     with tempfile.TemporaryFile(dir=work) as source:
         facts = contract.package(profile, source)
         source.seek(0)
-        name = "ouf-banco-"+module
+        name = "ouf-banco-"+module+"-"+str(number)
         tag = name+":"+facts["testedCommit"]
-        ident = derive(source, archive, ci, tag, module == BROKEN)
+        ident = derive(source, archive, ci, tag, module == BROKEN, number)
     with zipfile.ZipFile(inbox/(ci["zipSha256"]+".zip")) as original:
         manifest = json.loads(original.read("manifest.json"))
     with archive.open("rb") as stream:
@@ -120,24 +120,26 @@ def package(profile, work, number):
                 runId=number, artifactId=number, runAttempt=1)
 
 
-def prepare(root, code, nonce):
+def prepare(root, code, nonce, modules, revision):
     work = root/"journal"/("banco-"+nonce)
-    work.mkdir(mode=0o700)
+    work.mkdir(mode=0o700, exist_ok=revision > 1)
     openssl = "/usr/bin/openssl"
     key, public = work/"firma", work/"firma.der"
-    subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
-    subprocess.run([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER", "-out", public], check=True)
+    if revision == 1:
+        subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
+        subprocess.run([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER", "-out", public], check=True)
     signer = dict(privateKey=str(key), publicKey=dict(path=str(public), sha256=sha(public.read_bytes())))
     policy = identity.read(A2/"profile.json")
-    require("moduleReleases" not in policy and "d213Gateway" in policy)
+    prior = policy.pop("moduleReleases", {})
+    require(bool(prior) == (revision > 1) and "d213Gateway" in policy)
     releases = policy["moduleReleases"] = {}
-    for i, module in enumerate((*TARGETS, BROKEN), 1):
+    for i, module in enumerate(modules, 1):
         p = policy["modules"][module]
         require(p["inbox"] == str(root/"inbox") and p["journal"] == str(root/"journal"))
-        ci = package(p, work, 10**19+i)
-        releases[module] = dict(ci=ci, receiptSigning=signer, rollbackCompatible=True, retainedName=p["container"]+"-prima",
-                                failedName=p["container"]+"-respinto")
-    target = work/"a2.json"
+        ci = package(p, work, 10**19+10*revision+i)
+        releases[module] = dict(ci=ci, receiptSigning=signer, rollbackCompatible=True, retainedName=p["container"]+"-prima-"+str(revision),
+                                failedName=p["container"]+"-respinto-"+str(revision))
+    target = work/f"a2-{revision}.json"
     save(target, policy)
     cmd = [sys.executable, "-I", "-B", code/"scripts/install-ouf-a2.py"]
     plan = json.loads(subprocess.check_output([*cmd, "plan", target]))
@@ -145,6 +147,7 @@ def prepare(root, code, nonce):
     require(changes == {str(A2/"profile.json"): "replace"})
     subprocess.run([*cmd, "apply", target, "--plan-sha256", plan["planSha256"]],
                    stdout=subprocess.DEVNULL, check=True)
+    policy["moduleReleases"] = prior | releases
     require(identity.read(A2/"profile.json") == policy)
     return policy
 
@@ -170,19 +173,30 @@ def synthetic_job(cfg, req):
     }.__getitem__
 
 
-def dispatch(cfg, req, interrupt=None):
+def dispatch(cfg, req, interrupt=None, *, before_pointer=False):
     with identity.release_locks([dict(executorRoot=A2)], exclusive=True):
         entry = runpy.run_path("/usr/local/sbin/ouf-a2")
         require(cfg == entry["complete_policy"](A2))
         reader = synthetic_job(cfg, req)
         if interrupt:
-            from module_operation import close_history
+            from module_operation import close_history, save as publish
+            pointer = STATE/("module-"+req["module"]+".ready")
 
             def pause(frame, event, arg):
-                if event == "call" and frame.f_code is close_history.__code__:
+                if event != "call":
+                    return
+                if before_pointer:
+                    if frame.f_code is not publish.__code__ or frame.f_locals["path"] != pointer:
+                        return
+                    require(not pointer.exists())
+                    sys.setprofile(None)
+                    interrupt(frame.f_locals["value"])
+                elif frame.f_code is close_history.__code__:
                     sys.setprofile(None)
                     interrupt()
-                    raise ValueError("Taglio mancato")
+                else:
+                    return
+                raise ValueError("Taglio mancato")
 
             sys.setprofile(pause)
         try:
@@ -191,11 +205,11 @@ def dispatch(cfg, req, interrupt=None):
             sys.setprofile(None)
 
 
-def release(cfg, module, interrupt=None):
+def release(cfg, module, interrupt=None, *, before_pointer=False, predecessor=None):
     from module_release import operation
     import mandate
     from store import read
-    run = str(10**19 + int(contract.digest([cfg["commit"], module, "1121"])[:15], 16))
+    run = str(10**19 + int(contract.digest([cfg["commit"], module, cfg["moduleReleases"][module]["ci"]["zipSha256"]])[:15], 16))
     req = dict(operation="module-release", module=module, run=run, phase="plan",
                attempt="1", commit=cfg["commit"])
     req["digest"] = mandate.intent(req)
@@ -203,7 +217,7 @@ def release(cfg, module, interrupt=None):
     spec = cfg["moduleReleases"][module]
     p = cfg["modules"][module]
     require(planned["status"] == "PLANNED" and planned["candidateImageId"] == spec["ci"]["imageId"]
-            and planned["predecessorImageId"] == p["ci"]["imageId"])
+            and planned["predecessorImageId"] == (predecessor or p["ci"]["imageId"]))
     stamp = planned["digest"]
     tx = Path(p["journal"])/stamp
     stage = dispatch(cfg, dict(req, phase="apply", digest=stamp))
@@ -212,7 +226,7 @@ def release(cfg, module, interrupt=None):
     candidate = read(tx/"created.json")["cid"]
     target = dict(run=run, phase="migrate", planSha256=stamp)
     try:
-        result = dispatch(cfg, dict(req, phase="migrate", digest=stage["digest"]), interrupt)
+        result = dispatch(cfg, dict(req, phase="migrate", digest=stage["digest"]), interrupt, before_pointer=before_pointer)
     except mandate.Held:
         if module != BROKEN:
             raise
@@ -234,15 +248,13 @@ def release(cfg, module, interrupt=None):
 
 
 def update(root, code, nonce, cut):
-    cfg = prepare(root, code, nonce)
     sys.path.insert(0, str(A2/"lib"))
     first, second = TARGETS
-    completed = release(cfg, first)
+    completed = release(prepare(root, code, nonce, [first], 1), first)
+    cfg = prepare(root, code, nonce, [second, BROKEN], 2)
 
-    def publication():
-        # Inside migrate, after durable publication, before the final history check
-        # and before returning a result to the workflow. No mock of an Engine effect.
-        tip = identity.read(STATE/("module-"+second+".ready"))
+    def publication(tip):
+        # The target is the argument to the installed store.save. No pointer yet.
         require(tip["phase"] == "migrate" and tip["run"] != completed["run"])
         witness = {}
         for module, record in zip(TARGETS, (completed, tip)):
@@ -255,7 +267,7 @@ def update(root, code, nonce, cut):
         save(WITNESS, dict(nonce=nonce, targets=witness))
         cut()
 
-    release(cfg, second, publication)
+    release(cfg, second, publication, before_pointer=True)
     raise ValueError("Pubblicazione non interrotta")
 
 
@@ -279,6 +291,11 @@ def verify(profile, nonce, boot, registry):
             name = profile["generation"]["roles"][module]
             old = profile["generation"]["active"][name]
             cid, image, tip = item["cid"], item["image"], item["tip"]
+            if "previous" in item:
+                previous = item["previous"]
+                require(current["retained"][previous["name"]] == old
+                        and previous["cid"] != cid and previous["image"] != image)
+                old = previous["cid"]
             service = services[name]
             step = steps[name]
             row, = [r for r in registry["moduli"] if r["modulo"] == module]
@@ -327,6 +344,36 @@ def backup(root):
             cli.host.inventory(data)
             verify_backup(data["catalogue"]["images"], identity.read(A2/"profile.json"),
                           identity.read(WITNESS)["targets"])
+
+
+def next_release(root, code, nonce, cut):
+    """Same VM, after the cold copy has restarted B. Lose the reply for C."""
+    sys.path.insert(0, str(A2/"lib"))
+    module = TARGETS[0]
+    record = identity.read(WITNESS)
+    old = record["targets"][module]
+    require(record["nonce"] == nonce and "previous" not in old)
+    old["name"] = identity.read(A2/"profile.json")["moduleReleases"][module]["retainedName"]
+    policy = prepare(root, code, nonce, [module], 3)
+    spec = policy["moduleReleases"][module]
+
+    def publication():
+        tip = identity.read(STATE/("module-"+module+".ready"))
+        tx = root/"journal"/tip["planSha256"]
+        plan = identity.read(tx/"plan.json")
+        receipt = identity.read(tx/"receipt.json")
+        identity.verify_signature(spec["receiptSigning"], tx/"receipt.json", False, {})
+        require(tip["run"] != old["tip"]["run"] and tip["phase"] == "migrate"
+                and plan["predecessorPlanSha256"] == old["tip"]["planSha256"]
+                and plan["oldCid"] == old["cid"] and plan["oldImage"] == old["image"]
+                and receipt == identity.read(STATE/tip["run"]/"migrate.result") and receipt["status"] == "READY")
+        record["targets"][module] = dict(tip=tip, cid=receipt["successorCid"],
+                                        image=spec["ci"]["imageId"], previous=old)
+        save(WITNESS, record)
+        cut()
+
+    release(policy, module, publication, predecessor=old["image"])
+    raise ValueError("Risposta non interrotta")
 
 
 def verify_backup(images, policy, targets):

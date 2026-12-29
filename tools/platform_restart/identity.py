@@ -177,7 +177,7 @@ def ready_head(state, module, source, plan, receipt, *, tip=None):
         raise Held(str(error)) from None
 
 
-def module_history(state, journal, module, *, allow_empty=False, cid=None, context=None):
+def module_history(state, journal, module, *, allow_empty=False, cid=None, context=None, ancestors=None):
     try:
         result = history.classify(state, journal, module, read, cid=cid)
     except history.Held as error:
@@ -189,6 +189,9 @@ def module_history(state, journal, module, *, allow_empty=False, cid=None, conte
     if not result.head and allow_empty:
         return None
     require(result.head, "MODULE_RELEASE_HISTORY_UNPROVEN")
+    if ancestors is not None:
+        ancestors.update(result.plans[key]["oldCid"][:12] for key, status in result.states.items()
+                         if status == history.SUCCESS and result.plans[key]["operation"] == history.RELEASE)
     return result.plans[result.head], journal / result.head / result.terminal
 
 
@@ -249,13 +252,15 @@ def install_gate(identity, state, profile, name, live, docker, context):
     custody(journal, stat.S_ISDIR)
     require(profile["journal"] == str(journal) and profile["container"] == name
             and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
-    plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context)
+    ancestors = set()
+    plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context, ancestors=ancestors)
     stamp = terminal.parent.name
     installed = read(state / ("module-" + module + ".installed"))
     run = state / installed["run"]
     receipt = read(terminal)
     cid = live["Id"]
-    if plan["operation"] == history.RELEASE:
+    released = plan["operation"] == history.RELEASE
+    if released:
         policy = read(state.parent / "profile.json")
         require("generation" in docker.cfg and module in policy.get("moduleReleases", {})
                 and terminal.name == "receipt.json" and "custody" in plan
@@ -272,7 +277,7 @@ def install_gate(identity, state, profile, name, live, docker, context):
         require(plan["operation"] == history.INSTALL and installed["planSha256"] == stamp,
                 "INSTALL_POINTER_DRIFT")
         require(receipt["imageId"] == live["Image"], "INSTALL_RECEIPT_DRIFT")
-    if module == "mcp" and "generation" in docker.cfg:
+    if not released and module == "mcp" and "generation" in docker.cfg:
         require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
                 frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
     # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
@@ -295,8 +300,7 @@ def install_gate(identity, state, profile, name, live, docker, context):
         wanted = profile["networks"][key]
         aliases = set(wanted["aliases"])
         observed = set(endpoint.get("Aliases") or [])
-        if stamp != installed["planSha256"]:
-            observed.discard(read(journal / installed["planSha256"] / "created.json")["cid"][:12])
+        observed.difference_update(ancestors - aliases)
         require((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == wanted["ipv4"]
                 and endpoint.get("IPAddress", "") in ("", wanted["ipv4"])
                 and observed in (aliases, aliases | {cid[:12]})
@@ -405,7 +409,7 @@ def current_generation(cfg):
                         and h.results[source]["imageId"] == profile["ci"]["imageId"], "INSTALL_POINTER_DRIFT")
                 for stamp, status in h.states.items():
                     plan = h.plans[stamp]
-                    if plan["operation"] != history.RELEASE or status == history.CLEAN:
+                    if plan["operation"] != history.RELEASE or status in (history.CLEAN, history.WAITING):
                         continue
                     receipt = h.results[stamp]
                     require(plan["oldCid"] != active[name] or plan["oldImage"] == profile["ci"]["imageId"],

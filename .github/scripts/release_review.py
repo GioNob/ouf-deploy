@@ -15,7 +15,8 @@ def module_call(req, *, semantic=False):
     elif req.get("operation") == "module-install":
         phases += ("plan",)
     wire = json.dumps({"request": req, "token": os.environ.pop("REVIEW_TOKEN")}).encode()
-    for attempt in range(3):
+    attempt = 0
+    while True:
         out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
                              input=wire, stdout=subprocess.PIPE)
         if out.returncode:
@@ -24,7 +25,8 @@ def module_call(req, *, semantic=False):
         if (result.get("status") if semantic else result["status"]) != "RETRY":
             return result
         stamp, phase = req["digest"], req["phase"]
-        if (phase not in phases or result.get("digest") != stamp
+        automatic = req.get("operation") == "module-release" and result.get("automatic") is True
+        if ((phase not in phases and not (automatic and phase == "plan")) or result.get("digest") != stamp
                 or not re.fullmatch("[0-9a-f]{64}", stamp)):
             raise SystemExit("INVALID_EXECUTOR_RESPONSE")
         reason = result.get("reason")
@@ -32,6 +34,10 @@ def module_call(req, *, semantic=False):
             reason = "RELEASE_IO_OR_INPUT_ERROR"
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", reason):
             reason = "TEMPORARY_FAILURE"
+        if automatic:
+            print(f"RETRY {reason} - {req['module']} {phase} {stamp} - in attesa", flush=True)
+            time.sleep(15)
+            continue
         action = "da riprendere" if attempt == 2 else "in attesa"
         module = "semantic" if semantic else "postgres" if databases else req["module"]
         message = f"RETRY {reason} - {module} {phase} {stamp} - {action} sullo stesso giornale"
@@ -52,7 +58,8 @@ def module_call(req, *, semantic=False):
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     print("digest=" + stamp, "status=RETRY", sep="\n", file=output)
             raise SystemExit(75)
-        time.sleep(5 * (attempt + 1))
+        attempt += 1
+        time.sleep(5 * attempt)
 
 
 # Budget the encoded workflow command in UTF-8, including its title and suffix.

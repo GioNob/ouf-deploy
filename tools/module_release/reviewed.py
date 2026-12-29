@@ -115,10 +115,21 @@ def apply(p, stamp, runtime, previous, defer):
         lock = lock_path(p)
         require(not lock.exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
         rt = runtime or op.Docker(p)
-        body, old = op.observe(p, rt, previous)
-        require(digest(body) == stamp, "PLAN_CHANGED")
         root = lock.parent / stamp
         require(not root.exists(), "PLAN_ALREADY_CONSUMED")
+        try:
+            body, old = op.observe(p, rt, previous)
+            require(digest(body) == stamp, "PLAN_CHANGED")
+            if p.get("sameSchema") and p["module"] == "mcp":
+                # Keep the potentially long image load outside the SQL fence.
+                # No service journal or STOP until the database admits us.
+                op.load_package(p, rt, body, lock.parent)
+                rt.begin_admission(old)
+        except Exception as exc:
+            from .generation import transient
+            if p.get("sameSchema") and (transient(exc) or op.reason(exc) == "PREDECESSOR_NOT_READY"):
+                return dict(result, status="RETRY", reason=op.reason(exc), waiting=True)
+            raise
         acquire(lock, stamp, body)
         root.mkdir(mode=0o700)
         op.sync_dir(root.parent)
@@ -633,6 +644,16 @@ def rollback(p, rt, old, root, result, exc):
         status = op.restore(p, rt, old, cid, root)
         if p.get("sameSchema"):
             op.verify_flyway_return(p, rt, old, root)
+            op.verify_database(p, rt, old, root)
+            parked = rt.inspect(cid)
+            require(parked["Id"] == cid and parked["Name"] == "/" + p["failedName"]
+                    and not parked["State"]["Running"] and not parked["NetworkSettings"]["Networks"],
+                    "PARK_UNCONFIRMED")
+            proof = dict(cid=cid, name=p["failedName"], isolated=True,
+                         databaseSha256=plan.get("databaseSha256") or digest(plan["flywayBaseline"]),
+                         restored=op.read(root, "restore-generation.json"))
+            op.confirm(root, "return-proof.json", proof)
+            result["returnProofSha256"] = digest(proof)
         result.update(rollback="ROLLED_BACK", restoredCid=old["Id"], predecessorReadiness="UP", predecessorReadyHttp=status)
     except Exception as failure:
         result["rollbackReason"] = op.reason(failure)

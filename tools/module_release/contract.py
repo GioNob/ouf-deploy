@@ -710,18 +710,33 @@ def ordinary_release(policy, module):
     spec = policy.get("moduleReleases", {}).get(module)
     if spec is None:
         return installed
-    require("d213Gateway" in policy and module in ("udp", "ingestion", "onboarding")
+    mcp = module == "mcp"
+    publisher = "publisherFormat" if mcp else "manifestSchema"
+    require("d213Gateway" in policy and module in ("udp", "ingestion", "onboarding", "semantic", "mcp")
+            and installed["module"] == module
             and installed["schema"] == "ouf.module-install.v1" and "generation" in installed
             and set(spec) == {"retainedName", "failedName", "ci", "receiptSigning", "rollbackCompatible"}
-            and spec["rollbackCompatible"] is True and "flyway" in installed["migration"]
+            and spec["rollbackCompatible"] is True and ("database" if mcp else "flyway") in installed["migration"]
             and all(spec["ci"][key] == installed["ci"][key] for key in
-                    ("repository", "workflow", "manifestSchema", "artifactPrefix")),
+                    ("repository", "workflow", publisher, "artifactPrefix")),
             "MODULE_PROFILE_DRIFT")
     profile = {k: v for k, v in installed.items() if k not in ("generation", "install")}
     profile.update({k: v for k, v in spec.items() if k != "rollbackCompatible"},
                    schema="ouf.module-release.v1", oldImage=installed["ci"]["imageId"],
                    migration=dict(installed["migration"], rollbackCompatible=True),
                    sameSchema=True)
+    if mcp:
+        original = installed["migration"]
+        inventory = original["migrations"]
+        require(original["mode"] == "dedicated" and original["database"]["version"] == 0
+                and inventory and installed["install"]["user"] == "10005:10005"
+                and installed["ci"][publisher] == "acquisition-mcp", "INVALID_GENERATION_MIGRATION")
+        # The installation DDL is already committed. No migration or retention
+        # grant may be replayed by an ordinary delivery.
+        profile["migration"] = dict(mode="none", rollbackCompatible=True, migrations=[],
+                                    database=dict(original["database"], version=len(inventory),
+                                                  role=installed["generation"]["role"]),
+                                    installedHistory=inventory, installedSchema=original["targetSchemaSha256"])
     validate(profile)
     return profile
 

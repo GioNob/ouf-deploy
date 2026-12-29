@@ -19,6 +19,46 @@ from .identity import messages
 from .profile import Held, canonical, require, save, sha, unique
 
 
+def reconcile_publications(sources):
+    """Exclusive A2 lock. Complete only a signed terminal edge, even with Docker stopped."""
+    history = identity.history
+    for source in sources:
+        if source["source"] != "module-install":
+            continue
+        root = Path(source["executorRoot"])
+        policy = identity.read(root / "profile.json")
+        module = source["module"]
+        if module not in policy.get("moduleReleases", {}):
+            continue
+        profile = identity.publication_profile(policy, module)
+        state, journal = root / "state", Path(source["journalRoot"])
+        require(profile["journal"] == str(journal), "MODULE_PROFILE_DRIFT")
+        try:
+            h = history.classify(state, journal, module, identity.read)
+            candidate = history.unpublished(h)
+            if not candidate or candidate[2] == "rollback":
+                continue
+            stamp, issuer, phase = candidate
+            require(h.problems == [("ready-pointer", stamp, None)] and not h.warnings
+                    and h.active == h.plans[stamp]["oldCid"], "MODULE_RELEASE_HEAD_DRIFT")
+            for key, status in h.states.items():
+                if key != stamp and status == history.SUCCESS and h.plans[key]["operation"] == history.RELEASE:
+                    identity.check_publication(profile, h.plans[key], journal/key/"receipt.json",
+                                               state, module, h.results[key]["successorCid"], {})
+            plan, result = h.plans[stamp], h.results[stamp]
+            identity.check_publication(profile, plan, journal/stamp/"receipt.json",
+                                       state, module, result["successorCid"], {})
+            pointer = state / ("module-" + module + ".ready")
+            tip = dict(run=issuer, phase=phase, planSha256=stamp)
+            history.prove_completion(h, state, tip, profile, policy.get("fingerprintKeyFile"))
+            history.preview(state, h, module, state/issuer/(phase+".result"), result, pointer, tip)
+            save(pointer, tip)
+        except history.Held as error:
+            raise Held(str(error)) from None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
+
+
 def stamp():
     return datetime.now(timezone.utc).isoformat()
 
@@ -689,8 +729,11 @@ class Controller:
                 self.allow_start()
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
             try:
-                if action == "start" and mode != "plan" and "ontopia" in self.cfg.get("recovery", {}):
+                reconcile = is_boot and "recovery" in self.cfg and "generation" in self.cfg
+                if reconcile or action == "start" and mode != "plan" and "ontopia" in self.cfg.get("recovery", {}):
                     locks.enter_context(identity.release_locks(sources, exclusive=True))
+                    if reconcile:
+                        reconcile_publications(sources)
                 else:
                     locks.enter_context(identity.release_locks(sources))
             except identity.OpenTransaction as error:

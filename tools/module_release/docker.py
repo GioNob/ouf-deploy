@@ -270,6 +270,8 @@ class Docker:
         return {item["Id"] for item in self.api("GET", "/containers/json?all=1&filters=" + filters)}
 
     def database_observer(self, doc):
+        if self.p.get("sameSchema") and self.p["module"] == "mcp":
+            return "postgres"
         if "generation" in self.p and self.is_candidate(doc):
             return "postgres"
         return None

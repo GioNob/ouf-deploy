@@ -280,6 +280,8 @@ def inspect(profile, *, initial=False):
              RULE: (f'{user} ALL=(root) NOPASSWD: NOSETENV: {ENTRY} ""\n'.encode(), 0o440)}
     if not ordinary:
         legacy_books(cfg, files, blob, git)
+    if existing(ROOT / "profile.json"):
+        retain_releases(cfg, json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys))
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
     files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources(ordinary=ordinary)})
     renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
@@ -470,6 +472,16 @@ def retain_renewal(files, paths, profile, inventory, previous):
     owned = set(json.loads(files[inventory][0]))
     owned.update(p.relative_to(ROOT).as_posix() for p in retained)
     files[inventory] = (json.dumps(sorted(owned)).encode(), 0o600)
+
+
+def retain_releases(current, prior):
+    """A delivery is a delta. Merge before validation, hashing and locked readback."""
+    for module, old in prior.get("moduleReleases", {}).items():
+        check("d213Gateway" in current and current["modules"].get(module) == prior["modules"][module],
+              "MODULE_INSTALL_BINDING_CHANGED")
+        spec = current.setdefault("moduleReleases", {}).setdefault(module, old)
+        check(spec.get("receiptSigning", {}).get("publicKey") == old["receiptSigning"]["publicKey"],
+              "MODULE_RECEIPT_KEY_CHANGED")
 
 
 def manifest(files, *, qualify=None):

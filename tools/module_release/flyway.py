@@ -55,7 +55,7 @@ def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", so
     return rows
 
 
-def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
+def inventory(doc, *, scripts=None, locations="classpath:db/migration", jar_digest=None):
     origin = jar_name(doc["Config"]["Cmd"])
     with ExitStack() as stack:
         flags = os.O_RDONLY | os.O_DIRECTORY
@@ -71,6 +71,10 @@ def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
         source = (app, origin)
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_JAR_BYTES, "FLYWAY_JAR_UNPROVEN")
+        if jar_digest is not None:
+            from .contract import checksum
+            jar_digest.append(checksum(jar))
+            jar.seek(0)
         return java_migrations(jar, scripts=scripts, locations=locations, source=source)
 
 
@@ -188,13 +192,16 @@ def baseline(current):
 
 
 def checkpoint(rt, candidate):
-    expected = reviewed_inventory(candidate, rt.p["migration"].get("flyway", {}))
+    jars = [] if rt.p.get("sameSchema") and rt.p["module"] == "semantic" else None
+    expected = reviewed_inventory(candidate, rt.p["migration"].get("flyway", {}), jar_digest=jars)
     current = observe(rt, candidate)
     rows = current["history"]
     sql = [r for r in rows if r["type"] == "SQL"]
     require(sql == expected[:len(sql)], "FLYWAY_BASELINE_CHANGED")
     pending = expected[len(sql):]
     proof = {**baseline(current), "after": digest(rows + pending)}
+    if jars is not None:
+        proof["jarSha256"], = jars
     if "flyway" in rt.p["migration"]:
         proof["pending"] = pending
     return proof
@@ -413,8 +420,9 @@ def version_key(version):
     return tuple(parts)
 
 
-def reviewed_inventory(candidate, binding):
-    rows = inventory(candidate, locations=binding.get("locations", "classpath:db/migration"))
+def reviewed_inventory(candidate, binding, *, jar_digest=None):
+    options = {} if jar_digest is None else dict(jar_digest=jar_digest)
+    rows = inventory(candidate, locations=binding.get("locations", "classpath:db/migration"), **options)
     if "expectedTail" in binding:
         tail = binding["expectedTail"]
         require(isinstance(tail, list) and 0 < len(tail) <= len(rows), "FLYWAY_INVENTORY_CHANGED")
