@@ -737,8 +737,9 @@ def gateway(root, site, cfg, out, label):
     routes = load(out/"gateway.json")["resources"]
     for role, names in (("gateway",[a["privateHost"],a["exchangeHost"]]), ("public",[site["domain"]])):
         private = role == "gateway"
-        rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"
-                and r["body"].get("host",site["domain"]) in names]
+        # Same shape as the server: the Gateway holds every route, the ingress only forwards.
+        rows = [dict(r["body"], id=r["id"]) for r in routes if r["kind"] == "routes"] if private \
+            else foundation.ingress_rows(site)
         require(rows, "Rotte "+role)
         folder = base/role
         folder.mkdir(exist_ok=True)
@@ -746,13 +747,15 @@ def gateway(root, site, cfg, out, label):
         os.chown(folder, 0, 636)
         folder.chmod(0o750)
         tls(root, folder, 636, role)
-        config, cert = foundation.apisix(site, role, folder, names, rows, keys)
+        config, cert = foundation.apisix(site, role, folder, names, rows, keys if private else [],
+                                         None if private else a["privateHost"],
+                                         addresses(site)[site["domain"]] if private else None)
         put(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
         put(folder/"apisix.yaml", (yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(), 636)
         container(label, root.name+"-"+role, ["--network",root.name,"--memory",str(site["recovery"][role])+"m","--ip",addresses(site)[names[0]],
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
-            "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
+            "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec",foundation.APISIX_START])
 
 
@@ -1197,7 +1200,7 @@ def main():
 
 def reason(text):
     print("Motivo",re.sub(r"[^A-Za-z0-9 ._—àèéìòù'-]"," ",re.sub(r"[0-9A-Za-z+/=_-]{24,}",
-          lambda m: m[0] if re.fullmatch("[A-Za-z_]+",m[0]) else "[omesso]",text))[:200],flush=True)
+          lambda m: m[0] if re.fullmatch("[A-Za-z_]+|HTTP_[0-9]{3}_[A-Z_]+",m[0]) else "[omesso]",text))[:200],flush=True)
 
 
 def position(exc):

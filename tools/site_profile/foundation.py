@@ -282,7 +282,15 @@ def key_path(root, name):
 APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
 
 
-def apisix(site, role, folder, names, rows, keys, upstream_name=None):
+def ingress_rows(site):
+    """The public listener only forwards. Every route and its private certificate stay on the Gateway."""
+    a = site["access"]
+    return [dict(id="proxy", host=site["domain"], uri="/*", upstream=dict(type="roundrobin", scheme="https",
+            pass_host="pass", nodes=[dict(host=a["privateHost"], port=a["privatePort"], weight=1)]))]
+
+
+def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):
+    """Only the Gateway trusts its own ingress for the client address: limits hold for each person."""
     private = role == "gateway"
     a = site["access"]
     cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
@@ -303,4 +311,7 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None):
         nginx_config=dict(worker_processes=1, envs=list(keys),
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    if ingress:
+        config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
+                                              real_ip_from=[ingress+"/32"])
     return config, cert
