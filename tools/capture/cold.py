@@ -26,10 +26,11 @@ FAMILIES = {"docker-inventory": ["capture.docker"],
 TAR = ("/usr/bin/tar", "--numeric-owner", "--acls", "--xattrs", "--xattrs-include=*")
 
 
-def pack(paths, sink):
+def pack(paths, sink, *, exclude=()):
     # GNU tar preserves sparse files, overlay whiteouts, hard links and capabilities.
     args = [*TAR, "--create", "--sparse", "--anchored", "--exclude=srv/*/runner.token",
             "--exclude=var/lib/docker/volumes/backingFsBlockDev",
+            "--no-wildcards", *("--exclude="+str(p).lstrip("/") for p in exclude),
             "-C", "/", "--file=-", "--",
             *(str(p).lstrip("/") for p in paths)]
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

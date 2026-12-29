@@ -34,8 +34,11 @@ class Site(unittest.TestCase):
         data = dict(machine=fixture, executables=host.executables("test",fixture), revision="a"*40, transfer=dict(origin="b"*64),
                     generation="test",backup=dict(generation="test",sample={}),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,self.pin),
-                    catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"}),
+                    receiptKeys={},catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
+                        generation={},policySha256=host.identity.digest(dict(modules={})),receiptKeysSha256=host.identity.digest({})),
                     units=[host.BOOT],enabled=[host.BOOT],paths=paths,account={})
+        self.use(patch.object(host.identity,"read",return_value=dict(modules={})))
+        self.use(patch.object(host,"release_generation",return_value={}))
         self.use(patch.object(host,"executables",return_value=data["executables"]))
         self.use(patch.object(host,"revision",return_value=data["revision"]))
         self.use(patch.object(host,"transfer",return_value=data["transfer"]))

@@ -7,6 +7,20 @@ import subprocess
 import time
 
 
+def dispatch_when_free(wire):
+    delay = 5
+    while True:
+        out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
+                             input=wire, stdout=subprocess.PIPE)
+        if not out.returncode:
+            return json.loads(out.stdout)
+        if out.returncode != 75 or out.stdout.strip() != b"A2_LOCK_BUSY":
+            raise SystemExit(out.returncode)
+        print(f"Esecutore A2 occupato, nuovo tentativo tra {delay} s", flush=True)
+        time.sleep(delay)
+        delay = min(60, delay * 2)
+
+
 def module_call(req, *, semantic=False):
     phases = ("plan", "apply", "migrate", "sign") if semantic else ("apply", "migrate", "rollback")
     databases = req.get("operation") == "d213-databases"
@@ -16,11 +30,7 @@ def module_call(req, *, semantic=False):
         phases += ("plan",)
     wire = json.dumps({"request": req, "token": os.environ.pop("REVIEW_TOKEN")}).encode()
     for attempt in range(3):
-        out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                             input=wire, stdout=subprocess.PIPE)
-        if out.returncode:
-            raise SystemExit(out.returncode)
-        result = json.loads(out.stdout)
+        result = dispatch_when_free(wire)
         if (result.get("status") if semantic else result["status"]) != "RETRY":
             return result
         stamp, phase = req["digest"], req["phase"]

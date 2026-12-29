@@ -2,7 +2,9 @@
 from contextlib import ExitStack, contextmanager
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import runpy
+from types import SimpleNamespace
 import os
 from pathlib import Path
 import secrets
@@ -39,6 +41,414 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(host.os, "sync", create=True))
         self.info = dict(enabled=[host.BOOT,"ouf-guardian.timer"])
         self.use(patch.object(host.recovery,"stopping",return_value=False))
+
+    def test_generation_changes_before_stop(self):
+        self.info.update(generation="test", catalogue=dict(generation=dict(active={"udp":"A"}, retained={})))
+        with patch.object(host, "check_mirror"), patch.object(host, "release_generation",
+                return_value=dict(active={"udp":"B"}, retained={"old":"A"})), \
+                patch.object(host, "command", side_effect=lambda *a, **kw: "inactive" if "show" in a else "") as command, \
+                patch.object(cold,"seal"), patch.object(host,"resume"), self.assertRaises(BlockingIOError):
+            host.capture_locked({}, self.root, self.info, (1,2))
+        command.assert_not_called()
+        self.assertFalse(host.RESUME.exists())
+
+    def test_external_public_keys(self):
+        private = self.root/"sign"
+        private.write_bytes(b"never archive")
+        key = self.root/"keys/udp.der"
+        key.parent.mkdir()
+        key.write_bytes(identity.SPKI + bytes(range(32)))
+        signer = dict(privateKey=str(private),publicKey=dict(path=str(key),sha256=cli.digest_file(key)))
+        policy = dict(modules={},moduleReleases={k:dict(receiptSigning=signer) for k in ("udp","ingestion")})
+        with patch.object(identity,"custody"):
+            keys, excluded = host.receipt_material(policy)
+            self.assertEqual(keys,{str(key):key.read_bytes().hex()})
+            self.assertEqual(excluded,[str(private)])
+            key.write_bytes(b"changed")
+            with self.assertRaises(Held):
+                host.receipt_material(policy)
+            key.unlink()
+            with self.assertRaises(Held):
+                host.restore_keys(policy,{})
+            host.restore_keys(policy,keys)
+            self.assertEqual(cli.digest_file(key),signer["publicKey"]["sha256"])
+        with patch.object(cold.subprocess,"Popen") as process:
+            process.return_value.__enter__.return_value.stdout.read.return_value = b""
+            process.return_value.__enter__.return_value.wait.return_value = 0
+            cold.pack([self.root],Mock(),exclude=excluded)
+            self.assertIn("--exclude="+str(private).lstrip("/"),process.call_args.args[0])
+
+    def test_tar_private_exclusion(self):
+        import io
+        import tarfile
+        folder = self.root/"srv/test"
+        folder.mkdir(parents=True)
+        for file in ("runner.token","sign[1]","sign1","udp.der"):
+            (folder/file).touch()
+        popen = subprocess.Popen
+        def pack(argv,**kw):
+            argv[argv.index("-C")+1] = "."
+            return popen(argv,cwd=self.root,**kw)
+        raw = io.BytesIO()
+        with patch.object(cold,"TAR",(shutil.which("tar"),)), patch.object(subprocess,"Popen",side_effect=pack):
+            cold.pack(["/srv/test"],raw,exclude=["/srv/test/sign[1]"])
+        raw.seek(0)
+        with tarfile.open(fileobj=raw) as archive:
+            self.assertEqual(set(archive.getnames()),{"srv/test","srv/test/udp.der","srv/test/sign1"})
+
+    def test_pending_copy_on_next_boot(self):
+        self.use(patch.object(cli,"ROOT",self.root))
+        self.use(patch.object(cli,"private_dir"))
+        self.use(patch.object(cli,"locked"))
+        command = self.use(patch.object(host,"command"))
+        attempt = self.root/"tentativo.json"
+        cli.save(attempt,dict(state="DEFERRED",since=time.time(),reason="MAINTENANCE",boot="old"))
+        cli.run(["scarta"])
+        command.assert_called_once_with("systemctl","--no-block","start","ouf-salvataggio.service")
+        command.reset_mock()
+        cli.save(attempt,dict(state="RUNNING",since=time.time()-6*3600))
+        cli.run(["scarta"])
+        self.assertEqual(read_json(attempt)["state"],"INTERRUPTED")
+        command.assert_not_called()
+
+    def test_bad_publication_is_not_adopted(self):
+        self.use(patch.object(cli,"ROOT",self.root))
+        self.use(patch.object(cli,"private_dir"))
+        path = self.root/"tentativo.json"
+        name = "1"*20
+        (self.root/name).mkdir()
+        (self.root/name/"manifest.json").write_bytes(b"other")
+        cli.save(path,dict(state="PUBLISHING",since=time.time(),folder=name,pin="a"*64,when=time.time()))
+        with self.assertRaisesRegex(Held,"PUBLICATION_BINDING"):
+            cli.reconcile()
+        self.assertEqual(read_json(path)["state"],"FAILED")
+        self.assertFalse((self.root/"pubblicata.json").exists())
+
+    def catalogue_fixture(self, site, media, installed, gate, wakes):
+        """Sostituisce solo i dati delle sonde esterne. Il catalogo viene ricalcolato."""
+        from tools.module_release import instance
+        from tools.site_profile import d213
+        batch = site/"servizi/live/d213.json"
+        batch.parent.mkdir(parents=True)
+        (site/"public").mkdir()
+        (site/"public/apisix.yaml").write_bytes(b"fixture")
+        cli.save(site/"inbox/sito.json",dict(postgres=dict(volume="pg"),
+                 access=dict(installationId=site.name,iamKind="existing-iam")))
+        services = dict(udp=dict(name="fixture"),etcd=dict(name="etcd"))
+        cli.save(batch,dict(recovery=dict(services=services),instanceReceipt=dict(postgresCid="pg",system="system"),
+                 receipts={name:dict(database=name) for name in d213.MODULES}))
+        installed.platform["generation"]["active"]["etcd"] = "9"*64
+        self.use(patch.object(host,"release_generation",side_effect=lambda:
+                              identity.current_generation(installed.platform)["generation"]))
+        self.use(patch.object(host,"mirror",return_value={}))
+        self.use(patch.object(host.m,"STATE",site/"machine.json"))
+        self.use(patch.object(host.m,"BINARIES",[]))
+        cli.save(host.m.STATE,dict(done=dict(docker=identity.digest({}))))
+        self.use(patch.object(instance,"system_id",return_value="system"))
+        self.use(patch.object(host.campione,"sql",side_effect=lambda peer,db,*args:db.encode()))
+        self.use(patch.object(host,"read_json",side_effect=lambda p:read_json(media/"servizi.json"
+                              if p==Path("/opt")/(site.name+"-media")/"servizi.json" else p)))
+        def command(*args,**kw):
+            if args == ("/usr/local/sbin/ouf-accendi",):
+                gate()
+                wakes.append(True)
+            if not args or args[0] != "docker":
+                return ""
+            if args[1]=="inspect":
+                if args[-1]=="retained":
+                    return json.dumps([installed.rt.inspect("retained")["Id"],"exited","no",{}])
+                if args[-1]=="etcd":
+                    return json.dumps(["9"*64,"etcd-image",[dict(Type="volume",Name="pg")],True,"no"])
+                doc = installed.rt.inspect("fixture")
+                return json.dumps([doc["Id"],doc["Image"],[dict(Type="bind",Source=str(site/"trust"))],True,"no"])
+            return {"ps":"fixture\netcd\nretained","info":host.ENGINE[1],"volume":"pg",
+                    "exec":json.dumps(dict(kvs=[dict(key="route",value="v")],count=1))}[args[1]]
+        self.use(patch.object(host,"command",side_effect=command))
+
+    def test_restore_after_udp_update(self):
+        import tarfile
+        import test_aggiornamenti_macchina as updates
+        from tools.module_release import public_output, install_operation, frame_spec
+        runner = subprocess.run
+        installed = updates.Installed()
+        installed.module = "udp"
+        self.addCleanup(installed.doCleanups)
+        installed.setUp()
+        executor = installed.state.parent
+        policy = installed.cfg
+        module = policy["modules"]["udp"]
+        site, media = self.root/"site", self.root/"media"
+        site.mkdir()
+        media.mkdir()
+        leaf = site/"trust"
+        leaf.write_bytes(b"sealed")
+        bind = dict(source=str(leaf),target="/trust",mode="ro",sha256=cli.digest_file(leaf))
+        module["install"].update(user="1000",failedName="udp-failed",binds=[bind],bindRoots=[str(site)])
+        key = site/"fingerprint"
+        key.write_bytes(os.urandom(32))
+        key.chmod(0o600)
+        policy["fingerprintKeyFile"] = str(key)
+        public = self.root/"external.der"
+        openssl = shutil.which("openssl")
+        self.assertIsNotNone(openssl)
+        private = self.root/"custodian"
+        def crypto(*args):
+            runner([openssl,*args],capture_output=True,check=True)
+        crypto("genpkey","-algorithm","ED25519","-out",private)
+        crypto("pkey","-in",private,"-pubout","-outform","DER","-out",public)
+        signer = policy["moduleReleases"]["udp"]["receiptSigning"]
+        signer["privateKey"] = str(private)
+        signer["publicKey"].update(path=str(public),sha256=cli.digest_file(public))
+        cli.save(executor/"profile.json",policy)
+        def facts(row,*args,**kw):
+            st = leaf.lstat()
+            return {}, dict(dev=st.st_dev,ino=st.st_ino,uid=st.st_uid,gid=st.st_gid,
+                            mode=st.st_mode,sha256=cli.digest_file(leaf))
+        self.use(patch.object(frame_spec,"bind_facts",side_effect=facts))
+        pointer = installed.state/"module-udp.installed"
+        old = read_json(pointer)["planSha256"]
+        plan = read_json(executor/old/"plan.json")
+        with public_output.scope(module,key_path=str(key)):
+            public_output.begin(module,{},{})
+            plan.update(public_output.run_fields(),profileSha256=public_output.binding("profile",module))
+            fact = install_operation.public_pin(bind,facts(bind)[1])
+        plan["preconditions"]["bindCustody"] = [fact]
+        original = identity.digest(plan)
+        (executor/old).rename(executor/original)
+        cli.save(executor/original/"plan.json",plan)
+        proposal = installed.state/"12/plan"
+        cli.save(proposal,dict(read_json(proposal),plan=plan))
+        for path in [pointer,proposal,installed.state/"12/apply.review",installed.state/"12/apply.result",
+                     executor/original/"receipt.json"]:
+            path.write_bytes(path.read_bytes().replace(old.encode(),original.encode()))
+        tip = updates.lab.release(policy,"udp")
+        receipt = executor/tip["planSha256"]/"receipt.json"
+        crypto("pkeyutl","-sign","-rawin","-inkey",private,"-in",receipt,"-out",receipt.with_suffix(".ed25519"))
+        self.use(patch.object(identity,"EXECUTOR",executor))
+        def verify(args,**kw):
+            self.assertEqual(args[1:4],["pkeyutl","-verify","-rawin"])
+            return runner([openssl,*args[1:]],**kw)
+        self.use(patch.object(subprocess,"run",side_effect=verify))
+        current = identity.current_generation(installed.platform)
+        self.assertEqual(current["generation"]["active"]["fixture"],updates.NEW)
+        networks = {k:dict(IPAMConfig=dict(IPv4Address=v["ipv4"]),Aliases=v["aliases"],NetworkID="")
+                    for k,v in module["networks"].items()}
+        engine = Mock(cfg=current)
+        engine.install_frame.return_value = (updates.NEW,original,
+            [dict(Type="bind",Source=str(leaf),Destination="/trust",RW=False)],networks)
+        engine.release_label.return_value = tip["planSha256"]
+        binding = installed.platform["levels"][0]["containers"][0]["gate"]["identity"]
+        def gate():
+            identity.install_gate(binding,installed.state,module,"fixture",installed.rt.docs[updates.NEW],engine,{})
+        gate()
+        machine = dict(generation="test",iamKind="existing-iam",paths=dict(root=str(site),bundle=str(media/"kit")))
+        (site/"inbox").mkdir()
+        cli.save(media/"macchina.json",machine)
+        cli.save(media/"servizi.json",{})
+        paths = list(map(str,[media,site,executor]))
+        wakes = []
+        self.catalogue_fixture(site,media,installed,gate,wakes)
+        catalogue = host.catalogue(site)
+        self.assertEqual(catalogue["generation"]["active"]["fixture"],updates.NEW)
+        keys, excluded = host.receipt_material(policy)
+        self.assertEqual(excluded,[str(private)])
+        host.module_mounts(policy,paths)
+        data = dict(generation="test",units=[host.BOOT],enabled=[host.BOOT],paths=paths,
+                    revision="c"*40,executables=host.executables("test",machine),machine=machine,
+                    account={},transfer=dict(origin="a"*64),backup=dict(generation="test",sample=None),sample={},
+                    witnesses=dict.fromkeys(cli.CHECKS,"a"*64),catalogue=catalogue,receiptKeys=keys)
+        archive = self.root/"fixture.tar"
+        with tarfile.open(archive,"w") as tar:
+            for path in map(Path,paths):
+                tar.add(path,arcname=path.relative_to(path.anchor).as_posix())
+        stream = SimpleNamespace(size=archive.stat().st_size,open=lambda:archive.open("rb"))
+        for path in map(Path,paths):
+            path.rename(path.with_name(path.name+"-origin"))
+            self.addCleanup(shutil.rmtree,path.with_name(path.name+"-origin"))
+        public.unlink()
+        private.unlink()
+        if os.name == "nt":
+            # bsdtar di Windows estrae i file, senza ownership POSIX.
+            popen = subprocess.Popen
+            def windows_tar(argv,**kw):
+                if "--extract" not in argv:
+                    return popen(argv,**kw)
+                return popen(["C:/Windows/System32/tar.exe","-x",*argv[argv.index("-C"):]],**kw)
+            self.use(patch.object(cold.subprocess,"Popen",side_effect=windows_tar))
+        self.use(patch.object(host,"generation",return_value=site))
+        self.use(patch.object(host,"selected",return_value=paths))
+        self.use(patch.object(host,"revision",return_value=data["revision"]))
+        self.use(patch.object(host,"transfer",return_value=data["transfer"]))
+        self.use(patch.object(host,"notice"))
+        self.use(patch.object(host,"prepare_machine",side_effect=lambda m,a,j:j.step("accounts",lambda:None)))
+        self.use(patch.object(host,"storage_identity"))
+        self.use(patch.object(host,"ingress"))
+        self.use(patch.object(host.m.seed,"trusted"))
+        for name in ("validate","accounts","account_ids","runtime","runtime_args"):
+            self.use(patch.object(host.m,name,return_value=[]))
+        self.use(patch.object(host.campione,"measure",return_value=data["witnesses"]))
+        self.use(patch.object(identity,"RESTORE",host.JOURNAL))
+        self.use(patch.object(identity,"MACHINE",self.root/"machine-id"))
+        identity.MACHINE.write_bytes(b"new")
+        digest = host.digest_file
+        self.use(patch.object(host,"digest_file",side_effect=lambda p:digest(identity.MACHINE)
+                              if p==Path("/etc/machine-id") else digest(p)))
+        original_stat = Path.lstat
+        def stat(p):
+            value = original_stat(p)
+            if p==leaf:
+                return os.stat_result((value.st_mode, fact["ino"]+1,fact["dev"]+1,*value[3:]))
+            return value
+        self.use(patch.object(Path,"lstat",stat))
+        self.use(patch.object(host,"UNITS",self.root/"units"))
+        host.UNITS.mkdir()
+        alias = host.UNITS/"ouf-accendi.service"
+        is_link = Path.is_symlink
+        readlink = os.readlink
+        with patch.object(Path,"symlink_to"), patch.object(Path,"is_symlink",
+                lambda p:p==alias or is_link(p)), patch.object(os,"readlink",
+                lambda p,*a,**kw:host.BOOT if p==alias else readlink(p,*a,**kw)):
+            extract = cold.extract
+            def damage(*args):
+                extract(*args)
+                (host.STAGE/leaf.relative_to(leaf.anchor)).write_bytes(b"forged")
+            with patch.object(cold,"extract",side_effect=damage), self.assertRaisesRegex(Held,"INSTALL_MOUNT_DRIFT"):
+                host.restore(data,stream,"d"*64,Mock())
+            self.assertNotIn("mounts",read_json(host.JOURNAL))
+            self.assertFalse(wakes)
+            leaf.write_bytes(b"sealed")
+            host.restore(data,stream,"d"*64,Mock())
+        self.assertEqual(cli.digest_file(public),signer["publicKey"]["sha256"])
+        self.assertFalse(private.exists())
+        self.assertEqual(wakes,[True])
+        self.assertTrue(read_json(host.JOURNAL)["finished"])
+        self.assertEqual(read_json(host.JOURNAL)["mounts"]["udp"]["physical"],[[fact["dev"]+1,fact["ino"]+1]])
+        host.module_mounts(policy,paths)
+        (site/"public/apisix.yaml").write_bytes(b"changed")
+        with self.assertRaisesRegex(Held,"CATALOGUE_DRIFT"):
+            host.verify_site(site,data)
+        self.assertEqual(identity.digest(read_json(executor/original/"plan.json")),original)
+        leaf.write_bytes(b"forged")
+        with self.assertRaises(identity.Held):
+            gate()
+        leaf.write_bytes(b"sealed")
+        identity.MACHINE.write_bytes(b"different")
+        with self.assertRaisesRegex(identity.Held,"INSTALL_MOUNT_DRIFT"):
+            gate()
+
+    def test_generation_locked_until_witness(self):
+        events = []
+        @contextmanager
+        def lock(**kw):
+            yield (1,2)
+            events.append("release B")
+        self.info.update(generation="test",catalogue={})
+        with patch.object(identity,"maintenance_lock",lock), patch.object(host,"capture_locked",return_value="pin"), \
+                patch.object(host,"verify_site",side_effect=lambda *a,**kw:events.append("verify A")):
+            host.stopped_copy({},self.root,self.info)
+        self.assertEqual(events, ["verify A","release B"])
+
+    def test_copy_waits_for_release(self):
+        self.use(patch.object(cli,"ROOT",self.root))
+        self.use(patch.object(cli,"private_dir"))
+        self.use(patch.object(cli,"locked"))
+        with patch.object(cli, "capture", side_effect=[identity.OpenTransaction("executor-lock"),
+                BlockingIOError(), {"folder":"new"}]) as copy:
+            unit = cli.units(Path("/opt/test"))[host.UNITS/"ouf-salvataggio.service"].decode()
+            for cause in ("A2_LOCK_BUSY","BlockingIOError"):
+                result = cli.main(["salva"])
+                self.assertIn(result, (75,76))
+                self.assertRegex(unit, rf"RestartForceExitStatus=.*\b{result}\b")
+                self.assertEqual(read_json(self.root/"tentativo.json")["state"], "DEFERRED")
+                self.assertEqual(read_json(self.root/"tentativo.json")["cause"], cause)
+            self.assertEqual(cli.main(["salva"]),0)
+            self.assertEqual(copy.call_count,3)
+
+    def test_release_waits_only_before_approval(self):
+        import test_aggiornamenti_macchina  # import path dell'esecutore isolato
+        entry = runpy.run_path(str(ROOT/"scripts/ouf-a2-executor"))
+        invoke = runpy.run_path(str(ROOT/".github/scripts/release_review.py"))["module_call"]
+        globals_ = entry["main"].__globals__
+        (self.root/"lock").touch()
+        req = dict(operation="module-release", module="udp", phase="apply", digest="a"*64)
+        dispatch = Mock(return_value=dict(status="GATED"))
+        flock = Mock(side_effect=[BlockingIOError()]*5 + [None])
+        import io
+        from contextlib import redirect_stdout
+        def execute(*args, input, **options):
+            out = io.StringIO()
+            with patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(input))), redirect_stdout(out):
+                try:
+                    entry["main"]()
+                except SystemExit as exc:
+                    return subprocess.CompletedProcess([],exc.code,out.getvalue().encode())
+            return subprocess.CompletedProcess([],0,out.getvalue().encode())
+        with patch.dict(globals_, ROOT=self.root, need=Mock(), prepare_entry_environment=Mock(),
+                        complete_policy=lambda root:dict(repository="fixture"), validate=Mock(),
+                        trusted=lambda p,**kw:p, github_reader=Mock(),dispatch=dispatch), \
+                patch.dict(os.environ,REVIEW_TOKEN="fixture"), patch.object(sys,"argv",["entry"]), \
+                patch.object(os,"geteuid",return_value=0,create=True), patch.object(time,"sleep"), \
+                patch.dict(sys.modules,fcntl=SimpleNamespace(flock=flock,LOCK_EX=2,LOCK_NB=4)), \
+                patch.object(subprocess,"run",side_effect=execute) as run:
+            self.assertEqual(invoke(req)["status"], "GATED")
+            self.assertEqual(len({c.kwargs["input"] for c in run.call_args_list}),1)
+            dispatch.assert_called_once()
+            dispatch.side_effect = BlockingIOError
+            flock.side_effect = None
+            os.environ["REVIEW_TOKEN"] = "fixture"
+            with self.assertRaises(BlockingIOError):
+                invoke(req)
+            self.assertEqual(dispatch.call_count,2)
+
+    def test_power_loss_and_publication(self):
+        from tools.site_health import site
+        class Cut(BaseException):
+            pass
+        self.use(patch.object(cli,"locked"))
+        self.use(patch.object(cli,"private_dir"))
+        self.use(patch.object(cli,"config",return_value={}))
+        self.use(patch.object(cli,"cipher",return_value=dict(minFreeMiB=0,keep=3)))
+        self.use(patch.object(cli,"status"))
+        self.use(patch.object(cold,"verify_archives"))
+        self.use(patch.object(identity,"maintenance_lock"))
+        self.use(patch.object(host,"wake"))
+        command = self.use(patch.object(host,"command"))
+        def seal(cfg,partial):
+            partial.mkdir()
+            for name in cli.FILES:
+                (partial/name).write_bytes(b"fixture")
+            return cli.digest_file(partial/"manifest.json")
+        publish = cli.publish
+        for phase in ("COPY","WAKE","RENAME","PUBLISHED"):
+            with self.subTest(phase=phase):
+                folder = self.root/phase
+                folder.mkdir()
+                command.reset_mock()
+                self.use(patch.multiple(cli,ROOT=folder,ACK=folder/"ack"))
+                def stop(*args,**kw):
+                    if phase in ("COPY","WAKE"):
+                        cli.save(host.RESUME,dict(phase=phase,enabled=[host.BOOT],generation="test"))
+                    else:
+                        if phase == "PUBLISHED":
+                            publish(*args,**kw)
+                        else:
+                            with patch.object(cli,"sync_dir",side_effect=Cut):
+                                publish(*args,**kw)
+                    raise Cut
+                with patch.object(host,"backup",side_effect=seal), patch.object(cli,"publish",side_effect=stop), \
+                        self.assertRaises(Cut):
+                    cli.run(["salva"])
+                cli.run(["riaccendi" if host.RESUME.exists() else "scarta"])
+                row = read_json(folder/"tentativo.json")
+                if phase in ("COPY","WAKE"):
+                    self.assertEqual(row["state"], "INTERRUPTED")
+                    self.assertEqual(site.attempt(folder,time.time()).level,1)
+                    command.assert_any_call("systemctl","--no-block","start","ouf-salvataggio.service")
+                    with patch.object(host,"backup",side_effect=seal):
+                        cli.run(["salva"])
+                self.assertEqual(read_json(folder/"tentativo.json")["state"],"OK")
+                self.assertEqual(site.attempt(folder,time.time()).level,0)
+                self.assertEqual(cli.list_runs(),[read_json(folder/"pubblicata.json")["folder"]])
 
     def test_release_busy_before_stop(self):
         command = self.use(patch.object(host,"command",return_value="inactive"))
@@ -123,7 +533,10 @@ class Interruzioni(unittest.TestCase):
                     revision="c"*40, executables=host.executables("test",machine), machine=machine, account={}, transfer=dict(origin="a"*64),
                     backup=dict(generation="test",sample=None),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,"a"*64),
-                    catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"}))
+                    receiptKeys={},catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
+                        generation={},policySha256=identity.digest(dict(modules={})),receiptKeysSha256=identity.digest({})))
+        self.use(patch.object(identity,"read",return_value=dict(modules={})))
+        self.use(patch.object(host,"release_generation",return_value={}))
         for obj, name, result in [
                 (host,"executables",data["executables"]), (host,"revision",data["revision"]), (host,"generation",site), (host,"selected",paths),
                 (host,"digest_file","b"*64), (host,"private_dir",None), (host,"command",None),
@@ -131,7 +544,7 @@ class Interruzioni(unittest.TestCase):
                 (host.m,"validate",None), (host.m,"accounts",None), (host.m,"account_ids",None),
                 (host.m,"runtime",None)]:
             self.use(patch.object(obj,name,return_value=result))
-        phases = ["extract","packages","accounts","services","verified","schedule","publish"]
+        phases = ["extract","packages","accounts","mounts","services","verified","schedule","publish"]
         failures = set(phases+paths)
         calls = []
         closed = []
