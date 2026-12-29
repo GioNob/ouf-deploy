@@ -28,7 +28,7 @@ select exists(select from pg_database d join pg_roles r on r.oid=d.datdba
 
 HEAD = """
 with head as (
- select publication_set_id from ouf_sem.semantic_publication_set
+ select publication_set_id,publication_no from ouf_sem.semantic_publication_set
  where status='PUBLISHED' order by publication_no desc limit 1
 ), live as (
  select l.*,o.catalog_hash,o.state,o.generation,o.event_id,o.destination_hash
@@ -36,7 +36,7 @@ with head as (
  using(tenant_id,epoch,publication_set_id)
  where l.tenant_id=:'tenant' order by l.epoch desc limit 1
 ), release as (
- select r.* from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_set p using(publication_set_id)
+ select r.*,p.publication_no from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_set p using(publication_set_id)
  where p.status='PUBLISHED' order by p.publication_no desc limit 1
 ), run as (
  select b.* from ouf_sem.codelist_v2_run b join release using(publication_set_id)
@@ -46,6 +46,26 @@ select json_build_object(
  'frame',(select json_build_array(configuration_digest,generation,state,urgent) from ouf_sem.discovery_frame),
  'external',exists(select from ouf_sem.discovery_attempt where provider_id<>'ONTOPIA_MIRROR'),
  'head',(select publication_set_id from head),
+ 'preserved',(select h.publication_no>r.publication_no and exists(
+    select from ouf_sem.row_model_live_catalog origin
+    join ouf_sem.row_model_catalog_outbox event using(tenant_id,epoch,publication_set_id)
+    where origin.tenant_id=l.tenant_id and origin.publication_set_id=r.publication_set_id
+      and origin.mirror_hash=r.manifest_sha256 and origin.epoch<l.epoch and event.generation=l.generation)
+    and not exists(
+      select from ouf_sem.semantic_publication_member required
+      join ouf_sem.ontopia_revision owned using(revision_id)
+      where required.publication_set_id=r.publication_set_id and not exists(
+        select from ouf_sem.semantic_publication_member current_member
+        join ouf_sem.artifact_revision v using(revision_id)
+        join ouf_sem.artifact_active_revision ar using(artifact_id,revision_id)
+        where current_member.publication_set_id=h.publication_set_id
+          and current_member.semantic_id=required.semantic_id
+          and current_member.revision_id=required.revision_id and v.lifecycle_status='ACTIVE'))
+    from head h cross join release r cross join live l),
+ 'prior_ack',(select o.state='ACKED' and o.publication_set_id=l.publication_set_id
+     and o.catalog_hash=l.catalog_hash and o.generation=l.generation and o.destination_hash=l.destination_hash
+   from live l join ouf_sem.row_model_catalog_outbox o on o.tenant_id=l.tenant_id and o.epoch<l.epoch
+   where o.state<>'BASELINE' order by o.epoch desc limit 1),
  'release',(select json_build_array(manifest_sha256,source_commit,frame_generation,policy_ref,
                                     publication_set_id,namespaces,admission_rules) from release),
  'live',(select row_to_json(live) from live),
@@ -60,7 +80,10 @@ select json_build_object(
    join ouf_sem.semantic_publication_member m using(publication_set_id)
    join ouf_sem.artifact_revision v using(revision_id)
    join ouf_sem.artifact_active_revision a using(artifact_id,revision_id)
-   where v.lifecycle_status='ACTIVE' and m.semantic_id in (select json_array_elements_text(:'terms'::json))),
+   where v.lifecycle_status='ACTIVE' and exists(
+     select from release r join ouf_sem.semantic_publication_member original using(publication_set_id)
+     where original.semantic_id=m.semantic_id and original.revision_id=m.revision_id)
+   and m.semantic_id in (select json_array_elements_text(:'terms'::json))),
  'run',(select json_build_array(id,generation,state,includes_v3,serving) from run),
  'schemes',(select json_agg(json_build_object('iri',s.scheme,'version',s.format_version,'state',s.state,
    'reason',s.reason,'hash',s.index_hash,'manifest',convert_from(s.manifest,'UTF8')::json,
@@ -119,6 +142,14 @@ def query(service, receipt, sql, *, observe=None, **values):
     return json.loads(result.stdout)
 
 
+class PendingRelease(TimeoutError):
+    """The expected D-180 publication has not appeared yet."""
+
+
+class RejectedCopy(ValueError):
+    """Semantic refused this exact candidate in its active frame."""
+
+
 def wait_for(condition, message):
     if not condition:
         raise TimeoutError(message)
@@ -158,12 +189,15 @@ def reconcile(row, tenant, delivery, *, successor=None):
     # Semantic. Only the materialized publication and outbox prove success.
     if not successor and live:
         require(live["state"] not in ("BLOCKED", "EXHAUSTED"), "Outbox non consegnabile")
+    if successor and not returning and (not row["release"] or row["release"][0] != pin):
+        raise PendingRelease("Pubblicazione D-180")
     wait_for(row["release"] and live, "Pubblicazione D-180")
     if successor and "baseEpoch" in delivery:
         wait_for(live["base_epoch"] >= delivery["baseEpoch"] and row["release"][0] == pin,
                  "Passaggio del catalogo alla nuova copia")
     # A failure before D-180 may leave the original publication at the head.
-    retained = returning and row["release"][4] == successor["publicationSetId"]
+    release_id = row["release"][4]
+    retained = returning and release_id == successor.get("releaseSetId", successor["publicationSetId"])
     published = successor.get("publishedFrame", successor["frameGeneration"]) if retained else frame
     require(row["release"][:4] == [pin, policy["commit"], published, "D-180"] and row["release"][6] == "D-187/v1"
             and row["release"][5] == sorted(p for p in policy["namespaces"] if p.startswith(ONTO)),
@@ -174,7 +208,8 @@ def reconcile(row, tenant, delivery, *, successor=None):
     require(unchanged or live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
     wait_for(live["publication_set_id"] == row["head"] and (unchanged or live["state"] == "ACKED"), "ACK Onboarding")
     require(live["destination_hash"] == delivery["destinationSha256"], "Destinazione ACK discordante")
-    require(row["head"] == row["release"][4], "La pubblicazione corrente non possiede gli indici D-180")
+    require(row["head"] == release_id or (successor and row.get("preserved") is True),
+            "Revisioni o generazione D-180 non conservate")
     catalog["publicationSetId"] = row["head"]
     # LiveCatalog.derive carries independent local value maps into the new set.
     for iri, revision, definition in row.get("maps") or []:
@@ -210,13 +245,18 @@ def reconcile(row, tenant, delivery, *, successor=None):
     if successor:
         require(type(live["epoch"]) is int and live["epoch"] > successor["epoch"], "Epoca precedente")
         if retained:
-            require(generation == successor["generation"]
-                    and live["catalog_hash"] == successor["catalogHash"], "Ritorno incoerente")
+            require(generation == successor["generation"], "Generazione di ritorno incoerente")
+            if row["head"] == successor["publicationSetId"]:
+                require(live["catalog_hash"] == successor["catalogHash"], "Ritorno incoerente")
+            elif unchanged:
+                wait_for(row.get("prior_ack") is True, "ACK pubblicazione conservata")
         else:
             require((returning or generation != successor["generation"]) and row["head"] != successor["publicationSetId"]
                     and live["catalog_hash"] != successor["catalogHash"], "Pubblicazione precedente")
         return dict(frameGeneration=frame, publishedFrame=published, epoch=live["epoch"], generation=generation,
-                    publicationSetId=row["head"], catalogHash=live["catalog_hash"], eventId=live["event_id"])
+                    releaseSetId=release_id, publicationSetId=row["head"], catalogHash=live["catalog_hash"],
+                    eventId=live["event_id"], eventState=live["state"], run=run,
+                    indicesHash=hash_json(indices))
     return dict(phase="ACKED", catalogHash=live["catalog_hash"], publicationSetId=row["head"],
                 generation=generation, epoch=live["epoch"], eventId=live["event_id"], run=run, indices=indices)
 

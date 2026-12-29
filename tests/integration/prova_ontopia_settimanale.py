@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
-from tools.site_profile import d213, ontopia
+from tools.site_profile import d213, ontopia, ontopia_check
 from tools.site_profile.ontopia_refresh import selector_bytes
 from tools.site_profile.ontopia_restart import TRANSITION
 
@@ -215,7 +215,7 @@ def prove(args, root, stack):
         "ouf.semantic.row-model.codelist-v3-enabled": "true",
     }))
     term = ontopia.ONTO+"Prova/Strumento"
-    previous = history = None
+    previous = history = active = None
     for g, mirror in enumerate(mirrors * 2):
         label = "ABAB"[g]
         print("Avvio", label, "generazione", g, flush=True)
@@ -242,9 +242,16 @@ def prove(args, root, stack):
         if history:
             check(sql(HISTORY, "first="+initial, "term="+term) == history, "Revisione storica cambiata")
         check("PROBE=PUBLISHED" in output.splitlines(), "Pubblicazione assente")
-        check(sql(PROOF, "pin="+pin, "commit="+mirror["commit"], "g="+str(g),
-                  "frame="+digest, "term="+term, "scheme="+ontopia.CV+"prova/elenco") == "t",
-              "Frame, pubblicazione, ACK o indici non confermati")
+        policy = dict(mirror, terms=[term], schemes=[ontopia.CV+"prova/elenco"], namespaces=[ontopia.ONTO])
+        delivery = dict(policy=policy, frame=digest, destinationSha256="e"*64,
+                        initialManifest=initial, baseEpoch=g+1)
+        def read():
+            row = json.loads(sql(ontopia_check.HEAD+";", "tenant="+TENANT, "comuni="+ontopia.CITIES,
+                                 "terms="+json.dumps(policy["terms"]), "schemes="+json.dumps(policy["schemes"])))
+            return ontopia_check.reconcile(row, TENANT, delivery, successor=active)
+        proof = read()
+        check(proof == read(), "Catalogo cambiato durante la verifica")
+        active = dict(proof, frameGeneration=g)
         if not g:
             history = sql(HISTORY, "first="+initial, "term="+term)
             check(history, "Revisione iniziale mancante")
@@ -257,26 +264,6 @@ from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_member m using(
 join ouf_sem.artifact_revision v using(revision_id)
 where r.manifest_sha256=:'first' and r.frame_generation=0 and m.semantic_id=:'term'
 and v.definition_json ? 'adoptionProvenance';
-"""
-PROOF = """
-with head as (select publication_set_id from ouf_sem.semantic_publication_set
- where status='PUBLISHED' order by publication_no desc limit 1),
-live as (select * from ouf_sem.row_model_live_catalog where tenant_id='prova' order by epoch desc limit 1)
-select count(distinct s.format_version)=2 from head
-join ouf_sem.ontopia_release r using(publication_set_id)
-join live l using(publication_set_id)
-join ouf_sem.row_model_catalog_outbox o using(tenant_id,epoch,publication_set_id)
-join ouf_sem.codelist_v2_run b using(tenant_id,publication_set_id)
-join ouf_sem.codelist_v2_scheme s on s.run_id=b.id
-cross join ouf_sem.discovery_frame f
-where r.manifest_sha256=:'pin' and r.source_commit=:'commit' and r.frame_generation=:'g'
- and r.admission_rules='D-187/v1' and f.configuration_digest=:'frame' and f.generation=:'g'
- and f.state='ACTIVE' and not f.urgent and l.mirror_hash=r.manifest_sha256 and l.base_epoch=f.generation+1
- and o.state='ACKED' and b.is_current and b.state='DONE' and b.includes_v3 and b.serving
- and b.generation='sha256:'||o.generation and s.state='READY' and s.scheme=:'scheme'
- and s.format_version in (2,3) and exists(select from ouf_sem.codelist_v2_page where scheme_id=s.id)
- and exists(select from ouf_sem.semantic_publication_member m
- where m.publication_set_id=r.publication_set_id and m.semantic_id=:'term');
 """
 
 

@@ -169,7 +169,11 @@ def current_publication(batch, frame, proof):
       where f.configuration_digest=:'frame' and f.generation=:'g' and f.state='ACTIVE' and not f.urgent
         and l.tenant_id=:'tenant' and l.epoch=:'epoch' and l.publication_set_id=:'publication'
         and o.catalog_hash=:'catalog' and 'sha256:'||o.generation=:'generation'
-        and o.state in ('ACKED','BASELINE') and p.status='PUBLISHED'
+        and o.state=:'event_state' and o.event_id=:'event' and p.status='PUBLISHED'
+        and exists(select from ouf_sem.codelist_v2_run b
+                   where b.tenant_id=l.tenant_id and b.publication_set_id=:'release' and b.id=:'run'
+                     and b.is_current and b.includes_v3 and b.serving and b.state='DONE'
+                     and b.generation='sha256:'||o.generation)
         and not exists(select from ouf_sem.semantic_publication_set
                        where status='PUBLISHED' and publication_no>p.publication_no)
         and not exists(select from ouf_sem.row_model_live_catalog
@@ -178,7 +182,9 @@ def current_publication(batch, frame, proof):
     return local(batch, sql, "tenant="+batch["ontopia"]["tenant"], "frame="+frame,
                  "g="+str(proof["frameGeneration"]), "publication="+proof["publicationSetId"],
                  "epoch="+str(proof["epoch"]), "catalog="+proof["catalogHash"],
-                 "generation="+proof["generation"], timeout=5) == [b"1", b"t"]
+                 "generation="+proof["generation"], "event="+proof["eventId"],
+                 "event_state="+proof["eventState"], "release="+proof["releaseSetId"],
+                 "run="+proof["run"], timeout=5) == [b"1", b"t"]
 
 
 def selector_bytes(directory, pins):
