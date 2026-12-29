@@ -17,7 +17,7 @@ from uuid import UUID
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO), str(REPO/"tools")]
 from capture import cold, transfer
-from capture.contract import Held, MIB, digest_file, read_json, require
+from capture.contract import Held, MIB, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from tools.platform_restart.profile import Held as SiteHeld
 from scripts.a5 import sito_freddo as host
@@ -78,16 +78,21 @@ def units(script=None):
     files = {}
     for suffix, calendar, action in [("", "*-*-* 02:30:00", "salva"), ("-controllo", "hourly", "controlla")]:
         label = NAME+suffix
-        post = "" if suffix else f"ExecStopPost={command} riaccendi\n"
-        retry = "" if suffix else "Restart=on-failure\nRestartPreventExitStatus=2\nRestartSec=10min\n"
+        post = "" if suffix else f"ExecStopPost=/usr/bin/systemctl --no-block start {NAME}-riaccendi.service\n"
+        alarm = "" if suffix else f"OnFailure={NAME}-avviso.service\n"
         files[label+".service"] = (
             "[Unit]\nAfter=network-online.target docker.service ouf-platform-start.service\n"
-            f"OnFailure={NAME}-avviso.service\nStartLimitIntervalSec=1h\nStartLimitBurst=4\n"
-            f"[Service]\nType=oneshot\nUMask=0077\n{retry}"
+            f"{alarm}[Service]\nType=oneshot\nUMask=0077\n"
             f"TimeoutStartSec=6h\nTimeoutStopSec=75min\nExecStart={command} {action}\n"+post)
         persistent = "yes" if suffix else "no"
         files[label+".timer"] = (
             f"[Timer]\nOnCalendar={calendar}\nPersistent={persistent}\n[Install]\nWantedBy=timers.target\n")
+    files[NAME+"-riaccendi.path"] = (
+        f"[Path]\nPathExists={host.RESUME}\n[Install]\nWantedBy=multi-user.target\n")
+    files[NAME+"-riaccendi.service"] = (
+        f"[Unit]\nAfter={host.BOOT}\nStartLimitIntervalSec=0\nConditionPathExists={host.RESUME}\n"
+        f"[Service]\nType=oneshot\nTimeoutStartSec=infinity\nExecStart={command} riaccendi\n"
+        "Restart=on-failure\nRestartSec=30s\n")
     # A missed night must never trigger another outage during boot.
     files[NAME+"-ripresa.service"] = (
         f"[Unit]\nAfter={host.BOOT}\nBefore={NAME}.service {NAME}-controllo.service\n"
@@ -115,6 +120,7 @@ def schedule(cfg):
     services.install_units(units(script))
     services.run("systemctl", "enable", NAME+"-ripresa.service")
     require(services.run("systemctl", "is-enabled", NAME+"-ripresa.service") == "enabled", "BOOT_CLEANUP")
+    services.enabled(NAME+"-riaccendi.path")
     for name in (NAME, NAME+"-controllo"):
         services.enabled(name+".timer")
 
@@ -132,14 +138,16 @@ def status():
     require(runs, "NO_BACKUP")
     folder = ROOT/runs[-1]
     pin = digest_file(folder/"manifest.json")
-    cold.manifest(folder, pin)
-    return dict(folder=folder.name, pin=pin)
+    doc = cold.manifest(folder, pin)
+    return dict(folder=folder.name, pin=pin, revision=doc["revision"])
 
 
-def acknowledge(run, pin):
+def acknowledge(run, pin, opening):
     require(run in list_runs(), "UNKNOWN_COPY")
     folder = ROOT/run
-    cold.manifest(folder, pin)
+    doc = cold.manifest(folder, pin)
+    require(re.fullmatch("[0-9a-f]{64}",opening) and sha(opening.encode()) == doc["openingSha256"],
+            "OPENING_REQUIRED")
     # A re-download of a historical copy must never make the site look current.
     if ACK.exists():
         previous = read_json(ACK)
@@ -148,14 +156,49 @@ def acknowledge(run, pin):
     save(ACK, dict(folder=run, pin=pin, when=time.time(), captured=int(run)//1000000))
 
 
+def integrity(record, now):
+    runs = list_runs()
+    require(runs, "NO_BACKUP")
+    copies = {run:digest_file(ROOT/run/"manifest.json") for run in runs}
+    if record:
+        require(copies.get(record["folder"]) == record["pin"], "ACK_MISMATCH")
+    path = ROOT/"integrita.json"
+    previous = read_json(path) if path.exists() else {}
+    if previous.get("copies") == copies and 0 <= now-previous["when"] < 86400:
+        require(previous["ok"], "CIPHER_MISMATCH")
+        return
+    row = dict(copies=copies,when=now,ok=False)
+    try:
+        for run, pin in copies.items():
+            cold.verify_archives(ROOT/run,pin)
+        row["ok"] = True
+    finally:
+        save(path,row)
+
+
 def monitor():
     record = read_json(ACK) if ACK.exists() else {}
     now = time.time()
+    integrity(record, now)
     require(not late(record.get("when"), now) and not late(record.get("captured"), now),
             "OFFHOST_OVERDUE")
 
 
+FILES = {"manifest.json","host-files.age","docker-inventory.age"}
+
+
+def discard_retired():
+    for path in ROOT.glob(".ritirata-*"):
+        require(re.fullmatch(r"\.ritirata-"+RUN,path.name), "RETENTION_UNKNOWN")
+        private_dir(path)
+        require(all(p.name in FILES and p.is_file() and not p.is_symlink() for p in path.iterdir()),
+                "RETENTION_UNKNOWN")
+        shutil.rmtree(path)
+        sync_dir(ROOT)
+
+
 def discard_partial():
+    discard_retired()
     partial = ROOT/".in-corso"
     # Never retire an older valid copy to make room for an unverified one.
     if os.path.lexists(partial):
@@ -185,14 +228,20 @@ def publish(partial, cfg):
     require(not os.path.lexists(ROOT/name), "RUN_COLLISION")
     partial.rename(ROOT/name)
     sync_dir(ROOT)
-    protected = read_json(ACK)["folder"] if ACK.exists() else None
-    for old in retire(list_runs(), cfg["keep"], protected):
+    if not ACK.exists():
+        return
+    record = read_json(ACK)
+    protected = record["folder"]
+    runs = list_runs()
+    require(protected in runs and digest_file(ROOT/protected/"manifest.json") == record["pin"],
+            "ACK_MISMATCH")
+    for old in retire(runs, cfg["keep"], protected):
         path = ROOT/old
         private_dir(path)
-        require({p.name for p in path.iterdir()} == {"manifest.json","host-files.age","docker-inventory.age"},
-                "RETENTION_UNKNOWN")
-        shutil.rmtree(path)
-    sync_dir(ROOT)
+        require({p.name for p in path.iterdir()} == FILES, "RETENTION_UNKNOWN")
+        path.rename(ROOT/(".ritirata-"+old))
+        sync_dir(ROOT)
+        discard_retired()
 
 
 def pc_expired(runs):
@@ -205,16 +254,38 @@ def pc_expired(runs):
     return sorted(set(runs) - set(list(daily.values())[:14]) - set(list(monthly.values())[:4]))
 
 
+def durable_move(source, target):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(target), 0x8):  # MOVEFILE_WRITE_THROUGH, no overwrite
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        source.rename(target)
+        sync_dir(target.parent)
+
+
 def pc_archive(folder, dest, pin):
     # Only folders previously verified and marked by this command are eligible.
     stamp = "verificata.sha256"
     files = {"manifest.json",stamp,*(name+".age" for name in cold.FAMILIES)}
+    for name in sorted(FILES):
+        with (dest/name).open("r+b") as stream:
+            os.fsync(stream.fileno())
+    sync_dir(dest)
+    sync_dir(folder)
     marker = dest/stamp
     if not os.path.lexists(marker):
-        with marker.open("x", encoding="ascii") as out:
+        pending = dest/(stamp+".part")
+        pending.unlink(missing_ok=True)
+        with pending.open("x", encoding="ascii") as out:
             out.write(pin)
             out.flush()
             os.fsync(out.fileno())
+        durable_move(pending,marker)
     require(not marker.is_symlink() and marker.read_text() == pin, "DESTINATION")
     verified = []
     for path in folder.iterdir():
@@ -287,7 +358,8 @@ def fetch(peer, script, folder, identity, age):
     info = json.loads(call("ultima"))
     run, pin = info["folder"], info["pin"]
     require(re.fullmatch(RUN,run) and re.fullmatch("[0-9a-f]{64}",pin), "REMOTE_COPY")
-    dest = folder/run
+    published = folder/run
+    dest = published if os.path.lexists(published) else folder/(".prelievo-"+run)
     require(folder.is_dir() and not dest.is_symlink() and not getattr(dest,"is_junction",lambda:False)(),
             "DESTINATION")
     dest.mkdir(mode=0o700, exist_ok=True)
@@ -300,7 +372,9 @@ def fetch(peer, script, folder, identity, age):
             transfer.execute(["scp",*transfer.OPTIONS,transfer.peer(remote)+":/var/backups/ouf-a5/"+run+"/"+name,
                               str(part)])
             require(digest_file(part) == digest, "SCP_MISMATCH")
-            part.replace(path)
+            with part.open("r+b") as out:
+                os.fsync(out.fileno())
+            durable_move(part,path)
         require(digest_file(path) == digest, "SCP_MISMATCH")
     get("manifest.json",pin)
     doc = cold.manifest(dest,pin)
@@ -310,41 +384,26 @@ def fetch(peer, script, folder, identity, age):
         get(name+".age",row["cipherSha256"])
     with cold.opened(dest,pin,identity,age,off_host=True) as (data, _):
         host.inventory(data)
-    pc_archive(folder,dest,pin)
-    call("conferma",run,pin)
+    if dest != published:
+        sync_dir(dest)
+        durable_move(dest,published)
+    pc_archive(folder,published,pin)
+    require(re.fullmatch("[0-9a-f]{64}",data["opening"]), "OPENING_REQUIRED")
+    call("conferma",run,pin,data["opening"])
     return info
 
 
 @contextmanager
-def locked():
+def locked(*, wait=False):
     import fcntl
     require(os.geteuid() == 0, "ROOT_REQUIRED")
     os.umask(0o077)
     fd = os.open("/srv", os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
     finally:
         os.close(fd)
-
-
-@contextmanager
-def plaintext(pin):
-    # A kill can leave a TemporaryDirectory behind. Reclaim only the two
-    # private decrypt outputs for the same trusted manifest before retrying.
-    require(re.fullmatch("[a-f0-9]{64}",pin), "MANIFEST_PIN")
-    work = Path("/var/lib")/(".ouf-apertura-"+pin)
-    work.mkdir(mode=0o700,exist_ok=True)
-    private_dir(work)
-    for partial in work.iterdir():
-        private_dir(partial)
-        require(all(p.name in cold.FAMILIES and not p.is_symlink() and p.is_file()
-                    for p in partial.iterdir()), "UNKNOWN_DECRYPT_OUTPUT")
-        shutil.rmtree(partial)
-    try:
-        yield work
-    finally:
-        work.rmdir()
 
 
 def run(argv):
@@ -356,6 +415,7 @@ def run(argv):
     ack = subs.add_parser("conferma")
     ack.add_argument("folder")
     ack.add_argument("pin")
+    ack.add_argument("opening")
     for name in ("ripristina","verifica","preleva","programma-prelievo"):
         sub = subs.add_parser(name)
         if name in ("preleva", "programma-prelievo"):
@@ -375,15 +435,21 @@ def run(argv):
         with cold.opened(a.folder,a.pin,a.identity,a.age) as (data, _):
             host.inventory(data)
             return "OK"
-    with locked():
+    if a.action == "controlla":
+        try:
+            with locked():
+                private_dir(ROOT)
+                return monitor()
+        except BlockingIOError:
+            return "Controllo rinviato, operazione in corso"
+    with locked(wait=a.action == "riaccendi"):
         if a.action == "ripristina":
             custody(a.identity)
             require(not a.identity.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
             if not host.JOURNAL.exists():
                 require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
-            with plaintext(a.pin) as work:
-                with cold.opened(a.folder,a.pin,a.identity,a.age,work=work,off_host=True) as (data,tar):
-                    host.restore(data,tar,a.pin,schedule)
+            with cold.opened(a.folder,a.pin,a.identity,a.age,off_host=True) as (data,tar):
+                host.restore(data,tar,a.pin,schedule)
             return "OK"
         if a.action == "riaccendi":
             return host.resume()
@@ -394,13 +460,13 @@ def run(argv):
             discard_partial()
             return
         if a.action == "salva":
-            host.resume()
+            if host.RESUME.exists():
+                host.resume()
+                return "Ripresa completata, copia rinviata"
             return save_site()
         if a.action == "ultima":
             return status()
-        if a.action == "controlla":
-            return monitor()
-        acknowledge(a.folder,a.pin)
+        acknowledge(a.folder,a.pin,a.opening)
 
 
 def main(argv):

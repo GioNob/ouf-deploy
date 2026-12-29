@@ -32,14 +32,16 @@ def main():
         private_dir(args.receipts)
         private_dir(args.incidents)
         # Both paths come from the installation, independently of the bytes under validation.
-        fd = os.open(args.receipts, os.O_DIRECTORY)
+        inherited = os.environ.get("OUF_COPY_SITE_FD")
+        fd = os.open(args.receipts, os.O_DIRECTORY) if inherited is None else int(inherited)
+        require(os.path.samestat(os.fstat(fd), Path(args.receipts).stat()), "SITE_LOCK_CHANGED")
         try:
             fallback = dict(schema="ouf.platform-restart-receipt.v1", mode=args.mode, action=action,
                             startedAt=stamp(), status="HELD", level=None, container=None, events=[],
                             profileSha256=args.profile_sha256)
             boot_id = None
             try:
-                if args.mode == "auto" and action == "start":
+                if args.mode == "auto" and action == "start" and inherited is None:
                     marker = Path(args.receipts)/"stopped"
                     previous = marker.stat() if marker.exists() else None
                 if args.mode == "auto" and action == "stop":
@@ -75,7 +77,7 @@ def main():
                 else:
                     require(args.mode not in ("watch", "status", "auto"), "RECOVERY_NOT_INSTALLED")
                 if args.mode == "auto":
-                    if action == "start":
+                    if action == "start" and inherited is None:
                         from platform_restart.recovery import resume_after_stop
                         resume_after_stop(args.receipts, previous)
                     result = ctl.run("plan", action)

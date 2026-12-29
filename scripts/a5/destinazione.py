@@ -123,6 +123,16 @@ def postgres_plan(site, path, pins):
         raise m.Stop(str(exc)) from None
 
 
+def install_backup(c, cfg):
+    # Il lanciatore non deve dichiarare riuscita una consegna con copie spente.
+    from scripts.a5 import ripristina
+    key = cfg.get("backupRecipient")
+    if key:
+        subprocess.run(["/usr/bin/age", "-r", key], input=b"", check=True,
+                       capture_output=True, timeout=10)
+        ripristina.schedule(ripristina.automatic(c["generation"], key))
+
+
 def install(folder, *, plan_only=False):
     kit.build(folder)
     c = kit.read(folder/"macchina.json")
@@ -175,7 +185,10 @@ def install(folder, *, plan_only=False):
     storage = site["access"]["storage"]
     storage["networkId"] = owner.state["done"]["reti"][storage["renewal"]["network"]]
     issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))
-    return subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
+    result = subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
+    if result == 0 and cfg["runner"].get("mode") != "locale":
+        install_backup(c, cfg)
+    return result
 
 
 if __name__ == "__main__":

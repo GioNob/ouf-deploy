@@ -18,6 +18,7 @@ from .profile import HEX, Held, canonical, custody, require, sha, unique, valida
 
 RUN = re.compile(r"[1-9][0-9]{0,19}")
 EXECUTOR = Path("/opt/ouf-a2")
+RECEIPTS = Path("/var/lib/ouf-platform/receipts")
 SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -87,6 +88,7 @@ class OpenTransaction(ReleaseError):
 def release_locks(identities, *, exclusive=False):
     """Hold the same installation and dispatch locks as scripts/ouf-a2-executor."""
     with ExitStack() as stack:
+        descriptors = {}
         for root in sorted({Path(i["executorRoot"]) for i in identities}):
             import fcntl
             custody(root.parent, stat.S_ISDIR)
@@ -95,24 +97,39 @@ def release_locks(identities, *, exclusive=False):
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 custody(root / "lock")
-                lock = stack.enter_context((root / "lock").open("rb"))
-                mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                inherited = os.environ.get("OUF_COPY_EXECUTOR_FD") if root == EXECUTOR else None
+                if inherited is None:
+                    lock = stack.enter_context((root / "lock").open("rb")).fileno()
+                else:
+                    lock = int(inherited)
+                    require(os.path.samestat(os.fstat(lock), (root/"lock").stat()), "EXECUTOR_LOCK_CHANGED")
+                # flock belongs to the open file description. Never downgrade the
+                # inherited exclusive lock when the child plans a stop.
+                mode = fcntl.LOCK_EX if exclusive or inherited is not None else fcntl.LOCK_SH
                 fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                descriptors[root] = lock
             except BlockingIOError:
                 raise OpenTransaction("executor-lock") from None
-        yield
+        yield descriptors
 
 
 @contextmanager
-def maintenance_lock():
+def maintenance_lock(*, site=False):
     """The A5 executor owns the inode. Standalone tools also run before installation."""
     with ExitStack() as stack:
-        if os.path.lexists("/var/lib/ouf-platform/receipts"):
+        receipts = RECEIPTS
+        if site:
+            import fcntl
+            custody(receipts, stat.S_ISDIR)
+            fd = os.open(receipts, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if site or os.path.lexists(receipts):
             try:
-                stack.enter_context(release_locks([dict(executorRoot=EXECUTOR)], exclusive=True))
+                locks = stack.enter_context(release_locks([dict(executorRoot=EXECUTOR)], exclusive=True))
             except Held:
                 raise BlockingIOError("Manutenzione A5 non disponibile") from None
-        yield
+        yield (fd, locks[EXECUTOR]) if site else None
 
 
 def read_head(path):

@@ -1,5 +1,8 @@
 """Linux root, motore locale usa e getta, age e immagini locali. Nessun pull."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import json
+import unittest
+from unittest.mock import patch
 import os
 from pathlib import Path
 import secrets
@@ -14,12 +17,179 @@ sys.path[:0] = [str(ROOT), str(ROOT/"tools")]
 import prova_deposito as depot
 import prova_keycloak_banca as iam
 from capture import cold
-from capture.contract import require, sha, canonical
+from capture.contract import require, sha, canonical, Held, read_json
+from tools.platform_restart import identity
+from scripts.a5 import sito_freddo as host, ripristina as cli
 from scripts.a5.ripristina import cipher
 from tools.module_release import frame
 from tools.module_release.docker import Docker
 
 docker, g = depot.docker, depot.g
+
+
+class Interruzioni(unittest.TestCase):
+    """Eseguibile anche senza motore. Giornale, cartelle e rinomine sono reali."""
+    def setUp(self):
+        self.use = self.enterContext
+        self.root = Path(self.use(tempfile.TemporaryDirectory())).resolve()
+        self.use(patch.multiple(host, RESUME=self.root/"resume", JOURNAL=self.root/"journal",
+                                UNITS=self.root, STAGE=self.root/"stage"))
+        self.use(patch.object(host.recovery, "COPY_PAUSE", self.root/"pause"))
+        self.use(patch.object(host, "custody"))
+        self.use(patch.object(host.os, "sync", create=True))
+        self.info = dict(enabled=[host.BOOT,"ouf-guardian.timer"])
+        self.use(patch.object(host.recovery,"stopping",return_value=False))
+
+    def test_release_busy_before_stop(self):
+        command = self.use(patch.object(host,"command",return_value="inactive"))
+        with patch.object(identity,"maintenance_lock",side_effect=BlockingIOError), self.assertRaises(BlockingIOError):
+            host.stopped_copy({},self.root,self.info)
+        command.assert_not_called()
+        self.assertFalse(host.RESUME.exists())
+
+    def test_open_release_journal(self):
+        def command(*args,**kw):
+            if "--prova" in args:
+                raise Held("RELEASE_TRANSACTION_OPEN")
+            return "inactive"
+        with patch.object(identity,"maintenance_lock"), patch.object(host,"command",side_effect=command) as run, \
+                patch.object(host,"resume"), self.assertRaisesRegex(Held,"RELEASE_TRANSACTION_OPEN"):
+            host.stopped_copy({},self.root,self.info)
+        self.assertEqual(run.call_count,1)
+        self.assertFalse(host.RESUME.exists())
+
+    @unittest.skipUnless(sys.platform == "linux","flock Linux")
+    def test_real_executor_lock(self):
+        import fcntl
+        executor = self.root/"executor"
+        executor.mkdir()
+        (executor/"lock").touch()
+        self.use(patch.object(identity,"EXECUTOR",executor))
+        self.use(patch.object(identity,"custody"))
+        (self.root/"receipts").mkdir()
+        self.use(patch.object(identity,"RECEIPTS",self.root/"receipts"))
+        with (executor/"lock").open("rb") as release:
+            fcntl.flock(release,fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError), identity.maintenance_lock(site=True):
+                pass
+            fcntl.flock(release,fcntl.LOCK_UN)
+            with identity.maintenance_lock(site=True) as (_,fd):
+                with patch.dict(os.environ,OUF_COPY_EXECUTOR_FD=str(fd)):
+                    with identity.release_locks([dict(executorRoot=executor)]):
+                        pass
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(release,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(release,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+    def test_two_failed_starts(self):
+        log = []
+        @contextmanager
+        def lock(**kw):
+            log.append("lock")
+            try:
+                yield
+            finally:
+                log.append("unlock")
+        def command(*args,**kw):
+            log.append(args[0])
+            if args[0].endswith("accendi") and log.count(args[0]) < 3:
+                raise Held("READINESS_NOT_UP")
+            return "inactive" if "show" in args else ""
+        self.use(patch.object(host,"command",command))
+        self.use(patch.object(identity,"maintenance_lock",lock))
+        delay = self.use(patch.object(host.time,"sleep"))
+        seal = self.use(patch.object(cold,"seal",side_effect=Held("NO_SPACE")))
+        with self.assertRaisesRegex(Held,"NO_SPACE"):
+            host.stopped_copy({},self.root,self.info)
+        self.assertEqual((log[0],log[-1]),("lock","unlock"))
+        self.assertEqual(log.count("/usr/local/sbin/ouf-accendi"),3)
+        self.assertEqual(seal.call_count,1)
+        self.assertEqual([c.args[0] for c in delay.call_args_list],[30,60])
+        self.assertFalse(host.RESUME.exists())
+
+    def test_operator_stop_wins(self):
+        cli.save(host.RESUME,self.info["enabled"])
+        host.recovery.stopping.return_value = True
+        with patch.object(host,"command"), patch.object(host,"wake") as wake:
+            host.restart_until_ready(None)
+            wake.assert_not_called()
+        self.assertFalse(host.RESUME.exists())
+
+    def test_interrupted_restore(self):
+        media, code, site = [self.root/name for name in ("media","deploy","site")]
+        paths = list(map(str,[media,code,site]))
+        machine = dict(generation="test",iamKind="keycloak-ouf",paths=dict(root=str(site)))
+        data = dict(self.info, generation="test", units=self.info["enabled"], paths=paths,
+                    revision="c"*40, executables=host.executables("test",machine), machine=machine, account={}, transfer=dict(origin="a"*64),
+                    backup=dict(generation="test",sample=None),sample={},
+                    witnesses=dict.fromkeys(cli.CHECKS,"a"*64),
+                    catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"}))
+        for obj, name, result in [
+                (host,"executables",data["executables"]), (host,"revision",data["revision"]), (host,"generation",site), (host,"selected",paths),
+                (host,"digest_file","b"*64), (host,"private_dir",None), (host,"command",None),
+                (host,"transfer",data["transfer"]), (host.m.seed,"trusted",None),
+                (host.m,"validate",None), (host.m,"accounts",None), (host.m,"account_ids",None),
+                (host.m,"runtime",None)]:
+            self.use(patch.object(obj,name,return_value=result))
+        phases = ["extract","packages","accounts","services","verified","schedule","publish"]
+        failures = set(phases+paths)
+        calls = []
+        closed = []
+        def cut(key):
+            calls.append(key)
+            if key in failures:
+                failures.remove(key)
+                raise InterruptedError(key)
+        def unpack(tar, stage):
+            for path in (media,code,site):
+                (stage/path.relative_to(path.anchor)).mkdir(parents=True)
+            (stage/media.relative_to(media.anchor)/"macchina.json").write_text(json.dumps(machine))
+        def prepare(cfg, expected, journal):
+            for key in ("packages","accounts"):
+                journal.step(key,lambda: None)
+        def gate(root, close):
+            if not close:
+                self.assertIn("verified",read_json(host.JOURNAL)["done"])
+            closed.append(close)
+        original_step, original_move = cold.Journal.step, cold.Journal.move
+        def step(journal,key,action):
+            def effect():
+                action()
+                cut(key)
+            original_step(journal,key,effect)
+        def move(journal,source,dest):
+            if str(dest) in failures:
+                with patch.object(cold,"sync_dir",side_effect=lambda _:cut(str(dest))):
+                    original_move(journal,source,dest)
+            else:
+                original_move(journal,source,dest)
+        self.use(patch.multiple(cold.Journal,step=step,move=move))
+        self.use(patch.object(cold,"extract",unpack))
+        self.use(patch.object(host,"prepare_machine",prepare))
+        self.use(patch.object(host,"activate"))
+        self.use(patch.object(host,"wake"))
+        self.use(patch.object(host,"ingress",gate))
+        self.use(patch.object(host,"verify_site",side_effect=[cli.SiteHeld("SAMPLE_DRIFT"),None,None]))
+        self.use(patch.object(host,"notice",side_effect=lambda path,on:None))
+        for _ in range(len(failures)+2):
+            try:
+                host.restore(data,type("Tar",(),dict(size=1))(),"d"*64,lambda cfg:None)
+            except (InterruptedError,cli.SiteHeld) as error:
+                if isinstance(error,cli.SiteHeld):
+                    self.assertEqual(str(error),"SAMPLE_DRIFT")
+                journal = read_json(host.JOURNAL)
+                self.assertFalse(journal["finished"])
+                if "verified" not in journal["done"]:
+                    self.assertNotIn(False,closed)
+            else:
+                break
+        self.assertFalse(failures)
+        self.assertTrue(read_json(host.JOURNAL)["finished"])
+        self.assertFalse(closed[-1])
+        for key in phases:
+            self.assertEqual(calls.count(key),2)
+        for key in paths:
+            self.assertEqual(calls.count(key),1)
 
 
 def roundtrip(weed, psql, token, ready, first):
@@ -92,7 +262,14 @@ def roundtrip(weed, psql, token, ready, first):
               f"archivio {sealed-stopped:.2f}s · riavvio e sonde {end-sealed:.2f}s · "
               f"totale {end-begin:.2f}s", flush=True)
         cold.verify_archives(folder, pin)
-        with cold.opened(folder,pin,private,work=work):
+        wrong = work/"other"
+        subprocess.run(["age-keygen","-o",wrong], check=True, capture_output=True)
+        try:
+            with cold.opened(folder,pin,wrong):
+                raise AssertionError("WRONG_KEY_ACCEPTED")
+        except Held as exc:
+            require(str(exc) == "DECRYPT_FAILED","WRONG_KEY_CHECK")
+        with cold.opened(folder,pin,private):
             pass
         for name in reversed(names):
             docker("stop",name)
@@ -103,7 +280,7 @@ def roundtrip(weed, psql, token, ready, first):
         del frames, info, auth
         require(not any(p.exists() for p in paths), "SURVIVING_DATA")
         journal = cold.begin(work/"receipt", pin, paths, "fixture")
-        with cold.opened(folder,pin,private,work=work) as (data,tar):
+        with cold.opened(folder,pin,private) as (data,tar):
             stage = work/"stage"
             stage.mkdir()
             cold.extract(tar,stage)
@@ -129,6 +306,9 @@ def roundtrip(weed, psql, token, ready, first):
 
 
 if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Interruzioni)
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        sys.exit(1)
     os.umask(0o077)
     require(os.geteuid() == 0 and len(sys.argv) == 5,"ROOT_AND_FOUR_IMAGES")
     pg,kc,py,weed = [docker("image","inspect","-f","{{.Id}}",name) for name in sys.argv[1:]]

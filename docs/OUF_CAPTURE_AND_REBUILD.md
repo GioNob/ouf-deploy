@@ -2,17 +2,20 @@
 
 ## Sito nuovo A5 con Keycloak locale
 
-Usare la stessa revisione deploy sul PC e per il soccorso. Conservare il
-checkout completo e il binario age verificato fuori macchina insieme alle
-istruzioni per DNS, rete, orologio e accesso amministrativo. Conservare
-l'identità privata age separatamente. La macchina di raccolta del kit
-include age fra i pacchetti Debian. Una consegna composta prima di questa
-modifica va verificata per la presenza del programma e dei pacchetti.
+Conservare fuori macchina il checkout completo e pulito del deploy, Git,
+age verificato e le istruzioni per rete, DNS, ora e accesso amministrativo.
+Tenere separata l’identità privata age. Il campo `revision` del manifest
+indica il commit Git esatto da usare per il soccorso. Il pin del manifest
+va conservato a parte. Le vecchie copie non sono compatibili.
 
-Questa procedura richiede la generazione A5 dedicata, runner locale, senza
-R3, con il solo motore del sito e volumi locali. Concordare il fermo
-notturno e sospendere i cambi di versione. La durata comprende la lettura
-e la cifratura di tutti i dati e delle immagini. Il profilo fisico
+La procedura riguarda le consegne di laboratorio e produzione con Keycloak
+del sito, anche con runner registrato. Richiede un motore dedicato, volumi
+locali e assenza di R3. Il kit genera sempre Keycloak locale. Per un profilo
+servizi con IAM esterno si salvano solo le cinque banche applicative.
+Il gestore dell’IAM deve rendere di nuovo disponibili il servizio, le
+autorizzazioni e i suoi materiali esterni prima del controllo di accesso.
+Concordare il fermo notturno. La durata comprende
+la lettura e la cifratura di dati e immagini. Il profilo fisico
 `physical=a5` del manifest v2 usa `docker-inventory.age` e
 `host-files.age`. Aprirlo con i comandi sotto. Le procedure logiche più
 avanti restano per il laboratorio. Possono escludere dati e chiavi e non
@@ -21,26 +24,44 @@ sono accettate da `ripristina`.
 ### Attivazione con il kit
 
 Nel modello di `parametri.json` indicare in `backupRecipient` la sola chiave
-pubblica age. Senza chiave il sito si installa, le copie rimangono spente e
-`ouf-salute` ne indica il motivo. Con runner esterno o IAM esterno la copia
-fisica non è supportata. L'ultimo passo dei servizi installa i lettori
-PostgreSQL a privilegi limitati, esegue il primo controllo e abilita il timer
-di salute. Per il riepilogo usare `sudo ouf-salute`, per una lettura immediata
-dei soli moduli `sudo ouf-salute moduli`.
+pubblica age del custode. Per una chiave age nativa ricavarla sul PC con
+`age-keygen -y "$IDENTITA"`. Non portare la chiave privata sul sito.
+Senza chiave pubblica le copie rimangono spente. Con la chiave, verificare
+a fine installazione che siano attivi i due timer e il servizio di ripresa
+su richiesta.
 
-Il timer delle 02:30 locali conserva le ultime tre copie in
-`/var/backups/ouf-a5` e quella confermata se è precedente. Occorre spazio
-per una copia aggiuntiva e 2 GiB di riserva. Prima del fermo il programma
-sceglie dai dati disponibili una pratica visibile, un oggetto attivo,
-un originale e una distribuzione pubblicata. Le famiglie assenti vengono
-registrate come tali. Anche a sito vuoto sono verificati accesso, permessi
-e inventario. Alla ripresa e al ripristino si confrontano gli stessi campioni.
+```sh
+systemctl is-active ouf-salvataggio.timer ouf-salvataggio-controllo.timer ouf-salvataggio-riaccendi.path
+```
 
-Il journal di `ouf-salvataggio.service` distingue arresto, scrittura cifrata
-e riavvio. La seconda lettura dei cifrati avviene a sito riacceso. Solo dopo
-i confronti si pubblica la copia. Un'interruzione di corrente annulla la
-pausa temporanea. Al boot il servizio di pulizia scarta la cartella parziale
-dopo l'avvio ordinato. Un orario saltato non provoca un fermo di recupero.
+Per la prima prova concordare il fermo e usare
+`systemctl start ouf-salvataggio.service`. Effettuare subito il prelievo
+dal PC. **Fino alla prima apertura confermata il sito non è protetto.**
+Se il prelievo fallisce, controllare la chiave e lo spazio disponibile.
+Prima della prima conferma non si eliminano copie. In seguito si tengono
+le ultime tre e, se più vecchia, l’ultima aperta dal custode. Una cartella
+in via di eliminazione scompare subito dall’elenco. Al riavvio o alla
+copia successiva il programma completa la pulizia.
+
+Alle 02:30 locali servono spazio per una copia aggiuntiva e almeno 2 GiB
+di riserva. Prima del fermo il programma controlla il mirror OntoPiA attivo
+e il precedente. Sceglie fra i dati disponibili una pratica visibile, un
+oggetto attivo, un originale e un CSV pubblicato. Registra le eventuali
+assenze. Controlla sempre accesso, permessi e inventario.
+
+La copia riserva la manutenzione prima del primo arresto. Se trova un
+rilascio in corso rinuncia e lo segnala nel giornale. Se la copia fallisce,
+la riaccensione ha comunque la precedenza. Riprova dopo 30 secondi, poi
+dopo un minuto e così via, fino a 15 minuti fra i tentativi. Se il processo
+muore, `ouf-salvataggio-riaccendi.path` attiva la sola riaccensione.
+Un arresto esplicito dell’operatore resta valido. Dopo un blackout la pausa
+temporanea scompare e interviene l’avvio ordinato. La richiesta di
+riaccensione resta su disco fino al successo o allo stop esplicito. Un orario saltato non
+provoca un nuovo fermo.
+
+Consultare `journalctl -u ouf-salvataggio.service -u ouf-salvataggio-riaccendi.service`.
+A sito riacceso si rileggono i cifrati e si confrontano gli stessi campioni.
+Solo dopo questi controlli la copia viene pubblicata in `/var/backups/ouf-a5`.
 
 ### PC del custode
 
@@ -63,23 +84,32 @@ python -I -B scripts/a5/ripristina.py verifica "$COPIE/$CARTELLA" "$IDENTITA" "$
 ```
 
 La cartella padre deve già esistere ed essere dedicata a un solo sito.
-Usare un disco privato cifrato anche per i temporanei di apertura.
+Usare un disco privato cifrato. La decifratura avviene in flusso.
+Il PC sincronizza i tre file e pubblica la cartella prima di scrivere
+`verificata.sha256`. Su Windows usa rinomine con scrittura immediata.
 Il PC confronta le impronte, apre gli archivi e controlla i membri prima
-di confermare via SSH. Conserva una copia al giorno per gli ultimi 14 giorni
+di confermare via SSH con una prova letta nell’inventario cifrato.
+Una chiave errata non aggiorna la conferma. Il PC conserva una copia
+al giorno per gli ultimi 14 giorni
 disponibili, una per il mese corrente e tre mensili precedenti fra i mesi
 disponibili. Elimina solo le cartelle marcate dal prelievo.
 Il comando server `controlla` segnala conferma mancante o età di almeno
 48 ore della copia o della conferma. Una nuova lettura della stessa copia
-non azzera il contatore. Il solo avviso locale non rileva un server spento.
+non azzera il contatore. Se la copia è in corso il controllo orario viene
+rinviato. Una volta al giorno e quando cambia l’elenco, il controllo
+rilegge i cifrati di tutte le copie conservate.
+In `integrita.json` registra le cartelle e i pin in `copies`, l’ora in
+`when` e l’esito in `ok`. Un controllo mancante, vecchio o fallito richiede
+una verifica. Il solo avviso locale non rileva un server spento.
 
 ### Dopo la perdita
 
 Isolare la vecchia macchina e preparare una Debian 13 amd64 pulita con
-Python 3.13, age, GNU tar, systemd, ip, nome e indirizzo coerenti con la
+Python 3.13, Git, age, GNU tar, systemd, ip, nome e indirizzo coerenti con la
 consegna e ora sincronizzata. Riapplicare DNS e `ingressi/hosts` del kit.
 Usare la stessa organizzazione dei dischi, con le destinazioni sullo
 stesso filesystem della radice, supporto per attributi estesi e spazio
-sia per l'archivio in chiaro sia per l'estrazione. Usare un checkout
+per i dati estratti. Usare un checkout
 fidato root esterno alle destinazioni, per esempio sotto `/root`. Da root
 con il supporto di soccorso privato e l'identità 0600 montata solo qui
 
@@ -92,10 +122,30 @@ systemctl list-timers 'ouf-salvataggio*'
 Usare il pin custodito separatamente. Una copia cifrata per una chiave
 pubblica non autentica da sola il mittente. Il comando esegue codice
 ripristinato con privilegi di amministrazione. Usare solo una copia fidata.
-Con 75 ripetere lo stesso comando, con 2 correggere la causa indicata.
-Non rimuovere il giornale `/var/lib/ouf-ripristino.json`. Dopo il successo
-il comando rifiuta la riesecuzione. Rimuovere il supporto privato e verificare
-il login HUMAN e l'ingresso esterno prima di aprire il traffico.
+Prima di scrivere, il programma verifica il commit, i file del programma,
+la configurazione macchina e la disponibilità degli UID e GID originali.
+L’estrazione rilegge il flusso cifrato. Non viene salvato un tar in chiaro.
+I dati già estratti sono privati e restano necessari per la ripresa.
+
+Restare presenti. Dopo un’interruzione, al riavvio la console e il messaggio
+di accesso ricordano di rimontare il supporto e ripetere il comando sopra.
+Usare gli stessi parametri. Con 75 riprovare, con 2 correggere prima la
+causa. Non cancellare `/var/lib/ouf-ripristino.json` né spostare i dati.
+Il programma riprende dalla prima fase incompleta e riconosce le cartelle
+già spostate. Se l’estrazione si interrompe, la ripete in un’area privata.
+
+Durante i controlli un filtro nftables chiude l’ingresso esterno anche
+per Caddy. Al riavvio il motore deve ricaricare il filtro prima di partire.
+Lasciare intatti il filtro e la configurazione temporanea del servizio.
+Dopo i controlli il programma abilita le unità, riapre il traffico e salva
+nel giornale il legame fra piano originale e nuova macchina. Conservare
+il giornale anche per i successivi lanci della stessa consegna.
+Dopo il successo il comando rifiuta una seconda ricostruzione. Rimuovere il
+supporto privato e verificare il login HUMAN e l’ingresso dall’esterno.
+Se il sito usa un runner registrato, registrarlo di nuovo con un nuovo
+token tramite il comando `runner` di `scripts/a5/services.py`. La home
+del runner e il file `runner.token` restano fuori dalla copia.
+
 Il controllo automatico effettua un nuovo grant di servizio firmato,
 verifica la pratica con la promozione UDP, l'oggetto e la revisione,
 l'originale S3 rispetto alla banca, il CSV pubblico e la politica attiva.
