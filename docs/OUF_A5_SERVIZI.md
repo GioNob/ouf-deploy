@@ -1,5 +1,7 @@
 # A5 · Servizi della prima installazione
 
+> Per partire da zero usa [Installare OUF](INSTALLARE_OUF.md). Le istruzioni manuali qui sotto servono a chi prepara separatamente macchina e servizi. Con `installa.sh` queste fasi sono già incluse.
+
 Il comando si esegue nella Debian 13 amd64 preparata da [machine.py](../scripts/a5/machine.py).
 Serve un host dedicato con systemd e motore Docker locale. Usare la VM Hyper-V per provare anche
 l'avvio del kernel, i mount e la ripresa dopo una perdita di alimentazione. Un container applicativo
@@ -7,7 +9,7 @@ ordinario non offre questi controlli.
 
 ## Come entrano gli utenti
 
-Nella consegna unita compilare `tls` nei parametri di `consegna.py modello`.
+Nella consegna unita compilare `tls` nei parametri di `consegna.py`. Con runner o in produzione partire da tutti i campi di `scripts/a5/laboratorio.json`. Il comando `modello` mostra solo un sottoinsieme.
 [Guida ai tre profili, al DNS e ai messaggi di attesa](OUF_A5_TLS_PUBBLICO.md).
 Con i certificati pubblici Caddy riceve le connessioni Internet. Contatta in HTTPS
 il filtro delle rotte o Keycloak. L'autorità interna rimane in uso fra i servizi.
@@ -44,7 +46,7 @@ Le stringhe vuote sono ammesse solo nelle opzioni del ramo IAM non scelto.
 
 | Campo | Contenuto |
 | --- | --- |
-| `machine` | Lo stesso JSON di `machine.py prepara`. Servono la rete interna dei moduli e una seconda rete interna riservata a etcd e Gateway. |
+| `machine` | Lo stesso JSON di `machine.py prepara`. Servono reti distinte per moduli, deposito ed etcd con Gateway. |
 | `site` | Distinta privata D-213 in `ROOT/inbox/sito.json`, completa di `access`, `authorization.roles` e `recovery`. ROOT è `paths.root` di A5. |
 | `snapshot`, `policy` | Directory locale del mirror OntoPiA e perimetro D-180 con impronte approvate. Omettere `access.catalogHash`, calcolato dal compilatore. |
 | `sources` | Directory delle sorgenti revisionate di Onboarding, MCP e Gateway con i contratti e il costruttore SQLite M8. |
@@ -100,8 +102,8 @@ con TLS e SCRAM. Il bootstrap crea la banca chiusa, toglie i grant pubblici, poi
 abilita il login. Il ruolo non può creare altre banche o ruoli. Ogni lettore
 temporaneo dei moduli continua a richiedere un grant sulla propria banca.
 
-Il profilo iniziale assegna 2.048 MiB al cluster e 1.536 MiB a Keycloak.
-Il pool IAM usa da una a dieci connessioni sulle 100 del profilo standard.
+La consegna assegna 2.048 MiB a Keycloak. La destinazione calcola memoria, buffer e connessioni di PostgreSQL con `sh installa.sh --piano-postgres`.
+Il calcolo prevede dieci connessioni per ciascuno degli otto servizi e una riserva di almeno otto.
 Contare le connessioni di tutti i moduli e quelle di amministrazione se si ridimensiona il sito.
 Si risparmiano un secondo processo PostgreSQL, memoria, volume e certificato.
 Un guasto o la saturazione dell'istanza coinvolge anche l'accesso.
@@ -118,8 +120,7 @@ Il rinnovo verifica la nuova foglia anche dalla rete di IAM con quella CA.
 Dopo uno stacco conservare volume, contenitori, credenziali e giornali.
 L'installatore verifica la ricevuta dell'istanza anche se manca ancora quella
 del bootstrap. Alla ripresa riconcilia gli OID e riusa il realm esistente.
-Un cambio della chiave pubblica già registrata in `servizi/issuer.pem` ferma
-l'installazione. Dopo l'apertura l'avviatore aspetta PostgreSQL sano prima
+All'avvio verifica emittente e indirizzo delle chiavi pubbliche. Dopo l'apertura l'avviatore aspetta PostgreSQL sano prima
 di Keycloak, ferma i servizi in ordine inverso e il guardiano usa gli stessi CID.
 Per la copia logica indicare `survey.keycloak.mode=postgres` e
 `survey.iamDatabase=ouf_iam`. Vedere [salvataggio e limiti](OUF_CAPTURE_AND_REBUILD.md).
@@ -240,7 +241,7 @@ l'ultima copia confermata, la precedente e la candidata. Le fasi sono le seguent
    Dopo la verifica il timer riesamina il ramo e riusa la candidata se
    il commit coincide. In `REJECTED` controlla il ramo ogni settimana.
 
-`ouf-stato` e `ouf-collaudo leggi ROOT` indicano commit, impronta, date UTC,
+`ouf-stato` e `python3 -I -B scripts/ouf-collaudo leggi "$SITO"` (dalla radice del clone, con `SITO` uguale alla radice della generazione) indicano commit, impronta, date UTC,
 motivo dell'attesa e versione rifiutata. Controllare anche
 `journalctl -u ouf-ontopia.service`. Il codice 75 indica attesa o avviso.
 
@@ -267,9 +268,7 @@ Il Gateway sceglie la voce dalle coordinate verificate della richiesta.
 Le due rotte sono per Ingestion. La matrice impone il chiamante I e il destinatario
 SOURCE. Nessun client umano, THS o MCP riceve i due scope. Una pratica di sorgente
 nativa può richiederle indirettamente. Le letture dei vocabolari Semantic usano
-altre rotte. Solo sul banco `.test` con registro vuoto le due rotte restano spente.
-Fuori da quel caso una destinazione assente ferma la composizione. Non inserire
-una sorgente fittizia per superare la verifica.
+altre rotte. Con `nativeMode` uguale a `disabled` e `nativeSources` vuoto le due rotte restano spente anche fuori laboratorio. Con `configured` servono sorgenti reali. Vedere [controllo del registro e delle rotte](../tools/site_profile/access.py).
 
 ### Runner per i rilasci
 
@@ -344,12 +343,9 @@ le verifiche delle ricevute e le sonde avvengono in `prepara`. Il giornale
    in `ROOT/servizi/draft`. Depositare il digest stampato in `ROOT/servizi/iam.sha256`
    solo dopo la decisione IAM. La fase `iam` usa il bootstrap esistente per la banca
    già prevista nel piano, avvia Keycloak, verifica issuer e collegamento SQL,
-   consegna la chiave pubblica a Onboarding e attiva i produttori dei token.
+    verifica gli indirizzi pubblicati dall'emittente e attiva i produttori dei token.
    Seguono proxy e controllo Gateway. Il numero di voti resta invariato.
-4. Seguire `module-install.yml` e `gateway-release.yml` nell'ordine indicato da D-213.
-   Dopo Onboarding e AVVIO usare la procedura HUMAN di pubblicazione dei permessi, rimuovere
-   lo scope temporaneo e controllare ACTIVE. Dopo Semantic, UDP e Ingestion servono M8,
-   pubblicazione del catalogo con ACK e profilo live prima di MCP. L'apertura resta una decisione separata.
+4. Seguire `module-install.yml` e `gateway-release.yml` nell'ordine indicato. Dopo Onboarding e AVVIO pubblicare i primi permessi, rimuovere lo scope temporaneo e chiudere le sessioni del client THS. Attestare `bootstrap` solo dopo la verifica. Dopo Semantic, UDP e Ingestion confermare la scheda CSV, verificare `ALIGNED` e attestare `active`. Usare i file e le impronte richieste da `Verificare HUMAN`. Seguono M8, lettori, catalogo ACKED e profilo live prima di MCP. L'apertura resta una decisione separata. [Sequenza completa](INSTALLARE_OUF.md)
    Per D-244 i permessi di servizi e persone e le assegnazioni di ruolo valgono fino a revoca.
    La destinazione registra una sola volta l'istante UTC dell'installazione in `eligibleFrom`.
    Alla ripresa conservarlo anche per `validFrom` e `csv_eligible_from`. Il JSON richiede

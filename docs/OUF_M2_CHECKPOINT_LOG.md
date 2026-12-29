@@ -1831,3 +1831,7 @@ da eseguire su Linux. Nessun accesso al sito.
 
 A5 aggiunge il timer al passo di avvio. Il [contratto con Semantic](OUF_A5_SERVIZI.md#contratto-con-semantic-per-la-rotazione)
 distingue la consegna locale dalla pubblicazione confermata.
+
+## 30 dicembre 2026 · Dalla macchina vuota alla ricostruzione
+
+[Installare OUF](INSTALLARE_OUF.md) riunisce i comandi e distingue la verifica del kit dalla consegna al server. Indica dove servono interventi del gestore delle identità, del custode e di chi approva i permessi. Revisione documentale sul codice locale. Nessuna installazione o prova sul sito.

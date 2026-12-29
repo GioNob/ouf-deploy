@@ -1,5 +1,7 @@
 # Stato corrente OUF
 
+Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
+
 29 dicembre 2026 · [Rinnovo OntoPiA A5](OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia).
 D-229 riconcilia la copia con il frame D-141 prima di avviare Semantic.
 Il ritorno governato richiede Semantic con V58. Restano da verificare sul

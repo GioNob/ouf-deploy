@@ -2,6 +2,8 @@
 
 La distinta D-213 con `access` produce `tls.json`, il comando `ouf-certificati`, un timer e i servizi che eseguono il lavoro. I percorsi qui sotto sono esempi. La macchina legge la tabella approvata tramite la sua impronta. Non modificarla a mano.
 
+Nella [prima installazione](INSTALLARE_OUF.md) `services.py` installa già programmi e unità, emette le coppie interne e attiva il timer. Le istruzioni manuali valgono per la composizione separata. Per Internet vedere [TLS pubblico](OUF_A5_TLS_PUBBLICO.md).
+
 ## Aggiungere, cambiare, ritirare
 
 1. Aggiungere in `access.certificates` la riga del servizio. Per i moduli già noti basta indicare `chain` con il percorso di `ca.pem` della generazione. Il compilatore ricava i nomi, la cartella montata e l'utente. PostgreSQL richiede anche il suo UID. Gateway richiede UID e percorso. Per un nuovo servizio, un esempio completo di input è
@@ -32,14 +34,15 @@ La distinta D-213 con `access` produce `tls.json`, il comando `ouf-certificati`,
 ```sh
 ouf-certificati stato
 ouf-certificati controlla
-ouf-certificati rinnova --riga archivio --prova
-ouf-certificati rinnova --riga archivio
-ouf-certificati ritorna --riga archivio
+ouf-certificati spiega postgres
+ouf-certificati rinnova --riga postgres --prova
+ouf-certificati rinnova --riga postgres
+ouf-certificati ritorna --riga postgres
 ```
 
-`controlla` può rinnovare. `--prova` mostra il piano senza toccare file, servizi o giornale. `ritorna` ripristina una coppia interna ancora valida. I custodi R3 e deposito gestiscono direttamente il ritorno durante il cambio. Lo stato pubblico è `scadenze.json` nella directory di stato. Il codice 75 chiede di riprovare. Gli avvisi vanno nel journal al cambio di soglia o all'ingresso in attesa.
+`controlla` può rinnovare. `--prova` mostra la riga della tabella senza toccare file, servizi o giornale. `ritorna` ripristina una coppia interna ancora valida. I custodi R3 e deposito gestiscono direttamente il ritorno durante il cambio. Lo stato pubblico è `scadenze.json` nella directory di stato. Per `stato`, 0 indica regolarità e 1 un avviso. Il codice 75 chiede di riprovare. Gli avvisi vanno nel journal al cambio di soglia o all'ingresso in attesa.
 
-Per la generazione Docker installare anche le unità generate `ouf-tls@.service` e `ouf-prova-tls@.service`. Installare i file generati `prova-tls-*` in `/usr/libexec/ouf/` come eseguibili root, senza collegamenti simbolici. Usare il codice della stessa distinta, compresi `tools/platform_restart`, Python 3, PyYAML e nsenter. I due servizi accedono a Docker. Il coordinatore e l’emittente restano separati. Il profilo presuppone i nomi e le directory di `tls.json`, con APISIX in modalità YAML e montaggio della cartella del Gateway privato anche in `/upstream` sul pubblico.
+Per la generazione Docker installare anche le unità generate `ouf-tls@.service` e `ouf-prova-tls@.service`. Installare i file generati `prova-tls-*` in `/usr/libexec/ouf/` come eseguibili root, senza collegamenti simbolici. Usare il codice della stessa distinta, compresi `tools/platform_restart`, Python 3, PyYAML e nsenter. I due servizi accedono a Docker. Il coordinatore e l’emittente restano separati. La variante YAML presuppone i nomi e le directory di `tls.json`, con APISIX in modalità YAML e montaggio della cartella del Gateway privato anche in `/upstream` sul pubblico.
 
 La prima emissione con `--iniziale` si ferma a «pubblicato» con codice 75. Preparare così tutte le coppie prima della verifica. Dopo l’avvio dei client, `systemctl enable --now ouf-certificati.timer` e `ouf-certificati controlla` avviano i controlli periodici e la verifica immediata. Non ripetere `--iniziale` per completare la verifica.
 

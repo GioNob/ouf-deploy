@@ -1,5 +1,7 @@
 # Cattura fuori host e ricostruzione su un secondo host
 
+> [Percorso dalla prima installazione](INSTALLARE_OUF.md#copia). Per il sito nuovo seguire la prima sezione. Le procedure logiche successive sono superate per il ripristino fisico.
+
 ## Sito nuovo A5 con Keycloak locale
 
 Conservare fuori macchina il checkout completo e pulito del deploy, Git,
@@ -182,6 +184,7 @@ Sono riservati in particolare `issuer.key`, `postgres.key` o `server.key`,
 `udp-private-value`, `onboarding-private-value`, le credenziali S3 e delle
 banche, le chiavi del realm e il materiale ACME. La chiave privata age, le
 chiavi SSH, la firma R3 e l'account di un runner esterno rimangono fuori.
+Per i rilasci di modulo si recuperano le chiavi pubbliche delle ricevute. Le chiavi private di firma sono escluse. Conservarle separatamente per i prossimi rilasci.
 Per TLS fornito dall'ente predisporre anche i file esterni per il prossimo
 rinnovo. La copia contiene la coppia attiva installata.
 

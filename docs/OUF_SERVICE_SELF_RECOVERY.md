@@ -2,7 +2,9 @@
 
 ## Prima installazione D-213
 
-La distinta con accesso abilita il guardiano per Onboarding, Semantic, UDP, Ingestion e MCP. I profili di rilascio preesistenti conservano la semantica di `resilience`. Per Semantic la proiezione firmata R3 comprende cancello, opzioni Java, limiti e comando. Ricalcolare il digest del target prima della firma. La coppia provider e southbound resta al proprio [avviatore R3](OUF_SEMANTIC_PROVIDER_R3_AUTOSTART.md), che può verificare `platformReceipts=/var/lib/ouf-platform/receipts`. Il controller rifiuta lo spegnimento se la coppia è ancora attiva.
+La distinta con accesso abilita il guardiano per Onboarding, Semantic, UDP, Ingestion e MCP. I cinque moduli seguono `module-install`. Il profilo di prima installazione esclude R3. I profili di rilascio preesistenti conservano la semantica di `resilience`.
+
+Con `installa.sh` la fase `avvio` esegue già `finish`. Solo per la gestione separata vale quanto segue.
 
 Il passo finale della [finestra](OUF_FINESTRA_TECNICA.md) usa Python 3.13 sul nodo Linux, nella copia root della revisione installata. `BATCH` indica la directory assoluta della distinta ACKED. Eseguire dopo l'apertura verificata, con le versioni precedenti già ferme e il vecchio PostgreSQL recintato.
 
@@ -26,7 +28,7 @@ Docker deve avere `RestartPolicy=no` sui servizi e sulle copie conservate. Il ti
 Nel sito i limiti dei moduli e di PostgreSQL sono in `memoryMiB`, quello di SeaweedFS in `access.storage.memoryBytes`. Il blocco facoltativo seguente mostra i valori predefiniti in MiB per le altre voci.
 
 ```json
-"recovery": {"reserveMiB": 2048, "iam": 1536, "gateway": 384, "public": 384, "m8": 256}
+"recovery": {"reserveMiB": 2048, "iam": 2048, "gateway": 640, "public": 384, "m8": 256, "control": 512}
 ```
 
 Se presenti, aggiungere `etcd` e/o `caddy` nello stesso blocco, ciascuno con `name`, `network`, `port`, `memoryMiB`. Il provisioning esterno deve applicare i limiti dichiarati. Il preflight Linux e il boot confrontano la somma dei limiti e della riserva con la RAM fisica. Dimensionare la riserva anche per sistema, R3 e servizi fuori distinta. Verificare i consumi sotto carico.
