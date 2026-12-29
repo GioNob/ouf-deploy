@@ -117,7 +117,7 @@ class Composition(TestCase):
     def test_site(self):
         site, stage, _, _, _, profiles, extra = self.demo()
         spec = extra["recovery"]
-        minima.inventory(spec)
+        minima.inventory(spec, site=site)
         memory = recovery.limits(spec)
         self.assertEqual(sum(memory["memoryBytes"].values()) >> 20, 13696)
         self.assertEqual(memory["reserveMiB"], 2048)
@@ -127,7 +127,12 @@ class Composition(TestCase):
             # The public ingress still fits beside everything else.
             public = copy.deepcopy(spec)
             public["services"]["caddy"] = dict(name="demo-caddy", memoryBytes=tls.MEMORY << 20)
-            minima.inventory(public)
+            with self.assertRaises(ValueError):
+                minima.inventory(public, site=site)
+            edge = dict(site, recovery=dict(site["recovery"], caddy=tls.recovery("demo", "net")))
+            minima.inventory(public, site=edge)
+            with self.assertRaises(ValueError):
+                minima.inventory(spec, site=edge)
             recovery.check_memory(recovery.limits(public))
         for role in profiles:
             p = profiles[role]
@@ -164,7 +169,7 @@ class Composition(TestCase):
         weakened = copy.deepcopy(spec)
         weakened["services"]["iam"]["memoryBytes"] = 1536 << 20
         with self.assertRaises(ValueError):
-            minima.inventory(weakened)
+            minima.inventory(weakened, site=site)
         spec["services"]["extra"] = {}
         with self.assertRaises(ValueError):
-            minima.inventory(spec)
+            minima.inventory(spec, site=site)

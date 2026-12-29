@@ -10,6 +10,7 @@ import time
 
 from tools.platform_restart import controller, register
 from tools.module_release.contract import digest
+from tools.module_release.profile_options import validate_readiness
 from tools.site_profile import expiry, renewal_state
 from . import checks, owners
 from .checks import Result, fresh
@@ -32,15 +33,23 @@ def load(path):
     return json.loads(expiry.read(path))
 
 
-def probe(module, network):
+def probe(module, network, name=None):
     # L'indirizzo di loopback del cancello appartiene al namespace del processo.
     spec = module["readiness"]
+    role = module.get("module", name)
+    if name is not None and role != name:
+        raise ValueError
+    if role is not None:
+        validate_readiness(role, spec)
     target = module["networks"][network]["ipv4"]
     if spec.get("tls", {}).get("address", target) != target or (
             spec["path"] == "/actuator/health/readiness" and "tls" not in spec):
         raise ValueError
     start = time.monotonic()
-    ok = controller.http_ready(dict(spec, address=target, timeoutSeconds=3))
+    request = dict(spec, address=target, timeoutSeconds=2)
+    ok = controller.http_ready(request)
+    if ok and spec.get("functionsPath") is not None:
+        ok = controller.http_ready(dict(request, path=spec["functionsPath"]))
     elapsed = round(1000*(time.monotonic()-start))
     if not ok:
         return Result(2, "sonda di disponibilità fallita", "OUF ripete la sonda senza riavviare",
@@ -235,7 +244,7 @@ class Site:
         for name in owners.MODULES:
             module = batch["modules"][name]
             key = "Disponibilità "+name
-            result = self.check(key, probe, module, batch["instance"]["network"])
+            result = self.check(key, probe, module, batch["instance"]["network"], name)
             if result is not None:
                 self.rows[key], elapsed = result
                 self.check("Latenza "+name, latency, self.samples.setdefault(name, []),
@@ -286,9 +295,6 @@ class Site:
                     self.check("Certificato "+name, checks.certificate, row, at, self.now)
         if "caddy" in batch["recovery"]["services"]:
             self.check("TLS pubblico", lambda: checks.public(load(root/"journal/tls-pubblico.json"), self.now))
-        else:
-            self.rows["TLS pubblico"] = Result(1, "nessuna ricevuta Caddy prevista dal profilo",
-                                               human="verificare la terminazione HTTPS del sito")
         self.check("Servizi", self.platform, cfg, cfg_pin, batch)
         return Result(0, "distinta di apertura verificata")
 

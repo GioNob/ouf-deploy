@@ -613,8 +613,7 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         extra["recovery"] = inventory(site, profiles, load(staging / "tls.json")["inventory"])
         if managed:
             from . import continuity, minima
-            minima.inventory(extra["recovery"], external_iam=site["access"]["iamKind"] == "existing-iam",
-                             bench="etcd" not in site["recovery"])
+            minima.inventory(extra["recovery"], site=site, bench="etcd" not in site["recovery"])
             minima.applications(site, profiles, extra["readers"], staging, load(staging/"gateway.json"), pg)
             control = load(authorization_sources[2]/"control-endpoints.json")
             require(control["image"] == site["access"]["control"]["image"], "Endpoint controllo Gateway")

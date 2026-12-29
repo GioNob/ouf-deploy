@@ -521,6 +521,13 @@
           "ouf-authority-mandate-renewal.timer",
           "ouf-catalog-egress.service",
           "ouf-catalog-egress.timer",
+          "ouf-*-collector.service",
+          "ouf-*-collector-etcd.service",
+          "ouf-*-collector-etcd.timer",
+          "ouf-*-iam.service",
+          "ouf-*-iam.socket",
+          "ouf-*-public.service",
+          "ouf-*-public.socket",
           "ouf-*-tokens-*.service",
           "ouf-*-tokens-*.timer",
           "ouf-certificati.service",
@@ -552,6 +559,7 @@
           "ouf-salvataggio*.service",
           "ouf-salvataggio*.timer",
           "ouf-semantic-lease-supervisor-v2.service",
+          "ouf-tls-pubblico.service",
           "ouf-tls-pubblico.timer"
         ],
         "installRoots": [

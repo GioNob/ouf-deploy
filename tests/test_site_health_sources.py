@@ -18,6 +18,17 @@ def put(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
+def module_profile(name, network="interna"):
+    target = "192.0.2.10"
+    ready = dict(port=8080, attempts=3, functionsPath=None, path="/health/ready", acceptStatus=[204])
+    if name != "mcp":
+        ready.update(path="/actuator/health/readiness", acceptStatus=[200], jsonStatus="UP",
+                     tls=dict(address=target, serverName=name, caFile="/lab/ca.pem"))
+        if name == "onboarding":
+            ready["functionsPath"] = "/actuator/health/functions"
+    return dict(module=name, readiness=ready, networks={network:dict(ipv4=target)})
+
+
 class Sources(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -37,8 +48,7 @@ class Sources(unittest.TestCase):
         self.token = renewal_state.record(profile, "a")
         put(self.token, dict(state="CURRENT", reason="OK", since=NOW-30, boot="a", delay=60, mono=10,
                              exp=NOW+100))
-        module = dict(readiness=dict(port=8080, path="/health/ready", acceptStatus=[204]),
-                      networks=dict(interna=dict(ipv4="indirizzo-sintetico")))
+        modules = {name:module_profile(name) for name in owners.MODULES}
         files = {"tls.json":tls, "tokens-semantic.json":token}
         delivery = dict(policy={"manifestSha256": "0"*64})
         manifest = b"{}"
@@ -51,7 +61,7 @@ class Sources(unittest.TestCase):
         receipts = {name:dict(module=name, status="CREATED", database="db", databaseOid=1,
                               roleOid=2, planSha256="a"*64) for name in owners.MODULES}
         put(live/"d213.json", dict(status="CREATED", instance=dict(network="interna"), receipts=receipts,
-                                  transport=dict(inbox=str(root/"inbox")), modules=dict.fromkeys(owners.MODULES, module),
+                                  transport=dict(inbox=str(root/"inbox")), modules=modules,
                                   recovery=dict(reserveMiB=2048, services=self.services),
                                   access=dict(files=files), ontopia=delivery))
         self.cfg = cli.template(root)
@@ -79,8 +89,8 @@ class Sources(unittest.TestCase):
                 patch.object(owners.subprocess, "run", return_value=Mock(stdout=b"[0,null]")) as sql:
             rows = site.Site(self.cfg, {}, NOW).collect()
             self.assertEqual(sql.call_count, 10)
-            self.assertEqual(ready.call_count, 5)
-            self.assertEqual(ready.call_args.args[0]["address"], "indirizzo-sintetico")
+            self.assertEqual(ready.call_count, 6)
+            self.assertEqual(ready.call_args.args[0]["address"], "192.0.2.10")
             self.assertIn("BEGIN READ ONLY", sql.call_args.args[0][-1])
             self.assertIn("ROLLBACK", sql.call_args.args[0][-1])
             return rows
@@ -93,6 +103,19 @@ class Sources(unittest.TestCase):
         for name in owners.MODULES:
             for field in ("Servizio", "Disponibilità", "Incidenti", "Lavori fermi"):
                 self.assertEqual(rows[field+" "+name].level, 0)
+
+    def test_internal_profile_does_not_require_public_certificate(self):
+        live = self.root/"servizi/live/d213.json"
+        batch = site.load(live)
+        del batch["recovery"]["services"]["caddy"]
+        self.cfg["batchSha256"] = put(live, batch)
+        profile = site.load(self.root/"profile.json")
+        del profile["generation"]["active"]["caddy"]
+        profile["recovery"]["ontopia"]["batchSha256"] = site.digest(batch)
+        self.state["profile"] = put(self.root/"profile.json", profile)
+        put(self.root/"installation.json", dict(profileSha256=self.state["profile"]))
+        put(self.root/"guardian.json", self.state)
+        self.assertNotIn("TLS pubblico", self.collect())
 
     def test_isolation(self):
         self.state["at"] -= 61
@@ -159,6 +182,61 @@ class Sources(unittest.TestCase):
         monitor.update(path, {"a":bad}, {}, NOW+5, mail)
         mail.assert_called_once()
 
+    def test_functions_must_be_up_on_the_same_tls_endpoint(self):
+        controller = site.controller
+        for code, body in ((503, b'{"status":"UP"}'), (200, b'{"status":"DOWN"}'), (200, b'invalid')):
+            with self.subTest(code=code, body=body), patch.object(controller.ssl, "SSLContext") as tls, \
+                    patch.object(controller.socket, "create_connection"), \
+                    patch.object(controller.http.client, "HTTPSConnection") as https:
+                first, second = Mock(status=200), Mock(status=code)
+                first.read.return_value = b'{"status":"UP"}'
+                second.read.return_value = body
+                conn = https.return_value
+                conn.getresponse.side_effect = [first, second]
+                row = site.probe(module_profile("onboarding"), "interna")
+                self.assertEqual(getattr(row, "level", None), 2)
+                self.assertEqual([c.args[1] for c in conn.request.call_args_list],
+                                 ["/actuator/health/readiness", "/actuator/health/functions"])
+                self.assertEqual(tls.return_value.load_verify_locations.call_count, 2)
+
+    def test_module_admission(self):
+        for name in owners.MODULES:
+            module = module_profile(name)
+            ready = module["readiness"]
+            if name != "mcp":
+                ready["functionsPath"] = "/actuator/health/functions"
+                with self.subTest(name=name), patch.object(site.controller, "http_ready",
+                                                           side_effect=[True, False]) as check:
+                    self.assertEqual(getattr(site.probe(module, "interna"), "level", None), 2)
+                    self.assertEqual(check.call_count, 2)
+                    self.assertEqual(check.call_args.args[0]["tls"], ready["tls"])
+                del ready["jsonStatus"]
+            else:
+                ready["acceptStatus"] = [200]
+            with self.subTest(invalid=name), patch.object(site.controller, "http_ready", return_value=True):
+                with self.assertRaises(ValueError):
+                    site.probe(module, "interna")
+        module = module_profile("onboarding")
+        module["readiness"]["functionsPath"] = None
+        with patch.object(site.controller, "http_ready", return_value=True), self.assertRaises(ValueError):
+            site.probe(module, "interna")
+
+    def test_uncertain_smtp_preserves_envelope(self):
+        from functools import partial
+        cfg = {"From":"a@example.invalid", "To":"b@example.invalid", "host":"relay.invalid"}
+        with patch.object(monitor.smtplib, "SMTP_SSL") as smtp, patch.object(monitor.ssl, "create_default_context"):
+            send = smtp.return_value.send_message
+            send.side_effect = [monitor.smtplib.SMTPServerDisconnected(), {}, {}]
+            for i, level in ((0, 2), (60, 0), (901, 0), (902, 0), (903, 0)):
+                monitor.update(self.root/"stato", {"a":checks.Result(level, "prova")}, {}, NOW+i,
+                               partial(monitor.deliver, cfg))
+            first, retry, close = [c.args[0] for c in send.call_args_list]
+            self.assertTrue(first["Message-ID"])
+            self.assertEqual(first["Message-ID"], retry["Message-ID"])
+            self.assertEqual(first.get_content(), retry.get_content())
+            self.assertNotEqual(first["Message-ID"], close["Message-ID"])
+            self.assertIn("chiusura", close.get_content())
+
     def test_https_probe_failure(self):
         module = dict(readiness={"path":"/health/ready"}, networks=dict(net=dict(ipv4="locale")))
         with patch.object(site.controller, "http_ready", return_value=False):
@@ -166,6 +244,8 @@ class Sources(unittest.TestCase):
 
     def test_mail_uses_verified_tls(self):
         with patch.object(monitor.smtplib, "SMTP_SSL") as smtp, patch.object(monitor.ssl, "create_default_context") as ctx:
-            monitor.deliver({"From":"a@example.invalid", "To":"b@example.invalid", "host":"relay.invalid"}, "prova")
+            smtp.return_value.send_message.return_value = {}
+            monitor.deliver({"From":"a@example.invalid", "To":"b@example.invalid", "host":"relay.invalid"}, "prova",
+                            message_id="<test@ouf.invalid>")
             smtp.assert_called_once_with("relay.invalid", 465, timeout=8, context=ctx.return_value)
             smtp.return_value.send_message.assert_called_once()

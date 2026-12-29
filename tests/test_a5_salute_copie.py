@@ -56,6 +56,67 @@ class Automatic(unittest.TestCase):
             with self.assertRaises(services.Stop):
                 salute.grants(batch, module, "0"*64)
 
+    def test_repeat_health_readers_after_postgres_restart(self):
+        peer = dict(postgresCid="a"*64, system="1", planSha256="b"*64, journal="lab",
+                    container="demo-pg", network="apps", networkId="c"*64, subnet="192.0.2.0/24")
+        receipts = {name:dict(module=name, status="CREATED", system="1", postgresCid=peer["postgresCid"],
+                              instanceSha256=peer["planSha256"], planSha256="d"*64,
+                              database="demo", databaseOid=1, roleOid=2) for name in owners.MODULES}
+        batch = dict(instanceReceipt=peer, receipts=receipts)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root/"pg_service.conf"
+        endpoint = dict(NetworkID=peer["networkId"], IPAddress="192.0.2.10")
+        self.enterContext(patch.object(instance, "approved", return_value=peer))
+        self.enterContext(patch.object(instance, "system_id", return_value="1"))
+        engine = self.enterContext(patch.object(instance, "Docker"))
+        engine.return_value.inspect.return_value = dict(Id=peer["postgresCid"],
+                                                        NetworkSettings=dict(Networks=dict(apps=endpoint)))
+        self.enterContext(patch.object(salute.profile, "custody"))
+        self.enterContext(patch.object(salute, "checked_file"))
+        self.enterContext(patch.object(salute.base, "key", return_value=b"0"*64))
+        execute = self.enterContext(patch.object(salute.lettura, "execute"))
+        salute.readers(root, batch, root)
+        first = path.read_bytes()
+        endpoint["IPAddress"] = "192.0.2.11"
+        salute.readers(root, batch, root)
+        second = path.read_bytes()
+        self.assertEqual(second, first.replace(b"192.0.2.10", b"192.0.2.11"))
+        self.assertEqual(second.count(b"hostaddr=192.0.2.11"), len(owners.MODULES))
+        with patch.dict(endpoint, NetworkID="e"*64), self.assertRaises(services.Stop):
+            salute.readers(root, batch, root)
+        self.assertEqual(path.read_bytes(), second)
+        execute.reset_mock()
+        changed = second.replace(b"verify-full", b"disable", 1)
+        path.write_bytes(changed)
+        endpoint["IPAddress"] = "192.0.2.12"
+        with self.assertRaises((services.Stop, ValueError)):
+            salute.readers(root, batch, root)
+        self.assertEqual(path.read_bytes(), changed)
+        execute.assert_not_called()
+
+    def test_repeat_health_keeps_initial_volume_inventory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = root/"health/sito.json"
+        live = root/"servizi/live/d213.json"
+        live.parent.mkdir(parents=True)
+        live.write_text(json.dumps(dict(status="CREATED", recovery=dict(reserveMiB=2048),
+                                        transport=dict(inbox=str(root/"inbox")))))
+        self.enterContext(patch.object(cli, "CONFIG", cfg))
+        self.enterContext(patch.object(services.recovery, "COMMANDS", root))
+        self.enterContext(patch.object(salute.profile, "custody"))
+        self.enterContext(patch.object(salute.profile, "private_dir"))
+        self.enterContext(patch.object(salute, "checked_file"))
+        self.enterContext(patch.object(salute, "readers"))
+        storage = root/"storage"
+        storage.mkdir()
+        backup = dict(directory=str(storage))
+        salute.configure(root, root, backup)
+        initial = cfg.read_bytes()
+        storage.rmdir()
+        salute.configure(root, root, backup)
+        self.assertEqual(cfg.read_bytes(), initial)
+        self.assertIn(str(storage), json.loads(initial)["volumes"])
+
     def test_installer_always_starts_monitor(self):
         batch = {"status":"CREATED"}
         cfg = SimpleNamespace(root=Path("demo"), live=Path("live"), local=True,
@@ -82,15 +143,15 @@ class Automatic(unittest.TestCase):
             root = Path(tmp)
             folder = root/"servizi/live"
             folder.mkdir(parents=True)
-            profile = dict(networks=dict(lab=dict(ipv4="synthetic")),readiness=dict(path="/health/ready"))
+            from test_site_health_sources import module_profile
             batch = dict(status="CREATED", transport=dict(inbox=str(root/"inbox")),
                          recovery=dict(reserveMiB=2048), instance=dict(network="lab"),
-                         receipts=dict.fromkeys(owners.MODULES,{}), modules=dict.fromkeys(owners.MODULES, profile))
+                         receipts=dict.fromkeys(owners.MODULES,{}), modules={k:module_profile(k, "lab") for k in owners.MODULES})
             (folder/"d213.json").write_text(json.dumps(batch))
             config = cli.template(root)
             for online, level in ((True,0),(False,2),(True,0)):
                 with patch.object(owners,"database",return_value=[0,None]), \
-                        patch.object(site.controller,"http_ready",side_effect=[True]*4+[online]):
+                        patch.object(site.controller,"http_ready",side_effect=[True]*5+[online]):
                     rows = site.Site(config,{},1000).modules()
                     self.assertEqual(max(row.level for row in rows.values()),level)
                     self.assertEqual(rows["Disponibilità mcp"].level,level)

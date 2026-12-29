@@ -21,6 +21,11 @@ COMMANDS = Path("/usr/local/sbin")
 DEFAULTS = dict(reserveMiB=2048, iam=2048, gateway=640, public=384, m8=256, control=512)
 
 
+def a5_keys(cfg):
+    """The service profile determines the optional public ingress."""
+    return DEFAULTS.keys() | {"etcd"} | ({"caddy"} if "tls" in cfg else set())
+
+
 def inventory(site, modules, tls):
     options = site.get("recovery", {})
     require(isinstance(options, dict) and options.keys() <= DEFAULTS.keys() | {"caddy", "etcd"},

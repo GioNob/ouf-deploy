@@ -348,8 +348,8 @@ class Host:
         require(self.a2["gateway"]["source"] == {k:a["gateway"]["ci"][k] for k in ("repository","workflow")}
                 and self.a2["gateway"]["host"].count(".") == 3,
                 "Allineare la provenienza Gateway e usare il loopback IPv4")
-        require(set(s["modules"]) == set(d213.MODULES) and set(s["recovery"]) == set(recovery.DEFAULTS)|{"etcd"},
-                "Completare i cinque moduli, i limiti e il servizio etcd")
+        require(set(s["modules"]) == set(d213.MODULES) and s["recovery"].keys() == recovery.a5_keys(self.cfg),
+                "Verificare moduli, limiti e servizi del profilo TLS")
 
         require(s["access"]["control"]["image"] == self.cfg["images"]["control"]
                 and "control" in s["access"]["pins"], "Identità del controllo Gateway")
@@ -501,7 +501,7 @@ class Host:
     def listeners(self):
         a = self.site["access"]
         local = self.c["iamKind"] == "keycloak-ouf"
-        require(("tls" in self.cfg) == ("caddy" in self.site["recovery"]), "Verificare il profilo TLS e il guardiano")
+        require(self.site["recovery"].keys() == recovery.a5_keys(self.cfg), "Verificare il profilo TLS e il guardiano")
         if "tls" in self.cfg:
             from scripts.a5 import tls_pubblico
             t = self.cfg["tls"]
@@ -964,7 +964,7 @@ class Host:
         batch = load(self.live/"d213.json")
         evidence.verify(self, batch, self.state["done"]["lettori"])
         spec = batch["recovery"]
-        minima.inventory(spec, external_iam=self.c["iamKind"] == "existing-iam")
+        minima.inventory(spec, site=self.site)
         for role, row in spec["services"].items():
             host = base.protections.inspect(self.docker, role, row["memoryBytes"], row["name"])
             minima.compare(role, host)
@@ -976,6 +976,8 @@ class Host:
         if "tls" in self.cfg:
             require(self.docker("inspect","-f","{{.Id}}",self.c["generation"]+"-caddy")
                     == self.state["done"]["caddy"], "Identità Caddy cambiata")
+            require(run("systemctl", "is-enabled", "ouf-tls-pubblico.timer") == "enabled",
+                    "Abilitare il controllo TLS pubblico")
             run("systemctl", "is-active", "ouf-tls-pubblico.timer", wait=True)
         return meta["profileSha256"]
 
