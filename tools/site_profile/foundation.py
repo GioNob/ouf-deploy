@@ -276,6 +276,10 @@ def key_path(root, name):
     return root/name
 
 
+# The copies inherit the read-only mode of the sources. Without -f every start after the first one fails.
+APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
+
+
 def apisix(site, role, folder, names, rows, keys, upstream_name=None):
     private = role == "gateway"
     a = site["access"]

@@ -753,7 +753,7 @@ def gateway(root, site, cfg, out, label):
             *(arg for name in names for arg in ("--network-alias",name)),*mount(folder,"/lab"),
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636","--env-file",str(env),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
-            "-ec","cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"])
+            "-ec",foundation.APISIX_START])
 
 
 def start_m8(root, site, cfg, out, label):

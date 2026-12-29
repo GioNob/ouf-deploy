@@ -193,7 +193,7 @@ class Services:
         base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)
         base.put(folder/"apisix.yaml",(yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(),uid)
         args += ["--entrypoint","/bin/sh",image,"-ec",
-                 "cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"]
+                 base.APISIX_START]
         cid = self.start(role,args,image,expected)
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
         if private:
