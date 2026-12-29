@@ -532,7 +532,27 @@
           "ouf-r3-cert-renewal.service",
           "ouf-r3-cert-renewal.timer",
           "ouf-seaweedfs-cert-renewal.service",
-          "ouf-seaweedfs-cert-renewal.timer"
+          "ouf-seaweedfs-cert-renewal.timer",
+          "ouf-salute.service",
+          "ouf-salute.timer",
+          "ouf-autorita.service",
+          "ouf-fiducia.service",
+          "ouf-gateway-policy-token.service",
+          "ouf-guardian.service",
+          "ouf-guardian.timer",
+          "ouf-ingestion-policy-token.service",
+          "ouf-mcp-maintenance.service",
+          "ouf-mcp-maintenance.timer",
+          "ouf-onboarding-identity-token.service",
+          "ouf-ontopia.service",
+          "ouf-ontopia.timer",
+          "ouf-permessi-csv.service",
+          "ouf-policy-token@onboarding.service",
+          "ouf-policy-token@udp.service",
+          "ouf-salvataggio*.service",
+          "ouf-salvataggio*.timer",
+          "ouf-semantic-lease-supervisor-v2.service",
+          "ouf-tls-pubblico.timer"
         ],
         "installRoots": [
           "/etc/systemd/system",
@@ -540,7 +560,9 @@
           "/var/lib/ouf-authority-mandate-renewal",
           "/var/lib/ouf-r3-cert-renewal",
           "/opt/ouf-seaweedfs-cert-renewal",
-          "/var/lib/ouf-seaweedfs-cert-renewal"
+          "/var/lib/ouf-seaweedfs-cert-renewal",
+          "/etc/ouf/salute",
+          "/var/lib/ouf-salute"
         ]
       },
       "restoreOrder": 8,

@@ -922,7 +922,8 @@ class Phases(unittest.TestCase):
                     access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], installationId="ouf", m8Ip="192.0.2.41",
                                 control=dict(container="ouf-control", port=8080, image="sha256:"+"c"*64, ip="192.0.2.42",
                                              uid=11235, sources={}, nativeMode="disabled"), pins=dict(control={}),
-                                clients=self.clients(verified, evidence), certificateSettings=dict(enabled=True),
+                                clients=self.clients(verified, evidence) | {"ths": values["iam.thsClientId"]},
+                                certificateSettings=dict(enabled=True),
                                 privateHost="private", privatePort=443, m8Host="batch", m8Port=443),
                     modules={k: dict(container=k, port=8080, ip=f"192.0.2.{n}", ci=dict(imageId="sha256:"+"d"*64))
                              for n, k in enumerate(("onboarding", "udp", "ingestion", "semantic", "mcp"), 10)})

@@ -69,6 +69,13 @@ class RegisterTest(unittest.TestCase):
             if path.is_file() and "systemd" in path.relative_to(ROOT).parts:
                 self.assertTrue(any(fnmatchcase(path.name, p) for s in selectors
                                     for p in s.get("unitPatterns", [])), path)
+        # Units written by the installer have no file of their own.
+        code = [*(ROOT / "scripts/a5").glob("*.py"), *(ROOT / "tools/site_profile").glob("*.py"),
+                *(ROOT / "tools/platform_restart").glob("*.py"), ROOT / "ops/vps/platform-restart-install.sh"]
+        units = {u for path in code for u in re.findall(r"ouf-[a-z0-9@-]*[a-z0-9@]\.(?:service|timer)\b", path.read_text("utf-8"))}
+        self.assertGreater(len(units), 20)
+        self.assertEqual([u for u in sorted(units) if not any(fnmatchcase(u, p) for s in selectors
+                                                             for p in s.get("unitPatterns", []))], [])
         for path in (ROOT / "contracts").glob("*profile*.json"):
             self.assertTrue(any(path.name in s.get("profileSchemas", []) for s in selectors), path)
         from tools.site_profile.evidence import PROFILES
