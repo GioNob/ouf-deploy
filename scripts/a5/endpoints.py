@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from scripts.a5.machine import require, seed
 from tools.cert_autorenew import runtime
-from tools.module_release.contract import digest
+from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
 from tools.site_profile import access, foundation as base
 
@@ -103,6 +103,9 @@ class Services:
                     and (not running or peer["IPAddress"] == address), "Indirizzo o alias cambiato per "+role)
             return running
         if not inspect():
+            code = self.docker("inspect","--type","container","-f","{{.State.Status}} {{.State.ExitCode}}",cid)
+            if matches("exited [1-9][0-9]*", code):
+                print("Servizio",role,"spento con codice",code.split()[1]+". Lo riaccendo. Motivo in: docker logs",name,flush=True)
             self.docker("start",cid)
             if not inspect():
                 raise TimeoutError
@@ -137,7 +140,7 @@ class Services:
                     "--group-add",str(uid), *base.mount(folder,"/lab"),
                     "--mount",f"type=bind,src={self.data('iam',uid)},dst=/opt/keycloak/data",
                     *base.mount(realm,"/opt/keycloak/data/import/"+self.s["realm"]+"-realm.json"),
-                    self.images["keycloak"],"start","--import-realm","--hostname",f"https://{hostname}:{port}",
+                    self.images["keycloak"],"start","--import-realm","--cache=local","--hostname",f"https://{hostname}:{port}",
                     "--https-port="+str(port),"--https-certificate-file=/lab/iam.pem",
                     "--https-certificate-key-file=/lab/iam.key","--http-enabled=false"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
