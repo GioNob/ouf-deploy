@@ -123,6 +123,19 @@ class Certificates(unittest.TestCase):
         check.assert_called_once_with(inv, "udp")
         ready.assert_not_called()
 
+    def test_iam_postgres_handshake_uses_both_clients(self):
+        table = dict(inventory=dict(docker={}), rows=dict(postgres=dict(verify="onboarding")))
+        self.assertEqual(runtime.peers(table, "postgres"), ["postgres", "onboarding"])
+        table["inventory"]["iamPostgres"] = True
+        self.assertEqual(runtime.peers(table, "postgres"), ["postgres", "onboarding", "iam"])
+        with patch.object(runtime, "sample", return_value=1), patch.object(runtime, "ready", return_value="leaf"), \
+                patch.object(runtime, "probe", return_value="leaf") as probe:
+            runtime.verify_live(table, "postgres", "leaf")
+            probe.assert_called_once_with(table, "postgres", client="iam")
+            probe.return_value = "old"
+            with self.assertRaises(runtime.flow.Pending):
+                runtime.verify_live(table, "postgres", "leaf")
+
     def test_relay_probe_brackets_receiver_and_sender(self):
         table = dict(inventory=dict(docker={}), rows=dict(authorization=dict(verify="onboarding")))
         def observe(table, name, **kwargs):

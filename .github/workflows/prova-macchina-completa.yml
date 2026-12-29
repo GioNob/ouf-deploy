@@ -123,7 +123,7 @@ jobs:
           test "$(df -BM --output=avail /tmp | tail -1 | tr -dc 0-9)" -ge "$((mib + 20480))"
           test "$(awk '/^(MemAvailable|SwapFree):/{n+=$2} END{print int(n/1024)}' /proc/meminfo)" -ge "$((RAM+512))"
           "$PY" -I -B "$PROVA" crea --consegna "$RUNNER_TEMP/kit" --custode-sintetico --ram "$RAM" --disco "$DISCO"
-      - name: Installazione, custode sintetico e due tagli su effetti distinti
+      - name: Installazione, custode sintetico e tre tagli su effetti distinti
         timeout-minutes: 145
         run: |
           set -euo pipefail
@@ -139,6 +139,7 @@ jobs:
           }
           riprendi --stacca-durante deposito
           riprendi --stacca-durante materiali
+          riprendi --stacca-durante iam
           riprendi
       - name: Verifica iniziale
         timeout-minutes: 22
@@ -155,7 +156,7 @@ jobs:
             "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"
           done
           "$PY" -I -B "$PROVA" diagnosi | jq -e '
-            .tagli == ["deposito","materiali"] and .riavvii == 2 and .staccoVerificato
+            .tagli == ["deposito","materiali","iam"] and .riavvii == 2 and .staccoVerificato
             and .stato == "verificata" and (.secondiDalBoot | length == 4)'
       - name: Collaudo in lettura dopo lo stacco
         timeout-minutes: 7

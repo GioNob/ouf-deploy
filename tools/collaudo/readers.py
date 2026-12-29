@@ -160,6 +160,14 @@ class Installed:
             raise Drift("identità SQL assente, controllare banca, ruolo e istanza primaria")
         return json.loads(result.stdout)
 
+    def iam_database(self):
+        from tools.site_profile import keycloak
+        from tools.module_release.contract import Held
+        try:
+            keycloak.verify(self.site, self.batch["instanceReceipt"])
+        except (ValueError, Held):
+            raise Drift("verificare identità, isolamento e sessione TLS della banca IAM") from None
+
     def database(self, module):
         facts = self.sql(module, postgres.GENERATION_SQL)
         expect(facts["system"] == self.batch["instanceReceipt"]["system"],

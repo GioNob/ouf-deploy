@@ -43,6 +43,13 @@ un errore, Ctrl+C, la chiusura della sessione SSH o un arresto ordinato. Dura
 almeno quanto un token, di norma 15 minuti, perché aspetta una scadenza vera.
 Non lanciarla durante un cambio di generazione o insieme a un'altra `prova`.
 
+Per Keycloak gestito su una macchina vuota, `leggi` confronta la ricevuta
+di bootstrap IAM con il sistema PostgreSQL e gli OID della banca e del ruolo.
+Controlla il realm, l'assenza di accessi incrociati e una sessione TLS
+dall'indirizzo di Keycloak. `prova` verifica anche il rifiuto della connessione
+in chiaro per la coppia IAM. Non serve la password SQL di Keycloak.
+L'IAM esterno resta fuori da queste letture locali.
+
 ## Prove di rifiuto
 
 Ogni rifiuto vale solo insieme alla richiesta gemella che deve riuscire. Se la

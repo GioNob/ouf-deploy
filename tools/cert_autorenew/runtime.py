@@ -160,9 +160,9 @@ def module_ready(service, pid):
         require(json.loads(body)["status"] == config["jsonStatus"])
 
 
-def probe(table, role):
+def probe(table, role, *, client=None):
     inv, rows = table["inventory"], table["rows"]
-    client = rows[role]["verify"]
+    client = client or rows[role]["verify"]
     peer = "m8" if role == "authorization" else role
     identity = role if role == "authorization" else client
     _, pid, _, binds = inspect(table, client)
@@ -195,7 +195,7 @@ def probe(table, role):
                 job.update(cert=str(base/Path(files[0]["path"]).name), key=str(base/Path(files[1]["path"]).name))
             if role == "authorization":
                 job["receiver"] = fingerprint(Path(rows[peer]["certificate"]))
-            if role in ("postgres", "iam", "public"):
+            if role in ("postgres", "iam", "public") and client != "iam":
                 trust = "/home/onboarding/.postgresql/root.crt" if role == "postgres" else "/trust/ca.pem"
                 with checking(client, "MOUNT"):
                     require(binds[trust] == rows[role]["chain"])
@@ -494,6 +494,8 @@ def peers(table, role):
     names = [role, table["rows"][role]["verify"]]
     if role == "authorization":
         names.append("m8")
+    if role == "postgres" and table.get("inventory", {}).get("iamPostgres"):
+        names.append("iam")
     return list(dict.fromkeys(names))
 
 
@@ -571,6 +573,12 @@ def verify_live(table, role, actual):
                     check_java_trust(inv, service)
         if ready(table, role, 60) != actual:
             raise flow.failure(role, "LEAF")
+        # A fresh PostgreSQL handshake from the IAM namespace uses the CA
+        # directory mounted for PgJDBC, even when its pool has old sessions.
+        if role == "postgres" and inv.get("iamPostgres"):
+            with checking("iam", "CLIENT"):
+                if probe(table, role, client="iam") != actual:
+                    raise flow.failure(role, "LEAF")
 
     while True:
         try:

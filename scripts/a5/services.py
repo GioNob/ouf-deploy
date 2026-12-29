@@ -26,8 +26,17 @@ A2 = Path("/opt/ouf-a2")
 UNITS = recovery.UNITS
 CERT = recovery.COMMANDS/"ouf-certificati"
 INSTALL = REPO/"scripts/install-ouf-a2.py"
-STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
+EXTERNAL_STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
          "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio")
+
+# A2 takes a snapshot of the private Gateway before creating the cluster.
+# Only the managed issuer needs the database and only token producers need the issuer.
+STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", "a2", "runner",
+         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio")
+
+
+def steps(host):
+    return EXTERNAL_STEPS if getattr(host, "c", {}).get("iamKind") == "existing-iam" else STEPS
 
 
 def model():
@@ -70,8 +79,8 @@ def journal_state(host):
     state = host.state if host.state is not None else dict(plan=host.plan, done={}, pending=None)
     require(state.get("plan") == host.plan, "Piano o macchina cambiati. Ripristinare gli input approvati")
     done = state["done"]
-    require(isinstance(done, dict) and set(done) == set(STEPS[:len(done)]) and
-            (state["pending"] is None or STEPS[len(done):][:1] == (state["pending"],)),
+    require(isinstance(done, dict) and set(done) == set(steps(host)[:len(done)]) and
+            (state["pending"] is None or steps(host)[len(done):][:1] == (state["pending"],)),
             "Giornale incoerente. Verificare la sequenza e le ricevute")
     return state
 
@@ -84,7 +93,7 @@ def converge(host, apply):
         raise Stop("\n".join(errors))
     if apply:
         host.state = state
-        for step in STEPS:
+        for step in steps(host):
             print("Fase", step, flush=True)
             if step not in done:
                 state["pending"] = step
@@ -98,7 +107,7 @@ def converge(host, apply):
                 done[step] = value
                 state["pending"] = None
                 host.save(state)
-    return list(STEPS[len(done):])
+    return list(steps(host)[len(done):])
 
 
 def trusted(raw):
@@ -671,6 +680,11 @@ class Host:
                     "Riconciliare la ricevuta A2 prima di continuare")
         raise Stop("Sequenza A2 oltre la finestra prevista")
 
+    def activate_tokens(self, timers):
+        base.refresh(self.draft)
+        for name in timers:
+            enabled(name)
+
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
         from scripts.a5 import endpoints
@@ -689,20 +703,24 @@ class Host:
         if step == "iam":
             if self.c["iamKind"] == "keycloak-ouf" and not expected:
                 self.approve_iam()
-            return service.iam(expected)
+            proof = service.iam(expected)
+            if self.c["iamKind"] == "keycloak-ouf":
+                base.install_issuer(load(self.draft/"storage.json"), self.work/"issuer.pem")
+                self.activate_tokens(done["materiali"])
+            return proof
         if step == "materiali":
-            base.provision(self.root, self.work/"issuer.pem", Path(self.cfg["sources"]["gateway"]),
-                           self.draft, self.issue)
+            external = self.c["iamKind"] == "existing-iam"
+            base.provision(self.root, self.work/"issuer.pem" if external else None,
+                           Path(self.cfg["sources"]["gateway"]), self.draft, self.issue)
             from tools.site_profile import control
             control.prepare(self.site, Path(self.cfg["sources"]["gateway"]), self.work, self.issue)
             from scripts.a5 import evidence
             evidence.prepare(self, load(self.draft/"d213.json"))
-            base.refresh(self.draft)
-            timers = sorted(self.draft.glob("ouf-*-tokens-*.timer"))
+            timers = sorted(p.name for p in self.draft.glob("ouf-*-tokens-*.timer"))
             require(timers, "Controllare i produttori dei token")
-            for path in timers:
-                enabled(path.name)
-            return [p.name for p in timers]
+            if external:
+                self.activate_tokens(timers)
+            return timers
         if step == "etcd":
             return service.etcd(expected)
         if step in ("gateway","proxy"):
@@ -716,10 +734,19 @@ class Host:
         if step == "runner":
             return "locale" if self.local else expected or self.register()
         if step == "banche":
+            draft = load(self.draft/"d213.json")
+            # After apply.result A2 reuses its receipt, even across a power loss.
+            # Restore liveness before asking for bootstrap, without replaying CREATE.
             try:
-                d213.database_result(A2/"state",load(self.draft/"d213.json"))
+                d213.database_result(A2/"state", draft)
             except TimeoutError:
-                self.next_job(load(self.draft/"d213.json"))
+                if self.c["iamKind"] == "keycloak-ouf":
+                    from tools.module_release import instance
+                    db = draft["databases"]["mcp"]
+                    if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
+                        peer = instance.approved(db)
+                        service.postgres(peer["postgresCid"])
+                self.next_job(draft)
             batch = self.compile(self.created)
             require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
                     "Verificare le cinque ricevute di bootstrap")

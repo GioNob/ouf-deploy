@@ -281,6 +281,11 @@ def certificates(src, report, patience, access=None):
                               bytes.fromhex("0000000804d2162f"))
             twin(report, 3, "database senza TLS", clear, ADMITTED if secure else UNCLEAR,
                  accepted="PostgreSQL accetta connessioni in chiaro, verificare pg_hba")
+            if table["inventory"].get("iamPostgres"):
+                from tools.site_profile.keycloak import DATABASE, ROLE
+                clear = patience(plain, legacy["postgres"], ROLE, DATABASE)
+                twin(report, 3, "banca IAM senza TLS", clear, ADMITTED if secure else UNCLEAR,
+                     accepted="PostgreSQL accetta IAM in chiaro, verificare pg_hba")
 
 
 def plain(endpoint, role, database):

@@ -29,8 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
-PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati iam "
-          "etcd gateway proxy control a2 runner banche moduli catalogo apertura avvio").split()
+PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati "
+          "etcd gateway a2 runner banche iam proxy control moduli catalogo apertura avvio").split()
 COMMANDS = "immagine crea installa riavvia stacca verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",

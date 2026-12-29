@@ -117,6 +117,10 @@ def routes(src, report, *, files_only=False):
 
 
 def databases(src, report):
+    if src.site["access"].get("iamKind") == "keycloak-ouf" and "sourceCid" not in src.site.get("origin", {}):
+        with report.reading(4, "Keycloak su PostgreSQL"):
+            src.iam_database()
+            report.add(4, "Keycloak su PostgreSQL", OK)
     report.coverage["moduli"] = len(src.batch["modules"])
     report.coverage["oggettiSenzaMatriceACL"] = []
     for i, module in enumerate(sorted(src.batch["modules"]), 1):

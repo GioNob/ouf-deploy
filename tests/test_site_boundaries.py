@@ -96,7 +96,8 @@ class Boundaries(unittest.TestCase):
         self.assertNotIn("hostssl all", hba)
         self.assertIn('hostssl "first" "owner_a"', hba)
         self.assertIn('hostssl "second" "owner_b"', hba)
-        self.assertLess(instance.INIT.index("REVOKE ALL ON DATABASE postgres, template1"), instance.INIT.index("mv -T"))
+        script = instance.initialization(profile)
+        self.assertLess(script.index("REVOKE ALL ON DATABASE postgres, template1"), script.index("mv -T"))
         pairs["udp"][1] = "owner_b"
         with self.assertRaises(Held):
             instance.hba_rules(profile)

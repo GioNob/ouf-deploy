@@ -77,7 +77,44 @@ dell'issuer sia dall'host sia dai client, con fiducia TLS predisposta sui client
 Per Keycloak locale usare una porta diversa dall'ingresso pubblico, configurare il DNS
 e limitare l'accesso amministrativo al personale autorizzato. L'import crea client e ruoli
 senza persone fittizie. L'amministratore associa le identità umane e verifica le revoche.
-Il database integrato di Keycloak è persistente sotto `ROOT/servizi/iam-data`.
+Per una nuova installazione D-213, Keycloak usa la banca `ouf_iam` e il ruolo
+`ouf_keycloak` dell'unico PostgreSQL 17 dei moduli. Il volume del cluster conserva
+realm, utenti e chiavi di firma. Non è prevista la migrazione di un sito H2.
+Per `existing-iam` restano la sequenza originale, la verifica della ricevuta esterna
+e la sorveglianza della catena dell'ente.
+
+### Banca di Keycloak e ripartenza
+
+La distinta fissa le coppie banca e ruolo in `instancePlan.databaseRoles`.
+Controllarle al voto dell'istanza. L'inizializzazione revoca i privilegi pubblici sulle
+banche di sistema prima di esporre PostgreSQL. HBA ammette la coppia IAM solo
+con TLS e SCRAM. Il bootstrap crea la banca chiusa, toglie i grant pubblici, poi
+abilita il login. Il ruolo non può creare altre banche o ruoli. Ogni lettore
+temporaneo dei moduli continua a richiedere un grant sulla propria banca.
+
+Il profilo iniziale assegna 2.048 MiB al cluster e 1.536 MiB a Keycloak.
+Il pool IAM usa da una a dieci connessioni sulle 100 del profilo standard.
+Contare le connessioni di tutti i moduli e quelle di amministrazione se si ridimensiona il sito.
+Si risparmiano un secondo processo PostgreSQL, memoria, volume e certificato.
+Un guasto o la saturazione dell'istanza coinvolge anche l'accesso.
+
+Il custode conserva la password SQL nel giornale privato di bootstrap e quella
+di avvio in `clients/master`. Il file `servizi/keycloak.conf` è in chiaro e
+va protetto come le credenziali. È leggibile solo da root e dal gruppo IAM
+(0440), montato in sola lettura nel percorso di configurazione di Keycloak.
+`servizi/iam.env` contiene solo il nome amministrativo per il collaudo.
+Non distribuire questi file o `servizi/realm.json`. Il driver JDBC usa
+`verify-full` sul nome DNS del contenitore PostgreSQL e la CA in `/lab/ca.pem`.
+Il rinnovo verifica la nuova foglia anche dalla rete di IAM con quella CA.
+
+Dopo uno stacco conservare volume, contenitori, credenziali e giornali.
+L'installatore verifica la ricevuta dell'istanza anche se manca ancora quella
+del bootstrap. Alla ripresa riconcilia gli OID e riusa il realm esistente.
+Un cambio della chiave pubblica già registrata in `servizi/issuer.pem` ferma
+l'installazione. Dopo l'apertura l'avviatore aspetta PostgreSQL sano prima
+di Keycloak, ferma i servizi in ordine inverso e il guardiano usa gli stessi CID.
+Per la copia logica indicare `survey.keycloak.mode=postgres` e
+`survey.iamDatabase=ouf_iam`. Vedere [salvataggio e limiti](OUF_CAPTURE_AND_REBUILD.md).
 
 In `a2Base.gateway` usare source del publisher, values, container `<generazione>-gateway`,
 dockerSocket locale, keyFile `ROOT/servizi/admin`, host IPv4 di loopback, port e adminPath
@@ -183,9 +220,8 @@ le verifiche delle ricevute e le sonde avvengono in `prepara`. Il giornale
 
 1. SeaweedFS verifica motore vuoto, PUT/GET e dinieghi incrociati. Il riavvio dopo la revoca
    del principal di bootstrap produce un'attesa normale. Il gestore unico emette e verifica le
-   coppie iniziali e abilita il timer. Prima dell'import Keycloak esaminare `iam-additions.json`
-   e `authorization.json` in `ROOT/servizi/draft`. Depositare il digest stampato in
-   `ROOT/servizi/iam.sha256` solo dopo la decisione IAM.
+   coppie iniziali. Con IAM locale, `materiali` prepara M8 e i file del Gateway.
+   Seguono etcd e Gateway privato per la fotografia richiesta da A2.
 2. Per ogni modifica di A2, esaminare il piano con il comando sotto. Scegliere la fase indicata
    da `prepara` tra draft, created e live. Il responsabile deposita solo il digest approvato in
    `ROOT/servizi/a2-<fase>.sha256`, root:root 0600. A parità di file non viene chiesto un voto.
@@ -193,6 +229,12 @@ le verifiche delle ricevute e le sonde avvengono in `prepara`. Il giornale
    Per `d213-databases.yml` impostare END con il termine UTC approvato. In caso di RETRY
    riprendere i job dello stesso run. Rilanciare `prepara` anche per registrare il runner
    del job successivo. La ricezione delle cinque CREATED fa rigenerare il profilo BASE.
+   Prima dell'import Keycloak esaminare `iam-additions.json` e `authorization.json`
+   in `ROOT/servizi/draft`. Depositare il digest stampato in `ROOT/servizi/iam.sha256`
+   solo dopo la decisione IAM. La fase `iam` usa il bootstrap esistente per la banca
+   già prevista nel piano, avvia Keycloak, verifica issuer e collegamento SQL,
+   consegna la chiave pubblica a Onboarding e attiva i produttori dei token.
+   Seguono proxy e controllo Gateway. Il numero di voti resta invariato.
 4. Seguire `module-install.yml` e `gateway-release.yml` nell'ordine indicato da D-213.
    Dopo Onboarding e AVVIO usare la procedura HUMAN di pubblicazione dei permessi, rimuovere
    lo scope temporaneo e controllare ACTIVE. Dopo Semantic, UDP e Ingestion servono M8,
@@ -241,6 +283,11 @@ python3 -B -m tools.site_profile.operations receipt "$ROOT/servizi/live" /opt/ou
 python3 -B -m tools.storage.generation prepare "$ROOT/servizi/live/storage.json"
 journalctl -b -u ouf-platform-start.service -u ouf-guardian.service --no-pager
 ```
+
+Il banco completo interrompe anche il primo avvio di Keycloak, dopo la creazione
+della banca. Dopo ogni ripresa verifica identità della banca e del ruolo, sessione
+SQL cifrata, chiave pubblica dell'issuer e accesso umano. La prova generale usa
+la stessa configurazione PostgreSQL e ricontrolla la sessione dopo i rinnovi.
 
 Per ciascuno dei due riavvii ordinati eseguire nella VM `systemctl reboot`.
 Poi dalla console PowerShell dell'host Hyper-V, esclusivamente sulla VM di prova accesa

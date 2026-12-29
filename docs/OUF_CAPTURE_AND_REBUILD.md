@@ -149,7 +149,16 @@ sospese fino alla decisione.
   Le sessioni non sono garantite da questo export.
 - Con `keycloak.mode=postgres` il dump logico dell'intera banca preserva
   realm, client, mapper, flussi, ruoli, gruppi, utenti e sessioni persistenti.
+  Per una nuova macchina A5 con Keycloak locale usare `survey.iamDatabase=ouf_iam`
+  sullo stesso contenitore dei moduli. Controllare `capture.iam` nella famiglia
+  PostgreSQL. Il socket privato usa `peer` e identifica gli utenti di sistema
+  `postgres` e `root` interni al contenitore come amministratore SQL per i comandi
+  locali, inclusi quelli di cattura. L'accesso di rete come `postgres` è respinto.
+  Escludere dalla raccolta `servizi/keycloak.conf`, `servizi/realm.json`,
+  `clients/master` e le password nel giornale, da tenere in custodia separata.
   Il filtro rimuove materiale di firma dei provider da component_config.
+  La continuità delle firme dopo uno stacco dipende dal volume PostgreSQL originale.
+  La sola copia filtrata non consente di ripristinare quelle chiavi.
   I conteggi delle tabelle IAM vengono confrontati con le righe COPY.
   Non occorre il token amministrativo né avviare un esportatore sul database
   attivo. Cache, sessioni solo in RAM e directory utenti esterne restano fuori.
