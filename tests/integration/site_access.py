@@ -75,7 +75,8 @@ def live(site, folder, *, successor=None):
             response = conn.getresponse()
             if response.status in (408, 429, 500, 502, 503, 504):
                 raise TimeoutError
-            require(response.status in statuses, "Unexpected response")
+            require(response.status in statuses, f"{method} {'issuer' if url.startswith(urls['issuer']) else 'public'}"
+                    f"{parsed.path.replace('/', ' ')} HTTP {response.status}")
             return response.read(1048576)
         finally:
             conn.close()
