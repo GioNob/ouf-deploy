@@ -64,7 +64,7 @@ def inventory(base, code, gen, network, image):
                              [table.target(ca, 0, "0444")], "trust", "all", usage=["ca"],
                              days=365, advance=120, overlapDays=91))
     services = {}
-    site = dict(root=str(base), access=dict(codeRoot=str(code), privateHost="private."+gen+".test",
+    site = dict(root=str(base), access=dict(control={}, codeRoot=str(code), privateHost="private."+gen+".test",
                 exchangeHost="exchange."+gen+".test", m8Host="batch."+gen+".test"),
                 modules=dict(mcp=dict(container=gen+"-mcp")))
     for role, client in zip(ROLES, ("mcp", "m8", "mcp")):

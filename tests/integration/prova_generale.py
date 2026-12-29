@@ -40,7 +40,7 @@ from scripts.a5.artifacts import run, docker, weed_image, copy_pin, schema_proof
 
 SOCKET = "/var/run/docker.sock"
 MODULES = d213.MODULES
-STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso spegni".split()
+STEPS = "raccogli prepara distinta accendi permessi rinnova controlla percorso sentinelle spegni".split()
 
 
 @contextmanager
@@ -1063,6 +1063,10 @@ def main():
             rotate_authority(root)
         elif args.step == "controlla":
             check(root,site,cfg,label)
+        elif args.step == "sentinelle":
+            import prova_sentinelle
+            verified_authority(root, site)
+            prova_sentinelle.run(root, site, sys.modules[__name__])
         elif args.step == "percorso":
             import prova_percorso
             verified_authority(root, site)
@@ -1091,6 +1095,9 @@ def position(exc):
             if path.name == "prova_percorso.py" and frame.name.isidentifier():
                 stage = frame.name
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    if sys.argv[1:2] == ["sentinelle"]:
+        reason("Verifica sentinelle non superata")
+        return
     if sys.argv[1:2] == ["percorso"]:
         reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
         return

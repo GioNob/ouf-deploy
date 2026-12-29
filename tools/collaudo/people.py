@@ -31,7 +31,9 @@ class Session:
     def guard(self, url):
         require(any(url.startswith(origin+"/") for origin in (self.iam, self.public)), "Destinazione estranea")
 
-    def send(self, url, method="GET", accept=(), **kwargs):
+    observe = None  # A test may look at every response, refusals included.
+
+    def send(self, url, method="GET", accept=(), *, expected=(), **kwargs):
         import requests
         self.guard(url)
         try:
@@ -39,7 +41,11 @@ class Session:
         except requests.exceptions.SSLError:
             raise ValueError("TLS") from None
         except requests.RequestException:
-            raise TimeoutError from None
+            raise TimeoutError("HTTP_CONNECTION_FAILED") from None
+        if self.observe:
+            self.observe(url, r)
+        if r.status_code in expected:
+            return r
         step.http_result(r.status_code, r.headers.get("Retry-After"))
         if r.status_code in accept or r.status_code == 409 and url.startswith(self.public+step.CARDS):
             return r

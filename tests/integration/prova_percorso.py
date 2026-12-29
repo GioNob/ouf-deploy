@@ -44,6 +44,13 @@ LIMIT = 1800
 
 
 class Sample:
+    header = HEADER
+    mime = "text/csv"
+
+    @property
+    def filename(self):
+        return self.name+".csv"
+
     def __init__(self):
         # ISTAT codes only. No person, street or municipality names.
         self.name = "prova-"+uuid4().hex
@@ -73,13 +80,13 @@ class Sample:
                     "Indirizzo o data discordanti")
 
 
-def feedback(obs):
+def feedback(obs, omitted=OMIT):
     data = obs.get("data") or {}
     entries = list(obs.get("reviewFeedback") or []) + list(data.get("reviewFeedback") or [])
     # ROW_MODEL projects reviewFeedback into paginated data.items.
     if data.get("status") == "CHANGES_REQUESTED":
         entries.extend(data.get("items") or [])
-    return any(item.get("section") == "FIELD" and item.get("target") == OMIT
+    return any(item.get("section") == "FIELD" and item.get("target") == omitted
                and item.get("note") == NOTE for item in entries)
 
 
@@ -136,20 +143,20 @@ def choose(step, previous):
     return one(calls)
 
 
-def selections(card, saved=None):
+def selections(card, saved=None, header=HEADER):
     columns = card["meaningReview"]["columns"]
-    require([c["title"] for c in columns] == HEADER, "Intestazioni scheda")
+    require([c["title"] for c in columns] == header, "Intestazioni scheda")
     result = []
     for i, col in enumerate(columns):
-        field = HEADER[i]
+        field = header[i]
         require(col["ordinal"] == i and col["use"] == ("KEY" if not i else "VALUE"), "Ruolo colonna")
-        if saved and field != OMIT:
+        if saved and field != header[-1]:
             require(col.get("choice") == saved[i], "Scelta persa al riesame")
             result.append(dict(ordinal=i, **saved[i]))
             continue
         opened = field in PUBLIC
         choice = dict(open=opened, checked=bool(opened and (card.get("personalWarnings") or {}).get(field)))
-        if field in (KEY, OMIT):
+        if field in (KEY, header[-1]):
             choice.update(action="KEEP" if not i else "EXCLUDE")
         else:
             # Follow the catalog's first compatible proposal. Check the effective leaf before approval.
@@ -227,7 +234,7 @@ class Pilot:
                                          self.base+"/login/oauth2/code/ouf-ths", "titolare"))
             self.renew = time.monotonic()+600
 
-    def rpc(self, method, **params):
+    def rpc(self, method, *, expect_error=False, **params):
         version = "2026-07-28"
         meta = {"io.modelcontextprotocol/"+k:v for k,v in dict(protocolVersion=version, clientCapabilities={},
                 clientInfo=dict(name="lab",version="1")).items()}
@@ -241,6 +248,11 @@ class Pilot:
             r = self.chat.send(self.base+"/mcp", "POST", json=body, headers=self.auth | headers)
             raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
             result = json.loads(raw)
+            if expect_error:
+                require(result.get("id") == body["id"] and
+                        (result.get("error", {}).get("code") == -32602 or
+                         result.get("result", {}).get("isError") is True), "Errore MCP atteso")
+                return result
             require(result.get("id") == body["id"] and "result" in result, "Risposta RPC")
             return result["result"]
         return self.retry(send)
@@ -278,9 +290,9 @@ class Pilot:
         headers = {"Origin":self.base, view["csrfHeader"]:view["csrfToken"], "Accept":"application/json"}
         args = dict(json=body)
         if upload or preview:
-            headers.update({"Content-Type":"text/csv", "X-File-Name":self.sample.name+".csv",
+            headers.update({"Content-Type":self.sample.mime, "X-File-Name":self.sample.filename,
                             "X-Content-SHA256":self.sample.digest})
-            if upload:
+            if upload and self.sample.mime == "text/csv":
                 headers["X-Confirmed-CSV"] = self.sample.digest
             args = dict(data=body)
 
@@ -327,10 +339,10 @@ class Pilot:
             path = PICKER+"upload?handoff="+ref
             session = self.get(PICKER+"session")
             preview = self.post(path+"&preview=true", session, self.sample.raw, preview=True)
-            require(preview["columns"] == HEADER, "Intestazioni anteprima CSV")
+            require(preview["columns"] == self.sample.header, "Intestazioni anteprima CSV")
             answer = self.post(path, session, self.sample.raw, upload=True)
             if answer:
-                require(answer["status"] == "STAGED" and answer["mediaType"] == "text/csv", "Staging CSV")
+                require(answer["status"] == "STAGED" and answer["mediaType"] == self.sample.mime, "Staging CSV")
                 self.asset = str(UUID(answer["assetId"]))
             self.mark("upload")
         else:
@@ -353,7 +365,7 @@ class Pilot:
                 and source["unitProfileRef"] == self.unit
                 and source["observed"]["fileHash"] == self.sample.digest
                 and source["observed"]["rowCount"] == len(self.sample.rows)
-                and source["projection"]["header"] == HEADER, "Profilo CSV")
+                and source["projection"]["header"] == self.sample.header, "Profilo CSV")
         require((card["source_id"],card["onboarding_version_id"]) == self.practice
                 and model["plan"]["roots"]["record"] == ADDRESS
                 and model["catalog"]["hash"].removeprefix("sha256:") ==
@@ -365,7 +377,7 @@ class Pilot:
         card = view["card"]
         first = self.saved is None
         require(first or self.noted and ref != self.first and not self.approved, "Riesame senza nota")
-        columns = selections(card, self.saved)
+        columns = selections(card, self.saved, self.sample.header)
         if first:
             self.mark("analisi")
             # Save the other five decisions before asking about the service annotation.
@@ -389,11 +401,11 @@ class Pilot:
         require(card["lockVersion"] == reply["version"], "Versione scheda")
         proof = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
         if first:
-            selections(card, self.saved)
-            note = dict(section="FIELD", target=OMIT, comment=NOTE)
+            selections(card, self.saved, self.sample.header)
+            note = dict(section="FIELD", target=self.sample.header[-1], comment=NOTE)
             result = self.post(REVIEW+"api/"+ref+"/changes", view, dict(proof, reviewFeedback=[note]))
             require(result["state"] == "CHANGES_REQUESTED" and result["onboardingVersionId"] == self.practice[1]
-                    and result["lockVersion"] == card["lockVersion"]+1 and feedback(result),
+                    and result["lockVersion"] == card["lockVersion"]+1 and feedback(result, self.sample.header[-1]),
                     "Modifica non registrata")
             self.mark("modifiche")
             return
@@ -403,7 +415,7 @@ class Pilot:
                 [dict((k,v) for k,v in c.items() if k != "ordinal") for c in columns], "Scelte confermate")
         require(card["meaningReview"]["settled"] and model["result"]["status"] == "PASS"
                 and card["configuration_hash"] == reply["configurationHash"]
-                and leaves[KEY]["target"]["role"] == "LOCAL_KEY" and leaves[OMIT]["action"] == "EXCLUDE"
+                and leaves[KEY]["target"]["role"] == "LOCAL_KEY" and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
                 and leaves[PRIVATE]["action"] != "EXCLUDE" and leaves[PRIVATE]["dataAccessLabel"] == "RESTRICTED"
                 and {k for k,v in leaves.items() if v["dataAccessLabel"] == "OPEN"} == set(PUBLIC)
                 and leaves[LABEL]["target"]["propertyIri"] == ontopia.ONTO+"CLV/fullAddress"
@@ -415,7 +427,7 @@ class Pilot:
                 dict(code="KEY_REPEATED", count=2) in outcome["reasons"], "Collisioni")
         ready = {f for c in card.get("linksChoice",[]) if not c["local"] and not c["missing"] for f in c["fields"]}
         if ready:
-            proof["shownLinkOrdinals"] = [i for i,f in enumerate(HEADER) if f in ready]
+            proof["shownLinkOrdinals"] = [i for i,f in enumerate(self.sample.header) if f in ready]
         require(card.get("termVerification") == "COMPLETE"
                 and re.fullmatch("sha256:[0-9a-f]{64}",card.get("termReviewFingerprint","")), "Termini")
         proof["termReviewFingerprint"] = card["termReviewFingerprint"]
@@ -462,7 +474,7 @@ class Pilot:
                 require(selector in (None,args), "Selettore cambiato")
                 require(self.approved and (args["sourceId"],args["practiceRef"]) == self.practice
                         and args["canonicalType"] and args["publicationRef"], "Selettore UDP")
-                selector = args
+                self.selector = selector = args
             result = self.rpc("tools/call", name=name, arguments=args)
             body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
             obs = (body.get("observation") or {}) if name == WAIT else body
@@ -472,7 +484,7 @@ class Pilot:
                 require(self.practice in (None,pair) and self.analysis in (None,obs["analysisId"]),
                         "Identita pratica")
                 self.practice, self.analysis = pair, obs["analysisId"]
-            if self.saved and not self.noted and feedback(obs):
+            if self.saved and not self.noted and feedback(obs, self.sample.header[-1]):
                 require(obs.get("analysisId",self.analysis) == self.analysis, "Nota di altra analisi")
                 self.noted = True
                 self.mark("nota")
@@ -626,7 +638,7 @@ class Pilot:
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 
-def receipts(root, reader, pilot):
+def receipts(root, reader, pilot, observe=None):
     receipt = pilot.receipt
     # ontopia_check.verify reads all three services twice under the same pins.
     out = root/"live"
@@ -641,13 +653,13 @@ def receipts(root, reader, pilot):
             os.environ["PGSERVICEFILE"] = config.name
             args = SimpleNamespace(batch=out/"d213.json", source=receipt[0], bundle=receipt[1],
                                    **{role:"lab_"+role for role in roles})
-            require(ontopia_check.verify(args) > 0, "Ricevute vocabolari")
+            require(ontopia_check.verify(args, observe=observe) > 0, "Ricevute vocabolari")
             pins = pilot.batch["receipts"]
             params = dict(tenant=pilot.batch["ontopia"]["tenant"], source=args.source, bundle=args.bundle)
-            execution = ontopia_check.query(args.csv, pins["onboarding"], EXECUTION,
+            execution = ontopia_check.query(args.csv, pins["onboarding"], EXECUTION, observe=observe,
                                            practice=pilot.practice[1], challenge=pilot.challenge, lot=receipt[2],
                                            seq=receipt[3], **params)
-            generations = ontopia_check.query(args.udp, pins["udp"], GENERATION, **params)
+            generations = ontopia_check.query(args.udp, pins["udp"], GENERATION, observe=observe, **params)
             reconcile(receipt, execution, generations)
 
 

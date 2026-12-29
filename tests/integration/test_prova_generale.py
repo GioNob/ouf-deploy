@@ -147,9 +147,11 @@ class Rehearsal(unittest.TestCase):
 
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
-        minutes = int(workflow.split("name: permessi")[1].split("timeout-minutes:")[1].split()[0])
         script = (lab.HERE/"prova_step.sh").read_text()
-        self.assertIn(f"[[ $step == permessi ]] && limit={minutes*60}", script)
+        self.assertIn("[[ $step == permessi || $step == rinnova ]] && limit=2700", script)
+        for name in ("permessi", "rinnova"):
+            minutes = int(workflow.split("name: "+name)[1].split("timeout-minutes:")[1].split()[0])
+            self.assertGreaterEqual(minutes*60, 2700)
         main = Path(lab.__file__).read_text().split('elif args.step == "permessi":')[1]
         self.assertLess(main.index('install(root,out,name)'), main.index('refresh(out)'))
         self.assertLess(main.index('refresh(out)'), main.index('permissions(root,site,out,prepare_after'))
@@ -249,7 +251,7 @@ class Rehearsal(unittest.TestCase):
                     domain="lab.test", gatewayPort=443, audience="lab", tenant="lab",
                     files={"ca.pem":"a"*64, "truststore":"b"*64},
                     origin=dict(modules={"semantic":{"database":"old"}}, sourceCid="old", sourceSystem="old"))
-        ctx = dict(urls={"public":"https://lab.test"}, env={"ingestion":{}, "semantic":{}})
+        ctx = dict(urls={"public":"https://lab.test", "services":"https://services.lab.test"}, env={"ingestion":{}, "semantic":{}})
         with self.subTest("semantic"), patch("tools.site_profile.csv_config.properties", return_value={}):
             binds = []
             env = lab.d213.application(site, "semantic", {"port":8080}, self.root, binds, ctx)
@@ -332,7 +334,7 @@ class Rehearsal(unittest.TestCase):
         self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
-        self.assertEqual(lab.STEPS[-4:], ["rinnova", "controlla", "percorso", "spegni"])
+        self.assertEqual(lab.STEPS[-5:], ["rinnova", "controlla", "percorso", "sentinelle", "spegni"])
         simulation = source.index("operations simulate")
         self.assertLess(steps[-2], simulation)
         self.assertLess(simulation, steps[-1])
@@ -577,6 +579,7 @@ class Rehearsal(unittest.TestCase):
             from test_site_generation import script
         finally:
             sys.path.pop(0)
+        from tools.site_profile import endpoints, evidence
         source = self.root/"input"
         source.mkdir()
         site = synthetic(source)
@@ -640,6 +643,8 @@ class Rehearsal(unittest.TestCase):
         example = lab.REPO/"profiles/row-model/open-data-settings.example.json"
         self.assertFalse(lab.load(example)["openData"]["includeTerritorial"])
         generated.pop("authorization")
+        # The readers need the plan of the permissions, compiled in test_a5_evidence.
+        self.enterContext(patch.object(evidence, "profiles", return_value={}))
         a["catalogHash"]=data["catalogHash"]
         self.assertNotIn("semanticR3", generated)
         out=root/"out"
@@ -654,7 +659,12 @@ class Rehearsal(unittest.TestCase):
             if "image_defaults" in kwargs:
                 kwargs["image_defaults"].setdefault("Env", []).append("JAVA_HOME=/opt/java/openjdk")
             return result
-        with patch.object(lab.contract, "package", side_effect=temurin):
+        def inventory(module, content, mains):
+            # The entry points of the real images are read in test_a5_evidence and in the rehearsal.
+            mains.update({p.module:"example."+p.main for p in evidence.PROFILES.values() if p.module == module})
+            return set()
+        with patch.object(lab.contract, "package", side_effect=temurin), \
+             patch.object(endpoints, "inventory", side_effect=inventory):
             batch=lab.d213.build(generated,inbox,out)
         for role in ("udp", "ingestion"):
             self.assertEqual(batch["modules"][role]["gate"]["command"],
