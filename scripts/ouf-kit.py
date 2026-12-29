@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""OUF kit per versione."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import zipfile
+
+if not getattr(sys, "frozen", False) and not hasattr(__loader__, "archive"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.release_kit import collect, replay, store
+
+
+def validate(manifest):
+    replay.complete(manifest)
+    if hasattr(__loader__, "archive"):
+        with zipfile.ZipFile(__loader__.archive) as app:
+            lock = json.loads(app.read(collect.LOCK))
+    else:
+        lock = json.loads((collect.ROOT / collect.LOCK).read_bytes())
+    store.require(manifest["plan"]["lock"] == lock, "Prova generale diversa")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("registra", "chiudi", "verifica"):
+        cmd = sub.add_parser(name)
+        if name != "verifica":
+            cmd.add_argument("--lavoro", type=Path, required=True)
+        if name != "registra":
+            cmd.add_argument("--kit", type=Path, required=True)
+        if name == "verifica":
+            cmd.add_argument("--prepara", type=Path, help="Nuova directory per l'installazione D-213")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.action == "registra":
+        collect.register(args.lavoro.resolve(), replay.specs)
+    elif args.action == "chiudi":
+        work = args.lavoro.resolve()
+        plan = collect.plan()
+        store.require((work / "plan.json").read_bytes() == store.encode(plan), "Versione diversa")
+        store.close(work, args.kit.resolve(), replay.specs(plan), validate)
+        print("Byte", sum(p.stat().st_size for p in store.files(args.kit)))
+        print("SHA256SUMS", store.sha(args.kit / "SHA256SUMS"))
+    else:
+        replay.verify(args.kit.resolve(), validate, args.prepara.resolve() if args.prepara else None)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print("Arresto", str(error) if isinstance(error, store.Invalid) else type(error).__name__, file=sys.stderr)
+        sys.exit(2)
