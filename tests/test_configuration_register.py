@@ -88,6 +88,24 @@ class RegisterTest(unittest.TestCase):
         for key in ("restore", "test"):
             self.assertIn("docs/OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md", guard[key])
 
+    def test_units_generated_from_the_site_profile(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from scripts.a5 import caddy, endpoints, services
+        from tools.site_profile import control
+
+        site = dict(root="/lab", dockerSocket="/lab/engine",
+                    access=dict(installationId="demo", control=dict(uid=1234)))
+        units = set(control.units(site, "gateway", "etcd"))
+        units.update(caddy.UNIT+suffix for suffix in (".service", ".timer"))
+        host = SimpleNamespace(c=dict(generation="demo", address="192.0.2.1/24"))
+        with patch.object(services, "install_units") as install, patch.object(services, "enabled"):
+            for role in ("public", "iam"):
+                endpoints.ingress(host, role, "192.0.2.2", 443)
+                units.update(path.name for path in install.call_args.args[0])
+        patterns = self.entries["capture.units"]["selector"]["unitPatterns"]
+        self.assertEqual(sorted(u for u in units if not any(fnmatchcase(u, p) for p in patterns)), [])
+
     def test_a5_installer_destinations(self):
         patterns = [p for e in self.new for p in e["selector"].get("installRoots", [])]
         files = [*(ROOT / "ops/vps").glob("*-install.sh"), *(ROOT / "scripts").glob("install-*.py")]

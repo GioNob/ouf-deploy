@@ -1,5 +1,8 @@
 """Ultimo passo A5. Il lettore opera senza accesso al motore o ai ruoli applicativi."""
+import ipaddress
+import os
 from pathlib import Path
+import re
 import subprocess
 
 from scripts.a5 import lettura, services
@@ -7,7 +10,7 @@ from scripts.a5.machine import require, checked_file
 from tools.module_release import contract, instance
 from tools.platform_restart import profile
 from tools.site_health import cli, owners, site
-from tools.site_profile import foundation as base
+from tools.site_profile import foundation as base, renewal_state
 
 
 def grants(batch, module, password):
@@ -54,25 +57,51 @@ def readers(root, batch, folder):
     addr = lettura.address(batch)
     ca = root/"ca.pem"
     profile.custody(ca)
-    lines = []
+    lines, statements = [], []
     for module in owners.MODULES:
         path = folder/(module+".key")
         password = base.key(path).decode("ascii")
         checked_file(path, mode=0o600)
         db, user, statement = grants(batch, module, password)
-        lettura.execute(peer, module, db, statement)
+        statements.append((module, db, statement))
         lines.append(f"[{user}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
                      f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
                      "connect_timeout=3\noptions=-c default_transaction_read_only=on\n")
     path = folder/"pg_service.conf"
-    base.put(path, "".join(lines).encode())
+    raw = "".join(lines).encode()
+    previous = None
+    if os.path.lexists(path):
+        pin = checked_file(path, mode=0o600)
+        previous = path.read_bytes()
+        if previous != raw:
+            # Only the single address shared by every section may have changed.
+            addresses = set(re.findall(rb"(?m)^hostaddr=([0-9.]+)$", previous))
+            require(len(addresses) == 1, "Indirizzi dei lettori discordanti")
+            old = addresses.pop()
+            require(ipaddress.IPv4Address(old.decode()) in ipaddress.IPv4Network(peer["subnet"])
+                    and previous.replace(b"\nhostaddr="+old+b"\n", f"\nhostaddr={addr}\n".encode()) == raw,
+                    "Configurazione dei lettori diversa")
+    for module, db, statement in statements:
+        lettura.execute(peer, module, db, statement)
+    if previous is not None and previous != raw:
+        require(checked_file(path, mode=0o600) == pin, "File dei lettori cambiato durante la preparazione")
+        renewal_state.save_bytes(path, raw, reader_gid=None)
+    else:
+        base.put(path, raw)
     checked_file(path, mode=0o600)
 
 
 def configure(root, code, backup):
     cfg = dict(cli.template(root), backup=backup)
-    cfg["volumes"] = [p for p in ("/var/lib/docker", "/var/lib/containerd", backup.get("directory"))
-                      if p and Path(p).is_dir()]
+    candidates = [p for p in ("/var/lib/docker", "/var/lib/containerd", backup.get("directory")) if p]
+    # Keep monitoring a volume even when it is missing during a later install.
+    if os.path.lexists(cli.CONFIG):
+        checked_file(cli.CONFIG, mode=0o600)
+        volumes = site.load(cli.CONFIG)["volumes"]
+        require(volumes == [p for p in candidates if p in volumes], "Volumi salute diversi")
+        cfg["volumes"] = volumes
+    else:
+        cfg["volumes"] = [p for p in candidates if Path(p).is_dir()]
     batch = site.pinned(root/"servizi/live/d213.json", cfg["batchSha256"])
     require(Path(batch["transport"]["inbox"]).parent == root, "Radice salute diversa")
     folder = cli.CONFIG.parent

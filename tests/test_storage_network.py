@@ -59,6 +59,24 @@ class Network(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.check()
 
+    def test_only_declared_public_bindings_are_allowed(self):
+        from scripts.a5.tls_pubblico import firewall
+        self.src.site["recovery"] = dict(caddy=dict(name="test-caddy"))
+        self.batch["recovery"]["services"]["caddy"] = dict(name="test-caddy")
+        ports = firewall("192.0.2.1")
+        self.src.ingress = lambda role: SimpleNamespace(address="192.0.2.1")
+        row = self.frames["caddy"] = ["edge", 200, "time", {"apps": {}, "edge": {}}, ports, False, ports]
+        self.assertTrue(self.check())
+        self.clients.add(200)
+        self.assertFalse(self.check())
+        self.clients.remove(200)
+        for index, value in ((3, {"files": {}}), (4, {}), (5, True), (6, firewall("192.0.2.2")),
+                             (6, dict(ports, **{"9002/tcp": ports["80/tcp"]}))):
+            with self.subTest(index=index):
+                self.frames["caddy"] = row.copy()
+                self.frames["caddy"][index] = value
+                self.assertFalse(self.check())
+
     def test_members_ports_and_loopback(self):
         for mapping, change in [(self.members, {"x":dict(Name="other")}), (self.extra, {"stopped":{"files":{}}}),
                                 (self.frames["storage"][3], {"apps":{}}), (self.frames["udp"][4], {"9002/tcp":[{}]}),

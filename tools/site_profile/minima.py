@@ -39,14 +39,13 @@ def compare(role, actual):
             "Protezioni insufficienti per "+role)
 
 
-def inventory(spec, *, external_iam=False, bench=False):
+def inventory(spec, *, site, bench=False):
     expected = set(LIMITS)
-    if external_iam:
+    if site["access"]["iamKind"] == "existing-iam":
         expected.remove("iam")
     if bench:
         expected.remove("etcd")
-    # Only the public profiles have it. caddy.start checks its image, ports and networks.
-    if "caddy" not in spec["services"]:
+    if "caddy" not in site["recovery"]:
         expected.remove("caddy")
     require(spec["services"].keys() == expected and spec["reserveMiB"] >= 2048,
             "Inventario o riserva non conforme")
@@ -143,7 +142,7 @@ def installed(src):
     from . import foundation, d213
     from scripts.a5.evidence import readonly
     spec = src.batch["recovery"]
-    inventory(spec, external_iam=src.site["access"]["iamKind"] == "existing-iam", bench=src.bench)
+    inventory(spec, site=src.site, bench=src.bench)
     applications(src.site, src.batch["modules"], src.batch["readers"], src.out,
                  src.document("gateway.json"), src.batch["instance"])
     for role, row in spec["services"].items():
