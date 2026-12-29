@@ -409,6 +409,9 @@ class RowAttempt:
 
 
 class GatewayRelease:
+    def publisher(self, profile, req, token):
+        return package(profile, req, token)
+
     def __init__(self, cfg, root, req):
         self.profile = cfg["gateway"]
         self.projection = cfg.get("d213Gateway")
@@ -813,7 +816,7 @@ class GatewayRelease:
             need(intent(req) == approved["digest"] == intent(approved)
                  and digest(prepared) == req["digest"], "GATEWAY_PLAN_DRIFT")
             nonce = prepared["nonce"]
-        ci, verified = package(self.profile, req, token)
+        ci, verified = self.publisher(self.profile, req, token)
         if self.projection:
             from store import bound
             pin = self.projection

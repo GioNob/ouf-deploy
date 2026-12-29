@@ -17,7 +17,14 @@ def _approved_pr(run, ci, get, *, tested_head):
     if not isinstance(listed, list):
         return False
     if listed:
-        return any(pr["number"] == number and _matches_pr_head(pr, ci) for pr in listed)
+        pr = next((pr for pr in listed if pr["number"] == number), {})
+        if _matches_pr_head(pr, ci):
+            return True
+        # GitHub shows the current head, not the tested one. A later push does not withdraw an
+        # approved version, as long as its commit still belongs to the same PR and branch.
+        ref = (pr.get("head") or {}).get("ref")
+        return (ref is not None and ref == run.get("head_branch") == ci.get("sourceBranch", ref)
+                and any(p["number"] == number for p in get(f"/commits/{ci['sourceCommit']}/pulls")))
 
     # GitHub can return an empty PR list after merge. Require a branch used by only one PR.
     repo = ci["repository"]

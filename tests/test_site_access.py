@@ -652,7 +652,14 @@ class Access(unittest.TestCase):
             with self.subTest(process=process), self.assertRaisesRegex(ValueError, process+".*riga"):
                 coverage(rows, self.site, {process: value})
 
+    def test_external_iam_rejects_managed_binding(self):
+        self.a["certificates"]["iam"] = dict(chain=self.site["root"]+"/ca.pem",
+            certificate=self.site["root"]+"/iam/iam.pem", uid=1234)
+        with self.assertRaisesRegex(ValueError, "IAM esterno con binding locale"):
+            self.build()
+
     def test_managed_iam(self):
+        self.a["iamKind"] = "keycloak-ouf"
         self.a["certificates"]["iam"] = dict(chain=self.site["root"]+"/ca.pem",
             certificate=self.site["root"]+"/iam/iam.pem", uid=1234)
         self.build()

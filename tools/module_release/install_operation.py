@@ -719,7 +719,7 @@ def installation_plan(p, rt, plan, request, defaults, resume):
         # approved_target verifies this bootstrap against the source instance.
         if not previous and not p["generation"].get("bootstrapSha256"):
             require(all(m.get("ReadOnly") for m in request["HostConfig"]["Mounts"]), "SEPARATE_WRITABLE_PATHS")
-        require(not shared, "SEPARATE_WRITABLE_PATHS")
+        require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
         if "flyway" in p["migration"]:
             from .contract import jar_name
             from pathlib import PurePosixPath

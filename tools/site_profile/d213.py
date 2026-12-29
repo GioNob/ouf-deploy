@@ -634,7 +634,8 @@ def main(argv=None, *, baseline_frame=None):
         if args.database_receipts or args.database_state:
             with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
                 draft = build(site, args.distinta.parent, Path(tmp), args.authorization_sources,
-                              load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox)
+                              load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox,
+                              baseline=baseline_frame)
                 records = (database_result(args.database_state, draft) if args.database_state
                            else load(args.database_receipts))
                 site = with_receipts(site, draft, records)
@@ -660,8 +661,7 @@ def main(argv=None, *, baseline_frame=None):
                     a = dict(site["access"])
                     a.setdefault("pins", certificate_pins(a["installationId"]))
                     site = dict(site, access=a)
-                    data = access._open_data_projection(access.open_data_settings(a["openData"]))
-                    cfg["gateway"]["values"] = a["gateway"]["values"] | access.gateway_values(site, access.origins(site), data)
+                    cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":
                         cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]
                 if args.semantic_service:

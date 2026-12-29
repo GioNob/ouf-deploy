@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from unittest.mock import patch
@@ -123,8 +124,11 @@ def main(pg, kc, kv, gw):
         assert b"lab-web" in before[0] and before[1] == b"1|one\n2|two"
         source = root / "fixture"
         source.mkdir()
+        journal = source / "journal"
+        journal.mkdir()
         rules = [["table", "postgres/public/lab_"+family, "configurazione", family] for family in ("mcp", "semantic")]
-        rules.extend([["file", str(realm), "configurazione", "profili"],
+        rules.extend([["file", str(journal / "*"), "prova", "rilasci"],
+                      ["file", str(realm), "configurazione", "profili"],
                       ["file", str(root/"apisix.yaml"), "configurazione", "proxy"],
                       ["volume", "*", "ricreabile", "dump"]])
         for family in sorted(survey.FILE_REQUIRED):
@@ -168,8 +172,15 @@ def main(pg, kc, kv, gw):
         approved = root / "approved.txt"
         approved.write_text(plan["inventory"]["report"] + "\nStima byte " + str(plan["estimatedBytes"]) +
                             "\nPiano SHA256 " + digest + "\n", encoding="utf-8")
+        sql("pg", "INSERT INTO lab_rows VALUES (3,'three')")
+        receipt = journal / "new.receipt"
+        receipt.write_bytes(canonical({"schema": "ouf.lab.v1", "row": 3}))
+        before[1] = sql("pg", queries[1])
+        assert before[1] == b"1|one\n2|two\n3|three"
         apply(*args, digest, approval=approved)
         with open_verified(folder, entries, identity) as opened:
+            with tarfile.open(opened["host-files"]) as archive:
+                assert archive.extractfile(str(receipt).lstrip("/")).read() == receipt.read_bytes()
             observed = read_json(opened["docker-inventory"])["live"]["gateway"]
             services("2")
             assert not etcd("kv2", "get", "/apisix/", "--prefix").strip()

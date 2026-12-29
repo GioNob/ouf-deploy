@@ -277,6 +277,10 @@ def module_scenario(trace, mode):
                             if str(exc).split()[0] != "ALREADY_INSTALLED":
                                 raise
                         if row["status"] == "READY":
+                            phase = "migrate" if "migrationSha256" in row else "apply"
+                            tip = store.read(f.root / ("module-" + f.p["module"] + ".ready"))
+                            f.assertEqual(tip, dict(run="1", phase=phase, planSha256=completed[0].parent.name))
+                            f.assertEqual(store.read(f.root / "1" / (phase + ".result")), row)
                             return ready(modules.NEW)
                         f.assertEqual(row["rollback"], "ROLLED_BACK")
                         return ready(modules.OLD)
@@ -698,7 +702,7 @@ def wait_scenario(trace):
     with fixture(Review) as f, patch.object(install_operation, "engine"), patch.object(
             install_operation, "plan", return_value=dict(status="RETRY", reason="DATABASE_CONNECTION_UNAVAILABLE")):
         req = f.install_request()
-        f.cfg["modules"]["mcp"].update(module="mcp", generation={}, readiness=dict(
+        f.cfg["modules"]["mcp"].update(module="mcp", journal=str(f.state), generation={}, readiness=dict(
             functionsPath=None, path="/health/ready", acceptStatus=[204]))
         review = f.install_call(req)
         def run():
@@ -830,6 +834,173 @@ def check_scenario(name):
     rows = sweep(SCENARIOS[name], expected)
     unittest.TestCase().assertEqual(expected, rows, name)
     return len(rows) // 2
+
+
+class CompletionPublication(unittest.TestCase):
+    """Only executor projections can be missing. No second native dispatch."""
+
+    @contextmanager
+    def before_result(self, phase):
+        import module_operation as executor
+        from interruption_sweep import ProcessLost
+        save, confirm = executor.save, executor.operation.confirm
+        name = phase + ".result"
+
+        def cut(path, *args, **kw):
+            if path.name == name:
+                raise ProcessLost
+            return save(path, *args, **kw)
+
+        def cut_confirm(root, key, value):
+            if key == name:
+                raise ProcessLost
+            return confirm(root, key, value)
+
+        with patch.object(executor, "save", cut), patch.object(executor.operation, "confirm", cut_confirm):
+            with self.assertRaises(ProcessLost):
+                yield
+
+    def test_incomplete_or_conflicting_proof_keeps_release_open(self):
+        for fault in ("receipt", "cid", "frame", "return", "review", "approval", "ambiguous", "plan", "result"):
+            with self.subTest(fault=fault), fixture(mcp.Release) as f:
+                stamp = f.planned()["digest"]
+                with self.before_result("apply"):
+                    f.call("apply", stamp)
+                tx, run = f.root / stamp, f.root / "1"
+                target = run / "apply.result"
+                receipt = store.read(tx / "receipt.json")
+                if fault == "receipt":
+                    store.save(tx / "receipt.json", dict(receipt, successorFrameSha256="a"*64), replace=True)
+                elif fault == "cid":
+                    f.rt.docs[modules.NEW]["Id"] = "9"*64
+                elif fault == "frame":
+                    f.rt.docs[modules.NEW]["State"]["Pid"] += 1
+                elif fault == "return":
+                    store.save(tx / "return-intent.json", dict(cid=modules.NEW, planSha256=stamp))
+                elif fault == "review":
+                    claim = store.read(run / "apply.review")
+                    claim["request"]["run"] = "7"
+                    store.save(run / "apply.review", claim, replace=True)
+                elif fault == "approval":
+                    store.save(run / "approvals", [], replace=True)
+                elif fault == "ambiguous":
+                    other = f.root / "7"
+                    other.mkdir()
+                    for name in ("plan", "plan.review", "apply.review", "approvals"):
+                        record = store.read(run / name)
+                        if name.endswith(".review"):
+                            request = record["request"]
+                            request["run"] = other.name
+                            if name == "plan.review":
+                                request["digest"] = mandate.intent(request)
+                        store.save(other / name, record)
+                elif fault == "plan":
+                    store.save(tx / "plan.json", dict(store.read(tx / "plan.json"), oldCid="b"*64), replace=True)
+                else:
+                    store.save(target, dict(receipt, readyHttp=503))
+                events = list(f.rt.events)
+                with self.assertRaisesRegex(mandate.Held, "DRIFT|CHANGED|RELEASE_TRANSACTION_OPEN"):
+                    f.call("plan", mandate.intent(dict(f.req, run="2")), run="2", approved=False)
+                self.assertEqual(f.rt.events, events)
+                self.assertFalse((f.root / "module-mcp.ready").exists())
+                self.assertEqual(target.exists(), fault == "result")
+                if target.exists():
+                    self.assertEqual(store.read(target)["readyHttp"], 503)
+
+    def test_signed_reviewed_release_survives_another_cut_before_pointer(self):
+        import module_operation as executor
+        from interruption_sweep import ProcessLost
+        from module_release_return_cases import attest_fixture
+        with fixture(modules.ReleaseTest) as f:
+            f.p.update(readyReturn=True, migration={"mode": "none", "rollbackCompatible": True},
+                       receiptSigning=dict(privateKey=str(f.root / "fixture.key"),
+                                           publicKey=dict(path=str(f.root / "fixture.der"), sha256="d"*64)))
+            call, req = f.governed_dispatch()
+            stamp = call(0)["digest"]
+            req.update(phase="apply", digest=stamp)
+            with patch.object(executor.module_receipt, "signing_key"), self.before_result("apply"):
+                call(1)
+            events = list(f.rt.events)
+            pointer = f.root / ("module-" + f.p["module"] + ".ready")
+            result = f.root / "1/apply.result"
+            claim = f.root / ("module-apply-" + stamp)
+            original = store.read(claim)
+            save = executor.save
+
+            def next_plan(run):
+                req.update(phase="plan", run=run)
+                req["digest"] = mandate.intent(req)
+                return call(0)
+
+            def cut(path, *args, **kwargs):
+                if path == pointer:
+                    raise ProcessLost
+                return save(path, *args, **kwargs)
+
+            with patch.object(executor.module_receipt, "attest", side_effect=attest_fixture) as attest:
+                store.save(claim, dict(original, request=dict(original["request"], run="7")), replace=True)
+                with self.assertRaisesRegex(mandate.Held, "MODULE_APPROVAL_DRIFT"):
+                    next_plan("2")
+                attest.assert_not_called()
+                self.assertFalse(result.exists())
+                store.save(claim, original, replace=True)
+                with patch.object(executor, "save", cut), self.assertRaises(ProcessLost):
+                    next_plan("3")
+                self.assertFalse(pointer.exists())
+                self.assertEqual(f.rt.events, events)
+                self.assertEqual(store.read(result), store.read(f.root / stamp / "receipt.json"))
+                signature = (f.root / stamp / "receipt.ed25519").read_bytes()
+                with self.assertRaisesRegex(mandate.Held, "ALREADY_INSTALLED"):
+                    next_plan("4")
+                self.assertEqual(store.read(pointer), dict(run="1", phase="apply", planSha256=stamp))
+                self.assertEqual((f.root / stamp / "receipt.ed25519").read_bytes(), signature)
+                self.assertEqual(f.rt.events, events)
+
+    def test_completed_release_rollback_is_recorded_on_next_plan(self):
+        with fixture(mcp.Release) as f:
+            stamp = f.planned()["digest"]
+            f.call("apply", stamp)
+            with self.before_result("rollback"):
+                f.call("rollback", stamp, run="2")
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "CUSTODY_NAME_OCCUPIED"):
+                f.call("plan", mandate.intent(dict(f.req, run="3")), run="3", approved=False)
+            self.assertEqual(store.read(f.root / "2/rollback.result"), store.read(f.root / stamp / "return-receipt.json"))
+            self.assertEqual(f.rt.events, events)
+
+    def test_install_and_park_are_recorded_on_next_plan(self):
+        import test_module_install as installs
+        from module_release import frame_spec
+        with fixture(installs.InstallTest) as f, patch.object(frame_spec, "bind_facts", return_value=({}, {"ino": 42})):
+            f.p["module"] = "onboarding"
+            call, req = modules.ReleaseTest.governed_dispatch(f)
+            req.update(operation="module-install", schema="ouf.module-install.v1")
+            workflow = ".github/workflows/module-install.yml"
+
+            def plan(run):
+                req.update(run=run, phase="plan")
+                req["digest"] = mandate.intent(req)
+                return call(0, workflow)
+
+            stamp = plan("1")["digest"]
+            req.update(phase="apply", digest=stamp)
+            with self.before_result("apply"):
+                call(1, workflow)
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "SERVICE_EXISTS"):
+                plan("2")
+            self.assertEqual(store.read(f.root / "1/apply.result"), store.read(f.root / stamp / "receipt.json"))
+            tip = dict(run="1", phase="apply", planSha256=stamp)
+            self.assertEqual(store.read(f.root / "module-onboarding.installed"), tip)
+            self.assertEqual(f.rt.events, events)
+            req.update(run="3", phase="rollback", digest=stamp)
+            with self.before_result("rollback"):
+                call(1, workflow)
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "CUSTODY_NAME_OCCUPIED"):
+                plan("4")
+            self.assertEqual(store.read(f.root / "3/rollback.result"), store.read(f.root / stamp / "parked.json"))
+            self.assertEqual(f.rt.events, events)
 
 
 class InterruptionMatrix(unittest.TestCase):

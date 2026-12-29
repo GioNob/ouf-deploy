@@ -242,7 +242,13 @@ def application_identity(p, candidate, url, address):
     from .generation import environment
     password = (environment(p)[db["passwordEnv"]] if db
                 else unquote(url.password or ""))
-    env = {"PGHOSTADDR": address, "PGSSLMODE": "verify-full", "PGSSLROOTCERT": "system",
+    # Use the same pinned CA the installed application receives, including
+    # inside nsenter. The Debian trust store need not include this site's CA.
+    roots = [b["source"] for b in p.get("install", {}).get("binds", [])
+             if b.get("target") in ("/trust/ca.pem", "/home/onboarding/.postgresql/root.crt",
+                                    "/home/ouf/.postgresql/root.crt") and b.get("sha256")]
+    require(len(roots) <= 1, "APPLICATION_CA_AMBIGUOUS")
+    env = {"PGHOSTADDR": address, "PGSSLMODE": "verify-full", "PGSSLROOTCERT": roots[0] if roots else "system",
            "PGCONNECT_TIMEOUT": "5", "PGPASSFILE": "/dev/null"}
     if password:
         env["PGPASSWORD"] = password

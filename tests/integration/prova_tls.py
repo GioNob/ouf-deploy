@@ -18,6 +18,7 @@ from tools.cert_autorenew import adapters, authority, common, identity, manager,
 from tools.module_release import supervised_gate
 from tools.module_release.docker import Docker
 from tools.site_profile import renew
+from tools.site_profile.foundation import APISIX_START
 
 
 # Only the two endpoints are stand-ins. They load their key and CA once.
@@ -118,6 +119,9 @@ def gateway(folder, row):
     routes = [dict(id="check", uri="/check", plugins={"mocking":dict(response_status=204)})]
     adapters.atomic(folder/"apisix.yaml", yaml.safe_dump(dict(routes=routes, ssls=[listener])).encode(), 636)
     runtime.update_apisix(row, "gateway")
+    # Same mode as a first installation: a copy made at start must not stop the next start.
+    for name in ("config.yaml", "apisix.yaml"):
+        (folder/name).chmod(0o440)
 
 
 def module_request(inv, stamp):
@@ -141,7 +145,7 @@ def launch(cleanup, data, role, image):
     if role == "gateway":
         gateway(folder, data["rows"][role])
         args += ["--group-add", "636", "--env", "APISIX_STAND_ALONE=true", "--entrypoint", "/bin/sh",
-                 image, "-ec", "cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"]
+                 image, "-ec", APISIX_START]
     elif role == "m8":
         args += ["--user", f"{UID[role]}:{UID[role]}", "--read-only", "--cap-drop=ALL",
                  "--entrypoint", command(role)[0], image, *command(role)[1:]]

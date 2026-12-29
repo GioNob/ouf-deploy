@@ -1,0 +1,392 @@
+"""Collect immutable publisher inputs in an isolated Linux workspace."""
+from functools import cache
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from tools.module_release import contract, provenance
+from tools.row_model_profiles import load, require
+from tools.site_profile import d213, ontopia
+from tools.site_profile.d213 import MODULES
+from tools.site_profile.first_site import sql_directories, SOCKET
+from tools.site_profile.foundation import put
+from tools.site_profile.recovery import DEFAULTS
+
+REPO = Path(__file__).resolve().parents[2]
+HERE = REPO/"tests/integration"
+WEED = "sha256:d23a50eb6cf56dc994ddc10f43590cc9a8a22a20019cab36d4ad00c3ad3b4af2"
+LOCK = load(HERE/"prova-generale.json")
+CI = Path("/lab/ci")
+TOKEN = ""
+
+
+def save(path, value):
+    put(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
+    proof = len(args) > 2 and args[2] == HERE/"test_postgres_generation.py"
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=env, stdin=stdin, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if proof:
+            raise ValueError("Prova PostgreSQL " + type(exc).__name__) from None
+        raise
+    if result.returncode:
+        if proof:
+            sys.path.insert(0, str(HERE))
+            import prova_postgres
+            raise prova_postgres.failure(result.stderr)
+        if Path(args[0]).name in ("git","openssl","keytool","mount","java") or cwd:
+            raise ValueError(f"{Path(args[0]).name} {args[1]} - verificare input e prerequisiti")
+        print("Attesa", Path(args[0]).name, args[1], result.returncode, flush=True)
+        raise TimeoutError
+    return result.stdout.decode().strip()
+
+
+def docker(*args, **kw):
+    return run("/usr/bin/docker", "--host", "unix://" + SOCKET, *args, **kw)
+
+
+def weed_image():
+    lock = load(REPO/"releases/seaweedfs-452-generation33-candidate-lock-20261104.json")
+    # Docker classic, OCI and the historical daemon can show different IDs for this archive.
+    images = set(docker("image", "ls", "-aq", "--no-trunc").splitlines())
+    for ident in (WEED, lock["image"]["configDigest"], lock["image"]["manifestDigest"]):
+        if ident in images:
+            return ident
+    raise ValueError("SeaweedFS ID")
+
+
+def copy_pin(source, dest, pin):
+    require(contract.matches(contract.SHA, pin) and not source.is_symlink(), "SHA-256 " + source.name)
+    if dest.exists():
+        require(ontopia.file_hash(dest) == pin, "Archivio cambiato " + dest.name)
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        target = Path(tmp)/"zip"
+        with source.open("rb") as src, target.open("xb") as out:
+            require(contract.checksum(src, out) == pin, "Impronta " + source.name)
+        target.rename(dest)
+
+
+def collect(root, source, cfg, run=run):
+    inbox = root/"new/inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    rows = cfg["modules"]
+    require(rows.keys() == MODULES.keys(), "Servono cinque moduli")
+    require(all(type(row["memoryMiB"]) is int and row["memoryMiB"] > 64 for row in rows.values()), "Memoria")
+    cfg["recovery"] = DEFAULTS | cfg.get("recovery", {})
+    for name, row in {**rows, "gateway": cfg["gateway"]}.items():
+        ci = row["ci"]
+        pin = ci["zipSha256"]
+        require(contract.matches(contract.SHA, pin), name)
+        dest = inbox/(pin+".zip")
+        copy_pin(source/(name+".zip"), dest, pin)
+        print(name, ci["sourceCommit"], pin, flush=True)
+        if name == "gateway":
+            with zipfile.ZipFile(dest) as z:
+                require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
+                bundle = json.loads(z.read("bundle.json"))
+                require(bundle["sourceCommit"] == ci["sourceCommit"], "Commit Gateway")
+                names = {p["name"] for p in bundle["placeholders"]}
+                require("gateway.managedUploadMediaTypes" not in names or
+                        "gateway.managedUploadMediaTypes" in row["values"], "Manca gateway.managedUploadMediaTypes")
+            continue
+        d213._package(dict(module=name, ci=ci), name)
+        with tempfile.TemporaryFile() as archive:
+            facts = contract.package(dict(ci=ci, inbox=str(inbox)), archive,
+                                     migrations_field="flywayMigrations" if name == "semantic" else None)
+            jar = MODULES[name][-1]
+            if jar:
+                loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
+                history = d213.java_rows(archive, jar, loc, facts.get("migrations"))
+                save(root/(name+"-history.json"), history)
+            else:
+                pin = row["evidenceSha256"]
+                require(contract.matches(contract.SHA, pin), name)
+                copy_pin(source/"evidence.zip", inbox/(pin+".zip"), pin)
+                with tempfile.TemporaryDirectory(dir=root) as tmp:
+                    d213.evidence_sql(row, facts, inbox, Path(tmp))
+    for role in (*MODULES, "gateway"):
+        checkout = Path(cfg["sources"][role])
+        require(run("git", "-C", checkout, "rev-parse", "HEAD") ==
+                (cfg["gateway"] if role == "gateway" else rows[role])["ci"]["sourceCommit"], "Checkout " + role)
+        require(not run("git", "-C", checkout, "status", "--porcelain", "--untracked-files=no"), "Checkout modificato")
+    matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
+    save(inbox/(contract.digest(matrix)+".json"), matrix)
+    save(root/"policy.json", load(source/"policy.json"))
+    save(root/"lock.json", cfg)
+
+
+def schema_proof(root, cfg):
+    inbox = root/"new/inbox"
+    row = cfg["modules"]["mcp"]
+    save(inbox/"proof-input.json", dict(modules=dict(mcp=row)))
+    path = root/"schema.json"
+    if not path.exists():
+        env = dict(os.environ, OUF_D213_EMPTY="1", OUF_D213_SITE=str(inbox/"proof-input.json"),
+                   OUF_SQL_HISTORY=str(root),
+                   OUF_SQL_DIRECTORIES=json.dumps(sql_directories(cfg)), POSTGIS_IMAGE=cfg["postgres"])
+        out = run(sys.executable, "-B", HERE/"test_postgres_generation.py",
+                  "SeparatePostgres.test_real_migrations", env=env, timeout=1200)
+        match = re.search(r"MCP schemaProofSha256 ([0-9a-f]{64})", out)
+        require(match, "Prova PostgreSQL assente o saltata")
+        save(path, match[1])
+    return load(path)
+
+
+def http_exit(status):
+    return 75 if status in (408, 429) or 500 <= status < 600 else 2
+
+
+def pin(name, observed, expected):
+    require(contract.matches(contract.SHA, observed) and expected in (None, observed), "digest")
+    print(name, observed, flush=True)
+    return observed
+
+
+def request(url, target=None, *, public=False):
+    import requests
+    headers = {"Authorization": "Bearer "+TOKEN} if not public and url.startswith("https://api.github.com/") else {}
+    try:
+        with requests.get(url, headers=headers, timeout=(15, 90), stream=True) as response:
+            status = response.status_code
+            if status == 403 and (response.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in response.headers):
+                raise TimeoutError
+            if headers and status in (401, 403, 404):
+                return request(url, target, public=True)
+            if status != 200:
+                print("HTTP", status, flush=True)
+                raise SystemExit(http_exit(status))
+            if target is None:
+                return response.json()
+            with target.open("wb") as stream:
+                for chunk in response.iter_content(1 << 20):
+                    stream.write(chunk)
+    except requests.RequestException:
+        raise TimeoutError from None
+
+
+def download(repo, run, artifact, name, expected, *, directory=CI, fetch=request):
+    expiry = artifact["expires_at"]
+    require(re.fullmatch(r"[0-9T:Z.+-]+", expiry), "expiry")
+    print(name, "scadenza UTC", expiry, flush=True)
+    if artifact["expired"]:
+        print(name, "SCADUTO, serve una nuova run qualificata")
+        raise SystemExit(2)
+    digest = artifact["digest"]
+    require(digest.startswith("sha256:"), "GitHub digest")
+    sha = pin(name, digest[7:], expected)
+    dest = directory/(sha+".zip")
+    if not dest.exists():
+        tmp = dest.with_suffix(".part")
+        fetch(f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact['id']}/zip", tmp)
+        require(ontopia.file_hash(tmp) == sha, "ZIP")
+        tmp.replace(dest)
+    require(ontopia.file_hash(dest) == sha, "ZIP")
+    link = directory/(name+".zip")
+    if not link.exists():
+        os.link(dest, link)
+    require(link.samefile(dest), "artifact changed")
+    return dest
+
+
+def checkout(repo, commit, dest):
+    if not (dest/".git").exists():
+        run("git", "init", "-q", dest)
+    git = ("git", "-C", dest)
+    if not (dest/".git/FETCH_HEAD").exists() or subprocess.run(
+            [*git, "cat-file", "-e", commit], capture_output=True).returncode:
+        fetch = subprocess.run([*git, "fetch", "--depth=1", "--no-tags", "https://github.com/"+repo+".git", commit],
+                               capture_output=True, timeout=600)
+        if fetch.returncode:
+            raise TimeoutError
+    run(*git, "checkout", "--detach", commit)
+    require(run(*git, "rev-parse", "HEAD") == commit, "HEAD")
+    return run(*git, "rev-parse", "HEAD^{tree}")
+
+
+def image(ci, name, dest, get):
+    with zipfile.ZipFile(dest) as z:
+        if name == "mcp":
+            ci.update(publisherCommit=z.read("source-commit.txt").decode().strip(), imageName="ouf-mcp",
+                      tag="ci", imageId=z.read("image-id.txt").decode().strip())
+        else:
+            manifest = json.loads(z.read("manifest.json"))
+            ci.update(imageName=manifest["imageTag"].split(":")[0], imageId=manifest["imageId"])
+    selected = provenance.select_artifact(ci, ci["runId"], ci["artifactId"], get, artifact_prefix=ci["artifactPrefix"])
+    require(selected["zipSha256"] == ci["zipSha256"], "publisher")
+    with tempfile.TemporaryFile() as archive:
+        facts = contract.package(dict(ci=ci, inbox=str(CI)), archive, transport=True,
+                                 migrations_field="flywayMigrations" if name == "semantic" else None)
+        provenance.verify_tested_tree(selected, facts, get)
+        if name == "mcp":
+            ci["transportSha256"] = facts["transportSha256"]
+        if name == "semantic":
+            d213.java_rows(archive, MODULES[name][-1], "classpath:db/migration", facts["migrations"],
+                               (CI/"semantic.jar").write_bytes)
+        archive.seek(0)
+        run("docker", "load", stdin=archive, timeout=300)
+    ident = docker("image", "inspect", "-f", "{{.Id}}", facts["imageTag"])
+    require(ident in facts["verifiedImageIds"], "Docker store")
+    ci["imageId"] = ident
+
+
+def publisher(cfg, role, repo, commit, run, prefix, *extra):
+    repo = "GioNob/"+repo
+    print(role, commit, run, flush=True)
+    src = Path(cfg["sources"][role])
+    tree = checkout(repo, commit, src)
+
+    @cache
+    def get(path):
+        return request("https://api.github.com/repos/"+repo+path)
+
+    meta = get(f"/actions/runs/{run}")
+    # The PR may have newer commits. The run and its branch identify the pinned one.
+    pr, = [p for p in get("/commits/"+commit+"/pulls") if p["head"]["ref"] == meta["head_branch"]]
+    artifacts = get(f"/actions/runs/{run}/artifacts?per_page=100")["artifacts"]
+    name = "m8" if role == "gateway" else role
+    for key, label in [(name, prefix), *(("evidence", x) for x in extra)]:
+        matches = [a for a in artifacts if a["name"] == f"{label}-{run}"]
+        if not matches:
+            print(key, "artefatto assente o scaduto", flush=True)
+        artifact, = matches
+        path = download(repo, run, artifact, key, LOCK["sha256"][key])
+        common = dict(repository=repo, workflow=Path(meta["path"]).name, sourceCommit=commit,
+                      pullRequest=pr["number"], runId=run, runAttempt=meta["run_attempt"],
+                      artifactId=artifact["id"], zipSha256=path.stem)
+        if key == "evidence":
+            selected = provenance.select_artifact(ci, run, artifact["id"], get, artifact_prefix=label)
+            require(selected["zipSha256"] == path.stem, "evidence")
+            cfg["modules"]["mcp"]["evidenceSha256"] = path.stem
+            continue
+        if key == "m8":
+            # The artifact ID identifies the authority image. The local bundle has no GitHub ID.
+            cfg["gateway"]["ci"].update(common)
+            ci = dict(manifestSchema="ouf.gateway-authority-tested-image.v1")
+        else:
+            ci = cfg["modules"][role]["ci"]
+        ci.update(common, sourceTree=tree, artifactPrefix=prefix)
+        if role == "mcp":
+            ci["sourceBranch"] = pr["head"]["ref"]
+        image(ci, key, path, get)
+        if key == "m8":
+            cfg["m8"] = ci["imageId"]
+
+
+def bundle(cfg):
+    src = Path(cfg["sources"]["gateway"])
+    ci = cfg["gateway"]["ci"]
+    with tempfile.TemporaryDirectory() as work:
+        run(sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", work,
+                "--workflow-path", ".github/workflows/ci.yml", "--run-id", str(ci["runId"]),
+                *LOCK["gatewayOptions"], cwd=src)
+        path = CI/"gateway.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in ("SHA256SUMS", "bundle.json", "manifest.json"):
+                archive.writestr(zipfile.ZipInfo(name), (Path(work)/name).read_bytes())
+        ci["zipSha256"] = pin("gateway", ontopia.file_hash(path), LOCK["sha256"]["gateway"])
+
+
+def media_types(cfg):
+    import yaml
+    src = Path(cfg["sources"]["gateway"])
+    key = "gateway.managedUploadMediaTypes"
+    cfg["gateway"]["values"][key] = yaml.safe_load((src/"config/environments/dev.yaml").read_bytes())["values"][key]
+
+
+def storage(cfg):
+    lock = load(REPO/LOCK["seaweed"])
+    build = lock["qualification"]["runId"]
+    repo = "GioNob/ouf-deploy"
+    producer = lock["producerArtifact"]
+    print("SeaweedFS scadenza registrata", producer["expiresAt"], flush=True)
+    art = request(f"https://api.github.com/repos/{repo}/actions/artifacts/{producer['id']}")
+    require(art["id"] == producer["id"] and art["workflow_run"]["id"] == build
+                and art["name"] == f"seaweedfs-452-generation33-candidate-image-{build}", "SeaweedFS")
+    path = download(repo, build, art, "seaweed", producer["digest"][7:])
+    with zipfile.ZipFile(path) as archive, tempfile.TemporaryFile() as tar:
+        member, = [n for n in archive.namelist() if Path(n).name == "runtime.docker.tar"]
+        with archive.open(member) as stream:
+            pin("runtime.docker.tar", contract.checksum(stream, tar), lock["image"]["dockerArchiveSha256"])
+        tar.seek(0)
+        run("docker", "load", stdin=tar)
+    cfg["weed"] = weed_image()
+    pg = LOCK["sha256"]["postgres"]
+    if pg is None:
+        raw = run("docker", "buildx", "imagetools", "inspect", "postgis/postgis:17-3.5")
+        pg = re.search(r"(?m)^Digest:\s+sha256:([a-f0-9]{64})$", raw)[1]
+    refs = dict(LOCK["images"], postgres="postgis/postgis@sha256:"+pin("postgres", pg, LOCK["sha256"]["postgres"]))
+    for key, ref in refs.items():
+        require(re.fullmatch(r"[\w./-]+@sha256:[a-f0-9]{64}", ref), "registry digest")
+        print(key, ref, flush=True)
+        docker("pull", "--platform=linux/amd64", ref, timeout=300)
+        cfg[key] = docker("image", "inspect", "-f", "{{.Id}}", ref)
+
+
+def snapshot(cfg):
+    repo, commit = LOCK["ontopia"]
+    target = Path(cfg["snapshot"])
+    if not target.exists():
+        src = Path("/lab/ontopia")
+        checkout(repo, commit, src)
+        with tempfile.TemporaryDirectory(dir="/lab") as work:
+            stage = Path(work)/"snapshot"
+            run("java", "-Xmx4g", "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder",
+                    "-cp", CI/"semantic.jar", "org.springframework.boot.loader.launch.PropertiesLauncher",
+                    src, stage, timeout=1200)
+            shutil.copyfile(src/"LICENSE.md", stage/"LICENSE")
+            stage.rename(target)
+    policy = ontopia.inventory(target)
+    require(policy["commit"] == commit, "OntoPiA")
+    pin("snapshot", policy["manifestSha256"], LOCK["sha256"]["snapshot"])
+    namespace = ontopia.ONTO+"CLV/"
+    term = namespace+"Address"
+    policy.update(decisionRef="lab/D-180", namespaces=[namespace, ontopia.ONTO+"TI/", ontopia.CITIES],
+                  schemes=[ontopia.CITIES], terms=[term, namespace+"fullAddress", namespace+"hasCity", namespace+"postCode"],
+                  search=dict(kind="CLASS", intent="Address", iri=term))
+    save(CI/"policy.json", policy)
+
+
+def hosted_bundle(cfg):
+    # GitHub dispatch verifies the release artifact ID itself, never the M8 ID.
+    ci = cfg["gateway"]["ci"]
+    repo, run_id = ci["repository"], ci["runId"]
+    def get(path):
+        return request("https://api.github.com/repos/"+repo+path)
+    items = get(f"/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+    matches = [a for a in items if a["name"] == f"gateway-release-bundle-{run_id}"]
+    require(len(matches) == 1, "Serve un bundle Gateway pubblicato per il runner GitHub")
+    item, = matches
+    selected = provenance.select_artifact(ci,run_id,item["id"],get,artifact_prefix="gateway-release-bundle")
+    path = download(repo, run_id, item, "gateway", LOCK["sha256"]["gateway"])
+    require(selected["zipSha256"] == path.stem, "Provenienza Gateway")
+    ci.update(selected)
+
+
+def fetch_publishers(cfg, token, *, hosted=False):
+    global TOKEN
+    TOKEN = token
+    CI.mkdir(parents=True, exist_ok=True)
+    try:
+        for role, coords in LOCK["runs"].items():
+            publisher(cfg, role, *coords)
+        if hosted:
+            print("Verifica del bundle Gateway pubblicato per il runner GitHub", flush=True)
+            hosted_bundle(cfg)
+        else:
+            bundle(cfg)
+        media_types(cfg)
+        storage(cfg)
+        snapshot(cfg)
+        save(CI/"ci.json", cfg)
+    finally:
+        TOKEN = ""

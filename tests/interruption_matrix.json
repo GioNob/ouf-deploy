@@ -662,9 +662,9 @@
     ["<plan>/release-signal.json", "module_release.operation.release.<locals>.claim", "dopo", "HELD", "READINESS_NOT_UP"],
     ["<plan>/receipt.json", "module_release.operation.apply", "prima", "RESUMED"],
     ["<plan>/receipt.json", "module_release.operation.apply", "dopo", "RESUMED"],
-    ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
+    ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
+    ["1/apply.result", "module_operation.ModuleRelease.execute_phase", "dopo", "RESUMED"],
+    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
     ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_RECEIPT_SIGNATURE_REQUIRED"],
     ["<plan>/receipt.ed25519", "module_receipt.attest", "prima", "HELD", "MODULE_RECEIPT_SIGNATURE_REQUIRED"],
     ["<plan>/receipt.ed25519", "module_receipt.attest", "dopo", "RESUMED"]
@@ -718,9 +718,9 @@
     ["<plan>/release-signal.json", "module_release.operation.release.<locals>.claim", "dopo", "HELD", "READINESS_NOT_UP"],
     ["<plan>/receipt.json", "module_release.operation.migrate", "prima", "RESUMED"],
     ["<plan>/receipt.json", "module_release.operation.migrate", "dopo", "RESUMED"],
-    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
+    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
+    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "dopo", "RESUMED"],
+    ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
     ["module-mcp.ready", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_RECEIPT_SIGNER_REQUIRED"]
   ],
   "module_spring": [
@@ -768,9 +768,9 @@
     ["<plan>/release-signal.json", "module_release.operation.release.<locals>.claim", "dopo", "HELD", "FLYWAY_OUTCOME_UNCONFIRMED"],
     ["<plan>/receipt.json", "module_release.operation.migrate", "prima", "RESUMED"],
     ["<plan>/receipt.json", "module_release.operation.migrate", "dopo", "RESUMED"],
-    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
-    ["module-onboarding.ready", "module_operation.ModuleRelease.execute_phase", "prima", "HELD", "MODULE_PREDECESSOR_RECEIPT_REQUIRED"],
+    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
+    ["1/migrate.result", "module_operation.ModuleRelease.execute_phase", "dopo", "RESUMED"],
+    ["module-onboarding.ready", "module_operation.ModuleRelease.execute_phase", "prima", "RESUMED"],
     ["module-onboarding.ready", "module_operation.ModuleRelease.execute_phase", "dopo", "HELD", "MODULE_RECEIPT_SIGNER_REQUIRED"]
   ],
   "module_error": [

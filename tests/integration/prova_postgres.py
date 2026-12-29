@@ -5,16 +5,29 @@ import traceback
 
 
 class NotReady(RuntimeError):
-    """The disposable instance has not finished starting."""
+    """The disposable instance has not finished starting. Carries the last fixed code, if any."""
+
+    def __init__(self, code=""):
+        self.code = code if re.fullmatch("[A-Z0-9_]{1,60}", str(code)) else ""
+        super().__init__(self.code)
+
+
+class Unexpected(RuntimeError):
+    """The instance answered with another fixed code of its own state machine."""
+
+    def __init__(self, result):
+        code = str(result.get("reason") or result.get("status"))
+        self.code = code if re.fullmatch("[A-Z0-9_]{1,60}", code) else "CODE_UNKNOWN"
+        super().__init__(self.code)
 
 
 CLASSES = ("AssertionError", "ValueError", "CalledProcessError", "ConnectionRefusedError",
            "FileNotFoundError", "PermissionError", "TimeoutExpired", "TimeoutError",
-           "RuntimeError", "KeyError", "TypeError", "Held", "Retry", "NotReady", "Exception")
+           "RuntimeError", "KeyError", "TypeError", "Held", "Retry", "NotReady", "Unexpected", "Exception")
 RECORD = re.compile(
     r"PostgreSQL (postgres|onboarding|udp|ingestion|semantic|mcp)"
     r"(?: V[0-9]{1,6}(?:\.[0-9]{1,6})*)? (?:SQL|Python) [0-9]{1,8} "
-    r"(?:" + "|".join(CLASSES) + r") SQLSTATE (?:[0-9A-Z]{5}|-) (?:STOP|RETRY)")
+    r"(?:" + "|".join(CLASSES) + r") SQLSTATE (?:[0-9A-Z]{5}|-)(?: [A-Z0-9_]{1,60})? (?:STOP|RETRY)")
 PSQL = re.compile(r"^(?:psql:<stdin>:([0-9]{1,8}):[ \t]*|psql: error: connection .* failed: )?"
                   r"(?:ERROR|FATAL|PANIC):[ \t]+(?:([0-9A-Z]{5}):)?", re.M)
 
@@ -70,7 +83,8 @@ def diagnostic(module, exc):
         retry = True
     script = f" V{version}" if version is not None else ""
     action = "RETRY" if retry else "STOP"
-    record = f"PostgreSQL {module}{script} {location} {kind} SQLSTATE {state} {action}"
+    code = " " + exc.code if isinstance(exc, (Unexpected, NotReady)) and exc.code else ""
+    record = f"PostgreSQL {module}{script} {location} {kind} SQLSTATE {state}{code} {action}"
     return record if RECORD.fullmatch(record) else "PostgreSQL postgres Python 0 Exception SQLSTATE - STOP"
 
 

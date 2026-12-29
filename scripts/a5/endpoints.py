@@ -123,7 +123,7 @@ class Services:
             ip = self.s["iamHost"]
         else:
             folder, clients = self.root/"iam", self.root/"clients"
-            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"])
+            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"],sample_users=False)
             env = self.work/"iam.env"
             base.put(env,("KC_BOOTSTRAP_ADMIN_USERNAME="+opt["admin"]+"\nKC_BOOTSTRAP_ADMIN_PASSWORD="
                           +(clients/"master").read_text()+"\n").encode())
@@ -149,7 +149,8 @@ class Services:
         image = self.images["etcd"]
         url = f"http://{ip}:{store['port']}"
         args = ["--network",store["network"],"--ip",ip,"--memory",str(store["memoryMiB"])+"m",
-                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",image,
+                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",
+                "--entrypoint","/usr/local/bin/etcd",image,
                 "--data-dir=/data","--listen-client-urls="+url,"--advertise-client-urls="+url]
         cid = self.start("etcd",args,image,expected)
         code, body = request(ip,store["port"],"/health")
@@ -177,7 +178,7 @@ class Services:
             base.put(self.work/"admin.env",b"OUF_ADMIN="+secret+b"\n")
             args += ["--env-file",str(env),"--env-file",str(self.work/"admin.env")]
             rows = [r["body"] for r in load(host.draft/"gateway.json")["resources"] if r["kind"] == "routes"]
-            config, cert = base.apisix(self.s,role,folder,names,rows,keys)
+            config, cert = base.apisix(self.s,role,folder,names,rows,keys,ingress=self.ips["public"])
             config["apisix"]["enable_admin"] = True
             config["deployment"] = dict(role="traditional",role_traditional=dict(config_provider="etcd"),
                 etcd=dict(host=[f"http://{self.ips['etcd']}:{self.store['port']}"]),
@@ -186,18 +187,22 @@ class Services:
             rows = []  # AVVIO and opening belong exclusively to A2.
         else:
             args += [*base.mount(self.root/"gateway","/upstream"),"--env","APISIX_STAND_ALONE=true"]
-            rows = [dict(id="proxy",host=self.s["domain"],uri="/*",upstream=dict(type="roundrobin",scheme="https",
-                    pass_host="pass",nodes=[dict(host=a["privateHost"],port=a["privatePort"],weight=1)]))]
+            rows = base.ingress_rows(self.s)
             config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"])
         config["apisix"]["node_listen"] = []
         base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)
         base.put(folder/"apisix.yaml",(yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(),uid)
         args += ["--entrypoint","/bin/sh",image,"-ec",
-                 "cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"]
+                 base.APISIX_START]
         cid = self.start(role,args,image,expected)
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
         if private:
-            runtime.publish_listener(load(self.root/"tls.json"),cid)
+            table = load(self.root/"tls.json")
+            require(runtime.inspect(table, "gateway")[0] == cid, "Identità Gateway cambiata")
+            try:
+                runtime.publish_listener(table)
+            except (ConnectionError, http.client.RemoteDisconnected, runtime.flow.Pending):
+                raise TimeoutError from None
             ctx.load_cert_chain(folder/"gateway.pem",folder/"gateway.key")
         port = a["privatePort"] if private else self.s["gatewayPort"]
         try:

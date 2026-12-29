@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import sys
@@ -61,21 +62,24 @@ def bundle(site, folder, checkout):
         print(json.dumps(pins, sort_keys=True))
 
 
-def live(site, folder, *, successor=None):
+def live(site, folder, *, successor=None, internet=True):
     urls = access.origins(site)
     ca = folder / "ca.pem"
     require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
     context = ssl.create_default_context(cafile=str(ca))
 
-    def request(url, method="GET", statuses=(200,)):
+    def request(url, method="GET", statuses=(200,), body=None):
         parsed = urlsplit(url)
+        stage = "ISSUER" if url.startswith(urls["issuer"]) else "PUBLIC_" + (
+            re.sub("[^A-Z]", "_", parsed.path.strip("/").upper())[:30])
         conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=10, context=context)
         try:
-            conn.request(method, parsed.path)
+            conn.request(method, parsed.path, body and json.dumps(body), {"Content-Type":"application/json"} if body else {})
             response = conn.getresponse()
             if response.status in (408, 429, 500, 502, 503, 504):
-                raise TimeoutError
-            require(response.status in statuses, "Unexpected response")
+                raise TimeoutError(f"HTTP_{response.status}_{method}_{stage}")
+            require(response.status in statuses, f"{method} {'issuer' if url.startswith(urls['issuer']) else 'public'}"
+                    f"{parsed.path.replace('/', ' ')} HTTP {response.status}")
             return response.read(1048576)
         finally:
             conn.close()
@@ -86,8 +90,10 @@ def live(site, folder, *, successor=None):
             "Keycloak issuer")
     actual = json.loads(request(public+"/.well-known/oauth-protected-resource"))
     require(actual == json.loads(access.oauth(issuer, public)["gateway.publicMcpMetadataJson"]), "APISIX metadata")
-    request(public+"/mcp", "POST", (401, 403))
-    request(public+site["access"]["openData"]["path"]+"/", "HEAD")
+    # The Gateway checks the message shape before the identity. An empty POST only proves the first check.
+    request(public+"/mcp", "POST", (401,), dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
+        protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="prova", version="1"))))
+    request(public+site["access"]["openData"]["path"]+"/", "HEAD", (200,) if internet else (404,))
     print("Keycloak discovery, MCP metadata, denial and open data HEAD verified")
 
 

@@ -2,7 +2,7 @@
 from enum import IntEnum
 from typing import NamedTuple
 import ipaddress
-from pathlib import Path
+from pathlib import PurePosixPath as Path
 import re
 
 

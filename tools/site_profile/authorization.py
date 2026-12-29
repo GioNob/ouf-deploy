@@ -92,6 +92,13 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
+ONBOARDING_CATALOGUES = ("chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
+                 "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
+                 "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
+                 "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search")
+GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
+
+
 def catalogue(onboarding, mcp, gateway, certificates=False):
     entries = {}
 
@@ -101,10 +108,7 @@ def catalogue(onboarding, mcp, gateway, certificates=False):
         require(entries.setdefault(cap, entry) == entry, "Collisione capability " + cap)
 
     extra = ("certificate-settings-capabilities",) if certificates else ()
-    for name in (*extra, "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
-                 "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
-                 "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
-                 "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search"):
+    for name in (*extra, *ONBOARDING_CATALOGUES):
         for item in load(onboarding / "catalogue" / (name + ".json")):
             fields(item, "ownerRef descriptor")
             d = item["descriptor"]
@@ -128,7 +132,7 @@ def catalogue(onboarding, mcp, gateway, certificates=False):
                         and item.get("requiredScope", descriptor["requiredScope"]) == descriptor["requiredScope"],
                         "Operazione MCP discordante " + cap)
     # Closed projection of the simple, block-form Gateway descriptors. Reject other forms.
-    for cap in ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read"):
+    for cap in GATEWAY_CAPABILITIES:
         raw = (gateway / "ouf-config/capabilities" / (cap + ".yaml")).read_text(encoding="utf-8")
         def scalar(key):
             value, = re.findall(r"^  " + key + r": ([\w.-]+)$", raw, re.M)

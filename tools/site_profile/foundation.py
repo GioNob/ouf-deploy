@@ -161,6 +161,8 @@ def m8_args(site, image, out):
     a = site["access"]
     return ["--network",site["postgres"]["network"],"--memory",str(site["recovery"]["m8"])+"m","--ip",a["m8Ip"],
         "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
+        # The image declares a volume here. Without this Docker keeps an anonymous one on disk.
+        "--tmpfs","/tmp:rw,nosuid,nodev,noexec,mode=1777",
         *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
         "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",image,"analysis-batch"]
 
@@ -174,7 +176,7 @@ def audience(value):
     return mapper(value, "audience", **{"included.custom.audience":value})
 
 
-def realm(site, out, read, callback):
+def realm(site, out, read, callback, *, sample_users=True):
     plan = load(out/"authorization.json")
     facts = dict(site["access"]["observation"]["facts"])
     for delta in (load(out/"iam-additions.json"), plan["iamAfterAccess"]):
@@ -235,7 +237,7 @@ def realm(site, out, read, callback):
     # Baseline confidential audience client for the gateway. No login or service account.
     clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
                         directAccessGrantsEnabled=False, serviceAccountsEnabled=False, defaultClientScopes=[]))
-    for role, assignment in plan["roles"].items():
+    for role, assignment in (plan["roles"].items() if sample_users else ()):
         users.append(dict(username=role, firstName=role, lastName="Lab", email=role+"@lab.test",
                           emailVerified=True, enabled=True, realmRoles=[assignment],
                           attributes={"tenant_id":[plan["tenant"]], "ouf_actor_type":["HUMAN"]},
@@ -276,7 +278,19 @@ def key_path(root, name):
     return root/name
 
 
-def apisix(site, role, folder, names, rows, keys, upstream_name=None):
+# The copies inherit the read-only mode of the sources. Without -f every start after the first one fails.
+APISIX_START = "cp -f /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"
+
+
+def ingress_rows(site):
+    """The public listener only forwards. Every route and its private certificate stay on the Gateway."""
+    a = site["access"]
+    return [dict(id="proxy", host=site["domain"], uri="/*", upstream=dict(type="roundrobin", scheme="https",
+            pass_host="pass", nodes=[dict(host=a["privateHost"], port=a["privatePort"], weight=1)]))]
+
+
+def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):
+    """Only the Gateway trusts its own ingress for the client address: limits hold for each person."""
     private = role == "gateway"
     a = site["access"]
     cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
@@ -297,4 +311,7 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None):
         nginx_config=dict(worker_processes=1, envs=list(keys),
             http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
             http_server_location_configuration_snippet=snippet))
+    if ingress:
+        config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
+                                              real_ip_from=[ingress+"/32"])
     return config, cert

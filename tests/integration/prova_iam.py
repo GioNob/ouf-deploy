@@ -24,7 +24,9 @@ def realm(site, out, read):
 
 
 class Lab:
-    def __init__(self, root, site):
+    def __init__(self, root, site, *, base=None, admin="lab", callback=RETURN):
+        self.base = base or root/"new"
+        self.username, self.callback = admin, callback
         import requests
         self.root = root
         self.site = site
@@ -34,7 +36,7 @@ class Lab:
         self.iam = self.issuer.split("/realms/")[0]
         self.http = requests.Session()
         self.http.trust_env = False
-        self.http.verify = str(root/"new/ca.pem")
+        self.http.verify = str(self.base/"ca.pem")
         self.clients = site["access"]["clients"]
         self.expiry = 0
 
@@ -57,18 +59,18 @@ class Lab:
         return r
 
     def read(self, role):
-        return (self.root/"new/clients"/role).read_text()
+        return (self.base/"clients"/role).read_text()
 
-    def admin(self, path, method="GET"):
+    def admin(self, path, method="GET", **kwargs):
         # Temporary Keycloak administrator of the disposable master realm only.
         if time.monotonic() >= self.expiry:
             r = self.send(self.iam+"/realms/master/protocol/openid-connect/token", "POST",
-                          data=dict(grant_type="password", client_id="admin-cli", username="lab",
+                          data=dict(grant_type="password", client_id="admin-cli", username=self.username,
                                     password=self.read("master"))).json()
             self.expiry = time.monotonic() + r["expires_in"] - 10
             self.auth = {"Authorization":"Bearer "+r["access_token"]}
         return self.send(self.iam+"/admin/realms/"+self.site["realm"]+"/"+path, method,
-                         headers=self.auth)
+                         headers=self.auth, **kwargs)
 
     def iam_state(self, plan):
         def get(path, fields, query=None):
@@ -108,12 +110,12 @@ class Lab:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         base = self.issuer+"/protocol/openid-connect/"
         client = self.clients["human"]
-        args = dict(client_id=client, response_type="code", redirect_uri=RETURN, state=state,
+        args = dict(client_id=client, response_type="code", redirect_uri=self.callback, state=state,
                     scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
-        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), RETURN, user)).query)
+        reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), self.callback, user)).query)
         require(reply.get("state") == [state] and "code" in reply, "OAuth")
         token = self.send(base+"token", "POST", data=dict(grant_type="authorization_code", client_id=client,
-                          code=reply["code"][0], client_secret=self.read("human"), redirect_uri=RETURN,
+                          code=reply["code"][0], client_secret=self.read("human"), redirect_uri=self.callback,
                           code_verifier=verifier)).json()["access_token"]
         return {"Authorization":"Bearer "+token}
 

@@ -49,7 +49,7 @@ def decode(raw):
 
 def run(*args, data=b""):
     return subprocess.run(args, check=True, input=data, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=ENV, cwd="/").stdout
+                          stderr=subprocess.DEVNULL, env=ENV, cwd="/", timeout=1800).stdout
 
 
 def trusted(path):

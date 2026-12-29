@@ -870,6 +870,17 @@ class TransportProvenanceTest(unittest.TestCase):
             select(self.ci, 15, 17, self.api)
         self.assertEqual(self.read_paths(), [self.run_path])
 
+    def test_a_later_push_does_not_withdraw_the_approved_version(self):
+        listed = {"number": 42, "head": {"sha": "c" * 40, "ref": self.ci["sourceBranch"]}}
+        self.run["pull_requests"] = [listed]
+        commit = f"repos/{self.ci['repository']}/commits/{self.ci['sourceCommit']}/pulls"
+        known, owners = self.api.side_effect, [self.pr]
+        self.api.side_effect = lambda path: owners if path == commit else known(path)
+        self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+        owners[:] = [dict(self.pr, number=43)]
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+
     def test_empty_list_accepts_unique_merged_pr_with_reviewed_head(self):
         self.run["created_at"] = "2026-12-02T11:00:00+01:00"
         self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)

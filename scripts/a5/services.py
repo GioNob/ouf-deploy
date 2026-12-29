@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import traceback
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -52,7 +53,16 @@ def parameters(cfg):
                 errors.append("Compilare "+name)
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
-    check(cfg, model(), "")
+    spec = model()
+    if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
+        r = cfg["runner"]
+        if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
+                or r.get("ambiente") != "laboratorio" or r.get("custode") != "laboratorio"
+                or type(r.get("windowHours")) is not int or r["windowHours"] <= 0):
+            errors.append("Runner locale riservato al custode laboratorio in ambiente laboratorio")
+        cfg = dict(cfg, runner={k:r.get(k) for k in ("label","unit")})
+        spec["runner"] = dict(label="", unit="")
+    check(cfg, spec, "")
     return errors
 
 
@@ -100,8 +110,8 @@ def private(raw):
     return m.parse(path.read_bytes())
 
 
-def run(*args, timeout=180, wait=False):
-    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=seed.ENV, cwd="/")
+def run(*args, timeout=180, wait=False, env=None):
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env or seed.ENV, cwd="/")
     if p.returncode == 75 or (p.returncode and wait):
         raise TimeoutError
     require(not p.returncode, "Comando non riuscito. Controllare "+Path(args[0]).name+" e il profilo della fase")
@@ -131,7 +141,7 @@ def install_executor(batch, approvals):
         require(m.matches(contract.SHA, pin), "Piano A2 non valido")
         approval = approvals/("a2-"+batch.name+".sha256")
         if not approval.exists():
-            print("Verificare il piano A2", pin, "e depositare l'approvazione in", approval)
+            print("Verificare il piano A2", target, "e depositare", pin, "in", approval)
             raise TimeoutError
         m.checked_file(approval, mode=0o600)
         require(approval.read_text().strip() == pin, "Piano A2 diverso. Riesaminare il piano corrente")
@@ -146,6 +156,11 @@ def enabled(timer):
     for check, want in (("is-enabled", "enabled"), ("is-active", "active")):
         if run("systemctl", check, timer, wait=True) != want:
             raise TimeoutError
+
+
+def clocked(path):
+    """The certificate journal keeps clock readings with decimals. The contract reader refuses them."""
+    return json.loads(path.read_bytes())
 
 
 def install_units(files):
@@ -175,6 +190,7 @@ class Host:
         self.site = self.inputs.get("site") if isinstance(self.inputs.get("site"),dict) else {}
         self.a2 = self.inputs.get("a2Base", {})
         self.r = cfg["runner"]
+        self.local = self.r.get("mode") == "locale"
         self.check("Controllare la consegna di machine.py", self.machine)
         if self.c.get("iamKind") == "existing-iam":
             for key in ("profile","snapshot","receipt"):
@@ -265,6 +281,8 @@ class Host:
 
     def routing(self):
         a2, r = self.a2, self.r
+        require(not self.local or self.c["custodian"] == self.r["custode"] == "laboratorio",
+                "Verificare il custode del laboratorio")
         runner.binding(dict(self.c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
                             runnerLabel=r["label"], runnerUnit=r["unit"]))
         routes = self.inputs["routes"]
@@ -313,14 +331,14 @@ class Host:
         self.check("Verificare i materiali della generazione", lambda: require(
             m.verify_root(c, self.ca, self.root, self.owner) == self.machine_done["materiali"], "Materiali cambiati"))
         self.check("Verificare sincronizzazione e nome macchina", lambda: require(
-            run("timedatectl","show","-p","NTPSynchronized","--value") == "yes" and
+            m.clock(c) is None and
             os.uname().nodename == c["dnsName"], "Correggere orologio o DNS"))
         self.check("Verificare runner e checkout", self.routing)
         self.check("Controllare IAM", self.check_iam)
         self.check("Correggere access.codeRoot", lambda: self.code_root())
-        self.check("Installare l'archivio runner fissato", lambda: self.archive())
-        if self.state is None or "runner" not in self.state["done"]:
-            if self.state is None or self.state["pending"] != "runner":
+        if not self.local:
+            self.check("Installare l'archivio runner fissato", self.archive)
+            if os.path.lexists(self.r["tokenFile"]):
                 self.check("Preparare il file privato del token runner", self.token)
         for k, v in self.cfg["sources"].items():
             self.check("Verificare il percorso sorgente "+k, lambda: trusted(v))
@@ -437,6 +455,27 @@ class Host:
 
     def compile(self, folder):
         cfg = self.cfg
+        # A vote or a temporary outage must not rerun five archive extractions
+        # and a JVM for each already completed stage. Bind the entire output.
+        seal = self.work/(folder.name+".files")
+        def fingerprint():
+            from scripts.a5.consegna import hashes
+            return contract.digest([self.plan, hashes(folder)])
+        if seal.exists():
+            m.checked_file(seal, mode=0o600)
+            require(seal.read_text() == fingerprint(), "Uscita D-213 cambiata "+folder.name)
+            batch = load(folder/"d213.json")
+            if folder in (self.created, self.live):
+                records = d213.database_result(A2/"state", load(self.draft/"d213.json"))
+                require(records["instanceReceipt"] == batch["instanceReceipt"] and
+                        records["bootstrapReceipts"] == batch["receipts"], "Ricevute cambiate")
+            if folder == self.live:
+                from tools.site_profile import ontopia_check
+                seen = ontopia_check.publication(dict(self.site, bootstrapReceipts=batch["receipts"]),
+                                                  cfg["semanticService"], batch["ontopia"])
+                require(all(batch["ontopia"][k] == v for k,v in seen.items()), "Catalogo cambiato")
+            recovery.check_memory(recovery.limits(batch["recovery"]))
+            return batch
         args = ["--require-access","--ontopia",cfg["policy"],"--authorization-sources",
                 *(cfg["sources"][k] for k in ("onboarding","mcp","gateway")),
                 "--a2-base", self.created/"a2.json" if folder == self.live else cfg["a2Base"]]
@@ -444,8 +483,15 @@ class Host:
             args.extend(["--database-state",A2/"state"])
         if folder == self.live:
             args.extend(["--semantic-service",cfg["semanticService"]])
+        # Reuse D-144 only with its original, journal-bound inputs. prepare()
+        # compares the JAR, properties, policy and actual staged snapshot.
+        baseline = None
+        if "distinta" in self.state["done"]:
+            draft = load(self.draft/"d213.json")
+            require(contract.digest(draft) == self.state["done"]["distinta"], "Distinta cambiata")
+            baseline = draft["ontopia"]
         with contextlib.redirect_stderr(io.StringIO()):
-            result = d213.main(list(map(str, [*args, cfg["site"], folder])))
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline)
         if result == 75:
             raise TimeoutError
         require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")
@@ -453,6 +499,7 @@ class Host:
         recovery.check_memory(recovery.limits(batch["recovery"]))
         for name, pin in batch["access"]["files"].items():
             require(ontopia.file_hash(folder/name) == pin, "File pubblicato diverso dalla distinta")
+        base.put(seal, fingerprint().encode())
         return batch
 
     def distinta(self):
@@ -490,7 +537,7 @@ class Host:
         journal = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")/"giornale.json"
         for role in roles:
             def observe():
-                return load(journal)["items"].get(role,{}) if journal.exists() else {}
+                return clocked(journal)["items"].get(role,{}) if journal.exists() else {}
             def first():
                 p = subprocess.run([CERT,"rinnova","--riga",role,"--iniziale"], timeout=600,
                                    capture_output=True, env=seed.ENV, stdin=subprocess.DEVNULL)
@@ -529,7 +576,7 @@ class Host:
             os.chown(dest, 0, spec["uid"])
             dest.chmod(0o750)
             self.issue(dest, spec["uid"], role)
-        enabled("ouf-certificati.timer")
+        # Do not let a calendar tick renew absent pairs before their clients exist.
         return files["tls.json"]
 
     def register(self):
@@ -563,6 +610,10 @@ class Host:
         flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
         upcoming = flow["next"]
         print("Prossimo passo", upcoming["step"], upcoming.get("workflow") or "")
+        if self.local:
+            from scripts.a5.local_a2 import advance
+            advance(self, batch, flow)
+            return
         if upcoming.get("run"):
             print("Riprendere il run", upcoming["run"], "senza nuovo invio")
         if (upcoming.get("workflow") or "").endswith(".yml"):
@@ -571,6 +622,36 @@ class Host:
                 print("Comando per il responsabile autorizzato", dispatch(upcoming))
             self.register()
         raise TimeoutError
+
+    def authorization(self, final):
+        # The operator attests the actual publication, not just receipt of a job.
+        name = "active" if final else "bootstrap"
+        path = self.created/"authorization.json"
+        pin = contract.digest(dict(stage=name, installation=self.plan, authorization=load(path)))
+        approval = self.work/("human-"+name+".sha256")
+        if not approval.exists():
+            print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
+            raise TimeoutError
+        m.checked_file(approval, mode=0o600)
+        require(approval.read_text().strip() == pin, "Riesaminare autorizzazione HUMAN "+name)
+
+    def local_steps(self, batch, *, opening):
+        for _ in range(len(d213.MODULES)+3):
+            steps = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
+            if opening:
+                ready = steps[-2]["done"]
+            else:
+                ready = steps[4]["done"] and all(item["done"] for item in steps
+                    if item["workflow"] == "module-install.yml" and item["step"] != "mcp")
+            if not opening and steps[4]["done"]:
+                self.authorization(ready)
+            if ready:
+                return
+            self.next_job(batch)  # Hosted jobs always wait for the operator.
+            current = window.window(batch, A2/"state", routes=self.inputs["routes"])["steps"]
+            require(sum(r["done"] for r in current) > sum(r["done"] for r in steps),
+                    "Riconciliare la ricevuta A2 prima di continuare")
+        raise Stop("Sequenza A2 oltre la finestra prevista")
 
     def reconcile(self, step, expected):
         from tools.storage import generation as storage
@@ -609,7 +690,7 @@ class Host:
                 return expected
             return install_executor(self.draft, self.work)
         if step == "runner":
-            return expected or self.register()
+            return "locale" if self.local else expected or self.register()
         if step == "banche":
             try:
                 d213.database_result(A2/"state",load(self.draft/"d213.json"))
@@ -626,24 +707,35 @@ class Host:
             if expected:
                 return service.m8(expected)
             batch = load(self.created/"d213.json")
-            flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
-            if any(not item["done"] for item in flow["steps"] if item["workflow"] == "module-install.yml"
-                   and item["step"] != "mcp") or not flow["steps"][4]["done"]:
-                self.next_job(batch)
+            self.local_steps(batch, opening=False)
             return service.m8(expected)
         if step == "catalogo":
-            batch = self.compile(self.live)
+            from scripts.a5 import lettura
+            reader = (lettura.service(self.root, load(self.created/"d213.json"), "semantic",
+                                      self.cfg["semanticService"]) if self.local else contextlib.nullcontext())
+            with reader:
+                batch = self.compile(self.live)
             if batch["ontopia"]["phase"] != "ACKED":
                 raise TimeoutError
             return install_executor(self.live,self.work)
         if step == "apertura":
             batch = load(self.live/"d213.json")
-            if not window.window(batch,A2/"state")["steps"][-2]["done"]:
-                self.next_job(batch)
+            self.local_steps(batch, opening=True)
             return contract.digest(batch)
         if step == "avvio":
             if not expected:
-                run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600,wait=True)
+                probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
+                require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
+                # The expiry report also includes the independent, volatile
+                # policy observation. Check every initial TLS ACK directly.
+                directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
+                items = clocked(directory/"giornale.json")["items"]
+                from tools.cert_autorenew import manager
+                if any(items.get(k, {}).get("phase") != manager.DONE
+                       for k, row in load(self.root/"tls.json")["rows"].items() if row["adapter"] == "internal"):
+                    raise TimeoutError
+                enabled("ouf-certificati.timer")
+                run(sys.executable,"-I","-B",INSTALL,"finish",self.live/"a2.json",timeout=3600)
             return self.boot()
         raise Stop("Fase sconosciuta")
 
@@ -708,6 +800,10 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
     except Stop as exc:
         print("Fermo.",exc,file=sys.stderr)
     except Exception as exc:
+        # The message may quote a value. Our own file, line and error type never do.
+        for frame in traceback.extract_tb(exc.__traceback__):
+            if Path(frame.filename).is_relative_to(Path(__file__).resolve().parents[2]):
+                print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__,file=sys.stderr)
         print("Controllare input e permessi della fase corrente.",type(exc).__name__,file=sys.stderr)
     return 2
 

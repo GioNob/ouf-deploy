@@ -1,0 +1,381 @@
+"""Consegna A5. Solo raccogli accede ai publisher e a Docker."""
+import argparse
+from datetime import datetime
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(REPO))
+
+from scripts.a5 import machine as m, services
+from scripts.a5.machine import require, Stop
+from tools.module_release import contract
+from tools.privileged_executor.gateway_policy import valid_profile
+from tools.site_profile import access, authorization, d213, first_site, ontopia, recovery, runner
+
+LOCK = REPO/"tests/integration/prova-generale.json"
+RAW = "raccolta.json"
+PARAM = "ingressi/parametri.json"
+SUMS = "SHA256SUMS"
+IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8")
+SOURCES = {
+    "onboarding": ["contracts/row-control-routes.schema.json",
+                   *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
+    "gateway": ["contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
+                *("ouf-config/capabilities/"+n+".yaml" for n in authorization.GATEWAY_CAPABILITIES)],
+    "mcp": ["internal/manifest/capabilities.json"],
+}
+README = """# Prima installazione A5 senza R3
+
+Usare Debian 13 amd64 dedicata con Python 3.13, systemd, ip, nome completo,
+indirizzo e orologio sincronizzato. La transazione locale verifica anche la
+versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
+come riferimento per la risoluzione locale. Predisporre DNS e
+fiducia TLS dei client. Trasferire la cartella intera in un percorso privato root.
+Verificare l'impronta di SHA256SUMS con quella ricevuta dal custode separatamente.
+Dalla cartella eseguire come root **sh installa.sh**. Conservare cartella e giornali.
+75 indica attesa. Dopo la decisione o il ripristino ripetere lo stesso comando.
+2 richiede una correzione. Non ripetere manualmente machine.py dopo i servizi.
+
+Per ogni decisione esaminare il piano indicato. Solo dopo l'approvazione umana,
+da root con umask 077, depositare la sola impronta mostrata nel file indicato
+con **printf '%s\\n' IMPRONTA > PERCORSO**. Il custode laboratorio opera solo nel
+laboratorio. Il token del runner facoltativo si deposita sulla macchina, mai qui.
+Per i permessi HUMAN, il servizio libpq di sola lettura con verifica TLS completa,
+la pubblicazione e gli ACK, seguire docs/OUF_A5_SERVIZI.md nel clone. L'apertura
+richiede un voto separato. Non è autorizzata l'esposizione Internet.
+"""
+
+
+SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","subnet","etcdSubnet","tenant","realm")
+
+
+def model():
+    return read(HERE/"laboratorio.json")
+
+
+def parameters(path):
+    supplied = read(path)
+    require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
+    defaults = model()
+    if supplied["runner"] or supplied["ambiente"] != "laboratorio":
+        require(supplied.keys() == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+    if isinstance(supplied["zone"], str):
+        for key in ("callback", "officeEmail"):
+            defaults[key] = defaults[key].replace(defaults["zone"], supplied["zone"])
+    result = defaults | supplied
+    validate(result)
+    return result
+
+
+def validate(p):
+    defaults = model()
+    require(isinstance(p, dict) and p.keys() == defaults.keys(), "parametri.json — usare i campi di modello")
+    require(p["ambiente"] in ("laboratorio", "produzione") and type(p["runner"]) is bool,
+            "parametri.json — correggere ambiente o runner")
+    require(p["ambiente"] == "laboratorio" or (p["custode"] != "laboratorio" and p["runner"]),
+            "parametri.json — custode laboratorio ed esecuzione locale solo in ambiente laboratorio")
+    require(p["runner"] or p["custode"] == "laboratorio", "parametri.json — dichiarare custode laboratorio")
+    require(type(p["windowHours"]) is int and p["windowHours"] > 0,
+            "parametri.json — indicare la durata della finestra in ore")
+    for k in ("generation", "zone", "dnsName", "custode", "runnerAccount", "tenant", "realm", "admin",
+              "observer", "semanticService", "adminRole", "reviewOffice", "owner", "operatorRole"):
+        require(m.matches(contract.NAME, p[k]), "parametri.json — correggere "+k)
+    require(m.matches("[a-z][a-z0-9-]{0,40}", p["generation"]) and
+            m.matches(r"https://[A-Za-z0-9./:_-]+", p["callback"]) and
+            m.matches(r"[A-Za-z0-9:._/-]{1,200}", p["decisionRef"]), "parametri.json — verificare sito e callback")
+    require(m.matches("[a-z_][a-z0-9_]{0,62}",p["observer"]) and p["observer"] != "postgres"
+            and not p["observer"].startswith("pg_") and m.matches("[a-zA-Z0-9_-]{1,63}",p["semanticService"]),
+            "parametri.json ? verificare osservatore e servizio libpq")
+    for key in ("publisher","ipaCode","officeName","officeEmail","catalogTitle","catalogDescription"):
+        require(isinstance(p[key],str) and p[key].strip(), "parametri.json ? completare "+key)
+    a = p["deploy"]
+    require(isinstance(a, dict) and a.keys() == defaults["deploy"].keys()
+            and contract.valid_repository(a["repository"]) and m.matches(r"[\w./-]+", a["branch"])
+            and isinstance(a["reviewerIds"], list) and a["reviewerIds"]
+            and all(type(i) is int and i > 0 for i in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]]),
+            "parametri.json — completare deploy")
+    if p["runner"]:
+        require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
+                "parametri.json — sostituire gli ID di esempio per il runner GitHub")
+
+
+def read(path):
+    return m.parse(path.read_bytes())
+
+
+def encode(obj):
+    return (json.dumps(obj, indent=2, sort_keys=True, allow_nan=False)+"\n").encode()
+
+
+def save(path, raw):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(raw)
+    os.replace(out.name, path)
+
+
+def hashes(folder):
+    files = {}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        require(not path.is_symlink() and not getattr(path, "is_junction", lambda: False)()
+                and not re.search(r"[\x00-\x1f\\:]", name), name+" — eliminare link o nome non portabile")
+        if not path.is_dir() and name != SUMS:
+            require(path.is_file(), name+" — fornire un file regolare")
+            with path.open("rb") as stream:
+                files[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return files
+
+
+def manifest(files):
+    return "".join(f"{pin}  {name}\n" for name, pin in sorted(files.items())).encode()
+
+
+def differences(expected, actual, action):
+    return [name+" — "+("manca" if name not in actual else "impronta diversa")+" — "+action
+            for name in sorted(expected) if expected[name] != actual.get(name)]
+
+
+def check_raw(p, folder, data, files):
+    lock = read(LOCK)
+    pins = data["files"]
+    errors = differences(pins, files, "ripristinare dalla raccolta verificata")
+    def check(name, cond):
+        if not cond:
+            errors.append(name+" — ripetere raccogli in una cartella nuova")
+    check(RAW, data["lock"] == contract.digest(lock) and data["runner"] is p["runner"])
+    check(RAW+" moduli e immagini", set(data["modules"]) == set(d213.MODULES)
+          and set(data["images"]) == set(IMAGES) and type(data["pgUid"]) is int and data["pgUid"] > 0)
+    check("codice.bundle", m.matches("[a-f0-9]{40}", data["commit"]))
+    for name in ("codice.bundle", "sorgenti/avvio.tar", "ontopia/manifest.json", "ontopia/LICENSE",
+                 "ontopia/resources.json", "ontopia/closure.json", "pacchetti/docker.tgz",
+                 "pacchetti/containerd.tgz"):
+        check(name, name in pins)
+    for role, parts in SOURCES.items():
+        for part in parts:
+            name = "sorgenti/"+role+"/"+part
+            check(name, name in pins)
+    adapter = "sorgenti/gateway/tools/operational_incidents.py"
+    check(adapter, pins.get(adapter) == access.STORE_SOURCE)
+    for suffix in ("InRelease", "Packages"):
+        check("pacchetti/indici/"+suffix, any(k.startswith("pacchetti/indici/") and k.endswith(suffix) for k in pins))
+    for role in set(m.PACKAGES) - data["packages"].keys():
+        check("pacchetti/"+role+".deb", False)
+    for role, pin in data["packages"].items():
+        name = "pacchetti/"+role+".deb"
+        check(name, pins.get(name) == pin["sha256"])
+    for role in ("docker", "containerd"):
+        name = "pacchetti/"+role+".tgz"
+        check(name, pins.get(name) == data[role]["sha256"])
+    if p["runner"]:
+        name = "pacchetti/runner.tgz"
+        check(name, name in pins and pins[name]+"  $archive" in (HERE.parent/"bootstrap-runner.sh").read_text())
+    for role in IMAGES:
+        name = "immagini/"+role+".tar"
+        check(name, name in pins and m.matches(contract.IMAGE, data["images"].get(role)))
+    for role, (repo, commit, run, prefix, *_) in lock["runs"].items():
+        row = data["gateway"] if role == "gateway" else data["modules"][role]
+        ci = row["ci"]
+        pin = ci["zipSha256"]
+        check(RAW+" "+role, (ci["repository"], ci["sourceCommit"], ci["runId"]) == ("GioNob/"+repo, commit, run)
+              and (role == "gateway" or ci["artifactPrefix"] == prefix))
+        name = "inbox/"+pin+".zip"
+        check(name, pins.get(name) == pin and lock["sha256"][role] in (None, pin))
+    mcp = data["modules"]["mcp"]
+    for key in ("evidence", "m8"):
+        pin = lock["sha256"][key]
+        name = "inbox/"+pin+".zip"
+        check(name, pins.get(name) == pin and (key != "evidence" or pin == mcp["evidenceSha256"]))
+    for key in ("schema", "exchange"):
+        pin = data[key]
+        check("inbox/"+pin+".json", m.matches(contract.SHA, pin) and "inbox/"+pin+".json" in pins)
+    require(not errors, "\n".join(errors))
+    with (folder/"codice.bundle").open("rb") as stream:
+        require(stream.readline().startswith(b"# v") and
+                (data["commit"]+" HEAD\n").encode() in [stream.readline(4096) for _ in range(3)],
+                "codice.bundle — ricreare dal commit deploy")
+    for role, row in data["modules"].items():
+        d213._package(dict(module=role, ci=row["ci"]), role)
+    proof = read(folder/"inbox"/(data["schema"]+".json"))
+    require(contract.digest(proof) == data["schema"] and
+            all(proof[k] == mcp["ci"][k] for k in ("imageId", "runId", "runAttempt"))
+            and proof["evidenceSha256"] == mcp["evidenceSha256"]
+            and all(m.matches(contract.SHA, proof[k]) for k in ("historySha256","targetSchemaSha256")),
+            "inbox/"+data["schema"]+".json — ripetere la prova schema MCP")
+    matrix = read(folder/"inbox"/(data["exchange"]+".json"))
+    require(contract.digest(matrix) == data["exchange"], "inbox/"+data["exchange"]+".json — ripristinare la matrice")
+
+
+def local_hosts(c, site, services):
+    access = site["access"]
+    address = str(ipaddress.IPv4Interface(c["address"]).ip)
+    names = {c["dnsName"]:address, c["domain"]:address, c["iamHost"]:address,
+             access["privateHost"]:services["addresses"]["gateway"],
+             access["exchangeHost"]:services["addresses"]["gateway"], access["m8Host"]:access["m8Ip"]}
+    require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
+            "Servono nomi distinti per la macchina e gli ingressi")
+    return "".join(f"{ipaddress.IPv4Address(ip)} {name}\n" for name, ip in names.items()).encode()
+
+
+def render(p, folder, data):
+    gen, net, aux = p["generation"], p["generation"]+"-net", p["generation"]+"-store"
+    root, media, code = "/srv/"+gen, "/opt/"+gen+"-media", "/opt/"+gen+"-deploy"
+    paths = dict(root=root, bundle=media+"/pacchetti", runner="/home/"+p["runnerAccount"],
+                 custodian="/home/"+p["custode"])
+    c = dict(generation=gen, previous=dict(absent=True), dnsName=p["dnsName"], address=p["address"],
+             domain="api."+p["zone"], iamHost="iam."+p["zone"], iamKind="keycloak-ouf",
+             custodian=p["custode"], runnerAccount=p["runnerAccount"], paths=paths, network=net,
+             networks={net:p["subnet"], aux:p["etcdSubnet"]},
+             **{k:data[k] for k in ("packages","docker","containerd","python")})
+    m.validate(c)
+    cfg = dict(modules=data["modules"], gateway=data["gateway"], subnet=p["subnet"], weed=data["images"]["weed"],
+               recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
+               sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
+    site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
+                           datetime.fromisoformat(data["created"]), data["jdk"], data["pgUid"], code, folder/"inbox", p)
+    a = site["access"]
+    if not p["runner"]:
+        # This installation inventory has no separate operations control plane.
+        # Reserve its routes explicitly in the plan, never on a failed lookup.
+        a["control"]["enabled"] = False
+    require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
+    # Validate the empty-origin shape without inventing an engine identity.
+    access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
+    policy = dict(data["policy"], decisionRef=p["decisionRef"])
+    actual = ontopia.inventory(folder/"ontopia")
+    lock = read(LOCK)
+    require(all(policy[k] == v for k,v in actual.items()) and policy["commit"] == lock["ontopia"][1]
+            and lock["sha256"]["snapshot"] in (None, policy["manifestSha256"]), "ontopia — ripristinare il mirror")
+    ontopia.initial(site, policy)
+    gw = a["gateway"]
+    values = access.gateway_values(site, access.origins(site), access._open_data_projection(access.open_data_settings(a["openData"])))
+    access.verified(folder/"inbox", gw, values)
+    values = access.executor_values(site)
+    socket = site["dockerSocket"]
+    a2 = dict(p["deploy"], environment="ouf-vps-privileged", runner=c["runnerAccount"], runnerName=gen+"-a2",
+              commit=data["commit"], socket=socket, modules={},
+              gateway=dict(source={k:gw["ci"][k] for k in ("repository", "workflow")}, values=values,
+                           container=gen+"-gateway", dockerSocket=socket, keyFile=root+"/servizi/admin",
+                           host="127.0.0.1", port=9180, adminPath="/apisix/admin"))
+    require(valid_profile(a2["gateway"]), "ingressi/a2Base.json ? verificare le impostazioni del Gateway")
+    label, unit = "label-"+gen, gen+"-runner.service"
+    runner.binding(dict(c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
+                        runnerLabel=label, runnerUnit=unit))
+    routes = dict(contract="ouf.install-routes.v1", repository=a2["repository"], deployCommit=a2["commit"],
+                  hosts=[dict(label=label, runnerSha256=m.seed.digest(a2["runnerName"].encode()),
+                              instances={role:role for role in d213.MODULES})])
+    ip = ipaddress.IPv4Network(p["subnet"])
+    s = services.model()
+    s.update(machine=media+"/macchina.json", site=root+"/inbox/sito.json", policy=media+"/ingressi/policy.json",
+             snapshot=media+"/ontopia", a2Base=media+"/ingressi/a2Base.json", routes=media+"/ingressi/routes.json",
+             semanticService=p["semanticService"], sources={k:media+"/sorgenti/"+k for k in SOURCES},
+             images={k:data["images"][k] for k in s["images"]},
+             addresses=dict(gateway=str(ip[11]), public=str(ip[12]), iam=str(ip[13]),
+                            etcd=str(ipaddress.IPv4Network(p["etcdSubnet"])[10])))
+    s["iam"].update(callback=p["callback"], admin=p["admin"])
+    if p["runner"]:
+        s["runner"].update(archive=media+"/runner.tgz", tokenFile=root+"/runner.token", label=label, unit=unit)
+    else:
+        s["runner"] = dict(mode="locale", ambiente=p["ambiente"], custode=p["custode"], label=label,
+                           unit=unit, windowHours=p["windowHours"])
+    errors = services.parameters(s)
+    require(not errors, "\n".join(errors))
+    docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
+            "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
+    return {k:encode(v) for k,v in docs.items()} | {"LEGGIMI.md":README.encode(),
+            "ingressi/hosts":local_hosts(c, site, s),
+            "installa.sh":(HERE/"installa.sh").read_text(encoding="utf-8").encode()}
+
+
+def build(folder, param=None):
+    files = hashes(folder)
+    errors = []
+    check = param is None
+    if check:
+        expected = {}
+        try:
+            for line in (folder/SUMS).read_text(encoding="utf-8").splitlines():
+                pin, sep, name = line.partition("  ")
+                if not sep or not name or not m.matches(contract.SHA,pin) or name in expected:
+                    errors.append(SUMS+" — rigenerare con componi")
+                expected[name] = pin
+            errors.extend(differences(expected, files, "ripristinare il file approvato"))
+            if manifest(expected) != (folder/SUMS).read_bytes():
+                errors.append(SUMS+" — ripristinare il manifesto originale")
+        except (OSError, UnicodeError):
+            errors.append(SUMS+" — ripristinare il manifesto originale")
+        param = folder/PARAM
+    try:
+        p = parameters(param)
+        data = read(folder/RAW)
+        check_raw(p, folder, data, files)
+        generated = render(p, folder, data)
+        for name in files.keys() - data["files"].keys() - generated.keys() - {RAW}:
+            errors.append(name+" — rimuovere il file estraneo alla consegna")
+        for name, raw in generated.items():
+            if check and (files.get(name) != hashlib.sha256(raw).hexdigest() or name not in expected):
+                errors.append(name+" — rigenerare con componi")
+        if check:
+            for name in (data["files"].keys() | {RAW}) - expected.keys():
+                errors.append(name+" — ripristinare la voce in "+SUMS)
+    except Stop as exc:
+        errors.extend(str(exc).splitlines())
+    except FileNotFoundError as exc:
+        errors.append(str(exc.filename)+" — ripristinare con raccogli o componi")
+    except (ValueError, KeyError) as exc:
+        errors.append(RAW+" ? correggere gli ingressi ("+str(exc)+")")
+    except Exception as exc:
+        errors.append(RAW+" — verificare parametri e artefatti ("+type(exc).__name__+")")
+    require(not errors, "\n".join(dict.fromkeys(errors)))
+    if not check:
+        for name, raw in generated.items():
+            save(folder/name, raw)
+            files[name] = hashlib.sha256(raw).hexdigest()
+        save(folder/SUMS, manifest(files))
+        if os.name == "posix":
+            (folder/"installa.sh").chmod(0o700)
+    print("SHA256SUMS", ontopia.file_hash(folder/SUMS))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("modello")
+    for action in ("raccogli","componi","controlla"):
+        sub = commands.add_parser(action)
+        if action != "controlla":
+            sub.add_argument("parametri",type=Path)
+        sub.add_argument("cartella",type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "modello":
+            defaults = model()
+            print(encode({k:defaults[k] for k in SITE}).decode(), end="")
+        elif args.action == "raccogli":
+            from scripts.a5.raccolta import gather
+            p = parameters(args.parametri)
+            gather(p, args.cartella.resolve())
+        else:
+            build(args.cartella.resolve(), getattr(args, "parametri", None))
+        return 0
+    except (TimeoutError, subprocess.TimeoutExpired):
+        print("In attesa — ripetere la raccolta", file=sys.stderr)
+        return 75
+    except (Stop, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(exc if isinstance(exc, Stop) else str(getattr(exc,"filename",None) or args.action)
+              +" — verificare file e prerequisiti", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

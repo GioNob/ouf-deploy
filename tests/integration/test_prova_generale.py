@@ -815,3 +815,30 @@ class Rehearsal(unittest.TestCase):
         self.enterContext(patch.object(lab,"docker",side_effect=["a"*64,""]))
         lab.stop_label("ouf.lab=abc")
         self.assertEqual(lab.docker.call_args.args,("stop","--time","40","a"*64))
+
+    def test_m8_senza_volume_anonimo(self):
+        site = dict(postgres=dict(network="rete"), recovery=dict(m8=64), access=dict(m8Ip="192.0.2.9", m8Host="m8"))
+        with patch.object(lab.foundation, "load", return_value=dict(uid=11234, root="/m8")):
+            args = lab.foundation.m8_args(site, "sha256:"+"a"*64, Path("/out"))
+        self.assertTrue(args[args.index("--tmpfs")+1].startswith("/tmp:"))
+        self.assertLess(args.index("--tmpfs"), args.index("sha256:"+"a"*64))
+
+    def test_accesso_mcp_con_messaggio_completo(self):
+        issuer, public = "https://iam.lab.test/realms/lab", "https://api.lab.test"
+        metadata = json.loads(lab.site_access.access.oauth(issuer, public)["gateway.publicMcpMetadataJson"])
+        replies = [json.dumps(dict(issuer=issuer, token_endpoint=issuer+"/protocol/openid-connect/token")),
+                   json.dumps(metadata), "", ""]
+        for status in (400, 403, 401):
+            client = Mock()
+            client.getresponse.side_effect = [Mock(status=s, **{"read.return_value":r})
+                                              for s, r in zip((200, 200, status, 200), replies)]
+            with self.subTest(status=status), patch.object(lab.site_access.http.client, "HTTPSConnection", return_value=client), \
+                    patch.object(lab.site_access.ssl, "create_default_context"), \
+                    patch.object(lab.site_access.access, "origins", return_value=dict(issuer=issuer, public=public)):
+                (self.root/"ca.pem").write_bytes(b"ca")
+                site = dict(files={"ca.pem":lab.site_access.d213.sha(b"ca")}, access=dict(openData=dict(path="/dati")))
+                outcome = contextlib.nullcontext() if status == 401 else self.assertRaisesRegex(ValueError, "HTTP "+str(status))
+                with outcome, contextlib.redirect_stdout(io.StringIO()):
+                    lab.site_access.live(site, self.root)
+                sent = json.loads(client.request.call_args_list[2].args[2])
+                self.assertEqual("initialize", sent["method"])

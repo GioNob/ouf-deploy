@@ -1,0 +1,113 @@
+"""Lettura temporanea della generazione D-213 locale. Solo dopo il bootstrap."""
+from contextlib import contextmanager
+import ipaddress
+import os
+import re
+import secrets
+import subprocess
+import tempfile
+
+from scripts.a5.machine import require, seed
+from tools.module_release import contract, instance
+from tools.site_profile import ontopia, ontopia_check
+
+
+def projection(module):
+    if module == "semantic":
+        return "ouf_sem", sorted(set(re.findall(r"ouf_sem\.([a-z0-9_]+)", ontopia_check.HEAD)))
+    require(module == "onboarding", "Lettore non previsto")
+    return "ouf_authorization", ("bootstrap_latch superadmin_binding capability_descriptor_registry "
+            "policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal").split()
+
+
+def grants(batch, module, password):
+    receipt = batch["receipts"][module]
+    peer = batch["instanceReceipt"]
+    db = receipt["database"]
+    require(receipt["status"] == "CREATED" and receipt["postgresCid"] == peer["postgresCid"]
+            and receipt["system"] == peer["system"] and receipt["module"] == module
+            and receipt["instanceSha256"] == peer["planSha256"]
+            and re.fullmatch(contract.SHA, receipt["planSha256"])
+            and all(re.fullmatch("[1-9][0-9]*", str(receipt[k])) for k in ("databaseOid", "roleOid"))
+            and re.fullmatch("[a-z_][a-z0-9_]{0,62}", db)
+            and re.fullmatch("[a-f0-9]{64}", password), "Destinazione lettore non valida")
+    marker = contract.digest([module, receipt])
+    user = "ouf_read_" + marker[:32]
+    schema, tables = projection(module)
+    # A previous interrupted reader may exist. Never adopt another role.
+    sql = rf"""BEGIN;
+SELECT 1 / count(*) FROM pg_database WHERE datname=current_database() AND datname='{db}'
+ AND oid={receipt["databaseOid"]} AND datdba={receipt["roleOid"]}
+ AND shobj_description(datdba,'pg_authid')='module-bootstrap/{receipt["planSha256"]}';
+SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}') AS fresh \gset
+\if :fresh
+CREATE ROLE {user} NOLOGIN NOINHERIT;
+COMMENT ON ROLE {user} IS '{marker}';
+\endif
+SELECT 1 / count(*) FROM pg_roles WHERE rolname='{user}'
+ AND shobj_description(oid,'pg_authid')='{marker}' AND NOT rolsuper AND NOT rolcreaterole
+ AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls AND NOT rolinherit
+ AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid);
+SELECT format('ALTER ROLE {user} LOGIN PASSWORD %L VALID UNTIL %L',
+ '{password}', now()+interval '30 minutes') \gexec
+GRANT CONNECT ON DATABASE {db} TO {user};
+GRANT USAGE ON SCHEMA {schema} TO {user};
+GRANT SELECT ON {','.join(schema+'.'+t for t in tables)} TO {user};
+COMMIT;"""
+    return db, user, sql
+
+
+@contextmanager
+def service(root, batch, module, name):
+    peer = batch["instanceReceipt"]
+    cid = peer["postgresCid"]
+    require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
+            and instance.system_id(peer, cid) == peer["system"]
+            and re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Istanza lettore diversa")
+    ca = root/"ca.pem"
+    require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
+    network = instance.Docker(peer).inspect(cid)
+    endpoint = network["NetworkSettings"]["Networks"][peer["network"]]
+    addr = ipaddress.IPv4Address(endpoint["IPAddress"])
+    require(network["Id"] == cid and endpoint["NetworkID"] == peer["networkId"]
+            and addr in ipaddress.IPv4Network(peer["subnet"])
+            and re.fullmatch(contract.NAME, peer["container"]), "Rete del lettore diversa")
+    password = secrets.token_hex(32)
+    db, user, sql = grants(batch, module, password)
+
+    def execute(statement):
+        result = subprocess.run([*instance.local(peer, cid), "-d", db], input=statement.encode(),
+                                capture_output=True, timeout=60, env=seed.ENV)
+        if result.returncode == 2 or b"starting up" in result.stderr:
+            raise TimeoutError
+        require(not result.returncode, "Verificare i permessi del lettore "+module)
+
+    with tempfile.NamedTemporaryFile(dir=root, mode="w") as cfg:
+        cfg.write(f"[{name}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
+                  f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
+                  "connect_timeout=5\noptions=-c default_transaction_read_only=on\n")
+        cfg.flush()
+        previous = os.environ.get("PGSERVICEFILE")
+        try:
+            execute(sql)
+            os.environ["PGSERVICEFILE"] = cfg.name
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("PGSERVICEFILE", None)
+            else:
+                os.environ["PGSERVICEFILE"] = previous
+            # A lost COMMIT response must not leave the reader enabled. Only
+            # revoke a role owned by this exact bootstrap, even on failure.
+            marker = contract.digest([module, batch["receipts"][module]])
+            schema, tables = projection(module)
+            execute(rf"""BEGIN;
+SELECT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}'
+ AND shobj_description(oid,'pg_authid')='{marker}') AS ours \gset
+\if :ours
+ALTER ROLE {user} NOLOGIN PASSWORD NULL;
+REVOKE CONNECT ON DATABASE {db} FROM {user};
+REVOKE SELECT ON {','.join(schema+'.'+t for t in tables)} FROM {user};
+REVOKE USAGE ON SCHEMA {schema} FROM {user};
+\endif
+COMMIT;""")

@@ -118,6 +118,16 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.container(docker, "owner=test", "svc", [], expected="c"*64)
 
+    def test_certificate_journal_keeps_clock_readings(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))/"giornale.json"
+        row = dict(items=dict(iam=dict(phase="LIVE", started=1798542000.25)))
+        path.write_text(json.dumps(row))
+        with self.assertRaises(ValueError):
+            s.load(path)
+        self.assertEqual(s.clocked(path), row)
+        source = Path(s.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"[^a-z]load\([^)]*(journal|giornale|scadenze)")
+
     def test_retry_not_ready(self):
         with self.assertRaises(TimeoutError):
             f.expect({"status":"RETRY"}, "READY")
@@ -213,6 +223,11 @@ class Services(unittest.TestCase):
         self.assertEqual(listener["client"]["ca"],"synthetic")
         self.assertIn("proxy_ssl_verify on",config["nginx_config"]["http_server_location_configuration_snippet"])
         self.assertEqual(config["apisix"]["ssl"]["listen"],[dict(port=9443)])
+        self.assertNotIn("http", config["nginx_config"])
+        # Without this every person would share the address, and the limits, of the ingress.
+        config, _ = f.apisix(site,"gateway",folder,["x.example.test"],[],[],ingress="192.0.2.7")
+        self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
+                         real_ip_recursive="on", real_ip_from=["192.0.2.7/32"]))
 
     def test_no_local_iam_in_external_recovery(self):
         from tools.platform_restart import profile

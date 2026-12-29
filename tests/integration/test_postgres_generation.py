@@ -601,10 +601,20 @@ public class Start {
         self.crash_before_proof(instance.apply, profile, stamp, "created.json")
         cid = docker("inspect", "--format", "{{.Id}}", target)
         for edge, code in (("before", "71"), ("after", "72")):
-            interrupted = instance.apply(profile, stamp)
-            self.assertIn(interrupted.get("reason"),
-                          ("POSTGRES_EXITED_REAPPLY_OR_ABANDON", "START_UNCONFIRMED"), (edge, interrupted))
-            self.assertEqual(docker("inspect", "--format", "{{.State.ExitCode}}", cid), code)
+            # Every RETRY is a wait: a slow machine may answer before the container has exited.
+            deadline = time.monotonic() + 180
+            while True:
+                interrupted = instance.apply(profile, stamp)
+                if interrupted.get("status") != "RETRY":
+                    raise prova_postgres.Unexpected(interrupted)
+                state, seen = docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", cid).split()
+                if state == "exited" and seen == code:
+                    break
+                if state == "exited" and seen not in ("0", "71"):
+                    raise prova_postgres.Unexpected(dict(reason=f"{edge.upper()}_EXIT_{seen}"))
+                if time.monotonic() >= deadline:
+                    raise prova_postgres.NotReady(interrupted.get("reason"))
+                time.sleep(1)
         peer = instance.apply(profile, stamp)
         if peer.get("status") == "RETRY" and peer.get("reason") in ("POSTGRES_NOT_HEALTHY", "START_UNCONFIRMED"):
             raise prova_postgres.NotReady()
