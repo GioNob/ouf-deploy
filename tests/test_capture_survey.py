@@ -383,6 +383,11 @@ class Survey(unittest.TestCase):
         with self.assertRaisesRegex(Held, "IAM_STOP"):
             sources.iam_binding(inv, s)
         inv["parameters"]["iam"]["State"] = "exited"
+        lock = db.with_name("keycloakdb.lock.db")
+        lock.write_bytes(b"")
+        with self.assertRaisesRegex(Held, "NOT_QUIESCENT 2 .lock.db"):
+            sources.iam_binding(inv, s)
+        lock.rename(db.with_name("keycloakdb.trace.db"))
         binding = sources.iam_binding(inv, s)
         data = realm()
         data["components"] = {"x.KeyProvider": [{"config": {"privateKey": [old.SECRET]}}]}

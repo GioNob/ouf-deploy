@@ -96,10 +96,12 @@ def iam_binding(inv, site):
             "IAM_DATA_PATH")
     h2 = root / "h2"
     require(h2.is_dir() and not h2.is_symlink(), "IAM_H2_REQUIRED")
-    files = list(h2.iterdir())
-    require(len(files) == 1 and files[0].name.endswith(".mv.db") and files[0].is_file()
-            and not files[0].is_symlink() and files[0].stat().st_nlink == 1, "IAM_H2_NOT_QUIESCENT")
-    db = files[0]
+    # A lock, temporary or second store means an open or interrupted database. The trace is only a log.
+    names = [f.name for f in h2.iterdir() if not f.name.endswith(".trace.db")]
+    others = sorted({"." + n.partition(".")[2] for n in names if not n.endswith(".mv.db")})
+    require(not others and len(names) == 1, f"IAM_H2_NOT_QUIESCENT {len(names)} {' '.join(others)}".rstrip())
+    db = h2 / names[0]
+    require(db.is_file() and not db.is_symlink() and db.stat().st_nlink == 1, "IAM_H2_FILE")
     return dict(mode="iam-data", path=str(db), image=container["image"],
                 bytes=db.stat().st_size, sha256=digest_file(db))
 
