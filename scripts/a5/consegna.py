@@ -15,7 +15,7 @@ REPO = HERE.parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO))
 
-from scripts.a5 import machine as m, services
+from scripts.a5 import machine as m, services, tls_pubblico as tls
 from scripts.a5.machine import require, Stop
 from tools.module_release import contract
 from tools.privileged_executor.gateway_policy import valid_profile
@@ -54,7 +54,10 @@ con **printf '%s\\n' IMPRONTA > PERCORSO**. Il custode laboratorio opera solo ne
 laboratorio. Il token del runner facoltativo si deposita sulla macchina, mai qui.
 Per i permessi HUMAN, il servizio libpq di sola lettura con verifica TLS completa,
 la pubblicazione e gli ACK, seguire docs/OUF_A5_SERVIZI.md nel clone. L'apertura
-richiede un voto separato. Non è autorizzata l'esposizione Internet.
+richiede un voto separato. In laboratorio tenere la VM isolata. Per i profili
+pubblici verificare i due nomi, le porte TCP 80/443 in ingressi/firewall.json
+e lo stato in ROOT/journal/tls-pubblico.json. La sola accensione dei servizi
+non conferma che il certificato sia già disponibile.
 """
 
 
@@ -70,7 +73,9 @@ def parameters(path):
     require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
     defaults = model()
     if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+        require(supplied.keys() | {"tls"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+    if isinstance(supplied.get("tls"), dict):
+        supplied["tls"] = tls.MODEL | supplied["tls"]
     if isinstance(supplied["zone"], str):
         for key in ("callback", "officeEmail"):
             defaults[key] = defaults[key].replace(defaults["zone"], supplied["zone"])
@@ -107,6 +112,7 @@ def validate(p):
             and all(type(i) is int and i > 0 for i in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]]),
             "parametri.json — completare deploy")
     access.native_sources(p["nativeSources"])
+    tls.options(p)
     if p["runner"]:
         require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
                 "parametri.json — sostituire gli ID di esempio per il runner GitHub")
@@ -157,8 +163,12 @@ def check_raw(p, folder, data, files):
         if not cond:
             errors.append(name+" — ripetere raccogli in una cartella nuova")
     check(RAW, data["lock"] == contract.digest(lock) and data["runner"] is p["runner"])
+    edge = tls.options(p)["profilo"] != "interno"
+    images = (*IMAGES, "caddy") if edge else IMAGES
+    if edge:
+        check("Caddy", m.matches(tls.PIN, data.get("caddyDigest", "")))
     check(RAW+" moduli e immagini", set(data["modules"]) == set(d213.MODULES)
-          and set(data["images"]) == set(IMAGES) and type(data["pgUid"]) is int and data["pgUid"] > 0)
+          and set(data["images"]) == set(images) and type(data["pgUid"]) is int and data["pgUid"] > 0)
     check("codice.bundle", m.matches("[a-f0-9]{40}", data["commit"]))
     for name in ("codice.bundle", "sorgenti/avvio.tar", "ontopia/manifest.json", "ontopia/LICENSE",
                  "ontopia/resources.json", "ontopia/closure.json", "pacchetti/docker.tgz",
@@ -186,7 +196,7 @@ def check_raw(p, folder, data, files):
     if p["runner"]:
         name = "pacchetti/runner.tgz"
         check(name, name in pins and pins[name]+"  $archive" in (HERE.parent/"bootstrap-runner.sh").read_text())
-    for role in IMAGES:
+    for role in images:
         name = "immagini/"+role+".tar"
         check(name, name in pins and m.matches(contract.IMAGE, data["images"].get(role)))
     for role, (repo, commit, run, prefix, *_) in lock["runs"].items():
@@ -228,18 +238,22 @@ def local_hosts(c, site, services):
     names = {c["dnsName"]:address, c["domain"]:address, c["iamHost"]:address,
              access["privateHost"]:services["addresses"]["gateway"],
              access["exchangeHost"]:services["addresses"]["gateway"], access["m8Host"]:access["m8Ip"]}
+    if "caddy" in site["recovery"]:
+        names[c["domain"]] = services["addresses"]["public"]
+        names[c["iamHost"]] = services["addresses"]["iam"]
     require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
             "Servono nomi distinti per la macchina e gli ingressi")
     return "".join(f"{ipaddress.IPv4Address(ip)} {name}\n" for name, ip in names.items()).encode()
 
 
 def render(p, folder, data):
+    settings = tls.options(p)
     gen, net, aux = p["generation"], p["generation"]+"-net", p["generation"]+"-store"
     root, media, code = "/srv/"+gen, "/opt/"+gen+"-media", "/opt/"+gen+"-deploy"
     paths = dict(root=root, bundle=media+"/pacchetti", runner="/home/"+p["runnerAccount"],
                  custodian="/home/"+p["custode"])
     c = dict(generation=gen, previous=dict(absent=True), dnsName=p["dnsName"], address=p["address"],
-             domain="api."+p["zone"], iamHost="iam."+p["zone"], iamKind="keycloak-ouf",
+             domain=settings["api"], iamHost=settings["iam"], iamKind="keycloak-ouf",
              custodian=p["custode"], runnerAccount=p["runnerAccount"], paths=paths, network=net,
              networks={net:p["subnet"], aux:p["etcdSubnet"]},
              **{k:data[k] for k in ("packages","docker","containerd","python")})
@@ -247,6 +261,8 @@ def render(p, folder, data):
     cfg = dict(control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"], subnet=p["subnet"], weed=data["images"]["weed"],
                recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
+    if settings["profilo"] != "interno":
+        cfg["recovery"]["caddy"] = tls.recovery(gen, net)
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
                            data["jdk"], data["pgUid"], code, folder/"inbox", p)
     a = site["access"]
@@ -277,7 +293,7 @@ def render(p, folder, data):
                   hosts=[dict(label=label, runnerSha256=m.seed.digest(a2["runnerName"].encode()),
                               instances={role:role for role in d213.MODULES})])
     ip = ipaddress.IPv4Network(p["subnet"])
-    s = services.model()
+    s = services.model(edge="caddy" in site["recovery"])
     s.update(machine=media+"/macchina.json", site=root+"/inbox/sito.json", policy=media+"/ingressi/policy.json",
              snapshot=media+"/ontopia", a2Base=media+"/ingressi/a2Base.json", routes=media+"/ingressi/routes.json",
              semanticService=p["semanticService"], sources={k:media+"/sorgenti/"+k for k in SOURCES},
@@ -285,6 +301,9 @@ def render(p, folder, data):
              addresses=dict(gateway=str(ip[11]), public=str(ip[12]), iam=str(ip[13]),
                             etcd=str(ipaddress.IPv4Network(p["etcdSubnet"])[10])))
     s["iam"].update(callback=p["callback"], admin=p["admin"])
+    if "caddy" in site["recovery"]:
+        s["tls"] = settings | dict(ambiente=p["ambiente"])
+        s["addresses"]["caddy"] = str(ip[14])
     if p["runner"]:
         s["runner"].update(archive=media+"/runner.tgz", tokenFile=root+"/runner.token", label=label, unit=unit)
     else:
@@ -294,6 +313,8 @@ def render(p, folder, data):
     require(not errors, "\n".join(errors))
     docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
             "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
+    if "caddy" in site["recovery"]:
+        docs["ingressi/firewall.json"] = tls.firewall(p["address"])
     return {k:encode(v) for k,v in docs.items()} | {"LEGGIMI.md":README.encode(),
             "ingressi/hosts":local_hosts(c, site, s),
             "installa.sh":(HERE/"installa.sh").read_text(encoding="utf-8").encode()}
@@ -365,7 +386,7 @@ def main(argv=None):
     try:
         if args.action == "modello":
             defaults = model()
-            print(encode({k:defaults[k] for k in SITE}).decode(), end="")
+            print(encode({k:defaults[k] for k in (*SITE, "tls")}).decode(), end="")
         elif args.action == "raccogli":
             from scripts.a5.raccolta import gather
             p = parameters(args.parametri)

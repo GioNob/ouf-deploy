@@ -77,6 +77,27 @@ class Survey(unittest.TestCase):
             with old.reader.open_verified(self.f.output, self.f.entries, "dummy") as opened:
                 return json.loads(opened["docker-inventory"].read_bytes())
 
+    def test_caddy_material_in_encrypted_host_files_only(self):
+        from capture import acme
+        store = self.f.source/"caddy-data"
+        key = store/"caddy/certificates/ca/api.ouf.test/api.ouf.test.key"
+        key.parent.mkdir(parents=True)
+        key.write_bytes(b"-----BEGIN PRIVATE KEY-----\nfixture\n")
+        key.with_suffix(".crt").write_bytes(b"fixture certificate")
+        unrelated = key.parent/"other.key"
+        unrelated.write_bytes(b"unrelated")
+        self.cfg["survey"]["rules"].insert(0, ["file",store.as_posix()+"/caddy/*","dati",acme.FAMILY])
+        self.f.profile.write_bytes(canonical(self.cfg))
+        with patch.object(acme, "store", return_value=store):
+            plan, digest = self.f.plan()
+            self.assertEqual(plan["files"][str(key)]["family"], acme.FAMILY)
+            self.assertNotIn(str(unrelated), plan["files"])
+            self.assertNotIn("BEGIN PRIVATE", str(plan["inventory"]))
+            self.f.apply(digest)
+        inv = self.verified_inventory()
+        self.assertEqual(inv["fileIndex"][str(key)]["sha256"], sha(key.read_bytes()))
+        self.assertNotIn(b"BEGIN PRIVATE", (self.f.output/"host-files.age").read_bytes())
+
     def test_decision_survives_growth_and_rotation_with_original_approval(self):
         journal = self.f.source / "journal"
         log = journal / "current.log"

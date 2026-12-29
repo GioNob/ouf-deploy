@@ -58,13 +58,13 @@ def route(key, path, exposure, methods=("GET",), **extra):
                 upstream=dict(type="roundrobin", nodes={"127.0.0.1:1": 1}), **extra))
 
 
-def certificates(folder):
+def certificates(folder, extra=()):
     def openssl(*args):
         run("openssl", *args)
     os.environ["MSYS_NO_PATHCONV"] = "1"
     openssl("req","-x509","-newkey","rsa:2048","-nodes","-keyout",str(folder/"ca.key"),"-out",str(folder/"ca.pem"),
             "-days","2","-subj","/CN=ouf prova")
-    for role, names in (("gateway",(SITE["access"]["privateHost"],)), ("public",(SITE["domain"],))):
+    for role, names in (("gateway",(SITE["access"]["privateHost"],)), ("public",(SITE["domain"],)), *extra):
         (folder/"san").write_text("subjectAltName="+",".join("DNS:"+n for n in names))
         openssl("req","-newkey","rsa:2048","-nodes","-keyout",str(folder/(role+".key")),"-out",str(folder/"csr"),
                 "-subj","/CN="+names[0])
@@ -72,7 +72,7 @@ def certificates(folder):
                 "-CAcreateserial","-days","2","-extfile",str(folder/"san"),"-out",str(folder/(role+".pem")))
 
 
-def start(folder, role, rows, image):
+def start(folder, role, rows, image, edge=None):
     a, private = SITE["access"], role == "gateway"
     dest = folder/role
     dest.mkdir()
@@ -80,7 +80,7 @@ def start(folder, role, rows, image):
         (dest/name).write_bytes((folder/name).read_bytes())
     names = [a["privateHost"], a["exchangeHost"]] if private else [SITE["domain"]]
     config, cert = foundation.apisix(SITE, role, dest, names, rows, [], None if private else a["privateHost"],
-                                     IPS["public"] if private else None)
+                                     IPS["public"] if private else edge)
     (dest/"config.yaml").write_text(yaml.safe_dump(config))
     write(dest, rows, cert)
     for path in dest.iterdir():

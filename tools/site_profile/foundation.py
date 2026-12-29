@@ -310,7 +310,7 @@ def ingress_rows(site, resources):
 
 
 def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):
-    """Only the Gateway trusts its own ingress for the client address: limits hold for each person."""
+    """Each listener trusts only the previous hop. Gateway also handles its private loopback."""
     private = role == "gateway"
     a = site["access"]
     cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
@@ -365,5 +365,5 @@ server {{
 }}"""
     if ingress:
         config["nginx_config"]["http"] = dict(real_ip_header="X-Forwarded-For", real_ip_recursive="on",
-                                              real_ip_from=[ingress+"/32", "127.0.0.1/32"])
+                                              real_ip_from=[ingress+"/32"] + (["127.0.0.1/32"] if private else []))
     return config, cert

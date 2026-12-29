@@ -1,0 +1,41 @@
+name: TLS pubblico con ACME locale
+on:
+  workflow_dispatch:
+    inputs:
+      caddy:
+        description: Digest sha256 di Caddy 2.11.4
+        required: true
+      pebble:
+        description: Digest sha256 di Pebble con server di gestione
+        required: true
+      python:
+        description: Digest sha256 di Python 3.12 Alpine
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prova:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CADDY: caddy@${{ inputs.caddy }}
+      PEBBLE: ghcr.io/letsencrypt/pebble@${{ inputs.pebble }}
+      PYTHON: python@${{ inputs.python }}
+      APISIX: apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Preparazione per impronta
+        run: |
+          set -eu
+          python3 -c "import yaml" || sudo apt-get -o Acquire::Retries=4 install -y python3-yaml
+          for image in "$APISIX" "$PYTHON" "$CADDY" "$PEBBLE"; do
+            [[ "$image" =~ ^[a-z0-9./-]+@sha256:[a-f0-9]{64}$ ]]
+            docker pull -q "$image"
+          done
+          docker run --rm --network none --entrypoint /usr/bin/caddy "$CADDY" version | grep -E '^v2\.11\.4( |$)'
+      - name: Emissione e ripartenza su due reti interne
+        run: python3 -B tests/integration/prova_tls_pubblico.py "$APISIX" "$PYTHON" "$CADDY" "$PEBBLE"

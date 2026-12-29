@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import uuid
 
-from . import live, sources
+from . import acme, live, sources
 from .contract import ROOT, Held, custody, digest_file, read_json
 from .host import Host
 
@@ -122,6 +122,12 @@ def propose(seed):
         meta["containers"].append(dict(name=name, mounts=c["mounts"]))
         for kind, src, dst, rw in c["mounts"]:
             if kind not in ("volume", "bind"):
+                continue
+            if kind == "bind" and dst == "/data" and acme.store(c):
+                if src not in roots:
+                    roots.append(src)
+                rules.insert(0, ["file", src+"/caddy/*", "dati", acme.FAMILY])
+                reasons.append([src, "Stato ACME di Caddy nella copia cifrata, comprese le chiavi TLS pubbliche"])
                 continue
             if kind == "bind" and dst == sources.IAM_PATH:
                 reasons.append([src, "Esportazione logica IAM a servizio fermo, escluso H2 fisico"])

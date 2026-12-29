@@ -49,11 +49,11 @@ class Endpoint(NamedTuple):
     address: str
     port: int
     host: str
-    ca: str
+    ca: str | None
     pair: tuple = ()
 
     def context(self, build=ssl.create_default_context):
-        context = build(cafile=str(self.ca))
+        context = build() if self.ca is None else build(cafile=str(self.ca))
         if self.pair:
             context.load_cert_chain(*map(str, self.pair))
         return context

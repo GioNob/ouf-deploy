@@ -409,7 +409,12 @@ ATTEMPTS = 3
 
 def build(host, cfg, entries, profile_path, commit, inv):
     from .apply import source_file
+    from . import acme
     s = cfg["survey"]
+    acme_roots = {Path(p) for c in inv["containers"] if (p := acme.store(c)) is not None}
+    for base in acme_roots:
+        require(["file", base.as_posix()+"/caddy/*", "dati", acme.FAMILY] in s["rules"]
+                and not any(base.is_relative_to(path) for path in s["denied"]), "ACME_PROFILE_REQUIRED")
     require(s["scope"] == "completo", "COMPLETE_SCOPE_REQUIRED")
     payloads = {}
     small = s.get("smallMiB", 16) * MIB
@@ -516,8 +521,14 @@ def build(host, cfg, entries, profile_path, commit, inv):
                         issue(p, "SQLite senza backup", "Verificare il file principale")
                     add("file", str(p), size, "ricreabile", "SQLite backup")
                     return
-        if p.suffix.lower() in (".key", ".p12", ".pfx", ".jks") or (
-                KEY.search(str(p)) and p.suffix.lower() in ("", ".der")):
+        store = next((base for base in acme_roots if p.is_relative_to(base/"caddy")), None)
+        acme_key = False
+        if store is not None:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "ACME_FILE")
+            binding = ("dati", acme.FAMILY)
+            acme_key = acme.key(p.relative_to(store))
+        if not acme_key and (p.suffix.lower() in (".key", ".p12", ".pfx", ".jks") or (
+                KEY.search(str(p)) and p.suffix.lower() in ("", ".der"))):
             add("file", str(p), size, "escluso per regola", "D072")
             excluded(p)
             return
@@ -602,7 +613,7 @@ def build(host, cfg, entries, profile_path, commit, inv):
                 else:
                     add("file", str(p), size, UNKNOWN, "Nessuna regola nel profilo per file")
                 return
-            if private:
+            if private and not acme_key:
                 items[-1].update({"class": "escluso per regola", "reason": "D072"})
                 excluded(p)
                 return

@@ -205,6 +205,19 @@ def observe(profile, now, outcomes):
                     rows[key]["renewalAt"] = datetime.fromtimestamp(at, timezone.utc).isoformat()
                 except (ValueError, TypeError, OverflowError, OSError):
                     rows[key]["level"] = UNKNOWN
+    # Separate observations of the chain actually served to a browser. The
+    # internal IAM and APISIX leaves keep their own renewal adapters.
+    if (root/"servizi/caddy.json").exists():
+        try:
+            status = fresh(root/"journal/tls-pubblico.json", now)
+        except (OSError, ValueError, TypeError, KeyError):
+            status = {}
+        for role, impact in (("api", "public"), ("iam", "iam")):
+            key = "internet-"+role
+            add(key, IMPACT[impact], "Caddy" if status.get("automatic") else "ente",
+                status.get("automatic") is True, lambda: status["until"][role])
+            if status.get("phase") != "attivo":
+                rows[key]["phase"] = "in attesa"
     if "policy" in cfg:
         try:
             for index, end in enumerate(policy(cfg, now), 1):

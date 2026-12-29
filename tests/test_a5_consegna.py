@@ -187,6 +187,20 @@ class Delivery(unittest.TestCase):
             kit.access.gateway_values(site, kit.access.origins(site),
             kit.access._open_data_projection(kit.access.open_data_settings(site["access"]["openData"]))))
 
+    def test_acme_offline_lock(self):
+        p = dict(self.p, tls=dict(self.p["tls"], profilo="acme", directory="https://ca.ouf.test/dir"))
+        folder = self.folder
+        with self.assertRaises(kit.Stop):
+            kit.check_raw(p, folder, self.data, kit.hashes(folder))
+        (folder/"immagini/caddy.tar").write_bytes(b"image")
+        pin = kit.hashes(folder)["immagini/caddy.tar"]
+        data = dict(self.data, images=dict(self.data["images"], caddy="sha256:"+pin),
+                    files=self.data["files"] | {"immagini/caddy.tar":pin}, caddyDigest="sha256:"+"a"*64)
+        kit.check_raw(p, folder, data, kit.hashes(folder))
+        (folder/"immagini/caddy.tar").write_bytes(b"other")
+        with self.assertRaises(kit.Stop):
+            kit.check_raw(p, folder, data, kit.hashes(folder))
+
     def test_server(self):
         import json
         p = dict(self.p, ambiente="produzione", custode="custode", runner=True, zone="ente.example",
@@ -194,7 +208,12 @@ class Delivery(unittest.TestCase):
                  nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
                  deploy=dict(self.p["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
         kit.validate(p)
-        docs = kit.render(p, self.folder, dict(self.data, runner=True))
+        production = dict(self.data, runner=True, images=dict(self.data["images"], caddy="sha256:"+"c"*64))
+        docs = kit.render(p, self.folder, production)
+        public = json.loads(docs["servizi.json"])
+        self.assertEqual(public["tls"]["profilo"], "acme")
+        self.assertEqual(json.loads(docs["ingressi/sito.json"])["iamPort"], 443)
+        self.assertEqual(set(json.loads(docs["ingressi/firewall.json"])), {"80/tcp", "443/tcp"})
         site = json.loads(docs["ingressi/sito.json"])
         services = json.loads(docs["servizi.json"])
         self.assertEqual(services["runner"]["label"], json.loads(docs["ingressi/routes.json"])["hosts"][0]["label"])
@@ -217,7 +236,7 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             kit.access.transport(site, bundle)
         with self.assertRaises(ValueError):
-            kit.render(dict(p,nativeSources={}), self.folder, dict(self.data, runner=True))
+            kit.render(dict(p,nativeSources={}), self.folder, production)
 
     def test_snapshot_only_ingestion(self):
         import json

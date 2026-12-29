@@ -1,6 +1,8 @@
 """Routes, listening ports and TLS. Requests carry no credential unless the check is about it."""
 from contextlib import contextmanager
 from pathlib import Path
+import http.client
+import re
 import secrets
 import socket
 import ssl
@@ -25,11 +27,38 @@ def present(status):
     return UNCLEAR if status in (404, 405) else ADMITTED
 
 
+def external(src, report, patience):
+    for role, path in (("public", METADATA), ("iam", "/realms/"+src.site["realm"]+"/.well-known/openid-configuration")):
+        with report.reading(3, "HTTPS esterno "+role):
+            peer = src.ingress(role)
+            conn = http.client.HTTPConnection(peer.address, 80, timeout=8)
+            try:
+                conn.request("GET", path, headers={"Host": peer.host})
+                redirect = conn.getresponse()
+                report.compare(3, "Da HTTP a HTTPS "+role, redirect.status in (301, 308) and
+                               redirect.getheader("Location") == "https://"+peer.host+path,
+                               "Verificare destinazione e codice del reindirizzamento")
+            finally:
+                conn.close()
+            good = patience(peer.call, "GET", path)
+            spoof = patience(peer.call, "GET", path, {"X-Forwarded-For": "192.0.2.77",
+                "X-Forwarded-Host": "estraneo.invalid", "X-Forwarded-Proto": "http",
+                "Forwarded": "host=estraneo.invalid"})
+            report.compare(3, "HTTPS e HSTS "+role, good.status == 200 and
+                           bool(re.match(r"(?i)^max-age=[1-9][0-9]*(?:;|$)", good.headers.get("strict-transport-security", ""))),
+                           "Verificare catena pubblica, nome, validità e HSTS")
+            report.compare(2, "Intestazioni del chiamante "+role,
+                           spoof.status == good.status == 200 and spoof.body == good.body,
+                           "I metadati cambiano con intestazioni fornite dal chiamante")
+
+
 def routes(src, report, patience):
     """Returns the random address it asked for. The scan of the logs must find it again."""
     rows = [r for r in gateway.declared(src.document("gateway.json"), src.site)
             if r.id not in getattr(src, "disabled_routes", ())]
     public, table = src.ingress("public"), src.tls_table()
+    if "caddy" in src.site.get("recovery", {}):
+        external(src, report, patience)
     marker = "ouf-collaudo-"+secrets.token_hex(12)
 
     def ask(method, path, host=None):
@@ -67,7 +96,9 @@ def routes(src, report, patience):
             host = route.host or src.site["access"]["privateHost"]
             for method in route.methods:
                 positive = present(patience(inside.call, method, path, None, None, host).status)
-                seen = [absent(ask(method, path, host))]
+                status = ask(method, path, host)
+                # With strict SNI, Caddy refuses a Host for the private listener before routing.
+                seen = [REFUSED if status == 421 and "caddy" in src.site.get("recovery", {}) else absent(status)]
                 if not any(r.covers(path) and method in r.methods for r in exposed):
                     seen.append(absent(ask(method, path)))
                 result = ADMITTED if ADMITTED in seen else UNCLEAR if UNCLEAR in seen else REFUSED

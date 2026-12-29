@@ -133,9 +133,12 @@ class Services:
             clients = self.root/"clients"
             doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"],sample_users=False)
             args = keycloak.prepare(self.s, peer, self.work, ip, self.images["keycloak"], opt["admin"], doc)
+            if "tls" in self.h.cfg:
+                args += ["--proxy-headers=xforwarded", "--proxy-trusted-addresses="+self.ips["caddy"]]
             port = self.s["iamPort"]
             proof = self.start("iam",args,self.images["keycloak"],expected)
-            ingress(self.h,"iam",ip,port)
+            if "tls" not in self.h.cfg:
+                ingress(self.h,"iam",ip,port)
         base.put(self.work/"issuer.pem",issuer_key(self.s,ip))
         if self.h.c["iamKind"] == "keycloak-ouf":
             keycloak.verify(self.s, peer)
@@ -185,7 +188,7 @@ class Services:
         else:
             args += [*base.mount(self.root/"gateway","/upstream"),"--env","APISIX_STAND_ALONE=true"]
             rows = base.ingress_rows(self.s, load(host.draft/"gateway.json")["resources"])
-            config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"])
+            config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"],self.ips.get("caddy"))
         base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)
         path = folder/"apisix.yaml"
         if not private and expected:
@@ -217,7 +220,7 @@ class Services:
             if expected:
                 raise
             raise TimeoutError from None
-        if not private:
+        if not private and "tls" not in host.cfg:
             ingress(host,role,ip,port)
         return cid
 
