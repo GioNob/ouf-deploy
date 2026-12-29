@@ -228,13 +228,17 @@ def main(argv=None):
                 if not delay:
                     if args.profile_sha256:
                         print("RETRY MCP", args.profile_sha256, "Re-run failed jobs", file=sys.stderr)
+                    print("Trasferimento CI interrotto per mancata risposta. Verificare il pacchetto e riprendere la run.", file=sys.stderr)
                     raise SystemExit(75) from None
                 time.sleep(delay)
             else:
                 print(json.dumps(result, sort_keys=True))
                 return
     except Exception as error:
-        raise SystemExit(str(error) if isinstance(error, Held) else "TRANSPORT_IO_OR_INPUT_ERROR") from None
+        from .messages import describe
+        code = str(error) if isinstance(error, Held) else "TRANSPORT_IO_OR_INPUT_ERROR"
+        print(describe(code), file=sys.stderr)
+        raise SystemExit(code) from None
 
 
 from .contract import validate_profile_options

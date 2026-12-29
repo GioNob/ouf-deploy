@@ -1,11 +1,36 @@
 """Installed module release phases, serialized by the common root entrypoint."""
 from pathlib import Path
 
-from module_release import operation, recovery, retention, return_operation
+from module_release import history, operation, recovery, retention, return_operation
 from module_release.contract import Held as ReleaseHeld, require
 import module_receipt
 from mandate import Held, digest, hex64, intent, need
 from store import Journal, read, save
+
+
+def reconcile_history(state, profile, module, *, cid=None):
+    """Exclusive executor lock. Repair an interrupted publication without replaying a phase."""
+    journal = Path(profile["journal"])
+    def verify(directory):
+        if "receiptSigning" in profile:
+            module_receipt.attest(profile["receiptSigning"], directory)
+    result = history.classify(state, journal, module, read, cid=cid, verify_ready=verify)
+    if result.problems:
+        marker, source, run = result.problems[0]
+        ref = "run " + run if run and history.RUN.fullmatch(run) else (
+            "piano " + source[:12] if hex64(source) else "piano non identificato")
+        raise Held(f"RELEASE_TRANSACTION_OPEN modulo {module}, {ref}, {marker}. "
+                   "Verificare ouf-rilasci e completare la fase interrotta con A2")
+    result.close(save)
+    return result
+
+
+def close_history(state, profile, module, source, cid):
+    # A2 has just checked the published result. No older journal means
+    # no sidecars to write and no need to reopen the new receipt.
+    if any(entry.name != source and history.HEX.fullmatch(entry.name)
+           for entry in Path(profile["journal"]).iterdir()):
+        reconcile_history(state, profile, module, cid=cid)
 
 
 def installed_worker(root, cfg):
@@ -130,6 +155,8 @@ class ModuleInstall:
                      and read(parent / (req["module"] + ".plan")) == dict(run=req["run"], digest=result["planSha256"]),
                      "WINDOW_PLAN_DRIFT")
             else:
+                if not req.get("resumePlan"):
+                    reconcile_history(path.parent, profile, req["module"])
                 result = install.plan(profile, rt, resume=req.get("resumePlan"))
             if result["status"] == "RETRY":
                 save(path / "plan.retry", result, replace=True)
@@ -205,6 +232,7 @@ class ModuleInstall:
                     pending = dict(status="RETRY", digest=stamp, reason="INSTALL_POINTER_PENDING", sameRun=True)
                     save(path / "apply.retry", pending, replace=True)
                     return pending
+            close_history(path.parent, profile, req["module"], stamp, result["cid"])
         return {"status": result["status"], "digest": stamp, "receipt": result}
 
 
@@ -251,33 +279,15 @@ class ModuleRelease:
         run_id, phase, source = tip["run"], tip["phase"], tip["planSha256"]
         require(isinstance(run_id, str) and run_id.isascii() and run_id.isdigit()
                 and phase in ("apply", "migrate") and hex64(source), "MODULE_RECEIPT_DRIFT")
-        run = self.path.parent / run_id
         directory = Path(self.profile["journal"]) / source
         require(not (directory / "return-intent.json").exists(), "MODULE_RECEIPT_RETURNED")
         if require_signature or "receiptSigning" in self.profile:
             module_receipt.attest(self.profile.get("receiptSigning"), directory)
         receipt = read(directory / "receipt.json")
         plan = read(directory / "plan.json")
-        require(plan["module"] == module and plan["operation"] == receipt["operation"] == "module-release"
-                and digest(plan) == source == receipt["planSha256"] and receipt == read(run / (phase + ".result"))
-                and receipt["status"] == "READY" and receipt["readiness"] == "UP"
-                and receipt["predecessorCid"] == plan["oldCid"], "MODULE_RECEIPT_DRIFT")
-        proposal = read(run / "plan")
-        stamp = digest(proposal["plan"])
-        review = read(run / "apply.review")
-        req = review["request"]
-        phases = read(run / "approvals")
-        require(req["operation"] == "module-release" and req["module"] == module and req["run"] == run_id
-                and req["phase"] == "apply" and hex64(review["review"]) and "apply" in phases
-                and req["digest"] == proposal["planSha256"] == stamp
-                and proposal["plan"].get("sourcePlan", stamp) == source, "MODULE_APPROVAL_DRIFT")
-        if phase == "migrate":
-            migration = read(run / "migrate.review")
-            stage = read(run / "apply.result")
-            require("migrate" in phases and hex64(migration["review"]) and stage["status"] == "GATED"
-                    and stage["planSha256"] == source and stage["migrationSha256"] == receipt["migrationSha256"]
-                    and migration["request"] == {**req, "phase": phase, "digest": stage["migrationSha256"]},
-                    "MODULE_APPROVAL_DRIFT")
+        require(plan["module"] == module and plan["operation"] == "module-release"
+                and digest(plan) == source, "MODULE_RECEIPT_DRIFT")
+        history.ready_head(self.path.parent, module, source, plan, receipt, read, tip=tip)
         return {**({"fingerprintRun": plan["fingerprintRun"]} if "fingerprintRun" in plan else {}), "planSha256": source, "imageId": plan["ci"]["imageId"], "successorCid": receipt["successorCid"],
                 "successorFrameSha256": receipt["successorFrameSha256"]}
 
@@ -387,7 +397,10 @@ class ModuleRelease:
                 body = recovery.proposal(self.profile, self.runtime)
                 proposal = {"status": "PLANNED", "planSha256": digest(body), "plan": body}
             else:
+                prior = reconcile_history(path.parent, self.profile, req["module"])
                 proposal = operation.plan(self.profile, self.runtime, previous_release=self.previous_release)
+                if prior.active and proposal["status"] == "PLANNED":
+                    need(proposal["plan"]["oldCid"] == prior.active, "PREDECESSOR_CHANGED")
             save(path / "plan", proposal)
             need(proposal["status"] == "PLANNED", proposal.get("reason", "MODULE_PLAN_HELD"))
             response = {"digest": proposal["planSha256"], "status": "PLANNED", **self.image_ids(proposal["plan"]), **{k: proposal["plan"][k] for k in ("approvalLines",) if k in proposal["plan"]}}
@@ -474,6 +487,7 @@ class ModuleRelease:
         if "generation" in self.profile:
             from module_release.generation import release_ready
             release_ready(self.profile, directory)
+        close_history(path.parent, self.profile, req["module"], source, result["successorCid"])
         response = {"status": result["status"], "digest": source, **image_ids}
         if retention.ADMIN in proposal["plan"]:
             response["retentionReview"] = proposal["plan"][retention.ADMIN]

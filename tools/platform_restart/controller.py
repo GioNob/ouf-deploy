@@ -15,6 +15,7 @@ import uuid
 
 from .docker import GateHeld
 from . import identity
+from .identity import messages
 from .profile import Held, canonical, require, save, sha, unique
 
 
@@ -293,11 +294,19 @@ class Controller:
                         source = gate["identity"]
                         context = step["release"] = dict(owner=source.get("module", source["source"]))
                         try:
-                            gate = identity.resolve(gate, name, target, self.docker, context)
+                            resume = None
+                            if action == "start" and op == "skip":
+                                def resume(launch, generation):
+                                    return self.owns_start(step, launch, generation)
+                            gate = identity.resolve(gate, name, target, self.docker, context, locked=True, resume=resume)
                         except Held as error:
                             if isinstance(error, identity.OpenTransaction):
                                 context["residual"] = error.residue
-                            reasons.append([str(error), name])
+                                context["message"] = str(error)
+                            else:
+                                detail = identity.ReleaseError("journal", context.get("planSha256"))
+                                context["message"] = str(detail.describe(context["owner"]))
+                            reasons.append([error.code if isinstance(error, identity.ReleaseError) else str(error), name])
                             steps.append(step)
                             continue
                     self.gates[name] = gate
@@ -338,31 +347,41 @@ class Controller:
             from .recovery import stopping
             require(not stopping(self.cfg["receipts"]), "STOP_REQUESTED")
 
-    def gate_intent(self, step):
+    def gate_intent(self, step, launch=None):
         name = step["containerName"]
         row = step["observation"]
         path = Path(self.cfg["receipts"]) / ("gate-" + row["cid"] + ".state")
-        gate = sha(canonical(self.gates[name]))
+        gate = sha(canonical(launch if launch is not None else self.gates[name]))
         # The inventory plan changes after start. Bind its stable approval and
         # launch instead of comparing the new running plan to the stopped one.
         binding = dict(cid=row["cid"], containerName=name, profileSha256=self.profile_hash,
                        planSha256=step.get("release", {}).get("planSha256", gate), gateSha256=gate)
         return path, binding
 
+    def start_witness(self, path, binding, generation):
+        if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+            return None
+        saved = json.loads(path.read_bytes(), object_pairs_hook=unique)
+        if not isinstance(saved, dict):
+            return None
+        previous = saved.get("previousStartedAt")
+        since, pid = generation
+        intent = dict(binding, previousStartedAt=previous, phase="starting")
+        armed = dict(intent, phase="armed", startedAt=since, pid=pid)
+        if isinstance(previous, str) and previous and previous != since and saved in (intent, armed):
+            return previous
+        return None
+
+    def owns_start(self, step, launch, generation):
+        return bool(self.start_witness(*self.gate_intent(step, launch), generation))
+
     def arm_generation(self, step, operation, generation):
         path, binding = self.gate_intent(step)
         since, pid = generation
         previous = step["observation"]["startedAt"]
         if operation == "skip":
-            if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
-                raise GateHeld("GATE_START_NOT_OWNED")
-            saved = json.loads(path.read_bytes(), object_pairs_hook=unique)
-            if not isinstance(saved, dict):
-                raise GateHeld("GATE_START_NOT_OWNED")
-            previous = saved.get("previousStartedAt")
-            intent = dict(binding, previousStartedAt=previous, phase="starting")
-            armed = dict(intent, phase="armed", startedAt=since, pid=pid)
-            if not isinstance(previous, str) or not previous or previous == since or saved not in (intent, armed):
+            previous = self.start_witness(path, binding, generation)
+            if not previous:
                 raise GateHeld("GATE_START_NOT_OWNED")
         armed = dict(binding, previousStartedAt=previous, phase="armed", startedAt=since, pid=pid)
         save(path, armed)
@@ -404,13 +423,16 @@ class Controller:
         self.allow_start()
         event["gate"] = "signal_unconfirmed"
         try:
-            self.docker.command("kill", "--signal=USR1", cid, deadline=deadline)
+            self.signal_gate(step, generation, deadline, event)
         except Held:
             save(path, dict(armed, phase="uncertain"))
             raise GateHeld("SIGNAL_UNCONFIRMED") from None
         save(path, dict(armed, phase="sent"))
         event["gate"] = "signal_issued"
         return generation
+
+    def signal_gate(self, step, generation, deadline, event):
+        self.docker.command("kill", "--signal=USR1", step["observation"]["cid"], deadline=deadline)
 
     def gated_ready(self, step, member, generation, deadline, *, check_started=False):
         require(self.clock() < deadline, "READINESS_NOT_UP")
@@ -450,6 +472,9 @@ class Controller:
             if self.clock() >= limit:
                 report["container"] = name
                 raise Held("READINESS_NOT_UP")
+
+    def change(self, action, step, deadline):
+        self.docker.change(action, step["observation"]["cid"], deadline)
 
     def level(self, action, steps, report, generations, gate_deadlines, started):
         number = steps[0]["level"]
@@ -493,7 +518,7 @@ class Controller:
                             path, binding = self.gate_intent(step)
                             save(path, dict(binding, phase="starting", previousStartedAt=row["startedAt"]))
                             self.allow_start()
-                    self.docker.change(action, row["cid"], gate_deadlines.get(name, deadline))
+                    self.change(action, step, gate_deadlines.get(name, deadline))
                 except Held as error:
                     event.update(outcome="unconfirmed", reason=str(error))
                     raise
@@ -648,6 +673,7 @@ class Controller:
             except identity.OpenTransaction as error:
                 report.update(owners=sorted({s.get("module", s["source"]) for s in sources}),
                               residual=error.residue)
+                report["message"] = str(error.describe(", ".join(report["owners"])))
                 raise
             if action == "start" and "recovery" in self.cfg:
                 from .recovery import check_memory
@@ -663,6 +689,9 @@ class Controller:
                 reason, name, *_ = plan["reasons"][0]
                 report["container"] = name
                 report["level"] = next((s["level"] for s in plan["steps"] if s["containerName"] == name), None)
+                for step in plan["steps"]:
+                    if step["containerName"] == name and "message" in step.get("release", {}):
+                        report["message"] = step["release"]["message"]
                 raise Held(reason)
             if mode != "plan":
                 if is_boot:
@@ -674,7 +703,7 @@ class Controller:
                     self.allow_start()
             report["status"] = "PLAN_READY" if mode == "plan" else "SUCCEEDED"
         except Held as error:
-            report["reason"] = str(error)
+            report["reason"] = error.code if isinstance(error, identity.ReleaseError) else str(error)
             if isinstance(error, GateHeld):
                 report["gateReason"] = error.detail
         except (ValueError, OSError):
@@ -686,11 +715,18 @@ class Controller:
         elif is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED", "STOP_REQUESTED"):
             incident(self.cfg["incidents"], report)
         filename = receipt(self.cfg["receipts"], report)
-        return {**report, "receipt": filename}
+        public = {**report, "receipt": filename}
+        if "reason" in report:
+            public.setdefault("message", messages.describe(report.get("gateReason", report["reason"])))
+        return public
 
 
 def incident(directory, report):
     entry = dict(schema="ouf.platform-restart-incident.v1", code="PLATFORM_BOOT_START_FAILED",
                  at=stamp(), level=report["level"], container=report["container"], reason=report["reason"])
-    print("<3>" + canonical(entry).decode(), file=sys.stderr, flush=True)
+    if "message" in report:
+        entry["message"] = report["message"]
+    public = dict(entry)
+    public.setdefault("message", messages.describe(report.get("gateReason", report["reason"])))
+    print("<3>" + canonical(public).decode(), file=sys.stderr, flush=True)
     persist(directory, f"incident-{uuid.uuid4().hex}.json", entry)

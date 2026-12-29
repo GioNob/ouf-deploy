@@ -20,7 +20,7 @@ import test_module_release as fixture
 from test_module_install import setup_profile
 import test_privileged_executor_install as installer_fixture
 import module_operation
-from tools.module_release import frame_spec, install_contract, install_operation as install, retention
+from tools.module_release import messages, frame_spec, install_contract, install_operation as install, retention
 import mandate
 import store
 from tools.module_release import config_delta, operation, recovery, return_operation, transport
@@ -165,7 +165,7 @@ class InvalidDeltaTest(unittest.TestCase):
                     self.assertEqual(operation.plan(case.p, case.rt),
                                      {"status": "HELD", "reason": reason, "rollback": "UNVERIFIED"})
                     public, locks, attempts = executor_with_busy_lock(fixture.ROOT, mandate, case.p)
-                    self.assertEqual((public, locks, attempts), ((1, "", reason + "\n"), 0, 0))
+                    self.assertEqual((public, locks, attempts), ((1, "", reason + "\n" + messages.describe(reason) + "\n"), 0, 0))
         self.assertEqual(set(case.root.rglob("*")), files)
         self.assertEqual(case.rt.events, [])
 
@@ -719,7 +719,7 @@ class InvalidDeltaTest(unittest.TestCase):
         profile = json.loads(fixture.PROFILE.with_name("mcp.example.json").read_bytes())
         profile["configDelta"] = self.marker
         output, opens, locks = executor_with_busy_lock(fixture.ROOT, mandate, profile)
-        self.assertEqual(output, (1, "", self.code + "\n"))
+        self.assertEqual(output, (1, "", self.code + "\n" + messages.describe(self.code) + "\n"))
         self.assertEqual((opens, locks), (0, 0))
 
     def test_DEP_58LJ_02_direct_return_denies_before_lock_directory(self):
@@ -820,7 +820,7 @@ class InvalidDeltaTest(unittest.TestCase):
             if phase in retention.COMMAND:
                 profile = dict(p, migration=dict(p["migration"], retentionAdmin032={}))
             output, _, _ = executor_with_busy_lock(fixture.ROOT, mandate, profile, operation_name=kind, phase=phase)
-            self.assertEqual(output, (1, "", reason + "\n"))
+            self.assertEqual(output, (1, "", reason + "\n" + messages.describe(reason) + "\n"))
 
         def installer_cli(mode):
             argv = ["install-ouf-a2", mode, str(bootstrap.path)]
@@ -907,7 +907,9 @@ class InvalidDeltaTest(unittest.TestCase):
                         else:
                             self.assertEqual((result["status"], result["reason"]), ("HELD", reason))
                             self.assertNotIn(self.marker, json.dumps(result))
-                    self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+                    expected = messages.describe(reason) + "\n" if name == "transport.cli" else ""
+                    self.assertEqual((out.getvalue(), err.getvalue()), ("", expected))
+                    self.assertNotIn(self.marker, err.getvalue())
                     self.assertEqual(effects, [])
                     for guard in (*guards, rt, get):
                         self.assertEqual(guard.mock_calls, [])

@@ -100,6 +100,8 @@ def main():
             entrypointIsInstalledMcp=config.get("Entrypoint") == ["/usr/local/bin/ouf-mcp"])
     except (OSError, ValueError, KeyError, IndexError, StopIteration, RuntimeError, subprocess.TimeoutExpired) as exc:
         report["reason"] = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        report.update(soggetto="Inventario MCP", motivo="identità o stato del servizio non verificabili",
+                      azione="controllare piano conservato, permessi e disponibilità del servizio")
     print(json.dumps(report, sort_keys=True))
 
 

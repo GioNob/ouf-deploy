@@ -148,7 +148,8 @@ class Recovery(unittest.TestCase):
         member.update(gate=dict(identity=dict(source="module-install", module="fixture")),
                       readiness=dict(timeoutSeconds=1, budgetSeconds=3))
         release = "a"*64
-        def resolve(gate, name, target, docker, context):
+        def resolve(gate, name, target, docker, context, *, locked, resume=None):
+            self.assertTrue(locked)
             context.update(planSha256=release)
             return dict(command=["fixture"], imageId="sha256:"+"d"*64)
         self.enterContext(patch.object(identity, "resolve", resolve))
@@ -208,7 +209,7 @@ class Recovery(unittest.TestCase):
         # install-ouf-a2 stages neither detach_guard nor its dependencies.
         for package, files in (("platform_restart", (*install.MODULES, "install", "recovery")),
                                ("module_release", ("__init__", "contract", "frame", "public_output",
-                                                   "fingerprints", "supervised_gate"))):
+                                                   "fingerprints", "supervised_gate", "history", "messages"))):
             folder = self.root / "tools" / package
             folder.mkdir(parents=True)
             for name in files:
@@ -370,7 +371,7 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         cmd = ["java", "-jar", "/app/app.jar"]
         gate = dict(entrypoint=supervised_gate.ENTRY, identity=dict(
             source="module-install", module="semantic", executorRoot=str(self.root)))
-        row = dict(cid="b"*64)
+        row = dict(cid="b"*64, running=False)
         docker.release_launch.return_value = dict(Id=row["cid"], Name="/fixture", Image="sha256:"+"a"*64,
                                                   Config=dict(Entrypoint=gate["entrypoint"], Cmd=cmd))
         policy = dict(modules=dict(semantic=dict(dockerSocket="/fixture")))
@@ -381,7 +382,7 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
             for failure in (FileNotFoundError, ValueError):
                 with self.subTest(failure=failure), patch("tools.semantic_lease_kernel_migration.boot_dispatcher.sealed_receipt",
                                                         side_effect=failure) as guard:
-                    result = identity.resolve(gate, "fixture", row, docker, {})
+                    result = identity.resolve(gate, "fixture", row, docker, {}, locked=True)
                     self.assertEqual(result["command"], cmd)
                     guard.assert_not_called()
             self.assertEqual(ordinary.call_count, 2)

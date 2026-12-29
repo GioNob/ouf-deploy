@@ -1,0 +1,24 @@
+{
+  "prefix": "<PREFISSO>-",
+  "roles": [
+    ["<DATABASE>", "postgres", 5432],
+    ["<ARCHIVIO>", "tcp", 9002],
+    ["<IDENTITA>", "http", 8080, "/<PERCORSO>"],
+    ["<GATEWAY>", "tcp", 9080],
+    ["<MODULO>", "java", 8080, "/actuator/health/readiness"],
+    ["<SERVER>", "mcp", 8080, "/health/ready"],
+    ["<CHATBOT>", "healthy", 8080]
+  ],
+  "stopSeconds": 180,
+  "runSeconds": 240,
+  "readySeconds": 240,
+  "r3": {
+    "head": "<NUMERO_INTERO>",
+    "install": "<RADICE_R3>",
+    "wrapper": "<WRAPPER>",
+    "pointer": "<PUNTATORE_G2>",
+    "volatile-rootfs-result": "<RICEVUTA_D042>",
+    "volatile-rootfs-result-sha256": "<SHA256>",
+    "volatile-source": "<SORGENTE_D042>"
+  }
+}

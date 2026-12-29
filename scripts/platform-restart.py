@@ -10,6 +10,7 @@ if Path(__file__).is_file():  # Repository entry point. A zipapp already contain
 
 from platform_restart.controller import Controller, claim_boot, incident, receipt, stamp
 from platform_restart.docker import Docker
+from module_release import messages
 from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require, sha
 
 
@@ -79,7 +80,7 @@ def main():
                         resume_after_stop(args.receipts, previous)
                     result = ctl.run("plan", action)
                     if result["status"] != "PLAN_READY":
-                        print("FERMO", result["reason"])
+                        print("FERMO", result["reason"], result.get("message") or messages.describe(result["reason"]))
                         return 1
                     args.mode, args.plan_sha256 = "apply", result["planSha256"]
                 if "recovery" in cfg and args.mode == "apply" and action == "stop":
@@ -100,9 +101,12 @@ def main():
                     monitor(ctl, "start", current)
         finally:
             os.close(fd)
-    except (OSError, ImportError, Held):
-        print("<3>PLATFORM_RESTART_CUSTODY_OR_IO_FAILED", file=sys.stderr)
+    except (OSError, ImportError, Held, ValueError, KeyError, TypeError) as error:
+        code = str(error) if isinstance(error, Held) else "PLATFORM_RESTART_CUSTODY_OR_IO_FAILED"
+        print("<3>" + code, messages.describe(code), file=sys.stderr)
         return 1
+    if result.get("reason"):
+        result.setdefault("message", messages.describe(result["reason"]))
     print(canonical(result).decode())
     if args.mode == "boot" and result["status"] == "HELD":
         if result["reason"] in ("STOP_REQUESTED", "BOOT_ALREADY_ATTEMPTED"):

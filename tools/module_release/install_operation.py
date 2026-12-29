@@ -715,7 +715,11 @@ def installation_plan(p, rt, plan, request, defaults, resume):
         previous = [frame_spec.path(path) for path in p["generation"].get("previousWritablePaths", [])]
         shared = [m["Source"] for m in request["HostConfig"]["Mounts"] if not m.get("ReadOnly")
                   and ("previousWritablePaths" not in p["generation"] or not frame_spec.disjoint(frame_spec.path(m["Source"]), previous))]
-        require(not shared, "SEPARATE_WRITABLE_PATHS " + ", ".join(shared))
+        # An empty inventory is only meaningful for an initial generation.
+        # approved_target verifies this bootstrap against the source instance.
+        if not previous and not p["generation"].get("bootstrapSha256"):
+            require(all(m.get("ReadOnly") for m in request["HostConfig"]["Mounts"]), "SEPARATE_WRITABLE_PATHS")
+        require(not shared, "SEPARATE_WRITABLE_PATHS")
         if "flyway" in p["migration"]:
             from .contract import jar_name
             from pathlib import PurePosixPath

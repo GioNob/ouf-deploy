@@ -1,0 +1,19 @@
+[Unit]
+Description=Avvio ordinato della piattaforma OUF senza R3
+Wants=network-online.target
+After=docker.service ouf-semantic-boot-guard.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# exec, not oneshot: a long start never holds back the rest of the boot.
+Type=exec
+ExecStart=/opt/ouf-power/scripts/ouf-accendi --avvio
+Restart=on-failure
+RestartSec=5min
+RestartSteps=4
+RestartMaxDelaySec=1h
+RuntimeMaxSec=3h
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
