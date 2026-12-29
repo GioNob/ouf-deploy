@@ -284,10 +284,10 @@ def check_dns_rdata(packet, kind, offset, end, suffixes):
 def dns_answers(packet, query, labels, *, download=False):
     check(len(packet) >= len(query) >= 17, "SEED_DNS")
     ident, flags, questions, answers, authority, additional = struct.unpack_from("!6H", packet)
-    # Require QR, standard opcode, zero reserved bit and NOERROR. AA is optional
+    # Require QR, standard opcode, zero reserved bit and NOERROR or SERVFAIL. AA is optional
     # because the link DNS can be a recursive resolver.
     check(ident == int.from_bytes(query[:2], "big") and flags & 0xF840 == 0x8000
-          and flags & 0x000F == 0 and questions == 1, "SEED_DNS")
+          and flags & 0x000F in (0, 2) and questions == 1, "SEED_DNS")
     suffixes = {}
     labels = tuple(labels)
     question, offset = dns_name(packet, 12, len(query), suffixes)
@@ -325,6 +325,10 @@ def dns_answers(packet, query, labels, *, download=False):
             addresses.add(str(ipaddress.IPv4Address(packet[offset:end])))
         offset = end
     check(offset == len(packet) and (download or len(addresses) <= 1), "SEED_DNS")
+    if flags & 0x000F == 2:
+        # Retry only a well-formed SERVFAIL without contradictory data.
+        check(not answers and not addresses and not flags & 0x0200, "SEED_DNS")
+        raise OSError("SEED_DNS_SERVFAIL")
     if flags & 0x0200:
         return None
     check(answers > 0, "SEED_DNS")

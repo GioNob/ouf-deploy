@@ -90,8 +90,28 @@ class Readers(unittest.TestCase):
             self.assertEqual(plan["reservedMiB"], 14720)
             self.assertEqual(plan["values"]["memoryMiB"], 1664)
             self.assertEqual(postgres.target(self.site, {"memoryMiB":1024})["values"]["sharedBuffersMiB"], 256)
+        with self.assertRaises(ValueError):
+            postgres.preview({"memoryMiB": 512})
+        with patch.object(postgres, "resources", return_value=(15500, 4)), self.assertRaises(ValueError):
+            postgres.target(self.site, {})
         with patch.object(postgres, "resources", return_value=(4096, 2)), self.assertRaises(ValueError):
             postgres.target(self.site, {})
+
+    def test_resume_postgres(self):
+        from scripts.a5 import destinazione
+        from tools.site_profile import postgres
+        path = self.tmp/"issued.json"
+        with patch.object(postgres, "resources", return_value=(16384, 4)):
+            first = destinazione.postgres_plan(self.site, path, {})["values"]
+        self.site["postgres"].update(first)
+        _write(path, self.site)
+        with patch.object(destinazione.m, "checked_file"), patch.object(postgres, "resources", return_value=(65536, 16)):
+            self.assertEqual(destinazione.postgres_plan(self.site, path, {})["values"], first)
+            with self.assertRaises(Stop):
+                destinazione.postgres_plan(self.site, path, {"memoryMiB":1024})
+        with patch.object(destinazione.m, "checked_file"), patch.object(postgres, "resources", return_value=(16000, 4)):
+            with self.assertRaises(Stop):
+                destinazione.postgres_plan(self.site, path, {})
 
     def test_features(self):
         from tools.site_profile import csv_config, first_features
@@ -103,6 +123,8 @@ class Readers(unittest.TestCase):
                             in first_features.FEATURES.values()))
         env = csv_config.mcp(self.site, self.ctx)
         self.assertEqual(env["OUF_ANALYSIS_CSV_LOCAL_LINKS_ENABLED"], "true")
+        self.assertEqual(env["OUF_MCP_TABLE_REVIEW_ENABLED"], "true")
+        self.assertEqual(env["OUF_ANALYSIS_RUN_ENABLED"], "false")
         actual = {}
         for role in ("onboarding", "ingestion", "udp"):
             props = csv_config.properties(self.site, self.ctx, role)
@@ -113,6 +135,65 @@ class Readers(unittest.TestCase):
             self.assertEqual({v for k, v in props.items() if "periodic-enabled" in k}, {"false"})
 
         self.assertEqual(actual, first_features.csv_decisions())
+
+    def test_feature_inventory_matches_first_install(self):
+        from tools.privileged_executor.gateway_policy import ROUTES
+        from tools.site_profile import csv_config, first_features as features, human, ontopia
+        ctx = self.ctx
+        ctx["exchange"]["PIN_CSV"] = {"from":"S", "to":"O", "method":"GET",
+                                       "path":"/api/internal/v2/onboarding/row-model/pin"}
+        sem = ontopia.properties(self.site, ctx, self.tmp, dict(namespaces=[], search={}))
+        ctx["tlsRows"] = {}
+        site, stage, _, _, _, profiles, extra = self.demo()
+        env = {r["name"]:r["value"] for r in profiles["mcp"]["install"]["env"]}
+        props = dict(line.split("=", 1) for line in (stage/"onboarding.properties").read_text().splitlines())
+        a = site["access"]
+        decisions = {key: features.enabled(key) for key in features.FEATURES}
+        observed = {
+            "openData": all(a["openData"]["switches"].values()),
+            "territory": all(a["openData"][k] for k in ("stableRowIds", "includeTerritorial")),
+            "external": sem["ouf.semantic.providers.schema-gov.enabled"] == "true" or "r3" in site,
+            "mirror": sem["ouf.semantic.providers.ontopia-mirror.enabled"] == "true"
+                      and sem["ouf.semantic.providers.source-policy"] == "MIRROR_ONLY",
+            "semantic": all(sem["ouf.semantic."+key] == "true" for key in (
+                "row-model.enabled", "row-model.v2-enabled", "row-model.remote-enabled",
+                "row-model.live-catalog", "row-model.families-enabled", "column-meaning-enabled",
+                "review-batch.enabled", "ontopia-publication.enabled")),
+            "picker": env["MCP_MANAGED_UPLOAD_ENABLED"] == "picker",
+            "certificates": props.get("ouf.onboarding.certificate-settings.enabled") == "true",
+            "tableReview": env["OUF_MCP_TABLE_REVIEW_ENABLED"] == "true",
+            "readers": set(extra["readers"]) == set(READERS),
+            "publication": ROUTES["public-open-data"].minimum is not None,
+            "reprocessing": any(k.startswith("MCP_REPROCESSING_") for k in env),
+            "run": env["OUF_ANALYSIS_RUN_ENABLED"] == "true",
+        }
+        for group in ("analysis", "mcp"):
+            observed[group] = all(env["OUF_"+group.upper()+"_"+key+"_ENABLED"] == "true"
+                                  for key in features.switches(group))
+        values = {k:v for role in ("onboarding", "udp", "ingestion")
+                  for k,v in csv_config.properties(site, ctx, role).items()}
+        for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "references"):
+            flags = {values[key if key.startswith("ouf.") else "ouf."+key] for key in features.switches(group)}
+            self.assertEqual(len(flags), 1, group)
+            observed[group] = flags == {"true"}
+        self.assertEqual(observed, decisions)
+        grants = self.plan["bundle"]["grants"]+self.plan["proposals"][0]["members"]
+        caps = {g["capabilityId"] for g in grants}
+        for key, option, page, required in [
+            ("certificates", "--certificate-settings", "onboarding/certificate-settings", [access.READ, access.MANAGE]),
+            ("tableReview", "--table-review", "table-review",
+             ["ouf.source.analysis.table-review."+op for op in ("read", "patch", "submit", "confirm")])]:
+            self.assertEqual(option in features.gateway_options(), decisions[key])
+            self.assertEqual(page in human.PAGES, decisions[key])
+            for cap in required:
+                self.assertEqual(cap in caps, decisions[key])
+                self.assertNotIn(cap, ctx["scopes"]["human"])
+        self.assertEqual("certificates" in a["clients"], decisions["certificates"])
+        self.assertEqual("client-certificates" in site["secrets"], decisions["certificates"])
+        self.assertEqual("ouf.workflow.table-review.mcp-url" in props, decisions["tableReview"])
+        for cap in ("codelist.doubt.read", "codelist.doubt.decide"):
+            self.assertIn(cap, ctx["scopes"]["ths"])
+            self.assertNotIn(cap, ctx["scopes"]["human"])
 
     def test_isolation(self):
         self.assertEqual(self.readers.keys(), set(READERS))

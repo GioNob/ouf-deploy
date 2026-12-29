@@ -17,6 +17,7 @@ import zipfile
 from tools.module_release import bootstrap, contract, flyway, frame, frame_spec, generation, instance, install_contract
 from tools.module_release.contract import digest, matches, SHA
 from tools.row_model_profiles import require, load, release
+from . import first_features
 from .generate import _package, _check_literals, _publish, _write, Invalid
 
 # Dockerfile, application.yml e contratti di avvio dei cinque publisher.
@@ -41,7 +42,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-FIRST_SECRETS = ACCESS_SECRETS + ("client-certificates",)
+FIRST_SECRETS = ACCESS_SECRETS + (("client-certificates",) if first_features.enabled("certificates") else ())
 
 
 def inputs(site, folder, inbox=None):
@@ -228,7 +229,7 @@ def application(site, module, row, staging, binds, ctx=None):
                     MCP_OIDC_TOKEN_ENDPOINT=issuer + "/protocol/openid-connect/token",
                     MCP_OIDC_CLIENT_SECRET_FILE=mount("mcp-client", "/private/client"),
                     MCP_FINGERPRINT_KEY_FILE=mount("mcp-fingerprint", "/private/fingerprint"),
-                    OUF_ANALYSIS_RUN_ENABLED="false")
+                    OUF_ANALYSIS_RUN_ENABLED=str(first_features.enabled("run")).lower())
         from tools.module_release import reprocessing
         env.update(reprocessing.options(site, binds))
         if ctx:

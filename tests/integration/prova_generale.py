@@ -726,11 +726,26 @@ def align(root, lab, plan, snapshot, initial=False, check=False, prepare_after=N
 
     with step.wait_budget(root/"authorization.wait"):
         for _ in range(2*plan["confirmations"]+9):
-            action = step.advance(plan, snapshot, lab.iam_state(plan), request,
+            iam = lab.iam_state(plan)
+            if not iam["bootstrap"]:
+                # Administrative GETs open new sessions. Persist the verified
+                # closure before issuing any new THS login.
+                stamp = contract.digest(plan).encode()
+                closed = root/"bootstrap-session.closed"
+                if not check:
+                    put(root/"bootstrap-scope.removed", stamp)
+                    if iam["bootstrapSessionClosed"]:
+                        put(closed, stamp)
+                if closed.exists():
+                    require(not closed.is_symlink() and closed.read_bytes() == stamp, "Ricevuta sessione diversa")
+                    iam["bootstrapSessionClosed"] = True
+            action = step.advance(plan, snapshot, iam, request,
                                   check=check or initial, prepare_after=prepare_after)
             op = action["action"]
             print("Authorization", op, flush=True)
             if op == "ALIGNED" or initial and op in ("PREPARE", "HUMAN_THS", "CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
+                if initial and not check:
+                    lab.close_session()  # The read-back itself used a new THS login.
                 return
             if check:
                 raise TimeoutError

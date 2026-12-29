@@ -30,19 +30,33 @@ def mcp(site, ctx):
                MCP_GATEWAY_PRIVATE_ENDPOINT=urls["private"], MCP_GATEWAY_PRIVATE_CA_FILE="/config/ca.pem",
                MCP_GATEWAY_PRIVATE_CERT_FILE="/config/mcp.pem", MCP_GATEWAY_PRIVATE_KEY_FILE="/config/mcp.key",
                MCP_OIDC_BASE_SCOPES="",
-               MCP_MANAGED_UPLOAD_ENABLED="picker", MCP_MANAGED_FILE_PICKER_URL=urls["public"] + "/trusted-human/managed-files/",
+               MCP_MANAGED_FILE_PICKER_URL=urls["public"] + "/trusted-human/managed-files/",
                MCP_TABLE_REVIEW_ORIGIN=urls["public"], MCP_CODELIST_GATEWAY_ENDPOINT=urls["exchange"],
                MCP_OPEN_DATA_PUBLIC_BASE_URL=ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"],
                OUF_ANALYSIS_TABLE_CATALOG_HASH=site["access"]["catalogHash"])
-    return env | mcp_features()
+    if first_features.enabled("picker"):
+        setting, = first_features.switches("picker")
+        key, value = setting.split("=")
+        env[key] = value
+    env.update(mcp_features())
+    if "nativeMode" not in site["access"]["control"]:
+        # Older profiles do not publish the protected table page.
+        env.pop("OUF_MCP_TABLE_REVIEW_ENABLED")
+    return env
 
 
 def mcp_features():
-    env = {}
+    env = {k:str(v).lower() for group in ("run", "tableReview")
+           for k, v in first_features.switches(group).items()}
     for family in ("analysis", "mcp"):
         for option, enabled in first_features.switches(family).items():
             env[f"OUF_{family.upper()}_{option}_ENABLED"] = str(enabled).lower()
     return env
+
+
+def table_review_url(site):
+    module = site["modules"]["mcp"]
+    return f"http://{module['container']}:{module['port']}"
 
 
 def properties(site, ctx, role):
@@ -86,6 +100,7 @@ def properties(site, ctx, role):
         # Additional local catalogue properties are bound after JAR verification.
         return flatten(root)
     version = first_features.enabled("csvVersion")
+    periodic = first_features.enabled("periodic")
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
@@ -129,7 +144,7 @@ def properties(site, ctx, role):
                          gateway_cert_sha256=pins["m8"], clock_skew_ms=2000),
                      "ouf.authorization.delegation": dict(key_file="/config/owner", workload=c["mcp"]),
                      "ouf.authorization.ths": dict(enabled=True, public_origin=public),
-                     "ouf.authorization.row-control.periodic-enabled": False,
+                     "ouf.authorization.row-control.periodic-enabled": periodic,
                      "ouf.workflow.ths.gateway-base-url": urls["services"], "ouf.resolution.ths.gateway-base-url": urls["services"],
                      "ouf.managed-file-picker.gateway-upload-url": public + "/api/managed-sources/v1/files"})
         udp = data["bindings"]["ouf.udp.open-data"]
@@ -142,10 +157,12 @@ def properties(site, ctx, role):
             csv_meaning_review_enabled=True, codelist_doubts=dict(enabled=True), open_data=opened, staging=s3,
             semantic=dict(gateway_url=urls["services"], token_file=tokens+"semantic"), preview=dict(cursor_key_file="/config/cursors"),
             object_store=dict(gateway_base_url=urls["services"], token_file=tokens+"objects"),
-            row_control=dict(enabled=True, periodic_enabled=False, issuer=issuer, audience=aud,
+            row_control=dict(enabled=True, periodic_enabled=periodic, issuer=issuer, audience=aud,
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
                              csv_gateway_cert_sha256=pins["gateway"]))
-        if "tlsRows" in ctx:
+        if "nativeMode" in a["control"] and first_features.enabled("tableReview"):
+            root["ouf.workflow.table-review.mcp-url"] = table_review_url(site)
+        if "tlsRows" in ctx and "certificateSettings" in a:
             rows = {k: dict(days=v["days"], advance=v["advance"]) if v["adapter"] == "storage"
                     else "watch" if v["adapter"] == "watch" else "managed" for k, v in ctx["tlsRows"].items()}
             root["ouf.onboarding"]["certificate_settings"] = dict(enabled=True, rows=json.dumps(rows, sort_keys=True),
@@ -161,7 +178,7 @@ def properties(site, ctx, role):
             search=dict(tenant_id=tenant, issuer=issuer, audience=aud, workload=c["mcp"], owner_key_file="/config/owner"),
             execution=dict(enabled=True, gateway_url=private, token_file=tokens+"base",
                            csv_token_directory=tokens+"csv", gateway_certificate_sha256=gw),
-            deferred_visibility=dict(enabled=True, csv_local_key_enabled=True, csv_max_rows=csv.ROWS, periodic_enabled=False),
+            deferred_visibility=dict(enabled=True, csv_local_key_enabled=True, csv_max_rows=csv.ROWS, periodic_enabled=periodic),
             open_data=data["bindings"]["ouf.udp.open-data"], csv_version=dict(enabled=version))
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
             root["ouf.udp"][key] = dict(enabled=True)
@@ -174,7 +191,7 @@ def properties(site, ctx, role):
             execution=dict(enabled=True), lot_bulk=dict(enabled=True),
             gateway_read=dict(enabled=True, issuer=issuer, audience=aud, workload=c["mcp"], key_file="/config/owner"),
             mapping_bundle=dict(enabled=True, controls_enabled=True, csv_local_key_enabled=True, links_choice=True,
-                periodic_enabled=False, csv_version_enabled=version, token_directory=tokens+"api",
+                periodic_enabled=periodic, csv_version_enabled=version, token_directory=tokens+"api",
                 csv_token_directory=tokens+"csv", exchange_gateway_url=exchange, gateway_certificate_sha256=gw,
                 client_certificate_sha256="sha256:"+pins[role], ingestion_reader=c[role], udp_reader=c["udp"],
                 onboarding_client=c["onboarding"], authorization_client=c["authorization"],

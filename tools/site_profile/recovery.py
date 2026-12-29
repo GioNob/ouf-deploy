@@ -148,10 +148,9 @@ def compile_profile(batch, state, binary, docker_factory=Docker):
     return result
 
 
-def maintenance_units(cid):
-    """Run inside the verified MCP generation, inheriting its workload, mounts and cgroup."""
-    import re
-    require(isinstance(cid, str) and re.fullmatch("[0-9a-f]{64}", cid), "Identità MCP non valida")
+def maintenance_units(python, digest):
+    require(profile.HEX.fullmatch(digest), "Impronta manutenzione MCP non valida")
+    worker = STATE / "mcp_maintenance.py"
     return {
         "ouf-mcp-maintenance.service": (
             "[Unit]\nDescription=Riconcilia gli esiti incerti di MCP\n"
@@ -160,8 +159,8 @@ def maintenance_units(cid):
             "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nUMask=0077\n"
             "StandardOutput=null\nStandardError=null\n"
             f"ExecStartPre=/usr/bin/sha256sum --check --status {DEST}/boot.sha256\n"
-            "ExecStart=/usr/bin/docker exec --user 10005:10005 --env MCP_MAINTENANCE_BATCH=50 "
-            f"--env MCP_MAX_UNKNOWN_HOLD=24h {cid} /usr/local/bin/ouf-mcp maintenance-worker --once\n"),
+            f"ExecStartPre=/bin/sh -ec 'echo \"{digest}  {worker}\" | /usr/bin/sha256sum --check --status'\n"
+            f"ExecStart={python} -I -B {worker}\n"),
         "ouf-mcp-maintenance.timer": (
             "[Unit]\nAfter=ouf-platform-start.service\n[Timer]\nOnActiveSec=10s\n"
             "OnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"),
@@ -176,7 +175,8 @@ def launchers(meta):
     verify = f"{meta['checksum']} --check --status {DEST}/boot.sha256"
     files = {}
     if "maintenance" in meta:
-        files.update({UNITS/name: data.encode("ascii") for name, data in maintenance_units(meta["maintenance"]).items()})
+        units = maintenance_units(py, meta["maintenance"])
+        files.update({UNITS/name: data.encode("ascii") for name, data in units.items()})
     for name, mode in (("ouf-accendi", "start"), ("ouf-spegni", "stop"), ("ouf-stato", "status")):
         script = "#!/bin/sh\nset -eu\n" + verify + "\n"
         if mode == "status":
@@ -321,7 +321,8 @@ def finish(folder):
         reader = STATE / "renewal_state.py"
         install.publish(reader, Path(__file__).with_name(reader.name).read_bytes(), 0o600)
         args.renewals = [str(reader), str(folder.resolve()), install.filehash(folder/"d213.json")]
-        generation = cfg["generation"]
-        args.maintenance = generation["active"][generation["roles"]["mcp"]]
+        worker = STATE / "mcp_maintenance.py"
+        install.publish(worker, Path(__file__).with_name(worker.name).read_bytes(), 0o600)
+        args.maintenance = install.filehash(worker)
         activate(args, commit)
 

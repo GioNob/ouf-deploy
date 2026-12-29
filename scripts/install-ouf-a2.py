@@ -659,7 +659,7 @@ def finish_recovery(profile):
         paths = ["scripts/platform-restart.py", "ops/vps/systemd/ouf-platform-start.service",
                  "config/site-profile/profile.schema.json", "tools/row_model_profiles/__init__.py"]
         for package, modules in {
-            "site_profile": "__init__ schema recovery window renewal_state",
+            "site_profile": "__init__ schema recovery window renewal_state mcp_maintenance",
             "module_release": "__init__ contract frame public_output fingerprints supervised_gate history messages",
             "platform_restart": "__init__ profile controller docker identity recovery install",
         }.items():

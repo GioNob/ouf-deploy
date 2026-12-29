@@ -169,6 +169,10 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
     require(compact(db["roles"]) == compact(expected), "Ruoli diversi")
     if iam["bootstrap"] is not False:
         return dict(action="REMOVE_TEMPORARY_SCOPE", scope=BOOT, client=plan["clients"][BOOT_CLIENT])
+    if type(iam.get("bootstrapSessionClosed")) is not bool:
+        raise TimeoutError
+    if not iam["bootstrapSessionClosed"]:
+        return dict(action="CLOSE_BOOTSTRAP_SESSION", client=plan["clients"][BOOT_CLIENT])
     ref = bundle["bundleId"] + ":" + str(version)
     if published is not None:
         if not published or published.get("status") == "RETRY" or published["policy"]["version"] != version:
@@ -254,7 +258,8 @@ def advance(plan, snapshot, iam, request, *, check=False, prepare_after=None):
     """Reread the database before retrying an uncertain POST, then use GET by ID."""
     db = snapshot()
     active = {}
-    if db and db.get("active") and iam and iam.get("bootstrap") is False:
+    if (db and db.get("active") and iam and iam.get("bootstrap") is False
+            and iam.get("bootstrapSessionClosed") is True):
         active = request(dict(method="GET", path=API+"/policies/active"))
     action = next_action(plan, db, iam, active, prepare_after=prepare_after)
     if action["action"] == "READ_PROPOSAL":

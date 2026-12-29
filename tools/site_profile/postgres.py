@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 from tools.module_release import pg_capacity
-from . import evidence, recovery
+from . import evidence, minima, recovery
 
 
 def resources():
@@ -28,6 +28,10 @@ def resources():
     return ram >> 20, cpus
 
 
+def preview(pins):
+    return pg_capacity.preview(pins, floor=minima.LIMITS["postgres"][0])
+
+
 def target(site, pins):
     cfg = recovery.DEFAULTS | site["recovery"]
     used = sum(cfg[k] for k in recovery.DEFAULTS)
@@ -35,4 +39,7 @@ def target(site, pins):
     used += sum(row["memoryMiB"] for row in site["modules"].values())
     used += sum(row["memoryMiB"] for row in evidence.profiles(site).values())
     used += site["access"]["storage"]["memoryBytes"] >> 20
-    return pg_capacity.plan(*resources(), reserved=used, pins=pins)
+    plan = pg_capacity.plan(*resources(), reserved=used, pins=pins)
+    if plan["values"]["memoryMiB"] < minima.LIMITS["postgres"][0]:
+        raise ValueError("PostgreSQL: memoria insufficiente per la prima installazione")
+    return plan

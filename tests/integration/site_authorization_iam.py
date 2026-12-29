@@ -16,7 +16,7 @@ def project(plan, get):
     for name in sorted(roles):
         if not any(r["name"] == name for r in get("roles", "name", "search="+name)):
             raise TimeoutError
-    temporary = False
+    temporary, closed = False, False
     managed = {s for scopes in plan["scopes"].values() for s in scopes if s != "profile"} | {BOOT}
     for role, name in plan["clients"].items():
         clients = get("clients", "id,clientId,enabled,attributes,consentRequired", "clientId="+name)
@@ -35,6 +35,10 @@ def project(plan, get):
         require(BOOT not in defaults and (role == BOOT_CLIENT or BOOT not in optional), "Scope di avvio improprio")
         if role == BOOT_CLIENT:
             temporary = BOOT in optional
+            if not temporary:
+                sessions = get(prefix+"user-sessions", "id", "max=1")
+                require(isinstance(sessions, list), "Sessioni THS non verificabili")
+                closed = not sessions
         if role == "human":
             expected = set(plan["scopes"][role])
             unexpected = defaults | (optional - expected) | (optional & THS_ONLY)
@@ -51,7 +55,7 @@ def project(plan, get):
         require(not actual - expected - {BOOT}, "Scope applicativo inatteso per "+role)
         if expected - actual:
             raise TimeoutError
-    return dict(issuer=plan["issuer"], roles=sorted(roles), bootstrap=temporary)
+    return dict(issuer=plan["issuer"], roles=sorted(roles), bootstrap=temporary, bootstrapSessionClosed=closed)
 
 
 def main():

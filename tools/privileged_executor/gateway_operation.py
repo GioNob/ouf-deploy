@@ -143,7 +143,9 @@ def chatbot_routes(projection, values, state, uninstalled=()):
              and body.get("host") == values.get(route.host)
              and body.get("methods") == route.methods.split()
              and ("uri" in body) != ("uris" in body)
-             and body.get("uris", [body.get("uri")]) == list(route.paths)
+             and (body.get("uris", [body.get("uri")]) == list(route.paths)
+                  or item["id"] == "trusted-human-onboarding-review"
+                  and body.get("uris") == [*route.paths, "/trusted-human/table-review/*"])
              and type(body.get("status", 1)) is int and body.get("status", 1) in (0, 1), code)
         if route.service:
             upstream = body.get("upstream")

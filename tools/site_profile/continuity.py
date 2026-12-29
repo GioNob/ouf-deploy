@@ -341,6 +341,7 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
                 and routes["mcp-generic-recovery"].get("status", 1) == 1
                 and env["MCP_GATEWAY_RECOVERY_ENDPOINT"] == access.origins(site)["services"]+"/internal/capabilities/v1/recovery"
                 and "worker.RunOnce(" in main and "maintenance-worker" in main, "Manutenzione MCP")
+    if "source.onboarding.read" in result and "certificateSettings" in a:
         token(site, staging, plan, "certificates", "settings", access.READ, site["root"]+"/certificate-tokens")
         service_grant("certificates", access.READ)
         require(("onboarding", "GET", "/internal/certificate-settings/v1") in handlers,

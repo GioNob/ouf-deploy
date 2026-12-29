@@ -66,7 +66,7 @@ class Authorization(unittest.TestCase):
         return next_action(self.plan, self.db, self.iam)
 
     def published(self, count=0):
-        self.iam["bootstrap"] = False
+        self.iam.update(bootstrap=False, bootstrapSessionClosed=True)
         self.db.update(active=copy.deepcopy(self.plan["bundle"]), closed=True, versions=count+1, drafts=[], roles=[],
                        bindings=[dict(tenant=self.plan["tenant"], issuer=self.plan["issuer"],
                                       role=ROLES["amministratore"], revision=0)])
@@ -323,6 +323,43 @@ class Authorization(unittest.TestCase):
         self.iam["bootstrap"] = True
         self.assertEqual(self.advance(), dict(action="REMOVE_TEMPORARY_SCOPE", scope=auth.BOOT,
                                               client=self.plan["clients"]["ths"]))
+
+    def test_interruption_after_delete(self):
+        from tools.site_profile import authorization_step as step
+        from unittest.mock import Mock
+        self.published()
+        self.iam["bootstrapSessionClosed"] = False
+        request = Mock()
+        self.assertEqual(step.advance(self.plan, lambda:self.db, self.iam, request)["action"], "CLOSE_BOOTSTRAP_SESSION")
+        request.assert_not_called()
+        del self.iam["bootstrapSessionClosed"]
+        with self.assertRaises(TimeoutError):
+            self.advance()
+        self.iam["bootstrapSessionClosed"] = True
+        self.assertEqual(self.advance()["action"], "PREPARE")
+
+    def test_resume_after_logout_and_before_readback(self):
+        from unittest.mock import Mock
+        import prova_generale
+        self.published()
+        lab = Mock()
+        lab.iam_state.side_effect = [dict(self.iam, bootstrapSessionClosed=False), self.iam]
+        def interrupted(action, plan):
+            self.assertEqual(action["action"], "CLOSE_BOOTSTRAP_SESSION")
+            raise TimeoutError
+        lab.execute.side_effect = interrupted
+        with self.assertRaises(TimeoutError):
+            prova_generale.align(self.root, lab, self.plan, lambda:self.db, initial=True)
+        self.assertTrue((self.root/"bootstrap-scope.removed").exists())
+        self.assertFalse((self.root/"bootstrap-session.closed").exists())
+        resume = load(self.root/"authorization.wait")["resume"]
+        active = dict(policy=self.db["active"], policyRef=self.plan["bundle"]["bundleId"]+":1")
+        with patch("time.time", return_value=resume), \
+                patch("tools.site_profile.authorization_step.administrative", return_value=active) as read:
+            prova_generale.align(self.root, lab, self.plan, lambda:self.db, initial=True)
+        read.assert_called_once()
+        lab.execute.assert_called_once()
+        self.assertTrue((self.root/"bootstrap-session.closed").exists())
 
     def test_no_blind_registration(self):
         item = dict(ownerRef="authorization", descriptor=dict(capabilityId=auth.ADMIN))
@@ -602,12 +639,15 @@ class Authorization(unittest.TestCase):
         optional = {clients[c]: list(self.plan["scopes"].get(k, [])) for k, c in self.plan["clients"].items()}
 
         attributes = {}
+        sessions = [{"id":"synthetic"}]
         def get(path, fields, query=None):
             if path == "roles":
                 return [{"name": query.split("=")[1]}]
             if path == "clients":
                 name = query.split("=")[1]
                 return [dict(clientId=name, id=clients[name], enabled=True, consentRequired=False, attributes=attributes)]
+            if path.endswith("user-sessions"):
+                return sessions
             if path.endswith("default-client-scopes"):
                 return []
             return [dict(name=v) for v in optional[path.split("/")[1]]]
@@ -618,6 +658,9 @@ class Authorization(unittest.TestCase):
         self.assertTrue(project(self.plan, get)["bootstrap"])
         pages.remove(auth.BOOT)
         self.assertFalse(project(self.plan, get)["bootstrap"])
+        self.assertFalse(project(self.plan, get)["bootstrapSessionClosed"])
+        sessions.clear()
+        self.assertTrue(project(self.plan, get)["bootstrapSessionClosed"])
         attributes["tls.client.certificate.bound.access.tokens"] = "true"
         with self.assertRaises(ValueError):
             project(self.plan, get)

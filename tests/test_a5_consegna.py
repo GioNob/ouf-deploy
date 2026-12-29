@@ -69,6 +69,7 @@ def publisher(folder, site):
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
         if name == "trusted-human-onboarding-review":
+            body["uris"] = [body.pop("uri"), "/trusted-human/table-review/*"]
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
             body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]

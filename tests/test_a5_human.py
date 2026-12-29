@@ -37,12 +37,21 @@ class FirstSite(unittest.TestCase):
 
     def test_first_site_certificates(self):
         s = self.render()
+        from tools.site_profile import first_features
+        self.assertTrue(first_features.enabled("certificates"))
         self.assertTrue(s["access"]["certificateSettings"]["enabled"])
         self.assertIn("client-certificates", s["secrets"])
-        self.assertIn("--certificate-settings", delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"])
+        options = first_features.gateway_options(delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"])
+        for option in ("--certificate-settings", "--table-review"):
+            self.assertEqual(options.count(option), 1)
         self.assertIn("catalogue/certificate-settings-capabilities.json", delivery.kit.SOURCES["onboarding"])
         bundle = self.published(s)
         page = next(r["body"] for r in bundle["resources"] if r["id"] == "trusted-human-onboarding-review")
+        paths = page["uris"]
+        page["uris"] = paths[:1]
+        with self.assertRaisesRegex(ValueError, "table-review"):
+            access.transport(s, bundle)
+        page["uris"] = paths
         page.pop("vars", None)
         with self.assertRaisesRegex(ValueError, "certificate-settings"):
             access.transport(s, bundle)
@@ -62,6 +71,8 @@ class FirstSite(unittest.TestCase):
                           ("ouf.ingestion.quarantine.retry", a["operatorRole"]),
                           ("udp.materialization.retry", a["operatorRole"]),
                           ("resolution.issue.read", a["operatorRole"]), ("resolution.match.approve", a["operatorRole"]),
+                          ("codelist.doubt.read", "esperto"), ("codelist.doubt.decide", "esperto"),
+                          ("ouf.source.analysis.table-review.confirm", "csv"),
                           (access.MANAGE, self.p["adminRole"])):
             with self.subTest(cap=cap):
                 self.assertEqual([(g["constraints"]["externalRoleRef"], g["validUntil"]) for g in rows
@@ -145,7 +156,7 @@ class FirstSite(unittest.TestCase):
         plan["scopes"]["certificates"] = fixture.plan["scopes"]["certificates"]
         continuity.token(site, stage, plan, "certificates", "settings", access.READ, site["root"]+"/certificate-tokens")
         routes = {r["id"]:r["body"] for r in json.loads((stage/"gateway.json").read_bytes())["resources"]}
-        routes[human.REVIEW]["vars"] = [["uri","~~","^/trusted-human/onboarding/(?!source-api/(?!row-model/)).*$"]]
+        routes[human.REVIEW]["vars"] = [["uri","~~","^/trusted-human/(?:onboarding/(?!source-api/(?!row-model/))|table-review/).*$"]]
         handlers = {("onboarding","POST","/api/internal/v1/authorization/analysis-mandates/{action:issue|admit|revoke}")}
         for name, page in human.MATRIX.items():
             if name in human.PAGES:
@@ -165,6 +176,9 @@ class FirstSite(unittest.TestCase):
             surfaces.check(site, stage, plan, routes, handlers, lambda service:site["modules"][service], result)
         verify()
         doc = json.loads((stage/"pagine.json").read_bytes())
+        self.assertIn("table-review", result["source.analysis.read"]["pages"])
+        self.assertNotIn("table-review", doc["disabled"])
+        self.assertTrue(set(human.PAGES["table-review"].decide) <= fixture.ctx["scopes"]["ths"])
         src = Mock(site=site)
         src.document.side_effect = {"pagine.json":doc,"strumenti.json":result}.__getitem__
         active = dict(plan["bundle"],version=2,grants=plan["bundle"]["grants"]+plan["proposals"][0]["members"])
@@ -181,15 +195,51 @@ class FirstSite(unittest.TestCase):
             verify()
         routes[rid]["status"] = 1
         props = stage/"onboarding.properties"
-        props.write_bytes(props.read_bytes().replace(b"certificate-settings.enabled=true", b"certificate-settings.enabled=false"))
+        original = props.read_bytes()
+        props.write_bytes(original.replace(b"table-review.mcp-url=", b"table-review.missing="))
+        with self.assertRaisesRegex(ValueError,"table-review"):
+            verify()
+        props.write_bytes(original.replace(b"certificate-settings.enabled=true", b"certificate-settings.enabled=false"))
         with self.assertRaisesRegex(ValueError,"certificate-settings"):
             verify()
 
     def test_maintenance(self):
-        units = recovery.maintenance_units("a"*64)
+        units = recovery.maintenance_units("/usr/bin/python3", "b"*64)
         self.assertIn("OnUnitInactiveSec=30s", units["ouf-mcp-maintenance.timer"])
         service = units["ouf-mcp-maintenance.service"]
-        for term in ("10005:10005", "a"*64, "maintenance-worker --once", "TimeoutStartSec=", "MemoryMax="):
+        for term in ("mcp_maintenance.py", "b"*64, "TimeoutStartSec=", "MemoryMax="):
             self.assertIn(term, service)
-        with self.assertRaises(ValueError):
-            recovery.maintenance_units("mcp")
+        self.assertNotIn("a"*64, service)
+
+    def test_current_mcp_under_lock(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock, patch
+        from tools.site_profile import mcp_maintenance as worker
+        events = []
+        @contextmanager
+        def lock(*args):
+            events.append("lock")
+            yield
+            events.append("unlock")
+        runtime = Mock()
+        runtime.command.side_effect = lambda *a: events.append("inspect") or current
+        runtime.inspect.return_value = dict(name="lab-mcp", running=True, restarting=False)
+        def verify(module, name, cid, context):
+            events.append("verify")
+            self.assertEqual((module, name, cid), ("mcp", "lab-mcp", current))
+            context["planSha256"] = "d"*64
+        cfg = dict(generation=dict(roles=dict(mcp="lab-mcp")),docker=dict(path="/usr/bin/docker"), dockerSocket="/run/mock")
+        with patch.object(worker.identity, "release_locks", lock), \
+                patch.object(worker.identity, "check_release", side_effect=verify) as check, \
+                patch.object(worker.subprocess, "run", side_effect=lambda *a, **k: events.append("worker")) as run:
+            for current in ("a"*64, "c"*64):
+                events.clear()
+                worker.execute(cfg, runtime)
+                self.assertEqual(events, ["lock", "inspect", "verify", "worker", "unlock"])
+                command = run.call_args.args[0]
+                self.assertEqual(command[-4:], [current, "/usr/local/bin/ouf-mcp", "maintenance-worker", "--once"])
+                self.assertIn("10005:10005", command)
+            check.side_effect = ValueError
+            with self.assertRaises(ValueError):
+                worker.execute(cfg, runtime)
+            self.assertEqual(run.call_count, 2)

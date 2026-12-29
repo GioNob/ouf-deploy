@@ -20,6 +20,23 @@ class Clock(unittest.TestCase):
 
 
 class DNS(unittest.TestCase):
+    def test_servfail_only_on_consistent_empty_response(self):
+        for flags, record, ok in [(0x8182, False, True), (0x8183, False, False),
+                                  (0x8182, True, False), (0x8180, True, False)]:
+            def exchange(server, query, until):
+                answer = bytes.fromhex("c00c00010001000000200004c0000201")
+                return (query[:2]+struct.pack("!5H", flags if not server else 0x8180,
+                        1, int(server or record), 0, 0)+query[12:]+
+                        (answer if server else answer[:-1]+b"x" if record else b""))
+            with patch.object(seed, "dns_servers", return_value=[0, 1]), \
+                    patch.object(seed, "dns_exchange", side_effect=exchange) as query:
+                if ok:
+                    seed.check_dns("host.test", "192.0.2.1", "eth0", 2)
+                else:
+                    with self.assertRaises(seed.Held):
+                        seed.check_dns("host.test", "192.0.2.1", "eth0", 2)
+                self.assertEqual(query.call_count, 2 if ok else 1)
+
     def test_closed_link_and_declared_names(self):
         seen = []
 
@@ -178,6 +195,40 @@ class Readers(unittest.TestCase):
         self.assertIn("udp", mains)
         with self.assertRaisesRegex(ValueError, "LotReferenceFeed"):
             endpoints.inventory("udp", package("||"), {})
+
+    def test_constructor_feed(self):
+        def u(n, size=2):
+            return n.to_bytes(size, "big")
+
+        def package(key="ouf.udp.references.enabled", read="getProperty", branch="9a", gate="99"):
+            pool = ["Code", "<init>", "()V", "tick", key, b"\x08"+u(5),
+                    "org/springframework/core/env/Environment", b"\x07"+u(7), read,
+                    "(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;",
+                    b"\x0c"+u(9)+u(10), b"\x0b"+u(8)+u(11),
+                    "java/lang/Boolean", b"\x07"+u(13), "booleanValue", "()Z",
+                    b"\x0c"+u(15)+u(16), b"\x0a"+u(14)+u(17),
+                    "sample/LotReferenceFeed", b"\x07"+u(19), "enabled", "Z",
+                    b"\x0c"+u(21)+u(22), b"\x09"+u(20)+u(23), "valueOf",
+                    "(Z)Ljava/lang/Boolean;", b"\x0c"+u(25)+u(26), b"\x0a"+u(14)+u(27)]
+            def method(name, ops):
+                code = bytes.fromhex(ops)
+                payload = u(5)+u(4)+u(len(code),4)+code+bytes(4)
+                return u(0)+u(name)+u(3)+u(1)+u(1)+u(len(payload),4)+payload
+            raw = (bytes.fromhex("cafebabe00000041")+u(len(pool)+1)
+                   + b"".join(b"\x01"+u(len(s))+s.encode() if isinstance(s,str) else s for s in pool)
+                   + u(0)+u(20)+bytes(6)+u(2)
+                   + method(2, "2a2d1206120e04b8001cb9000c0400c0000eb60012"+gate+"000704a7000403b50018b1")
+                   + method(4, "2ab40018"+branch+"0004b1b1")+u(0))
+            buf = BytesIO()
+            with ZipFile(buf, "w") as jar:
+                jar.writestr("org/springframework/boot/loader/launch/PropertiesLauncher.class", b"loader")
+                jar.writestr("BOOT-INF/classes/sample/UdpAcquisitionReadApplication.class", b"Lsample/AcquisitionEvidenceApi;")
+                jar.writestr("BOOT-INF/classes/sample/LotReferenceFeed.class", raw)
+            return buf.getvalue()
+        endpoints.inventory("udp", package(), {})
+        for kw in [dict(key="other"), dict(read="log"), dict(branch="99"), dict(gate="9a")]:
+            with self.assertRaisesRegex(ValueError, "LotReferenceFeed"):
+                endpoints.inventory("udp", package(**kw), {})
 
     def test_missing_lot_reader(self):
         buf = BytesIO()

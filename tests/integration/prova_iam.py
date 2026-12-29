@@ -36,13 +36,17 @@ class Lab(Session):
         scopes = self.admin(path+"/optional-client-scopes").json()
         target, = [s for s in scopes if s["name"] == step.BOOT]
         self.admin(path+"/optional-client-scopes/"+target["id"], "DELETE")
+
+    def close_session(self):
         user, = self.admin("users?exact=true&username=amministratore").json()
-        self.admin("users/"+user["id"]+"/logout", "POST")
+        self.admin("users/"+uuid(user["id"])+"/logout", "POST")
 
     def execute(self, action, plan):
         op = action["action"]
         if op == "REMOVE_TEMPORARY_SCOPE":
             self.remove_scope()
+        elif op == "CLOSE_BOOTSTRAP_SESSION":
+            self.close_session()
         elif op == "HUMAN_THS":
             # The administrator of the disposable laboratory decides on the real page's API.
             # send() refuses every address outside it: on a site only a person can confirm.

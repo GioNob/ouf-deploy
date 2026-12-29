@@ -41,7 +41,9 @@ FEATURES = {
     "semantic": (True, "A5", "Proposte e verifica sul catalogo locale.",
                  "row-model v2 remote live-catalog families column-meaning review-batch ontopia-publication"),
     "picker": (True, "A5", "Caricamento gestito dal selettore.", "MCP_MANAGED_UPLOAD_ENABLED=picker"),
-    "certificates": (False, "A5", "Impostazioni utente dei certificati assenti dal profilo iniziale.",
+    "tableReview": (True, "A5", "Revisione protetta dei fogli Excel e delle tabelle.",
+                    "OUF_MCP_TABLE_REVIEW_ENABLED"),
+    "certificates": (True, "1041", "Lettura dei tempi e modifica da parte dell’amministratore.",
                      "certificateSettings"),
     "readers": (True, "A5", "Verifica dell'acquisizione senza scritture.", "Ingestion UDP"),
     "vocabularies": (True, "A5", "Prima acquisizione, verifica e recupero dei vocabolari.",
@@ -74,6 +76,18 @@ def switches(name):
     return dict.fromkeys(members.split(), state)
 
 
+def review_paths():
+    paths = ["/trusted-human/onboarding/*"]
+    if enabled("tableReview"):
+        paths.append("/trusted-human/table-review/*")
+    return paths
+
+
+def gateway_options(options=()):
+    flags = {"--certificate-settings": "certificates", "--table-review": "tableReview"}
+    return [arg for arg in options if arg not in flags] + [arg for arg, key in flags.items() if enabled(key)]
+
+
 def open_data(template):
     values = switches("openData")
     require(template.keys() == values.keys(), "Interruttore open data senza decisione")
@@ -93,7 +107,7 @@ def csv_decisions():
     return values
 
 
-def check_reference_condition(annotations):
+def check_reference_condition(annotations, guarded=False):
     key, = switches("references")
     spring = "Lorg/springframework/boot/autoconfigure/condition/ConditionalOn"
     expression = annotations.get(spring+"Expression;", {}).get("value", "")
@@ -107,5 +121,5 @@ def check_reference_condition(annotations):
     tests = [re.fullmatch(positive, term) for term in conjuncts]
     matches = all(tests) and key in {test[1] for test in tests}
     require(not enabled("references") and
-            (matches or key in names and prop.get("havingValue", "true") == "true"),
+            (guarded or matches or key in names and prop.get("havingValue", "true") == "true"),
             "Distinta UDP: verificare la condizione LotReferenceFeed e "+key)

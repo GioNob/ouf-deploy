@@ -118,7 +118,9 @@ def role_specs(roles):
         return ROLES
     result = dict(ROLES)
     title, action, _, caps = result["titolare"]
-    caps = [c for c in caps.split() if not c.startswith("ouf.source.analysis.table-review.")]
+    from . import first_features
+    caps = [c for c in caps.split() if first_features.enabled("tableReview")
+            or not c.startswith("ouf.source.analysis.table-review.")]
     result["titolare"] = (title, action+" e decide le proposte semantiche",
                            "Può approvare, rifiutare, chiedere modifiche e ottenere il link per le proprie lavorazioni.",
                            " ".join([*caps, human.REJECT, human.RUN_LINK]))
@@ -458,7 +460,8 @@ def finish(site, ctx, staging, plan):
         plan["clients"], scopes, site["audience"], plan["tenant"], ctx["urls"]["public"]+"/login/oauth2/code/ouf-ths",
         temporary=dict(client=plan["clients"][BOOT_CLIENT], scope=BOOT,
                        istruzioni="Creare se assente, assegnare come facoltativo solo per la prima pubblicazione. "
-                                  "Rimuovere al passo REMOVE_TEMPORARY_SCOPE e chiudere la sessione."))
+                                  "Rimuovere al passo REMOVE_TEMPORARY_SCOPE. Al passo CLOSE_BOOTSTRAP_SESSION "
+                                  "chiudere la sessione THS e verificarne la fine."))
     plan["audience"] = site["audience"]
     _write(staging / "authorization.json", plan)
 

@@ -56,7 +56,7 @@ def inventory(spec, *, external_iam=False, bench=False):
 
 def applications(site, profiles, readers, directory, gateway, instance):
     """Check the rendered files and bindings, independently of their generators."""
-    from . import access, csv_limits, evidence
+    from . import access, csv_config, csv_limits, evidence
     from tools.module_release import generation, reprocessing
     from tools.module_release.instance import hba_rules
     from .d213 import sha
@@ -103,7 +103,8 @@ def applications(site, profiles, readers, directory, gateway, instance):
                 and profiles[role]["migration"]["flyway"].get("passwordFiles") is True,
                 "Credenziale DB su file richiesta")
     mcp = env("mcp")
-    require(mcp["MCP_MANAGED_UPLOAD_ENABLED"] == "picker"
+    require(csv_config.mcp_features().items() <= mcp.items()
+            and mcp["MCP_MANAGED_UPLOAD_ENABLED"] == "picker"
             and {k:v for k,v in mcp.items() if k.startswith(reprocessing.PREFIX)} == reprocessing.options(site, []),
             "Configurazione MCP")
     hba = hba_rules(instance).splitlines()
