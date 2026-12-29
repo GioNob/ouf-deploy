@@ -1235,6 +1235,7 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(profile.Held):
             profile.validate_generation(cfg)
         cfg["levels"].reverse()
+        cfg["receipts"] = self.enterContext(tempfile.TemporaryDirectory())
         controller = Controller(cfg, "a"*64, engine)
         with patch("tools.platform_restart.identity.resolve", return_value=dict(imageId="test")):
             self.assertFalse(controller.plan("start")["reasons"])

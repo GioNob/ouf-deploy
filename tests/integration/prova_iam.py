@@ -15,97 +15,12 @@ from site_authorization_iam import project
 RETURN = "http://127.0.0.1/return"
 
 
-def mapper(name, kind, **settings):
-    return dict(name=name, protocol="openid-connect", protocolMapper="oidc-"+kind+"-mapper",
-                config={"access.token.claim":"true", "introspection.token.claim":"true", **settings})
-
-
-def audience(value):
-    return mapper(value, "audience", **{"included.custom.audience":value})
-
-
 def realm(site, out, read):
+    from tools.site_profile.foundation import realm as build
+    result = build(site, out, read, RETURN)
+    users = result["users"]
     plan = load(out/"authorization.json")
-    facts = dict(site["access"]["observation"]["facts"])
-    for delta in (load(out/"iam-additions.json"), plan["iamAfterAccess"]):
-        for item in delta["additions"]:
-            require(item["path"] not in facts, "IAM duplicate")
-            facts[item["path"]] = item["value"]
-    clients, users, mappings = [], [], {}
-    scopes = {step.BOOT}
-    for role, name in plan["clients"].items():
-        prefix = "client/"+name+"/"
-        entries = {k[len(prefix):]:v for k,v in facts.items() if k.startswith(prefix)}
-        human = entries["flow"] == "authorization_code"
-        optional = sorted(k[9:] for k in entries if k.startswith("optional/"))
-        require(set(optional) == set(plan["scopes"].get(role, [])), "IAM scope "+role)
-        if role == "identity":
-            require(not human and entries["fullScopeAllowed"] is False
-                    and entries["role/realm-management/view-users"] is True
-                    and entries["scope-mapping/realm-management/view-users"] is True, "IAM identity")
-            mappings["realm-management"] = [dict(client=name, roles=["view-users"])]
-        if role == "human":
-            optional.append(step.BOOT)
-        scopes.update(optional)
-        maps = [mapper("sub","sub"), mapper("acr","acr")]
-        for k, v in entries.items():
-            field, _, claim = k.partition("/")
-            if field == "audience":
-                maps.append(audience(claim))
-            if field != "claim":
-                continue
-            require(claim.split(".")[0] != "cnf", "Mapper token vincolato")
-            attrs = {"claim.name":claim, "jsonType.label":"String"}
-            if v.startswith("constant:"):
-                kind = "hardcoded-claim"
-                attrs["claim.value"] = v[9:]
-            elif v.startswith("attribute:"):
-                kind = "usermodel-attribute"
-                attrs["user.attribute"] = v[10:]
-            elif role == "identity" and v == "client-roles:realm-management":
-                kind = "usermodel-client-role"
-                attrs.update({"usermodel.clientRoleMapping.clientId":"realm-management", "multivalued":"true"})
-            elif v == "realm-roles":
-                kind = "usermodel-realm-role"
-                attrs["multivalued"] = "true"
-            else:
-                require(v == "session:AUTH_TIME", "IAM claim")
-                kind = "usersessionmodel-note"
-                attrs.update({"user.session.note":"AUTH_TIME", "jsonType.label":"long"})
-            maps.append(mapper(claim, kind, **attrs))
-        redirects = [RETURN] if role == "human" else [k[9:] for k in entries if k.startswith("redirect/")]
-        clients.append(dict(clientId=name, enabled=True, protocol="openid-connect", publicClient=False,
-            secret=read(role), standardFlowEnabled=human, serviceAccountsEnabled=not human,
-            directAccessGrantsEnabled=False, implicitFlowEnabled=False, fullScopeAllowed=human,
-            attributes={"pkce.code.challenge.method":"S256"} if human else {},
-            redirectUris=redirects, defaultClientScopes=[], optionalClientScopes=optional, protocolMappers=maps))
-        if not human:
-            grants = {"realm-management":["view-users"]} if role == "identity" else {}
-            users.append(dict(username="service-account-"+name, enabled=True, serviceAccountClientId=name, clientRoles=grants))
-    # Baseline confidential audience client for the gateway. No login or service account.
-    clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
-                        directAccessGrantsEnabled=False, serviceAccountsEnabled=False, defaultClientScopes=[]))
-    for role, assignment in plan["roles"].items():
-        users.append(dict(username=role, firstName=role, lastName="Lab", email=role+"@lab.test",
-                          emailVerified=True, enabled=True, realmRoles=[assignment],
-                          attributes={"tenant_id":[plan["tenant"]], "ouf_actor_type":["HUMAN"]},
-                          credentials=[dict(type="password", value=read("user-"+role))]))
-    attrs = [dict(name=k, permissions=dict(view=["admin","user"], edit=["admin"] if k.startswith(("ouf","tenant"))
-                  else ["admin","user"])) for k in ("username","email","firstName","lastName","tenant_id","ouf_actor_type")]
-    profile = {"providerId":"declarative-user-profile", "config":{"kc.user.profile.config":[json.dumps({"attributes":attrs})]}}
-    scope_rows = []
-    for name in sorted(scopes):
-        maps = []
-        if name == "ouf.analysis.mandate.revoke":
-            maps.append(audience(plan["clients"]["identity"]))
-        if name == "profile":
-            maps.append(mapper("name", "full-name", **{"id.token.claim":"true","userinfo.token.claim":"true"}))
-        scope_rows.append(dict(name=name, protocol="openid-connect", protocolMappers=maps,
-                          attributes={"include.in.token.scope":"true"}))
-    return dict(realm=site["realm"], enabled=True, sslRequired="all", accessTokenLifespan=900,
-                clients=clients, clientScopeMappings=mappings, clientScopes=scope_rows, users=users,
-                components={"org.keycloak.userprofile.UserProfileProvider":[profile]},
-                roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
+    return result
 
 
 class Lab:

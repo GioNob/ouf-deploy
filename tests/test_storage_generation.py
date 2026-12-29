@@ -23,6 +23,30 @@ def example():
 
 
 class Generation(unittest.TestCase):
+    def test_absence_is_explicit_and_exclusive(self):
+        cfg = example()
+        history = cfg["previous"]
+        for invalid in (None, {}, [], {"absent": 1}, {"absent": False},
+                        dict(history, absent=True), dict(history, paths=[])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                g.validate(dict(cfg, previous=invalid), PurePosixPath)
+        cfg["previous"] = {"absent": True}
+        self.assertEqual(g.validate(cfg, PurePosixPath), PurePosixPath(cfg["root"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with self.assertRaisesRegex(ValueError, "INVENTORY"):
+                g.separate(root, [])
+            with patch.object(g, "docker", return_value="") as engine:
+                g.verify_empty(root / "store")
+                self.assertEqual([x.args[0] for x in engine.call_args_list], ["ps", "volume"])
+                self.assertIn("-aq", engine.call_args_list[0].args)
+            for replies in (["stopped"], ["", "volume"]):
+                with patch.object(g, "docker", side_effect=replies), self.assertRaisesRegex(ValueError, "NOT_EMPTY"):
+                    g.verify_empty(root / "store")
+            (root / "store").mkdir()
+            with patch.object(g, "docker", return_value=""), self.assertRaisesRegex(ValueError, "NOT_EMPTY"):
+                g.verify_empty(root / "store")
+
     def test_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -174,10 +198,30 @@ class Generation(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "SEPARATE_WRITABLE_PATHS"):
             generation.plan_binding({"module": "udp", "migration": {}}, None,
                                     {"Mounts": [{"Source": "/old", "RW": True}]}, {}, {})
-        for previous in ([], ["/old"]):
+        for previous in ({}, {"previousWritablePaths": ["/old"]}):
             with self.assertRaisesRegex(Exception, "SEPARATE_WRITABLE_PATHS"):
-                install_operation.installation_plan({"generation": {"previousWritablePaths": previous}},
+                install_operation.installation_plan({"generation": previous},
                     None, {}, {"HostConfig": {"Mounts": [{"Source": "/old/journal"}]}}, {}, False)
+
+    def test_empty_writable_inventory_needs_fresh_instance_receipt(self):
+        for source in (None, "prior"):
+            body = dict(operation="module-database-bootstrap", module="udp", database="db", role="writer",
+                        source=None, ip="192.0.2.3", instanceSha256="a"*64, system="new",
+                        postgresCid="pg", sourceSystem=source, networkId="net")
+            stamp = generation.digest(body)
+            receipt = dict(body, status="CREATED", planSha256=stamp, databaseOid="1", roleOid="2")
+            peer = dict(body, dockerSocket="/socket", sourceCid=source, image="pg17", initialImage="pg17")
+            profile = dict(module="udp", journal="/journal", networks={"n":{"ipv4": body["ip"]}},
+                           dockerSocket="/socket", generation=dict(bootstrapSha256=stamp, database="db",
+                           role="writer", previousWritablePaths=[]))
+            with patch.object(Path, "is_file", return_value=True), \
+                    patch.object(generation.op, "read", side_effect=[receipt, body]), \
+                    patch.object(generation.instance, "approved", return_value=peer):
+                if source is None:
+                    self.assertEqual(generation.approved_target(profile, None), receipt)
+                else:
+                    with self.assertRaisesRegex(Exception, "WRITABLE_INVENTORY_REQUIRED"):
+                        generation.approved_target(profile, None)
 
     def test_renewable_credentials_require_nonrecursive_directory(self):
         profile = dict(journal="/srv/journal", inbox="/srv/inbox", dockerSocket="/run/docker.sock",

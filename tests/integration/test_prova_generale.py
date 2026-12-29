@@ -158,7 +158,7 @@ class Rehearsal(unittest.TestCase):
         lab.save(self.root/"d213.json", dict(access=dict(files={
             "tokens-authorization.json":"a"*64, "tokens-ingestion.json":"b"*64})))
         lab.save(self.root/"tokens-authorization.json", {})
-        with patch.object(lab.renew, "main", return_value=0) as renew, self.assertRaises(ValueError):
+        with patch.object(lab.foundation.renew, "main", return_value=0) as renew, self.assertRaises(ValueError):
             lab.refresh(self.root)
         renew.assert_not_called()
 
@@ -437,12 +437,14 @@ class Rehearsal(unittest.TestCase):
         runtime.inspect.assert_called_once_with("live")
 
     def test_m8_direct_launch(self):
-        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"), recovery=lab.DEFAULTS)
-        with patch.object(lab, "load", return_value=dict(uid=11234, root="/m8")), \
+        site = dict(access=dict(m8Ip="192.0.2.41", m8Host="batch.lab.test"), recovery=lab.DEFAULTS,
+                    postgres=dict(network="moduli"))
+        with patch.object(lab.foundation, "load", return_value=dict(uid=11234, root="/m8")), \
                 patch.object(lab, "container") as start:
             lab.start_m8(self.root, site, {"m8":"image"}, self.root, "lab")
         args = start.call_args.args[2]
         self.assertEqual(args[-2:], ["image", "analysis-batch"])
+        self.assertEqual(args[args.index("--network")+1], "moduli")
         self.assertNotIn("--entrypoint", args)
 
     def test_measurement_excludes_wait(self):
@@ -609,6 +611,7 @@ class Rehearsal(unittest.TestCase):
         for name, value in dict(network="a"*64, container="e"*64,schema_proof=mcp["schemaProofSha256"]).items():
             self.enterContext(patch.object(lab,name,return_value=value))
         self.enterContext(patch.object(lab,"docker",side_effect=engine))
+        self.enterContext(patch.object(lab.sea.g, "docker", return_value=""))
         self.enterContext(patch.object(lab,"certificates",side_effect=certs))
         self.enterContext(patch.object(lab.instance,"system_id",return_value="81"))
         self.enterContext(patch.object(lab.instance.Docker,"load"))

@@ -272,6 +272,52 @@ def update_apisix(row, role):
         atomic(path, raw, row["files"][0]["uid"])
 
 
+def publish_listener(table, cid):
+    """Keep the live private listener in etcd in sync with the managed pair."""
+    import yaml
+    inv = table["inventory"]
+    row = table["rows"]["gateway"]
+    folder = Path(row["certificate"]).parent
+    deployment = yaml.safe_load(read(folder/"config.yaml"))["deployment"]
+    if deployment["role"] != "traditional":
+        return
+    listener, = yaml.safe_load(read(folder/"apisix.yaml"))["ssls"]
+    require(listener["id"] == "gateway" and listener["snis"] == row["names"])
+    for field, spec in zip(("cert", "key"), row["files"], strict=True):
+        require(listener[field].encode("ascii") == read(Path(spec["path"])))
+    require(listener["client"]["ca"].encode("ascii") == read(folder/"ca.pem"))
+    admin = deployment["admin"]["admin_listen"]
+    cfg = dict(container=inv["docker"]["gateway"]["name"], dockerSocket=inv["socket"],
+               keyFile=str(Path(inv["root"])/"servizi/admin"), host=admin["ip"], port=admin["port"])
+    tools = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
+    try:
+        from gateway_admin import connect
+    finally:
+        del sys.path[:2]
+    with connect(dict(cfg, adminPath="/apisix/admin")) as (client, identity):
+        require(identity["cid"] == cid)
+        path = client.base+"/ssls/gateway"
+        def current():
+            status, body = client._request("GET", path)
+            if status == 404:
+                return None
+            if status >= 500:
+                raise TimeoutError
+            require(status == 200)
+            result = json.loads(body)["value"]
+            require(result["snis"] == listener["snis"] and str(result["id"]) == "gateway")
+            return result
+        live = current()
+        if not live or live["cert"] != listener["cert"] or live.get("client") != listener["client"]:
+            status, _ = client._request("PUT", path, listener)
+            if status >= 500:
+                raise TimeoutError
+            require(status in (200, 201))
+            live = current()
+            require(live and live["cert"] == listener["cert"] and live["client"] == listener["client"])
+
+
 def installed(inv, app, cid):
     stamp = docker(inv, "inspect", "-f", '{{index .Config.Labels "ouf.install.plan"}}', cid).decode().strip()
     require(re.fullmatch("[a-f0-9]{64}", stamp))
@@ -465,6 +511,8 @@ def reload_service(table, role):
         return
     if role in ("gateway", "public"):
         update_apisix(table["rows"][role], role)
+    if role == "gateway":
+        publish_listener(table, inspect(table, role)[0])
     loaded(table, role)
     prepare_clients(table, role)
     ready(table, role)

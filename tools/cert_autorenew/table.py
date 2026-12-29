@@ -34,12 +34,20 @@ def target(path, uid, mode="0600"):
     return dict(path=path, uid=uid, mode=mode)
 
 
+def issuer_path(generation):
+    return f"/etc/ouf/{generation}/issuer.key"
+
+
+def authority_row(ca):
+    return row("ca", "authority", "ca", "issue.py", "custode CA interna", [],
+               [target(ca, 0, "0444")], "fiducia progressiva", "tutti i client", usage=["ca"],
+               days=365, advance=120, overlapDays=91)
+
+
 def compile_rows(site, ctx, inv, plan):
     a, root = site["access"], site["root"]
     ca = root + "/ca.pem"
-    rows = {"ca": row("ca", "authority", "ca", "issue.py", "custode CA interna", [],
-                      [target(ca, 0, "0444")], "fiducia progressiva", "tutti i client", usage=["ca"],
-                      days=365, advance=120, overlapDays=91)}
+    rows = {"ca": authority_row(ca)}
     required = set(a["pins"]) | {"iam", "public", "postgres"}
     missing = required - a["certificates"].keys()
     require(not missing, f"TLS coverage: aggiungere riga per {sorted(missing)}")
@@ -236,7 +244,7 @@ def write_units(staging, site, inv, rows):
     root, code, gen = site["root"], site["access"]["codeRoot"], inv["generation"]
     store = inv["storageRoot"]
     require(all(re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in (code, root, store)), "Percorso unità TLS")
-    issuer = f"/etc/ouf/{gen}/issuer.key"
+    issuer = issuer_path(gen)
     state = f"ouf-{gen}-tls"
     base = ("[Unit]\nAfter=docker.service time-sync.target\n[Service]\nType=oneshot\nUMask=0077\n"
             "TimeoutStartSec=2h\nNoNewPrivileges=yes\nPrivateTmp=yes\n")

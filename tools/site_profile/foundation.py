@@ -1,0 +1,300 @@
+"""Operazioni di prima installazione condivise fra A5 e la prova generale."""
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+
+from tools.analysis_mandate_deploy import fresh
+from tools.module_release import contract, generation
+from tools.row_model_profiles import load, require
+from tools.site_profile import authorization_step as step, renew
+from tools.site_profile.d213 import MODULES
+
+
+def put(path, data, gid=0, mode=None):
+    if path.exists():
+        require(not path.is_symlink() and path.read_bytes() == data, "Materiale cambiato " + path.name)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        out.flush()
+        if os.name == "posix":
+            os.fchown(out.fileno(), 0, gid)
+            os.fchmod(out.fileno(), mode or (0o440 if gid else 0o600))
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    if os.name == "posix":
+        from tools.platform_restart.profile import sync_dir
+        sync_dir(path.parent)
+
+
+def key(path, gid=0, binary=False):
+    if not path.exists():
+        put(path, secrets.token_bytes(32) if binary else secrets.token_hex(32).encode(), gid)
+    return path.read_bytes()
+
+
+def certificate_pins(installation):
+    from tools.cert_autorenew.identity import pin
+    return {role: pin(f"spiffe://{installation}/ouf/{role}")
+            for role in (*MODULES, "authorization", "gateway", "m8")}
+
+
+def certificate_inputs(site, pg_uid):
+    a = site["access"]
+    roles = a["pins"] = certificate_pins(a["installationId"])
+    specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
+                                 for role in (*roles, "iam", "public", "postgres")}
+    specs["postgres"]["uid"] = pg_uid
+    for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):
+        specs[role].update(uid=uid, certificate=f"{site['root']}/{role}/{role}.pem")
+
+
+def expect(result, status):
+    if result["status"] == "RETRY" or (result["status"] == "HELD" and
+            generation.transient(contract.Held(result.get("reason", "")))):
+        raise TimeoutError(str(result.get("reason", "")))
+    require(result["status"] == status, str(result.get("reason", result["status"])))
+    return result
+
+
+def container(docker, label, name, args, start=True, expected=None):
+    ids = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/"+name+"$", "--filter", "label="+label)
+    require(expected is None or expected == ids, "Identità cambiata " + name)
+    if not ids:
+        swap = ["--memory-swap", args[args.index("--memory")+1]] if "--memory" in args else []
+        ids = docker("create", "--pull=never", "--restart=no", *swap, "--label", label, "--name", name, *args)
+    require(contract.matches(contract.SHA, ids), "Identità " + name)
+    if start and docker("inspect", "-f", "{{.State.Running}}", ids) != "true":
+        docker("start", ids)
+    return ids
+
+
+def delegates(rows):
+    # One transaction per adapter. The southbound shares the provider's journal.
+    owners = {}
+    for role, row in rows.items():
+        if row["adapter"] not in ("storage", "r3") or role == row["authority"] or role == "r3-southbound":
+            continue
+        issuer = row["authority"]
+        require(issuer in rows and rows[issuer]["adapter"] == row["adapter"]
+                and "overlapDays" in rows[issuer], "Autorità delegata assente")
+        owners[role] = issuer
+    require("storage" in owners, "Delegato deposito assente")
+    return owners
+
+
+def tls_units(files, rows):
+    units = ["ouf-certificati@.service", "ouf-tls@.service", "ouf-prova-tls@.service",
+             "ouf-autorita.service", "ouf-fiducia.service", "ouf-certificati.service", "ouf-certificati.timer"]
+    services = {"storage":"ouf-certificati-storage.service", "r3":"ouf-r3-cert-renewal.service"}
+    units.extend(services[rows[role]["adapter"]] for role in delegates(rows))
+    require(set(units) <= files.keys(), "Unità TLS mancante")
+    return units
+
+
+def mount(path, target):
+    return ["--mount", f"type=bind,src={path},dst={target},readonly"]
+
+
+def initial(base, role, directory, observe, issue):
+    from tools.cert_autorenew import identity, manager
+    row = load(base/"tls.json")["rows"][role]
+    leaf, keyfile = (Path(f["path"]) for f in row["files"])
+    require(leaf.parent == directory, "Destinazione TLS")
+    tx = observe()
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        tx = issue()
+    if tx.get("phase") not in (manager.LIVE, manager.DONE):
+        raise TimeoutError("Prima emissione "+role)
+    require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
+
+
+def refresh(out):
+    files = load(out/"d213.json")["access"]["files"]
+    paths = sorted(out.glob("tokens-*.json"))
+    expected = {name for name in files if re.fullmatch(r"tokens-[a-z0-9-]+\.json", name)}
+    require(expected and {path.name for path in paths} == expected, "Inventario produttori token")
+    for path in paths:
+        print("Token",path.stem,flush=True)
+        result = renew.main(path, files[path.name])
+        if result == 75:
+            raise TimeoutError
+        require(result == 0, path.name)
+
+
+def provision(base, issuer, gateway, out, tls):
+    storage = load(out/"storage.json")
+    m8 = load(out/"m8-init.json")
+    fresh.provision(m8, gateway)
+    folder = Path(m8["root"])/"config"
+    tls(folder, m8["uid"], "m8")
+    put(folder/"m8.json", (out/"m8.json").read_bytes(), m8["uid"])
+    for role, (uid,*_) in MODULES.items():
+        dest = Path(storage["root"])/storage["spaces"][role+".config"]["name"]
+        tls(dest, uid, role, *(["authorization"] if role == "onboarding" else []))
+        if role != "mcp":
+            name = role+".properties"
+            put(base/name, (out/name).read_bytes(), uid)
+        if role in ("onboarding","udp","ingestion"):
+            put(dest/"owner", (base/(role+"-owner")).read_bytes(), uid)
+        if role == "onboarding":
+            put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
+            put(dest/"issuer.pem", issuer.read_bytes(), uid)
+            put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
+            put(dest/"cursors", (base/"cursors").read_bytes(), uid)
+        if role == "semantic":
+            for name in ("semanticReadKey","semanticDiscoveryKey"):
+                put(dest/name, (folder/name).read_bytes(), uid)
+            for name in ("catalogo.json","rilascio.json"):
+                put(base/name, (out/name).read_bytes(), uid)
+    (base/"sql").mkdir(exist_ok=True)
+    for file in (out/"sql").glob("*.sql"):
+        put(base/"sql"/file.name, file.read_bytes())
+
+
+def m8_args(site, image, out):
+    init = load(out/"m8-init.json")
+    uid = init["uid"]
+    a = site["access"]
+    return ["--network",site["postgres"]["network"],"--memory",str(site["recovery"]["m8"])+"m","--ip",a["m8Ip"],
+        "--network-alias",a["m8Host"],"--user",f"{uid}:{uid}","--cap-drop=ALL","--read-only",
+        *mount(Path(init["root"])/"config","/config"),"--mount","type=bind,src="+init["root"]+"/state,dst=/state",
+        "--env","OUF_ANALYSIS_BATCH_PROFILE=/config/m8.json",image,"analysis-batch"]
+
+
+def mapper(name, kind, **settings):
+    return dict(name=name, protocol="openid-connect", protocolMapper="oidc-"+kind+"-mapper",
+                config={"access.token.claim":"true", "introspection.token.claim":"true", **settings})
+
+
+def audience(value):
+    return mapper(value, "audience", **{"included.custom.audience":value})
+
+
+def realm(site, out, read, callback):
+    plan = load(out/"authorization.json")
+    facts = dict(site["access"]["observation"]["facts"])
+    for delta in (load(out/"iam-additions.json"), plan["iamAfterAccess"]):
+        for item in delta["additions"]:
+            require(item["path"] not in facts, "IAM duplicate")
+            facts[item["path"]] = item["value"]
+    clients, users, mappings = [], [], {}
+    scopes = {step.BOOT}
+    for role, name in plan["clients"].items():
+        prefix = "client/"+name+"/"
+        entries = {k[len(prefix):]:v for k,v in facts.items() if k.startswith(prefix)}
+        human = entries["flow"] == "authorization_code"
+        optional = sorted(k[9:] for k in entries if k.startswith("optional/"))
+        require(set(optional) == set(plan["scopes"].get(role, [])), "IAM scope "+role)
+        if role == "identity":
+            require(not human and entries["fullScopeAllowed"] is False
+                    and entries["role/realm-management/view-users"] is True
+                    and entries["scope-mapping/realm-management/view-users"] is True, "IAM identity")
+            mappings["realm-management"] = [dict(client=name, roles=["view-users"])]
+        if role == "human":
+            optional.append(step.BOOT)
+        scopes.update(optional)
+        maps = [mapper("sub","sub"), mapper("acr","acr")]
+        for k, v in entries.items():
+            field, _, claim = k.partition("/")
+            if field == "audience":
+                maps.append(audience(claim))
+            if field != "claim":
+                continue
+            require(claim.split(".")[0] != "cnf", "Mapper token vincolato")
+            attrs = {"claim.name":claim, "jsonType.label":"String"}
+            if v.startswith("constant:"):
+                kind = "hardcoded-claim"
+                attrs["claim.value"] = v[9:]
+            elif v.startswith("attribute:"):
+                kind = "usermodel-attribute"
+                attrs["user.attribute"] = v[10:]
+            elif role == "identity" and v == "client-roles:realm-management":
+                kind = "usermodel-client-role"
+                attrs.update({"usermodel.clientRoleMapping.clientId":"realm-management", "multivalued":"true"})
+            elif v == "realm-roles":
+                kind = "usermodel-realm-role"
+                attrs["multivalued"] = "true"
+            else:
+                require(v == "session:AUTH_TIME", "IAM claim")
+                kind = "usersessionmodel-note"
+                attrs.update({"user.session.note":"AUTH_TIME", "jsonType.label":"long"})
+            maps.append(mapper(claim, kind, **attrs))
+        redirects = [callback] if role == "human" else [k[9:] for k in entries if k.startswith("redirect/")]
+        clients.append(dict(clientId=name, enabled=True, protocol="openid-connect", publicClient=False,
+            secret=read(role), standardFlowEnabled=human, serviceAccountsEnabled=not human,
+            directAccessGrantsEnabled=False, implicitFlowEnabled=False, fullScopeAllowed=human,
+            attributes={"pkce.code.challenge.method":"S256"} if human else {},
+            redirectUris=redirects, defaultClientScopes=[], optionalClientScopes=optional, protocolMappers=maps))
+        if not human:
+            grants = {"realm-management":["view-users"]} if role == "identity" else {}
+            users.append(dict(username="service-account-"+name, enabled=True, serviceAccountClientId=name, clientRoles=grants))
+    # Baseline confidential audience client for the gateway. No login or service account.
+    clients.append(dict(clientId=plan["audience"], enabled=True, secret=read("gateway"), standardFlowEnabled=False,
+                        directAccessGrantsEnabled=False, serviceAccountsEnabled=False, defaultClientScopes=[]))
+    for role, assignment in plan["roles"].items():
+        users.append(dict(username=role, firstName=role, lastName="Lab", email=role+"@lab.test",
+                          emailVerified=True, enabled=True, realmRoles=[assignment],
+                          attributes={"tenant_id":[plan["tenant"]], "ouf_actor_type":["HUMAN"]},
+                          credentials=[dict(type="password", value=read("user-"+role))]))
+    attrs = [dict(name=k, permissions=dict(view=["admin","user"], edit=["admin"] if k.startswith(("ouf","tenant"))
+                  else ["admin","user"])) for k in ("username","email","firstName","lastName","tenant_id","ouf_actor_type")]
+    profile = {"providerId":"declarative-user-profile", "config":{"kc.user.profile.config":[json.dumps({"attributes":attrs})]}}
+    scope_rows = []
+    for name in sorted(scopes):
+        maps = []
+        if name == "ouf.analysis.mandate.revoke":
+            maps.append(audience(plan["clients"]["identity"]))
+        if name == "profile":
+            maps.append(mapper("name", "full-name", **{"id.token.claim":"true","userinfo.token.claim":"true"}))
+        scope_rows.append(dict(name=name, protocol="openid-connect", protocolMappers=maps,
+                          attributes={"include.in.token.scope":"true"}))
+    return dict(realm=site["realm"], enabled=True, sslRequired="all", accessTokenLifespan=900,
+                clients=clients, clientScopeMappings=mappings, clientScopes=scope_rows, users=users,
+                components={"org.keycloak.userprofile.UserProfileProvider":[profile]},
+                roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
+
+
+def gateway_env(base, storage, folder, keys_root, env):
+    def owner(role):
+        return Path(storage["root"])/storage["spaces"][role+".config"]["name"]/"owner"
+    keys = dict(OIDC_SECRET=base/"clients/gateway", DELEGATION_KEY=key_path(keys_root,"delegation"),
+                ONBOARDING_OWNER_KEY=owner("onboarding"), INGESTION_OWNER_KEY=owner("ingestion"),
+                UDP_OWNER_KEY=owner("udp"), PROPOSAL_OWNER_KEY=base/"semantic-proposal",
+                READ_OWNER_KEY=folder/"semanticReadKey", DISCOVERY_OWNER_KEY=folder/"semanticDiscoveryKey",
+                ANALYSIS_START_KEY=folder/"startKey", GATEWAY_SUMMARY_KEY=key_path(keys_root,"gateway-summary"),
+                INGESTION_SUMMARY_KEY=key_path(keys_root,"ingestion-summary"))
+    put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
+    return list(keys)
+
+
+def key_path(root, name):
+    key(root/name)
+    return root/name
+
+
+def apisix(site, role, folder, names, rows, keys, upstream_name=None):
+    private = role == "gateway"
+    a = site["access"]
+    cert = dict(id=role, snis=names, cert=(folder/(role+".pem")).read_text(),
+                key=(folder/(role+".key")).read_text())
+    if private:
+        cert["client"] = dict(ca=(folder/"ca.pem").read_text(), depth=2)
+    tls_name = upstream_name or "$upstream_host"
+    upstream = "/lab" if private else "/upstream"
+    snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
+               f"proxy_ssl_name {tls_name};\nproxy_ssl_server_name on;\n"
+               f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
+               "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
+    config = dict(apisix=dict(node_listen=[9080], enable_admin=False, dns_resolver_valid=5,
+        ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
+                 listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
+        plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],
+        deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
+        nginx_config=dict(worker_processes=1, envs=list(keys),
+            http_configuration_snippet="lua_shared_dict ouf_open_data 2m;",
+            http_server_location_configuration_snippet=snippet))
+    return config, cert

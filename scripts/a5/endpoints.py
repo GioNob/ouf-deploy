@@ -1,0 +1,232 @@
+"""Servizi locali della generazione D-213. La pubblicazione delle rotte spetta ad A2."""
+import base64
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+from urllib.parse import urlsplit
+
+from scripts.a5.machine import require, seed
+from tools.cert_autorenew import runtime
+from tools.module_release.contract import digest
+from tools.row_model_profiles import load
+from tools.site_profile import access, foundation as base
+
+
+def request(address, port, path, context=None, hostname=None):
+    try:
+        with socket.create_connection((address, port), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=hostname) if context else raw as channel:
+                host = hostname or address
+                channel.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                with http.client.HTTPResponse(channel) as response:
+                    response.begin()
+                    if response.status >= 500 or response.status in (408, 425, 429):
+                        raise TimeoutError
+                    return response.status, response.read(1 << 20)
+    except ssl.SSLCertVerificationError:
+        raise
+    except (OSError, http.client.HTTPException):
+        raise TimeoutError from None
+
+
+def issuer_key(site, ip):
+    issuer = access.origins(site)["issuer"]
+    context = ssl.create_default_context(cafile=site["access"]["certificates"]["iam"]["chain"])
+    def get(url):
+        code, data = request(ip, site["iamPort"], urlsplit(url).path, context, site["iamHost"])
+        if code != 200:
+            raise TimeoutError
+        return json.loads(data)
+    discovery = get(issuer+"/.well-known/openid-configuration")
+    keys = issuer+"/protocol/openid-connect/certs"
+    require(discovery["issuer"] == issuer and discovery["jwks_uri"] == keys, "Verificare issuer e JWKS IAM")
+    rsa, = [k for k in get(keys)["keys"] if k["alg"] == "RS256" and k["use"] == "sig"]
+    return seed.run("openssl","x509","-inform","DER","-pubkey","-noout",
+                    data=base64.b64decode(rsa["x5c"][0],validate=True))
+
+
+def ingress(host, role, ip, port):
+    # The A5 bridges are internal. Publish only the selected TLS socket on the uplink.
+    from scripts.a5.services import UNITS, install_units, enabled
+    address = ipaddress.ip_interface(host.c["address"]).ip
+    unit = "ouf-"+host.c["generation"]+"-"+role
+    install_units({
+        UNITS/(unit+".socket"): ("[Unit]\nDescription=Ingresso TLS OUF\n"
+            f"[Socket]\nFreeBind=yes\nListenStream={address}:{port}\n[Install]\nWantedBy=sockets.target\n").encode(),
+        UNITS/(unit+".service"): (f"[Unit]\nAfter=docker.service\n[Service]\nDynamicUser=yes\n"
+            f"NoNewPrivileges=yes\nExecStart=/usr/lib/systemd/systemd-socket-proxyd {ip}:{port}\n").encode()})
+    enabled(unit+".socket")
+
+
+class Services:
+    def __init__(self, host):
+        self.h = host
+        self.docker = host.docker
+        self.s = host.site
+        self.a = self.s["access"]
+        self.ips = host.cfg["addresses"]
+        self.images = host.cfg["images"]
+        self.net = host.c["network"]
+        self.gen = host.c["generation"]
+        self.store = self.s["recovery"]["etcd"]
+        self.root, self.work = host.root, host.work
+
+    def start(self, role, args, image, expected):
+        name = self.store["name"] if role == "etcd" else self.gen+"-"+role
+        label = "ouf.a5.services="+digest([self.h.plan, role, args])
+        cid = base.container(self.docker, label, name, args, start=False, expected=expected)
+        network = args[args.index("--network")+1]
+        address = args[args.index("--ip")+1]
+        aliases = {args[i+1] for i,v in enumerate(args) if v == "--network-alias"}
+        fields = ["Id","Name","Image","HostConfig.RestartPolicy.Name","HostConfig.Memory",
+                  "NetworkSettings.Networks","State.Running","HostConfig.PortBindings"]
+        fmt = "["+",".join("{{json ."+k+"}}" for k in fields)+"]"
+        def inspect(attach=True):
+            ident, actual, source, policy, limit, nets, running, ports = json.loads(
+                self.docker("inspect","--type","container","-f",fmt,cid))
+            memory = int(args[args.index("--memory")+1].removesuffix("m")) << 20
+            require((ident, actual, source, policy, limit) == (cid, "/"+name, image, "no", memory)
+                    and not ports, "Controllare identità e limiti di "+role)
+            wanted = {network, self.store["network"]} if role == "gateway" else {network}
+            if attach and role == "gateway" and set(nets) == {network} and not running:
+                self.docker("network","connect",self.store["network"],cid)
+                return inspect(False)
+            require(nets.keys() == wanted and all(not running or nets[k]["NetworkID"] == self.h.machine_done["reti"][k]
+                    for k in wanted), "Reti diverse per "+role)
+            peer = nets[network]
+            require(peer["IPAMConfig"]["IPv4Address"] == address and aliases <= set(peer["Aliases"] or [])
+                    and (not running or peer["IPAddress"] == address), "Indirizzo o alias cambiato per "+role)
+            return running
+        if not inspect():
+            self.docker("start",cid)
+            if not inspect():
+                raise TimeoutError
+        return cid
+
+    def data(self, role, uid):
+        path = self.work/(role+"-data")
+        path.mkdir(mode=0o700, exist_ok=True)
+        require(not path.is_symlink() and path.is_dir() and path.stat().st_uid in (0,uid),
+                "Controllare il volume persistente "+role)
+        os.chown(path,uid,uid)
+        return path
+
+    def iam(self, expected):
+        ip, opt = self.ips["iam"], self.h.cfg["iam"]
+        if self.h.c["iamKind"] == "existing-iam":
+            from scripts.a5.services import private
+            proof = digest(private(opt["receipt"]))
+            ip = self.s["iamHost"]
+        else:
+            folder, clients = self.root/"iam", self.root/"clients"
+            doc = base.realm(self.s,self.h.draft,lambda k:(clients/k).read_text(),opt["callback"])
+            env = self.work/"iam.env"
+            base.put(env,("KC_BOOTSTRAP_ADMIN_USERNAME="+opt["admin"]+"\nKC_BOOTSTRAP_ADMIN_PASSWORD="
+                          +(clients/"master").read_text()+"\n").encode())
+            realm = self.work/"realm.json"
+            uid = self.a["certificates"]["iam"]["uid"]
+            base.put(realm,seed.canonical(doc),uid)
+            hostname, port = self.s["iamHost"], self.s["iamPort"]
+            args = ["--network",self.net,"--ip",ip,"--network-alias",hostname,
+                    "--memory",str(self.s["recovery"]["iam"])+"m","--env-file",str(env),
+                    "--group-add",str(uid), *base.mount(folder,"/lab"),
+                    "--mount",f"type=bind,src={self.data('iam',uid)},dst=/opt/keycloak/data",
+                    *base.mount(realm,"/opt/keycloak/data/import/"+self.s["realm"]+"-realm.json"),
+                    self.images["keycloak"],"start","--import-realm","--hostname",f"https://{hostname}:{port}",
+                    "--https-port="+str(port),"--https-certificate-file=/lab/iam.pem",
+                    "--https-certificate-key-file=/lab/iam.key","--http-enabled=false"]
+            proof = self.start("iam",args,self.images["keycloak"],expected)
+            ingress(self.h,"iam",ip,port)
+        base.put(self.work/"issuer.pem",issuer_key(self.s,ip))
+        return proof
+
+    def etcd(self, expected):
+        store, ip = self.store, self.ips["etcd"]
+        image = self.images["etcd"]
+        url = f"http://{ip}:{store['port']}"
+        args = ["--network",store["network"],"--ip",ip,"--memory",str(store["memoryMiB"])+"m",
+                "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",image,
+                "--data-dir=/data","--listen-client-urls="+url,"--advertise-client-urls="+url]
+        cid = self.start("etcd",args,image,expected)
+        code, body = request(ip,store["port"],"/health")
+        if code != 200 or str(json.loads(body)["health"]).lower() != "true":
+            raise TimeoutError
+        return cid
+
+    def apisix(self, private, expected):
+        import yaml
+        a, host = self.a, self.h
+        role = "gateway" if private else "public"
+        folder = self.root/role
+        ip, image = self.ips[role], self.images["apisix"]
+        uid = a["certificates"][role]["uid"]
+        names = [a["privateHost"],a["exchangeHost"]] if private else [self.s["domain"]]
+        args = ["--network", self.net,"--ip",ip,"--memory",str(self.s["recovery"][role])+"m",
+                *(arg for name in names for arg in ("--network-alias",name)), *base.mount(folder,"/lab"),
+                "--group-add",str(uid)]
+        if private:
+            env = self.work/"gateway.env"
+            source = Path(load(host.draft/"m8-init.json")["root"])/"config"
+            keys = base.gateway_env(self.root,a["storage"],source,self.work,env)
+            admin = host.a2["gateway"]
+            secret = base.key(Path(admin["keyFile"]))
+            base.put(self.work/"admin.env",b"OUF_ADMIN="+secret+b"\n")
+            args += ["--env-file",str(env),"--env-file",str(self.work/"admin.env")]
+            rows = [r["body"] for r in load(host.draft/"gateway.json")["resources"] if r["kind"] == "routes"]
+            config, cert = base.apisix(self.s,role,folder,names,rows,keys)
+            config["apisix"]["enable_admin"] = True
+            config["deployment"] = dict(role="traditional",role_traditional=dict(config_provider="etcd"),
+                etcd=dict(host=[f"http://{self.ips['etcd']}:{self.store['port']}"]),
+                admin=dict(admin_listen=dict(ip=admin["host"],port=admin["port"]),allow_admin=[admin["host"]+"/32"],
+                           admin_key=[dict(name="ouf",key="${{OUF_ADMIN}}",role="admin")]))
+            rows = []  # AVVIO and opening belong exclusively to A2.
+        else:
+            args += [*base.mount(self.root/"gateway","/upstream"),"--env","APISIX_STAND_ALONE=true"]
+            rows = [dict(id="proxy",host=self.s["domain"],uri="/*",upstream=dict(type="roundrobin",scheme="https",
+                    pass_host="pass",nodes=[dict(host=a["privateHost"],port=a["privatePort"],weight=1)]))]
+            config, cert = base.apisix(self.s,role,folder,names,rows,[],a["privateHost"])
+        config["apisix"]["node_listen"] = []
+        base.put(folder/"config.yaml",yaml.safe_dump(config).encode(),uid)
+        base.put(folder/"apisix.yaml",(yaml.safe_dump(dict(routes=rows,ssls=[cert]))+"#END\n").encode(),uid)
+        args += ["--entrypoint","/bin/sh",image,"-ec",
+                 "cp /lab/*.yaml /usr/local/apisix/conf/; exec /docker-entrypoint.sh docker-start"]
+        cid = self.start(role,args,image,expected)
+        ctx = ssl.create_default_context(cafile=folder/"ca.pem")
+        if private:
+            runtime.publish_listener(load(self.root/"tls.json"),cid)
+            ctx.load_cert_chain(folder/"gateway.pem",folder/"gateway.key")
+        port = a["privatePort"] if private else self.s["gatewayPort"]
+        try:
+            request(ip,port,"/",ctx,names[0])
+        except ssl.SSLCertVerificationError:
+            # The etcd watch may still be loading the first listener. Never accept its default certificate.
+            if expected:
+                raise
+            raise TimeoutError from None
+        if not private:
+            ingress(host,role,ip,port)
+        return cid
+
+    def postgres(self, cid):
+        name = self.s["postgres"]["container"]
+        current = self.docker("inspect","--type","container","-f","{{.Id}}",name)
+        require(cid == current, "Istanza PostgreSQL diversa dalla ricevuta")
+        if self.docker("inspect","-f","{{.State.Running}}",cid) != "true":
+            self.docker("start",cid)
+        if self.docker("inspect","-f","{{.State.Health.Status}}",cid) != "healthy":
+            raise TimeoutError
+
+    def m8(self, expected):
+        cid = self.start("m8",base.m8_args(self.s,self.images["m8"],self.h.created),self.images["m8"],expected)
+        folder = self.root/("m8-"+self.gen)/"config"
+        ctx = ssl.create_default_context(cafile=folder/"ca.pem")
+        storage = self.a["storage"]
+        peer = Path(storage["root"])/storage["spaces"]["mcp.config"]["name"]
+        ctx.load_cert_chain(peer/"mcp.pem", peer/"mcp.key")
+        if request(self.a["m8Ip"],self.a["m8Port"],"/health/ready",ctx,self.a["m8Host"])[0] != 204:
+            raise TimeoutError
+        return cid
