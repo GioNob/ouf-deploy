@@ -102,6 +102,14 @@ class Internal:
             raise ValueError("Prima emissione su file esistenti")
         job = dict(role=self.role, attempt=self.tx["attempt"], ca=self.inv["caSha256"],
                    days=self.tx["days"], names=self.row["names"], uri=self.row["uri"], usage=self.row["usage"])
+        self.sign(job)
+        current = self.check(self.new)
+        if current == old:
+            raise ValueError("Certificato invariato")
+        self.tx.update(old=old, new=current, hashes=[[hashlib.sha256(p.read_bytes()).hexdigest()
+                                                    for p in paths] for paths in (self.old if old else [], self.new)])
+
+    def sign(self, job):
         save(self.state/(self.role+".job"), job)
         try:
             run("systemctl", "start", "ouf-certificati@"+self.role+".service")
@@ -109,11 +117,6 @@ class Internal:
             if closed_to_issuer():
                 print("La cartella del programma non è leggibile da chi emette i certificati", flush=True)
             raise
-        current = self.check(self.new)
-        if current == old:
-            raise ValueError("Certificato invariato")
-        self.tx.update(old=old, new=current, hashes=[[hashlib.sha256(p.read_bytes()).hexdigest()
-                                                    for p in paths] for paths in (self.old if old else [], self.new)])
 
     def publish(self, returning=False):
         source = self.old if returning else self.new
