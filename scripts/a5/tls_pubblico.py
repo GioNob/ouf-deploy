@@ -5,10 +5,12 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from scripts.a5.machine import require
+from tools.module_release import protections
 
 MODEL = dict(profilo="", api="", iam="", contatto="", directory="", catena="", chiave="")
 DNS = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 PIN = r"sha256:[a-f0-9]{64}"
+MEMORY = 192  # MiB
 # Registry index of caddy:2.11.4. OUF_CADDY_DIGEST selects another approved copy.
 CADDY = "sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52"
 PORTS = (80, 443)
@@ -57,7 +59,7 @@ def options(p):
 
 
 def recovery(gen, net):
-    return dict(name=gen+"-caddy", network=net, port=80, memoryMiB=256)
+    return dict(name=gen+"-caddy", network=net, port=80, memoryMiB=MEMORY)
 
 
 def local_entries(raw, hosts):
@@ -150,13 +152,11 @@ def caddyfile(t, ips, realm, *, active=True):
     return ("\n".join(out)+"\n").encode()
 
 
-def arguments(edge, config, data, image, address, memory=256):
+def arguments(edge, config, data, image, address):
     publish = [arg for port, (row,) in firewall(address).items()
                for arg in ("--publish", f"{row['HostIp']}:{row['HostPort']}:{port}")]
-    return ["--network", edge, *publish, "--memory", str(memory)+"m", "--cpus", "1",
-            "--pids-limit", "128", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
-            "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
-            "--security-opt", "no-new-privileges", "--tmpfs", "/config:rw,noexec,nosuid,nodev,size=8m",
+    return ["--network", edge, *publish, *protections.cli("caddy", MEMORY << 20),
+            "--read-only", "--tmpfs", "/config:rw,noexec,nosuid,nodev,size=8m",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=8m",
             "--mount", f"type=bind,src={config},dst=/etc/ouf,readonly",
             "--mount", f"type=bind,src={data},dst=/data",

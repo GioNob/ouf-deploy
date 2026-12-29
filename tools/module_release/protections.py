@@ -16,6 +16,8 @@ POLICY = {
     "storage": (256, 2, ()),
     "gateway": (256, 0, ()),
     "public": (256, 0, ()),
+    # The official binary carries this file capability: without it the kernel refuses the start.
+    "caddy": (128, 1, ("NET_BIND_SERVICE",)),
     "iam": (512, 0, ()),
     "control": (512, 0, ()),
     "m8": (256, 0, ()),

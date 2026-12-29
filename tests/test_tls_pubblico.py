@@ -151,7 +151,7 @@ class Public(unittest.TestCase):
                 self.assertIn("--restart=no", args)
                 return cid
             elif verb == "inspect":
-                return json.dumps([image, tls.firewall(address), 256<<20, "no", True, peers, running])
+                return json.dumps([image, tls.firewall(address), tls.MEMORY<<20, "no", True, peers, running])
             elif verb == "start":
                 running = True
             else:

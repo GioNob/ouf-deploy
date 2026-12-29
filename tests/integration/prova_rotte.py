@@ -24,7 +24,6 @@ import test_gateway_release as fixture  # noqa: E402
 operation = fixture.operation
 
 NAME = "ouf-prova-rotte-" + secrets.token_hex(4)
-LUA = ROOT/"tools/chatbot_file_cohort/assets/apisix"
 KEY = secrets.token_hex(24)
 SITE = dict(domain="api.ouf.test", gatewayPort=443, modules=dict(udp=dict(ip="10.231.78.20")),
             access=dict(privateHost="gateway.ouf.test", exchangeHost="exchange.ouf.test", privatePort=8443,
@@ -83,13 +82,14 @@ def main(apisix, etcd):
         names = [SITE["access"]["privateHost"], SITE["access"]["exchangeHost"]]
         bodies = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"]
         config, _ = foundation.apisix(SITE, "gateway", folder, names, bodies, [], ingress="10.231.78.10")
-        config["apisix"].update(enable_admin=True, extra_lua_path="/usr/local/apisix/conf/?.lua",
-                                lua_module_hook="ouf_json_precision")
+        config["apisix"].update(enable_admin=True)
         config["deployment"] = dict(role="traditional", role_traditional=dict(config_provider="etcd"),
             etcd=dict(host=[f"http://{NAME}-etcd:2379"]),
             admin=dict(admin_listen=dict(ip="0.0.0.0", port=9180), allow_admin=["0.0.0.0/0"],
                        admin_key=[dict(name="ouf", key=KEY, role="admin")]))
         (folder/"config.yaml").write_text(yaml.safe_dump(config))
+        # The installer's own mounts, so a missing file here is missing there too.
+        mounts = foundation.apisix_mounts(folder, foundation.APISIX_IDS[0])
         for path in folder.iterdir():
             path.chmod(0o644)
         folder.chmod(0o755)
@@ -99,9 +99,8 @@ def main(apisix, etcd):
                 "/usr/local/bin/etcd", etcd, "--data-dir=/tmp/data", "--listen-client-urls=http://0.0.0.0:2379",
                 f"--advertise-client-urls=http://{NAME}-etcd:2379")
             run("docker", "run", "-d", "--name", NAME+"-gateway", "--network", NAME, "--memory", "768m",
-                "-p", "127.0.0.1::9180", "-v", f"{folder}:/lab:ro",
-                "-v", f"{LUA/'ouf_json_precision.lua'}:/usr/local/apisix/conf/ouf_json_precision.lua:ro",
-                "-v", f"{LUA/'jsonschema.lua'}:/usr/local/apisix/deps/share/lua/5.1/jsonschema.lua:ro", "--entrypoint", "/bin/sh", apisix, "-ec",
+                "-p", "127.0.0.1::9180", "-v", f"{folder}:/lab:ro", *mounts,
+                "--entrypoint", "/bin/sh", apisix, "-ec",
                 foundation.APISIX_START)
             port = run("docker", "port", NAME+"-gateway", "9180").split(":")[-1].strip()
             base = "http://127.0.0.1:"+port

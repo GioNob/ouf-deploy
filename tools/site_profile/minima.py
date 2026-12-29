@@ -11,6 +11,7 @@ LIMITS = {
     "udp": (1024, 512, 0),
     "gateway": (640, 256, 0),
     "public": (384, 256, 0),
+    "caddy": (192, 128, 1),
     "control": (512, 512, 0),
     "storage": (1024, 256, 2),
     "iam": (2048, 512, 0),
@@ -28,8 +29,8 @@ def compare(role, actual):
     h = protections.normalized(actual)
     require(h.get("SecurityOpt") == ["no-new-privileges"] and not h.get("Privileged")
             and h.get("CapDrop") == ["ALL"]
-            and set(h.get("CapAdd") or ()) == ({"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"}
-                                                if role == "postgres" else set())
+            and set(h.get("CapAdd") or ()) == {"postgres": {"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"},
+                                               "caddy": {"NET_BIND_SERVICE"}}.get(role, set())
             and 0 < h.get("PidsLimit", 0) <= pids
             and (not cpus or 0 < h.get("NanoCpus", 0) <= cpus * 10**9)
             and h.get("Memory", 0) >= memory << 20 and h.get("MemorySwap") == h["Memory"]
@@ -44,6 +45,9 @@ def inventory(spec, *, external_iam=False, bench=False):
         expected.remove("iam")
     if bench:
         expected.remove("etcd")
+    # Only the public profiles have it. caddy.start checks its image, ports and networks.
+    if "caddy" not in spec["services"]:
+        expected.remove("caddy")
     require(spec["services"].keys() == expected and spec["reserveMiB"] >= 2048,
             "Inventario o riserva non conforme")
     for role, row in spec["services"].items():

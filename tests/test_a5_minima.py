@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import test_a5_evidence as fixtures
 from tools.module_release import contract, frame_spec, generation, instance, protections, reprocessing
+from scripts.a5 import tls_pubblico as tls
 from tools.site_profile import csv_config, csv_limits, d213, evidence, foundation, minima, recovery
 
 
@@ -123,6 +124,11 @@ class Composition(TestCase):
         with patch.object(os, "sysconf", create=True, side_effect={"SC_PHYS_PAGES":15996*256,
                                                                   "SC_PAGE_SIZE":4096}.__getitem__):
             recovery.check_memory(memory)
+            # The public ingress still fits beside everything else.
+            public = copy.deepcopy(spec)
+            public["services"]["caddy"] = dict(name="demo-caddy", memoryBytes=tls.MEMORY << 20)
+            minima.inventory(public)
+            recovery.check_memory(recovery.limits(public))
         for role in profiles:
             p = profiles[role]
             p.update(module=role, generation=dict(previousWritablePaths=[]))

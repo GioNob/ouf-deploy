@@ -206,14 +206,14 @@ def start(service, expected):
             "Controllare la rete esterna di Caddy")
     args = tls.arguments(edge, directory, data, service.images["caddy"], address)
     label = "ouf.a5.services="+digest([host.plan, net["Id"], args])
-    cid = foundation.container(docker, label, service.gen+"-caddy", args, start=False, expected=expected)
+    cid = foundation.container(docker, label, service.gen+"-caddy", args, start=False, expected=expected, role="caddy")
     require(set(net["Containers"] or {}) <= {cid}, "Rete Caddy condivisa")
     fields = ("Image", "HostConfig.PortBindings", "HostConfig.Memory", "HostConfig.RestartPolicy.Name",
               "HostConfig.ReadonlyRootfs", "NetworkSettings.Networks", "State.Running")
     fmt = "["+",".join("{{json ."+k+"}}" for k in fields)+"]"
     for _ in range(3):
         image, ports, memory, restart, ro, nets, running = json.loads(docker("inspect", "-f", fmt, cid))
-        require(image == service.images["caddy"] and ports == tls.firewall(address) and memory == 256 << 20
+        require(image == service.images["caddy"] and ports == tls.firewall(address) and memory == tls.MEMORY << 20
                 and ro and restart == "no", "Immagine, porte o limiti Caddy diversi")
         if not running and set(nets) == {edge}:
             docker("network", "connect", "--ip", service.ips["caddy"], service.net, cid)
