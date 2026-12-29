@@ -208,7 +208,7 @@ def reconcile(row, tenant, delivery, *, successor=None):
     require(unchanged or live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
     wait_for(live["publication_set_id"] == row["head"] and (unchanged or live["state"] == "ACKED"), "ACK Onboarding")
     require(live["destination_hash"] == delivery["destinationSha256"], "Destinazione ACK discordante")
-    require(row["head"] == release_id or (successor and row.get("preserved") is True),
+    require(row["head"] == release_id or row.get("preserved") is True,
             "Revisioni o generazione D-180 non conservate")
     catalog["publicationSetId"] = row["head"]
     # LiveCatalog.derive carries independent local value maps into the new set.

@@ -235,8 +235,14 @@ class PathTest(unittest.TestCase):
         row = dict(frame=["frame",0,"ACTIVE",False],external=False,rejected=False,head="local",
                    live=dict(state="ACKED",publication_set_id="local",destination_hash="callback"),
                    release=[pin,"commit",0,"D-180","old",[pilot.ontopia.ONTO],"D-187/v1"])
-        with self.assertRaisesRegex(ValueError,"indici"):
+        with self.assertRaisesRegex(ValueError,"Revisioni"):
             pilot.ontopia_check.reconcile(row,"tenant",delivery)
+        # A person may publish before the installer is run again: the kept revisions are enough to go on.
+        base = (dict(valueMaps=[]),dict(catalogHash="base"))
+        with patch.object(pilot.ontopia_check,"base",return_value=base), \
+                self.assertRaisesRegex(ValueError,"Catalogo vivo incoerente"):
+            pilot.ontopia_check.reconcile(dict(row,preserved=True,maps=[],
+                live=dict(row["live"],base_hash="other")),"tenant",dict(delivery,initialManifest=pin))
 
     def test_lost_confirmation_reads_the_card_first(self):
         p = self.pilot()
