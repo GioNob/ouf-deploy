@@ -1,0 +1,74 @@
+name: Keycloak sulla banca e rete del deposito
+on:
+  workflow_dispatch:
+  push:
+    branches: ["sprint-05/**"]
+    paths: &percorsi
+      - tools/module_release/**
+      - tools/site_profile/**
+      - tools/storage/**
+      - tools/collaudo/**
+      - scripts/a5/artifacts.py
+      - tests/integration/prova_keycloak_banca.py
+      - tests/integration/prova_deposito.py
+      - .github/workflows/prova-banca-deposito.yml
+  pull_request:
+    paths: *percorsi
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  POSTGIS: postgis/postgis:17-3.5
+  KEYCLOAK: quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c
+  PYTHON: python@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+
+jobs:
+  keycloak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Primo avvio, isolamento e arresto brusco
+        run: |
+          set -eu
+          python3 -c "import yaml, jsonschema, requests" || sudo apt-get -o Acquire::Retries=4 install -y python3-yaml python3-jsonschema python3-requests
+          for image in "$POSTGIS" "$KEYCLOAK" "$PYTHON"; do docker pull -q "$image"; done
+          python3 -B tests/integration/prova_keycloak_banca.py "$POSTGIS" "$KEYCLOAK" "$PYTHON"
+
+  deposito:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Immagine del deposito, per impronta
+        run: |
+          set -eu
+          lock=releases/seaweedfs-452-generation33-candidate-lock-20261104.json
+          read -r id digest tar config < <(python3 - "$lock" <<'P'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print(d["producerArtifact"]["id"], d["producerArtifact"]["digest"][7:], d["image"]["dockerArchiveSha256"], d["image"]["configDigest"])
+          P
+          )
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/weed.zip"
+          echo "$digest  $RUNNER_TEMP/weed.zip" | sha256sum -c
+          name=$(unzip -Z1 "$RUNNER_TEMP/weed.zip" | grep -E '(^|/)runtime\.docker\.tar$')
+          unzip -p "$RUNNER_TEMP/weed.zip" "$name" > "$RUNNER_TEMP/weed.tar"
+          echo "$tar  $RUNNER_TEMP/weed.tar" | sha256sum -c
+          docker load -i "$RUNNER_TEMP/weed.tar"
+          docker image inspect "$config" >/dev/null
+          echo "WEED=$config" >> "$GITHUB_ENV"
+      - name: Rete propria, estraneo, rilascio, riavvio e ripristino
+        run: |
+          set -eu
+          sudo apt-get -o Acquire::Retries=4 install -y busybox-static python3-yaml python3-requests python3-jsonschema
+          docker pull -q busybox:1.37
+          sudo python3 -B tests/integration/prova_deposito.py "$WEED" busybox:1.37

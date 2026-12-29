@@ -24,7 +24,8 @@ module-install
 def roots():
     paths = {name+".yml" for name in RELEASE}
     for path in (ROOT/"tools/site_profile").glob("*.py"):
-        paths.update(re.findall(r'["\x27]([\w-]+\.ya?ml)["\x27]', path.read_text(encoding="utf-8")))
+        # A name after "/" is part of a file path, not a workflow to dispatch.
+        paths.update(re.findall(r'(?<!/)["\x27]([\w-]+\.ya?ml)["\x27]', path.read_text(encoding="utf-8")))
     for folder in (ROOT/"scripts/a5", ROOT/"tools/release_kit"):
         for path in folder.glob("*.py"):
             paths.update(re.findall(r"(?:[.]/[.]github/workflows/|gh workflow run )([\w-]+\.ya?ml)", path.read_text(encoding="utf-8")))
