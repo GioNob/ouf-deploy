@@ -260,23 +260,24 @@ class Inventory(unittest.TestCase):
     def test_generation(self):
         renewal = dict(host="store", server=dict(uid=1), clients={}, leafDays=90,
                        leafThresholdDays=30, caDays=365, caThresholdDays=120)
-        store = dict(modules={}, renewal=renewal, root="/storage")
-        pins = {k: table.pin("spiffe://test/ouf/"+k) for k in ("gateway", "m8")}
+        store = dict(modules={"mcp": 1}, renewal=renewal, root="/storage")
+        pins = {k: table.pin("spiffe://test/ouf/"+k) for k in ("gateway", "m8", "mcp")}
         access = dict(pins=pins, certificates={}, installationId="test",
                       codeRoot="/code", privateHost="gw", exchangeHost="api", m8Host="m8",
                       storage=store, m8Uid=1, m8Port=1, privatePort=1, statePort=1)
-        site = dict(root="/site", access=access, modules={}, origin=dict(networkId="net"),
+        site = dict(root="/site", access=access, modules=dict(mcp=dict(container="mcp", port=1)), origin=dict(networkId="net"),
                     postgres=dict(container="db", network="net"), iamHost="iam", domain="test",
                     gatewayPort=1, iamPort=1, dockerSocket="/unused", realm="test")
-        for role in ("gateway", "m8", "postgres", "iam", "public"):
+        for role in ("gateway", "m8", "mcp", "postgres", "iam", "public"):
             access["certificates"][role] = dict(chain="/site/ca.pem", uid=1,
                 certificate="/site/"+("m8-test/config/m8" if role == "m8" else role)+".pem")
+        profiles = dict(mcp=dict(gate=dict(command=[]), ci=dict(imageId="sha256:0"), readiness="/ready"))
         for present in (False, True):
             with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:
                 if present:
                     site["semanticR3"] = {}
                 inventory = dict(storageRoot="/storage", storageTls="tls", generation="test")
-                table.generate(site, dict(mounts={}), inventory, Path(tmp), {}, dict(certFile="/site/postgres.pem"))
+                table.generate(site, dict(mounts=dict(mcp=[dict(source="/site", target="/config")])), inventory, Path(tmp), profiles, dict(certFile="/site/postgres.pem"))
                 rows = json.loads((Path(tmp)/"tls.json").read_bytes())["rows"]
                 roles = {k for k in rows if k.startswith("r3-")}
                 self.assertEqual(roles, {"r3-ca", "r3-provider", "r3-southbound"} if present else set())
