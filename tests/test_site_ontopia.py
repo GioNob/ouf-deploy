@@ -158,6 +158,17 @@ class Delivery(unittest.TestCase):
             sources = list(map(Path, os.environ["OUF_AUTHORIZATION_SOURCES"].split(os.pathsep)))
             site = synthetic(self.root, load(sources[2]/"contracts/ouf.codelist-exchange.v1/routes.json"))
             site["authorization"] = dict(roles=ROLES)
+            # The legacy installation has no control service. Keep the real
+            # exchange matrix, but require rejection of an A5-only IAM catalogue.
+            # Authorization.test_bootstrap exercises that catalogue on the first site.
+            manifest = json.loads((sources[1]/"internal/manifest/capabilities.json").read_bytes())
+            if any(r["capabilityId"] == "ouf.system.status" and r["publicationState"] == "ACTIVE"
+                   for r in manifest["capabilities"]):
+                from tools.site_profile import authorization
+                with self.assertRaisesRegex(ValueError, "Manca descrittore HUMAN operations[.]status[.]read"):
+                    authorization.prepare(site, *sources)
+                del site["authorization"]
+                sources = None
         else:
             site = synthetic(self.root)
         with self.assertRaises(ValueError):
@@ -174,7 +185,7 @@ class Delivery(unittest.TestCase):
                                                   **{"from":"S", "to":"O"})
             return original(site, module, row, staging, binds, ctx)
 
-        if not sources:
+        if not os.getenv("OUF_AUTHORIZATION_SOURCES"):
             self.enterContext(patch.object(d213, "application", application))
         live = dict(catalogHash="sha256:"+"2"*64, phase="ACKED")
         self.enterContext(patch.object(check, "publication", return_value=live))

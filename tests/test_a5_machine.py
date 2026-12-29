@@ -298,6 +298,9 @@ class Machine(unittest.TestCase):
         self.assertIn("clients/master", values)
         self.assertEqual(len(values["fingerprint"][0]), 32)
         self.assertEqual(len(values["udp-private-value"][0]), 44)
+        cursor, group = values["udp-recovery-cursor"]
+        self.assertEqual(len(cursor), 44)
+        self.assertEqual(group, MODULES["udp"][0])
         for key in ACCESS_SECRETS:
             self.assertIn(key, values)
         for alias, client, owner in (("mcp-client","mcp","mcp"), ("onboarding-private-value","ths","onboarding"),

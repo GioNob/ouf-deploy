@@ -27,7 +27,9 @@ def inspect(src, report, plan, active):
     for name, tool in tools.items():
         if name == "ouf.wait":
             continue
-        actors = continuity.roles(current, tool["permission"])
+        client = "ths" if tool["permission"] in human.PROPOSALS.values() else "human"
+        expect(tool.get("client", "human") == client, "Client diverso dalla matrice")
+        actors = continuity.roles(current, tool["permission"], client=client)
         report.compare(1, name+" — accesso", active["version"] == 2 and bool(tool["roles"])
                        and set(tool["roles"]) <= actors, "ruolo dello strumento assente dalla policy pubblicata")
     for name in human.MATRIX:
@@ -133,6 +135,68 @@ def session_rights(session, user):
             and requested-{"profile"} <= set(claims.get("scope", "").split()))
 
 
+def review_denials(session):
+    """No mutation, no identifiers from a practice, no response bodies in the log."""
+    from .prove_access import NOBODY
+    person, plan = session.people, session.plan
+    scopes = set(plan["scopes"]["ths"])
+    reserved = set(surfaces.NEW_SCOPES.values()) | {
+        "ouf.semantic.approve", "ouf.semantic.reject", "ouf.semantic.publish", "ouf.semantic.review",
+        "codelist.doubt.read", "codelist.doubt.decide", "ouf.ingestion.quarantine.retry",
+        "ouf.analysis.mandate.revoke"}
+    expect(reserved <= scopes and not reserved.intersection(plan["scopes"]["human"]),
+           "Scope della pagina mancante o offerto alla chat")
+    for scope in sorted(reserved):
+        session.patience(lambda: person.authorize(["mcp.connect", scope], session.users[NOBODY], reject=True))
+    session.report.add(1, "permessi dei significati, dubbi e recuperi negati alla chat", OK)
+
+
+def review_routes(session):
+    from .prove_access import NOBODY
+    person, report = session.people, session.report
+    base = person.public+"/trusted-human/onboarding/"
+    challenge = str(uuid4())
+    term = base+"api/"+challenge+"/term-plan"
+    recovery = base+"recoveries/api/"
+
+    def as_user(user):
+        person.http.cookies.clear()
+        callback = person.login(person.public+"/oauth2/authorization/ouf-ths",
+                                person.public+"/login/oauth2/code/ouf-ths", session.users[user])
+        person.send(callback)
+
+    def rejected(url):
+        response = person.send(url, "POST", expected=(403,), headers={"Origin":person.public}, json={})
+        expect(response.status_code == 403, "scrittura senza CSRF non rifiutata")
+
+    as_user(NOBODY)
+    for kind in ("discovery", "quarantine", "materialization"):
+        expect(person.send(recovery+kind, expected=(403,)).status_code == 403,
+               "elenco accessibile senza ruolo operatore")
+    # Everyone can see their own mandates. Only the operator can revoke them.
+    own = person.send(recovery+"mandates")
+    expect(own.status_code == 200 and own.json().get("canWrite") is False,
+           "revoca mandati accessibile senza ruolo")
+    report.add(2, "recuperi negati senza ruolo", OK)
+    as_user(session.plan["roles"]["operatore"])
+    for kind in ("discovery", "quarantine", "mandates", "materialization"):
+        page = person.send(recovery+kind)
+        expect(page.status_code == 200 and isinstance(page.json().get("items"), list),
+               "elenco recuperi non disponibile")
+        expect(page.json().get("canWrite") is True, "operatore senza permesso di intervento")
+        rejected(recovery+kind+"/"+challenge)
+    report.add(2, "recuperi operatore e diniego senza CSRF", OK)
+    as_user(session.plan["roles"]["titolare"])
+    # The closed browser selector rejects queries. A random challenge has no practice.
+    expect(person.send(term+"?probe=1", expected=(400,)).status_code == 400, "query inattesa ammessa")
+    probe = person.send(term, expected=(403, 404))
+    expect(probe.status_code in (403, 404) and probe.json().get("code") in ("CSV_TERM_NOT_VISIBLE", "REVOKED"),
+           "diniego del piano dei significati non riconosciuto")
+    for suffix in ("", "/advance", "/decision"):
+        rejected(term+suffix)
+    report.add(2, "piano dei significati e diniego senza CSRF", OK)
+
+
 def probe(session):
     person, report = session.people, session.report
     roles = session.plan["roles"]
@@ -148,6 +212,10 @@ def probe(session):
             with report.reading(1, f"sessione THS {i}"):
                 report.compare(1, f"sessione THS {i}", session_rights(session, user),
                                "ruolo, ente, attore o scope diverso dalla matrice")
+        with report.reading(1, "separazione chatbot e pagine"):
+            review_denials(session)
+        with report.reading(2, "nuovi significati e recuperi"):
+            review_routes(session)
         for name, page in human.PAGES.items():
             url = person.public+"/trusted-human/"+name+"/"
             with report.reading(2, name):
@@ -163,6 +231,12 @@ def probe(session):
                     response = person.send(url+asset, expected=(401, 403, 404))
                     expect(response.status_code == 200 and response.content, "pagina o risorsa non disponibile")
                 report.add(2, name+" con e senza sessione", OK)
+                if name == "table-review":
+                    # A 404 from APISIX alone does not demonstrate a working owner connection.
+                    reply = person.send(url+"api/"+str(uuid4()), expected=(404,))
+                    expect(reply.status_code == 404 and reply.json().get("code") == "TABLE_REVIEW_NOT_FOUND",
+                           "verificare la rotta interna e la delega verso MCP")
+                    report.add(2, "revisione tabelle raggiunge MCP", OK)
                 if human.MANAGE in page.decide:
                     certificates(person, url, session.src.bench)
                     report.add(3, "tempi, anteprime e ripristino" if session.src.bench else "tempi e anteprime", OK)

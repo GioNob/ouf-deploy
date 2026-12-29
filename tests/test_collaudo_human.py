@@ -30,6 +30,47 @@ class Certificates:
 
 
 class Human(unittest.TestCase):
+    def test_denials_for_review_and_recovery(self):
+        from tools.collaudo import pages, prove_access
+        from tools.site_profile import human
+        session = Mock(plan=dict(roles=dict(operatore="op", titolare="csv"),
+                                  scopes=dict(ths=human.THS_ONLY, human=["mcp.connect"])),
+                       users={prove_access.NOBODY:"none", "op":"op", "csv":"csv"},
+                       report=Report("prova"), patience=lambda f:f())
+        person = session.people
+        person.public = "https://site.test"
+        person.login.return_value = person.public+"/callback"
+        pages.review_denials(session)
+        for call in person.authorize.call_args_list:
+            self.assertTrue(call.kwargs["reject"])
+        self.assertIn("ouf.semantic.propose", {c.args[0][-1] for c in person.authorize.call_args_list})
+        for leak in (True, False):
+            posted = []
+            def reply(url, method="GET", **kwargs):
+                actor = person.login.call_args.args[-1]
+                status = 200
+                if method == "POST":
+                    posted.append(url)
+                    status = 200 if leak else 403
+                elif actor == "none" and url.endswith(("quarantine", "discovery", "materialization")):
+                    status = 403
+                elif "term-plan" in url:
+                    status = 400 if "?" in url else 404
+                answer = Mock(status_code=status)
+                answer.json.return_value = dict(items=[], canWrite=actor=="op", code="CSV_TERM_NOT_VISIBLE")
+                return answer
+            person.send.side_effect = reply
+            if leak:
+                with self.assertRaises(Drift):
+                    pages.review_routes(session)
+            else:
+                pages.review_routes(session)
+                self.assertEqual(len(set(posted)), 7)
+        session.plan["scopes"]["human"].append("ouf.semantic.proposal.read")
+        with self.assertRaises(Drift):
+            pages.review_denials(session)
+
+
     def test_return_even_if_reply_is_lost(self):
         from tools.collaudo import pages
         for fail in (True, False):

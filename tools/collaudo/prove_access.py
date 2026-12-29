@@ -23,7 +23,6 @@ SKEW = 150
 FAMILIES = {
     "semantica": ("semantic.search", "semantic.get"),
     "discovery": ("semantic.discovery.status", "semantic.discovery.candidates"),
-    "proposte": ("semantic.proposal.read",),
     "file": ("source.file.upload.status", "source.file.preview"),
     "analisi": ("source.analysis.read",),
     "onboarding": ("source.onboarding.read", "source.onboarding.revision.read"),

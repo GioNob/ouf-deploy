@@ -50,6 +50,8 @@ def check_sizes(site):
              "udp-private-value": (root/"udp-private-value", 44),
              "semantic-proposal": (root/"semantic-proposal", 64),
              "mcp-fingerprint": (root/"mcp-fingerprint", 64)}
+    if "udp-recovery-cursor" in site.get("secrets", ()):
+        files["udp-recovery-cursor"] = (root/"udp-recovery-cursor", 44)
     for role in ("onboarding", "udp", "ingestion"):
         config = Path(storage["root"])/storage["spaces"][role+".config"]["name"]
         files[role+"-owner"] = (config/"owner", 64)

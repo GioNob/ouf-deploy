@@ -356,42 +356,13 @@ ROUTES = {
     "row-model-managed-review-prepare": Route(APERTO, INTERNAL, "POST", ("/internal/capabilities/v1/execute/managed.file/review-prepare",), "ouf-onboarding"),
     "row-model-source": Route(APERTO, INTERNAL, "GET", ("/api/internal/v2/onboarding/row-model/source",), "ouf-onboarding"),
     "public-open-data": Route(None, PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution"),
+    # D-219 e Recuperi. Selettori del pacchetto, stadio deciso dal sito.
+    "r4a-ingestion-human-quarantine-list": Route(APERTO, None, "GET", ("/api/trusted-human/v1/ingestion/quarantine",), "ouf-ingestion-runtime"),
+    "r4a-udp-human-materialization-list": Route(APERTO, PUBLIC, "GET", ("/api/udp/v1/governance/materialization/jobs",), "ouf-udp-object-resolution"),
+    "semantic-discovery-operations-read": Route(APERTO, PUBLIC, "GET", ("/api/semantic/v1/operations/discovery",), "ouf-semantic-registry"),
+    "semantic-discovery-operations-resume": Route(APERTO, PUBLIC, "POST", ("/api/semantic/v1/operations/discovery/incidents/*",), "ouf-semantic-registry"),
+    "semantic-human-proposal-create": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/create",), "ouf-semantic-registry"),
+    "semantic-human-proposal-read": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/read",), "ouf-semantic-registry"),
+    "semantic-human-proposal-review": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/review",), "ouf-semantic-registry"),
+    "semantic-human-proposal-validate": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/validate",), "ouf-semantic-registry"),
 }
-
-
-# A5 retains the complete upstream publisher inventory. The only local additions
-# are derived deterministically from the two reviewed internal HUMAN templates.
-DISCOVERY_PATH = "/api/semantic/v1/operations/discovery"
-DISCOVERY_ROUTES = {
-    "semantic-discovery-operations-read": Route(APERTO, PUBLIC, "GET", (DISCOVERY_PATH,), "ouf-semantic-registry"),
-    "semantic-discovery-operations-resume": Route(APERTO, PUBLIC, "POST", (DISCOVERY_PATH+"/incidents/*",),
-                                                  "ouf-semantic-registry"),
-}
-
-
-def discovery_routes(resources, values):
-    import copy
-    by_id = {r["id"]:r["body"] for r in resources if r["kind"] == "routes"}
-    result = []
-    for rid, spec in DISCOVERY_ROUTES.items():
-        read = spec.methods == "GET"
-        template = "r4a-ingestion-human-quarantine-"+("read" if read else "retry")
-        body = copy.deepcopy(by_id[template])
-        plugins = body["plugins"]
-        oidc = plugins["openid-connect"]
-        if (body["labels"]["ouf-exposure"] != "internal" or body["methods"] != [spec.methods]
-                or not plugins["serverless-post-function"]["functions"]
-                or oidc.get("bearer_only") is not True or oidc.get("ssl_verify") is not True):
-            raise ValueError("Protezione HUMAN del recupero discovery discordante")
-        oidc["required_scopes"] = ["ouf.semantic.discovery.operations."+("read" if read else "resume")]
-        body.update(uri=spec.paths[0], host=values[PUBLIC], name=rid, desc="Recupero discovery Semantic")
-        body.pop("vars", None)
-        if not read:
-            uuid = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
-            body["vars"] = [["uri", "~~", "^"+DISCOVERY_PATH+"/incidents/"+uuid+":resume$"]]
-        host = values["services.bindings."+spec.service]
-        port = values["services.ports."+spec.service]
-        body["upstream"] = dict(type="roundrobin", scheme="https", retries=0, pass_host="rewrite",
-                                upstream_host=host, nodes=[dict(host=host, port=port, weight=1)])
-        result.append(dict(kind="routes", id=rid, body=body))
-    return result

@@ -52,6 +52,27 @@ def external(src, report, patience):
                            "I metadati cambiano con intestazioni fornite dal chiamante")
 
 
+def review_denials(rows, inside, domain, report, patience):
+    from tools.site_profile.surfaces import NEW_SCOPES
+    indexed = {r.id:r for r in rows}
+    for rid, scope in NEW_SCOPES.items():
+        route = indexed.get(rid)
+        point = "comando HUMAN "+rid
+        with report.reading(2, point):
+            if not route or not route.internal or route.scopes != [scope]:
+                report.add(2, point, BAD, "rotta interna o scope mancante")
+                continue
+            path = route.path()
+            if not path:
+                report.add(2, point, BAD, "selettore non verificabile")
+                continue
+            method, = route.methods
+            headers, data = route.message(method)
+            status = patience(inside.call, method, path, headers, data, route.host or domain).status
+            report.compare(2, point+" senza credenziale", status in (401, 403),
+                           "diniego IAM non verificato")
+
+
 def routes(src, report, patience):
     """Returns the random address it asked for. The scan of the logs must find it again."""
     rows = [r for r in gateway.declared(src.document("gateway.json"), src.site)
@@ -84,6 +105,8 @@ def routes(src, report, patience):
                          accepted="metodo non dichiarato servito, verificare la rotta")
     client = table["rows"]["gateway"]["verify"]
     inside = src.listener(table, "gateway", client)
+    if "nativeMode" in src.site["access"].get("control", {}):
+        review_denials(rows, inside, src.site["domain"], report, patience)
     for route in rows:
         if not route.internal:
             continue

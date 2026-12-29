@@ -516,7 +516,7 @@ class MemoryAdmin:
 
 
 @cache
-def publisher():
+def publisher_zip():
     """Run the Gateway publisher in its own checkout. Only synthetic bindings enter the test."""
     import subprocess
     gateway = Path(os.environ.get("OUF_GATEWAY_SOURCE", ROOT.parent / "wt-629"))
@@ -539,6 +539,12 @@ generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
             for file in Path(directory).iterdir():
                 archive.write(file, file.name)
         doc = json.loads((Path(directory) / "bundle.json").read_bytes())
+    return doc, raw.getvalue()
+
+
+@cache
+def publisher():
+    doc, raw = publisher_zip()
     values = {p["name"]: {"integer": 8080, "url": "https://issuer.test"}.get(p["type"], p["name"].split(".")[-1])
               for p in doc["placeholders"]}
     from tools.site_profile import access, evidence
@@ -552,14 +558,36 @@ generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
     for service, role in access.SERVICES.items():
         # The control service and the readers carry the name of the installation.
         values["services.bindings." + service] = "ouf-" + role if role in (*evidence.PROFILES, "control") else role
-    ci = dict(CI, repository=doc["sourceRepository"], workflow="ci.yml", zipSha256=sha(raw.getvalue()))
+    ci = dict(CI, repository=doc["sourceRepository"], workflow="ci.yml", zipSha256=sha(raw))
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
-        (folder/(ci["zipSha256"]+".zip")).write_bytes(raw.getvalue())
+        (folder/(ci["zipSha256"]+".zip")).write_bytes(raw)
         computed = values | {"gateway.publicApiBaseUrl":"https://gateway.test"}
         verified = access.verified(folder, dict(ci=ci, values={}), computed)
-    values.update(access.oauth(values["gateway.issuerUrl"], "https://gateway.test", access.published(verified["resources"])))
+    scopes = access.published(verified["resources"], source=True)
+    values.update(access.oauth(values["gateway.issuerUrl"], "https://gateway.test", scopes))
+    endpoint, = [r["body"] for r in verified["resources"] if r["id"] == "public-mcp-endpoint"]
+    endpoint["plugins"]["openid-connect"]["scope"] = " ".join(scopes)
     return ci, verified, values
+
+
+def first_install(test):
+    ci, _, _ = publisher()
+    from test_a5_human import FirstSite
+    from tools.site_profile import access, first_site
+    doc, raw = publisher_zip()
+    fixture = FirstSite()
+    test.addCleanup(fixture.doCleanups)
+    fixture.setUp()
+    site = fixture.render()
+    a = site["access"]
+    values = first_site.gateway_defaults({p["name"] for p in doc["placeholders"]})
+    values["gateway.managedUploadMediaTypes"] = "text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    a["gateway"] = dict(ci=ci, values=values)
+    (fixture.folder/"inbox"/(ci["zipSha256"]+".zip")).write_bytes(raw)
+    original = fixture.published(site)
+    a["humanScopes"] = access.published(original["resources"], source=True)
+    return fixture, site, original
 
 
 class PublishedGateway(unittest.TestCase):
@@ -576,12 +604,16 @@ class PublishedGateway(unittest.TestCase):
                  and r["mcpClass"] in ("MCP_TOOL", "MCP_PROPOSAL_ONLY")]
         tools.append(dict(toolName="source.values.doubts.read", requiredAuthorizationCapability="codelist.doubt.count"))
         scopes = access.published(self.resources["resources"])
-        self.assertEqual(len(scopes), 35)
+        self.assertEqual(len(scopes), 31)
+        self.assertFalse(authorization.THS_ONLY.intersection(scopes))
         descriptors = {r["requiredAuthorizationCapability"]: dict(allowedActors=["HUMAN"],
                        requiredScope=r.get("requiredScope") or r["requiredAuthorizationCapability"]) for r in tools}
         for caps in authorization.ACQUISITION.values():
             for cap in caps:
                 descriptors[cap] = dict(allowedActors=["HUMAN"], requiredScope=cap)
+        self.assertEqual(sorted(scopes), authorization.tool_scopes(tools, descriptors))
+        for name in ("status", "candidates"):
+            descriptors["ouf.semantic.discovery."+name]["requiredScope"] = "ouf.semantic.discovery"
         self.assertEqual(sorted(scopes), authorization.tool_scopes(tools, descriptors))
         self.assertEqual(sorted(set(scopes)-{"codelist.doubt.count"}),
                          authorization.tool_scopes(tools[:-1], descriptors))
@@ -592,6 +624,60 @@ class PublishedGateway(unittest.TestCase):
         chat, = [c for c in realm["clients"] if c["clientId"] == "chat"]
         self.assertEqual(chat["optionalClientScopes"], sorted(scopes))
         self.assertFalse(chat["consentRequired"])
+
+    def test_installer_inventory(self):
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in self.resources["resources"]}
+        self.assertEqual(len(routes), len(self.resources["resources"]))
+        self.assertEqual(routes.keys(), operation.ROUTES.keys())
+        for rid, scope in surfaces.NEW_SCOPES.items():
+            body = routes[rid]
+            self.assertEqual(body["labels"]["ouf-exposure"], "internal")
+            self.assertEqual(body["plugins"]["openid-connect"]["required_scopes"], [scope])
+            if rid in human.PROPOSAL_ROUTES:
+                self.assertEqual(body["labels"]["ouf-ths-client-id"], self.values["iam.thsClientId"])
+        surfaces.check_review_routes(routes, self.values["iam.thsClientId"])
+        page = routes[human.REVIEW]
+        for verb, suffix in (("GET", "api/x/term-plan"), ("POST", "api/x/term-plan/advance"),
+                             ("POST", "api/x/term-plan/decision"), ("GET", "recoveries/api/mandates"),
+                             ("POST", "recoveries/api/quarantine/00000000-0000-4000-8000-000000000001")):
+            self.assertTrue(surfaces.covers(page, verb, "/trusted-human/onboarding/"+suffix), suffix)
+        for suffix in ("api/x/term-plan/adopt", "recoveries/api/other/x"):
+            self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/onboarding/"+suffix))
+
+    def test_real_bundle_through_first_install(self):
+        from tools.site_profile import access, human, surfaces
+        fixture, site, original = first_install(self)
+        a = site["access"]
+        _, raw = publisher_zip()
+        bindings = access.executor_values(site)
+        self.assertEqual(original, bundle.verify(raw, self.ci, bindings))
+        after = access.transport(site, original)
+        self.assertEqual(access.published(after["resources"]), a["humanScopes"])
+        self.assertFalse(human.THS_ONLY.intersection(a["humanScopes"]))
+        routes = {r["id"]:r["body"] for r in after["resources"]}
+        self.assertEqual(len(routes), len(after["resources"]))
+        self.assertEqual(routes.keys(), operation.ROUTES.keys())
+        surfaces.check_review_routes(routes, a["clients"]["ths"])
+        for stage in ("AVVIO", "APERTO"):
+            projected = deepcopy(after)
+            operation.chatbot_routes(projected, bindings, stage)
+            status = {r["id"]:r["body"]["status"] for r in projected["resources"]}
+            for rid in surfaces.NEW_SCOPES:
+                self.assertEqual(status[rid], int(stage == "APERTO"))
+
+    def test_internal_review_denials(self):
+        from tools.collaudo import gateway, prove_network
+        from tools.collaudo.report import Report, BAD
+        site = dict(access=dict(privateHost="private.test", exchangeHost="exchange.test"))
+        rows = gateway.declared(self.resources, site)
+        for status in (401, 200):
+            inside = Mock()
+            inside.call.return_value.status = status
+            report = Report("prova")
+            prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))
+            self.assertEqual(inside.call.call_count, 8)
+            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), 8 if status == 200 else 0)
 
     def test_table_review_paths(self):
         from tools.site_profile import human, surfaces

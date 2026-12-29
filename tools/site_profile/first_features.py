@@ -15,8 +15,20 @@ FEATURES = {
     "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
                  "authorization.row-control.periodic-enabled onboarding.row-control.periodic-enabled "
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
-    "external": (False, "D-233", "Il catalogo proviene dal mirror locale.", "schema_gov R3"),
+    "external": (False, "D-233", "Il catalogo proviene dal mirror locale.", "schema_gov R3 providers.live.gateway-auth.enabled"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
+    "laterAnalysis": (False, "D-227", "Collegamenti fra elenchi e versionamento fuori dal primo percorso.",
+                      "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED OUF_ANALYSIS_CSV_VERSION_ENABLED"),
+    "sourceApi": (False, "A5", "Nessuna acquisizione da gestionali nel percorso file.",
+                  "onboarding.source-api.conversation-enabled onboarding.source-api.provenance-publication-enabled "
+                  "onboarding.source-api.schema-change-v4-enabled onboarding.source-api.time-zero-publication-enabled "
+                  "onboarding.provenance-row-enabled ingestion.provenance.row.enabled ingestion.vertical.enabled "
+                  "ingestion.vertical.copy.enabled ingestion.vertical.schema-change-enabled "
+                  "udp.schema-change.enabled udp.property-provenance.enabled"),
+    "optional": (False, "A5", "Una sorgente per file, selettore HTTPS e lotti ordinari senza drenaggio.",
+                 "managed-file-picker.internal-network udp.deferred-visibility.draining ingestion.acquisition-reader "
+                 "onboarding.units.multiple-sources-per-asset onboarding.row-model.csv-staging-cleanup-enabled "
+                 "udp.lot-bulk.ahead.enabled"),
     "analysis": (True, "A5", "Analisi per lotto e collegamenti interni al CSV.",
                  "FILE_UNIT_BATCH ROW_MODEL ROW_MODEL_V2 CSV_LOCAL_KEY CSV_MISSING_TERMS CSV_LOCAL_LINKS CSV_ROW_NUMBER"),
     "mcp": (True, "A5", "Vocabolari, significati e prove di lettura per la revisione.",
@@ -39,7 +51,11 @@ FEATURES = {
             "udp.lot-bulk.enabled udp.published-data.enabled udp.materialization-recovery.enabled "
             "udp.csv-row-number.enabled"),
     "semantic": (True, "A5", "Proposte e verifica sul catalogo locale.",
-                 "row-model v2 remote live-catalog families column-meaning review-batch ontopia-publication"),
+                 "row-model.enabled row-model.v2-enabled row-model.remote-enabled row-model.live-catalog "
+                 "row-model.families-enabled row-model.csv-reader-proofs-v1 row-model.csv-local-key-enabled "
+                 "row-model.codelist-v1-enabled row-model.codelist-v2-enabled row-model.codelist-v3-enabled "
+                 "column-meaning-enabled review-batch.enabled published-batch.enabled ontopia-publication.enabled "
+                 "discovery-worker.enabled"),
     "picker": (True, "A5", "Caricamento gestito dal selettore.", "MCP_MANAGED_UPLOAD_ENABLED=picker"),
     "tableReview": (True, "A5", "Revisione protetta dei fogli Excel e delle tabelle.",
                     "OUF_MCP_TABLE_REVIEW_ENABLED"),
@@ -96,7 +112,7 @@ def open_data(template):
 
 def csv_decisions():
     values = {}
-    for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies"):
+    for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "sourceApi", "optional"):
         for name, state in switches(group).items():
             require("ouf."+name not in values, "Decisione CSV duplicata")
             values["ouf."+name] = state

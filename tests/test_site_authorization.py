@@ -591,27 +591,47 @@ class Authorization(unittest.TestCase):
     def test_bootstrap(self):
         sources = list(map(Path, os.environ["OUF_AUTHORIZATION_SOURCES"].split(os.pathsep)))
         matrix = load(sources[2] / "contracts/ouf.codelist-exchange.v1/routes.json")
-        root = self.root / "real"
-        root.mkdir()
-        site = fixtures.synthetic(root, matrix)
-        site["authorization"] = dict(roles=ROLES)
-        batch = fixtures.d213.build(site, root, self.stage, sources)
-        plan = load(self.stage / "authorization.json")
-        self.assertIn("authorization.json", batch["access"]["files"])
+        from test_gateway_release import first_install
+        from tools.module_release.contract import digest
+        from tools.site_profile import d213, first_site, human
+        with patch.dict(os.environ, OUF_GATEWAY_SOURCE=str(sources[2])):
+            fixture, site, _ = first_install(self)
+        site = first_site.issue(site, datetime.fromisoformat(fixture.data["created"]))
+        site["origin"]["networkId"] = "b"*64
+        site["files"].update({"ca.pem":"a"*64, "truststore":"d"*64})
+        a = site["access"]
+        a["catalogHash"] = "sha256:"+digest("tables")
+        a["exchangeSha256"] = digest(matrix)
+        inbox = fixture.folder/"inbox"
+        (inbox/(a["exchangeSha256"]+".json")).write_bytes(
+            (sources[2]/"contracts/ouf.codelist-exchange.v1/routes.json").read_bytes())
+
+        def compile_at(stage):
+            _, permissions = auth.prepare(site, *sources)
+            ctx = auth.access.prepare(site, inbox, stage, {k:v[0] for k,v in d213.MODULES.items()})
+            ctx["bootstrap"] = permissions["bootstrap"]
+            auth.finish(site, ctx, stage, permissions)
+            d213.application(site, "onboarding", site["modules"]["onboarding"], stage, [], ctx=ctx)
+            return load(stage/"authorization.json")
+
+        plan = compile_at(self.stage)
         self.assertEqual(plan["confirmations"], 1)
         self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 11)
-        self.assertIn("ouf.authorization.bootstrap.superadmin-role=custode",
+        self.assertIn("ouf.authorization.bootstrap.superadmin-role="+site["authorization"]["roles"]["amministratore"],
                       (self.stage / "onboarding.properties").read_text())
-        self.assertFalse(auth.THS_ONLY.intersection(plan["scopes"]["human"]))
+        for page in human.MATRIX:
+            human.rights(page, plan)
+        for client, scopes in plan["scopes"].items():
+            if client != "ths":
+                self.assertFalse(auth.THS_ONLY.intersection(scopes), client)
         self.assertTrue(auth.THS_ONLY.issubset(plan["scopes"]["ths"]))
         self.assertNotIn(auth.BOOT, str(plan["scopes"]))
         self.assertNotIn("ouf.source.api.cadence.set", str(plan))
         self.assertIsNone(plan["target"])
         self.assertEqual(len(matrix["routes"]), 48)
-        again = root / "again"
+        again = self.root / "again"
         again.mkdir()
-        fixtures.d213.build(site, root, again, sources)
-        self.assertEqual(plan, load(again / "authorization.json"))
+        self.assertEqual(plan, compile_at(again))
 
     @unittest.skipUnless(os.getenv("OUF_D213_ONBOARDING_PGSERVICE"), "PostgreSQL riservato all’architetto")
     def test_empty_onboarding_postgresql(self):

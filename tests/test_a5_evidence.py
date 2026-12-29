@@ -113,6 +113,23 @@ class Readers(unittest.TestCase):
             with self.assertRaises(Stop):
                 destinazione.postgres_plan(self.site, path, {})
 
+    def test_page_settings(self):
+        from tools.site_profile import csv_config, human
+        props = csv_config.properties(self.site, self.ctx, "onboarding")
+        for key, value in self.site["access"]["csvTerms"].items():
+            self.assertEqual(props["ouf.onboarding.csv-terms."+key], value)
+        for key in ("mcp-url", "semantic-context-url", "semantic-challenge-url"):
+            self.assertTrue(props["ouf.workflow.table-review."+key].startswith(self.ctx["urls"]["services"]+"/"))
+        self.assertTrue(props["ouf.workflow.table-review.mcp-url"].endswith("/api/internal/v1/mcp/table-review"))
+        reader = evidence.properties(self.site, self.ctx, "ingestion-acquisition-reader")
+        self.assertEqual(reader["ouf.ingestion.acquisition-reader"], "true")
+        rights = {*human.PROPOSALS.values(), "ouf.semantic.search", "ouf.semantic.reject", "ouf.semantic.approve",
+                  "ouf.semantic.review", "ouf.semantic.publish", "codelist.doubt.read", "codelist.doubt.decide",
+                  "ouf.analysis.mandate.revoke", "ingestion.quarantine.read", "ouf.ingestion.quarantine.retry",
+                  "udp.materialization.retry", human.DISCOVERY+"read", human.DISCOVERY+"resume"}
+        self.assertLessEqual(rights, set(props["spring.security.oauth2.client.registration.ouf-ths.scope"].split(",")))
+        self.assertFalse((rights-{"ouf.semantic.search"}) & set(self.ctx["scopes"]["human"]))
+
     def test_features(self):
         from tools.site_profile import csv_config, first_features
         self.assertEqual(self.site["access"]["openData"]["switches"], dict.fromkeys(
@@ -166,13 +183,17 @@ class Readers(unittest.TestCase):
             "publication": ROUTES["public-open-data"].minimum is not None,
             "reprocessing": any(k.startswith("MCP_REPROCESSING_") for k in env),
             "run": env["OUF_ANALYSIS_RUN_ENABLED"] == "true",
+            "laterAnalysis": any(env[key] == "true" for key in features.switches("laterAnalysis")),
         }
+        self.assertEqual(sem["ouf.semantic.providers.live.gateway-auth.enabled"], "false")
+        for flag, value in features.switches("semantic").items():
+            self.assertEqual(sem["ouf.semantic."+flag], str(value).lower())
         for group in ("analysis", "mcp"):
             observed[group] = all(env["OUF_"+group.upper()+"_"+key+"_ENABLED"] == "true"
                                   for key in features.switches(group))
         values = {k:v for role in ("onboarding", "udp", "ingestion")
                   for k,v in csv_config.properties(site, ctx, role).items()}
-        for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "references"):
+        for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "references", "sourceApi", "optional"):
             flags = {values[key if key.startswith("ouf.") else "ouf."+key] for key in features.switches(group)}
             self.assertEqual(len(flags), 1, group)
             observed[group] = flags == {"true"}
@@ -222,7 +243,7 @@ class Readers(unittest.TestCase):
             self.assertNotIn("execution.enabled=true", props)
             self.assertNotIn("spring.datasource.password", props)
             self.assertIn("file:/config/"+role+".pem", props)
-            route, = [r for r in routes if r["kind"] == "routes" and (fixtures.ROUTES | fixtures.DISCOVERY_ROUTES)[r["id"]].service == role]
+            route, = [r for r in routes if r["kind"] == "routes" and fixtures.ROUTES[r["id"]].service == role]
             self.assertEqual(route["body"]["upstream"]["nodes"][0]["host"], reader["container"])
         with self.assertRaises(ValueError):
             evidence.compile_profiles(self.site, self.ctx, self.stage, {})

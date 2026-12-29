@@ -2,6 +2,7 @@
 
 
 import json
+import re
 
 from tools.row_model_profiles import require
 from . import csv_limits as csv, first_features
@@ -46,7 +47,7 @@ def mcp(site, ctx):
 
 
 def mcp_features():
-    env = {k:str(v).lower() for group in ("run", "tableReview")
+    env = {k:str(v).lower() for group in ("run", "tableReview", "laterAnalysis")
            for k, v in first_features.switches(group).items()}
     for family in ("analysis", "mcp"):
         for option, enabled in first_features.switches(family).items():
@@ -54,9 +55,27 @@ def mcp_features():
     return env
 
 
-def table_review_url(site):
-    module = site["modules"]["mcp"]
-    return f"http://{module['container']}:{module['port']}"
+def term_settings(domain, overrides):
+    """Stable public identifiers, independent of the installation generation."""
+    base = "https://"+domain+"/id/"
+    defaults = {"namespace":base+"terms/", "owner-ref":base+"organization", "authority-ref":base+"authority"}
+    require(isinstance(overrides, dict) and overrides.keys() <= defaults.keys(), "csvTerms: campi non previsti")
+    result = defaults | overrides
+    for name, value in result.items():
+        require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~:/#-]*", value),
+                "csvTerms: riferimento non valido "+name)
+    require(re.fullmatch(r"(?:https://[a-zA-Z0-9.-]+(?:/[\w.~/-]*)?[/#]|urn:[\w.-]+:[\w.:-]*:)",
+                         result["namespace"]), "csvTerms: namespace non valido")
+    return result
+
+
+def table_review_urls(services):
+    # The table owner requires a Gateway identity. Both reads need private Gateway
+    # bindings. Keep the bearer on that listener, never send it directly to the Go HTTP port.
+    base = services+"/api/trusted-human/v1/semantic-approval-challenges"
+    return {"mcp-url":services+"/api/internal/v1/mcp/table-review",
+            "semantic-context-url":services+"/api/internal/v1/mcp/table-review-context",
+            "semantic-challenge-url":base}
 
 
 def properties(site, ctx, role):
@@ -78,7 +97,7 @@ def properties(site, ctx, role):
                                   private_key="file:/config/" + name + ".key"),
                     truststore=dict(certificate="file:/config/ca.pem"))
 
-    # No alternate datasource, profile or config location. Supply only the two
+    # No alternate datasource, profile or config location. Supply only the
     # individual private Spring values as configtree leaves with fixed names.
     root = {"spring.ssl.bundle.pem.ingresso": tls(role), "server.ssl.bundle": "ingresso",
             "spring.ssl.bundle.pem.ingresso.reload-on-update": True,
@@ -99,6 +118,10 @@ def properties(site, ctx, role):
             root["ouf.semantic.discovery-recovery"] = dict(operator_role=a["operatorRole"], operations_tenant=tenant)
         # Additional local catalogue properties are bound after JAR verification.
         return flatten(root)
+    if "nativeMode" in a["control"]:
+        for group in ("sourceApi", "optional"):
+            root.update({"ouf."+key:value for key, value in first_features.switches(group).items()
+                         if key.startswith(role+".") or role == "onboarding" and key.startswith("managed-file-picker.")})
     version = first_features.enabled("csvVersion")
     periodic = first_features.enabled("periodic")
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
@@ -161,7 +184,9 @@ def properties(site, ctx, role):
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
                              csv_gateway_cert_sha256=pins["gateway"]))
         if "nativeMode" in a["control"] and first_features.enabled("tableReview"):
-            root["ouf.workflow.table-review.mcp-url"] = table_review_url(site)
+            root["ouf.workflow.table-review"] = table_review_urls(urls["services"])
+        if "nativeMode" in a["control"]:
+            root["ouf.onboarding"]["csv_terms"] = term_settings(site["domain"], a["csvTerms"])
         if "tlsRows" in ctx and "certificateSettings" in a:
             rows = {k: dict(days=v["days"], advance=v["advance"]) if v["adapter"] == "storage"
                     else "watch" if v["adapter"] == "watch" else "managed" for k, v in ctx["tlsRows"].items()}
@@ -181,7 +206,7 @@ def properties(site, ctx, role):
             deferred_visibility=dict(enabled=True, csv_local_key_enabled=True, csv_max_rows=csv.ROWS, periodic_enabled=periodic),
             open_data=data["bindings"]["ouf.udp.open-data"], csv_version=dict(enabled=version))
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
-            root["ouf.udp"][key] = dict(enabled=True)
+            root["ouf.udp"][key] = dict(enabled=first_features.enabled("udp"))
     else:
         if "control" in c:
             root["ouf.summary"] = dict(enabled=True, receipt_key_file="/config/summary",

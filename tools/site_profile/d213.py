@@ -42,7 +42,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-FIRST_SECRETS = ACCESS_SECRETS + (("client-certificates",) if first_features.enabled("certificates") else ())
+FIRST_SECRETS = ACCESS_SECRETS + ("udp-recovery-cursor",) + (("client-certificates",) if first_features.enabled("certificates") else ())
 
 
 def inputs(site, folder, inbox=None):
@@ -100,6 +100,8 @@ def inputs(site, folder, inbox=None):
     secrets = ACCESS_SECRETS if "access" in site else SECRETS
     option = site.get("access", {}).get("certificateSettings", {})
     require(isinstance(option, dict), "certificateSettings")
+    if "nativeMode" in site.get("access", {}).get("control", {}):
+        secrets += ("udp-recovery-cursor",)
     if option and "client-certificates" in site.get("secrets", []):
         secrets += ("client-certificates",)
     for name in secrets:
@@ -279,6 +281,8 @@ def application(site, module, row, staging, binds, ctx=None):
             key = ("spring.security.oauth2.client.registration.ouf-ths.client-secret" if module == "onboarding"
                    else "ouf.udp.codelist-identity-key")
             mount(module + "-private-value", "/private-values/" + key)
+        if module == "udp" and "nativeMode" in site["access"]["control"]:
+            mount("udp-recovery-cursor", "/private-values/ouf.udp.materialization-recovery.cursor-key")
     raw = properties_bytes(props)
     name = module + ".properties"
     private_bytes(staging / name, raw)

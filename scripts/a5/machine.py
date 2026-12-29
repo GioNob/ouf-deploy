@@ -220,7 +220,7 @@ def material_groups(kind):
     groups = dict.fromkeys(ACCESS_SECRETS, 0)
     groups.update({"clients/"+role: 0 for role in roles})
     for module, names in dict(mcp=("mcp-client", "mcp-fingerprint"), onboarding=("onboarding-private-value",),
-                              udp=("udp-private-value",),
+                              udp=("udp-private-value", "udp-recovery-cursor"),
                               semantic=("semantic-proposal", "csv-semantic", "client-semantic")).items():
         for name in names:
             groups[name] = MODULES[module][0]
@@ -242,7 +242,7 @@ def materials(kind, existing=None):
             raw = path.read_bytes()
         else:
             raw = secrets.token_bytes(32)
-            if name == "udp-private-value":
+            if name in ("udp-private-value", "udp-recovery-cursor"):
                 raw = base64.b64encode(raw)
             elif name not in ("fingerprint", "csv-semantic"):
                 raw = raw.hex().encode()
@@ -490,7 +490,7 @@ def verify_root(c, ca, root, plan):
     for name, gid in material_groups(c["iamKind"]).items():
         items[name] = checked_file(root/name, gid, 0o440 if gid else 0o400)
         require((root/name).stat().st_size == (32 if name in ("fingerprint", "csv-semantic")
-                else 44 if name == "udp-private-value" else 64), "Formato dei materiali cambiato")
+                else 44 if name in ("udp-private-value", "udp-recovery-cursor") else 64), "Formato dei materiali cambiato")
     return seed.digest(seed.canonical(items))
 
 

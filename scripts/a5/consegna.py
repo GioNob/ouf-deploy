@@ -71,7 +71,7 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 
 def model():
-    return dict(read(HERE/"laboratorio.json"), postgres={})
+    return dict(read(HERE/"laboratorio.json"), postgres={}, csvTerms={})
 
 
 def parameters(path):
@@ -79,7 +79,7 @@ def parameters(path):
     require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
     defaults = model()
     if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() | {"tls", "postgres"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+        require(supplied.keys() | {"tls", "postgres", "csvTerms"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
     if isinstance(supplied.get("tls"), dict):
         supplied["tls"] = tls.MODEL | supplied["tls"]
     if isinstance(supplied["zone"], str):
@@ -127,8 +127,12 @@ def validate(p):
             "parametri.json — completare deploy")
     from tools.site_profile import csv_config
     csv_config.retention(p)
-    access.native_registry(p["nativeMode"], p["nativeSources"])
     tls.options(p)
+    try:
+        csv_config.term_settings(p["tls"].get("api") or "api."+p["zone"], p["csvTerms"])
+    except ValueError as exc:
+        raise Stop(str(exc)) from None
+    access.native_registry(p["nativeMode"], p["nativeSources"])
     try:
         postgres.preview(p.get("postgres", {}))
     except ValueError as exc:

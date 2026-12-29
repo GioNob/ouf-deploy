@@ -211,8 +211,17 @@ def tool_scopes(tools, descriptors):
             require(desc and desc["allowedActors"] == ["HUMAN"], "Manca descrittore HUMAN "+key)
             scope = desc["requiredScope"]
             expected = row.get("requiredScope", key) if key == cap else key
-            require(scope == expected, "Scope discordanti "+scope+" / "+expected)
-            required.add(scope)
+            # MCP admission also needs the individual read scope. The current
+            # Onboarding descriptors use the shared discovery scope for these reads.
+            if (name in ("semantic.discovery.status", "semantic.discovery.candidates")
+                    and expected == key == cap == "ouf."+name and scope == "ouf.semantic.discovery"):
+                required.add(key)
+            else:
+                require(scope == expected, "Scope discordanti "+scope+" / "+expected)
+            if scope in human.PROPOSALS.values():
+                require(key == scope == "ouf."+name, "Strumento inatteso con scope THS "+name)
+            else:
+                required.add(scope)
     return sorted(required)
 
 
