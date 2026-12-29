@@ -47,10 +47,48 @@ apply solo dopo l'approvazione umana di quel preciso piano.
 bash ops/vps/capture.sh apply
 ```
 
-Il comando legge l'impronta finale dal documento approvato. Ricontrolla il
-censimento e il testo completo prima della copia. Ripetere lo stesso apply per
-riprendere le famiglie ancora mancanti. Una variazione richiede un nuovo piano.
+Il comando legge l'unica riga finale `Piano SHA256` dal documento approvato
+e ripete il censimento sotto lock. L'impronta identifica la decisione.
+Le stime nel testo servono a valutare il lavoro e possono cambiare.
 La revisione del piano non autorizza la reinstallazione.
+
+### Che cosa richiede una nuova approvazione
+
+- L'impronta comprende versione, commit, avvio del sistema, registro, profilo
+  con regole ordinate, radici, destinazione, ambito e run, famiglie di archivio,
+  identità e collegamenti dei contenitori, volumi, reti, immagini, banche,
+  schemi, tabelle, unità, risorse APISIX e realm per nome. Comprende le classi
+  con la motivazione, le esclusioni di custodia, i blocchi e i parametri di
+  configurazione, anche riservati. Per i file di configurazione vale l'impronta
+  dei byte anche se il formato è sconosciuto. Per i link vale la destinazione.
+- La regola approvata copre le singole prove, i dati e i file ricreabili
+  o esclusi per profilo. La rotazione di un log e una nuova ricevuta sotto
+  una regola di classe `prova` lasciano valida la decisione. Un file sconosciuto,
+  la perdita di una famiglia obbligatoria o una nuova esclusione D072 richiedono
+  revisione. Restano fuori dall'impronta dimensioni, tempi del filesystem,
+  conteggi IAM, righe delle tabelle di prova e tempi di aggiornamento APISIX.
+  I limiti e i problemi bloccanti restano vincolanti a ogni lancio.
+- Per spiegare le differenze tra processi, la CLI `plan` conserva un indice
+  privato 0600 nella directory padre di `outputDir`, con nome
+  `.capture-decision-<SHA256>`. Contiene etichette e impronte per oggetto.
+  Custodirlo localmente insieme al piano fino al termine delle riprese.
+  L'indice serve solo alla diagnosi. Senza di esso una differenza blocca
+  comunque la copia, ma il solo SHA256 non permette di ricostruire i nomi.
+  `--measure` e la funzione `make_plan` non scrivono questo indice.
+  Rigenerare i piani precedenti alla separazione fra decisione e misure.
+
+Ripetere lo stesso apply per riprendere. Ogni archivio chiuso mantiene le
+proprie misure e viene controllato sul cifrato. Il dump conserva i conteggi IAM
+validati sulle righe COPY. Si stimano di nuovo le famiglie mancanti, controllando
+spazio libero e limite totale. Se manca il tar e il censimento è cambiato,
+si ricrea anche l'inventario. Nel manifest, `host-files.members` associa
+l'impronta di ogni percorso all'impronta della voce completa, inclusi percorso,
+metadati e SHA256 del contenuto per i file regolari. I nomi e le impronte del
+contenuto rimangono in `docker-inventory` cifrato. La verifica con identità
+confronta il tar, l'indice cifrato e le voci del manifest.
+Un file instabile fa scartare il tar in corso e ripetere il censimento.
+Dopo tre tentativi di copia il comando segnala il percorso e si ferma.
+La cattura per famiglie non garantisce un istante comune fra servizi.
 
 - `scope` vale `essenziale` o `completo`. Entrambi conservano prove, profili,
   configurazioni, stato effettivo APISIX da etcd, dump IAM e ruoli PostgreSQL. Il secondo aggiunge

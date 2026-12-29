@@ -16,19 +16,19 @@ from capture.apply import apply
 from capture.contract import Held, custody, profile, registry, require, digest_file, read_json
 from capture.host import Host
 from capture.plan import make_plan
+from capture.survey import check_decision, approval_digest
 from capture.verify import verify
+from platform_restart.profile import save
 
 
 def approved(path):
     custody(path)
-    text = path.read_text(encoding="utf-8").rstrip("\n")
-    lines = text.splitlines()
-    require(text.startswith("Solo sul server") and
-            sum(line.startswith("Piano SHA256 ") for line in lines) == 1 and
-            not any(line.startswith("BLOCC") for line in lines), "APPROVED_PLAN_REQUIRED")
-    match = re.fullmatch("Piano SHA256 ([0-9a-f]{64})", lines[-1])
-    require(match, "APPROVED_PLAN_REQUIRED")
-    return match[1]
+    return approval_digest(path.read_text(encoding="utf-8"))
+
+
+def reference_path(cfg, digest):
+    require(re.fullmatch("[0-9a-f]{64}", digest or ""), "INVALID_PLAN_DIGEST")
+    return Path(cfg["outputDir"]).parent / (".capture-decision-" + digest)
 
 
 def run(args):
@@ -87,6 +87,12 @@ def run(args):
             require("survey" in cfg and not args.plan_sha256, "APPROVED_PLAN_REQUIRED")
             args.plan_sha256 = approved(args.approved)
         require(re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INVALID_PLAN_DIGEST")
+    if "survey" in cfg and args.mode in ("apply", "status"):
+        ref = reference_path(cfg, args.plan_sha256)
+        if ref.exists():
+            custody(ref)
+            host.reviewed_decisions[args.plan_sha256] = read_json(ref)
+    if args.mode == "apply":
         result = apply(host, cfg, entries, args.profile, commit, args.plan_sha256,
                        approval=getattr(args, "approved", None))
         if "survey" in cfg:
@@ -97,15 +103,21 @@ def run(args):
                 cleanup(host, cfg, args.plan_sha256, push(cfg, result))
             return dict(status="COMPLETE", planSha256=args.plan_sha256, manifestSha256=checksum), 0
         return dict(status="COMPLETE", planSha256=result["planSha256"], archives=sorted(result["archives"])), 0
-    plan, digest = make_plan(host, cfg, entries, args.profile, commit)
+    plan, digest = make_plan(host, cfg, entries, args.profile, commit, remember=False)
     if args.mode == "status":
-        require(not plan["reasons"] and digest == args.plan_sha256, "PLAN_CHANGED")
+        if "survey" in cfg:
+            check_decision(plan, digest, args.plan_sha256, host.reviewed_decisions.get(args.plan_sha256))
+        else:
+            require(not plan["reasons"] and digest == args.plan_sha256, "PLAN_CHANGED")
         return dict(status="PLANNED", estimatedBytes=plan["estimatedBytes"]), 0
     if "survey" in cfg and not args.measure:
         report = plan["inventory"]["report"]
         text = report + "\nStima byte " + str(plan["estimatedBytes"]) + "\n"
         if plan["reasons"]:
             return text + "BLOCCATO " + ", ".join(plan["reasons"]), 1
+        # A digest alone cannot explain drift across CLI processes. This private
+        # index is for diagnostics only, never for deciding whether to proceed.
+        save(reference_path(cfg, digest), plan["decision"])
         return text + "Piano SHA256 " + digest, 0
     sizes = {k: v["estimate"] for k, v in plan["families"].items()}
     measures = dict(estimatedBytes=plan["estimatedBytes"], familyBytes=sizes,
