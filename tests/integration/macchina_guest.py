@@ -328,7 +328,11 @@ def site_checks(root):
             from scripts.a5.endpoints import issuer_key
             from tools.site_profile import keycloak
             keycloak.verify(site, batch["instanceReceipt"])
-            require(issuer_key(site, cfg["addresses"]["iam"]) == (work/"issuer.pem").read_bytes())
+            issuer_key(site, cfg["addresses"]["iam"])
+            from tools.collaudo.readers import Installed
+            installed = Installed(root)
+            producer = installed.document("tokens-onboarding.json")
+            installed.token(producer, "catalog", producer["files"]["catalog"])
             class User(Lab):
                 def read(self, role):
                     if role.startswith("user-"):

@@ -209,6 +209,20 @@ def tokens(src, report):
             expect(profile["issuer"] == access.origins(src.site)["issuer"]
                    and profile["audience"] == src.site["audience"] and profile["tenant"] == src.site["tenant"],
                    "produttore discordante, verificare il profilo IAM")
+            if name == "tokens-onboarding.json":
+                from tools.site_profile.renewal import keeper_profile
+                expected = keeper_profile(src.site["access"]["storage"])
+                expect(profile.get("keeper") == expected and "catalog" in profile["files"],
+                       "custode IAM assente o destinazione diversa")
+                with report.reading(7, "chiave pubblica IAM"):
+                    report.compare(7, "chiave pubblica IAM",
+                                   permissions(Path(expected["publicKeyFile"]), 0, 0o440, profile["gid"]),
+                                   "controllare i permessi della chiave pubblica")
+            if "generation" in profile:
+                from tools.site_profile.renewal_state import summaries
+                with report.reading(5, "stato rinnovi"):
+                    for title, healthy, detail in summaries(profile, name):
+                        report.add(5, "rinnovo "+title, OK if healthy else UNKNOWN, detail)
             for j, (member, scope) in enumerate(sorted(profile["files"].items()), 1):
                 total += 1
                 point = f"token {i}.{j}"

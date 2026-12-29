@@ -339,7 +339,12 @@ class Installed:
         token = read(Path(profile["directory"])/member, 65536).decode("ascii")
         cfg = self.site["access"]["storage"]
         key = Path(cfg["root"])/cfg["spaces"]["onboarding.config"]["name"]/"issuer.pem"
-        verify_token(token, profile, scope, key, time.time())
+        # A partial cycle can legitimately contain two kids. The catalog
+        # grant itself must always verify against the installed PEM.
+        current = self.document("tokens-onboarding.json")
+        catalog = read(Path(current["directory"])/"catalog", 65536).decode("ascii")
+        signing = json.loads(decode(catalog.split(".")[0]))["kid"]
+        verify_token(token, profile, scope, key, time.time(), current_kid=signing)
 
     # Used by prova only. Nothing below runs in leggi.
     def ingress(self, role):
@@ -514,7 +519,7 @@ def decode(value):
     return base64.b64decode(value+"="*(-len(value) % 4), altchars=b"-_", validate=True)
 
 
-def verify_token(token, profile, scope, key, now):
+def verify_token(token, profile, scope, key, now, *, current_kid=None):
     try:
         header, payload, signature = token.split(".")
         meta, claims = json.loads(decode(header)), json.loads(decode(payload))
@@ -530,6 +535,17 @@ def verify_token(token, profile, scope, key, now):
             raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError):
         raise Drift("token non valido, verificare emittente, tipo, tempi, tenant e scope") from None
+    if current_kid is not None and meta.get("kid") != current_kid:
+        from tools.issuer_public_key import Keeper, Wait
+        keeper = Keeper(dict(issuer=profile["issuer"], caFile=profile["ca"],
+                             publicKeyFile=str(key), tokenFile=None))
+        try:
+            keeper.verified_key(token)
+        except Wait as exc:
+            if exc.state == "REFUSED":
+                raise Drift("firma non confermata durante la rotazione IAM") from None
+            raise TimeoutError from None
+        return
     # OpenSSL riceve i dati soltanto via descrittori. Nessun file temporaneo.
     r, w = os.pipe()
     with os.fdopen(r, "rb") as source:

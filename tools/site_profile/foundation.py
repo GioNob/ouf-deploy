@@ -118,25 +118,23 @@ def initial(base, role, directory, observe, issue):
     require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
 
 
-def refresh(out):
+def refresh(out, *, quiet=False, installed=None):
     files = load(out/"d213.json")["access"]["files"]
     paths = sorted(out.glob("tokens-*.json"))
     expected = {name for name in files if re.fullmatch(r"tokens-[a-z0-9-]+\.json", name)}
     require(expected and {path.name for path in paths} == expected, "Inventario produttori token")
+    pending = False
     for path in paths:
-        print("Token",path.stem,flush=True)
-        result = renew.main(path, files[path.name])
-        if result == 75:
-            raise TimeoutError
-        require(result == 0, path.name)
+        if not quiet:
+            print("Token",path.stem,flush=True)
+        result = renew.main((installed or out)/path.name, files[path.name])
+        require(result in (0, 75), path.name)
+        pending |= result == 75
+    if pending:
+        raise TimeoutError
 
 
-def install_issuer(storage, issuer):
-    dest = Path(storage["root"])/storage["spaces"]["onboarding.config"]["name"]
-    put(dest/"issuer.pem", issuer.read_bytes(), MODULES["onboarding"][0])
-
-
-def provision(base, issuer, gateway, out, tls):
+def provision(base, gateway, out, tls):
     storage = load(out/"storage.json")
     m8 = load(out/"m8-init.json")
     fresh.provision(m8, gateway)
@@ -153,8 +151,6 @@ def provision(base, issuer, gateway, out, tls):
             put(dest/"owner", (base/(role+"-owner")).read_bytes(), uid)
         if role == "onboarding":
             put(base/"rotte.json", (out/"rotte.json").read_bytes(), uid)
-            if issuer is not None:
-                install_issuer(storage, issuer)
             put(dest/"identity", (base/"clients/identity").read_bytes(), uid)
             put(dest/"cursors", (base/"cursors").read_bytes(), uid)
         if role == "semantic":

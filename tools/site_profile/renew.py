@@ -9,10 +9,9 @@ import ssl
 import stat
 import sys
 import tempfile
-import time
 
 
-def units(root, code, name, filename, pin, interval, writable=None):
+def units(root, code, name, filename, pin, interval, writable=None, keeper=None):
     if any(not re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in (code, root)):
         raise ValueError("Unsafe systemd path")
     base = "ouf-" + name
@@ -20,13 +19,18 @@ def units(root, code, name, filename, pin, interval, writable=None):
                "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nSuccessExitStatus=75\n"
                f"ExecStart=/usr/bin/python3 -I -B {code}/tools/site_profile/renew.py {root}/{filename} {pin}\n")
     if writable:
-        service += f"ReadWritePaths={writable}\n"
+        paths = [writable, root+"/renewals"]
+        if keeper:
+            paths.append(keeper["publicKeyFile"].rsplit("/", 1)[0])
+        if any(not re.fullmatch(r"/[A-Za-z0-9_./-]+", path) for path in paths):
+            raise ValueError("Unsafe writable path")
+        service += "TimeoutStartSec=10min\nReadWritePaths=" + " ".join(paths) + "\n"
     timer = ("[Timer]\nOnBootSec=10s\nAccuracySec=1s\n"
-             f"OnUnitInactiveSec={interval}s\n[Install]\nWantedBy=timers.target\n")
+             f"OnUnitInactiveSec={min(interval, 5)}s\n[Install]\nWantedBy=timers.target\n")
     return {base + ".service": service, base + ".timer": timer}
 
 
-def publish(path, token, gid):
+def publish(path, token, gid, guard):
     from tools.semantic_policy_token_owner.producer import protected_directory
     with protected_directory(path.parent, gid=gid, mode=0o750) as fd:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -37,6 +41,7 @@ def publish(path, token, gid):
                 os.fchown(out.fileno(), 0, gid)
                 os.fchmod(out.fileno(), 0o440)
                 os.fsync(out.fileno())
+                guard()
                 os.replace(tmp.name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
                 os.fsync(fd)
             finally:
@@ -53,14 +58,23 @@ def directory(path, gid):
         s = path.lstat()
         if not stat.S_ISDIR(s.st_mode) or s.st_uid or s.st_gid not in (0, gid) or s.st_mode & 0o027:
             raise ValueError("Token directory")
-        os.chown(path, 0, gid)
-        os.chmod(path, 0o750)
+        if s.st_gid != gid:
+            os.chown(path, 0, gid)
+        if stat.S_IMODE(s.st_mode) != 0o750:
+            os.chmod(path, 0o750)
 
 
 def check_claims(token, profile, scope, now, *, at_issue=True):
-    """Consistency of the direct TLS response. Consumers still verify the signature."""
+    """Check identity and scopes independently of the signature check."""
     header, body, signature = token.split(".")
     claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    margin = 0
+    if at_issue:
+        # Keep the original issue margin on normal grants. A shorter realm
+        # lifetime needs a correspondingly earlier next tick.
+        margin = profile["interval"] + 30
+        if "iat" in claims:
+            margin = min(margin, max(15, (claims["exp"]-claims["iat"])/2))
     audience = claims["aud"]
     if isinstance(audience, str):
         audience = [audience]
@@ -70,7 +84,7 @@ def check_claims(token, profile, scope, now, *, at_issue=True):
             or claims.get("azp", claims.get("client_id")) != profile["client"]
             or claims.get("client_id", profile["client"]) != profile["client"]
             or set(claims["scope"].split()) != set(scope.split())
-            or claims["exp"] <= now + (profile["interval"] + 30 if at_issue else 0) or claims.get("nbf", 0) > now):
+            or claims["exp"] <= now + margin or claims.get("nbf", 0) > now):
         raise ValueError("Unexpected IAM claims")
 
 
@@ -93,34 +107,20 @@ def token_directories(files, declared):
     return sorted(names)
 
 
-def refresh(profile):
+def refresh(profile, check_profile=lambda: True):
+    from tools.site_profile import renewal
     base, gid = Path(profile["directory"]), profile["gid"]
     names = token_directories(profile["files"], profile.get("directories", []))
-    directory(base, gid)
-    for name in names:
-        directory(base / name, gid)
-    context = ssl.create_default_context(cafile=profile["ca"])
-    from tools.semantic_policy_token_owner.producer import (CredentialFile, Binding, HttpsGrant, token_response,
-                                                           Temporary, Permanent)
-    grant = HttpsGrant(lambda: (time.time(), time.monotonic()), context)
-    secret = CredentialFile(profile["credential"]).read()
-    pending = False
-    for member, scope in profile["files"].items():
-        target = base / member
-        binding = Binding(profile["endpoint"], profile["client"], scope, str(target.parent), target.name, gid,
-                          minimum_remaining=profile["interval"] + 30)
-        try:
-            response = grant.request(binding, secret, time.monotonic() + 10)
-        except (Temporary, Permanent):
-            # IAM access can be temporarily absent during activation. Keep the last complete file.
-            pending = True
-            continue
-        token, _ = token_response(response, binding)
-        if set(response.get("scope", "").split()) != set(scope.split()):
-            raise ValueError("Unexpected IAM scope")
-        check_claims(token, profile, scope, time.time())
-        publish(target, token, gid)
-    return 75 if pending else 0
+    try:
+        directory(base, gid)
+        for name in names:
+            directory(base / name, gid)
+        context = ssl.create_default_context(cafile=profile["ca"])
+    except OSError:
+        return renewal.cycle(profile, None, check_profile, renewal.Retry("STORAGE"))
+    except (ValueError, renewal.Permanent):
+        return renewal.cycle(profile, None, check_profile, renewal.Retry("CONFIG", refused=True))
+    return renewal.cycle(profile, context, check_profile)
 
 
 def initial_days(access):
@@ -148,14 +148,20 @@ def names(site, role):
 def main(path, expected, check_only=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     try:
-        raw = path.read_bytes()
+        if not check_only and re.fullmatch(r"tokens-[a-z0-9-]+\.json", path.name):
+            from tools.site_profile.renewal_state import pinned
+            raw = pinned(path, expected)
+            if raw is None:
+                return 75
+        else:
+            raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != expected:
             return 2
         profile = json.loads(raw)
         if check_only and (path.name != "tls.json" or "inventory" not in profile):
             return 2
         if path.name != "tls.json":
-            return refresh(profile)
+            return refresh(profile, lambda: path.read_bytes() == raw)
         if check_only:
             from tools.site_profile.expiry import monitor
             if "rows" in profile:

@@ -562,6 +562,8 @@ def prepare(site, folder, staging, uids):
                                files=files[role], interval=a["renewSeconds"], generation=cfg["generation"],
                                endpoint=urls["issuer"] + "/protocol/openid-connect/token",
                                ca=a["certificates"]["iam"]["chain"], credential=site["root"] + "/clients/" + role)
+    from .renewal import keeper_profile
+    producers["onboarding"]["keeper"] = keeper_profile(cfg)
     _write(staging / "iam-additions.json", iam)
     require(type(a["m8Uid"]) is int and 0 < a["m8Uid"] < 2**31 and a["m8Uid"] not in uids.values()
             and a["storeSourceSha256"] == STORE_SOURCE, "M8 owner or store constructor")
@@ -711,5 +713,6 @@ def jobs(site, staging, ctx, permissions, profiles, plan):
         writable = str(frame_spec.path(row["directory"]).parent)
         filename = label + ".json"
         pin = hashlib.sha256((staging / filename).read_bytes()).hexdigest()
-        for name, content in units(site["root"], code, generation+"-"+label, filename, pin, interval, writable).items():
+        for name, content in units(site["root"], code, generation+"-"+label, filename, pin, interval, writable,
+                                   row.get("keeper")).items():
             (staging / name).write_bytes(content.encode("ascii"))

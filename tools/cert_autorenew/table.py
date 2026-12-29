@@ -161,6 +161,9 @@ def coverage(rows, site, profiles):
             known.update((c["truststore"], c["destination"]+"/"+c["truststore"], c["cacerts"]))
     # JWT verification key, not a TLS credential.
     known.add("/config/issuer.pem")
+    if "tokens-onboarding.json" in profiles:
+        from tools.site_profile.renewal import keeper_profile
+        known.add(keeper_profile(site["access"]["storage"])["publicKeyFile"])
 
     def visit(process, key, value):
         if isinstance(value, dict):

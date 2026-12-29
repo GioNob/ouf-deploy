@@ -52,6 +52,17 @@ def prove(src, report, patience):
                 access.tokens()
             with report.reading(3, "legame token e certificato"):
                 access.workloads()
+            if src.bench:
+                from .rotation import rotation
+                from .prove_access import NOBODY
+                with report.reading(5, "rotazione firma IAM"):
+                    with rotation(src, access.people, patience) as kid:
+                        doc = access.people.document(access.users[NOBODY], "human",
+                                                     access.scopes("human", reading=True))
+                        token = doc["access_token"]
+                        if access.parts(token)[0]["kid"] != kid or access.rpc(token, "tools/list")[0] != 200:
+                            raise TimeoutError
+                    report.add(5, "rotazione firma IAM e ritorno, catalogo CSV e MCP", OK)
             done = True
             local()
             # Last, because it waits for the end of the declared lifetime.
