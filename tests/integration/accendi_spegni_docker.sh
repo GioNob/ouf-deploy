@@ -158,14 +158,17 @@ with ExitStack() as stack:
         require(role+"-alias" in json.loads(docker("inspect", "-f",
                 '{{json (index .NetworkSettings.Networks "' + prefix + '").Aliases}}', cid)), "Alias assente")
 
-    step = dict(observation=dict(cid=cid), containerName=owned[cid])
-    gate = dict(entrypoint=entry, command=row["cmd"], imageId=row["image"])
-    deadline = time.monotonic()+5
-    for target in ("armed", "application"):
-        while engine.gate_state(step, gate, deadline)[1] != target:
-            time.sleep(.05)
-        if target == "armed":
-            engine.command("kill", "--signal=USR1", cid, deadline=deadline)
+    def open_gate(cid, row):
+        step = dict(observation=dict(cid=cid), containerName=owned[cid])
+        gate = dict(entrypoint=entry, command=row["cmd"], imageId=row["image"])
+        deadline = time.monotonic()+5
+        for target in ("armed", "application"):
+            while engine.gate_state(step, gate, deadline)[1] != target:
+                time.sleep(.05)
+            if target == "armed":
+                engine.command("kill", "--signal=USR1", cid, deadline=deadline)
+
+    open_gate(cid, row)
     cycle("stop", dry=True)
     engine.trigger_exit = True
     result = cycle("stop")
@@ -192,6 +195,25 @@ with ExitStack() as stack:
     boot = "second"
     require("chiuso di forza" in cycle("start"), "Caduta non rilevata")
     require(all(r["running"] for r in engine.inventory(set())), "Ripartenza incompleta")
+
+    # A module release replaces its container. The photo follows without stopping anyone.
+    docker("stop", "-t", "1", cid)
+    docker("rename", cid, owned[cid] + "-prima")
+    released = create("application", 4, entry, ["/usr/local/bin/python3.13", "-c", service, "application"])
+    owned.pop(cid)
+    docker("start", released)
+    open_gate(released, engine.inspect(released))
+    before = {r["cid"]: r["startedAt"] for r in engine.inventory(set())}
+    saved = (Path(work) / "stato.json").read_bytes()
+    cycle("photo", dry=True)
+    require((Path(work) / "stato.json").read_bytes() == saved, "La prova a vuoto ha scritto")
+    cycle("photo")
+    require(released in before and before == {r["cid"]: r["startedAt"] for r in engine.inventory(set())},
+            "La fotografia ha toccato un servizio")
+    docker("kill", *owned)
+    boot = "third"
+    cycle("start")
+    require({r["cid"] for r in engine.inventory(set()) if r["running"]} == set(owned), "Fotografia nuova non usata")
     signal.alarm(0)
 require(time.monotonic()-begin < 60, "Durata oltre un minuto")
 print(f"OK prova isolata in {time.monotonic()-begin:.1f} s")
