@@ -235,6 +235,26 @@ class Services(unittest.TestCase):
         self.assertEqual(config["nginx_config"]["http"], dict(real_ip_header="X-Forwarded-For",
                          real_ip_recursive="on", real_ip_from=["192.0.2.7/32"]))
 
+    def test_directories_reach_the_disk_before_their_name(self):
+        """A power cut kept the name of a new directory and emptied its files, signing keys included."""
+        import ast
+        root = Path(__file__).resolve().parents[1]
+        elsewhere = {"artifacts.py", "raccolta.py"}  # They collect the kit, never on the installed machine.
+        weak, seen = [], 0
+        for folder in ("scripts/a5", "tools/site_profile", "tools/storage", "tools/cert_autorenew",
+                       "tools/analysis_mandate_deploy", "tools/module_release", "tools/privileged_executor"):
+            for path in (root/folder).glob("*.py"):
+                if path.name in elsewhere:
+                    continue
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf8"))):
+                    text = ast.unparse(node) if isinstance(node, ast.FunctionDef) else ""
+                    if any(k in text for k in ("stage.rename(", "staging.rename(", "pair.rename(")):
+                        seen += 1
+                        if not any(k in text for k in ("os.sync(", "os.fsync(", "commit(path)")):
+                            weak.append(path.name+":"+node.name)
+        self.assertGreater(seen, 5)
+        self.assertEqual(weak, [])
+
     def test_no_local_iam_in_external_recovery(self):
         from tools.platform_restart import profile
         roles = [r for group in profile.ORDER for r in group if r not in profile.OPTIONAL and r != "iam"]
