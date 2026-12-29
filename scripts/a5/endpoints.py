@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import time
 from urllib.parse import urlsplit
 
 from scripts.a5.machine import require, seed
@@ -16,12 +17,12 @@ from tools.row_model_profiles import load
 from tools.site_profile import access, foundation as base
 
 
-def request(address, port, path, context=None, hostname=None):
+def request(address, port, path, context=None, hostname=None, method="GET"):
     try:
         with socket.create_connection((address, port), timeout=5) as raw:
             with context.wrap_socket(raw, server_hostname=hostname) if context else raw as channel:
                 host = hostname or address
-                channel.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
                 with http.client.HTTPResponse(channel) as response:
                     response.begin()
                     if response.status >= 500 or response.status in (408, 425, 429):
@@ -150,7 +151,7 @@ class Services:
         url = f"http://{ip}:{store['port']}"
         args = ["--network",store["network"],"--ip",ip,"--memory",str(store["memoryMiB"])+"m",
                 "--mount",f"type=bind,src={self.data('etcd',0)},dst=/data",
-                "--entrypoint","/usr/local/bin/etcd",image,
+                "--env","ETCDCTL_ENDPOINTS="+url,"--entrypoint","/usr/local/bin/etcd",image,
                 "--data-dir=/data","--listen-client-urls="+url,"--advertise-client-urls="+url]
         cid = self.start("etcd",args,image,expected)
         code, body = request(ip,store["port"],"/health")
@@ -172,7 +173,7 @@ class Services:
         if private:
             env = self.work/"gateway.env"
             source = Path(load(host.draft/"m8-init.json")["root"])/"config"
-            keys = base.gateway_env(self.root,a["storage"],source,self.work,env)
+            keys = base.gateway_env(self.root,a["storage"],source,self.work,env, a["control"]["sources"])
             admin = host.a2["gateway"]
             secret = base.key(Path(admin["keyFile"]))
             base.put(self.work/"admin.env",b"OUF_ADMIN="+secret+b"\n")
@@ -215,6 +216,30 @@ class Services:
         if not private:
             ingress(host,role,ip,port)
         return cid
+
+    def control(self, expected):
+        from scripts.a5.services import UNITS, enabled, install_units
+        from tools.site_profile import control
+        c = self.a["control"]
+        done = self.h.state["done"]
+        units = control.units(self.s, done["gateway"], done["etcd"])
+        install_units({UNITS/name:body for name,body in units.items()})
+        collectors = sorted(name for name in units if not name.endswith("-etcd.service"))
+        for name in collectors:
+            enabled(name)
+        control.observed(self.root, time.time())
+        cid = self.start("control", control.args(self.s), c["image"], expected and expected["cid"])
+        ctx = ssl.create_default_context(cafile=self.root/"ca.pem")
+        ctx.load_cert_chain(self.root/"gateway/gateway.pem", self.root/"gateway/gateway.key")
+        def probe(path, method="GET"):
+            return request(c["ip"], c["port"], path, ctx, c["container"], method)
+        status, body = probe("/actuator/health/readiness")
+        if status != 200 or json.loads(body)["status"] != "UP":
+            raise TimeoutError
+        for op in ("summary", "incidents"):
+            require(probe("/api/internal/v1/gateway/operations/"+op, "POST")[0] == 403,
+                    "Richiesta senza ricevuta non rifiutata")
+        return dict(cid=cid, collectors=collectors, image=c["image"])
 
     def postgres(self, cid):
         name = self.s["postgres"]["container"]

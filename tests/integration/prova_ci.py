@@ -144,7 +144,7 @@ def diagnostics():
             name, state, restarts = json.loads(lab.docker("inspect", "-f",
                                                           "[{{json .Name}},{{json .State}},{{.RestartCount}}]", cid))
             role = name.removeprefix("/ouf-lab-csv732-").removeprefix("old-")
-            if role not in (*lab.MODULES, "pg", "gateway", "public", "iam", "m8"):
+            if role not in (*lab.MODULES, "pg", "gateway", "public", "iam", "m8", "control"):
                 role = "seaweedfs" if name == "/ouf-lab-csv732" else "other"
             logs = subprocess.run(["docker", "logs", "--timestamps", "--tail", "500", cid], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=15)

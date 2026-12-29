@@ -36,17 +36,19 @@ def key(path, gid=0, binary=False):
     return path.read_bytes()
 
 
-def certificate_pins(installation):
+def certificate_pins(installation, *, control=True):
     from tools.cert_autorenew.identity import pin
     return {role: pin(f"spiffe://{installation}/ouf/{role}")
-            for role in (*MODULES, "authorization", "gateway", "m8")}
+            for role in (*MODULES, "authorization", "gateway", "m8", *(["control"] if control else []))}
 
 
 def certificate_inputs(site, pg_uid):
     a = site["access"]
-    roles = a["pins"] = certificate_pins(a["installationId"])
+    roles = a["pins"] = certificate_pins(a["installationId"], control="uid" in a.get("control", {}))
     specs = a["certificates"] = {role: dict(chain=site["root"]+"/ca.pem")
                                  for role in (*roles, "iam", "public", "postgres")}
+    if "control" in roles:
+        specs["control"].update(uid=a["control"]["uid"], certificate=site["root"]+"/control/control.pem")
     specs["postgres"]["uid"] = pg_uid
     for role, uid in (("gateway", 636), ("public", 636), ("iam", 1000)):
         specs[role].update(uid=uid, certificate=f"{site['root']}/{role}/{role}.pem")
@@ -260,7 +262,7 @@ def realm(site, out, read, callback, *, sample_users=True):
                 roles=dict(realm=[dict(name=k) for k in sorted(set(plan["roles"].values()))]))
 
 
-def gateway_env(base, storage, folder, keys_root, env):
+def gateway_env(base, storage, folder, keys_root, env, sources=None):
     def owner(role):
         return Path(storage["root"])/storage["spaces"][role+".config"]["name"]/"owner"
     keys = dict(OIDC_SECRET=base/"clients/gateway", DELEGATION_KEY=key_path(keys_root,"delegation"),
@@ -269,7 +271,12 @@ def gateway_env(base, storage, folder, keys_root, env):
                 READ_OWNER_KEY=folder/"semanticReadKey", DISCOVERY_OWNER_KEY=folder/"semanticDiscoveryKey",
                 ANALYSIS_START_KEY=folder/"startKey", GATEWAY_SUMMARY_KEY=key_path(keys_root,"gateway-summary"),
                 INGESTION_SUMMARY_KEY=key_path(keys_root,"ingestion-summary"))
-    put(env, "".join(k+"="+v.read_text()+"\n" for k,v in keys.items()).encode())
+    values = {k:v.read_text() for k,v in keys.items()}
+    if sources:
+        name = "OUF_CODELIST_NATIVE_BINDINGS"
+        values[name] = json.dumps(sources, sort_keys=True, separators=(",", ":"))
+        keys[name] = None
+    put(env, "".join(k+"="+v+"\n" for k,v in values.items()).encode())
     return list(keys)
 
 

@@ -12,6 +12,11 @@ from .generate import _json, _write
 
 ADMIN = "authorization.policy.admin"
 BOOT = "authorization.bootstrap"
+# Aggregate, workload and producer checks all use the same tenant decision.
+OPERATIONAL = {cap: (owner, scope)
+               for op, scope in (("summary", "operations.status.read"), ("incidents", "operations.incident.read"))
+               for owner, cap in (("ingestion", scope), ("mcp", "ouf.operations."+op),
+                                  ("gateway", "ouf.gateway.operations."+op), ("ingestion", "ouf.ingestion.operations."+op))}
 FIRST = ("authorization.permissions.read", "authorization.permissions.propose")
 THS_ONLY = {"codelist.doubt.read", "codelist.doubt.decide"}
 ROLES = {
@@ -165,6 +170,17 @@ def prepare(site, onboarding, mcp, gateway):
     entries = catalogue(onboarding, mcp, gateway, certificates)
     humans = human_ids()
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
+    if "control" in site["access"]["clients"]:
+        manifest = _json((mcp/"internal/manifest/capabilities.json").read_bytes(), "MCP")
+        for cap, (owner, scope) in OPERATIONAL.items():
+            if owner == "mcp":
+                item, = [v for v in manifest["capabilities"] if v["capabilityId"] == cap]
+                require(item["publicationState"] == "ACTIVE" and item["requiredAuthorizationCapability"] == scope
+                        and item["operationClass"] == "READ", "MCP operations "+cap)
+            entry = dict(ownerRef=owner, descriptor=dict(capabilityId=cap, operation="READ",
+                         allowedActors=["HUMAN"], requiredScope=scope))
+            require(entries.setdefault(cap, entry) == entry, "Capability operativa discordante "+cap)
+            humans.add(cap)
     if certificates:
         humans.add(access.MANAGE)
         services.add(access.READ)
@@ -186,7 +202,7 @@ def prepare(site, onboarding, mcp, gateway):
     matrix = load(gateway / "contracts/ouf.codelist-exchange.v1/routes.json")
     require(matrix["routes"] and digest(matrix) == a["exchangeSha256"],
             "Matrice degli scambi discordante")
-    scopes = {entries[k]["descriptor"]["requiredScope"] for k in human_ids()} | {"mcp.connect", "ouf.semantic.read"}
+    scopes = {entries[k]["descriptor"]["requiredScope"] for k in humans - {access.MANAGE}} | {"mcp.connect", "ouf.semantic.read"}
     scopes -= THS_ONLY
     require(set(a["humanScopes"]) <= scopes, "Scope HUMAN estraneo")
     site = dict(site, access=dict(a, humanScopes=sorted(scopes)))
@@ -237,6 +253,12 @@ def compile_policy(site, plan):
         return grant("d213-" + client + "-" + cap, cap, client, **constraints)
 
     grants = [service(row) for row in BASE]
+    if "control" in a["clients"]:
+        grants.append(service(("control", access.POLICY, None, None)))
+        for cap in OPERATIONAL:
+            for level in ("base", "detail"):
+                detail = dict(allowedDetailLevels=["TENANT_OPERATIONAL"]) if level == "detail" else {}
+                grants.append(grant("d213-"+cap+"-"+level, cap, externalRoleRef=roles["amministratore"], **detail))
     if "certificateSettings" in a:
         grants.append(service(("certificates", access.READ, None, None)))
     # Preserve the initial grants. Admin authority comes from the protected binding.
@@ -309,6 +331,8 @@ def finish(site, ctx, staging, plan):
     # routes with no ouf-caller, and some service grants predate those labels.
     scopes = {k: set(v) for k, v in ctx["scopes"].items()}
     scopes["mcp"].update(("ouf.semantic.discovery", "ouf.semantic.consultation.read"))
+    if "control" in site["access"]["clients"]:
+        scopes["mcp"].update(scope for _, scope in OPERATIONAL.values())
     descriptors = {d["capabilityId"]: d for d in plan["bundle"]["capabilities"]}
     for role, cap, *_ in BASE + STABLE:
         scopes[role].add(descriptors[cap]["requiredScope"])

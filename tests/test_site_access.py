@@ -20,14 +20,16 @@ from seaweed_generation import fixture, inventory
 sys.path.pop(0)
 
 
-def package(folder, routes, revision, pins=()):
+def package(folder, routes, revision, pins=(), types=None):
     ci = dict(repository="GioNob/ouf-api-gateway", sourceCommit=revision*40, runId=1, workflow="ci.yml",
               pullRequest=1, artifactId=1, runAttempt=1)
     source = dict(sourceRepository=ci["repository"], sourceCommit=ci["sourceCommit"],
                   placeholders=[], resourcesSha256=digest(routes), retiredSha256=digest([]))
     bundle = dict(source, schema="ouf.gateway-release-bundle.v3", resources=routes, retired=[])
     source["placeholders"] = sorted("gateway.rowModel.clientCertSha256." + role for role in pins)
-    bundle["placeholders"] = [dict(name=name, type="string") for name in source["placeholders"]]
+    if types:
+        source["placeholders"] = sorted(types)
+    bundle["placeholders"] = [dict(name=name, type=types[name] if types else "string") for name in source["placeholders"]]
     manifest = dict(source, schema="ouf.gateway-release-manifest.v3", workflowPath=".github/workflows/ci.yml",
                     runId="1", bundleSha256=digest(bundle))
     path = folder / (revision + ".zip")
@@ -265,7 +267,10 @@ class Access(unittest.TestCase):
             uri="/api/internal/v1/sources/codelist/snapshot", host=self.a["exchangeHost"],
             upstream=dict(nodes=[dict(host="non-configurato.invalid", port=8443)])))
         bundle = dict(resources=[metadata, adapter])
-        self.assertEqual(access.transport(self.site, bundle)["resources"][1]["body"]["status"], 0)
+        with self.assertRaises(ValueError):
+            access.transport(self.site, bundle)
+        bundle["resources"].pop()
+        self.assertEqual(access.transport(self.site, bundle), bundle)
         metadata["id"] = "elsewhere"
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)

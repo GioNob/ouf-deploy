@@ -22,8 +22,6 @@ def gateway_defaults(names):
                 ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
     values = {"gateway."+name:value for name,value in refs.items()}
     values.update({"revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
-                   "services.bindings.ouf-source-api-adapter":"non-configurato.invalid",
-                   "services.ports.ouf-source-api-adapter":8443,
                    "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
                    "gateway.sourceApi.onboardingReceiptKeyEnv":refs["sourceRevisionOwnerKeyEnv"]})
     for name in names:
@@ -140,7 +138,7 @@ def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, in
             renewal["clients"][name].update(jdk[name], name=m["container"], uid=MODULES[name][0],
                 application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
-    clients.update(mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
+    clients.update(control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
     if "publisher" in settings:
         data.update(publisher=settings["publisher"], ipaCode=settings["ipaCode"],
@@ -155,7 +153,9 @@ def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, in
         exchangeHost="exchange."+zone, privatePort=8443, m8Ip=ip(41), m8Port=9443,
         m8Host="batch."+zone, statePort=8444, timeoutSeconds=3, installationId=prefix,
         eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
-        control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice=settings["reviewOffice"],
+        control=dict(container=prefix+"-control", port=8081, ip=ip(42), uid=11235,
+                     image=cfg["control"], sources=settings.get("nativeSources", {})),
+        openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])

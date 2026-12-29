@@ -141,6 +141,9 @@ def properties(site, ctx, role):
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
             root["ouf.udp"][key] = dict(enabled=True)
     else:
+        if "control" in c:
+            root["ouf.summary"] = dict(enabled=True, receipt_key_file="/config/summary",
+                                       tenant_id=tenant, issuer=issuer, audience=aud, workload=c["mcp"])
         ing = root["ouf.ingestion"] = dict(
             activation=dict(enabled=True, gateway_url=private, token_file=tokens+"base"),
             execution=dict(enabled=True), lot_bulk=dict(enabled=True),

@@ -230,7 +230,7 @@ def validate_gate(gate, probe, level_timeout):
 
 
 ORDER = (("postgres",), ("storage",), ("etcd",), ("iam",), ("onboarding",), ("semantic",),
-         ("udp", "ingestion"), ("gateway",), ("mcp",), ("m8",), ("public",), ("caddy",))
+         ("udp", "ingestion"), ("gateway",), ("control",), ("mcp",), ("m8",), ("public",), ("caddy",))
 OPTIONAL = {"etcd", "public", "caddy"}
 GATED = ("onboarding", "semantic", "udp", "ingestion", "mcp")
 
@@ -241,6 +241,8 @@ def validate_generation(cfg):
     external = g.get("externalIam") is True
     fields(g, "strategy roles active retained" + (" externalIam" if external else ""))
     optional = OPTIONAL | ({"iam"} if external else set())
+    if "control" not in g["roles"]:
+        optional = optional | {"control"}  # Profiles sealed before the control service.
     roles, active, retained = g["roles"], g["active"], g["retained"]
     fields(roles, " ".join(role for group in ORDER for role in group if role not in optional))
     require(g["strategy"] == "D-213" and type(active) is dict and type(retained) is dict

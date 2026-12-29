@@ -208,17 +208,20 @@ class Routing(unittest.TestCase):
                 self.assertEqual((self.root / "output").read_bytes(), b"")
 
     def test_other_self_hosted_jobs_require_a_distinct_label(self):
+        from test_installer_release_path import check, roots
         defaults = {"self-hosted", "linux", "x64"}
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
+        folder = ROOT / ".github/workflows"
+        release = check(folder, roots())
+        for path in folder.glob("*.y*ml"):
             raw = path.read_bytes()
-            if path.name == "module-install.yml" or b"self-hosted" not in raw:
+            if path.name in release or b"self-hosted" not in raw:
                 continue
             for name, job in yaml.safe_load(raw)["jobs"].items():
                 target = job.get("runs-on", [])
                 if isinstance(target, list) and "self-hosted" in target:
                     with self.subTest(workflow=path.name, job=name):
                         extra = {label.lower() for label in target} - defaults
-                        self.assertTrue(any(not matches(INSTALL_LABEL, label) for label in extra))
+                        self.assertTrue(any("$" not in label and not matches(INSTALL_LABEL, label) for label in extra))
 
 
 class Bootstrap(unittest.TestCase):

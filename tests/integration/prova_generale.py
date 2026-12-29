@@ -58,7 +58,7 @@ def template():
     sources = {k:"/lab/"+v for k,v in dict(onboarding="wt-580b",mcp="wt-675",gateway="wt-629",
                                            ingestion="wt-663",semantic="wt-641",udp="wt-601").items()}
     return dict(modules=modules,gateway=gateway,sources=sources,snapshot="/lab/snapshot",
-                postgres=None,apisix=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
+                postgres=None,apisix=None,control=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
 
 
 def lab_root(name):
@@ -155,7 +155,7 @@ def prepare(root, cfg, label):
     weed = cfg.get("weed", WEED)
     if "weed" in cfg:
         require(weed == weed_image(), "SeaweedFS")
-    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"]):
+    for image in (pg, weed, cfg["keycloak"], cfg["apisix"], cfg["m8"], cfg["control"]):
         require(contract.matches(contract.IMAGE, image) and
                 docker("image", "inspect", "-f", "{{.Id}}", image) == image, "Immagine locale")
     proof = schema_proof(root, cfg)
@@ -275,7 +275,7 @@ def transaction(root, role):
 
 def tls_reason(tx):
     from tools.cert_autorenew import flow
-    roles = {*MODULES, "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
+    roles = {*MODULES, "control", "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
     for detail in [*tx.get("waiting", {}).values(), tx]:
         parts = str(detail.get("reason", "")).split(".")
         if (len(parts) == 3 and set(parts[:2]) <= roles
@@ -531,6 +531,8 @@ def start_iam(root, site, cfg, out, label):
 
 def provision(root, site, cfg, out):
     expect(sea.g.run(load(out/"storage.json")), "READY")
+    from tools.site_profile import control
+    control.prepare(site, Path(cfg["sources"]["gateway"]), root, lambda *args: tls(root, *args))
     foundation.provision(root/"new", root/"issuer.pem", Path(cfg["sources"]["gateway"]), out,
                          lambda *args: tls(root, *args))
     refresh(out)
@@ -568,6 +570,18 @@ def gateway(root, site, cfg, out, label):
             *([] if private else mount(base/"gateway","/upstream")),
             "--group-add","636",*(["--env-file",str(env)] if private else []),"--env","APISIX_STAND_ALONE=true","--entrypoint","/bin/sh",cfg["apisix"],
             "-ec",foundation.APISIX_START])
+
+
+def start_control(root, site, label):
+    from tools.site_profile import control
+    # Standalone APISIX has no etcd. Its missing evidence remains UNKNOWN.
+    units = control.units(site, root.name+"-gateway")
+    for name, data in units.items():
+        put(Path("/run/systemd/system")/name, data, mode=0o644)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "start", name)
+    control.observed(root/"new", time.time(), ("APISIX",))
+    container(label, root.name+"-control", control.args(site))
 
 
 def start_m8(root, site, cfg, out, label):
@@ -861,6 +875,7 @@ def check(root, site, cfg, label):
         table = load(root/"new/tls.json")
         table["inventory"]["caSha256"] = verified_authority(root, site)
         ready(table, "m8", 5)
+        ready(table, "control", 5)
 
     def publication():
         batch = load(out/"d213.json")
@@ -903,6 +918,9 @@ def check(root, site, cfg, label):
 
 
 def stop(root, label):
+    unit = "ouf-"+root.name+"-collector.service"
+    if (Path("/run/systemd/system")/unit).exists():
+        run("systemctl", "stop", unit)
     if (root/"authority-start.json").exists():
         run("systemctl", "stop", "ouf-certificati.timer")
         run("systemctl", "stop", "ouf-certificati.service")
@@ -988,6 +1006,7 @@ def main():
                 refresh(out)
                 permissions(root,site,out,prepare_after=args.prepare_after)
             with phase(16):
+                start_control(root,site,label)
                 start_m8(root,site,cfg,out,label)
             with phase(17):
                 final = live(root,cfg,out)

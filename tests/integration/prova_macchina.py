@@ -30,14 +30,14 @@ import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
 PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati iam "
-          "etcd gateway proxy a2 runner banche moduli catalogo apertura avvio").split()
+          "etcd gateway proxy control a2 runner banche moduli catalogo apertura avvio").split()
 COMMANDS = "immagine crea installa riavvia stacca verifica diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
           29: "HTTPS e API MCP", 30: "letture e separazione S3", 31: "M8 TLS", 32: "etcd",
           33: "pagina e accesso HUMAN", 34: "policy ACTIVE e scope IAM",
-          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK"}
+          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
@@ -52,7 +52,7 @@ REASONS = {"iam-voto": "aggiunte IAM da esaminare", "risorse": "spazio o RAM ins
            "lettore": "accesso SQL del lettore rifiutato", "deposito": "verificare il profilo SeaweedFS",
            "dipendenza": "manca un file o comando locale", "immagine": "immagine locale assente o diversa",
            "distinta": "verificare distinta e contratti", "supporto": "verificare supporto e impronte"}
-ROLES = set("postgres storage etcd iam gateway public m8 onboarding semantic udp ingestion mcp".split())
+ROLES = set("postgres storage etcd iam gateway control public m8 onboarding semantic udp ingestion mcp".split())
 CONTAINERS = set("created restarting running removing paused exited dead".split())
 
 

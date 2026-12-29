@@ -13,6 +13,7 @@ DAY = 86400
 UNKNOWN = "da verificare"
 R3 = Path("/var/lib/ouf-r3-cert-renewal/status.json")
 IMPACT = {
+    "control": "il chatbot non riceve stato e incidenti del Gateway",
     "gateway": "si interrompono le chiamate interne tra servizi",
     "public": "gli utenti non raggiungono il sito in HTTPS",
     "iam": "i servizi non ottengono nuovi token di accesso",

@@ -180,7 +180,7 @@ class Lab(unittest.TestCase):
                 with patch.dict(sample,{k:v}), self.assertRaises(TimeoutError):
                     machine.clock(site)
 
-    def test_dns_and_absent_control_are_explicit(self):
+    def test_dns_and_control_required(self):
         c = dict(address="192.0.2.8/24",dnsName="b.test",domain="a.test",iamHost="i.test")
         a = dict(privateHost="p.test",exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
                  control=dict(container="control",port=8080,enabled=False))
@@ -191,12 +191,15 @@ class Lab(unittest.TestCase):
         key = "ouf.gateway.operations.summary"
         body = dict(uri="/internal/capabilities/v1/execute/"+key,upstream=dict(nodes=[dict(host="control",port=8080)]))
         source = dict(resources=[dict(kind="routes",id="execute-"+key,body=body)])
-        self.assertEqual(access.transport(site,source)["resources"][0]["body"]["status"],0)
+        with self.assertRaises(ValueError):
+            access.transport(site,source)
         self.assertNotIn("status",body)
         with self.assertRaises(ValueError):
             access.transport(dict(site,domain="example.org"),source)
         a["control"].pop("enabled")
-        self.assertEqual(access.transport(site,source),source)
+        body["methods"] = ["POST"]
+        with self.assertRaises(ValueError):
+            access.transport(site,source)
 
     def test_jdk_loaded_and_inspected_before_storage(self):
         site = dict(access=dict(storage=dict(renewal=dict(clients={"udp":dict(image=PIN)}))),
@@ -343,7 +346,7 @@ class Lab(unittest.TestCase):
 
     def test_etcd_and_gateway_use_bound_addresses_and_listener(self):
         host = Mock(draft=self.work,root=self.work,work=self.work,site=dict(network="unused",
-            access=dict(privateHost="private.test",exchangeHost="exchange.test",privatePort=9443,storage={},
+            access=dict(privateHost="private.test",exchangeHost="exchange.test",privatePort=9443,storage={},control=dict(sources={}),
                         certificates=dict(gateway=dict(uid=123))),
             recovery=dict(gateway=512,etcd=dict(name="data",network="store",port=3001,memoryMiB=128)),
             gatewayPort=443))

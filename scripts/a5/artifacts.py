@@ -372,6 +372,23 @@ def hosted_bundle(cfg):
     ci.update(selected)
 
 
+def control_image(cfg):
+    # The Gateway CI tests this producer but publishes only the authority image.
+    src = Path(cfg["sources"]["gateway"])
+    require(run("git", "rev-parse", "HEAD", cwd=src) == cfg["gateway"]["ci"]["sourceCommit"],
+            "Revisione del produttore Gateway")
+    sdk = src/"vendor/authorization-sdk"
+    run("sha256sum", "--check", "--status", "SOURCE_SHA256SUMS", cwd=sdk)
+    for project, goal in ((sdk, "install"), (src/"operational-owner", "verify")):
+        run("mvn", "-B", "-ntp", "-f", project/"pom.xml", goal, timeout=1200)
+    # The collector runs with umask 077. The unprivileged JVM must be able to read the public jar.
+    jar, = (src/"operational-owner/target").glob("gateway-operational-owner-*.jar")
+    require(jar.is_file() and not jar.is_symlink(), "Artefatto controllo Gateway")
+    jar.chmod(0o644)
+    cfg["control"] = docker("build", "--quiet", src/"operational-owner", timeout=600).splitlines()[-1]
+    require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")
+
+
 def fetch_publishers(cfg, token, *, hosted=False):
     global TOKEN
     TOKEN = token
@@ -385,6 +402,7 @@ def fetch_publishers(cfg, token, *, hosted=False):
         else:
             bundle(cfg)
         media_types(cfg)
+        control_image(cfg)
         storage(cfg)
         snapshot(cfg)
         save(CI/"ci.json", cfg)

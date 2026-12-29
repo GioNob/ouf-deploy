@@ -132,7 +132,8 @@ class ManualVpsWorkflows(unittest.TestCase):
                      "semantic-a2-cutover", "semantic-database-migration", "source-api-quota"):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
-                self.assertIn("ouf-vps-test", jobs["plan"]["runs-on"])
+                self.assertEqual(jobs["plan"]["runs-on"][-1], "ouf-vps-test" if name == "vertical-mock-module-release"
+                                 else "${{ vars.OUF_RUNNER_LABEL }}")
                 self.assertNotIn("environment", jobs["plan"])
                 if name not in SEPARATE_REVIEWS:
                     for phase in jobs.keys() - {"intent", "plan"}:
@@ -185,7 +186,7 @@ class ManualVpsWorkflows(unittest.TestCase):
         self.assertEqual({name for name, job in jobs.items() if "environment" in job}, {"apply", "return"})
         for phase in ("plan", "apply", "verify", "return"):
             job = jobs[phase]
-            self.assertIn("ouf-vps-test", job["runs-on"])
+            self.assertEqual(job["runs-on"][-1], "${{ vars.OUF_RUNNER_LABEL }}")
             self.assertIn("git sparse-checkout disable", job["steps"][1]["run"])
             self.assertEqual(job["name"], phase + " ${{ needs." + (
                 "intent" if phase in ("plan", "return") else "plan") + ".outputs.digest }}")
