@@ -399,11 +399,14 @@ def launch(cfg, root, owner):
     return cid
 
 
-def request(cfg, auth, method, bucket, key="", body=b""):
+def request(cfg, auth, method, bucket, key="", body=b"", *, limit=None):
     path = "/" + bucket + ("/" + quote(key, safe="/") if key else "")
     headers = {"host": f"{site.HOST}:{site.PORT}", "x-amz-content-sha256": sha(body),
                "x-amz-date": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")}
-    headers["authorization"] = s3get.authorization(*auth, site.REGION, path, headers, method)
+    if auth is None:
+        check(method == "GET" and not body, "ANONYMOUS_READ_ONLY")
+    else:
+        headers["authorization"] = s3get.authorization(*auth, site.REGION, path, headers, method)
     ctx = ssl.create_default_context(cafile=str(site.TARGETS["ca.pem"][0]))
     with socket.create_connection((cfg["ip"], site.PORT), timeout=cfg["timeout"]) as raw:
         with ctx.wrap_socket(raw, server_hostname=site.HOST) as peer:
@@ -415,7 +418,11 @@ def request(cfg, auth, method, bucket, key="", body=b""):
             with conn.getresponse() as result:
                 if result.status >= 500 or result.status in (408, 425, 429):
                     raise Wait("S3_UNAVAILABLE")
-                return result.status, result.read(8192)
+                if limit is None:
+                    return result.status, result.read(8192)
+                data = result.read(limit+1)
+                check(len(data) <= limit and not result.length, "INCOMPLETE_READ")
+                return result.status, data
 
 
 def seed(cfg, auth, row):

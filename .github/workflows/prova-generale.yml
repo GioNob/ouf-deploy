@@ -9,6 +9,7 @@ on:
       - tests/integration/test_postgres_generation.py
       - tests/integration/seaweed_generation.py
       - tests/integration/site_*
+      - tools/collaudo/**
       - tools/site_profile/**
       - tools/cert_autorenew/**
       - tools/row_model_profiles/**
@@ -95,6 +96,11 @@ jobs:
       - name: percorso
         timeout-minutes: 33
         run: bash "$STEP" percorso
+      - name: sentinelle
+        timeout-minutes: 5
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s tests/integration -p test_prova_sentinelle.py
+          bash "$STEP" sentinelle
       - name: Simulazione della finestra
         timeout-minutes: 2
         run: |

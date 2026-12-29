@@ -38,7 +38,7 @@ class Lab:
         self.clients = site["access"]["clients"]
         self.expiry = 0
 
-    def send(self, url, method="GET", **kwargs):
+    def send(self, url, method="GET", *, expected=(), **kwargs):
         import requests
         require(any(url.startswith(origin+"/") and urlsplit(origin).hostname.endswith(".test")
                     for origin in (self.iam, self.public)), "Destinazione fuori laboratorio")
@@ -48,6 +48,12 @@ class Lab:
             raise ValueError("TLS laboratorio") from None
         except requests.RequestException:
             raise TimeoutError("HTTP_CONNECTION_FAILED") from None
+        # Observe even refusals and transient responses before the retry policy.
+        observer = getattr(self, "observe", None)
+        if observer:
+            observer(url, r)
+        if r.status_code in expected:
+            return r
         step.http_result(r.status_code, r.headers.get("Retry-After"))
         if r.status_code == 409 and url.startswith(self.public+step.CARDS):
             return r

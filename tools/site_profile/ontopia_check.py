@@ -87,7 +87,7 @@ select json_build_object(
 """
 
 
-def query(service, receipt, sql, **values):
+def query(service, receipt, sql, *, observe=None, **values):
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,63}", service) and receipt["status"] == "CREATED"
             and contract.matches(contract.SHA, receipt["planSha256"]), "Servizio libpq o ricevuta D-213")
     values.update(database=receipt["database"], oid=receipt["databaseOid"], rid=receipt["roleOid"],
@@ -101,6 +101,8 @@ def query(service, receipt, sql, **values):
                                 capture_output=True, timeout=70)
     except subprocess.TimeoutExpired:
         raise TimeoutError from None
+    if observe:
+        observe(result.stdout + b"\n" + result.stderr)
     if result.returncode:
         if re.search(rb"(?i)password authentication failed|no password supplied|certificate verify failed|"
                      rb"definition of service|service file|no pg_hba|does not match host", result.stderr):
@@ -187,7 +189,7 @@ def reconcile(row, tenant, delivery):
                 generation=generation, epoch=live["epoch"], eventId=live["event_id"], run=run, indices=indices)
 
 
-def publication(site, service, delivery):
+def publication(site, service, delivery, *, observe=None):
     policy = delivery["policy"]
     values = dict(comuni=CITIES)
     values.update({k: json.dumps(policy[k]) for k in ("terms", "schemes")})
@@ -195,7 +197,7 @@ def publication(site, service, delivery):
     wait_for(receipt and receipt.get("status") == "CREATED", "Attesa ricevuta Semantic CREATED")
 
     def read():
-        return reconcile(query(service, receipt, HEAD, tenant=site["tenant"], **values), site["tenant"], delivery)
+        return reconcile(query(service, receipt, HEAD, observe=observe, tenant=site["tenant"], **values), site["tenant"], delivery)
 
     first = read()
     wait_for(first == read(), "Catalogo in aggiornamento")
@@ -245,7 +247,7 @@ def consumers(delivery, directory, tenant, source, publications, ing):
     return sorted(required)
 
 
-def verify(args):
+def verify(args, *, observe=None):
     batch = load(args.batch)
     delivery = batch["ontopia"]
     require(batch["strategy"] == "D-213", "Richiesta distinta D-213")
@@ -271,10 +273,10 @@ def verify(args):
     params = dict(tenant=site["tenant"], source=args.source, bundle=args.bundle)
     observed = None
     for _ in range(2):
-        actual = publication(site, args.semantic, delivery)
+        actual = publication(site, args.semantic, delivery, observe=observe)
         require(all(delivery[k] == v for k, v in actual.items()), "Rigenerare la distinta per il nuovo catalogo")
-        pubs = query(args.udp, receipts["udp"], UDP, **params)
-        ing = query(args.ingestion, receipts["ingestion"], INGESTION, **params)
+        pubs = query(args.udp, receipts["udp"], UDP, observe=observe, **params)
+        ing = query(args.ingestion, receipts["ingestion"], INGESTION, observe=observe, **params)
         current = consumers(delivery, directory, site["tenant"], args.source, pubs, ing)
         require(observed is None or observed == current, "Consegna cambiata alla seconda lettura")
         observed = current

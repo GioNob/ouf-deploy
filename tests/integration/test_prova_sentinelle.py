@@ -1,0 +1,255 @@
+"""No sockets, daemon, material from an installation, or files on disk."""
+import base64
+import csv
+import gzip
+import hashlib
+import io
+import json
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree
+
+import prova_sentinelle as check
+from tools.collaudo.sentinelle import Audit, Finder, Fixture, STAGES, SURFACES, marker
+
+
+class FinderTests(unittest.TestCase):
+    def test_transformations(self):
+        value = marker()+"È ?/\"\\"
+        finder = Finder({"cella": value})
+        raw = value.encode()
+        for i, text in enumerate((
+                value, value.swapcase(), value.lower(), value.upper(),
+                "".join("%%%02X" % byte for byte in raw),
+                "".join("\\u%04x" % ord(c) for c in value),
+                "".join("\\U%08X" % ord(c) for c in value),
+                "".join("&#%s;" % ord(c) for c in value),
+                base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                hashlib.sha256(raw).hexdigest().upper(), base64.b64encode(hashlib.sha256(raw).digest()).decode(),
+                raw.hex())):
+            with self.subTest(case=i):
+                self.assertEqual(finder.find("prefix "+text+" suffix"), {"cella"})
+
+    def test_mixed_json_and_unicode(self):
+        value = marker()
+        finder = Finder({"cella": value})
+        for escaped in (r"\u004f%75\x66", r"\u{4f}uf", "%254fuf"):
+            self.assertEqual(finder.find(json.dumps({"a": escaped+value[3:]})), {"cella"})
+        self.assertEqual(finder.find(json.dumps(value[:10])), set())
+        special = marker()+' /"\\\n'
+        self.assertEqual(Finder({"cella": special}).find(json.dumps(special)), {"cella"})
+
+    def test_entire_encoded_document(self):
+        value = marker()
+        for prefix in (b"", b"x", b"xx"):
+            data = base64.encodebytes(b"a"*53+prefix+value.encode()+b" trailing text")
+            self.assertEqual(Finder({"cella": value}).find(data), {"cella"})
+
+    def test_positive_requires_literal_not_hash_or_absence(self):
+        value = marker()
+        for data in ("{}", hashlib.sha256(value.encode()).hexdigest()):
+            audit = Audit("csv", {"aperto":value})
+            audit.stage = "opendata"
+            audit.inspect("http", data, public=True, require={"aperto"})
+            self.assertIn(("csv","opendata","http","aperto","ASSENTE"), audit.issues)
+
+    def test_empty_and_unreadable_dont_pass_or_echo(self):
+        value = marker()
+        for read in (lambda: None, lambda: b"", Mock(side_effect=PermissionError(value))):
+            audit = Audit("csv", {"cella":value})
+            audit.read("log", read)
+            audit.inspect("log", "ok")
+            self.assertIn(("csv","caricamento","log","lettura","NON VERIFICABILE"), audit.issues)
+            self.assertNotIn(value, str(audit.finish()))
+
+    def test_policy_and_no_green_for_missing_stage(self):
+        fixture = Fixture("xlsx")
+        audit = Audit("xlsx", fixture.markers)
+        audit.inspect("ths_scheda", str(fixture.markers))
+        audit.inspect("mcp", fixture.filename)
+        self.assertFalse(audit.issues)
+        audit.inspect("mcp", fixture.markers["aperto"])
+        audit.inspect("log", hashlib.sha256(fixture.filename.encode()).hexdigest())
+        self.assertEqual({row[3] for row in audit.issues}, {"file","aperto"})
+        self.assertTrue(any(row[1:3] == ("ritiro","http") for row in audit.finish()))
+
+    def test_withdrawn_open_value_is_forbidden(self):
+        value = marker()
+        audit = Audit("csv", {"aperto":value})
+        audit.stage = "opendata"
+        audit.inspect("http", value, public=True, require={"aperto"})
+        self.assertFalse(audit.issues)
+        audit.stage = "ritiro"
+        for where in ("http", "mcp", "deposito"):
+            audit.inspect(where, value, public=True)
+            self.assertIn(("csv","ritiro",where,"aperto","FUGA"), audit.issues)
+
+    def test_complete_run_and_missing_positive(self):
+        sample = Fixture("csv")
+        audit = Audit("csv", sample.markers)
+        for stage in STAGES:
+            audit.stage = stage
+            for where in SURFACES | {"lettori"}:
+                audit.inspect(where, "{}")
+            if stage == "caricamento":
+                audit.inspect("ths_selettore", sample.header[-1], require={"intestazione"})
+            if stage in ("opendata", "lettori"):
+                audit.inspect("http", sample.markers["aperto"], public=True, require={"aperto"})
+            if stage == "opendata":
+                audit.inspect("anteprima", sample.markers["aperto"], require={"aperto"})
+        self.assertTrue(audit.finish())
+        audit.stage = "ripresa"
+        audit.inspect("ths_righe", sample.markers["aperto"], require={"aperto"})
+        self.assertIn(("csv","ripresa","ths_righe","aperto","ASSENTE"), audit.finish())
+
+    def test_compressed_copy_and_truncated_object(self):
+        sample = Fixture("xlsx")
+        audit = Audit("xlsx", sample.markers)
+        audit.inspect("deposito", gzip.compress(sample.raw))
+        self.assertEqual({row[3] for row in audit.issues}, set(sample.markers)-{"file"})
+        audit.inspect("deposito", sample.raw[:40])
+        self.assertTrue(any(row[-1] == "NON VERIFICABILE" for row in audit.issues))
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_inputs(self):
+        seen = set()
+        for fmt in ("csv","xlsx","csv","xlsx"):
+            sample = check.Sample(fmt)
+            m = sample.markers
+            self.assertTrue(seen.isdisjoint(m.values()))
+            seen.update(m.values())
+            self.assertTrue(m["file"] in sample.filename and m["file"] not in sample.name)
+            if fmt == "csv":
+                rows = list(csv.reader(io.StringIO(sample.raw.decode())))
+            else:
+                with zipfile.ZipFile(io.BytesIO(sample.raw)) as f:
+                    for part in f.namelist():
+                        ElementTree.fromstring(f.read(part))
+                    self.assertTrue(m["foglio"].encode() in f.read("xl/workbook.xml"))
+                    sheet = ElementTree.fromstring(f.read("xl/worksheets/sheet1.xml"))
+                    rows = [[c.text for c in row.iterfind(".//{*}t")] for row in sheet.iterfind(".//{*}row")]
+            self.assertTrue(rows == [sample.header, *sample.rows])
+            self.assertTrue(rows[1][1] == m["aperto"])
+            self.assertTrue(rows[1][3:5] == [m["cella"], m["colonna"]])
+            self.assertTrue(rows[-1][1] == m["quarantena"] and rows[-1][0] == rows[-2][0])
+            self.assertTrue(rows[0][-1] == m["intestazione"])
+
+    def pilot(self):
+        p = check.Pilot.__new__(check.Pilot)
+        p.sample = check.Sample("csv")
+        p.audit = Audit("csv", p.sample.markers)
+        p.base = "https://lab.test"
+        p.distributions = set()
+        return p
+
+    def test_error_headers_and_body_inspected_before_rejection(self):
+        from prova_iam import Lab
+        p = self.pilot()
+        client = Lab.__new__(Lab)
+        client.public = client.iam = p.base
+        client.http = Mock()
+        client.observe = p.observe
+        m = p.sample.markers
+        client.http.request.return_value = SimpleNamespace(status_code=400, headers={"X-Test":m["colonna"]},
+                                                           content=m["cella"].encode())
+        with self.assertRaises(ValueError):
+            client.send(p.base+"/mcp")
+        self.assertEqual({(r[2],r[3]) for r in p.audit.issues}, {("mcp","cella"),("intestazioni_http","colonna")})
+
+    def test_each_distribution_needs_positive(self):
+        p = self.pilot()
+        p.audit.stage = "opendata"
+        for ext in ("csv","jsonld","ttl"):
+            p.observe(p.base+"/opendata/"+p.sample.name+"/dati."+ext,
+                      SimpleNamespace(status_code=200, headers={}, content=(
+                          b"{}" if ext == "ttl" else p.sample.markers["aperto"].encode())))
+        self.assertIn(("csv","opendata","http","aperto","ASSENTE"), p.audit.issues)
+
+    def test_withdrawal_checks_old_selector_and_old_urls(self):
+        p = self.pilot()
+        p.audit.stage = "ritiro"
+        p.selector = {"publicationRef":"synthetic"}
+        p.analysis = "synthetic"
+        p.rpc = Mock(side_effect=[{"structuredContent":{"state":"VISIBLE","count":24}},
+                                  {"structuredContent":{"state":"WITHDRAWN"}}])
+        p.after_withdrawal()
+        self.assertEqual(p.rpc.call_count, 2)
+        self.assertIs(p.rpc.call_args_list[0].kwargs["arguments"], p.selector)
+        p.anonymous = Mock()
+        p.anonymous.send.return_value = SimpleNamespace(status_code=200, text="catalog", content=b"catalog")
+        p.public_check()
+        self.assertEqual(p.anonymous.send.call_count, 8)
+        self.assertEqual({row[2] for row in p.audit.issues if row[-1]=="INATTESO"}, {"http","mcp"})
+
+    def test_no_early_stop_on_unavailable_surfaces(self):
+        p = self.pilot()
+        p.audit.stage = "lettori"
+        p.pause = Mock()
+        p.analysis = "synthetic"
+        p.rpc = Mock(side_effect=TimeoutError)
+        for method in ("public_check", "logs", "metrics", "tables", "objects"):
+            setattr(p, method, Mock(side_effect=PermissionError))
+        p.checkpoint()
+        self.assertEqual({row[2] for row in p.audit.issues}, SURFACES-{"etichette"})
+        p.objects.assert_called_once()
+
+    def test_complete_stage_sequence(self):
+        p = self.pilot()
+        p.analysis = "synthetic"
+        p.last = check.time.monotonic()
+        p.rpc = Mock()
+        def capture():
+            stage = p.audit.stage
+            for where in SURFACES:
+                p.audit.inspect(where, "{}")
+            if stage == "caricamento":
+                p.audit.inspect("ths_selettore", p.sample.header[-1], require={"intestazione"})
+            if stage in ("opendata","lettori"):
+                p.audit.inspect("http", p.sample.markers["aperto"], public=True, require={"aperto"})
+        p.checkpoint = capture
+        p.discover = Mock()
+        p.follow = lambda: [p.mark(k) for k in ("upload","analisi","conferma","visibile")]
+        def positive(where):
+            p.audit.inspect(where, p.sample.markers["aperto"], require={"aperto"})
+        p.restart = lambda: (positive("ths_righe"),capture())
+        p.publish = lambda: positive("anteprima")
+        p.public = p.withdraw = p.after_withdrawal = Mock()
+        p.root, p.lab = None, Mock()
+        with patch.object(check.path, "receipts", side_effect=lambda *a, **k: k["observe"](b'{"count":24}')):
+            p.exercise()
+        self.assertEqual(p.audit.finish(), [])
+        self.assertTrue(p.rpc.call_args.kwargs["expect_error"])
+
+    def test_all_containers_both_streams_missing_and_error(self):
+        p = self.pilot()
+        p.lab = Mock()
+        p.lab.docker.side_effect = ["id1\nid2", "{}\n{}"]
+        p.containers = set()
+        p.since = 10
+        with patch.object(check.prova_ci, "container_logs", side_effect=[
+                SimpleNamespace(returncode=0, stdout=p.sample.markers["file"].encode()), TimeoutError()]) as get:
+            p.logs()
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual({r[-1] for r in p.audit.issues}, {"FUGA","NON VERIFICABILE"})
+
+    def test_no_values_in_sql_or_diagnostic(self):
+        p = self.pilot()
+        query = check.table_query(p.audit.finder)
+        self.assertIn("READ ONLY", query)
+        self.assertIn("SELECT DISTINCT kind", query)
+        for value in p.sample.markers.values():
+            self.assertFalse(value.lower() in query.lower())
+        stream = io.StringIO()
+        with patch.object(check, "Pilot", side_effect=ValueError(p.sample.filename)), redirect_stdout(stream):
+            with self.assertRaises(ValueError):
+                check.run(None, None, None)
+        self.assertFalse(p.sample.filename in stream.getvalue())
+        self.assertIn("xlsx ritiro http lettura NON VERIFICABILE", stream.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

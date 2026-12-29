@@ -332,7 +332,7 @@ class Rehearsal(unittest.TestCase):
         self.assertNotRegex(source, "self-hosted|secrets[.]|environment:")
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
-        self.assertEqual(lab.STEPS[-4:], ["rinnova", "controlla", "percorso", "spegni"])
+        self.assertEqual(lab.STEPS[-5:], ["rinnova", "controlla", "percorso", "sentinelle", "spegni"])
         simulation = source.index("operations simulate")
         self.assertLess(steps[-2], simulation)
         self.assertLess(simulation, steps[-1])

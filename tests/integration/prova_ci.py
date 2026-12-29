@@ -356,6 +356,14 @@ def safe_logs(lines, role=None):
                 functions=sorted(set(FUNCTION.findall(lines))))
 
 
+def container_logs(cid, *, since=None):
+    # Diagnostics are a tail. A privacy check needs both streams since before upload.
+    scope = ["--tail", "500"] if since is None else ["--since", str(since)]
+    return subprocess.run(["/usr/bin/docker", "--host", "unix://"+lab.SOCKET,
+                           "logs", "--timestamps", *scope, cid], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=15)
+
+
 def diagnostics():
     # Allowlist only. Even exception messages and container names may contain credentials.
     rows = []
@@ -366,8 +374,7 @@ def diagnostics():
             role = name.removeprefix("/ouf-lab-csv732-").removeprefix("old-")
             if role not in (*lab.MODULES, "pg", "gateway", "public", "iam", "m8"):
                 role = "seaweedfs" if name == "/ouf-lab-csv732" else "other"
-            logs = subprocess.run(["docker", "logs", "--timestamps", "--tail", "500", cid], stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=15)
+            logs = container_logs(cid)
             rows.append(dict(cid=cid[:12], role=role, running=bool(state["Running"]), exit=int(state["ExitCode"]),
                              oom=bool(state["OOMKilled"]), restarts=int(restarts), logAvailable=not logs.returncode,
                              logs=safe_logs(logs.stdout.decode(errors="replace"), role)))
