@@ -99,7 +99,11 @@ def docker(*args, data=None, timeout=180, env=None):
     result = subprocess.run(command, input=data, capture_output=True, timeout=timeout, env=env)
     if result.returncode:
         # Never forward application logs, JDBC errors or the environment.
-        raise RuntimeError("operazione Docker non riuscita nella fase corrente")
+        # Only fixture data here. Codes and exception names say where it stopped, without values.
+        seen = re.findall(r"\b(?:[A-Z][A-Z0-9]*_[A-Z0-9_]{3,}|\w+(?:Exception|Error))\b",
+                          (result.stderr + result.stdout).decode("utf-8", "replace"))
+        raise RuntimeError("docker %s non riuscito (uscita %s). Motivi: %s" % (
+            command[1] if len(command) > 1 else "?", result.returncode, ", ".join(dict.fromkeys(seen[-12:])) or "nessun codice"))
     return result.stdout.decode().strip()
 
 
