@@ -1,5 +1,8 @@
 """D-213 policy delivery. No sockets or credentials."""
 import copy
+from datetime import datetime, timedelta, timezone
+import json
+from unittest.mock import patch
 import os
 from pathlib import Path
 import unittest
@@ -60,6 +63,141 @@ class Authorization(unittest.TestCase):
         catalogue = self.db["roles"][0]["payload"]
         self.assertEqual(watched, dict(target=self.plan["target"], bundle=active["bundleId"], version=active["version"],
                                        assignments=len(catalogue["assignments"]), grants=len(active["grants"])))
+
+    def installed(self):
+        from tools.site_profile import first_site
+        from tools.module_release.contract import digest
+        start = datetime(2032, 1, 1, 12, tzinfo=timezone.utc)
+        self.site = first_site.issue(self.site, start)
+        self.routes = auth.access.controls(self.site, auth.access.origins(self.site))["routes"]
+        self.plan["routesSha256"] = digest(self.routes)
+        auth.compile_policy(self.site, self.plan)
+        self.published(1)
+        end = self.site["access"]["policyUntil"]
+        def snapshot(day):
+            now = start + timedelta(days=day)
+            row = dict(auth.access.installed_policy(self.plan), complete=True, until=end,
+                       completedAt=now.isoformat(), active=self.db["active"], roles=self.db["roles"],
+                       bindings=self.db["bindings"])
+            return now.timestamp(), copy.deepcopy(row)
+        return snapshot
+
+    def test_same_validity_for_every_authorization(self):
+        for select in (lambda p: p["bundle"]["grants"][-1],
+                       lambda p: p["proposals"][0]["members"][-1],
+                       lambda p: p["proposals"][0]["arguments"]["entries"][0]["roleCatalogue"]["assignments"][0],
+                       lambda p: p["proposals"][0]["arguments"]["entries"][1]["grant"]):
+            plan = copy.deepcopy(self.plan)
+            select(plan)["validUntil"] = "2030-01-01T00:00:00Z"
+            with self.assertRaises(ValueError):
+                next_action(plan, self.db, self.iam)
+
+    def test_renewal_window_and_revocation(self):
+        from scripts.a5 import policy
+        snapshot = self.installed()
+        def review(day):
+            now, state = snapshot(day)
+            return policy.observe(self.plan, state, self.routes, now)["review"]
+        self.assertIsNone(review(59))
+        card = review(60)
+        self.assertFalse(card["enabled"])
+        self.assertEqual(card["planSha256"], review(89)["planSha256"])
+        now, state = snapshot(60 + 8/24)
+        with self.assertRaises(ValueError):
+            policy.candidate(card, self.plan, state, self.routes, now)
+        card = review(89)
+        self.assertIsNone(review(90))
+        self.assertIsNone(review(91))
+        now, state = snapshot(91)
+        with self.assertRaises(ValueError):
+            policy.candidate(card, self.plan, state, self.routes, now)
+        for day in (89, 89.25):
+            now, state = snapshot(day)
+            draft = policy.candidate(card, self.plan, state, self.routes, now)
+            self.assertFalse(draft["enabled"])
+            end = now + 90*86400
+            self.assertEqual([policy.expiry.instant(r["policyUntil"]) for r in draft["routes"]
+                              if r["operation"] == "PREFLIGHT"], [end])
+            for item in draft["policy"]["grants"] + draft["roles"][0]["payload"]["assignments"]:
+                self.assertEqual(policy.expiry.instant(item["validFrom"]), now)
+                self.assertEqual(policy.expiry.instant(item["validUntil"]), end)
+            self.assertEqual(state, snapshot(day)[1])
+            for change in (lambda s: s["active"]["grants"].pop(),
+                           lambda s: s["active"]["grants"][0].update(servicePrincipalId="other"),
+                           lambda s: s["roles"][0]["payload"]["assignments"].pop(),
+                           lambda s: s["bindings"].clear(), lambda s: s.update(version=3)):
+                altered = copy.deepcopy(state)
+                change(altered)
+                with self.assertRaises(ValueError):
+                    policy.candidate(card, self.plan, altered, self.routes, now)
+
+    def test_reader_is_bound_to_the_installed_plan(self):
+        from scripts.a5 import policy
+        from pathlib import PurePosixPath
+        self.installed()
+        inv = dict(root="/site", generation="test", policy=auth.access.installed_policy(self.plan),
+                   policyUntil=self.site["access"]["policyUntil"])
+        files = {"authorization.json": json.dumps(self.plan).encode(),
+                 "tls.json": json.dumps(dict(inventory=inv)).encode()}
+        pins = {k:policy.sha256(v).hexdigest() for k,v in files.items()}
+        batch = dict(access=dict(files=pins), instanceReceipt=dict(planSha256="a"*64, journal="/journal"),
+                     receipts=dict(onboarding=dict(role="reader")))
+        def generate():
+            return policy.unit(PurePosixPath("/site"), PurePosixPath("/code"), batch)
+        with (patch.object(policy.expiry, "read", side_effect=lambda path: files[path.name]),
+              patch.object(PurePosixPath, "mkdir", create=True),
+              patch.object(policy.foundation, "put") as put):
+            unit = generate()
+            self.assertIn(b"WantedBy=ouf-certificati.service", unit)
+            self.assertIn(b"Before=ouf-certificati.service", unit)
+            source = json.loads(put.call_args.args[1])
+            self.assertEqual(source["expected"]["policy"], inv["policy"])
+            self.assertIn(policy.contract.digest(source).encode(), unit)
+            files["authorization.json"] += b" "
+            with self.assertRaises(ValueError):
+                generate()
+
+    def test_durable_observer_wait_and_reboot_after_expiry(self):
+        from scripts.a5 import policy
+        from tools.site_profile import expiry
+        from tools.module_release.contract import digest
+        snapshot = self.installed()
+        journal = self.root/"journal"
+        (journal/"policy").mkdir(parents=True)
+        live = self.root/"servizi/live"
+        live.mkdir(parents=True)
+        (live/"authorization.json").write_text(json.dumps(self.plan))
+        (self.root/"rotte.json").write_text(json.dumps(dict(routes=self.routes)))
+        expected = auth.access.installed_policy(self.plan)
+        cfg = dict(root=str(self.root), policyUntil=self.site["access"]["policyUntil"], policy=None, generation="test")
+        binding = dict(generation="test", policy=expected, until=cfg["policyUntil"])
+        source = dict(expected=binding, plan=digest(self.plan))
+        (journal/"policy-source.json").write_text(json.dumps(source))
+        for day, expected_state in ((0, "ACTIVE"), (60, "DECISION_REQUIRED"),
+                                    (89, "DECISION_REQUIRED"), (91, "EXPIRED")):
+            now, state = snapshot(day)
+            if day == 91:
+                with self.assertRaises(ValueError):
+                    expiry.policy(cfg, now)
+            with patch.object(policy, "read", return_value=state), patch.object(policy.time, "time", return_value=now):
+                self.assertEqual(policy.refresh(source, journal), 0)
+            end = expiry.policy(cfg, now)
+            row = dict(until=cfg["policyUntil"], level=expiry.threshold(end-now))
+            expiry.policy_notice(row, now)
+            self.assertEqual(row["state"], expected_state)
+            verified = journal/"policy/verified.json"
+            last = verified.read_bytes()
+            self.assertNotIn(b"servicePrincipalId", last)
+            if day == 60:
+                with patch.object(policy, "read", side_effect=TimeoutError):
+                    self.assertEqual(policy.refresh(source, journal), 75)
+                with self.assertRaises((ValueError, KeyError)):
+                    expiry.policy(cfg, now)
+                self.assertEqual(last, verified.read_bytes())
+        state["active"]["grants"].pop()
+        with patch.object(policy, "read", return_value=state), patch.object(policy.time, "time", return_value=now):
+            self.assertEqual(policy.refresh(source, journal), 2)
+        self.assertEqual(last, verified.read_bytes())
 
     def test_draft_recovery_and_latch(self):
         self.assertEqual(self.advance()["action"], "CREATE_DRAFT")

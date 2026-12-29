@@ -17,6 +17,12 @@ SELECT jsonb_build_object(
     'completedAt', statement_timestamp(),
     'target', jsonb_build_object('database', current_database(), 'databaseOid', d.oid::text,
         'roleOid', d.datdba::text, 'marker', shobj_description(d.datdba, 'pg_authid')),
+\if :{?verify_policy}
+    'active', (SELECT policy FROM active),
+    'roles', ARRAY(SELECT jsonb_build_object('tenant',tenant_id,'payload',payload) FROM role_catalogue),
+    'bindings', ARRAY(SELECT jsonb_build_object('tenant',tenant_id,'issuer',issuer,'role',role_ref,
+                 'revision',revision) FROM superadmin_binding),
+\endif
     'bundle', (SELECT bundle_id FROM active),
     'version', (SELECT version FROM active),
     'grants', (SELECT count(*) FROM dates WHERE kind='grant'),

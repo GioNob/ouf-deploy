@@ -1,6 +1,5 @@
 """Consegna A5. Solo raccogli accede ai publisher e a Docker."""
 import argparse
-from datetime import datetime
 import hashlib
 import ipaddress
 import json
@@ -247,7 +246,7 @@ def render(p, folder, data):
                recovery=dict(recovery.DEFAULTS, etcd=dict(name=gen+"-etcd", port=2379, network=aux, memoryMiB=256)),
                sources={k:str(folder/"sorgenti"/k) for k in SOURCES})
     site = first_site.make(PurePosixPath(root), gen, net, cfg, data["schema"], dict(image=data["images"]["postgres"]),
-                           datetime.fromisoformat(data["created"]), data["jdk"], data["pgUid"], code, folder/"inbox", p)
+                           data["jdk"], data["pgUid"], code, folder/"inbox", p)
     a = site["access"]
     require(a["exchangeSha256"] == data["exchange"], "sorgenti/gateway — riallineare la matrice degli scambi")
     # Validate the empty-origin shape without inventing an engine identity.

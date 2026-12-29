@@ -286,10 +286,14 @@ class Lab(unittest.TestCase):
         items["policy"] = dict(level="da verificare")
         def status():
             return (json.dumps(dict(items=items), indent=2)+"\npolicy da verificare.\n").encode()
-        guest.certificate_status(75, status())
+        with self.assertRaises(ValueError):
+            guest.certificate_status(75, status())
+        items["policy"] = dict(level=None, state="ACTIVE")
+        good = lambda: json.dumps(dict(items=items)).encode()
+        guest.certificate_status(0, good())
         for value in (dict(level=7), dict(level="da verificare"), dict(level=None,phase="in attesa")):
             with patch.dict(items,{"gateway":value}), self.assertRaises(ValueError):
-                guest.certificate_status(75, status())
+                guest.certificate_status(0, good())
         with self.assertRaises(ValueError):
             guest.certificate_status(75, status()+b"postgres da verificare.\n")
 

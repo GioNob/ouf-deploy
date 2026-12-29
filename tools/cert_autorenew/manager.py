@@ -342,7 +342,8 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     pending = (status == WAIT or ca.get("phase", OK) not in (OK, DONE) or ca.get("due") or
                any(t["phase"] == WAIT or t.get("retry", 0) > now or t.get("caPhase") == "overlap"
                    for t in items.values()))
-    if not dirty:
+    # A new authorization observation or revocation is independent of TLS changes.
+    if not dirty and "policyUntil" not in inv:
         return 75 if pending else 0
     checkpoint()
     profile = view(dict(table, inventory=inv), config)

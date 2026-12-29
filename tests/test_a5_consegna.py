@@ -1,5 +1,6 @@
 """Synthetic publishers, target paths and mirror. No engine, API, credentials or Git checkout."""
 import contextlib
+from datetime import datetime, timedelta
 import io
 from pathlib import Path
 import shutil
@@ -280,6 +281,28 @@ class Delivery(unittest.TestCase):
         control.observed(self.tmp, 1)
         with self.assertRaises(TimeoutError):
             control.observed(self.tmp, control.FRESH)
+
+    def test_old_kit_and_resume_keep_one_installation_window(self):
+        data = self.data
+        start = datetime.fromisoformat(data["created"]) + timedelta(days=120)
+        raw = kit.render(self.p, self.folder, data)["ingressi/sito.json"]
+        self.assertEqual(raw, kit.render(self.p, self.folder, dict(data, created=start.isoformat()))["ingressi/sito.json"])
+        site = kit.m.parse(raw)
+        self.assertIsNone(site["access"]["eligibleFrom"])
+        self.assertIsNone(site["access"]["policyUntil"])
+        target = self.tmp/"sito.json"
+        destinazione.issue_site(site, target, start)
+        installed = kit.read(target)
+        a = installed["access"]
+        self.assertEqual(datetime.fromisoformat(a["eligibleFrom"]), start)
+        self.assertEqual(datetime.fromisoformat(a["policyUntil"]), start+timedelta(days=90))
+        with patch.object(kit.m, "checked_file"):
+            destinazione.issue_site(site, target, start + timedelta(days=91))
+            self.assertEqual(kit.read(target), installed)
+            with self.assertRaises(ValueError):
+                destinazione.issue_site(dict(site, tenant="other"), target, start)
+        with self.assertRaises(kit.Stop):
+            destinazione.issue_site(installed, target, start)
 
     def test_round_trip(self):
         folder = self.folder

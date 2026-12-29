@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 DAY = 86400
+CSV_DAYS, CSV_NOTICE = 90, 30
 UNKNOWN = "da verificare"
 R3 = Path("/var/lib/ouf-r3-cert-renewal/status.json")
 IMPACT = {
@@ -94,8 +95,16 @@ def policy(cfg, now):
     if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
             or [r.get("policyUntil") for r in rows if r.get("operation") == "PREFLIGHT"] != [until]):
         raise ValueError
-    data = fresh(Path("/run") / ("ouf-"+cfg["generation"]+"-policy.json"), now)
-    if (not cfg["policy"] or any(data[k] != v for k, v in cfg["policy"].items())
+    directory = Path(cfg["root"])/"journal"
+    expected = cfg["policy"]
+    if expected is None:
+        # A5 installs the timer before D-213 has produced its database receipt.
+        binding = json.loads(read(directory/"policy-source.json"))["expected"]
+        if binding["generation"] != cfg["generation"] or binding["until"] != until:
+            raise ValueError
+        expected = binding["policy"]
+    data = fresh(directory/"policy"/"status.json", now)
+    if (not expected or not expected["target"] or any(data[k] != v for k, v in expected.items())
             or data["complete"] is not True or instant(data["until"]) != instant(until)):
         raise ValueError
     return instant(until)
@@ -199,10 +208,35 @@ def observe(profile, now, outcomes):
                     rows[key]["level"] = UNKNOWN
     add("policy", IMPACT["policy"], "amministratore Authorization e gestore rotte", False,
         lambda: policy(cfg, now))
-    if rows["policy"]["level"] == UNKNOWN:
-        rows["policy"]["plannedUntil"] = cfg["policyUntil"]
-        rows["policy"]["plannedLevel"] = threshold(instant(cfg["policyUntil"])-now)
+    row = rows["policy"]
+    if row["level"] == UNKNOWN:
+        row["plannedUntil"] = cfg["policyUntil"]
+        row["plannedLevel"] = threshold(instant(cfg["policyUntil"])-now)
+    policy_notice(row, now)
     return rows
+
+
+def policy_notice(row, now):
+    """Keep the deadline visible even while the owner is unavailable."""
+    end = row["until"] or row["plannedUntil"]
+    left = instant(end) - now
+    if row["level"] == UNKNOWN:
+        state = "VERIFY"
+        message = ("Termine previsto superato. " if left <= 0 else "") + (
+            "Verifica sospesa. Controlla i permessi CSV e le eventuali revoche.")
+    elif left <= 0:
+        state = "EXPIRED"
+        message = "Permessi CSV scaduti. Serve una nuova autorizzazione."
+    elif left <= CSV_NOTICE * DAY:
+        state = "DECISION_REQUIRED"
+        message = "Per continuare a caricare e pubblicare gli elenchi occorre confermare i ruoli e i servizi CSV."
+        row["review"] = dict(enabled=False, title="Vuoi mantenere gli stessi permessi CSV?",
+                             confirm=f"Conferma per {CSV_DAYS} giorni", reason=message)
+    else:
+        state = "ACTIVE"
+        message = ""
+    row.update(state=state, notice=(message + " Termine " + end if message else ""),
+               reviewFrom=datetime.fromtimestamp(instant(end)-CSV_NOTICE*DAY, timezone.utc).isoformat())
 
 
 def monitor(profile, directory, outcomes):
@@ -226,6 +260,14 @@ def monitor(profile, directory, outcomes):
         if key in profile.get("pending", {}):
             row["pending"] = profile["pending"][key]
         level = row["level"]
+        if key == "policy" and "state" in row:
+            if level != UNKNOWN:
+                row["lastVerifiedUntil"] = row["until"]
+            elif old.get("lastVerifiedUntil"):
+                row["lastVerifiedUntil"] = old["lastVerifiedUntil"]
+            if row["notice"] and (row["state"] != old.get("state") or level != old.get("level")
+                                  or row.get("plannedLevel") != old.get("plannedLevel")):
+                print(row["notice"], flush=True)
         if "lastRenewal" in row:
             row.setdefault("renewalAt", now.isoformat())
         else:

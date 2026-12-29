@@ -336,9 +336,9 @@ def preflight(args, batch):
         metadata = {row["digest"]:row for row in metadata["artifacts"]}
     deadlines(load(args.deadlines), metadata, pins, now, end, args.margin, load(args.batch/"tls.json")["rows"])
     auth = load(args.batch/"authorization.json")
-    for grant in auth["bundle"]["grants"] + [m for p in auth["proposals"] for m in p["members"]]:
-        require(expiry.instant(grant["validFrom"]) <= now and expiry.instant(grant["validUntil"]) > end+args.margin,
-                "Validità permessi insufficiente")
+    start, until = authorization_step.validity(auth)
+    require(expiry.instant(start) <= now and expiry.instant(until) > end+args.margin,
+            "Validità permessi insufficiente")
     capacity(args.space)
     return dict(status="VERIFIED", recovery=memory, hostMemoryChecked=sys.platform == "linux",
                 transportSha256=digest(batch["transport"]), batchSha256=args.approved, originSha256=digest(batch["origin"]),
