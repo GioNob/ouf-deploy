@@ -24,12 +24,14 @@ class History:
     plans: dict = field(default_factory=dict)
     results: dict = field(default_factory=dict)
     runs: dict = field(default_factory=dict)
+    applies: dict = field(default_factory=dict)
     closed_by: dict = field(default_factory=dict)
     clean_runs: dict = field(default_factory=dict)
     head: str | None = None
     tip: dict | None = None
     active: str | None = None
     terminal: str = "receipt.json"
+    published: bool = False
 
     def block(self, marker, source=None, run=None):
         self.problems.append((marker, source, run))
@@ -49,6 +51,46 @@ class History:
                 require(self.read(path) == body, "JOURNAL_BINDING_CHANGED")
             else:
                 save(path, body)
+
+
+def unpublished(h):
+    """Select a single missing publication by its bindings, never by run order."""
+    candidates = [(source, run, "rollback") for marker, source, run in h.problems
+                  if marker == "rollback.review" and h.states.get(source) != RETURN]
+    for marker, source, _ in h.problems:
+        if marker not in ("ready-pointer", "install-pointer") or source == h.head:
+            continue
+        receipt = h.results.get(source, {})
+        runs = h.applies.get(source, [])
+        if "releaseRun" in receipt:
+            runs = [run for run in runs if run.name == receipt["releaseRun"]]
+        if receipt.get("status") == "READY" and len(runs) == 1:
+            phase = "migrate" if "migrationSha256" in receipt else "apply"
+            candidates.append((source, runs[0].name, phase))
+    if len(candidates) == 1:
+        return candidates[0]
+
+
+def preview(state, h, module, target, result, pointer=None, tip=None):
+    """Validate the entire proposed history before publishing even the first file."""
+    if exists(target):
+        require(h.read(target) == result, "MODULE_RECEIPT_DRIFT")
+
+    def projected(path):
+        if path == target:
+            return result
+        if path == pointer:
+            return tip
+        return h.read(path)
+
+    future = classify(state, h.journal, module, projected, pending=target, pointer=pointer)
+    require(not future.problems, "MODULE_RELEASE_HISTORY_UNPROVEN")
+    future.close(lambda path, body: None)  # Check existing closure bindings without writing.
+    if tip:
+        require(future.tip == tip and future.states[tip["planSha256"]] == SUCCESS,
+                "MODULE_RELEASE_HEAD_DRIFT")
+    else:
+        require(future.states[result["planSha256"]] == RETURN, "MODULE_RETURN_DRIFT")
 
 
 def check_return(plan, path, read):
@@ -165,9 +207,12 @@ def optional(path, read):
     return read(path) if exists(path) else {}
 
 
-def dispatches(h, state, module):
+def dispatches(h, state, module, pending=None):
     """Only reviews dispatch work. An approval alone has no native effect."""
-    applies, returns = {}, {}
+    def present(path):
+        return path == pending or exists(path)
+
+    applies, returns = h.applies, {}
     for run in state.iterdir():
         if not RUN.fullmatch(run.name):
             continue
@@ -212,7 +257,7 @@ def dispatches(h, state, module):
             if req.get("module") != module or req.get("operation") not in (RELEASE, INSTALL):
                 continue
             if phase == "migrate":
-                if not exists(run / "apply.review") or not exists(run / "migrate.result"):
+                if not exists(run / "apply.review") or not present(run / "migrate.result"):
                     h.block("migrate.review", run=run.name)
                 else:
                     migration = h.read(run / "migrate.result")
@@ -225,7 +270,8 @@ def dispatches(h, state, module):
             stamp = req["digest"]
             require(HEX.fullmatch(stamp), "MODULE_APPROVAL_DRIFT")
             try:
-                result = optional(run / (phase + ".result"), h.read)
+                target = run / (phase + ".result")
+                result = h.read(target) if present(target) else {}
                 if not isinstance(result, dict):
                     raise ValueError
             except ValueError:
@@ -271,7 +317,8 @@ def dispatches(h, state, module):
             applies.setdefault(source, []).append(run)
             h.runs[source] = run.name
             if result.get("status") == "GATED":
-                result = optional(run / "migrate.result", h.read) or result
+                if present(run / "migrate.result"):
+                    result = h.read(run / "migrate.result") or result
             elif not result and req["operation"] == INSTALL:
                 result = optional(run / "apply.held", h.read)
             if result:
@@ -297,10 +344,10 @@ def no_effect(root, result):
                                "database.private.json", "return-frame.json"} for p in root.iterdir()))
 
 
-def read_tip(state, module, h):
+def read_tip(state, module, h, pointer=None):
     for suffix in ("ready", "installed"):
         path = state / ("module-" + module + "." + suffix)
-        if not exists(path):
+        if path != pointer and not exists(path):
             continue
         tip = h.read(path)
         if "PENDING" in (tip.get("state"), tip.get("status")):
@@ -312,7 +359,7 @@ def read_tip(state, module, h):
         return suffix
 
 
-def classify(state, journal, module, read, *, cid=None, verify_ready=None):
+def classify(state, journal, module, read, *, cid=None, verify_ready=None, pending=None, pointer=None):
     h = History(journal, read)
     lock = journal / (module + ".lock")
     if exists(lock):
@@ -327,12 +374,12 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
         h.block(marker, source)
         return h
 
-    suffix = read_tip(state, module, h)
+    suffix = read_tip(state, module, h, pointer)
     if h.problems:
         return h
     if suffix == "ready" and verify_ready:
         verify_ready(journal / h.head)
-    applies, returns = dispatches(h, state, module)
+    applies, returns = dispatches(h, state, module, pending)
     if h.tip:
         h.runs[h.head] = h.tip["run"]
     edges, failed, interrupted, isolations = {}, {}, [], {}
@@ -498,7 +545,7 @@ def classify(state, journal, module, read, *, cid=None, verify_ready=None):
                     h.clean_runs[run.name] = "INTERRUPTED_BEFORE_EFFECT"
                 else:
                     h.block("apply.review", source, run.name)
-            elif len(runs) > 1 and not exists(run / "apply.result") and not any(
+            elif len(runs) > 1 and run / "apply.result" != pending and not exists(run / "apply.result") and not any(
                     "sourcePlan" in optional(r / "plan", read).get("plan", {}) for r in runs):
                 h.block("apply.review", source, run.name)
 

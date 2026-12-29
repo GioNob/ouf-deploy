@@ -8,13 +8,195 @@ from mandate import Held, digest, hex64, intent, need
 from store import Journal, read, save
 
 
-def reconcile_history(state, profile, module, *, cid=None):
+def publication_approval(state, run, phase, plan, stamp, reviewed):
+    """Check consumption, including the independent claim used by reviewed releases."""
+    review = read(run / (phase + ".review"))
+    req = review["request"]
+    expected = ["apply", "migrate"] if phase == "migrate" else [phase]
+    installing = plan["operation"] == history.INSTALL
+    if installing and "windowRun" in req:
+        # install_head checks the parent window, claim and bootstrap receipt.
+        need(phase == "apply", "MODULE_APPROVAL_DRIFT")
+        expected = []
+    need(req["operation"] == plan["operation"] and req["module"] == plan["module"]
+         and req["phase"] == phase and req["run"] == run.name and hex64(review["review"])
+         and read(run / "approvals") == expected and not history.exists(run / (phase + ".held")),
+         "MODULE_APPROVAL_DRIFT")
+    if phase == "rollback":
+        need(req["digest"] == stamp, "MODULE_APPROVAL_DRIFT")
+    else:
+        proposal = read(run / "plan")
+        need(proposal["status"] == "PLANNED"
+             and read(run / "plan.review")["request"] == dict(req, phase="plan", digest=intent(req)),
+             "MODULE_PARENT_DRIFT")
+        if proposal["plan"] != plan:
+            # Only an approved recovery dispatch can publish a different source plan.
+            recovery_plan = proposal["plan"]
+            need(recovery_plan["operation"] == "module-recovery" and recovery_plan["sourcePlan"] == stamp
+                 and recovery_plan["profileSha256"] == plan["profileSha256"], "MODULE_PARENT_DRIFT")
+        if reviewed:
+            for name in expected:
+                claim = read(run / (name + ".review"))
+                binding = claim["request"]["digest"]
+                need(hex64(binding) and read(state / ("module-" + name + "-" + binding)) == claim,
+                     "MODULE_APPROVAL_DRIFT")
+    if installing:
+        from mandate import install_execution, install_host
+        execution = read(run / (phase + ".execution"))
+        host = read(state / ("install-host-" + stamp))
+        runner = host["runnerName"]
+        need(execution == install_execution(req, runner, execution["jobId"], review["review"])
+             and install_host(req, host, runner, state) == host, "MODULE_INSTALL_REVIEW_DRIFT")
+
+
+def verify_successor(profile, rt, root, plan, run, phase, receipt, reviewed):
+    cid = receipt["successorCid"]
+    doc = rt.inspect(profile["container"])
+    need(doc["Id"] == cid and doc["State"]["Running"] and doc["Image"] == plan["ci"]["imageId"]
+         and read(root / "created.json") == {"cid": cid}, "MODULE_CREATE_DRIFT")
+    start = operation.reviewed.start_proof(cid, doc, include_epoch=reviewed)
+    need(read(root / "start-generation.json") == start
+         and start["generation"] == receipt["successorFrameSha256"]
+         and read(root / "release-signal.json") == dict(cid=cid, epoch=operation.epoch(doc)),
+         "TERMINAL_GENERATION_CHANGED")
+    expected = dict(operation=history.RELEASE, status="READY", planSha256=root.name,
+                    predecessorCid=plan["oldCid"], successorCid=cid, readiness="UP",
+                    successorFrameSha256=start["generation"], readyHttp=receipt["readyHttp"])
+    if reviewed:
+        expected.update(operation.reviewed.dossier.receipt(plan), releaseRun=run.name)
+    if phase == "migrate":
+        stage = read(root / "migration-plan.json")
+        migration = operation.public_output.migration_binding(stage)
+        gated = read(root / "stage.json")
+        need(stage["planSha256"] == root.name and stage["cid"] == cid
+             and stage["profileSha256"] == plan["profileSha256"]
+             and stage["generation"] == start["generation"]
+             and gated == read(run / "apply.result") and gated["successorCid"] == cid
+             and gated["predecessorCid"] == plan["oldCid"]
+             and read(root / "migration-review-consumed.json") == {"digest": migration},
+             "MIGRATION_REVIEW_UNPROVEN")
+        expected["migrationSha256"] = migration
+    else:
+        need(plan["migrationMode"] == "none" and not history.exists(root / "stage.json"),
+             "MIGRATION_REVIEW_UNPROVEN")
+    need(receipt == expected and receipt["readyHttp"] in profile["readiness"]["acceptStatus"],
+         "MODULE_RECEIPT_DRIFT")
+
+
+def verify_install(profile, rt, root, plan, run, receipt):
+    from module_release import install_operation as install
+    doc = rt.inspect(profile["container"])
+    cid = receipt["cid"]
+    need(set(receipt) == {"operation", "status", "cid", "imageId", "frameSha256", "planSha256", "readyHttp"}
+         and doc["Id"] == cid and doc["State"]["Running"] and doc["Image"] == receipt["imageId"]
+         and install.snapshot(doc) == receipt["frameSha256"]
+         and receipt["readyHttp"] in profile["readiness"]["acceptStatus"], "INSTALL_POINTER_DRIFT")
+    if "generation" in profile and plan["module"] == "mcp":
+        need(read(run / "maintenance.proof") == dict(cid=cid, planSha256=root.name,
+             frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+
+
+def verify_rollback(profile, rt, root, plan, result):
+    if plan["operation"] == history.INSTALL:
+        from module_release import install_operation as install
+        failed = rt.inspect(profile["install"]["failedName"], missing=True)
+        need(rt.inspect(profile["container"], missing=True) is None, "INSTALL_RETURN_DRIFT")
+        if result["cid"] is None:
+            need(failed is None and read(root / "install-return.json") == dict(planSha256=root.name),
+                 "INSTALL_RETURN_DRIFT")
+        else:
+            need(failed and failed["Id"] == result["cid"] and not failed["NetworkSettings"]["Networks"]
+                 and install.same_stopped_run(failed, install.park_proof(failed), read(root / "park-intent.json")),
+                 "PARK_UNCONFIRMED")
+        return
+    doc = rt.inspect(profile["container"])
+    status = result["predecessorReadyHttp"]
+    expected = dict(status="ROLLED_BACK", planSha256=root.name, restoredCid=plan["oldCid"],
+                    predecessorReadiness="UP", predecessorReadyHttp=status)
+    if "configDelta" in profile:
+        expected["configDeltaSha256"] = plan["configDeltaSha256"]
+    if return_operation.is_batch_return(profile):
+        expected.update(predecessorImageId=plan["oldImage"], targetSchemaSha256=plan["targetSchemaSha256"],
+                        batchAdmissionsClosed=True, batchQueueDrained=True, batchWriterFenced=True)
+    need(result == expected and status in profile["readiness"]["acceptStatus"]
+         and doc["Id"] == plan["oldCid"] and doc["State"]["Running"] and doc["Image"] == plan["oldImage"],
+         "MODULE_RETURN_DRIFT")
+    restored = dict(generation=operation.snapshot(doc))
+    if operation.reviewed.enabled(profile):
+        restored["epoch"] = operation.epoch(doc)
+    need(read(root / "restore-generation.json") == restored
+         and read(root / "restore-signal.json") == dict(cid=doc["Id"], epoch=operation.epoch(doc)),
+         "RESTORE_GENERATION_CHANGED")
+    failed = rt.inspect(profile["failedName"])
+    need(failed["Id"] == read(root / "created.json")["cid"] and not failed["State"]["Running"]
+         and not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
+
+
+def publish_completion(state, profile, module, rt, prior, source, issuer, phase, *, issue):
+    root, run = prior.journal / source, state / issuer
+    plan = read(root / "plan.json")
+    need(digest(plan) == source and plan["module"] == module == profile["module"]
+         and plan["operation"] in (history.INSTALL, history.RELEASE), "MODULE_PARENT_DRIFT")
+    installing = plan["operation"] == history.INSTALL
+    reviewed = not installing and operation.reviewed.enabled(profile)
+    publication_approval(state, run, phase, plan, source, reviewed)
+    target = run / (phase + ".result")
+    with operation.public_output.scope(dict(profile)):
+        need(operation.public_output.profile_binding(profile, plan) == plan["profileSha256"],
+             "RECOVERY_PROFILE_CHANGED")
+        if phase == "rollback":
+            result = read(root / ("parked.json" if installing else "return-receipt.json"))
+            need(not history.exists(target) and result["status"] == "ROLLED_BACK"
+                 and result["planSha256"] == source, "MODULE_RETURN_DRIFT")
+            history.preview(state, prior, module, target, result)
+            verify_rollback(profile, rt, root, plan, result)
+            save(target, result)
+            return
+        need(not any(history.exists(root / name) for name in (
+             "return-intent.json", "return-receipt.json", "rollback-intent.json", "restore-start.json",
+             "park-intent.json", "parked.json", "failure.json", "install-return.json")), "MODULE_RETURN_STARTED")
+        result = read(root / "receipt.json")
+        pointer = state / ("module-" + module + (".installed" if installing else ".ready"))
+        tip = dict(run=issuer, phase=phase, planSha256=source)
+        need(prior.active is None or not installing and plan["oldCid"] == prior.active,
+             "MODULE_RELEASE_HEAD_DRIFT")
+        history.preview(state, prior, module, target, result, pointer, tip)
+        if installing:
+            verify_install(profile, rt, root, plan, run, result)
+        else:
+            verify_successor(profile, rt, root, plan, run, phase, result, reviewed)
+            if "receiptSigning" in profile:
+                # A second interruption must never leave a new unsigned head.
+                if history.exists(root / "receipt.ed25519"):
+                    module_receipt.attest(profile["receiptSigning"], root)
+                else:
+                    need(issue is not None, "MODULE_RECEIPT_SIGNER_REQUIRED")
+                    issue(root)
+        if not history.exists(target):
+            save(target, result)
+        save(pointer, tip, replace=True)
+
+
+def reconcile_history(state, profile, module, *, cid=None, runtime=None, issue=None):
     """Exclusive executor lock. Repair an interrupted publication without replaying a phase."""
     journal = Path(profile["journal"])
     def verify(directory):
         if "receiptSigning" in profile:
             module_receipt.attest(profile["receiptSigning"], directory)
-    result = history.classify(state, journal, module, read, cid=cid, verify_ready=verify)
+
+    try:
+        result = history.classify(state, journal, module, read, cid=cid, verify_ready=verify)
+        candidate = history.unpublished(result) if runtime is not None else None
+        if candidate:
+            try:
+                publish_completion(state, profile, module, runtime, result, *candidate, issue=issue)
+            except (Held, ReleaseHeld) as error:
+                raise Held(f"RELEASE_TRANSACTION_OPEN modulo {module}, run {candidate[1]}, {error}") from None
+            result = history.classify(state, journal, module, read, cid=cid, verify_ready=verify)
+            result.published = candidate[2] != "rollback"
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        raise Held(f"RELEASE_TRANSACTION_OPEN modulo {module}, "
+                   "prove di pubblicazione mancanti o incoerenti") from None
     if result.problems:
         marker, source, run = result.problems[0]
         ref = "run " + run if run and history.RUN.fullmatch(run) else (
@@ -156,7 +338,7 @@ class ModuleInstall:
                      "WINDOW_PLAN_DRIFT")
             else:
                 if not req.get("resumePlan"):
-                    reconcile_history(path.parent, profile, req["module"])
+                    reconcile_history(path.parent, profile, req["module"], runtime=rt)
                 result = install.plan(profile, rt, resume=req.get("resumePlan"))
             if result["status"] == "RETRY":
                 save(path / "plan.retry", result, replace=True)
@@ -266,6 +448,9 @@ class ModuleRelease:
             plan = read(directory / "plan.json")
             need(digest(plan) == source, "MODULE_PARENT_DRIFT")
         return {"candidateImageId": plan["ci"]["imageId"], "predecessorImageId": plan["oldImage"]}
+
+    def issue_receipt(self, directory):
+        module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
 
     def previous_release(self):
         """Read the last completion published under the executor lock for this module."""
@@ -397,8 +582,18 @@ class ModuleRelease:
                 body = recovery.proposal(self.profile, self.runtime)
                 proposal = {"status": "PLANNED", "planSha256": digest(body), "plan": body}
             else:
-                prior = reconcile_history(path.parent, self.profile, req["module"])
-                proposal = operation.plan(self.profile, self.runtime, previous_release=self.previous_release)
+                prior = reconcile_history(path.parent, self.profile, req["module"],
+                                          runtime=self.runtime, issue=self.issue_receipt)
+
+                def previous():
+                    # Recovery just verified this exact profile and running image.
+                    # An unsigned receipt cannot be used to plan a different release.
+                    if (prior.published and prior.plans[prior.head]["operation"] == history.RELEASE
+                            and "receiptSigning" not in self.profile):
+                        raise ReleaseHeld("ALREADY_INSTALLED")
+                    return self.previous_release()
+
+                proposal = operation.plan(self.profile, self.runtime, previous_release=previous)
                 if prior.active and proposal["status"] == "PLANNED":
                     need(proposal["plan"]["oldCid"] == prior.active, "PREDECESSOR_CHANGED")
             save(path / "plan", proposal)
@@ -483,7 +678,7 @@ class ModuleRelease:
         save(path.parent / ("module-" + req["module"] + ".ready"),
              {"run": req["run"], "phase": phase, "planSha256": source}, replace=True)
         if "receiptSigning" in self.profile:
-            module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
+            self.issue_receipt(directory)
         if "generation" in self.profile:
             from module_release.generation import release_ready
             release_ready(self.profile, directory)
@@ -636,7 +831,7 @@ class ModuleRelease(_ModuleRelease):
             if "receiptSigning" in self.profile:
                 directory = Path(self.profile["journal"]) / stamp
                 operation.confirm(directory, "ready-before-signing.json", receipt)
-                module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
+                self.issue_receipt(directory)
             if unlock_failure:
                 operation.confirm(run, phase + ".unlock-failure", unlock_failure)
                 save(target, receipt, replace=True)
