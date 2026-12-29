@@ -8,7 +8,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.row_model_profiles import load, require
-from tools.site_profile.authorization import BOOT, THS_ONLY
+from tools.site_profile.authorization import BOOT, BOOT_CLIENT, THS_ONLY
 
 
 def project(plan, get):
@@ -19,7 +19,7 @@ def project(plan, get):
     temporary = False
     managed = {s for scopes in plan["scopes"].values() for s in scopes if s != "profile"} | {BOOT}
     for role, name in plan["clients"].items():
-        clients = get("clients", "id,clientId,enabled,attributes", "clientId="+name)
+        clients = get("clients", "id,clientId,enabled,attributes,consentRequired", "clientId="+name)
         if not clients:
             raise TimeoutError
         client, = clients
@@ -32,10 +32,17 @@ def project(plan, get):
         prefix = "clients/" + str(UUID(client["id"])) + "/"
         defaults = {s["name"] for s in get(prefix+"default-client-scopes", "name")}
         optional = {s["name"] for s in get(prefix+"optional-client-scopes", "name")}
-        require(BOOT not in defaults and (role == "human" or BOOT not in optional), "Scope di avvio improprio")
-        if role == "human":
+        require(BOOT not in defaults and (role == BOOT_CLIENT or BOOT not in optional), "Scope di avvio improprio")
+        if role == BOOT_CLIENT:
             temporary = BOOT in optional
-            require(not (defaults | optional) & THS_ONLY, "Dati dei dubbi accessibili dalla chat")
+        if role == "human":
+            expected = set(plan["scopes"][role])
+            unexpected = defaults | (optional - expected) | (optional & THS_ONLY)
+            require(not unexpected, "Scope chatbot improprio "+", ".join(sorted(unexpected)))
+            require(client.get("consentRequired") is False, "Consenso chatbot")
+            if expected - optional:
+                raise TimeoutError
+            continue
         if role not in ("human", "ths"):
             require(not defaults & managed, "Scope applicativo predefinito sul servizio")
         expected = set(plan["scopes"].get(role, []))

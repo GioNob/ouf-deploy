@@ -46,6 +46,9 @@ def prove(src, report, patience):
     with report.reading(1, "utenti di prova"):
         access = prove_access.Access(src, report, patience)
         with access.open():
+            if "nativeMode" in src.site["access"].get("control", {}):
+                with report.reading(1, "chatbot con scope pubblicati"):
+                    access.connector()
             with report.reading(1, "matrice dei permessi"):
                 access.matrix()
             if "nativeMode" in src.site["access"].get("control", {}):

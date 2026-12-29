@@ -118,7 +118,7 @@ def gate(profile, snapshot, supplied_receipt):
     return {"status": "VERIFIED", "profileSha256": expected["profileSha256"]}
 
 
-def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, redirect):
+def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, redirect, *, temporary=None):
     """Compare individual additive facts. Never overwrite an existing mapper or client."""
     require(kind in ("keycloak-ouf", "existing-iam"), "IAM_KIND")
     if observed.get("status") == "RETRY":
@@ -146,6 +146,13 @@ def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, red
             raise TimeoutError
         if role == "human":
             require(current.get(root + "flow") == "authorization_code", "HUMAN_CLIENT_REQUIRED")
+            for key, value in current.items():
+                if key.startswith((root+"optional/", root+"default/")):
+                    scope = key.split("/")[-1]
+                    require(re.fullmatch(r"[a-zA-Z0-9_.:-]+", scope), "IAM_SCOPE")
+                    require(key == root+"optional/"+scope and scope in scopes[role] and value is True,
+                            "IAM_SCOPE "+scope)
+            add(root+"consentRequired", False, "Chatbot fidato, accesso senza consenso aggiuntivo")
         add(root + "flow", "authorization_code" if human else "client_credentials", role)
         if role == "identity":
             add(root + "role/realm-management/view-users", True, "Rilettura IAM da Authorization")
@@ -175,4 +182,13 @@ def csv_additions(kind, issuer, observed, clients, scopes, audience, tenant, red
                 continue
             add(root + "optional/" + scope, True, "Richiesta esplicita di " + role)
     result = dict(kind=kind, issuer=issuer, observedSha256=digest(observed), additions=changes)
+    if kind == "existing-iam" and "human" in clients:
+        result["keycloak"] = dict(
+            creareSeAssenti=sorted({scope for group in scopes.values() for scope in group}),
+            protocollo="openid-connect", attributi={"include.in.token.scope": "true"},
+            facoltativi={name: sorted(scopes.get(role, ())) for role, name in sorted(clients.items())},
+            chatbot=dict(client=clients["human"], predefiniti=[], consentRequired=False),
+        )
+        if temporary:
+            result["keycloak"]["temporaneo"] = temporary
     return dict(result, approvalSha256=digest(result))

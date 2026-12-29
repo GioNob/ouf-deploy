@@ -625,7 +625,7 @@ class Rehearsal(unittest.TestCase):
         from tools.site_profile import authorization, continuity, endpoints, evidence
         source = self.root/"input"
         source.mkdir()
-        site = synthetic(source)
+        site = synthetic(source, certificates=True)
         root = self.root/"ouf-lab-abc"
         root.mkdir()
         data = site["access"]
@@ -915,12 +915,15 @@ class Rehearsal(unittest.TestCase):
         delta = lab.access.plan.csv_additions("keycloak-ouf",issuer,dict(issuer=issuer,facts=observed),
             clients,{k:set(v) for k,v in scopes.items()},"api","lab","https://api.lab.test/return")
         lab.save(self.root/"iam-additions.json",delta)
+        endpoint = dict(uri="/mcp", plugins={"openid-connect": dict(scope="mcp.connect")})
+        lab.save(self.root/"gateway.json", dict(resources=[dict(kind="routes", id="public-mcp-endpoint", body=endpoint)]))
         plan = dict(tenant="lab", audience="api",clients=clients,roles=dict(amministratore="admin-lab"),
                     scopes=scopes,iamAfterAccess=dict(additions=[]))
         lab.save(self.root/"authorization.json",plan)
         result = lab.foundation.realm(site,self.root,lambda k:"synthetic", RETURN)
         rows = {r["clientId"]:r for r in result["clients"]}
-        self.assertEqual(["mcp.connect",step.BOOT],rows["chatbot"]["optionalClientScopes"])
+        self.assertEqual(["mcp.connect"],rows["chatbot"]["optionalClientScopes"])
+        self.assertEqual(["profile",step.BOOT],rows["ths"]["optionalClientScopes"])
         self.assertEqual(["ouf.x"],rows["onboarding"]["optionalClientScopes"])
         self.assertFalse(any(c["directAccessGrantsEnabled"] for c in rows.values()))
         self.assertEqual(["service-account-users"],[u["username"] for u in result["users"] if u.get("clientRoles")])
@@ -973,7 +976,7 @@ class Rehearsal(unittest.TestCase):
 
     def test_accesso_mcp_con_messaggio_completo(self):
         issuer, public = "https://iam.lab.test/realms/lab", "https://api.lab.test"
-        metadata = json.loads(lab.site_access.access.oauth(issuer, public)["gateway.publicMcpMetadataJson"])
+        metadata = json.loads(lab.site_access.access.oauth(issuer, public, ["mcp.connect"])["gateway.publicMcpMetadataJson"])
         replies = [json.dumps(dict(issuer=issuer, token_endpoint=issuer+"/protocol/openid-connect/token")),
                    json.dumps(metadata), "", ""]
         for status in (400, 403, 401):
@@ -984,7 +987,7 @@ class Rehearsal(unittest.TestCase):
                     patch.object(lab.site_access.ssl, "create_default_context"), \
                     patch.object(lab.site_access.access, "origins", return_value=dict(issuer=issuer, public=public)):
                 (self.root/"ca.pem").write_bytes(b"ca")
-                site = dict(files={"ca.pem":lab.site_access.d213.sha(b"ca")}, access=dict(openData=dict(path="/dati")))
+                site = dict(files={"ca.pem":lab.site_access.d213.sha(b"ca")}, access=dict(openData=dict(path="/dati"), humanScopes=["mcp.connect"]))
                 outcome = contextlib.nullcontext() if status == 401 else self.assertRaisesRegex(ValueError, "HTTP "+str(status))
                 with outcome, contextlib.redirect_stdout(io.StringIO()):
                     lab.site_access.live(site, self.root)

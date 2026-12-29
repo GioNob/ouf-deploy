@@ -764,6 +764,7 @@ def main(argv=None, *, baseline_frame=None):
                     a = dict(site["access"])
                     a.setdefault("pins", certificate_pins(a["installationId"], control="uid" in a.get("control", {})))
                     site = dict(site, access=a)
+                    a["humanScopes"] = access.published(load(staging/"gateway.json")["resources"])
                     cfg["gateway"]["values"] = access.executor_values(site)
                     if batch["status"] == "CREATED":
                         cfg["d213Gateway"]["zipSha256"] = a["gateway"]["ci"]["zipSha256"]

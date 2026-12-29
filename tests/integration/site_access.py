@@ -41,9 +41,11 @@ def bundle(site, folder, checkout):
         urls = access.origins(site)
         from_gateway = subprocess.check_output([sys.executable, "-B", "-c",
             "import json,sys; from tools.release_family_public_mcp import oauth_profile_values; "
-            "print(json.dumps(oauth_profile_values(json.loads(sys.argv[1]),{'requiredScope':'mcp.connect'})))",
+            "print(json.dumps(oauth_profile_values(json.loads(sys.argv[1]),{'requiredScope':'mcp.connect'},"
+            "codelist_doubts=True,include_row_model=True,include_row_model_v2=True)))",
             json.dumps(dict(publicApiBaseUrl=urls["public"], issuerUrl=urls["issuer"]))], cwd=checkout)
-        require(json.loads(from_gateway) == access.oauth(urls["issuer"], urls["public"]), "OAuth contract")
+        scopes = access.published(load(out/"bundle.json")["resources"])
+        require(json.loads(from_gateway) == access.oauth(urls["issuer"], urls["public"], scopes), "OAuth contract")
         with zipfile.ZipFile(out/"bundle.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in ("bundle.json", "manifest.json", "SHA256SUMS"):
                 archive.writestr(zipfile.ZipInfo(name), (out/name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
@@ -89,7 +91,7 @@ def live(site, folder, *, successor=None, internet=True):
     require(discovery["issuer"] == issuer and discovery["token_endpoint"] == issuer+"/protocol/openid-connect/token",
             "Keycloak issuer")
     actual = json.loads(request(public+"/.well-known/oauth-protected-resource"))
-    require(actual == json.loads(access.oauth(issuer, public)["gateway.publicMcpMetadataJson"]), "APISIX metadata")
+    require(actual == json.loads(access.oauth(issuer, public, site["access"]["humanScopes"])["gateway.publicMcpMetadataJson"]), "APISIX metadata")
     # The Gateway checks the message shape before the identity. An empty POST only proves the first check.
     request(public+"/mcp", "POST", (401,), dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
         protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="prova", version="1"))))

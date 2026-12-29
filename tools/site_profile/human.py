@@ -96,7 +96,10 @@ INTERNAL = {
 }
 MATRIX = PAGES | INTERNAL
 OPERATOR = sorted({cap for row in MATRIX.values() if row.role == "operatore" for cap in row.read+row.decide})
-THS_ONLY = {*OPERATOR, RELEASE, REJECT, "ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review",
+THS_ONLY = {*OPERATOR, RELEASE, REJECT, WRITE, ADMIN, MANAGE, RUN_LINK, SEM_LINK,
+            "ouf.managed-source.file.expiry.manage", "ouf.analysis.mandate.revoke",
+            *("ouf.source.analysis.table-review."+op for op in ("read", "patch", "submit", "confirm")),
+            "ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review",
             "codelist.doubt.read", "codelist.doubt.decide"}
 # ingestion.run.read is also one of the three preconditions for acquisition evidence.
 THS_ONLY.discard("ingestion.run.read")
@@ -167,7 +170,7 @@ def rights(name, plan, active=None):
     for cap in page.transport:
         check(cap, "titolare", "ths")
     if page.link:
-        check(page.link, "titolare", "human")
+        check(page.link, "titolare", "ths")
     return dict(resource=page.resource, reader=plan["roles"][reader], decider=role, read=list(page.read), decide=list(page.decide),
                 routes=list(page.routes), ownerRoutes=list(page.owners), transport=list(page.transport),
                 **(dict(link=page.link, requester=plan["roles"]["titolare"]) if page.link else {}))

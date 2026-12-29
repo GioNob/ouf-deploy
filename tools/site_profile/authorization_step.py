@@ -15,7 +15,7 @@ from uuid import UUID
 from tools.module_release.contract import digest
 from tools.row_model_profiles import load, require, uuid
 from . import permission
-from .authorization import ADMIN, BOOT, sha, validity
+from .authorization import ADMIN, BOOT, BOOT_CLIENT, sha, validity
 
 API = "/api/trusted-human/v1/authorization"
 CARDS = API + "/permission-proposals"
@@ -168,7 +168,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
     expected = [] if version == 1 else [dict(tenant=tenant, payload=catalogue)]
     require(compact(db["roles"]) == compact(expected), "Ruoli diversi")
     if iam["bootstrap"] is not False:
-        return dict(action="REMOVE_TEMPORARY_SCOPE", scope=BOOT, client=plan["clients"]["human"])
+        return dict(action="REMOVE_TEMPORARY_SCOPE", scope=BOOT, client=plan["clients"][BOOT_CLIENT])
     ref = bundle["bundleId"] + ":" + str(version)
     if published is not None:
         if not published or published.get("status") == "RETRY" or published["policy"]["version"] != version:

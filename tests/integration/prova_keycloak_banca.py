@@ -21,11 +21,13 @@ NAME = "ouf-prova-kc-" + secrets.token_hex(4)
 SUBNET, PG, KC = "10.231.78.0/24", "10.231.78.10", "10.231.78.11"
 HOST, REALM = "iam.ouf.test", "prova"
 GET = """
-import json, ssl, sys, urllib.request, urllib.parse
+import json, ssl, urllib.request, urllib.parse
+with open("/m/realm.json") as source:
+    client, = [c for c in json.load(source)["clients"] if c["clientId"] == "prova"]
 ctx = ssl.create_default_context(cafile="/m/iam/ca.pem")
 base = "https://iam.ouf.test:8443/realms/prova/protocol/openid-connect/"
 keys = json.load(urllib.request.urlopen(base+"certs", timeout=8, context=ctx))["keys"]
-data = urllib.parse.urlencode(dict(grant_type="client_credentials", client_id="prova", client_secret=sys.argv[1])).encode()
+data = urllib.parse.urlencode(dict(grant_type="client_credentials", client_id="prova", client_secret=client["secret"])).encode()
 token = json.load(urllib.request.urlopen(base+"token", data=data, timeout=8, context=ctx))["access_token"]
 print(sorted(k["kid"] for k in keys), len(token) > 100)
 """
@@ -38,7 +40,7 @@ def run(*args, data=None, ok=True):
     return r.stdout.decode().strip() if ok else r
 
 
-def main(postgres, image, python, *_):
+def main(postgres, image, python, *_, chatbot=None):
     os.environ["MSYS_NO_PATHCONV"] = "1"
     marks = []
 
@@ -63,6 +65,10 @@ def main(postgres, image, python, *_):
             run("openssl","x509","-req","-in",str(t/"csr"),"-CA",str(t/"ca.pem"),"-CAkey",str(t/"ca.key"),"-CAcreateserial","-days","2","-extfile",str(t/"san"),"-out",str(t/(role+".pem")))
         (t/"admin-password").write_text(admin)
         (t/"keycloak.conf").write_bytes(f"db-password={secret}\nbootstrap-admin-username=ouf-admin\nbootstrap-admin-password={admin}\n".encode())
+        if chatbot:
+            realm = chatbot.realm(t)
+            realm["clients"].extend(doc["clients"])
+            doc = realm
         (t/"realm.json").write_text(json.dumps(doc))
         try:
             run("docker","network","create","--internal","--subnet",SUBNET,NAME)
@@ -116,10 +122,15 @@ def main(postgres, image, python, *_):
                 "ln -sf /m/realm.json /opt/keycloak/data/import/"+REALM+"-realm.json; exec /opt/keycloak/bin/kc.sh \"$@\"","kc",*command)
 
             def token():
-                return run("docker","run","--rm","--network",NAME,"-v",NAME+"-m:/m:ro",python,"python","-c",GET,client)
+                return run("docker","run","--rm","--network",NAME,"-v",NAME+"-m:/m:ro",python,"python","-c",GET)
 
             first = ready(token, 150, "-kc")
             mark("primo avvio, token emesso", first.endswith("True"))
+            if chatbot:
+                outcome = run("docker","run","--rm","-i","--network",NAME,"-v",NAME+"-m:/m:ro",
+                              python,"python","-B","-","--inside",data=chatbot.program(),ok=False)
+                mark("chatbot, due accessi PKCE senza consenso, scope esatti e rifiuto THS",
+                     outcome.returncode == 0 and outcome.stdout.strip() == b"OK")
             mark("sessioni TLS sulla banca", psql("select bool_and(ssl) from pg_stat_ssl join pg_stat_activity using(pid) where usename='"+keycloak.ROLE+"'") == "t")
             mark("nessuna password nel comando o nell'ambiente", secret not in run("docker","inspect",NAME+"-kc") and admin not in run("docker","inspect",NAME+"-kc"))
 

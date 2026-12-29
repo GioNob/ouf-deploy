@@ -34,6 +34,11 @@ def mcp(site, ctx):
                MCP_TABLE_REVIEW_ORIGIN=urls["public"], MCP_CODELIST_GATEWAY_ENDPOINT=urls["exchange"],
                MCP_OPEN_DATA_PUBLIC_BASE_URL=ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"],
                OUF_ANALYSIS_TABLE_CATALOG_HASH=site["access"]["catalogHash"])
+    return env | mcp_features()
+
+
+def mcp_features():
+    env = {}
     for family in ("analysis", "mcp"):
         for option, enabled in first_features.switches(family).items():
             env[f"OUF_{family.upper()}_{option}_ENABLED"] = str(enabled).lower()

@@ -83,13 +83,14 @@ class Session:
                 url = urljoin(url, response.headers["Location"])
                 continue
             form = re.search(r'<form[^>]*action="([^"]+)"', response.text)
+            expect("oauth-grant" not in response.text, "Keycloak chiede il consenso al client fidato")
             require(form and "password" in response.text, "Login")
             url = html.unescape(form[1])
             require(url.startswith(self.issuer+"/"), "Form esterno")
             data = dict(username=user, password=self.password(user))
         raise TimeoutError
 
-    def authorize(self, scopes, user="amministratore", client="human", callback=None):
+    def authorize(self, scopes, user="amministratore", client="human", callback=None, *, reject=False):
         state = secrets.token_hex(16)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -98,7 +99,12 @@ class Session:
         args = dict(client_id=ident, response_type="code", redirect_uri=callback, state=state,
                     scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
         reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), callback, user)).query)
-        require(reply.get("state") == [state] and "code" in reply, "OAuth")
+        require(reply.get("state") == [state], "OAuth state")
+        if reject:
+            expect(reply.get("error") == ["invalid_scope"] and "code" not in reply,
+                   "Keycloak non ha respinto lo scope THS con invalid_scope")
+            return
+        require("code" in reply and "error" not in reply, "OAuth")
         return self.send(base+"token", "POST", data=dict(grant_type="authorization_code", client_id=ident,
                          code=reply["code"][0], client_secret=self.read(client), redirect_uri=callback,
                          code_verifier=verifier)).json()

@@ -544,20 +544,54 @@ generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
     from tools.site_profile import access, evidence
     from tools.site_profile.first_site import gateway_defaults
     values.update(gateway_defaults(values))
-    values.update(access.oauth("https://issuer.test/realms/test", "https://gateway.test"))
+    values.pop(access.META)
+    values.pop(access.CHALLENGE)
+    values["gateway.issuerUrl"] = "https://issuer.test/realms/test"
     values.update({"gateway.publicApiHost": "gateway.test", "services.bindings.ouf-source-api-adapter":
                    "non-configurato.invalid", "services.ports.ouf-source-api-adapter": 8443})
     for service, role in access.SERVICES.items():
         # The control service and the readers carry the name of the installation.
         values["services.bindings." + service] = "ouf-" + role if role in (*evidence.PROFILES, "control") else role
     ci = dict(CI, repository=doc["sourceRepository"], workflow="ci.yml", zipSha256=sha(raw.getvalue()))
-    return ci, bundle.verify(raw.getvalue(), ci, values), values
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        (folder/(ci["zipSha256"]+".zip")).write_bytes(raw.getvalue())
+        computed = values | {"gateway.publicApiBaseUrl":"https://gateway.test"}
+        verified = access.verified(folder, dict(ci=ci, values={}), computed)
+    values.update(access.oauth(values["gateway.issuerUrl"], "https://gateway.test", access.published(verified["resources"])))
+    return ci, verified, values
 
 
 class PublishedGateway(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ci, cls.resources, cls.values = publisher()
+
+    def test_published_scopes_and_real_keycloak_fixture(self):
+        from tools.site_profile import access, authorization
+        from integration.prova_keycloak_chatbot import Chatbot
+        root = Path(os.environ.get("OUF_GATEWAY_SOURCE", ROOT.parent / "wt-629"))
+        rows = json.loads((root/"contracts/mcp-capabilities.json").read_bytes())["capabilities"]
+        tools = [r for r in rows if r["publicationState"] == "ACTIVE" and r["toolEligible"]
+                 and r["mcpClass"] in ("MCP_TOOL", "MCP_PROPOSAL_ONLY")]
+        tools.append(dict(toolName="source.values.doubts.read", requiredAuthorizationCapability="codelist.doubt.count"))
+        scopes = access.published(self.resources["resources"])
+        self.assertEqual(len(scopes), 35)
+        descriptors = {r["requiredAuthorizationCapability"]: dict(allowedActors=["HUMAN"],
+                       requiredScope=r.get("requiredScope") or r["requiredAuthorizationCapability"]) for r in tools}
+        for caps in authorization.ACQUISITION.values():
+            for cap in caps:
+                descriptors[cap] = dict(allowedActors=["HUMAN"], requiredScope=cap)
+        self.assertEqual(sorted(scopes), authorization.tool_scopes(tools, descriptors))
+        self.assertEqual(sorted(set(scopes)-{"codelist.doubt.count"}),
+                         authorization.tool_scopes(tools[:-1], descriptors))
+        probe = Chatbot(self.resources)
+        compile(probe.program(), "chatbot", "exec")
+        with tempfile.TemporaryDirectory() as folder:
+            realm = probe.realm(Path(folder))
+        chat, = [c for c in realm["clients"] if c["clientId"] == "chat"]
+        self.assertEqual(chat["optionalClientScopes"], sorted(scopes))
+        self.assertFalse(chat["consentRequired"])
 
     def test_selectors(self):
         for state in ("AVVIO", "APERTO"):
@@ -790,12 +824,14 @@ class Phases(unittest.TestCase):
                     postgres=dict(subnet="192.0.2.0/24"),
                     access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], installationId="ouf", m8Ip="192.0.2.41",
                                 control=dict(container="ouf-control", port=8080, image="sha256:"+"c"*64, ip="192.0.2.42",
-                                             uid=11235, sources={}), pins=dict(control={}),
+                                             uid=11235, sources={}, nativeMode="disabled"), pins=dict(control={}),
                                 clients=self.clients(verified, evidence),
                                 privateHost="private", privatePort=443, m8Host="batch", m8Port=443),
                     modules={k: dict(container=k, port=8080, ip=f"192.0.2.{n}", ci=dict(imageId="sha256:"+"d"*64))
                              for n, k in enumerate(("onboarding", "udp", "ingestion", "semantic", "mcp"), 10)})
-        projected = access.transport(site, verified)
+        # These are the publisher bindings already used by the executor in this fixture.
+        with patch.object(access, "executor_values", return_value=values):
+            projected = access.transport(site, verified)
         path.write_bytes(mandate.canonical(projected))
         self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(projected),
                                        sourceSha256=mandate.digest(verified), zipSha256=ci["zipSha256"])

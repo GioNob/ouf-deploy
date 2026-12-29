@@ -202,7 +202,10 @@ def audience(value):
 
 
 def realm(site, out, read, callback, *, sample_users=True):
+    from . import access
     plan = load(out/"authorization.json")
+    published = access.published(load(out/"gateway.json")["resources"])
+    access.same_scopes(published, plan["scopes"]["human"], "Gateway e piano IAM")
     facts = dict(site["access"]["observation"]["facts"])
     for delta in (load(out/"iam-additions.json"), plan["iamAfterAccess"]):
         for item in delta["additions"]:
@@ -215,13 +218,20 @@ def realm(site, out, read, callback, *, sample_users=True):
         entries = {k[len(prefix):]:v for k,v in facts.items() if k.startswith(prefix)}
         human = entries["flow"] == "authorization_code"
         optional = sorted(k[9:] for k in entries if k.startswith("optional/"))
+        if role == "human":
+            access.same_scopes(published, optional, "Gateway e Keycloak")
+            require(human and entries["consentRequired"] is False, "Accesso chatbot fidato")
+            for key, value in entries.items():
+                if key.startswith(("default/", "optional/")):
+                    require(key.startswith("optional/") and value is True, "IAM scope "+key)
         require(set(optional) == set(plan["scopes"].get(role, [])), "IAM scope "+role)
         if role == "identity":
             require(not human and entries["fullScopeAllowed"] is False
                     and entries["role/realm-management/view-users"] is True
                     and entries["scope-mapping/realm-management/view-users"] is True, "IAM identity")
             mappings["realm-management"] = [dict(client=name, roles=["view-users"])]
-        if role == "human":
+        require(step.BOOT not in optional, "Bootstrap permanente")
+        if role == step.BOOT_CLIENT:
             optional.append(step.BOOT)
         scopes.update(optional)
         maps = [mapper("sub","sub"), mapper("acr","acr")]
@@ -252,7 +262,7 @@ def realm(site, out, read, callback, *, sample_users=True):
             maps.append(mapper(claim, kind, **attrs))
         redirects = [callback] if role == "human" else [k[9:] for k in entries if k.startswith("redirect/")]
         clients.append(dict(clientId=name, enabled=True, protocol="openid-connect", publicClient=False,
-            secret=read(role), standardFlowEnabled=human, serviceAccountsEnabled=not human,
+            secret=read(role), consentRequired=False, standardFlowEnabled=human, serviceAccountsEnabled=not human,
             directAccessGrantsEnabled=False, implicitFlowEnabled=False, fullScopeAllowed=human,
             attributes={"pkce.code.challenge.method":"S256"} if human else {},
             redirectUris=redirects, defaultClientScopes=[], optionalClientScopes=optional, protocolMappers=maps))

@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 
 from prova_iam import Lab
 from tools.row_model_profiles import load, require
-from tools.site_profile import authorization, ontopia, ontopia_check
+from tools.site_profile import ontopia, ontopia_check
 
 PICKER = "/trusted-human/managed-files/"
 REVIEW = "/trusted-human/onboarding/"
@@ -184,10 +184,12 @@ class Pilot:
         path = root/"live/authorization.json"
         require(ontopia.file_hash(path) == self.batch["access"]["files"]["authorization.json"], "Piano")
         plan = load(path)
-        caps = set(authorization.role_specs(plan["roles"])["titolare"][-1].split()) - authorization.human.THS_ONLY
-        self.scopes = sorted({"mcp.connect","ouf.semantic.read"} | {
-            c["requiredScope"] for c in plan["bundle"]["capabilities"] if c["capabilityId"] in caps})
-        require(set(self.scopes) <= set(plan["scopes"]["human"]), "Scope CSV")
+        from tools.site_profile import access
+        metadata = self.chat.send(self.base+"/.well-known/oauth-protected-resource").json()
+        expected = access.oauth(self.chat.issuer, self.base, access.published(load(root/"live/gateway.json")["resources"]))
+        require(metadata == json.loads(expected[access.META]), "Metadati MCP")
+        self.scopes = metadata["scopes_supported"]
+        access.same_scopes(self.scopes, plan["scopes"]["human"], "Scope CSV")
         self.upload_started = False
         self.asset = self.practice = self.analysis = self.saved = self.plan = self.receipt = None
         self.noted = self.approved = False

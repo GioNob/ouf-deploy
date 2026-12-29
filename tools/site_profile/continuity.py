@@ -43,6 +43,10 @@ def execution_paths(source):
 def active(mcp, artifact, env):
     path = mcp/"internal/manifest/capabilities.json"
     require(sha256(path.read_bytes()).hexdigest() == artifact["capabilitiesSha256"], "Manifest MCP diverso dalla CI")
+    return publication(path, env)
+
+
+def publication(path, env):
     rows = _json(path.read_bytes(), "MCP")["capabilities"]
     if env.get("OUF_MCP_CODELIST_DOUBTS_ENABLED") == "true":
         rows.append(_json(path.with_name("codelist_doubts.json").read_bytes(), "MCP"))
@@ -61,10 +65,10 @@ def active(mcp, artifact, env):
     return caps, tools
 
 
-def roles(plan, cap, detail=False, labelled=False, *, public=False):
+def roles(plan, cap, detail=False, labelled=False, *, public=False, client="human"):
     bundle = plan["bundle"]
     desc = next((v for v in bundle["capabilities"] if v["capabilityId"] == cap), None)
-    if not desc or desc["allowedActors"] != ["HUMAN"] or desc["requiredScope"] not in plan["scopes"]["human"]:
+    if not desc or desc["allowedActors"] != ["HUMAN"] or desc["requiredScope"] not in plan["scopes"][client]:
         return set()
     result = set()
     for grant in bundle["grants"] + plan["proposals"][0]["members"]:
@@ -326,10 +330,11 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
         from .human import RUN_LINK, SEM_LINK
         for cap, page in ((RUN_LINK, "ingestion-run-recovery"), (SEM_LINK, "semantic")):
             item = caps.get(cap, {})
+            link_roles = roles(plan, cap, client="ths")
             require(item.get("owner") == "onboarding" and item["requiredAuthorizationCapability"] == cap
-                    and item["gatewayBindingRef"] == "capability://"+cap and plan["roles"]["titolare"] in roles(plan, cap),
+                    and item["gatewayBindingRef"] == "capability://"+cap and plan["roles"]["titolare"] in link_roles,
                     page+" — emissione del collegamento")
-            links = execute(cap, "onboarding", item["gatewayBindingRef"], roles(plan, cap))
+            links = execute(cap, "onboarding", item["gatewayBindingRef"], link_roles)
             result["source.onboarding.read" if cap == RUN_LINK else "semantic.proposal.read"]["links"].extend(links)
         require("mcp.attempt.recover" in plan["scopes"]["mcp"]
                 and routes["mcp-generic-recovery"]["plugins"]["openid-connect"]["required_scopes"] == ["mcp.attempt.recover"]

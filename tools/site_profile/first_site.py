@@ -184,7 +184,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         certificateSettings=dict(enabled=True, client=clients["certificates"], gid=19001),
         openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
-        humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
+        m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
     site["authorization"] = dict(roles=dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv", openData="csv", vocabolari="esperto",
                                 amministratore=settings["adminRole"], lettore="lettore", scadenza="scadenza"))
@@ -195,10 +195,12 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     with zipfile.ZipFile(inbox/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
         placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
     values = gateway_defaults(placeholders) | a["gateway"]["values"]
-    missing = placeholders - computed.keys() - values.keys()
+    missing = placeholders - computed.keys() - values.keys() - {access.META, access.CHALLENGE}
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)
     if not cfg.get("offlineDelivery"):
         from .postgres import target
         site["postgres"].update(target(site, settings.get("postgres", {}))["values"])
+    bundle = access.verified(inbox, a["gateway"], computed)
+    a["humanScopes"] = access.published(bundle["resources"])
     return site

@@ -103,7 +103,7 @@ def substitute(value, types, values, used):
     return value
 
 
-def verify(raw, ci, values):
+def verify(raw, ci, values, *, bindings=None):
     need(len(raw) <= LIMIT and sha(raw) == ci["zipSha256"], "GATEWAY_ZIP_DIGEST")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         members = archive.infolist()
@@ -153,11 +153,16 @@ def verify(raw, ci, values):
         key = KINDS.index(row["kind"]), row["id"]
         need(key > previous, "GATEWAY_RESOURCE_ORDER")
         previous = key
+    if version != "v1":
+        verify_retired(retired, resources, version)
+    # Derive installation values only from verified, still unsubstituted publisher data.
+    if bindings:
+        values = bindings(resources, values)
+    for row in resources:
         result.append({**row, "body": substitute(row["body"], types, values, used)})
     need(used == set(types), "GATEWAY_UNUSED_PLACEHOLDER")
     verified = {"resources": result}
     if version != "v1":
-        verify_retired(retired, result, version)
         verified["retired"] = retired
     return verified
 

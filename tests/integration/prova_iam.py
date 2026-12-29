@@ -24,8 +24,14 @@ class Lab(Session):
             return self.admin(path+("?"+query if query else "")).json()
         return project(plan, get)
 
+    def bearer(self, scopes, user="amministratore"):
+        if step.ADMIN not in scopes:
+            return super().bearer(scopes, user)
+        doc = self.authorize(scopes, user, "ths", self.public+"/login/oauth2/code/ouf-ths")
+        return {"Authorization": "Bearer "+doc["access_token"]}
+
     def remove_scope(self):
-        client, = self.admin("clients?clientId="+self.clients["human"]).json()
+        client, = self.admin("clients?clientId="+self.clients[step.BOOT_CLIENT]).json()
         path = "clients/"+client["id"]
         scopes = self.admin(path+"/optional-client-scopes").json()
         target, = [s for s in scopes if s["name"] == step.BOOT]
@@ -55,6 +61,6 @@ class Lab(Session):
                                view["csrfHeader"]:view["csrfToken"]})
         else:
             require(op in ("REGISTER","CREATE_DRAFT","HUMAN_PUBLISH"), "Azione sconosciuta")
-            headers = self.bearer([step.BOOT,"authorization.policy.admin"]) | action.get("headers", {})
+            headers = self.bearer([step.BOOT, step.ADMIN]) | action.get("headers", {})
             for body in action.get("bodies", [action.get("body")]):
                 self.send(self.public+action["path"], "POST", headers=headers, json=body)
