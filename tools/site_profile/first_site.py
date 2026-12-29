@@ -1,5 +1,5 @@
 """Construct the D-213 inputs used by both the rehearsal and the offline delivery."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 import ipaddress
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import zipfile
 
 from tools.module_release import contract
 from tools.row_model_profiles import load, require
-from tools.site_profile import access, d213, foundation
+from tools.site_profile import access, d213, expiry, foundation
 from tools.site_profile.d213 import MODULES
 
 REPO = Path(__file__).resolve().parents[2]
@@ -114,7 +114,20 @@ def jdk_profile(image, home, base):
     return row
 
 
-def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, inbox, settings):
+def period(start):
+    """One UTC window for grants, assignments and PREFLIGHT."""
+    require(start.utcoffset() is not None, "Data di concessione senza fuso")
+    start = start.astimezone(timezone.utc).replace(microsecond=0)
+    def stamp(value):
+        return value.isoformat().replace("+00:00", "Z")
+    return dict(eligibleFrom=stamp(start), policyUntil=stamp(start + timedelta(days=expiry.CSV_DAYS)))
+
+
+def issue(site, start):
+    return dict(site, access=site["access"] | period(start))
+
+
+def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, settings):
     subnet = ipaddress.IPv4Network(cfg["subnet"])
     ip = lambda i: str(subnet[i])
     zone = settings["zone"]
@@ -148,13 +161,11 @@ def make(base, prefix, network, cfg, proof, origin, start, jdk, pg_uid, code, in
                     catalog=dict(title=settings["catalogTitle"], description=settings["catalogDescription"]))
     data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
     data["switches"] = dict.fromkeys(data["switches"], True)
-    def stamp(days):
-        return (start+timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
     a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+zone,
         exchangeHost="exchange."+zone, privatePort=8443, m8Ip=ip(41), m8Port=9443,
         m8Host="batch."+zone, statePort=8444, timeoutSeconds=3, installationId=prefix,
-        eligibleFrom=stamp(-1), policyUntil=stamp(90), schemaVersion="s1", policyVersion="p1",
+        eligibleFrom=None, policyUntil=None, schemaVersion="s1", policyVersion="p1",
         control=dict(container=prefix+"-control", port=8081), openData=data, reviewOffice=settings["reviewOffice"],
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
         humanScopes=["mcp.connect"], m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,

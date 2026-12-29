@@ -718,11 +718,20 @@ class Host:
             return contract.digest(batch)
         if step == "avvio":
             if not expected:
+                from scripts.a5 import policy
+                batch = load(self.live/"d213.json")
+                require(contract.digest(batch) == done["apertura"], "Distinta di apertura cambiata")
+                reader = "ouf-permessi-csv.service"
+                install_units({UNITS/reader:policy.unit(self.root, REPO, batch)})
+                run("systemctl", "enable", reader)
+                run("systemctl", "start", reader, wait=True)
                 probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
                 require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
-                # The expiry report also includes the independent, volatile
-                # policy observation. Check every initial TLS ACK directly.
                 directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
+                current = load(directory/"scadenze.json")["items"]["policy"]
+                if current["state"] == "VERIFY":
+                    raise TimeoutError
+                require(current["state"] == "ACTIVE", "Verificare la validità dei permessi CSV")
                 items = load(directory/"giornale.json")["items"]
                 from tools.cert_autorenew import manager
                 if any(items.get(k, {}).get("phase") != manager.DONE
@@ -746,7 +755,7 @@ class Host:
                 and ontopia.file_hash(original) == meta["unitSha256"]
                 and run("systemctl","show",alias.name,"-p","FragmentPath","--value") == str(original),
                 "Controllare profilo e unità di avvio installati")
-        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer"):
+        for unit in (original.name,"ouf-guardian.timer","ouf-certificati.timer","ouf-permessi-csv.service"):
             require(run("systemctl","is-enabled",unit) == "enabled", "Abilitare "+unit)
         for timer in ("ouf-guardian.timer","ouf-certificati.timer"):
             run("systemctl","is-active",timer,wait=True)

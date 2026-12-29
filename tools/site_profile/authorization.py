@@ -216,8 +216,24 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def validity(plan):
+    """No entry or expanded member may outlive the reviewed installation window."""
+    bundle = plan["bundle"]
+    card, = plan["proposals"]
+    items = bundle["grants"] + card["members"]
+    for entry in card["arguments"]["entries"]:
+        if entry["operation"] == "REPLACE_ROLES":
+            items.extend(entry["roleCatalogue"]["assignments"])
+        else:
+            items.append(entry["grant"])
+    period = bundle["publishedAt"], bundle["grants"][0]["validUntil"]
+    require(all((g["validFrom"], g["validUntil"]) == period for g in items), "Validità CSV discordante")
+    return period
+
+
 def compile_policy(site, plan):
     a, tenant, roles = site["access"], site["tenant"], plan["roles"]
+    require(a["eligibleFrom"] and a["policyUntil"], "Concedere i permessi sulla destinazione")
     dates = dict(validFrom=a["eligibleFrom"], validUntil=a["policyUntil"])
     bundle_id = "d213-" + digest([a["installationId"], tenant, plan["issuer"]])[:24]
 

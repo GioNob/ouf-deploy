@@ -15,7 +15,7 @@ from uuid import UUID
 
 from tools.module_release.contract import digest
 from tools.row_model_profiles import load, require, uuid
-from .authorization import ADMIN, BOOT, sha
+from .authorization import ADMIN, BOOT, sha, validity
 
 API = "/api/trusted-human/v1/authorization"
 CARDS = API + "/permission-proposals"
@@ -127,9 +127,10 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
     active = db["active"]
     bundle = plan["bundle"]
     now = datetime.now(timezone.utc)
-    if now < datetime.fromisoformat(bundle["publishedAt"].replace("Z", "+00:00")):
+    start, end = validity(plan)
+    if now < datetime.fromisoformat(start.replace("Z", "+00:00")):
         raise TimeoutError
-    require(now < datetime.fromisoformat(bundle["grants"][0]["validUntil"].replace("Z", "+00:00")),
+    require(now < datetime.fromisoformat(end.replace("Z", "+00:00")),
             "Validità terminata")
     if active is None:
         if db["closed"] is not False or db["versions"]:

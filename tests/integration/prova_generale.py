@@ -161,9 +161,6 @@ def prepare(root, cfg, label):
     proof = schema_proof(root, cfg)
     net = network(prefix, str(subnet), label)
     origin = dict(image=pg, networkId=net)
-    if not (root/"date").exists():
-        save(root/"date", datetime.now(timezone.utc).isoformat())
-    start = datetime.fromisoformat(load(root/"date"))
     jdk = {}
     for name in sea.g.ROLES:
         row = cfg["modules"][name]
@@ -176,7 +173,7 @@ def prepare(root, cfg, label):
             jdk[name] = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
     pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
                     "--entrypoint", "id", pg, "-u", "postgres")
-    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet)), proof, origin, start, jdk, int(pg_uid),
+    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet)), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox",
                            dict(zone=prefix+".test", tenant="lab", realm="lab", observer="lab_reader",
                                 adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
@@ -185,6 +182,9 @@ def prepare(root, cfg, label):
     for path in [mirror, *mirror.rglob("*")]:
         os.chown(path, 0, MODULES["semantic"][0])
         path.chmod(0o550 if path.is_dir() else 0o440)
+    if not (root/"date").exists():
+        save(root/"date", datetime.now(timezone.utc).isoformat())
+    site = first_site.issue(site, datetime.fromisoformat(load(root/"date")))
     save(base/"inbox/sito.json", site)
     return site
 

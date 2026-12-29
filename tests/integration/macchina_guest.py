@@ -205,8 +205,7 @@ def expected_levels(root, profile):
 
 def certificate_status(status, output):
     # 'stato' prints a complete JSON document followed by summary lines.
-    # The volatile policy observation is independent and is verified via
-    # Authorization and IAM below. No TLS row can be missing or pending.
+    # The durable observation and the independent ACTIVE/IAM read must both agree.
     text = output.decode()
     data, end = json.JSONDecoder().raw_decode(text)
     items = data["items"]
@@ -214,8 +213,8 @@ def certificate_status(status, output):
     require(all(row["level"] is None and not row.get("pending") and row.get("phase") != "in attesa"
                 for key, row in items.items() if key != "policy"))
     lines = text[end:].strip().splitlines()
-    require((status == 0 and not lines) or (status == 75 and lines == ["policy da verificare."]
-            and items["policy"]["level"] == "da verificare"))
+    require(status == 0 and not lines and items["policy"]["level"] is None
+            and items["policy"]["state"] == "ACTIVE")
 
 
 def inventory(small, restart, root=None):
@@ -230,6 +229,7 @@ def inventory(small, restart, root=None):
             require(run("systemctl", "is-enabled", timer) == "enabled")
             require(run("systemctl", "is-active", timer) == "active")
         run("ouf-stato")
+        require(run("systemctl", "is-enabled", "ouf-permessi-csv.service") == "enabled")
         certs = sp.run(["ouf-certificati", "stato"], capture_output=True, timeout=90)
         certificate_status(certs.returncode, certs.stdout)
         profile = read(PROFILE)

@@ -48,7 +48,7 @@ class Expiry(unittest.TestCase):
                                           "-f", str(sql)], timeout=20)
         read = expiry.read
         def snapshot(path):
-            return output if path.parent == Path("/run") else read(path)
+            return output if path == Path(cfg["root"])/"journal/policy/status.json" else read(path)
         with patch.object(expiry, "read", side_effect=snapshot):
             self.assertEqual(expiry.policy(cfg, time.time()), expiry.instant(cfg["policyUntil"]))
             bad = dict(cfg["policy"], target={})
@@ -120,6 +120,28 @@ class Expiry(unittest.TestCase):
             self.assertEqual(expiry.summary(None, now, {"r3-ca": {}}), 75)
             del items["semantic"]
             self.assertEqual(expiry.summary(None, now), 75)
+
+    def test_csv_reminder_repeats_at_thresholds_and_keeps_last_verified_deadline(self):
+        until = "2032-04-01T12:00:00Z"
+        deadline = expiry.instant(until)
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new_callable=io.StringIO) as log:
+            directory = Path(tmp)
+            for days in (31, 30, 30, 1, -1):
+                now = deadline - days*expiry.DAY
+                row = dict(until=until, level=expiry.threshold(deadline-now),
+                           owner="amministratore", impact=expiry.IMPACT["policy"], automatic=False)
+                if days == -1:
+                    row.update(level=expiry.UNKNOWN, until=None, plannedUntil=until, plannedLevel=0)
+                expiry.policy_notice(row, now)
+                with patch.object(expiry, "observe", return_value={"policy":row}):
+                    self.assertEqual(expiry.monitor({}, directory, {}), 75 if days == -1 else 0)
+                saved = json.loads((directory/"scadenze.json").read_bytes())["items"]["policy"]
+                self.assertEqual(saved["lastVerifiedUntil"], until)
+                if days == 30:
+                    self.assertFalse(saved["review"]["enabled"])
+            self.assertEqual(log.getvalue().count("occorre confermare"), 2)
+            self.assertIn("Termine previsto superato", saved["notice"])
+            self.assertNotIn("review", saved)
 
     def test_read_failure_and_recovery(self):
         cfg = dict(root="/site", storageRoot="/storage", storageTls="config/tls",
