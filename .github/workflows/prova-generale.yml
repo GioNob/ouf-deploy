@@ -5,8 +5,14 @@ on:
     paths:
       - .github/workflows/prova-generale.yml
       - scripts/a5/**
+      - scripts/ouf-salute
+      - ops/systemd/ouf-salute.*
+      - tools/site_health/**
+      - tools/platform_restart/recovery.py
+      - tools/capture/**
       - tests/test_a5_*.py
       - tests/test_site_*.py
+      - tests/test_first_recovery.py
       - tests/test_collaudo*.py
       - tests/integration/test_macchina_completa.py
       - tests/integration/prova*
@@ -47,7 +53,8 @@ jobs:
       - name: Simulazioni senza privilegi
         run: |
           test "$(id -u)" != 0
-          /usr/bin/python3 -B -m unittest test_prova_generale test_prova_percorso test_prova_sentinelle test_macchina_completa
+          /usr/bin/python3 -B -m unittest test_prova_generale test_prova_percorso test_prova_sentinelle test_macchina_completa \
+            test_first_recovery.Recovery.test_postgres_follows_dynamic_address_after_restart
           for group in 'test_a5_*.py' 'test_site_*.py' 'test_collaudo*.py'; do
             /usr/bin/python3 -B -m unittest discover -s tests -p "$group"
           done

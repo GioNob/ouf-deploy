@@ -158,7 +158,7 @@ def ports(src, report, patience):
     for role, wanted in sorted(declared["services"].items()):
         with report.reading(6, "porte di "+role):
             seen = {port for kind, address, port in src.listeners(role) if kind == "tcp" and not address.is_loopback}
-            if not wanted & seen or role == "gateway" and not wanted <= seen:
+            if not wanted & seen or role in ("gateway", "caddy") and not wanted <= seen:
                 raise TimeoutError
             extra = sorted(seen-wanted)
             report.add(6, "porte di "+role, UNKNOWN if extra else OK, "" if not extra else

@@ -38,6 +38,9 @@ def connect(pid, address, ports):
 
 def check(src, cfg):
     services = src.batch["recovery"]["services"]
+    edge = src.site.get("recovery", {}).get("caddy")
+    if (edge is not None) != ("caddy" in services):
+        return refuse("profilo pubblico discordante")
     private = cfg["renewal"]["network"]
     ordinary = src.site["postgres"]["network"]
     ip, port = cfg["ip"], cfg["renewal"]["port"]
@@ -79,7 +82,13 @@ def check(src, cfg):
     for role, (cid, pid, _, nets, ports, publish, live) in frames.items():
         if pid <= 1:
             raise TimeoutError
-        if ports or publish or any((live or {}).values()):
+        if role == "caddy":
+            from scripts.a5.tls_pubblico import firewall
+            expected = firewall(src.ingress("public").address)
+            bound = {k:v for k,v in (live or {}).items() if v}
+            if edge["name"] != services[role]["name"] or publish or ports != expected or bound != expected:
+                return refuse("pubblicazione Caddy discordante")
+        elif ports or publish or any((live or {}).values()):
             return refuse(f"{role} pubblica una porta")
         if role not in CLIENTS | {"storage"}:
             if private in nets:

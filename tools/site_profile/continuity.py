@@ -112,6 +112,17 @@ def check(site, staging, mcp, artifact, handlers, profiles, extra):
     _write(staging/"strumenti.json", result)
 
 
+def mcp_handlers(main):
+    from tools.privileged_executor.gateway_policy import TABLE_REVIEW
+    for method, path in re.findall(r'mux\.Handle(?:Func)?\(\s*"(?:([A-Z]+) )?(/[^"]+)"', main):
+        if path == TABLE_REVIEW:
+            # A Go subtree registration dispatches the remaining path inside MCP.
+            for verb in ([method] if method else ["GET", "POST"]):
+                yield "mcp", verb, path+"{rest:.+}"
+        else:
+            yield "mcp", method or "POST", path
+
+
 def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
     a = site["access"]
     plan = load(staging/"authorization.json")
@@ -126,7 +137,7 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
         (mcp/path).read_text(encoding="utf-8") for path in
         ("cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/kernel/kernel.go",
          "internal/kernel/profile_analysis.go", "internal/kernel/wait.go", "internal/operational/aggregator.go")]
-    handlers.update(("mcp", "POST", path) for path in re.findall(r'mux.Handle\("([^"]+)"', main))
+    handlers.update(mcp_handlers(main))
     paths = execution_paths(dispatch)
     routes = {r["id"]: r["body"] for r in load(staging/"gateway.json")["resources"] if r["kind"] == "routes"}
     by_cap = defaultdict(list)

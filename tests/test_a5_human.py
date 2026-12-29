@@ -81,6 +81,9 @@ class FirstSite(unittest.TestCase):
         site = self.render()
         for rid, target, key, wrong in (
             ("semantic-human-proposal-review", "labels", "ouf-ths-client-id", site["access"]["clients"]["human"]),
+            ("ths-table-review-patch", "labels", "ouf-ths-client-id", site["access"]["clients"]["human"]),
+            ("ths-table-review-read", "labels", "ouf-exposure", "public"),
+            ("ths-table-review-submit", "oidc", "required_scopes", ["ouf.source.analysis.table-review.read"]),
             ("r4a-ingestion-human-quarantine-list", "labels", "ouf-exposure", "public"),
             ("r4a-udp-human-materialization-list", "oidc", "required_scopes", []),
             ("semantic-discovery-operations-resume", "oidc", "ssl_verify", False),
@@ -108,7 +111,7 @@ class FirstSite(unittest.TestCase):
                           ("udp.materialization.retry", a["operatorRole"]),
                           ("resolution.issue.read", a["operatorRole"]), ("resolution.match.approve", a["operatorRole"]),
                           ("codelist.doubt.read", "esperto"), ("codelist.doubt.decide", "esperto"),
-                          ("ouf.source.analysis.table-review.confirm", "csv"),
+                          *(("ouf.source.analysis.table-review."+op, "csv") for op in ("read", "patch", "submit", "confirm")),
                           (access.MANAGE, self.p["adminRole"])):
             with self.subTest(cap=cap):
                 self.assertEqual([(g["constraints"]["externalRoleRef"], g["validUntil"]) for g in rows
@@ -194,6 +197,7 @@ class FirstSite(unittest.TestCase):
         routes = {r["id"]:r["body"] for r in json.loads((stage/"gateway.json").read_bytes())["resources"]}
         routes[human.REVIEW]["vars"] = [["uri","~~","^/trusted-human/(?:onboarding/(?!source-api/(?!row-model/))|table-review/).*$"]]
         handlers = {("onboarding","POST","/api/internal/v1/authorization/analysis-mandates/{action:issue|admit|revoke}")}
+        handlers.update(continuity.mcp_handlers('mux.Handle("/api/internal/v1/mcp/table-review/", handler)'))
         for name, page in human.MATRIX.items():
             if name in human.PAGES:
                 for verb, actions in zip(("GET","POST"),surfaces.ACTIONS[name]):
@@ -204,6 +208,9 @@ class FirstSite(unittest.TestCase):
             for rid in page.owners:
                 route = routes[rid]
                 spec = surfaces.ROUTES[rid]
+                if rid in human.TABLE_ROUTES:
+                    route["upstream"]["scheme"] = "http"
+                    continue
                 if name in human.INTERNAL:
                     route["labels"]["ouf-exposure"] = "internal"
                 if rid not in surfaces.NEW_SCOPES:
@@ -217,6 +224,8 @@ class FirstSite(unittest.TestCase):
         doc = json.loads((stage/"pagine.json").read_bytes())
         self.assertIn("table-review", result["source.analysis.read"]["pages"])
         self.assertNotIn("table-review", doc["disabled"])
+        self.assertEqual(set(doc["pages"]["table-review"]["ownerRoutes"]),
+                         {"ths-table-review-"+op for op in ("read", "patch", "submit", "confirm")})
         self.assertTrue(set(human.PAGES["table-review"].decide) <= fixture.ctx["scopes"]["ths"])
         src = Mock(site=site)
         src.document.side_effect = {"pagine.json":doc,"strumenti.json":result}.__getitem__
@@ -224,6 +233,16 @@ class FirstSite(unittest.TestCase):
         report = Report("leggi")
         pages.inspect(src,report,plan,active)
         self.assertEqual(report.result()["codice"],0,report.rows)
+        for op in ("read", "patch", "submit", "confirm"):
+            cap = "ouf.source.analysis.table-review."+op
+            report = Report("leggi")
+            pages.inspect(src, report, plan, dict(active, grants=[g for g in active["grants"] if g["capabilityId"] != cap]))
+            self.assertIn("table-review", [r["punto"] for r in report.rows if r["esito"] == BAD])
+            wrong = copy.deepcopy(active)
+            descriptor = next(d for d in wrong["capabilities"] if d["capabilityId"] == cap)
+            descriptor["requiredScope"] = human.REJECT
+            with self.assertRaisesRegex(ValueError, "table-review"):
+                human.rights("table-review", plan, wrong)
         for policy in [plan["bundle"],dict(active,grants=[g for g in active["grants"] if g["capabilityId"]!=human.REJECT])]:
             report = Report("leggi")
             pages.inspect(src,report,plan,policy)

@@ -121,6 +121,32 @@ def token(row, clock):
                   row["since"] if state != renewal_state.CURRENT else None)
 
 
+def copies(receipt, ack, now):
+    """La data di una conferma non ringiovanisce una vecchia copia."""
+    import re
+    def captured(row):
+        if not (re.fullmatch("[0-9]{20}", row["folder"]) and re.fullmatch("[0-9a-f]{64}", row["pin"])):
+            raise ValueError
+        at = int(row["folder"])//1000000
+        fresh(at, now, now)
+        return at
+    at = captured(receipt)
+    message = f"prodotta {(now-at)/3600:.1f} ore fa"
+    if not ack:
+        return Result(1, message+", uscita non confermata", human="verificare il prelievo sul PC")
+    previous = captured(ack)
+    valid = (previous == ack["captured"] and previous <= ack["when"] <= now
+             and ack["folder"] <= receipt["folder"]
+             and (ack["folder"] != receipt["folder"] or ack["pin"] == receipt["pin"]))
+    if not valid:
+        return Result(1, message+", conferma esterna incoerente", human="verificare le ricevute")
+    stale = now-previous >= 2*DAY
+    if ack["folder"] != receipt["folder"]:
+        message += ", ultima in attesa di prelievo"
+    return Result(int(stale), message+f", copia verificata fuori macchina di {(now-previous)/3600:.1f} ore fa",
+                  human="controllare timer e prelievo sul PC" if stale else "nessun intervento")
+
+
 def backup(path, spec, now):
     """La corsia del salvataggio possiede formato, destinazione e periodicità."""
     import json

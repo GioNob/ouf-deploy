@@ -18,6 +18,7 @@ class Site(unittest.TestCase):
         self.tmp = Path(self.use(tempfile.TemporaryDirectory()))
         self.use(patch.object(cli, "ROOT", self.tmp))
         self.use(patch.object(cli, "ACK", self.tmp/"ack"))
+        self.use(patch.object(host.recovery, "COPY_PAUSE", self.tmp/"pause"))
         self.pin = "9"*64
 
     def test_restore_retries_only_incomplete_steps(self):

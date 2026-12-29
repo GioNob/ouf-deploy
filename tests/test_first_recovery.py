@@ -367,6 +367,31 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         self.assertEqual(self.ctl.run("boot","start",boot_id=boot)["reason"], "BOOT_ALREADY_ATTEMPTED")
         self.assertEqual(self.engine.changes, [("start", n) for n in self.names])
 
+    def test_power_loss_during_cold_copy_never_holds_ordered_boot(self):
+        from scripts.a5 import ripristina as backup
+        volatile = self.root/"run"
+        volatile.mkdir()
+        copies = self.root/"copies"
+        partial = copies/".in-corso"
+        partial.mkdir(parents=True)
+        (partial/"host-files.age").write_bytes(b"partial")
+        # No finally, ExecStopPost or manual start. Only /run disappears.
+        with patch.object(recovery, "COPY_PAUSE", volatile/"pause"), patch.object(backup,"ROOT",copies):
+            with patch.dict(os.environ, OUF_COLD_COPY="1"):
+                recovery.request_stop(self.root)
+            self.assertTrue(recovery.stopping(self.root))
+            self.assertFalse(list(self.root.glob("stop-*.pending")))
+            recovery.COPY_PAUSE.unlink()
+            self.assertEqual(self.ctl.run("boot","start",boot_id=str(uuid.uuid4()))["status"], "SUCCEEDED")
+            self.assertEqual(self.engine.changes, [("start", n) for n in self.names])
+            self.assertTrue(partial.exists())
+            with patch.object(backup,"private_dir"):
+                backup.discard_partial()
+            self.assertFalse(partial.exists())
+            self.assertFalse(backup.list_runs())
+            recovery.request_stop(self.root).replace(self.root/"stopped")
+            self.assertTrue(recovery.stopping(self.root))
+
     def test_restart_semantic_ignores_absent_or_broken_old_guard(self):
         docker = Mock(cfg={"dockerSocket":"/fixture", "recovery":{}})
         cmd = ["java", "-jar", "/app/app.jar"]
@@ -438,6 +463,28 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         self.assertEqual(set(state["services"]), set(self.names))
         self.assertEqual(set(self.engine.command.call_args.args[5:]), set(self.cfg["generation"]["active"].values()))
         self.assertTrue(all(row["status"] == "in esecuzione" for row in state["services"].values()))
+
+    def test_postgres_follows_dynamic_address_after_restart(self):
+        from tools.site_health import site
+        generation = self.cfg["generation"]
+        name = self.names[0]
+        generation["roles"] = dict(postgres=name)
+        peer = dict(container=name, postgresCid=generation["active"][name],
+                    network="test", networkId="b"*64, subnet="192.0.2.0/24")
+        state = dict(services={})
+        for at, address in enumerate(("192.0.2.2","192.0.2.3"), 1):
+            def inspect(*args):
+                self.assertIn("NetworkID", args[4])
+                self.assertNotIn("MacAddress", args[4])
+                return "\n".join(json.dumps([cid,"/"+n,"running",str(at),32,0,False,"","no"]+
+                    ([["test",peer["networkId"],address]] if n==name else []))
+                    for n,cid in generation["active"].items())
+            self.engine.command = inspect
+            recovery.tick(self.ctl, state, at)
+            self.assertEqual(site.database_address(self.cfg,dict(instanceReceipt=peer),state["services"]), address)
+        peer["networkId"] = "c"*64
+        with self.assertRaises(ValueError):
+            site.database_address(self.cfg,dict(instanceReceipt=peer),state["services"])
 
     def test_restart_history_oom_and_loop(self):
         row = dict(count=0, recent=[])

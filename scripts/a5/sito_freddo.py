@@ -5,11 +5,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import time
 
 from capture import cold
 from capture.contract import canonical, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from scripts.a5 import machine as m, campione
+from tools.platform_restart import recovery
 
 UNITS = Path("/etc/systemd/system")
 BOOT = "ouf-platform-start.service"
@@ -17,11 +20,14 @@ BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
 JOURNAL = Path("/var/lib/ouf-ripristino.json")
 STAGE = Path("/.ouf-ripristino")
-RESUME = Path("/var/lib/ouf-riaccensione.json")
+RESUME = Path("/run/ouf-riaccensione.json")
 
 
 def command(*args, wait=False, timeout=600):
-    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=m.seed.ENV, timeout=timeout)
+    env = m.seed.ENV
+    if args == ("/usr/local/sbin/ouf-spegni",):
+        env = dict(env, OUF_COLD_COPY="1")
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=timeout)
     if result.returncode:
         if wait or result.returncode == 75 or any(k in result.stdout for k in (
                 b"OPERATION_BUSY", b"READINESS_TIMEOUT", b"LEVEL_TIMEOUT", b"DOCKER_TIMEOUT")):
@@ -43,7 +49,10 @@ def selected(gen, units):
             "/opt/ouf-a2", "/opt/ouf-platform", "/var/lib/ouf-platform", m.STATE.as_posix(),
             f"/var/lib/ouf-{gen}-tls", "/usr/libexec/ouf", "/etc/sudoers.d/ouf-a2",
             *("/usr/local/sbin/ouf-"+cmd for cmd in ("a2","accendi","spegni","stato","certificati")),
-            *((UNITS/u).as_posix() for u in units), *ENGINE]
+            *((UNITS/u).as_posix() for u in units),
+            *(["/etc/ouf/salute", "/usr/local/sbin/ouf-salute", "/var/lib/ouf-salute"]
+              if "ouf-salute.service" in units else []),
+            *ENGINE]
 
 
 def roots(gen):
@@ -121,7 +130,14 @@ def wake(enabled):
 def resume():
     if RESUME.exists():
         custody(RESUME)
-        wake(read_json(RESUME))
+        recovery.COPY_PAUSE.unlink(missing_ok=True)
+        enabled = read_json(RESUME)
+        if recovery.stopping("/var/lib/ouf-platform/receipts"):
+            # Non annullare una richiesta esplicita concorrente.
+            if companions(enabled):
+                command("systemctl", "start", *companions(enabled), wait=True)
+        else:
+            wake(enabled)
         RESUME.unlink()
         sync_dir(RESUME.parent)
 
@@ -149,13 +165,17 @@ def backup(cfg, folder):
     require(Path(store["root"]).is_relative_to(root) and
             any((Path(store["root"])/store["dataDir"]).iterdir()), "MISSING_STORAGE")
     require(not RESUME.exists(), "RESUME_SITE_FIRST")
-    info.update(generation=gen, sample=cfg["sample"], account=m.accounts(machine, True),
-                catalogue=catalogue(root), witnesses=campione.measure(root, cfg["sample"]))
+    sample = cfg["sample"]
+    if sample is None:
+        sample = campione.choose(read_json(root/"servizi/live/d213.json"))
+    info.update(generation=gen, sample=sample, account=m.accounts(machine, True),
+                catalogue=catalogue(root), witnesses=campione.measure(root, sample))
     require(info["account"], "ACCOUNTS")
     # Refuse the outage if even the allocated source blocks would consume the reserve.
     size = int(command("du","-scx","-B1","--",*info["paths"],timeout=1800).splitlines()[-1].split()[0])
     require(shutil.disk_usage(folder.parent).free > size + (cfg["minFreeMiB"] << 20), "CAPTURE_FREE_SPACE")
     pin = stopped_copy(cfg, folder, info)
+    cold.verify_archives(folder, pin)
     # Reject a witness that changed while draining requests.
     verify_site(root, info)
     return pin
@@ -165,6 +185,8 @@ def stopped_copy(cfg, folder, info):
     from tools.platform_restart.identity import maintenance_lock
     enabled = info["enabled"]
     save(RESUME, enabled)
+    begin = time.monotonic()
+    stopped = sealed = None
     try:
         timers = [u for u in enabled if u.endswith(".timer")]
         if timers:
@@ -182,9 +204,17 @@ def stopped_copy(cfg, folder, info):
             require(not command("docker","ps","-q"), "WRITER_RUNNING")
             command("systemctl","stop",*companions(enabled),"docker.service","containerd.service")
             os.sync()
-            return cold.seal(folder, cfg, info, lambda sink: cold.pack(info["paths"], sink))
+            stopped = time.monotonic()
+            pin = cold.seal(folder, cfg, info, lambda sink: cold.pack(info["paths"], sink),
+                            defer_verification=True)
+            sealed = time.monotonic()
+            return pin
     finally:
         resume()
+        if sealed is not None:
+            end = time.monotonic()
+            print(f"Copia A5 · arresto {stopped-begin:.2f}s · archivio {sealed-stopped:.2f}s · "
+                  f"riavvio {end-sealed:.2f}s · fermo complessivo {end-begin:.2f}s", file=sys.stderr)
 
 
 def verify_site(root, data):
@@ -246,7 +276,7 @@ def inventory(data):
     gen = data["generation"]
     require(data["paths"] == selected(gen, data["units"]) and BOOT in data["enabled"]
             and set(data["enabled"]) <= set(data["units"]), "A5_PATHS")
-    require(data["backup"]["generation"] == gen and data["backup"]["sample"] == data["sample"],
+    require(data["backup"]["generation"] == gen and data["backup"]["sample"] in (None, data["sample"]),
             "BACKUP_GENERATION")
     databases = data["catalogue"]["databases"]
     require(len(set(databases)) == 6 and "ouf_iam" in databases and data["catalogue"]["images"],

@@ -27,12 +27,12 @@ UNITS = recovery.UNITS
 CERT = recovery.COMMANDS/"ouf-certificati"
 INSTALL = REPO/"scripts/install-ouf-a2.py"
 EXTERNAL_STEPS = ("distinta", "deposito", "certificati", "iam", "materiali", "etcd", "gateway",
-         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio")
+         "proxy", "control", "a2", "runner", "banche", "moduli", "lettori", "catalogo", "apertura", "avvio", "salute")
 
 # A2 takes a snapshot of the private Gateway before creating the cluster.
 # Only the managed issuer needs the database and only token producers need the issuer.
 STEPS = ("distinta", "deposito", "certificati", "materiali", "etcd", "gateway", "a2", "runner",
-         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio")
+         "banche", "iam", "proxy", "control", "moduli", "lettori", "catalogo", "apertura", "avvio", "salute")
 
 
 def materials(host):
@@ -58,7 +58,7 @@ def steps(host):
     if getattr(host, "c", {}).get("iamKind") == "existing-iam":
         return EXTERNAL_STEPS
     if "tls" in getattr(host, "cfg", {}):
-        return (*STEPS[:-1], "caddy", "avvio")
+        return (*STEPS[:-2], "caddy", "avvio", "salute")
     return STEPS
 
 
@@ -91,6 +91,12 @@ def parameters(cfg):
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
     spec = model(edge=isinstance(cfg, dict) and "tls" in cfg)
+    if isinstance(cfg, dict) and "backupRecipient" in cfg:
+        from scripts.a5.ripristina import RECIPIENT
+        key = cfg["backupRecipient"]
+        if not isinstance(key, str) or key and not re.fullmatch(RECIPIENT, key):
+            errors.append("Verificare la chiave pubblica backupRecipient")
+        cfg = {k:v for k,v in cfg.items() if k != "backupRecipient"}
     if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
         r = cfg["runner"]
         if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
@@ -342,8 +348,8 @@ class Host:
         require(self.a2["gateway"]["source"] == {k:a["gateway"]["ci"][k] for k in ("repository","workflow")}
                 and self.a2["gateway"]["host"].count(".") == 3,
                 "Allineare la provenienza Gateway e usare il loopback IPv4")
-        require(set(s["modules"]) == set(d213.MODULES) and set(s["recovery"]) == set(recovery.DEFAULTS)|{"etcd"},
-                "Completare i cinque moduli, i limiti e il servizio etcd")
+        require(set(s["modules"]) == set(d213.MODULES) and s["recovery"].keys() == recovery.a5_keys(self.cfg),
+                "Verificare moduli, limiti e servizi del profilo TLS")
 
         require(s["access"]["control"]["image"] == self.cfg["images"]["control"]
                 and "control" in s["access"]["pins"], "Identità del controllo Gateway")
@@ -495,7 +501,7 @@ class Host:
     def listeners(self):
         a = self.site["access"]
         local = self.c["iamKind"] == "keycloak-ouf"
-        require(("tls" in self.cfg) == ("caddy" in self.site["recovery"]), "Verificare il profilo TLS e il guardiano")
+        require(self.site["recovery"].keys() == recovery.a5_keys(self.cfg), "Verificare il profilo TLS e il guardiano")
         if "tls" in self.cfg:
             from scripts.a5 import tls_pubblico
             t = self.cfg["tls"]
@@ -542,7 +548,7 @@ class Host:
         from tools.site_profile.operations import check_code_root
         code = self.site["access"]["codeRoot"]
         require(trusted(code) == REPO, "Usare il checkout locale verificato")
-        for package in ("cert_autorenew","site_profile","storage"):
+        for package in ("cert_autorenew","site_profile","storage","site_health","capture"):
             check_code_root(str(REPO/"tools"/package))
 
     def artifacts(self):
@@ -808,6 +814,9 @@ class Host:
         from tools.storage import generation as storage
         from scripts.a5 import endpoints
         done, pending = self.state["done"], self.state["pending"]
+        if step == "salute":
+            from scripts.a5 import salute
+            return salute.install(self)
         service = endpoints.Services(self)
         if "avvio" in done:
             if step == "avvio":
@@ -955,7 +964,7 @@ class Host:
         batch = load(self.live/"d213.json")
         evidence.verify(self, batch, self.state["done"]["lettori"])
         spec = batch["recovery"]
-        minima.inventory(spec, external_iam=self.c["iamKind"] == "existing-iam")
+        minima.inventory(spec, site=self.site)
         for role, row in spec["services"].items():
             host = base.protections.inspect(self.docker, role, row["memoryBytes"], row["name"])
             minima.compare(role, host)
@@ -967,6 +976,8 @@ class Host:
         if "tls" in self.cfg:
             require(self.docker("inspect","-f","{{.Id}}",self.c["generation"]+"-caddy")
                     == self.state["done"]["caddy"], "Identità Caddy cambiata")
+            require(run("systemctl", "is-enabled", "ouf-tls-pubblico.timer") == "enabled",
+                    "Abilitare il controllo TLS pubblico")
             run("systemctl", "is-active", "ouf-tls-pubblico.timer", wait=True)
         return meta["profileSha256"]
 

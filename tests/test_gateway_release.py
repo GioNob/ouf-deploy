@@ -676,8 +676,8 @@ class PublishedGateway(unittest.TestCase):
             inside.call.return_value.status = status
             report = Report("prova")
             prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))
-            self.assertEqual(inside.call.call_count, 8)
-            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), 8 if status == 200 else 0)
+            self.assertEqual(inside.call.call_count, 12)
+            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), 12 if status == 200 else 0)
 
     def test_table_review_paths(self):
         from tools.site_profile import human, surfaces
@@ -689,6 +689,22 @@ class PublishedGateway(unittest.TestCase):
                 for action in ([""] if verb == "GET" else [])+actions.split():
                     self.assertTrue(surfaces.covers(page, verb, "/trusted-human/"+name+"/"+action), action)
         self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/table-review/api/x/delete"))
+        public = {row["id"] for row in operation.public_routes(self.resources["resources"],
+                  self.values[operation.PUBLIC], self.values[operation.INTERNAL], 8443)}
+        self.assertIn(human.REVIEW, public)
+        base = "/api/internal/v1/mcp/table-review/00000000-0000-4000-8000-000000000001"
+        for action in ("read", "patch", "submit", "confirm"):
+            rid = "ths-table-review-"+action
+            self.assertNotIn(rid, public)
+            method = "GET" if action == "read" else "POST"
+            path = base if action == "read" else base+"/"+action
+            self.assertEqual([k for k in human.TABLE_ROUTES if surfaces.covers(routes[k], method, path)], [rid])
+            self.assertFalse(surfaces.covers(routes[rid], method, path.replace(base, base[:-1])))
+            projected = deepcopy(self.resources)
+            body = next(r["body"] for r in projected["resources"] if r["id"] == rid)
+            body["vars"] = []
+            with self.assertRaises(mandate.Held):
+                operation.chatbot_routes(projected, self.values, "APERTO")
 
     def test_selectors(self):
         for state in ("AVVIO", "APERTO"):

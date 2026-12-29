@@ -69,7 +69,6 @@ def publisher(folder, site):
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
         if name == "trusted-human-onboarding-review":
-            body["uris"] = [body.pop("uri"), "/trusted-human/table-review/*"]
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
             body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]
@@ -83,7 +82,9 @@ def publisher(folder, site):
             body["plugins"]["serverless-post-function"] = dict(functions=["HUMAN"])
         if name in surfaces.NEW_SCOPES:
             body["labels"]["ouf-exposure"] = "internal"
-            if name in human.PROPOSAL_ROUTES:
+            if name in human.TABLE_ROUTES:
+                body["vars"] = [["uri", "~~", surfaces.TABLE_SELECTORS[name]]]
+            if name in human.PROPOSAL_ROUTES or name in human.TABLE_ROUTES:
                 body["labels"]["ouf-ths-client-id"] = ref("iam.thsClientId")
             body["plugins"]["openid-connect"] = dict(bearer_only=True, ssl_verify=True,
                                                       required_scopes=[surfaces.NEW_SCOPES[name]])
@@ -238,6 +239,67 @@ class Delivery(unittest.TestCase):
             kit.access.gateway_values(site, kit.access.origins(site),
             kit.access._open_data_projection(kit.access.open_data_settings(site["access"]["openData"]))))
 
+    def tls_inventory(self, site, stage):
+        from tools.cert_autorenew.table import generate
+        from tools.site_profile import access
+        mounts, _ = access.spaces(site, {k: v[0] for k,v in d213.MODULES.items()})
+        profiles = {k:dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
+                           ci=row["ci"], readiness=dict(port=row["port"]), container=row["container"],
+                           resilience=dict(restart=True, memory=dict(limitBytes=row["memoryMiB"] << 20)))
+                    for k,row in site["modules"].items()}
+        stage.mkdir()
+        generate(site, dict(mounts=mounts), access.inventory(site), stage, profiles,
+                 dict(certFile=site["root"]+"/postgres-tls/server.crt"))
+        tls = kit.read(stage/"tls.json")
+        return profiles, tls
+
+    def test_https_profiles_through_host(self):
+        from pathlib import PurePosixPath
+        from scripts.a5 import services
+        from tools.site_profile import minima, recovery
+
+        class Target(PurePosixPath):
+            def resolve(self):
+                return Target(str(self).replace("/var/run/", "/run/"))
+
+        for mode, extra in (("acme", dict(directory="https://ca.example/dir")),
+                            ("catena-fornita", dict(catena="/lab/chain", chiave="/lab/key")),
+                            ("interno", {})):
+            with self.subTest(mode=mode):
+                p = dict(self.p, tls=dict(self.p["tls"], profilo=mode, **extra))
+                images = dict(self.data["images"])
+                public = mode != "interno"
+                if public:
+                    images["caddy"] = "sha256:"+"c"*64
+                docs = kit.render(p, self.folder, dict(self.data, images=images))
+                h = services.Host.__new__(services.Host)
+                h.cfg, h.c, h.site, h.a2 = (kit.m.parse(docs[k]) for k in (
+                    "servizi.json", "macchina.json", "ingressi/sito.json", "ingressi/a2Base.json"))
+                h.root = Target(h.site["root"])
+                h.work = h.root/"servizi"
+                networks = {k:f"{i:064x}" for i, k in enumerate(h.c["networks"], 1)}
+                h.machine_done = dict(reti=networks)
+                h.site["origin"]["networkId"] = networks[h.c["network"]]
+                storage = h.site["access"]["storage"]
+                storage["networkId"] = networks[storage["renewal"]["network"]]
+                h.site["files"]["ca.pem"] = "a"*64
+                profiles, tls = self.tls_inventory(h.site, self.tmp/mode)
+                spec = recovery.inventory(h.site, profiles, tls["inventory"])
+                minima.inventory(spec, site=h.site)
+                self.assertEqual("caddy" in spec["services"], public)
+                with patch.object(services, "Path", Target):
+                    h.bindings()
+                    h.listeners()
+                    self.assertEqual("caddy" in services.steps(h), public)
+                    if public:
+                        self.assertEqual(services.steps(h)[-3:], ("caddy", "avvio", "salute"))
+                        del h.site["recovery"]["caddy"]
+                    else:
+                        h.site["recovery"]["caddy"] = kit.tls.recovery(h.c["generation"], h.c["network"])
+                    for check in (h.bindings, h.listeners):
+                        with self.assertRaises(services.Stop):
+                            check()
+
     def test_acme_offline_lock(self):
         p = dict(self.p, tls=dict(self.p["tls"], profilo="acme", directory="https://ca.ouf.test/dir"))
         folder = self.folder
@@ -335,23 +397,13 @@ class Delivery(unittest.TestCase):
         import json
         import sqlite3
         from tools.site_profile import access, authorization, recovery
-        from tools.cert_autorenew.table import generate
         from tools.platform_restart.profile import ORDER
         docs = kit.render(self.p, self.folder, self.data)
         site = kit.first_site.issue(json.loads(docs["ingressi/sito.json"]), datetime.fromisoformat(self.data["created"]))
         site["files"]["ca.pem"] = "a"*64
         site["origin"]["networkId"] = "b"*64
         a = site["access"]
-        mounts, _ = access.spaces(site, {k: v[0] for k,v in d213.MODULES.items()})
-        profiles = {k:dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
-                           ci=row["ci"], readiness=dict(port=row["port"]), container=row["container"],
-                           resilience=dict(restart=True, memory=dict(limitBytes=512 << 20)))
-                    for k,row in site["modules"].items()}
-        stage = self.tmp/"tls"
-        stage.mkdir()
-        generate(site, dict(mounts=mounts), access.inventory(site), stage, profiles,
-                 dict(certFile=site["root"]+"/postgres-tls/server.crt"))
-        tls = kit.read(stage/"tls.json")
+        profiles, tls = self.tls_inventory(site, self.tmp/"tls")
         self.assertEqual(tls["rows"]["control"]["verify"], "gateway")
         self.assertEqual(tls["rows"]["control"]["names"], [a["control"]["container"]])
         self.assertEqual(tls["rows"]["control"]["reload"], "ouf-tls@control.service")

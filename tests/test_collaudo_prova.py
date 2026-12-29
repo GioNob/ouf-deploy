@@ -535,6 +535,17 @@ class Readers(unittest.TestCase):
                     storage=dict(names=["store"], authority="ca"), ca=dict(files=[dict(path="ca.pem")]))
         self.table = dict(rows=rows, inventory=dict(docker=dict(udp=dict(port=9443))))
 
+    def test_both_caddy_listeners_required(self):
+        wide = ipaddress.ip_address("192.0.2.1")
+        seen = {("tcp", wide, 80)}
+        self.src.declared_ports = lambda: dict(host={}, services=dict(caddy={80, 443}))
+        self.src.listeners = lambda role=None: seen if role else set()
+        for code in (75, 0):
+            report = Report("prova")
+            prove_network.ports(self.src, report, quick())
+            self.assertEqual(report.result()["codice"], code)
+            seen.add(("tcp", wide, 443))
+
     def test_addresses(self):
         with patch.object(readers.runtime, "inspect", return_value=("c", 7, "192.0.2.5", {})), \
                 patch.object(self.src, "document", return_value=dict(ip="192.0.2.6", renewal=dict(port=8333))):

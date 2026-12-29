@@ -68,7 +68,7 @@ class Public(unittest.TestCase):
         self.assertIn("--read-only", args)
         self.assertIn("NET_BIND_SERVICE", args)
         self.assertEqual(profile.ORDER[-1], ("caddy",))
-        self.assertEqual(services.steps(Mock(c={}, cfg={"tls": self.t}))[-2:], ("caddy", "avvio"))
+        self.assertEqual(services.steps(Mock(c={}, cfg={"tls": self.t}))[-3:], ("caddy", "avvio", "salute"))
 
     def test_ready_after_dns_not_before(self):
         config = self.base/"servizi/caddy"

@@ -75,7 +75,7 @@ def extract(path, stage):
     os.sync()
 
 
-def seal(folder, cfg, inventory, producer):
+def seal(folder, cfg, inventory, producer, *, defer_verification=False):
     folder.mkdir(mode=0o700)
     host = Host(cfg)
     run = secrets.token_hex(16)
@@ -93,11 +93,18 @@ def seal(folder, cfg, inventory, producer):
         row = dict(ids=FAMILIES[name], counts=dict(roots=len(inventory["paths"])))
         doc["families"][name] = row
         result = encrypt(host, cfg, folder/(name+".age"), write, limit, limit)
-        valid_cipher(folder/(name+".age"), result)
+        if not defer_verification:
+            valid_cipher(folder/(name+".age"), result)
         doc["archives"][name] = dict(row, **result)
         limit -= result["cipherBytes"]
     publish(folder/"manifest.json", doc)
     return digest_file(folder/"manifest.json")
+
+
+def verify_archives(folder, pin):
+    """Seconda lettura a sito riacceso, prima di pubblicare la cartella."""
+    for name, row in manifest(folder, pin)["archives"].items():
+        valid_cipher(folder/(name+".age"), row)
 
 
 def manifest(folder, pin):
