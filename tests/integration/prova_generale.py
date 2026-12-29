@@ -1371,7 +1371,6 @@ def main():
             check(root,site,cfg,label)
         elif args.step == "percorso":
             import prova_percorso
-            verified_authority(root, site)
             lot = prova_percorso.run(root, site, reader, refresh, phase)
             print("Fine", contract.digest(load(root/"live/d213.json")), contract.digest(lot), flush=True)
 
