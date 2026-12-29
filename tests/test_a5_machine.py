@@ -78,6 +78,7 @@ class Machine(unittest.TestCase):
                 m.runtime_args(c)
 
     def test_migration_proof_starts_with_no_source(self):
+        from collections import defaultdict
         import runpy
         import sys
         from unittest.mock import Mock
@@ -90,12 +91,16 @@ class Machine(unittest.TestCase):
             if args[:2] == ("network", "inspect"):
                 return '[{"IPAM":{"Config":[{"Subnet":"10.2.0.0/24"}]}}]'
             if args[0] == "run":
-                self.assertIn("--rm", args)
-                self.assertIn("--network=none", args)
+                # The clients of the roles live until the test ends. Every other container is momentary and offline.
+                if "sleep" not in args:
+                    self.assertIn("--rm", args)
+                    self.assertIn("--network=none", args)
                 return "123"
             return "sha256:"+"a"*64
         plan = Mock(side_effect=TimeoutError)
-        with patch.dict(case.round_trip.__globals__, docker=command), patch.object(pg["instance"], "plan", plan), \
+        engine = Mock()
+        engine.inspect.side_effect = lambda _: {"NetworkSettings": {"Networks": defaultdict(lambda: {"IPAddress": "10.2.0.3"})}}
+        with patch.dict(case.round_trip.__globals__, docker=command, Docker=lambda _: engine), patch.object(pg["instance"], "plan", plan), \
                 patch.object(pg["os"], "chown", create=True), patch.object(pg["subprocess"], "run"), patch.object(Path, "chmod"):
             with self.assertRaises(TimeoutError):
                 case.round_trip({}, fresh=True)

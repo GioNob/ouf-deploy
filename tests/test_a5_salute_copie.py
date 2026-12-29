@@ -13,6 +13,10 @@ from tools.site_health import owners, checks, site, cli
 
 
 class Automatic(unittest.TestCase):
+    def setUp(self):
+        # Ownership belongs to root on the site. These tests run as an ordinary user.
+        self.enterContext(patch("os.fchown", create=True))
+
     def test_last_step_all_profiles(self):
         for kind in ("keycloak-ouf", "existing-iam"):
             for cfg in ({}, {"tls": {}}):

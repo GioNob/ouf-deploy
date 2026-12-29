@@ -55,6 +55,9 @@ def run(*args, data=None, timeout=180, env=None, stdin=None, cwd=None):
 def maven(text):
     """Only an unreachable repository is a wait. A red build of public sources says why and stops here."""
     rows = [line.strip()[:300] for line in text.splitlines() if "ERROR" in line or "FAILURE" in line]
+    # Only public sources are built here: the reason of the build is not a secret and is the only clue.
+    for line in rows[:15]:
+        print(line, flush=True)
     if not re.search(r"Could not (?:transfer|resolve|find)|Connection|timed out|Unknown host", "\n".join(rows)):
         raise ValueError("MAVEN_BUILD_FAILED")
     raise TimeoutError("MAVEN_DEPENDENCY_UNAVAILABLE")

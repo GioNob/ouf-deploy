@@ -46,6 +46,7 @@ jobs:
         run: |
           set -eu
           export JAVA_HOME="$JAVA_HOME_21_X64"
+          bash .pairwise/semantic/scripts/install-authorization-sdk.sh
           timeout --kill-after=30s 12m mvn -B -ntp -q -f .pairwise/semantic/pom.xml -DskipTests package
           ls .pairwise/semantic/target/semantic-registry-*.jar
       - name: Copia A, B, ritorno ad A e di nuovo B
