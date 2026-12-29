@@ -211,8 +211,10 @@ def run(cleanup, apisix, python):
         cleanup.callback(clean_issuer, link, actual)
     code = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="tls968-", dir="/opt")))
     # Install only program files and schemas in the disposable issuer's search path.
-    for pattern in ("*.py", "*.schema.json"):
-        for src in (REPO/"tools").rglob(pattern):
+    # Programs load their schemas on import, also from outside tools/.
+    for area, pattern in (("tools", "*.py"), ("tools", "*.schema.json"),
+                          ("config", "*.schema.json"), ("contracts", "*.schema.json")):
+        for src in (REPO/area).rglob(pattern):
             if src.is_symlink() or "tests" in src.parts:
                 continue
             dst = code/src.relative_to(REPO)

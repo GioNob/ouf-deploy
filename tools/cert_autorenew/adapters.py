@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
@@ -74,6 +75,12 @@ def closed_to_issuer(path=Path(__file__).resolve().with_name("issue.py")):
         return not path.stat().st_mode & 0o004 or any(not p.stat().st_mode & 0o001 for p in path.parents)
     except OSError:
         return True
+
+
+def relay_position(error):
+    """The worker says where it stopped, without values. Never let that line get lost."""
+    for line in re.findall(rb"^Posizione runtime\.py \d{1,6} [A-Za-z]{1,40}$", error.stderr or b"", re.M)[-1:]:
+        print(line.decode("ascii"), flush=True)
 
 
 def worker_error(role, allowed, proof):
@@ -250,10 +257,17 @@ class Internal:
         # Bind the installed worker response to this invocation and exact DER.
         challenge = os.urandom(16).hex()
         try:
-            proof = json.loads(run(self.probe_path(), self.role, challenge, timeout=330))
+            probe = self.probe_path()
+        except (OSError, ValueError):
+            raise flow.failure(self.role, "PROBE") from None
+        try:
+            proof = json.loads(run(probe, self.role, challenge, timeout=330))
         except subprocess.TimeoutExpired:
             raise flow.failure(self.role, "TIMEOUT") from None
-        except (OSError, ValueError, subprocess.CalledProcessError):
+        except subprocess.CalledProcessError as error:
+            relay_position(error)
+            raise flow.failure(self.role, "WORKER") from None
+        except (OSError, ValueError):
             raise flow.failure(self.role, "WORKER") from None
         if not isinstance(proof, dict) or proof.pop("challenge", None) != challenge:
             raise flow.failure(self.role, "PROOF")
