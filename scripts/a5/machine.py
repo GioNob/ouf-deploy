@@ -143,6 +143,8 @@ def check_uplink(c, interfaces, routes, prepared=False):
             continue
         require(not any(net.overlaps(other) for other in expected),
                 "Una sottorete richiesta si sovrappone alla rotta " + str(net))
+    return next(i["ifname"] for i in interfaces for a in i["addr_info"]
+                if f"{a['local']}/{a['prefixlen']}" == c["address"])
 
 
 def check_apt(c, plan):
@@ -512,8 +514,9 @@ class Host:
         require(os.uname().nodename == c["dnsName"], "Nome macchina diverso da dnsName")
         clock(c)
         ips = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global"))
-        check_uplink(c, ips, json.loads(run("ip", "-j", "-4", "route", "show")),
-                     "reti" in state["done"] or state["pending"] == "reti")
+        uplink = check_uplink(c, ips, json.loads(run("ip", "-j", "-4", "route", "show")),
+                              "reti" in state["done"] or state["pending"] == "reti")
+        seed.site_dns(c, str(ipaddress.IPv4Interface(c["address"]).ip), uplink)
         for path in (self.root.parent, self.bundle, Path(c["paths"]["runner"]).parent,
                      Path(c["paths"]["custodian"]).parent, HERE/"install-docker.sh"):
             require(path.exists(), "Manca il percorso " + str(path))

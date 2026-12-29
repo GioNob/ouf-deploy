@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import tempfile
 
+from . import pg_capacity
 from .contract import SHA, digest, matches, require
 from .docker import Docker
 from .operation import before_effect, confirm, journal_history, named_effect, park, read, reason, reconcile, sync_dir
@@ -257,6 +258,7 @@ def validate_profile(p, path=Path):
                     for k in ("journal", "certFile", "keyFile"))
             and p["dockerSocket"].startswith("/"), "INVALID_INSTANCE_PROFILE")
     hba_rules(p)
+    pg_capacity.validate(p)
 
 
 def proposal(p, rt):
@@ -286,6 +288,10 @@ def instance_plan(p, image, network_id, source_system, history):
                           "-c", "log_parameter_max_length_on_error=0", "-c", "listen_addresses=*", "-c", "ssl=on", "-c", "ssl_cert_file=/run/server.crt",
                           "-c", "ssl_key_file=/run/server.key", "-c", "password_encryption=scram-sha-256",
                           "-c", f"shared_buffers={p['sharedBuffersMiB']}MB", "-c", f"max_connections={p['maxConnections']}"])
+    if p["sourceCid"] is None and p.get("databaseRoles"):
+        for key, value in pg_capacity.settings(p).items():
+            if key not in ("shared_buffers", "max_connections"):
+                body["settings"].extend(["-c", f"{key}={value}"])
     # Docker volumes cannot be renamed. Keep the abandoned physical volume
     # and derive the next physical name from the committed abandonment.
     def next_stamp():
@@ -355,6 +361,7 @@ def owned(doc, req, names):
     from .protections import verify
     host = verify("postgres", req["HostConfig"]["Memory"], doc["HostConfig"])
     cfg = doc["Config"]
+    require(not doc["State"].get("Paused") and doc["State"]["Status"] != "paused", "POSTGRES_PAUSED")
     require(matches(SHA, doc["Id"]) and doc["Name"].lstrip("/") in names and doc["Image"] == req["Image"]
             and req["Labels"].items() <= (cfg.get("Labels") or {}).items()
             and cfg["Entrypoint"] == req["Entrypoint"] and cfg["Cmd"] == req["Cmd"]
@@ -365,6 +372,27 @@ def owned(doc, req, names):
             and any(m["Type"] == "volume" and m["Source"] == req["HostConfig"]["Mounts"][0]["Source"]
                     and m["Target"] == DATA for m in host["Mounts"]), "INSTANCE_CREATION_UNPROVEN")
     return doc
+
+
+def verify_settings(body, cid):
+    # Compare in server units, including WAL, without parsing localized SHOW output.
+    expected = pg_capacity.settings(body)
+    clauses = []
+    for key, value in expected.items():
+        if value.endswith("MB"):
+            test = f"pg_size_bytes(current_setting('{key}')) = {int(value[:-2]) << 20}"
+        elif key == "checkpoint_timeout":
+            test = f"setting = '{int(value[:-1])}' AND unit = 's'"
+        else:
+            test = f"setting = '{value}'"
+        clauses.append(f"(name = '{key}' AND {test})")
+    query = ("BEGIN READ ONLY; SELECT count(*) FROM pg_catalog.pg_settings WHERE ("
+             + " OR ".join(clauses) + ") AND NOT EXISTS "
+             "(SELECT FROM pg_catalog.pg_settings WHERE pending_restart); ROLLBACK;")
+    result = subprocess.run(local(body, cid) + ["-d", "postgres"], input=query.encode(),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+    require(not result.returncode and result.stdout.strip() == str(len(expected)).encode(),
+            "POSTGRES_SETTINGS_DRIFT")
 
 
 def apply(profile, stamp, runtime=None):
@@ -447,6 +475,11 @@ def apply(profile, stamp, runtime=None):
         require(set(nets) == {body["network"]} and nets[body["network"]]["NetworkID"] == body["networkId"],
                 "NETWORK_CHANGED")
         guard(cid)
+        if body["sourceCid"] is None and body.get("databaseRoles"):
+            status = state()
+            require(status["Running"] and status["Status"] == "running"
+                    and status.get("Health", {}).get("Status") == "healthy", "POSTGRES_NOT_HEALTHY")
+            verify_settings(body, cid)
         receipt = dict(body, status="READY", planSha256=stamp, postgresCid=cid, system=init["system"])
         confirm(root, "receipt.json", receipt)
         return receipt

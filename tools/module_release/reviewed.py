@@ -589,7 +589,7 @@ def restore_release(p, stamp, runtime, *, publication=None, approved_plan=None, 
             final = restored(p, rt, old, cid, root, plan)
             saved = op.read(root, "return-receipt.json")
             require(saved.get("predecessorReadyHttp") in p["readiness"]["acceptStatus"] and
-                    dict(final, predecessorReadyHttp=saved["predecessorReadyHttp"]) == saved, "RETURN_RECEIPT_CHANGED")
+                    dict(final, predecessorReadyHttp=saved["predecessorReadyHttp"], **op.event_fields(saved)) == saved, "RETURN_RECEIPT_CHANGED")
             if lock.exists():
                 unlock(lock, stamp)
             else:
@@ -607,6 +607,7 @@ def restore_release(p, stamp, runtime, *, publication=None, approved_plan=None, 
         confirm_return(root, cid, stamp)
         op.restore(p, rt, old, cid, root)
         final = restored(p, rt, old, cid, root, plan)
+        op.stamp_event(final)
         op.confirm(root, "return-receipt.json", final)
         unlock(lock, stamp)
         return final
@@ -799,6 +800,7 @@ def reconnect_and_start(p, rt, old, root, attached):
 def publish_result(rt, root, result):
     if result["status"] == "READY" and hasattr(rt, "release_run"):
         result["releaseRun"] = rt.release_run
+    op.stamp_event(result)
     op.confirm(root, "stage.json" if result["status"] == "GATED" else "receipt.json", result)
 
 

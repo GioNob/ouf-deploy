@@ -1,6 +1,7 @@
 """Typed module-release entry points. Caller authenticates phase and owns the installation lock."""
 
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -135,6 +136,23 @@ def sync_dir(path):
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def event_fields(result):
+    if "eventAt" not in result:  # Older journals.
+        return {}
+    stamp = result["eventAt"]
+    try:
+        valid = datetime.fromisoformat(stamp).astimezone(timezone.utc).isoformat() == stamp
+    except (ValueError, TypeError, OverflowError):
+        valid = False
+    require(valid, "MODULE_RECEIPT_DRIFT")
+    return {"eventAt": stamp}
+
+
+def stamp_event(result):
+    if result["status"] in ("READY", "ROLLED_BACK"):
+        result.setdefault("eventAt", datetime.now(timezone.utc).isoformat())
 
 
 def record(root, name, data):
@@ -598,6 +616,7 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
                 execute(profile, rt, body, old, root, result, defer_migration)
             except Exception as exc:
                 result["reason"] = reason(exc)
+            stamp_event(result)
             gated = result["status"] == "GATED"
             record(root, "stage.json" if gated else "receipt.json", result)
             unlock = not gated and result.get("rollback") != "HELD"
@@ -651,6 +670,7 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         # An uncertain signal may finish while no executor is running. Retain
         # the reviewed stage for a fresh dispatch to reconcile it read-only.
         return result
+    stamp_event(result)
     reviewed.publish_result(rt, root, result) if reviewed.enabled(profile) else record(root, "receipt.json", result)
     if result.get("rollback") != "HELD":
         reviewed.unlock(lock, plan_sha256) if reviewed.enabled(profile) else unlock_module(lock)

@@ -1,5 +1,6 @@
 """Bootstrap da installa.sh. Il supporto rimane immutato anche durante la ripresa."""
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import shutil
@@ -107,11 +108,20 @@ def issue_site(site, path, now):
     foundation.put(path, kit.encode(kit.first_site.issue(site, now)))
 
 
-def install(folder):
+def install(folder, *, plan_only=False):
     kit.build(folder)
     c = kit.read(folder/"macchina.json")
     cfg = kit.read(folder/"servizi.json")
     site = kit.read(folder/"ingressi/sito.json")
+    from tools.site_profile import postgres
+    try:
+        plan = postgres.target(site, kit.read(folder/kit.PARAM).get("postgres", {}))
+    except ValueError as exc:
+        raise m.Stop(str(exc)) from None
+    print("Piano PostgreSQL", json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
+    if plan_only:
+        return 0
+    site["postgres"].update(plan["values"])
     data = kit.read(folder/kit.RAW)
     root = Path(site["root"])
     code = Path(site["access"]["codeRoot"])
@@ -163,7 +173,8 @@ if __name__ == "__main__":
     try:
         fd = os.open("/srv", os.O_DIRECTORY|os.O_NOFOLLOW)
         fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
-        sys.exit(install(Path.cwd()))
+        require(sys.argv[1:] in ([], ["--piano-postgres"]), "Opzione A5 sconosciuta")
+        sys.exit(install(Path.cwd(), plan_only=bool(sys.argv[1:])))
     except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired):
         sys.exit(75)
     except subprocess.CalledProcessError as exc:

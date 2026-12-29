@@ -163,6 +163,23 @@ class Delivery(unittest.TestCase):
         kit.save(self.param,kit.encode({k:self.p[k] for k in kit.SITE}))
         self.enterContext(patch("subprocess.run", side_effect=AssertionError("offline")))
 
+    @patch.object(d213, "check_delivery")
+    def test_postgres_plan_only(self, check):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from tools.site_profile import postgres
+        options = dict(memoryMiB=1024, sharedBuffersMiB=192, maxConnections=96)
+        self.param.write_bytes(kit.encode(dict(self.p, postgres=options)))
+        kit.build(self.folder, self.param)
+        before = kit.hashes(self.folder)
+        out = StringIO()
+        with patch.object(postgres, "resources", return_value=(65536, 16)), redirect_stdout(out):
+            self.assertEqual(destinazione.install(self.folder, plan_only=True), 0)
+        plan = kit.m.parse(out.getvalue().split("Piano PostgreSQL ", 1)[1].encode())
+        self.assertEqual(plan["values"], options)
+        self.assertEqual(plan["settings"]["max_wal_size"], "1536MB")
+        self.assertEqual(before, kit.hashes(self.folder))
+
     def test_incomplete_tools_prevent_sealing(self):
         with patch.object(d213, "check_delivery", side_effect=ValueError("ACTIVE incompleti")) as check:
             with self.assertRaisesRegex(kit.Stop, "ACTIVE incompleti"):

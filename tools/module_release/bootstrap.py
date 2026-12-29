@@ -29,7 +29,7 @@ SELECT json_build_object(
           SELECT FROM aclexplode(coalesce(d.datacl,acldefault('d',d.datdba)))
           WHERE privilege_type='CONNECT' AND grantee<>r.oid)
         ELSE false END,
- 'enabled',d.datallowconn, 'login',r.rolcanlogin)
+ 'enabled',d.datallowconn, 'login',r.rolcanlogin, 'connectionLimit',r.rolconnlimit)
 FROM (SELECT 1) anchor
 LEFT JOIN pg_roles r ON r.rolname=:'role'
 LEFT JOIN pg_database d ON d.datname=:'db'
@@ -224,6 +224,13 @@ SET LOCAL ROLE :"role";''')
                           stderr=subprocess.DEVNULL, timeout=120).returncode == 0
 
 
+def preparation(p, peer):
+    if peer.get("sourceCid") is None and peer.get("databaseRoles"):
+        limit = instance.pg_capacity.CONNECTIONS[p["module"]]
+        return PREPARE.replace('LOGIN PASSWORD', f'LOGIN CONNECTION LIMIT {limit} PASSWORD')
+    return PREPARE
+
+
 def proposal(p, peer):
     return {"operation": "module-database-bootstrap", "profileSha256": digest(p),
             "system": peer["system"], "role": p["role"], "database": p["database"],
@@ -231,7 +238,7 @@ def proposal(p, peer):
             "sourceSystem": peer["sourceSystem"], "networkId": peer["networkId"],
             "instanceSha256": p["instanceSha256"], "postgresCid": peer["postgresCid"],
             "admin032Sha256": None,
-            "stepsSha256": digest([ROLE, DATABASE, OPEN, PREPARE, admin_sql(p)])}
+            "stepsSha256": digest([ROLE, DATABASE, OPEN, preparation(p, peer), admin_sql(p)])}
 
 
 # The maintenance session keeps its advisory lock. In the new database check
@@ -265,7 +272,7 @@ def prepare_database(p, peer, facts, root, stamp):
     for key, value in dict(oid=facts["databaseOid"], rid=facts["roleOid"], role=p["role"], db=p["database"],
                            system=peer["system"], marker="module-bootstrap/" + stamp).items():
         args.extend(["-v", key + "=" + value])
-    query = PREPARE.replace("PASSWORD_VALUE", secret).replace("ADMIN_STEP", admin_sql(p))
+    query = preparation(p, peer).replace("PASSWORD_VALUE", secret).replace("ADMIN_STEP", admin_sql(p))
     before_effect()
     result = subprocess.run(args, input=query.encode(), stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=120)
@@ -350,6 +357,9 @@ def provision(profile, stamp, sql, peer):
                                ("open", OPEN, "open"), ("admin", None, "login")):
         reconcile(root, step, {"planSha256": stamp}, observed, dispatch)
     check_source(peer)
+    if peer.get("sourceCid") is None and peer.get("databaseRoles"):
+        require(facts.get("connectionLimit") == instance.pg_capacity.CONNECTIONS[profile["module"]],
+                "POSTGRES_CONNECTION_LIMIT_DRIFT")
     receipt = {"status": "CREATED", "planSha256": stamp, **body,
                "databaseOid": facts["databaseOid"], "roleOid": facts["roleOid"]}
     confirm(root, "receipt.json", receipt)

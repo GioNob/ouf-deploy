@@ -4,7 +4,7 @@
 import json
 
 from tools.row_model_profiles import require
-from . import csv_limits as csv
+from . import csv_limits as csv, first_features
 
 
 def retention(site):
@@ -34,12 +34,9 @@ def mcp(site, ctx):
                MCP_TABLE_REVIEW_ORIGIN=urls["public"], MCP_CODELIST_GATEWAY_ENDPOINT=urls["exchange"],
                MCP_OPEN_DATA_PUBLIC_BASE_URL=ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"],
                OUF_ANALYSIS_TABLE_CATALOG_HASH=site["access"]["catalogHash"])
-    for family, options in (("ANALYSIS", "FILE_UNIT_BATCH ROW_MODEL ROW_MODEL_V2 CSV_LOCAL_KEY CSV_MISSING_TERMS "
-                             "CSV_LOCAL_LINKS CSV_ROW_NUMBER"),
-                            ("MCP", "CODELIST_V1 CODELIST_V2 CODELIST_V3 CODELIST_DOUBTS COLUMN_MEANING "
-                             "CSV_MEANING_REVIEW CSV_READER_PROOFS_V1 CSV_READER_PROOFS_V2 CSV_READER_PROOFS_V3")):
-        for option in options.split():
-            env[f"OUF_{family}_{option}_ENABLED"] = "true"
+    for family in ("analysis", "mcp"):
+        for option, enabled in first_features.switches(family).items():
+            env[f"OUF_{family.upper()}_{option}_ENABLED"] = str(enabled).lower()
     return env
 
 
@@ -81,6 +78,7 @@ def properties(site, ctx, role):
     if role == "semantic":
         # Additional local catalogue properties are bound after JAR verification.
         return flatten(root)
+    version = first_features.enabled("csvVersion")
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
@@ -92,7 +90,7 @@ def properties(site, ctx, role):
         root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,
-                     csv_version_enabled=False, csv_row_number_enabled=True, csv_lot_bulk_enabled=True,
+                     csv_version_enabled=version, csv_row_number_enabled=True, csv_lot_bulk_enabled=True,
                      csv_reader_proofs_v1=True, visibility_enabled=True, csv_max_rows=csv.ROWS,
                      csv_lot_max_elements=40000, csv_environment=a["installationId"], csv_eligible_from=a["eligibleFrom"],
                      csv_schema_version=a["schemaVersion"], csv_policy_version=a["policyVersion"],
@@ -146,6 +144,7 @@ def properties(site, ctx, role):
             root["ouf.onboarding"]["certificate_settings"] = dict(enabled=True, rows=json.dumps(rows, sort_keys=True),
                                                                  report="/certificate-report/scadenze.json")
     elif role == "udp":
+        root.update(first_features.switches("references"))
         root["ouf.ths.origin"] = public
         root["ouf.udp"] = dict(**model, mapping_reader=c["udp"], onboarding_workload=c["onboarding"],
             authorization_workload=c["authorization"], ingestion_workload=c["ingestion"],
@@ -156,7 +155,7 @@ def properties(site, ctx, role):
             execution=dict(enabled=True, gateway_url=private, token_file=tokens+"base",
                            csv_token_directory=tokens+"csv", gateway_certificate_sha256=gw),
             deferred_visibility=dict(enabled=True, csv_local_key_enabled=True, csv_max_rows=csv.ROWS, periodic_enabled=False),
-            open_data=data["bindings"]["ouf.udp.open-data"], csv_version=dict(enabled=False))
+            open_data=data["bindings"]["ouf.udp.open-data"], csv_version=dict(enabled=version))
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
             root["ouf.udp"][key] = dict(enabled=True)
     else:
@@ -168,7 +167,7 @@ def properties(site, ctx, role):
             execution=dict(enabled=True), lot_bulk=dict(enabled=True),
             gateway_read=dict(enabled=True, issuer=issuer, audience=aud, workload=c["mcp"], key_file="/config/owner"),
             mapping_bundle=dict(enabled=True, controls_enabled=True, csv_local_key_enabled=True, links_choice=True,
-                periodic_enabled=False, csv_version_enabled=False, token_directory=tokens+"api",
+                periodic_enabled=False, csv_version_enabled=version, token_directory=tokens+"api",
                 csv_token_directory=tokens+"csv", exchange_gateway_url=exchange, gateway_certificate_sha256=gw,
                 client_certificate_sha256="sha256:"+pins[role], ingestion_reader=c[role], udp_reader=c["udp"],
                 onboarding_client=c["onboarding"], authorization_client=c["authorization"],

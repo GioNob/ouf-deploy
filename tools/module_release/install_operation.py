@@ -583,6 +583,7 @@ def apply(p, stamp, runtime=None):
         except GateFailure as exc:
             isolate(p, rt, root, body, req, defaults, cid, failure=exc)
             return {"status": "HELD", "reason": reason(exc), "rollback": "ROLLED_BACK", "planSha256": stamp}
+        operation.stamp_event(result)
         record(root, "receipt.json", result)
         return result
     except Exception as exc:

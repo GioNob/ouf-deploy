@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 import zipfile
 
-from tools.module_release import contract
+from tools.module_release import contract, pg_capacity
 from tools.row_model_profiles import load, require
-from tools.site_profile import access, d213, foundation
+from tools.site_profile import access, d213, first_features, foundation
 from tools.site_profile.d213 import MODULES
 
 REPO = Path(__file__).resolve().parents[2]
@@ -143,9 +143,9 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                 iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
                 iamPort=443 if "caddy" in cfg["recovery"] else 8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
-                              memoryMiB=1024, sharedBuffersMiB=256, maxConnections=100))
+                              **pg_capacity.preview(settings.get("postgres", {}))))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
-    site["reprocessing"] = settings.get("reprocessing", {"enabled": False})
+    site["reprocessing"] = settings.get("reprocessing", {"enabled": first_features.enabled("reprocessing")})
     deposit = ipaddress.IPv4Network(cfg["storageSubnet"])
     storage = storage_profile(base, prefix, str(deposit[61]), cfg["weed"], {}, {"absent": True}, "storage."+zone)
     storage["modules"] = {k:v[0] for k,v in MODULES.items()}
@@ -172,8 +172,8 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         data.update(publisher=settings["publisher"], ipaCode=settings["ipaCode"],
                     offices={settings["reviewOffice"]:dict(name=settings["officeName"], email=settings["officeEmail"])},
                     catalog=dict(title=settings["catalogTitle"], description=settings["catalogDescription"]))
-    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], stableRowIds=True, includeTerritorial=True)
-    data["switches"] = dict.fromkeys(data["switches"], True)
+    data.update(tenant=site["tenant"], publicOrigin="https://"+site["domain"], **first_features.switches("territory"))
+    data["switches"] = first_features.open_data(data["switches"])
     matrix = load(Path(cfg["sources"]["gateway"])/"contracts/ouf.codelist-exchange.v1/routes.json")
     a = site["access"] = dict(storage=storage, clients=clients, privateHost="private."+zone,
         exchangeHost="exchange."+zone, privatePort=8443, m8Ip=ip(41), m8Port=9443,
@@ -197,4 +197,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     missing = placeholders - computed.keys() - values.keys()
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)
+    if not cfg.get("offlineDelivery"):
+        from .postgres import target
+        site["postgres"].update(target(site, settings.get("postgres", {}))["values"])
     return site

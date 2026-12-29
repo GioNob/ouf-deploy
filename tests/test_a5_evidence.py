@@ -6,6 +6,7 @@ import json
 from io import BytesIO
 from zipfile import ZipFile
 import unittest
+from unittest.mock import patch
 
 import test_a5_consegna as fixtures
 from scripts.a5 import evidence as sql
@@ -45,6 +46,7 @@ class Mappings(unittest.TestCase):
             jar.writestr("org/springframework/boot/loader/launch/PropertiesLauncher.class", b"loader")
             jar.writestr("BOOT-INF/classes/sample/IngestionAcquisitionReadApplication.class",
                          b"Lsample/AcquisitionEvidenceApi;")
+            jar.writestr("BOOT-INF/classes/sample/AcquisitionLotEvidence.class", raw.replace(b"PostMapping;", b"OtherMethod;"))
         mains = {}
         self.assertEqual(endpoints.inventory("ingestion", buf.getvalue(), mains),
                          {("ingestion-acquisition-reader", "POST", "/proof/read")})
@@ -71,6 +73,46 @@ class Readers(unittest.TestCase):
         self.mains = {p.module: "example."+p.main for p in evidence.PROFILES.values()}
         self.ctx = access.prepare(site, self.folder/"inbox", self.stage, {k:v[0] for k,v in d213.MODULES.items()})
         self.readers = evidence.compile_profiles(site, self.ctx, self.stage, self.mains)
+
+    def test_first_boot(self):
+        from tools.site_profile import csv_config
+        props = csv_config.properties(self.site, self.ctx, "udp")
+        self.assertEqual(props["ouf.udp.references.enabled"], "false")
+        self.assertEqual(props["ouf.udp.deferred-visibility.enabled"], "true")
+        self.assertEqual(props["ouf.udp.deferred-visibility.csv-local-key-enabled"], "true")
+        self.assertEqual(props["ouf.udp.links-choice"], "true")
+        self.assertEqual(props["ouf.udp.csv-version.enabled"], "false")
+
+    def test_target(self):
+        from tools.site_profile import postgres
+        with patch.object(postgres, "resources", return_value=(16384, 4)):
+            plan = postgres.target(self.site, {})
+            self.assertEqual(plan["reservedMiB"], 14720)
+            self.assertEqual(plan["values"]["memoryMiB"], 1664)
+            self.assertEqual(postgres.target(self.site, {"memoryMiB":1024})["values"]["sharedBuffersMiB"], 256)
+        with patch.object(postgres, "resources", return_value=(4096, 2)), self.assertRaises(ValueError):
+            postgres.target(self.site, {})
+
+    def test_features(self):
+        from tools.site_profile import csv_config, first_features
+        self.assertEqual(self.site["access"]["openData"]["switches"], dict.fromkeys(
+            ("semantic", "udp", "gateway", "mcp", "onboarding"), True))
+        with self.assertRaises(ValueError):
+            first_features.open_data({"unreviewed": True})
+        self.assertTrue(all(reason and decision and members for _, decision, reason, members
+                            in first_features.FEATURES.values()))
+        env = csv_config.mcp(self.site, self.ctx)
+        self.assertEqual(env["OUF_ANALYSIS_CSV_LOCAL_LINKS_ENABLED"], "true")
+        actual = {}
+        for role in ("onboarding", "ingestion", "udp"):
+            props = csv_config.properties(self.site, self.ctx, role)
+            actual.update({k:v == "true" for k,v in props.items()
+                           if k.startswith("ouf.") and v in ("true", "false")})
+            self.assertIn("false", [v for k, v in props.items() if "csv-version" in k])
+            self.assertIn("true", [v for k, v in props.items() if "codelist-v3" in k])
+            self.assertEqual({v for k, v in props.items() if "periodic-enabled" in k}, {"false"})
+
+        self.assertEqual(actual, first_features.csv_decisions())
 
     def test_isolation(self):
         self.assertEqual(self.readers.keys(), set(READERS))
@@ -126,6 +168,8 @@ class Readers(unittest.TestCase):
             batch = dict(instanceReceipt=peer, receipts={module:receipt})
             script = sql.grants(batch, module, "a"*64)
             self.assertIn("default_transaction_read_only=on", script)
+            self.assertIn("CONNECTION LIMIT 10", script)
+            self.assertIn("rolconnlimit=10", script)
             self.assertIn("GRANT SELECT ON ", script)
             self.assertNotIn("ALL TABLES", script)
             self.assertEqual(script.count("GRANT "), 4)  # CONNECT, USAGE, SELECT, check WITH GRANT OPTION
