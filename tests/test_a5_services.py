@@ -422,7 +422,8 @@ class ManagedKeycloak(unittest.TestCase):
                 self.assertEqual(query, b.OPEN)
                 facts.update(open=True, enabled=True, pristine=False)
 
-        with patch.object(b, "prepare_database", side_effect=lambda *a: facts.update(login=True)):
+        with patch.object(b, "prepare_database", side_effect=lambda *a: facts.update(
+                login=True, connectionLimit=b.instance.pg_capacity.CONNECTIONS["iam"])):
             with self.assertRaises(KeyboardInterrupt):
                 b.apply(profile, stamp, sql)
             first = (folder/"password").read_bytes()
