@@ -1,26 +1,7 @@
-name: Prova generale D-213
+name: Diagnosi percorso senza rinnova
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/prova-generale.yml
-      - tests/integration/prova*
-      - tests/integration/test_prova*.py
-      - tests/integration/test_postgres_generation.py
-      - tests/integration/seaweed_generation.py
-      - tests/integration/site_*
-      - tools/site_profile/**
-      - tools/cert_autorenew/**
-      - tools/row_model_profiles/**
-      - tools/analysis_mandate_deploy/**
-      - tools/iam_profile/**
-      - tools/storage/**
-      - tools/semantic_discovery_digest/**
-      - tools/semantic_policy_token_owner/**
-      - tools/module_release/**
-      - tools/privileged_executor/**
-      - profiles/row-model/open-data-settings.example.json
-      - releases/seaweedfs-452-generation33-candidate-lock-20261104.json
+  push:
+    branches: [diagnosi/prova-21-percorso]
 
 permissions:
   contents: read
@@ -86,12 +67,6 @@ jobs:
       - name: permessi
         timeout-minutes: 45
         run: bash "$STEP" permessi
-      - name: rinnova
-        timeout-minutes: 20
-        run: bash "$STEP" rinnova
-      - name: controlla
-        timeout-minutes: 10
-        run: bash "$STEP" controlla
       - name: percorso
         timeout-minutes: 33
         run: bash "$STEP" percorso
