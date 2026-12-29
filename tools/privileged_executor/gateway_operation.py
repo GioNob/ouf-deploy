@@ -8,10 +8,17 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, ROUTES, TABLE_SELECTORS, public_routes
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
+
+try:
+    import first_features  # isolated A2 library
+except ModuleNotFoundError:
+    from tools.site_profile import first_features  # repository
+
+ROUTES, TABLE_SELECTORS = route_inventory(first_features)
 
 
 # Encrypted field used by the published bundle. Source: schema.encrypt_fields in

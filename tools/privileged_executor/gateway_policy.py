@@ -141,16 +141,12 @@ class Route(NamedTuple):
 
 AVVIO, APERTO = Stage
 TABLE_REVIEW = "/api/internal/v1/mcp/table-review/"
-TABLE_SELECTORS = {
-    "ths-table-review-"+op: "^"+TABLE_REVIEW+r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"+suffix+"$"
-    for op, suffix in (("read", ""), ("patch", "/patch"), ("submit", "/submit"), ("confirm", "/confirm"))
-}
 PUBLIC = "gateway.publicApiHost"
 INTERNAL = "gateway.sourceApi.internalHost"
 EXCHANGE = "gateway.rowModel.exchangeHost"
 
 # Closed inventory of publisher selectors. A new ID or path requires review here.
-ROUTES = {
+_BASE_ROUTES = {
     "authorization-ths-api": Route(AVVIO, None, "GET POST", ("/trusted-human/authorization/api/proposals/*", "/trusted-human/authorization/api/permissions", "/trusted-human/authorization/api/revocations"), "ouf-onboarding"),
     "authorization-ths-login": Route(AVVIO, None, "GET", ("/oauth2/authorization/ouf-ths", "/login/oauth2/code/ouf-ths"), "ouf-onboarding"),
     "authorization-ths-logout": Route(AVVIO, None, "POST", ("/trusted-human/authorization/logout",), "ouf-onboarding"),
@@ -320,9 +316,6 @@ ROUTES = {
     "trusted-human-onboarding-lifecycle-get": Route(APERTO, None, "GET", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
     "trusted-human-onboarding-lifecycle-post": Route(APERTO, None, "POST", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
     "trusted-human-onboarding-lifecycle-put": Route(APERTO, None, "PUT", ("/api/onboarding/v1/sources/*",), "ouf-onboarding"),
-    "trusted-human-onboarding-review": Route(APERTO, None, "GET POST", ("/trusted-human/onboarding/*", "/trusted-human/table-review/*"), "ouf-onboarding"),
-    **{rid: Route(APERTO, None, "GET" if rid == "ths-table-review-read" else "POST",
-                  (TABLE_REVIEW+"*",), "ouf-mcp-server") for rid in TABLE_SELECTORS},
     "trusted-human-onboarding-sources-get": Route(APERTO, None, "GET", ("/api/onboarding/v1/sources",), "ouf-onboarding"),
     "trusted-human-onboarding-sources-post": Route(APERTO, None, "POST", ("/api/onboarding/v1/sources",), "ouf-onboarding"),
     "trusted-human-open-data": Route(APERTO, None, "GET", ("/trusted-human/published-data/api/open-data",), "ouf-onboarding"),
@@ -373,3 +366,23 @@ ROUTES = {
     "semantic-human-proposal-review": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/review",), "ouf-semantic-registry"),
     "semantic-human-proposal-validate": Route(APERTO, None, "POST", ("/api/semantic/v1/proposal-commands/validate",), "ouf-semantic-registry"),
 }
+
+
+def route_inventory(features):
+    routes = dict(_BASE_ROUTES)
+    routes["trusted-human-onboarding-review"] = Route(
+        APERTO, None, "GET POST", tuple(features.review_paths()), "ouf-onboarding")
+    selectors = {}
+    for action in features.review_actions():
+        rid = "ths-table-review-"+action
+        suffix = "" if action == "read" else "/"+action
+        selectors[rid] = "^"+TABLE_REVIEW+r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"+suffix+"$"
+        routes[rid] = Route(APERTO, None, "GET" if action == "read" else "POST",
+                            (TABLE_REVIEW+"*",), "ouf-mcp-server")
+    return routes, selectors
+
+
+# A2 also compiles this policy alone to validate the installation profile.
+if __package__:
+    from tools.site_profile import first_features
+    ROUTES, TABLE_SELECTORS = route_inventory(first_features)

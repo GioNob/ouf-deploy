@@ -33,6 +33,10 @@ class Human(unittest.TestCase):
     def test_table_page_requires_session_assets_and_mcp_response(self):
         from tools.collaudo import pages
         from tools.site_profile import human
+        if "table-review" not in human.PAGES:
+            self.assertFalse(human.TABLE_ROUTES)
+            self.assertNotIn("table-review", pages.surfaces.ACTIONS)
+            return
         url = "https://site.test/trusted-human/table-review/"
         for code, result in (("TABLE_REVIEW_NOT_FOUND", 0), ("NOT_FOUND", 2)):
             session = Mock(plan=dict(roles=dict(titolare="owner")), users={"owner":"owner"},
@@ -95,7 +99,8 @@ class Human(unittest.TestCase):
                     pages.review_routes(session)
             else:
                 pages.review_routes(session)
-                self.assertEqual(len(set(posted)), 11)
+                self.assertEqual(len(set(posted)), 7+len(human.TABLE_ROUTES))
+                self.assertEqual(any("/table-review/" in url for url in posted), bool(human.TABLE_ROUTES))
         session.plan["scopes"]["human"].append("ouf.semantic.proposal.read")
         with self.assertRaises(Drift):
             pages.review_denials(session)

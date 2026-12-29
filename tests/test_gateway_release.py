@@ -523,17 +523,15 @@ def publisher_zip():
     if not (gateway / "tools/gateway_release_bundle.py").is_file():
         raise unittest.SkipTest("Set OUF_GATEWAY_SOURCE to the Gateway checkout")
     with tempfile.TemporaryDirectory() as directory:
+        from tools.site_profile import first_features
+        options = json.loads((ROOT/"tests/integration/prova-generale.json").read_bytes())["gatewayOptions"]
         subprocess.run([sys.executable, "-B", "-c", """
-from pathlib import Path
-import sys
-from tools.gateway_release_bundle import generate
-generate(Path(sys.argv[1]), 'a'*40, '.github/workflows/ci.yml', '11',
-         include_analysis_batch_start=True, include_row_model=True, include_row_model_v2=True,
-         include_row_model_exchange=True, publishedData=True, open_data=True, codelist_doubts=True,
-         lot_bulk=True, csv_meaning_review=True, column_meaning=True, table_review=True, certificate_settings=True,
-         analysis_batch_contract="ouf.analysis.batch.installation.v3", codelist_v2=True,
-         codelist_v3=True, csv_local_key=True, csv_reader_proofs=True)
-""", directory], cwd=gateway, check=True)
+from unittest.mock import patch
+from tools.gateway_release_bundle import main
+with patch("subprocess.check_output", return_value="a"*40):
+    main()
+""", "--output", directory, "--workflow-path", ".github/workflows/ci.yml", "--run-id", "11",
+                        *first_features.gateway_options(options)], cwd=gateway, check=True)
         raw = io.BytesIO()
         with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
             for file in Path(directory).iterdir():
@@ -582,7 +580,6 @@ def first_install(test):
     site = fixture.render()
     a = site["access"]
     values = first_site.gateway_defaults({p["name"] for p in doc["placeholders"]})
-    values["gateway.managedUploadMediaTypes"] = "text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     a["gateway"] = dict(ci=ci, values=values)
     (fixture.folder/"inbox"/(ci["zipSha256"]+".zip")).write_bytes(raw)
     original = fixture.published(site)
@@ -676,18 +673,26 @@ class PublishedGateway(unittest.TestCase):
             inside.call.return_value.status = status
             report = Report("prova")
             prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))
-            self.assertEqual(inside.call.call_count, 12)
-            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), 12 if status == 200 else 0)
+            from tools.site_profile import surfaces
+            count = len(surfaces.NEW_SCOPES)
+            self.assertEqual(inside.call.call_count, count)
+            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), count if status == 200 else 0)
 
     def test_table_review_paths(self):
         from tools.site_profile import human, surfaces
         routes = {r["id"]:r["body"] for r in self.resources["resources"]}
         page = routes[human.REVIEW]
-        self.assertEqual(page["uris"], ["/trusted-human/onboarding/*", "/trusted-human/table-review/*"])
-        for name in ("table-review", "onboarding/certificate-settings"):
+        from tools.site_profile import first_features
+        enabled = first_features.enabled("tableReview")
+        self.assertEqual(page.get("uris", [page.get("uri")]), first_features.review_paths())
+        self.assertEqual({rid for rid in routes if rid.startswith("ths-table-review-")}, human.TABLE_ROUTES.keys())
+        self.assertEqual(len(human.TABLE_ROUTES), 4 if enabled else 0)
+        self.assertEqual(surfaces.covers(page, "GET", "/trusted-human/table-review/"), enabled)
+        for name in ("managed-files", "onboarding/certificate-settings", *(["table-review"] if enabled else [])):
+            browser = routes[human.PICKER] if name == "managed-files" else page
             for verb, actions in zip(("GET","POST"), surfaces.ACTIONS[name]):
                 for action in ([""] if verb == "GET" else [])+actions.split():
-                    self.assertTrue(surfaces.covers(page, verb, "/trusted-human/"+name+"/"+action), action)
+                    self.assertTrue(surfaces.covers(browser, verb, "/trusted-human/"+name+"/"+action), action)
         self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/table-review/api/x/delete"))
         public = {row["id"] for row in operation.public_routes(self.resources["resources"],
                   self.values[operation.PUBLIC], self.values[operation.INTERNAL], 8443)}
@@ -695,6 +700,9 @@ class PublishedGateway(unittest.TestCase):
         base = "/api/internal/v1/mcp/table-review/00000000-0000-4000-8000-000000000001"
         for action in ("read", "patch", "submit", "confirm"):
             rid = "ths-table-review-"+action
+            if not enabled:
+                self.assertNotIn(rid, routes)
+                continue
             self.assertNotIn(rid, public)
             method = "GET" if action == "read" else "POST"
             path = base if action == "read" else base+"/"+action

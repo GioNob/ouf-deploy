@@ -33,10 +33,7 @@ def bundle(site, folder, checkout):
         out = Path(work)
         args = [sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", str(out),
                 "--workflow-path", ".github/workflows/"+ci["workflow"], "--run-id", str(ci["runId"]),
-                *first_features.gateway_options(), "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
-                "--include-row-model", "--include-row-model-v2", "--include-row-model-exchange", "--lot-bulk",
-                "--csv-local-key", "--csv-reader-proofs", "--codelist-v2", "--codelist-v3", "--codelist-doubts",
-                "--column-meaning", "--csv-meaning-review", "--publishedData", "--open-data",
+                *first_features.gateway_options(load(Path(__file__).with_name("prova-generale.json"))["gatewayOptions"]),
                 "--open-data-prefix", data["path"], "--open-data-file-stem", data["fileStem"]]
         subprocess.run(args, cwd=checkout, check=True)
         urls = access.origins(site)
@@ -49,7 +46,7 @@ def bundle(site, folder, checkout):
         from tools.site_profile import human, surfaces
         routes = {r["id"]: r["body"] for r in resources if r["kind"] == "routes"}
         require(routes.keys() == surfaces.ROUTES.keys()
-                and routes[human.REVIEW].get("uris") == first_features.review_paths(), "Gateway route inventory")
+                and routes[human.REVIEW].get("uris", [routes[human.REVIEW].get("uri")]) == first_features.review_paths(), "Gateway route inventory")
         surfaces.check_review_routes(routes, {"$installation": "iam.thsClientId"})
         scopes = access.published(resources, source=True)
         original = json.loads(from_gateway)

@@ -4,8 +4,71 @@ import json
 import unittest
 
 import test_a5_consegna as delivery
-from tools.site_profile import access, authorization, recovery
+from tools.site_profile import access, authorization, first_features, human, recovery
 from tools.site_profile.permission import UNTIL_REVOKED
+
+
+class FeatureProfile(unittest.TestCase):
+    def test_gateway_options(self):
+        from scripts.a5 import artifacts
+        options = delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"]
+        from unittest.mock import patch
+        cfg = {"sources":{"gateway":"."}, "gateway":{"values":{}, "ci":{"runId":11}}}
+        with patch.object(artifacts, "run", side_effect=StopIteration) as run, self.assertRaises(StopIteration):
+            artifacts.bundle(cfg)
+        command = run.call_args.args
+        self.assertEqual(list(command[command.index("--run-id")+2:]), options)
+        artifacts.media_types(cfg)
+        self.assertEqual(cfg["gateway"]["values"]["gateway.managedUploadMediaTypes"],
+                         first_features.FILE_MEDIA_TYPES)
+
+    def test_isolated_gateway_inventory(self):
+        import runpy
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from tools.privileged_executor import gateway_policy
+        root = Path(__file__).resolve().parents[1]
+        sources = runpy.run_path(str(root/"scripts/install-ouf-a2.py"))["library_sources"]
+        for ordinary in (True, False):
+            with tempfile.TemporaryDirectory() as work:
+                for name, source in sources(ordinary=ordinary):
+                    target = Path(work)/name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(root/source, target)
+                raw = subprocess.check_output([sys.executable, "-I", "-B", "-c", """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from gateway_operation import ROUTES, TABLE_SELECTORS
+print(json.dumps([ROUTES, TABLE_SELECTORS]))
+""", work])
+                self.assertEqual(json.loads(raw), json.loads(json.dumps(
+                    [gateway_policy.ROUTES, gateway_policy.TABLE_SELECTORS])))
+
+    def test_table_review_enabled(self):
+        # Inventories are compiled on import. Load the alternate profile in a clean interpreter.
+        import subprocess
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run([sys.executable, "-B", "-c", """
+import sys, unittest
+sys.path[:0] = ["tests/integration", "tests", "tools"]
+from tools.site_profile import first_features
+flag = first_features.FEATURES["tableReview"]
+first_features.FEATURES["tableReview"] = (True, *flag[1:])
+unittest.main(module=None)
+""", "test_a5_human.FirstSite.test_composed_pages_and_active_policy",
+             "test_a5_human.FirstSite.test_reject_wrong_ths_and_unprotected_recovery",
+             "test_a5_human.FirstSite.test_human_recovery",
+             "test_a5_evidence.Readers.test_feature_inventory_matches_first_install",
+             "test_collaudo_human.Human.test_table_page_requires_session_assets_and_mcp_response",
+             "test_collaudo_human.Human.test_denials_for_review_and_recovery",
+             "test_gateway_release.PublishedGateway.test_table_review_paths",
+             "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
+             "test_gateway_release.PublishedGateway.test_internal_review_denials"], cwd=root, check=True)
 
 
 class FirstSite(unittest.TestCase):
@@ -37,18 +100,18 @@ class FirstSite(unittest.TestCase):
 
     def test_first_site_certificates(self):
         s = self.render()
-        from tools.site_profile import first_features
         self.assertTrue(first_features.enabled("certificates"))
         self.assertTrue(s["access"]["certificateSettings"]["enabled"])
         self.assertIn("client-certificates", s["secrets"])
         options = first_features.gateway_options(delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"])
-        for option in ("--certificate-settings", "--table-review"):
-            self.assertEqual(options.count(option), 1)
+        self.assertEqual(options.count("--certificate-settings"), 1)
+        self.assertEqual(options.count("--table-review"), int(first_features.enabled("tableReview")))
         self.assertIn("catalogue/certificate-settings-capabilities.json", delivery.kit.SOURCES["onboarding"])
         bundle = self.published(s)
         page = next(r["body"] for r in bundle["resources"] if r["id"] == "trusted-human-onboarding-review")
-        paths = page["uris"]
-        page["uris"] = paths[:1]
+        paths = page.pop("uris") if "uris" in page else [page.pop("uri")]
+        self.assertEqual(paths, first_features.review_paths())
+        page["uris"] = paths[:1] if len(paths) == 2 else paths+["/trusted-human/table-review/*"]
         with self.assertRaisesRegex(ValueError, "table-review"):
             access.transport(s, bundle)
         page["uris"] = paths
@@ -88,6 +151,8 @@ class FirstSite(unittest.TestCase):
             ("r4a-udp-human-materialization-list", "oidc", "required_scopes", []),
             ("semantic-discovery-operations-resume", "oidc", "ssl_verify", False),
         ):
+            if rid.startswith("ths-table-review-") and not human.TABLE_ROUTES:
+                continue
             bundle = self.published(site)
             body = next(r["body"] for r in bundle["resources"] if r["id"] == rid)
             field = body["labels"] if target == "labels" else body["plugins"]["openid-connect"]
@@ -111,7 +176,7 @@ class FirstSite(unittest.TestCase):
                           ("udp.materialization.retry", a["operatorRole"]),
                           ("resolution.issue.read", a["operatorRole"]), ("resolution.match.approve", a["operatorRole"]),
                           ("codelist.doubt.read", "esperto"), ("codelist.doubt.decide", "esperto"),
-                          *(("ouf.source.analysis.table-review."+op, "csv") for op in ("read", "patch", "submit", "confirm")),
+                          *((cap, "csv") for cap in human.TABLE_ROUTES.values()),
                           (access.MANAGE, self.p["adminRole"])):
             with self.subTest(cap=cap):
                 self.assertEqual([(g["constraints"]["externalRoleRef"], g["validUntil"]) for g in rows
@@ -222,19 +287,22 @@ class FirstSite(unittest.TestCase):
             surfaces.check(site, stage, plan, routes, handlers, lambda service:site["modules"][service], result)
         verify()
         doc = json.loads((stage/"pagine.json").read_bytes())
-        self.assertIn("table-review", result["source.analysis.read"]["pages"])
-        self.assertNotIn("table-review", doc["disabled"])
-        self.assertEqual(set(doc["pages"]["table-review"]["ownerRoutes"]),
-                         {"ths-table-review-"+op for op in ("read", "patch", "submit", "confirm")})
-        self.assertTrue(set(human.PAGES["table-review"].decide) <= fixture.ctx["scopes"]["ths"])
+        enabled = first_features.enabled("tableReview")
+        for tool in ("source.analysis.read", "ouf.wait"):
+            self.assertEqual("table-review" in result[tool]["pages"], enabled)
+        self.assertEqual("table-review" in doc["disabled"], not enabled)
+        self.assertEqual("table-review" in doc["pages"], enabled)
+        if enabled:
+            self.assertEqual(set(doc["pages"]["table-review"]["ownerRoutes"]),
+                             {"ths-table-review-"+op for op in ("read", "patch", "submit", "confirm")})
+            self.assertTrue(set(human.PAGES["table-review"].decide) <= fixture.ctx["scopes"]["ths"])
         src = Mock(site=site)
         src.document.side_effect = {"pagine.json":doc,"strumenti.json":result}.__getitem__
         active = dict(plan["bundle"],version=2,grants=plan["bundle"]["grants"]+plan["proposals"][0]["members"])
         report = Report("leggi")
         pages.inspect(src,report,plan,active)
         self.assertEqual(report.result()["codice"],0,report.rows)
-        for op in ("read", "patch", "submit", "confirm"):
-            cap = "ouf.source.analysis.table-review."+op
+        for cap in human.TABLE_ROUTES.values():
             report = Report("leggi")
             pages.inspect(src, report, plan, dict(active, grants=[g for g in active["grants"] if g["capabilityId"] != cap]))
             self.assertIn("table-review", [r["punto"] for r in report.rows if r["esito"] == BAD])
@@ -254,7 +322,10 @@ class FirstSite(unittest.TestCase):
         routes[rid]["status"] = 1
         props = stage/"onboarding.properties"
         original = props.read_bytes()
-        props.write_bytes(original.replace(b"table-review.mcp-url=", b"table-review.missing="))
+        if enabled:
+            props.write_bytes(original.replace(b"table-review.mcp-url=", b"table-review.missing="))
+        else:
+            props.write_bytes(original.rstrip()+b"\nouf.workflow.table-review.mcp-url=unexpected\n")
         with self.assertRaisesRegex(ValueError,"table-review"):
             verify()
         props.write_bytes(original.replace(b"certificate-settings.enabled=true", b"certificate-settings.enabled=false"))

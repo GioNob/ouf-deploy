@@ -1,11 +1,12 @@
 """Decisioni della prima installazione A5. L'abilitazione non pubblica dati."""
 import re
 
-from tools.row_model_profiles import require
+# The isolated A2 executor also loads this file for the Gateway selectors.
+FILE_MEDIA_TYPES = "text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
 
 # Stato, decisione e motivo. Ogni gruppo ha la stessa decisione per tutte le voci.
 FEATURES = {
-    "openData": (True, "A5", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
+    "openData": (True, "D-204", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
                  "semantic udp gateway mcp onboarding"),
     "references": (False, "D-227", "Riferimenti fra elenchi rinviati al binario 2.",
                    "ouf.udp.references.enabled"),
@@ -29,40 +30,40 @@ FEATURES = {
                  "managed-file-picker.internal-network udp.deferred-visibility.draining ingestion.acquisition-reader "
                  "onboarding.units.multiple-sources-per-asset onboarding.row-model.csv-staging-cleanup-enabled "
                  "udp.lot-bulk.ahead.enabled"),
-    "analysis": (True, "A5", "Analisi per lotto e collegamenti interni al CSV.",
+    "analysis": (True, "D-103", "Analisi per lotto e collegamenti interni al CSV.",
                  "FILE_UNIT_BATCH ROW_MODEL ROW_MODEL_V2 CSV_LOCAL_KEY CSV_MISSING_TERMS CSV_LOCAL_LINKS CSV_ROW_NUMBER"),
-    "mcp": (True, "A5", "Vocabolari, significati e prove di lettura per la revisione.",
+    "mcp": (True, "D-219", "Vocabolari, significati e prove di lettura per la revisione.",
             "CODELIST_V1 CODELIST_V2 CODELIST_V3 CODELIST_DOUBTS COLUMN_MEANING CSV_MEANING_REVIEW "
             "CSV_READER_PROOFS_V1 CSV_READER_PROOFS_V2 CSV_READER_PROOFS_V3"),
-    "csv": (True, "A5", "Caricamento da selettore, controllo e visibilità dei lotti.",
+    "csv": (True, "D-227", "Caricamento da selettore, controllo e visibilità dei lotti.",
             "authorization.ths.enabled authorization.analysis-mandate.enabled onboarding.row-control.enabled "
             "onboarding.row-model.enabled onboarding.row-model.v2-enabled onboarding.row-model.csv-column-access-v1 "
             "onboarding.row-model.csv-local-key-enabled onboarding.row-model.csv-row-number-enabled "
             "onboarding.row-model.csv-lot-bulk-enabled onboarding.row-model.csv-reader-proofs-v1 "
             "onboarding.row-model.visibility-enabled onboarding.row-model.links-choice "
             "onboarding.csv-meaning-review-enabled onboarding.published-data.enabled"),
-    "ingest": (True, "A5", "Eseguire e controllare sia i lotti ordinari sia i massivi.",
+    "ingest": (True, "D-196", "Eseguire e controllare sia i lotti ordinari sia i massivi.",
                "ingestion.activation.enabled ingestion.execution.enabled ingestion.lot-bulk.enabled "
                "ingestion.gateway-read.enabled ingestion.mapping-bundle.enabled ingestion.mapping-bundle.controls-enabled "
                "ingestion.mapping-bundle.csv-local-key-enabled ingestion.mapping-bundle.links-choice summary.enabled"),
-    "udp": (True, "A5", "Materializzare, collegare e recuperare le righe nel grafo.",
+    "udp": (True, "D-202", "Materializzare, collegare e recuperare le righe nel grafo.",
             "udp.lake.required udp.lake.s3.path-style udp.execution.enabled udp.visibility.enabled "
             "udp.deferred-visibility.enabled udp.deferred-visibility.csv-local-key-enabled udp.links-choice "
             "udp.lot-bulk.enabled udp.published-data.enabled udp.materialization-recovery.enabled "
             "udp.csv-row-number.enabled"),
-    "semantic": (True, "A5", "Proposte e verifica sul catalogo locale.",
+    "semantic": (True, "D-219", "Proposte e verifica sul catalogo locale.",
                  "row-model.enabled row-model.v2-enabled row-model.remote-enabled row-model.live-catalog "
                  "row-model.families-enabled row-model.csv-reader-proofs-v1 row-model.csv-local-key-enabled "
                  "row-model.codelist-v1-enabled row-model.codelist-v2-enabled row-model.codelist-v3-enabled "
                  "column-meaning-enabled review-batch.enabled published-batch.enabled ontopia-publication.enabled "
                  "discovery-worker.enabled"),
-    "picker": (True, "A5", "Caricamento gestito dal selettore.", "MCP_MANAGED_UPLOAD_ENABLED=picker"),
-    "tableReview": (True, "A5", "Revisione protetta dei fogli Excel e delle tabelle.",
+    "picker": (True, "D-089", "Caricamento gestito dal selettore.", "MCP_MANAGED_UPLOAD_ENABLED=picker"),
+    "tableReview": (False, "D-223", "Percorso superato da D-223. Ogni foglio Excel segue la linea CSV.",
                     "OUF_MCP_TABLE_REVIEW_ENABLED"),
     "certificates": (True, "1041", "Lettura dei tempi e modifica da parte dell’amministratore.",
                      "certificateSettings"),
-    "readers": (True, "A5", "Verifica dell'acquisizione senza scritture.", "Ingestion UDP"),
-    "vocabularies": (True, "A5", "Prima acquisizione, verifica e recupero dei vocabolari.",
+    "readers": (True, "1011", "Verifica dell'acquisizione senza scritture.", "Ingestion UDP"),
+    "vocabularies": (True, "D-158", "Prima acquisizione, verifica e recupero dei vocabolari.",
                      "onboarding.row-model.codelist-v1-enabled onboarding.row-model.codelist-v2-enabled "
                      "onboarding.row-model.codelist-v3-enabled onboarding.codelist-doubts.enabled "
                      "udp.codelist-v1-enabled udp.codelist-v2-enabled udp.codelist-v3-enabled "
@@ -70,7 +71,7 @@ FEATURES = {
                      "ingestion.codelist-v1-enabled ingestion.codelist-v2-enabled ingestion.codelist-v3-enabled "
                      "ingestion.codelist-semantic-enabled ingestion.codelist-first-lot-enabled "
                      "ingestion.codelist-recovery-enabled"),
-    "territory": (True, "A5", "Identificatori e metadati degli open data.", "stableRowIds includeTerritorial"),
+    "territory": (True, "976", "Identificatori e metadati degli open data.", "stableRowIds includeTerritorial"),
     "publication": (False, "HUMAN", "Un servizio pronto non autorizza la pubblicazione.", "pubblicazione-automatica"),
     "reprocessing": (False, "A5", "Serve un permesso separato, assente nel pacchetto.", "MCP"),
     "run": (False, "A5", "Avvio autonomo non previsto nel profilo iniziale.", "OUF_ANALYSIS_RUN_ENABLED"),
@@ -92,6 +93,10 @@ def switches(name):
     return dict.fromkeys(members.split(), state)
 
 
+def review_actions():
+    return ("read", "patch", "submit", "confirm") if enabled("tableReview") else ()
+
+
 def review_paths():
     paths = ["/trusted-human/onboarding/*"]
     if enabled("tableReview"):
@@ -101,16 +106,18 @@ def review_paths():
 
 def gateway_options(options=()):
     flags = {"--certificate-settings": "certificates", "--table-review": "tableReview"}
-    return [arg for arg in options if arg not in flags] + [arg for arg, key in flags.items() if enabled(key)]
+    return [arg for arg, key in flags.items() if enabled(key)] + [arg for arg in options if arg not in flags]
 
 
 def open_data(template):
+    from tools.row_model_profiles import require
     values = switches("openData")
     require(template.keys() == values.keys(), "Interruttore open data senza decisione")
     return values
 
 
 def csv_decisions():
+    from tools.row_model_profiles import require
     values = {}
     for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "sourceApi", "optional"):
         for name, state in switches(group).items():
@@ -124,6 +131,7 @@ def csv_decisions():
 
 
 def check_reference_condition(annotations, guarded=False):
+    from tools.row_model_profiles import require
     key, = switches("references")
     spring = "Lorg/springframework/boot/autoconfigure/condition/ConditionalOn"
     expression = annotations.get(spring+"Expression;", {}).get("value", "")

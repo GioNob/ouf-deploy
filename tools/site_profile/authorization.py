@@ -33,9 +33,7 @@ ROLES = {
         ouf.managed-source.file.upload ouf.managed-source.file.profile ouf.managed-source.preview
         ouf.managed-source.onboarding.create ouf.managed-source.onboarding.read
         ouf.managed-source.onboarding.review.prepare ouf.onboarding.revision.prepare ouf.onboarding.revision.read
-        ouf.source.analysis.table-review.read
-        ouf.source.analysis.table-review.patch ouf.source.analysis.table-review.submit
-        ouf.source.analysis.table-review.confirm ouf.semantic.search ouf.semantic.search.batch
+        ouf.semantic.search ouf.semantic.search.batch
         ouf.semantic.consultation.read ouf.semantic.discovery ouf.semantic.discovery.status
         ouf.semantic.discovery.candidates ouf.semantic.discovery.row-classes ouf.semantic.discovery.assess
         ouf.semantic.discovery.adopt
@@ -118,10 +116,9 @@ def role_specs(roles):
         return ROLES
     result = dict(ROLES)
     title, action, _, caps = result["titolare"]
-    from . import first_features
-    caps = [c for c in caps.split() if first_features.enabled("tableReview")
-            or not c.startswith("ouf.source.analysis.table-review.")]
-    if first_features.enabled("tableReview"):
+    caps = caps.split()
+    if human.TABLE_ROUTES:
+        caps.extend(human.TABLE_ROUTES.values())
         action += ", legge, corregge, invia e conferma la mappatura delle proprie tabelle"
     result["titolare"] = (title, action+" e decide le proposte semantiche",
                            "Può approvare, rifiutare, chiedere modifiche e ottenere il link per le proprie lavorazioni.",

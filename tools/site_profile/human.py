@@ -33,7 +33,7 @@ PROPOSALS = {"create": "ouf.semantic.propose", "validate": "ouf.semantic.review.
              "review": "ouf.semantic.approval.request", "read": "ouf.semantic.proposal.read"}
 PROPOSAL_ROUTES = {"semantic-human-proposal-"+op: cap for op, cap in PROPOSALS.items()}
 TABLE_ROUTES = {"ths-table-review-"+op: "ouf.source.analysis.table-review."+op
-                for op in ("read", "patch", "submit", "confirm")}
+                for op in first_features.review_actions()}
 WORKFLOW = "onboarding:ouf.workflow.ths.gateway-base-url"
 PICKER = "trusted-human-managed-file-picker"
 REVIEW = "trusted-human-onboarding-review"
@@ -95,7 +95,7 @@ if first_features.enabled("certificates"):
     PAGES["onboarding/certificate-settings"] = Page(
         "amministratore", "Anteprima e modifica dei tempi dei certificati", (MANAGE,), (MANAGE,), (REVIEW,),
         flags=("onboarding:ouf.onboarding.certificate-settings.enabled",))
-if first_features.enabled("tableReview"):
+if TABLE_ROUTES:
     PAGES["table-review"] = Page("titolare", "Revisione di una tabella della propria pratica",
         (TABLE_ROUTES["ths-table-review-read"],),
         tuple(cap for rid, cap in TABLE_ROUTES.items() if rid != "ths-table-review-read"),

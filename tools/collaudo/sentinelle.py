@@ -32,10 +32,13 @@ class Fixture:
                                               + ["001272", "015146"])]
         self.rows[0] = [m["chiave"], m["aperto"], "001272", m["cella"], m["colonna"], m["esclusa"]]
         self.rows[-1][:2] = [self.rows[-2][0], m["quarantena"]]
+        # For these text cells ExcelSheet emits the same UTF-8 RFC 4180 bytes.
+        stream = io.StringIO(newline="")
+        csv.writer(stream).writerows([self.header, *self.rows])
+        table = stream.getvalue().encode()
+        self.table_digest = "sha256:"+hashlib.sha256(table).hexdigest()
         if fmt == "csv":
-            stream = io.StringIO(newline="")
-            csv.writer(stream).writerows([self.header, *self.rows])
-            self.raw = stream.getvalue().encode()
+            self.raw = table
             self.mime = "text/csv"
         else:
             m["foglio"] = marker()
