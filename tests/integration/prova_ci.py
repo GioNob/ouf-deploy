@@ -34,7 +34,7 @@ def collect():
         print("Motivo", message, flush=True)
     if errors:
         raise SystemExit(2)
-    artifacts.fetch_publishers(lab.template(), os.environ.pop("GH_TOKEN", ""))
+    artifacts.fetch_publishers(lab.template(), os.environ.pop("GH_TOKEN", ""), hosted="--server" in sys.argv)
 
 
 EVENT = re.compile(r"\b(?:ERROR|FATAL|WARN|PANIC|OutOfMemoryError|Permission denied|Connection refused|timeout|"

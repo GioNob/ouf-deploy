@@ -1,6 +1,6 @@
 # Kit OUF per versione
 
-> Per una macchina vuota segui nel repository [Installare OUF](INSTALLARE_OUF.md). Questo kit prepara il banco di prova. La consegna del sito si costruisce separatamente dalla stessa revisione.
+> Per una macchina vuota segui [Installare OUF](INSTALLARE_OUF.md). La versione 2 include i materiali per il server. Il comando `importa` compone la consegna offline dalla stessa revisione.
 
 Il kit serve a ricompilare i sei prodotti e preparare l'installazione della topologia
 della prova generale su Linux amd64. La versione è il commit Deploy con il suo
@@ -20,13 +20,13 @@ scaduto richiede una nuova pubblicazione qualificata e il relativo aggiornamento
 della prova generale. Non sostituire i pin con tag correnti.
 
 Su un runner Linux dedicato con gli stessi prerequisiti del workflow, dalla radice
-di un checkout pulito e fidato, i passi equivalenti sono i seguenti. Riservare
+di un checkout completo, pulito e fidato, i passi equivalenti sono i seguenti. Riservare
 `/lab` a una sola versione. Per la raccolta privata predisporre l'accesso di lettura
 della prova generale solo nel primo processo Python.
 
 ```sh
 sudo install -d -m 700 /lab
-sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect
+sudo --preserve-env=GH_TOKEN /usr/bin/python3 -B tests/integration/prova_ci.py collect --server
 sudo /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work
 sudo /usr/bin/python3 -I -B scripts/ouf-kit.py chiudi --lavoro /lab/work --kit /lab/kit
 ```
@@ -46,7 +46,7 @@ distribuire `/lab`, la directory di lavoro, log o cache del runner.
 piattaforma, dimensione in byte, SHA-256, modo eseguibile, versione e licenza
 quando ricavabili. Il valore nullo indica informazione indisponibile. Per le
 immagini condivise `users` indica i consumatori. `SHA256SUMS` copre la distinta,
-questa guida, il verificatore Python autonomo `ouf-kit.pyz` e ogni file fisico in
+questa guida, `INSTALLARE_OUF.md`, il verificatore Python autonomo `ouf-kit.pyz` e ogni file fisico in
 `objects/<sha256>`. Percorsi diversi possono puntare agli stessi byte. La
 deduplicazione opera sui file interi, senza riscrivere gli archivi qualificati.
 
@@ -57,6 +57,7 @@ deduplicazione opera sui file interi, senza riscrivere gli archivi qualificati.
 | `dependencies` | Repository Maven per modulo, moduli Go, wheel Gateway e cache npm Semantic |
 | `verification` | JAR e binario MCP prodotti durante la registrazione |
 | `installation` | Distinta e inbox D-213 con pacchetti originali, prove SQL e storico, bundle Gateway, immagini M8 e SeaweedFS |
+| `server` | Raccolta A5, bundle Git completo, prova schema, pacchetti Debian, runner, Caddy, immagini e ZIP del Gateway pubblicato verificato |
 | `deploy-sources` | Codice Deploy selezionato e procedure A5, ripristinati in `deploy` |
 | `data/ontopia` | Snapshot controllato, licenza e sorgenti delle etichette quando presenti |
 
@@ -91,7 +92,7 @@ Il confronto considera nome e contenuto di ogni voce dei JAR, anche annidati.
 Ordine, compressione e orario ZIP non cambiano il contenuto. Maven riceve un
 orario di output fisso. Un valore temporale scritto in una risorsa resta
 visibile al confronto. Per Go si confronta l'intero binario. Nessuna deroga
-è ammessa nella versione 1, con `differences` vuoto. Una futura eccezione
+è ammessa nelle versioni 1 e 2, con `differences` vuoto. Una futura eccezione
 richiede percorso preciso, motivo e controllo specifico nel verificatore.
 
 Le immagini di esercizio provengono dai pacchetti qualificati, inclusi gli
@@ -148,9 +149,8 @@ done
 ```
 
 Il workflow si ferma prima di queste fasi. La macchina compatibile è un
-prerequisito. Per una macchina nuda occorrono separatamente i DEB e gli
-archivi Docker e containerd fissati nel profilo A5. Consultare
-`scripts/a5/machine.py --help` nella copia Deploy. La configurazione privata
+prerequisito. Per una macchina vuota usa la sezione [Consegna](INSTALLARE_OUF.md#consegna).
+Custodisci privatamente il kit, che include la cronologia Git del deploy. La configurazione privata
 del sito, le identità, i dati di esercizio e le autorizzazioni restano nella
 custodia prevista dal registro. La chiusura limita le fonti e rifiuta nomi
 sensibili, chiavi, token riconoscibili e dump dell'ambiente CI, controllando

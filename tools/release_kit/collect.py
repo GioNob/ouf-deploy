@@ -4,6 +4,8 @@ from functools import cache
 import hashlib
 import http.client
 import json
+import shutil
+import tempfile
 from pathlib import Path
 import re
 import subprocess
@@ -13,7 +15,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from . import build, gitproof, proof, safety
-from .store import encode, files, require, record, identity, Wait
+from .store import encode, files, require, record, identity, Invalid, Wait, location
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = Path("/lab/ci")
@@ -37,8 +39,10 @@ def bootstrap(dest):
 
 
 def plan():
+    require(not git(ROOT, "status", "--porcelain", "--", "scripts","tools","profiles","config",
+                    "tests/integration","docs/INSTALLARE_OUF.md"), "Usare un clone della versione senza modifiche")
     lock = json.loads((ROOT / LOCK).read_bytes())
-    return dict(schema="ouf.release-kit.v1", deploy=git(ROOT, "rev-parse", "HEAD"),
+    return dict(schema="ouf.release-kit.v2", deploy=git(ROOT, "rev-parse", "HEAD"),
                 lock=lock, seaweed=json.loads((ROOT / lock["seaweed"]).read_bytes()), differences=[])
 
 
@@ -146,6 +150,65 @@ def images(entry, tmp, cfg, lock):
     evidence(entry, tmp, "registry", encode(receipts))
 
 
+def saved_images(entry, cfg, roles):
+    # record() validated the images checkpoint before the installation group.
+    rows = {r["name"]:r for r in json.loads((entry.work/"images.json").read_bytes())}
+    saved = {}
+    for role in roles:
+        row = rows.get("images/"+role+".tar")
+        require(row and row["imageId"]==cfg[role], "Immagine diversa, verificare la versione di "+role)
+        saved[role] = entry.work/location(row)
+    return saved
+
+
+def server(entry, cfg, stage, lock):
+    """Reuse the checked publisher inputs, histories and images of this very capture."""
+    from scripts.a5 import consegna as kit, raccolta
+    from tools.module_release import contract
+    from datetime import datetime, timezone
+
+    publication = cfg.get("gatewayPublication")
+    require(publication and publication == {k:cfg["gateway"]["ci"][k] for k in ("artifactId","runId","zipSha256")},
+            "Gateway — raccogliere il bundle pubblicato con prova_ci.py collect --server")
+    cache = entry.work/"debian"
+    if not (cache/"debian.json").exists():
+        # No privileged container or Docker socket is needed for APT.
+        with tempfile.TemporaryDirectory(dir=entry.work) as tmp:
+            script = (ROOT/"scripts/a5/raccogli.sh").read_text()
+            try:
+                build.run("docker","run","--rm","--platform=linux/amd64",
+                          "--mount",f"type=bind,src={ROOT},dst=/deploy,readonly",
+                          "--mount",f"type=bind,src={tmp},dst=/export",
+                          "debian:13","/bin/sh","-ec",script,"raccogli","debian",stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode in (75,100,125):
+                    raise Wait("Pacchetti Debian o runner indisponibili, riprendere registra") from None
+                raise Invalid("Pacchetti server — controllare indici Debian e impronta del runner") from None
+            Path(tmp).rename(cache)
+    data = kit.read(cache/"debian.json")
+    data.update(commit=entry.commit, lock=contract.digest(lock), runner=True,
+                created=datetime.now(timezone.utc).isoformat())
+    dest = stage.parent/"server"
+    dest.mkdir()
+    shutil.copytree(cache/"pacchetti", dest/"pacchetti")
+    bundle = dest/"codice.bundle"
+    require(git(ROOT,"rev-parse","--is-shallow-repository")=="false","Usare il clone completo per il server")
+    git(ROOT,"bundle","create",bundle,"HEAD")
+    git(ROOT,"bundle","verify",bundle)
+    require(git(ROOT,"bundle","list-heads",bundle)==entry.commit+" HEAD", "Revisione server cambiata")
+    try:
+        saved = saved_images(entry, cfg, proof.public_images(lock))
+        raccolta.export_server(dest, data, cfg, stage, kit.tls.CADDY, saved=saved)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise Wait("Esportazione server in attesa, riprendere registra") from None
+    params = kit.model()
+    params.update(runner=True, ambiente="produzione")
+    kit.check_raw(params, dest, data, kit.hashes(dest))
+    entry.tree(dest, "server", "installazione")
+    row, = [r for r in entry.rows if r["name"]=="server/"+kit.RAW]
+    row["gateway"] = publication
+
+
 def installation(entry, tmp, cfg, lock):
     source_proof(entry, tmp, ROOT)
     from capture.contract import registry
@@ -153,6 +216,7 @@ def installation(entry, tmp, cfg, lock):
     require({"capture.images", "deploy.module-install.store"} <= registry().keys(), "Registro configurazione")
     stage = tmp / "d213"
     lab.collect(stage, CI, cfg)
+    server(entry, cfg, stage, lock)
     entry.tree(stage, "installation/d213", "installazione")
     inbox = {r["name"]: r for r in entry.rows}
     sea = lab.load(ROOT / lock["seaweed"])
@@ -184,6 +248,7 @@ def installation(entry, tmp, cfg, lock):
     entry.add(tmp / "ouf-kit.pyz", "ouf-kit.pyz", "verifica")
     # Positive selection from Git, never the CI workspace, host profile or .git directory.
     entry.add(ROOT / "docs/OUF_KIT_VERSIONE.md", "OUF_KIT_VERSIONE.md", "verifica")
+    entry.add(ROOT / "docs/INSTALLARE_OUF.md", "INSTALLARE_OUF.md", "installazione")
     paths = ["scripts/a5", "tools", "contracts", "tests/integration", lock["seaweed"], sea["buildManifest"]["path"],
              "profiles/row-model/open-data-settings.example.json"]
     for name in git(ROOT, "ls-files", "-z", "--", *paths).rstrip("\0").split("\0"):

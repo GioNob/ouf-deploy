@@ -60,7 +60,7 @@ def atomic(path, data):
 
 
 def location(row):
-    if row["name"] in ("ouf-kit.pyz", "OUF_KIT_VERSIONE.md"):
+    if row["name"] in ("ouf-kit.pyz", "OUF_KIT_VERSIONE.md", "INSTALLARE_OUF.md"):
         return row["name"]
     return "objects/" + row["sha256"]
 
@@ -114,7 +114,8 @@ def audit(root, rows, plan, *, context=None):
             report(module, name, ("manifest.json",), rule)
         if name in public:
             continue
-        embedded = known if name.startswith("verification/") or name == "ouf-kit.pyz" else None
+        embedded = known if name.startswith("verification/") or name in (
+            "ouf-kit.pyz", "server/sorgenti/avvio.tar") else None
         for trail, rule in safety.findings(root / location(row), name, embedded):
             report(module, name, trail, rule)
     if problems:

@@ -6,6 +6,11 @@ apt-get -qq --no-install-recommends install -y git ca-certificates curl openssl 
     python3 python3-yaml python3-jsonschema python3-requests postgresql-client-17 openjdk-21-jdk-headless maven \
     xz-utils procps kmod e2fsprogs >/dev/null
 umask 077
+if [ "$1" = debian ]; then
+    mkdir /lab
+    cd /deploy
+    exec python3 -B -m scripts.a5.raccolta debian
+fi
 mkdir /lab /deploy
 cd /deploy
 git init -q

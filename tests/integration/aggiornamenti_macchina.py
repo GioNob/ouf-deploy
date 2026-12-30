@@ -12,7 +12,7 @@ import uuid
 import zipfile
 from urllib.parse import quote
 
-from tools.module_release import contract
+from tools.module_release import aggiorna, contract
 from tools.platform_restart import identity
 from tools.platform_restart.profile import save
 
@@ -123,22 +123,15 @@ def package(profile, work, number):
 def prepare(root, code, nonce, modules, revision):
     work = root/"journal"/("banco-"+nonce)
     work.mkdir(mode=0o700, exist_ok=revision > 1)
-    openssl = "/usr/bin/openssl"
-    key, public = work/"firma", work/"firma.der"
-    if revision == 1:
-        subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
-        subprocess.run([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER", "-out", public], check=True)
-    signer = dict(privateKey=str(key), publicKey=dict(path=str(public), sha256=sha(public.read_bytes())))
     policy = identity.read(A2/"profile.json")
-    prior = policy.pop("moduleReleases", {})
+    prior = policy.get("moduleReleases", {})
     require(bool(prior) == (revision > 1) and "d213Gateway" in policy)
-    releases = policy["moduleReleases"] = {}
+    signer = aggiorna.signing(work, prior)
     for i, module in enumerate(modules, 1):
         p = policy["modules"][module]
         require(p["inbox"] == str(root/"inbox") and p["journal"] == str(root/"journal"))
         ci = package(p, work, 10**19+10*revision+i)
-        releases[module] = dict(ci=ci, receiptSigning=signer, rollbackCompatible=True, retainedName=p["container"]+"-prima-"+str(revision),
-                                failedName=p["container"]+"-respinto-"+str(revision))
+        policy = aggiorna.prepare(policy, module, ci, signer)
     target = work/f"a2-{revision}.json"
     save(target, policy)
     cmd = [sys.executable, "-I", "-B", code/"scripts/install-ouf-a2.py"]
@@ -147,7 +140,6 @@ def prepare(root, code, nonce, modules, revision):
     require(changes == {str(A2/"profile.json"): "replace"})
     subprocess.run([*cmd, "apply", target, "--plan-sha256", plan["planSha256"]],
                    stdout=subprocess.DEVNULL, check=True)
-    policy["moduleReleases"] = prior | releases
     require(identity.read(A2/"profile.json") == policy)
     return policy
 

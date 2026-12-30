@@ -28,6 +28,7 @@ from tools.module_release import frame_spec
 from tools.site_profile.d213 import FIRST_SECRETS as ACCESS_SECRETS, MODULES
 
 STATE = Path("/var/lib/ouf-a5.json")
+PRIVATE_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 RESTORE = Path("/var/lib/ouf-ripristino.json")
 STEPS = ("pacchetti", "utenti", "docker", "reti", "autorita", "materiali")
 PACKAGES = (*seed.PACKAGES, "ca-certificates", "iproute2", "iptables", "nftables", "diffutils", "busybox-static",
@@ -128,7 +129,7 @@ def validate(c):
             net = ipaddress.IPv4Network(subnet)
             require(matches("[a-z][a-z0-9_.-]{1,62}", name) and name not in ("bridge", "host", "none")
                     and any(net.subnet_of(ipaddress.IPv4Network(space))
-                            for space in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+                            for space in PRIVATE_NETWORKS)
                     and str(net) == subnet and net.prefixlen <= 24
                     and all(not n.overlaps(net) for n in nets), "Reti non valide o sovrapposte")
             nets.append(net)
