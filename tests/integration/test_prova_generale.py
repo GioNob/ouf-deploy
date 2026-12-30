@@ -84,6 +84,29 @@ class SystemUnits(unittest.TestCase):
             with self.assertRaisesRegex(lab.machine.Stop, "ripetizione"):
                 lab.services.enabled("ouf-csv732-collector.service")
 
+    def test_a_refused_container_says_why(self):
+        import macchina_guest, prova_macchina
+        command = ("docker", "--host", "unix:///run/docker.sock", "create", "privato")
+        for stderr, reason, wait in (
+                ("invalid mount config for type \"bind\": bind source path does not exist: /srv/privato/truststore",
+                 "Percorso da montare assente truststore", False),
+                ("No such image: sha256:privato", "Immagine del contenitore assente nel motore Docker", False),
+                ("Conflict. The container name \"/privato\" is already in use by container \"1\".",
+                 "Nome del contenitore già occupato", False),
+                ("unknown flag: --privato", "Opzione del contenitore rifiutata da Docker", False),
+                ("Cannot connect to the Docker daemon at privato",
+                 "Creazione del contenitore rifiutata da Docker", True)):
+            result = subprocess.CompletedProcess(command, 125, b"", ("Error response from daemon: "+stderr+"\n").encode())
+            with patch.object(subprocess, "run", return_value=result), self.assertRaises(Exception) as caught:
+                lab.services.run(*command, wait=True)
+            error = caught.exception
+            self.assertEqual(lab.diagnostics.transient(error), wait)
+            stop = lab.diagnostics.stop("control", error, wait=wait)
+            shown = prova_macchina.diagnosis(json.dumps(macchina_guest.diagnostics([stop])))
+            self.assertIn(reason, stop)
+            self.assertEqual(shown["motivo"], reason)
+            self.assertNotIn("privato", stop+json.dumps(shown))
+
     def test_later_children_keep_their_own_location(self):
         for command, detail, point in (([lab.services.INSTALL], "INSTALL_PLAN_DRIFT", "install-ouf-a2.py:184"),
                                        ([lab.services.CERT], "TLS_BLOCKED", "manager.py:39")):

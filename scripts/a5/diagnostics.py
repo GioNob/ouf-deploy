@@ -75,7 +75,33 @@ MESSAGES = {
     "Usare root e Python isolato (-I) su Debian 13", "Indicare il percorso assoluto dei parametri",
     "Custodia del giornale non valida", "Installazione del motore Docker fallita",
     "Installazione A2 non riuscita", "Stato systemd non disponibile",
+    "Installazione già in corso", "Immagine del contenitore assente nel motore Docker",
+    "Immagine del contenitore per un'altra piattaforma", "Nome del contenitore già occupato",
+    "Opzione del contenitore rifiutata da Docker", "Creazione del contenitore rifiutata da Docker",
 }
+
+# What Docker answers when it refuses a container. Only the last name of a missing path may leave, never its place.
+MISSING = r"Percorso da montare assente [a-z0-9][a-z0-9._-]{0,60}"
+REFUSALS = (
+    (r"no such image", "Immagine del contenitore assente nel motore Docker"),
+    (r"does not (?:match|provide) the specified platform|no match(?:ing manifest)? for platform",
+     "Immagine del contenitore per un'altra piattaforma"),
+    (r"is already in use by container", "Nome del contenitore già occupato"),
+    (r"unknown (?:flag|shorthand)|invalid (?:argument|reference|mount|ip|container name)|conflicting options",
+     "Opzione del contenitore rifiutata da Docker"),
+)
+
+
+def container_refused(stderr):
+    """A refusal that waiting cannot cure stops with its reason. Everything else is retried, but says what it is."""
+    text = (stderr or b"").decode(errors="replace").strip()
+    missing = re.search(r"bind source path does not exist: \S*/([a-z0-9][a-z0-9._-]{0,60})\s*(?:$|\n)", text)
+    if missing:
+        raise Stop("Percorso da montare assente "+missing[1])
+    for pattern, message in REFUSALS:
+        if re.search(pattern, text, re.I):
+            raise Stop(message)
+    raise TimeoutError("Creazione del contenitore rifiutata da Docker")
 
 
 def code(value):
@@ -103,6 +129,8 @@ RESULTS = ("success exit-code signal core-dump timeout watchdog resources protoc
 UNIT = (rf"Unità {UNIT_NAME} (?:sta partendo|fallisce a ripetizione|fallita|non attiva|non abilitata) "
         rf"ActiveState=(?:{'|'.join(STATES)}|-) SubState=(?:{'|'.join(SUBSTATES)}|-) "
         rf"Result=(?:{'|'.join(RESULTS)}|-) ExecMainStatus=(?:[0-9]{{1,3}}|-) NRestarts=(?:[0-9]{{1,10}}|-)")
+# One pattern for every reader of the reasons, the guest and the CI included.
+UNIT = f"(?:{UNIT}|{MISSING})"
 
 
 # Which request was refused. Identifiers in the address are masked by the sender, query strings never enter.
@@ -180,6 +208,7 @@ def reason(exc):
             if exc.args[0].startswith(prefix):
                 return message
     for kind, message in (
+        (BlockingIOError, "Installazione già in corso"),
         (FileNotFoundError, "Dipendenza locale assente"),
         (PermissionError, "Permessi insufficienti"),
         ((TimeoutError, subprocess.TimeoutExpired), "Tempo di attesa esaurito"),
