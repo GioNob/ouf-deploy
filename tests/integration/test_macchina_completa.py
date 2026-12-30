@@ -440,9 +440,8 @@ class Lab(unittest.TestCase):
         self.assertEqual(bench.diagnosis(json.dumps(rejected))["motivo"], "POSTGRES_MEMORY_BUDGET")
         self.assertNotIn(marker, json.dumps(rejected))
         self.assertNotIn(marker, json.dumps(bench.diagnosis(json.dumps(dict(rejected, code=marker)))))
-        held = ["Fermo. A2 locale — controllare il giornale /a/state ("+x+")" for x in
-                ("GATEWAY_ROUTE_MISSING", "HELD/KeyError@store.py:41", marker, marker+"=x", "/etc/"+marker)]
-        held.append("Fermo. A2 locale — controllare il giornale /a/state (GATEWAY_DRIFT). Contesto: owner=gateway routes/a "+"f"*64)
+        held = ["Codice "+x for x in ("GATEWAY_ROUTE_MISSING", "HELD/KeyError@store.py:41", marker, marker+"=x",
+                                      "/etc/"+marker, "GATEWAY_DRIFT")]
         self.assertEqual([x for x in bench.diagnosis(json.dumps(guest.diagnostics(held)))["giornale"] if x.startswith("Codice")],
                          ["Codice GATEWAY_ROUTE_MISSING", "Codice HELD/KeyError@store.py:41",
                           "Codice GATEWAY_DRIFT"])

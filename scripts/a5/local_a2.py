@@ -3,6 +3,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import sys
 
 from scripts.a5 import machine as m
@@ -19,6 +20,19 @@ def vote(work, name, pin, plan):
         raise TimeoutError
     m.checked_file(path, mode=0o600)
     require(path.read_text().strip() == pin, "Riesaminare piano e impronta in "+str(path))
+
+
+REFUSAL = r"([A-Z][A-Z0-9_]{2,59})(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}(?:[.]py)?:[0-9]{1,5})?"
+
+
+def refused(state, reason, context=None):
+    """The executor's codes hold no values: show them now and at every later attempt."""
+    found = re.match(REFUSAL, reason if isinstance(reason, str) else "")
+    error = m.Stop("A2 locale — controllare il giornale "+str(state)+(". Contesto: "+context if context else ""))
+    if found:
+        print("Codice "+found[0], flush=True)
+        error.code = found[1]
+    return error
 
 
 def job(batch, flow, plan):
@@ -65,8 +79,7 @@ def advance(host, batch, flow):
             execute(host, cfg, batch, flow, A2/"state")
         except mandate.Held as exc:
             context = getattr(exc, "public_context", None)  # Already free of values.
-            raise m.Stop("A2 locale — controllare il giornale "+str(A2/"state")+" ("+str(exc)+")"+
-                         (". Contesto: "+context if context else "")) from None
+            raise refused(A2/"state", str(exc), context) from None
 
 
 def execute(host, cfg, batch, flow, state):
@@ -154,7 +167,8 @@ def execute(host, cfg, batch, flow, state):
             raise TimeoutError
         return result
 
-    require(not any(directory.glob("*.held")), "A2 fermo, riconciliare il giornale "+str(directory))
+    for path in sorted(directory.glob("*.held")):
+        raise refused(directory, store.read(path).get("reason"))
     if not plan.exists():
         require(dispatch(request)["status"] == "PLANNED", "Verificare piano "+name)
     record = store.read(plan)

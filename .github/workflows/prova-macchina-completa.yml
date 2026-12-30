@@ -147,8 +147,10 @@ jobs:
         timeout-minutes: ${{ matrix.installa }}
         run: |
           set -euo pipefail
+          fine=$(( SECONDS + (${{ matrix.installa }}-2)*60 ))
           riprendi() {
-            for ((n=0; n<60; n++)); do
+            # Una fase in corso non consuma tentativi: conta solo il tempo del passo.
+            while (( SECONDS < fine )); do
               rc=0
               "$PY" -I -B "$PROVA" installa "$@" || rc=$?
               if (( rc != 75 )); then return "$rc"; fi
