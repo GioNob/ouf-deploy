@@ -28,7 +28,7 @@ I blocchi sono comandi di shell Linux, salvo indicazione diversa. Esegui una rig
 
 Non c'è una capacità disco universale. Misura su una macchina di prova lo spazio della consegna, della seconda copia locale dei materiali, delle immagini estratte, dei dati e dei giornali. Aggiungi crescita, copie conservate e spazio per un'altra copia completa più 2 GiB liberi. Per ricostruire serve spazio anche per l'estrazione. [Calcolo della memoria](../tools/site_profile/postgres.py) · [Limiti dei servizi](OUF_SERVICE_SELF_RECOVERY.md) · [Controlli della macchina](../scripts/a5/machine.py).
 
-**Accesso da Internet.** Fai puntare i due nomi pubblici dei servizi all'ingresso del sito. Predisponi TCP 80 e 443 e le regole del filtro esterno. Per `tls.profilo=acme` Caddy richiede e rinnova i certificati. Servono DNS e HTTPS in uscita. Per `catena-fornita` l'ente prepara sul server due file PEM separati, catena valida per entrambi i nomi e chiave privata protetta. Nei parametri vanno solo i percorsi assoluti. L'ente dovrà fornire anche i rinnovi. Il profilo `interno` è riservato al laboratorio. Usa la CA interna sui dispositivi autorizzati e la porta 8443 per IAM. [Profili e diagnosi TLS](OUF_A5_TLS_PUBBLICO.md).
+**Accesso da Internet.** Fai puntare i nomi pubblici gestiti da Caddy all'ingresso del sito. Predisponi TCP 80 e 443 e le regole del filtro esterno. Per `tls.profilo=acme` Caddy richiede e rinnova i certificati. Servono DNS e HTTPS in uscita. Per `catena-fornita` l'ente prepara sul server due file PEM separati, catena valida per i nomi gestiti e chiave privata protetta. Nei parametri vanno solo i percorsi assoluti. L'ente dovrà fornire anche i rinnovi. Il profilo `interno` è riservato al laboratorio. Usa la CA interna sui dispositivi autorizzati e la porta 8443 per IAM. [Profili e diagnosi TLS](OUF_A5_TLS_PUBBLICO.md).
 
 **Account.** Il custode Linux e il runner devono avere due nomi nuovi e distinti. Li crea l'installatore. Mantieni un accesso amministrativo indipendente. Per un sito operativo servono il repository di distribuzione con ramo predefinito protetto, l'ambiente GitHub `ouf-vps-privileged`, i revisori autorizzati e chi registra i runner. Prepara una persona amministratrice dei permessi e una persona per la prova applicativa. Chiedi al gestore del chatbot il suo indirizzo HTTPS di ritorno OAuth esatto e verifica che supporti un client riservato con PKCE S256.
 
@@ -36,7 +36,7 @@ Non c'è una capacità disco universale. Misura su una macchina di prova lo spaz
 
 La consegna automatica installa **Keycloak locale**. PostgreSQL ospita le cinque banche applicative e quella delle identità. Per questa scelta prosegui alla [versione](#versione).
 
-**IAM esistente.** Decidilo prima della raccolta. La consegna automatica imposta sempre `keycloak-ouf`. Per `existing-iam` serve una preparazione separata. Il gestore IAM deve fornire un servizio compatibile, i client, i ruoli, la fiducia TLS, un profilo e una fotografia corrente. Da un checkout fidato, indicando con `PROFILO` e `OSSERVATO` i due JSON privati e con `RICEVUTA` un nuovo file privato, esegui
+**IAM esistente.** Imposta `iamKind` a `existing-iam` e `tls.iam` al nome del gestore, raggiungibile in HTTPS sulla porta 443. Caddy serve soltanto il nome API. Il gestore conserva DNS, TLS e recupero di IAM. Per questo percorso servono le API amministrative e OAuth compatibili con Keycloak. Prima della raccolta ottieni i JSON privati del profilo e della fotografia, poi verifica la ricevuta.
 
 ```sh
 umask 077
@@ -45,32 +45,14 @@ python3 -B -m tools.iam_profile receipt "$PROFILO" "$OSSERVATO" > "$RICEVUTA"
 python3 -B -m tools.iam_profile gate "$PROFILO" "$OSSERVATO" "$RICEVUTA"
 ```
 
-Il piano elenca le differenze. Il gestore applica le aggiunte autorizzate e ripete la lettura prima di produrre la ricevuta. Occorre `VERIFIED`, con lo stesso emittente e la stessa installazione. In caso di `HELD` verifica il codice e riallinea le letture. Devono risultare già applicate anche le aggiunte per i CSV.
+Con `HELD` fai correggere le differenze autorizzate al gestore e ripeti la lettura. Con `VERIFIED` compila `iamExternal` nei parametri del passo 1.
 
-Sul server, da root nel clone fidato, puoi ottenere i due modelli con
+* Inserisci i contenuti JSON come oggetti `profile`, `snapshot` e `receipt`. Verifica installazione, issuer del realm, origine API, audience e ID di MCP e THS.
+* Usa in `observation` l'oggetto con `issuer` e `facts` rilevato dal gestore. Segui i [campi CSV](../tools/iam_profile/plan.py) e i [controlli del compositore](../scripts/a5/iam_esterno.py). Occorrono tutti i flussi, mapper e scope, `role/<ruolo-di-realm>` vero per ogni ruolo della politica, `client/<human>/pkce` uguale a `S256`, `client/<human>/redirect/<callback>` vero e `client/<ths>/optional/authorization.bootstrap` vero soltanto per THS. Sostituisci i segnaposto con gli ID effettivi. La composizione si ferma se restano aggiunte. Non copiare segreti nell'osservazione.
+* Indica i percorsi assoluti sul server di `chain` e `certificate`, CA e certificato pubblico IAM root 0444, e di `clientDir`, directory root 0700 fuori dalla consegna. Per ogni nome sotto `clients/` in [material_groups](../scripts/a5/machine.py) il custode deposita qui un file root 0400 con quel nome breve, 64 caratteri esadecimali minuscoli senza a capo. I valori devono coincidere con quelli registrati. Il profilo esterno esclude `master`. Il gestore deve rendere il servizio raggiungibile anche dalle reti applicative e predisporre la fiducia TLS.
+* Per le verifiche indipendenti dell'installatore serve la sessione di lettura `kcadm.sh` del gestore. Per i comandi dei passi 7–9 e 11 aggiungi `--iam-token "$TOKEN_IAM"` indicando un JSON root 0600 con il campo `access_token`. Deve consentire le operazioni su persona, ruoli, client e sessioni nel realm. Rinnova il file alla scadenza. Nessuna credenziale va nella riga di comando.
 
-```sh
-python3 -I -B scripts/a5/machine.py modello
-python3 -I -B scripts/a5/services.py modello
-```
-
-**Fermati qui se manca la consegna dedicata.** I modelli richiedono pacchetti, immagini, materiali del sito, riferimenti ai client e profili privati già coordinati. Manca un compositore equivalente a quello per Keycloak. L'ente cura l'ingresso HTTPS e il recupero del gestore esterno. Il profilo Caddy integrato richiede Keycloak locale.
-
-Se hai la [consegna separata](OUF_A5_SERVIZI.md#preparare-la-consegna), usa i percorsi assoluti dei due JSON privati in `MACCHINA` e `SERVIZI`. Da root sul server esegui
-
-```sh
-python3 -I -B scripts/a5/machine.py controlla "$MACCHINA"
-python3 -I -B scripts/a5/machine.py prepara "$MACCHINA"
-```
-
-Dopo `Macchina preparata` carica gli archivi verificati e completa il profilo con i dati di `machine.json` come indicato nella [procedura separata](OUF_A5_SERVIZI.md#esecuzione-e-ripresa). Il gestore predispone una sessione di lettura con `kcadm.sh` per il controllo delle sessioni iniziali. Esegui
-
-```sh
-python3 -I -B scripts/a5/services.py controlla "$SERVIZI"
-python3 -I -B scripts/a5/services.py prepara "$SERVIZI"
-```
-
-Attendi `Avvio e guardiano abilitati`. Con 75 soddisfa la richiesta e ripeti lo stesso `prepara` della fase in corso. Con 2 correggi la causa. Segui i passi dal 5 per le decisioni comuni usando i percorsi del tuo profilo. La procedura separata richiede anche di organizzare le copie. Il resto della guida descrive la consegna automatica.
+Prosegui con la stessa raccolta e composizione del ramo locale. Il ramo locale usa `iamKind` uguale a `keycloak-ouf` e `iamExternal` vuoto, anche se omessi.
 
 ## Versione
 
@@ -244,7 +226,7 @@ gh workflow run d213-databases.yml -f until="${END:?}"
 
 Confronta il riepilogo di `plan` con la distinta, il trasporto, il Gateway e la scadenza. Approva `apply` sulla stessa impronta. Attendi `READY` e poi `CREATED` per le cinque banche. Imposta `WINDOW_RUN` all'ID numerico di questa esecuzione. Mantieni lo stesso account per i lavori che ne dipendono.
 
-Sul server il programma prepara `created`. Esamina il nuovo piano come al passo 5. Alla richiesta IAM controlla `iam-additions.json` e `authorization.json` in `$SITO/servizi/draft`. Dopo l'approvazione deposita l'impronta richiesta in `$SITO/servizi/iam.sha256`. Il programma prepara la banca di Keycloak, importa ruoli e client, verifica l'emittente e avvia i servizi di accesso.
+Sul server il programma prepara `created`. Esamina il nuovo piano come al passo 5. Solo con Keycloak locale, alla richiesta IAM controlla `iam-additions.json` e `authorization.json` in `$SITO/servizi/draft`. Dopo l'approvazione deposita l'impronta richiesta in `$SITO/servizi/iam.sha256`. Nel ramo locale il programma prepara la banca di Keycloak, importa ruoli e client, verifica l'emittente e avvia i servizi di accesso.
 
 Sulla postazione GitHub installa Onboarding. Attendi `READY`. Poi attiva il Gateway in `AVVIO`. Per il secondo comando copia i valori di `sourceRun`, `sourcePr`, `sourceCommit` e `artifact` da `next.inputs` nelle rispettive variabili. Sono quelli del pacchetto Gateway.
 
@@ -270,29 +252,46 @@ Se il lavoro è in coda, controlla il runner. Con stato incerto, rifiuto o fines
 
 ### 7. Fai entrare la prima persona
 
-**Intervento del gestore IAM.** L'importazione lascia vuoto l'elenco delle persone. Il custode consegna al gestore IAM l'accesso amministrativo creato durante la [preparazione di Keycloak](../tools/site_profile/keycloak.py). Nel realm scelto crea o associa una persona abilitata. Assegna `tenant_id` uguale a `tenant`, `ouf_actor_type` uguale a `HUMAN` e il ruolo di realm indicato da `roles.amministratore` in `$SITO/servizi/created/authorization.json`. Per la prova del file assegna alla persona incaricata il ruolo indicato da `roles.titolare`. È la stessa persona che deve confermare la pratica. Per gli eventuali dubbi sui vocabolari serve `roles.vocabolari`. Concorda le assegnazioni con l'ente.
+Alla richiesta `Ingresso amministrativo verificato` la macchina ha già la risoluzione interna dei nomi e ha controllato TLS, issuer e avvio del login THS su Gateway AVVIO. Il comando usa il canale SSH amministrativo già autorizzato. Non richiede una porta pubblica aggiuntiva. Sulla postazione amministrativa imposta `SERVER` all'alias SSH verificato e avvia
 
-Da una postazione amministrativa che raggiunge gli ingressi **interni** e riconosce la CA della generazione, apri nel browser `https://api.ouf.example/trusted-human/authorization/`. Il percorso di login è `/oauth2/authorization/ouf-ths`. Attendi il ritorno a `/login/oauth2/code/ouf-ths` e la pagina dei permessi. Se il login non riesce verifica nome, catena, realm, ruolo e ritorno. Con Caddy l'ingresso Internet arriva **dopo** le decisioni. Predisponi prima con il gestore di rete il percorso amministrativo verso i nomi interni indicati in `ingressi/hosts`.
+```sh
+ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -D localhost:1080 -L localhost:8765:localhost:8765 "$SERVER"
+```
+
+Usa un profilo browser dedicato con proxy SOCKS5 su localhost porta 1080 e risoluzione dei nomi sul proxy. Escludi localhost dal proxy. Importa la CA pubblica `$SITO/ca.pem` per il sito dopo verifica indipendente dell'impronta. Con IAM esterno serve anche la sua CA. Se cambi porta di ritorno, modifica entrambe le porte 8765 e passa `--porta` ai comandi. Il programma registra temporaneamente un solo ritorno esatto su localhost per OAuth con PKCE S256. Dopo il login lo ritira. Se interrotto, rilancialo per completare il ritiro.
+
+Sul server usa root, file privati 0600 e percorsi assoluti. Prepara `PERSONA` come JSON con `username` ed `email` minuscoli, `firstName`, `lastName` e `roles` come elenco di chiavi di `roles` in `$SITO/servizi/created/authorization.json`. Per chi pubblicherà includi `amministratore`. Aggiungi `titolare` o `vocabolari` solo se autorizzati. Usa un nome nuovo. Il programma rifiuta una persona preesistente. Non inserire password.
+
+Se il realm locale è ancora senza posta, prepara `SMTP` con l'oggetto Keycloak `smtpServer` del relay raggiungibile da IAM, con mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Eventuali credenziali tecniche restano nel file privato. Se la posta è già configurata ometti `--smtp`.
+
+```sh
+INGRESSO="$CODICE/scripts/a5/ingresso.py"
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --smtp "$SMTP"
+```
+
+Esamina `$SITO/servizi/persona.review.json`. Verifica tenant, account, indirizzo e corrispondenza dei ruoli. Solo se approvi, imposta `IMPRONTA_PERSONA` al valore mostrato e invia
+
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --smtp "$SMTP" --conferma "${IMPRONTA_PERSONA:?}"
+```
+
+La persona apre l'invito nel browser dedicato, verifica la posta e imposta la password direttamente su IAM. Ripeti il comando per verificare la credenziale. Se manca l'invito, verifica `invito.json` e la consegna con il gestore IAM prima di farlo riemettere. L'API di posta non permette di distinguere una risposta persa da un invio mancato.
 
 ### 8. Pubblica i permessi iniziali
 
-**Punto manuale.** Serve un amministratore con trasporto HTTPS autenticato per le richieste indicate dal programma. Occorrono un servizio PostgreSQL di sola lettura sulla nuova banca Onboarding e una lettura IAM corrente. Il lettore automatico del catalogo Semantic ha un altro scopo. Il repository contiene un esecutore per identità fittizie di laboratorio. Sul sito reale manca un comando equivalente per queste operazioni.
-
-Nel clone fidato su una postazione amministrativa con accesso alla distinta `created`, imposta `BATCH` a quella directory e `LETTURA` al servizio libpq fornito dal gestore della banca, con verifica TLS completa. In una directory privata esistente `PRIVATO` salva la fotografia e la proiezione IAM fornita dal gestore come `iam.json`. Per il formato IAM vedi [i campi restituiti dal lettore di laboratorio](../tests/integration/site_authorization_iam.py).
-
 ```sh
-umask 077
-psql -XwqAt -v ON_ERROR_STOP=1 -d "service=${LETTURA:?}" -f tests/integration/site_authorization.sql > "${PRIVATO:?}/banca.json"
-python3 -B -m tools.site_profile.authorization_step "$BATCH" "$PRIVATO/banca.json" "$PRIVATO/iam.json" \
-  --journal "$PRIVATO/authorization.wait"
+python3 -I -B "$INGRESSO" "$SERVIZI" bootstrap
 ```
 
-Il programma stampa la prossima azione. Non invia le richieste. Aggiorna entrambe le letture dopo ogni operazione. In caso di risposta persa rileggi lo stato prima di decidere.
+Quando compare l'indirizzo locale aprilo nel browser dedicato ed entra come la persona appena creata. Il comando legge Onboarding e IAM, registra le sole capacità mancanti e prepara la bozza. Esamina `$SITO/servizi/pubblica.review.json` con politica, ID della bozza e revisione. Dopo la decisione imposta `IMPRONTA_BOZZA` al valore proposto.
 
-1. Per `REGISTER` invia con il client amministrativo una POST per ciascun elemento di `bodies` al `path` restituito. Per `CREATE_DRAFT` invia la POST con `body`. Il client delle pagine deve ottenere insieme `authorization.bootstrap` e `authorization.policy.admin`.
-2. Per `HUMAN_PUBLISH` la persona verifica la bozza e la sua impronta prima della pubblicazione. Conserva l'intestazione `If-Match` indicata. Verifica la politica attiva alla versione 1.
-3. Per `REMOVE_TEMPORARY_SCOPE` il gestore IAM rimuove `authorization.bootstrap` dal client indicato. Per `CLOSE_BOOTSTRAP_SESSION` chiude tutte le sessioni di quel client. Verifica che il permesso temporaneo sia assente e che il client non abbia sessioni aperte. Conserva la lettura IAM. Attesta `bootstrap` sul server con l'impronta richiesta per `human-bootstrap.sha256`. Attendi la verifica prima di aprire un'altra sessione. Dopo la chiusura il comando del passo 8 senza `--active` può rispondere `RETRY`. Per procedere serve la lettura del passo 9.
-4. Sulla postazione GitHub esegui in ordine i tre lavori seguenti. Attendi ogni volta la richiesta dell'installatore e la ricevuta `READY` prima di passare al successivo.
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" bootstrap --conferma "${IMPRONTA_BOZZA:?}"
+```
+
+La richiesta conserva `If-Match`. Il comando verifica la versione 1, ritira lo scope di avvio e chiude le sessioni THS della persona. Chiudi separatamente eventuali sessioni altrui. Attendi che l'installatore confermi la chiusura prima di entrare di nuovo. I file `*.decision.json` conservano le decisioni. Lascia al comando la scrittura delle ricevute `human-*.sha256`.
+
+Sulla postazione GitHub esegui in ordine i tre lavori seguenti. Attendi ogni volta la richiesta dell'installatore e la ricevuta `READY` prima di passare al successivo.
 
 ```sh
 gh workflow run module-install.yml -f module=semantic -f window_run="${WINDOW_RUN:?}"
@@ -302,21 +301,15 @@ gh workflow run module-install.yml -f module=ingestion -f window_run="${WINDOW_R
 
 ### 9. Conferma la scheda CSV
 
-Con lo stesso amministratore acquisisci la GET di `/api/trusted-human/v1/authorization/policies/active` in `$PRIVATO/active.json`. Chiudi la nuova sessione del client prima di rileggere IAM. Ripeti la lettura SQL e quella IAM del passo 8. Servono `bootstrap` falso e `bootstrapSessionClosed` vero. Se la verifica fallisce controlla le sessioni ancora aperte. Lascia intatti i valori osservati. Esegui
+Solo alla richiesta dell'installatore per la fase `attiva`, usa
 
 ```sh
-python3 -B -m tools.site_profile.authorization_step "$BATCH" "$PRIVATO/banca.json" "$PRIVATO/iam.json" \
-  --journal "$PRIVATO/authorization.wait" --active "$PRIVATO/active.json"
+python3 -I -B "$INGRESSO" "$SERVIZI" attiva
 ```
 
-Per `PREPARE` il gestore invia la POST con le intestazioni e il corpo prodotti. Conserva la stessa chiave di richiesta. Per `READ_PROPOSAL` leggi la scheda al percorso restituito e salva la risposta in `scheda.json`. Esegui
+Entra nel browser quando richiesto. Il comando verifica la politica attiva tramite API e banca, prepara la proposta con chiave stabile e rilegge la scheda. Apri nel browser l'indirizzo THS indicato. Confronta revisione, impronta e undici voci. La conferma spetta alla persona nella pagina THS. Ripeti lo stesso comando dopo la decisione. L'installazione prosegue dopo `PUBLISHED`, versione 2 e `ALIGNED`. Le evidenze restano in `$SITO/servizi`. Prima dell'apertura l'installatore richiede la decisione, la versione pubblicata e il ritiro dell'accesso di bootstrap. Chiudi il tunnel SSH quando hai finito.
 
-```sh
-python3 -B -m tools.site_profile.authorization_step "$BATCH" "$PRIVATO/banca.json" "$PRIVATO/iam.json" \
-  --journal "$PRIVATO/authorization.wait" --active "$PRIVATO/active.json" --status "$PRIVATO/scheda.json"
-```
-
-Per `HUMAN_THS` apri `approvalPath` nel browser. Controlla revisione, impronta e undici voci. Dopo la conferma ripeti le letture e l'ultimo comando. Servono `PUBLISHED`, politica attiva versione 2 e `ALIGNED`. Solo allora attesta `active` con l'impronta indicata per `human-active.sha256`. Per attesa, correzioni o risposte perse segui [la scheda dei permessi](OUF_FINESTRA_TECNICA.md#scheda-unica-al-passo-15). Conserva il giornale delle attese.
+Con 75 conserva gli stessi file e ripeti dopo l'attesa, anche se hai perso una risposta. Per una scheda scaduta o respinta esamina `revisione-*.json` come dato non fidato. Se il responsabile richiede una nuova preparazione dello stesso contenuto usa `attiva --sostituisce "$ID_PRECEDENTE"`. Una modifica della politica richiede una nuova revisione. [Scheda dei permessi](OUF_FINESTRA_TECNICA.md#scheda-unica-al-passo-15).
 
 ## Apertura
 
@@ -345,9 +338,13 @@ Con ingresso pubblico verifica anche `phase` in `$SITO/journal/tls-pubblico.json
 
 ### 11. Collega il chatbot della persona
 
-Nel connettore MCP del chatbot registra `https://api.ouf.example/mcp`. Verifica nel browser `https://api.ouf.example/.well-known/oauth-protected-resource`. Controlla `resource`, `authorization_servers` e `scopes_supported`. Usa il client `access.clients.human` di `$SITO/inbox/sito.json` e il ritorno HTTPS dichiarato in `callback`. Il custode usa il materiale del client `human` creato dalla [preparazione della macchina](../scripts/a5/machine.py). Configura il segreto nell'archivio riservato del connettore. Non inserirlo nella chat.
+Riapri il tunnel del passo 7. Scegli in `$SITO/servizi/live/strumenti.json` uno strumento di lettura autorizzato alla persona. Imposta `LETTURA` al nome esatto e `ARGOMENTI` a un JSON privato valido per quello strumento. Per un oggetto vuoto puoi omettere `--argomenti`.
 
-Scegli il flusso OAuth con codice di autorizzazione, PKCE S256, `openid` e gli ambiti pubblicati per MCP. Fai accedere la persona nel browser con la propria identità. Verifica che il connettore completi `tools/list` e chiedi una lettura consentita, per esempio il riepilogo operativo con il ruolo amministrativo. L'elenco da solo non prova il diritto di eseguire un'operazione. Se manca la lettura controlla assegnazione e politica attiva. La registrazione nel prodotto di chat dipende dal connettore scelto.
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --strumento "$LETTURA" --argomenti "$ARGOMENTI"
+```
+
+Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Il JSON contiene il segreto del client. Usalo solo nel gestore riservato del connettore, senza stamparlo. Importa URL, issuer, client, segreto, callback HTTPS e scope nel prodotto scelto. Se il prodotto non importa JSON usa il suo sistema di configurazione protetta. Verifica anche da quel prodotto il login con PKCE S256 e la stessa lettura. La prova locale usa il ritorno temporaneo e non certifica l'integrazione con il fornitore.
 
 ## Collaudo
 
@@ -382,15 +379,13 @@ A02,Via Inventata 2,Borgo Esempio,nota due
 3. Chiedi di cercare gli oggetti della sorgente con `urban.object.search`. Verifica `VISIBLE`, due righe accettate, assenza della nota e corrispondenza dei valori. Registra `sourceId`, `publicationRef`, `lotId`, `sequenceNo`, `visibleHash` e `count`. Riapri la stessa ricerca e confronta la ricevuta. Se il conteggio cambia verifica gli scarti. Non caricare nuovamente il file.
 4. Mantieni privata la prova. Un'eventuale pubblicazione su Internet richiede una decisione distinta del titolare su `/trusted-human/published-data/`.
 
-Per verificare anche la consegna del catalogo, sul server usa i servizi libpq di sola lettura forniti dal gestore delle tre banche. `SOURCE` e `BUNDLE` corrispondono a `sourceId` e `publicationRef` della ricevuta. Il lettore temporaneo usato in installazione viene revocato.
+Per verificare anche la consegna del catalogo, sul server imposta `SOURCE` e `BUNDLE` a `sourceId` e `publicationRef` della ricevuta.
 
 ```sh
-python3 -B -m tools.site_profile.ontopia_check "$SITO/servizi/live/d213.json" \
-  --semantic "$SEMANTIC_SERVICE" --udp "$UDP_SERVICE" --ingestion "$INGESTION_SERVICE" \
-  --source "$SOURCE" --bundle "$BUNDLE" --wait 60
+python3 -I -B "$CODICE/scripts/a5/ingresso.py" "$SERVIZI" grafo --source "$SOURCE" --bundle "$BUNDLE"
 ```
 
-Cerca `Confermata doppia lettura, artefatti per consumatore`. Con 75 verifica disponibilità e consegna prima di ripetere. Con 2 esamina input e generazione. [Controllo della ricevuta applicativa](../tests/integration/prova_percorso.py).
+Il comando prepara insieme i lettori di Semantic, UDP e Ingestion. Cerca `Doppia lettura confermata` dopo il ritiro. Con 75 ripeti lo stesso comando. Dopo un arresto forzato ripetilo appena possibile per ritirare eventuali privilegi residui prima della nuova lettura. I login scadono entro 30 minuti. Con 2 esamina input e generazione. [Controllo della ricevuta applicativa](../tests/integration/prova_percorso.py).
 
 ## Esercizio
 

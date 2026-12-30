@@ -481,7 +481,12 @@ def check_delivery(site, folder, policy, sources):
     projected["access"]["storage"]["networkId"] = digest(["unbound", "storage"])
     projected["files"] = {k: digest(["unbound", k]) for k in ("ca.pem", "truststore")}
     with tempfile.TemporaryDirectory() as tmp:
-        _compose(projected, folder, Path(tmp), site["access"], sources, None, None, folder, None)
+        staging = Path(tmp)
+        _compose(projected, folder, staging, site["access"], sources, None, None, folder, None)
+        if site["access"]["iamKind"] == "existing-iam":
+            require(not load(staging/"iam-additions.json")["additions"] and
+                    not load(staging/"authorization.json")["iamAfterAccess"]["additions"],
+                    "IAM esterno, completare le aggiunte CSV e ripetere la fotografia")
 
 
 def database_roles(site):

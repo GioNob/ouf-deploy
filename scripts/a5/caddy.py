@@ -63,7 +63,7 @@ def supplied(t):
         san = subprocess.run(["openssl", "x509", "-in", bundle, "-noout", "-ext", "subjectAltName"],
                              capture_output=True, timeout=5, check=True)
         require(b"DNS:" in san.stdout, "Il certificato deve elencare i nomi DNS")
-        for host in (t["api"], t["iam"]):
+        for host in filter(None, (t["api"], t["iam"])):
             subprocess.run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", host,
                             "-untrusted", bundle, bundle], check=True, timeout=10,
                            capture_output=True, stdin=subprocess.DEVNULL)
@@ -73,7 +73,7 @@ def supplied(t):
 def dns_ready(settings, address):
     # Skip /etc/hosts. Those names intentionally point to the private peers.
     target = ipaddress.IPv4Address(address)
-    for name in (settings["api"], settings["iam"]):
+    for name in filter(None, (settings["api"], settings["iam"])):
         result = subprocess.run(["getent", "-s", "dns", "ahostsv4", name],
                                 timeout=12, capture_output=True)
         ips = {row.split()[0].decode() for row in result.stdout.splitlines() if row.strip()}
@@ -82,9 +82,9 @@ def dns_ready(settings, address):
     return True
 
 
-def check_peer(address, name):
+def check_peer(address, name, cafile=None):
     with socket.create_connection((address, 443), 5) as raw:
-        with ssl.create_default_context().wrap_socket(raw, server_hostname=name) as peer:
+        with ssl.create_default_context(cafile=cafile).wrap_socket(raw, server_hostname=name) as peer:
             chain = peer.get_verified_chain()
             # Debian 13 Python 3.13, include intermediate expiry in D-216.
             until = []
@@ -141,7 +141,11 @@ def update(root, cfg, state, now, docker):
     state.setdefault("until", {})
     for key in ("api", "iam"):
         try:
-            state["until"][key] = check_peer(address, settings[key])
+            if key == "iam" and not settings[key]:
+                peer = cfg["externalIam"]
+                state["until"][key] = check_peer(peer["host"], peer["host"], peer["chain"])
+            else:
+                state["until"][key] = check_peer(address, settings[key])
         except ssl.SSLCertVerificationError:
             return "catena non riconosciuta dal sistema, nome o scadenza non validi"
         except OSError:
@@ -185,6 +189,8 @@ def start(service, expected):
     foundation.put(directory/"pronto", ready)
     active = directory/"Caddyfile"
     initial = tls.caddyfile(t, service.ips, service.s["realm"], active=not acme)
+    if host.c.get("iamKind") == "existing-iam":
+        t = dict(t, iam="")
     if not active.exists():
         foundation.put(active, initial)
     require(active.read_bytes() in (initial, ready), "Configurazione Caddy cambiata")
@@ -229,6 +235,8 @@ def start(service, expected):
     else:
         raise TimeoutError
     cfg = dict(tls=t, address=address, cid=cid, socket=service.s["dockerSocket"])
+    if not t["iam"]:
+        cfg["externalIam"] = dict(host=service.s["iamHost"], chain=service.a["certificates"]["iam"]["chain"])
     foundation.put(service.work/"caddy.json", seed.canonical(cfg))
     install_units({
         UNITS/(UNIT+".service"): ("[Unit]\nAfter=docker.service\n[Service]\nType=oneshot\nUMask=0077\n"

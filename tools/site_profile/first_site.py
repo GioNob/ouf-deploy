@@ -142,7 +142,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                 domain=settings.get("tls", {}).get("api") or "api."+zone, realm=settings["realm"],
                 tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
                 iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
-                iamPort=443 if "caddy" in cfg["recovery"] else 8443, client="ouf-mcp-server",
+                iamPort=443 if "caddy" in cfg["recovery"] or settings.get("iamKind") == "existing-iam" else 8443, client="ouf-mcp-server",
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
                               **postgres.preview(settings.get("postgres", {}))))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
@@ -184,7 +184,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
                      image=cfg["control"], nativeMode=settings["nativeMode"], sources=settings["nativeSources"]),
         csvTerms=csv_config.term_settings(site["domain"], settings.get("csvTerms", {})),
         openData=data, reviewOffice=settings["reviewOffice"],
-        operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind="keycloak-ouf",
+        operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind=settings.get("iamKind", "keycloak-ouf"),
         m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
     if first_features.enabled("certificates"):

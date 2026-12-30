@@ -85,7 +85,7 @@ def install_names(site, services):
     before = checked_file(path, mode=0o644)
     raw = path.read_bytes()
     after = local_entries(raw, {site[k]:services["addresses"][r] for k, r in
-                                (("domain","public"), ("iamHost","iam"))})
+                                (("domain","public"), ("iamHost","iam")) if services["addresses"][r]})
     if raw != after:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
             out.write(after)
@@ -123,6 +123,8 @@ def caddyfile(t, ips, realm, *, active=True):
     if t["profilo"] == "catena-fornita" or not active:
         out[0] = out[0].replace("auto_https disable_redirects", "auto_https off")
     for role, name in (("public", api), ("iam", iam)):
+        if role == "iam" and not ips["iam"]:
+            continue
         out += [f"http://{name} {{", f"    redir https://{name}{{uri}} 308", "}"]
         if not active:
             continue

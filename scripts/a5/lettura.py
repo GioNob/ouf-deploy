@@ -17,14 +17,20 @@ VOLATILE = Path("/run")
 
 
 def projection(module):
-    if module == "semantic":
-        return "ouf_sem", sorted(set(re.findall(r"ouf_sem\.([a-z0-9_]+)", ontopia_check.HEAD)))
+    if module in ("semantic", "udp", "ingestion"):
+        schema, query = {"semantic": ("ouf_sem", ontopia_check.HEAD), "udp": ("ouf_udp", ontopia_check.UDP),
+                         "ingestion": ("ouf_ingestion", ontopia_check.INGESTION)}[module]
+        return schema, sorted(set(re.findall(schema+r"\.([a-z0-9_]+)", query)))
     require(module == "onboarding", "Lettore non previsto")
     return "ouf_authorization", ("bootstrap_latch superadmin_binding capability_descriptor_registry "
             "policy_bundle active_policy_bundle role_catalogue policy_draft permission_proposal").split()
 
 
 def reader_name(module, receipt):
+    # instance.hba_rules admits only these exact observers on the consumer databases.
+    # grants() still requires our generation marker before every ALTER.
+    if module in ("udp", "ingestion"):
+        return "read_"+module
     return "ouf_read_" + contract.digest([module, receipt])[:32]
 
 
@@ -112,30 +118,47 @@ def address(batch):
 
 
 @contextmanager
-def service(root, batch, module, name, *, scratch=None):
-    require(re.fullmatch("[a-zA-Z0-9_-]{1,63}", name), "Nome lettore non valido")
+def services(root, batch, names, *, scratch=None):
+    """Expose all readers in one libpq file. Reconcile interrupted grants first."""
+    from contextlib import ExitStack
+    import sys
+    require(names and len(set(names.values())) == len(names)
+            and all(re.fullmatch("[a-zA-Z0-9_-]{1,63}", n) for n in names.values()), "Nomi lettori non validi")
     peer = batch["instanceReceipt"]
-    revoke(batch, module)
-    ca = root/"ca.pem"
-    require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
-    addr = address(batch)
-    password = secrets.token_hex(32)
-    db, user, sql = grants(batch, module, password)
-
-    with tempfile.TemporaryDirectory(dir=scratch or VOLATILE) as directory, \
-            tempfile.NamedTemporaryFile(dir=directory, mode="w") as cfg:
-        cfg.write(f"[{name}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
-                  f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
-                  "connect_timeout=5\noptions=-c default_transaction_read_only=on\n")
+    with ExitStack() as cleanup:
+        for module in names:
+            cleanup.callback(revoke, batch, module)
+        for module in names:
+            revoke(batch, module)
+        ca = root/"ca.pem"
+        require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
+        addr = address(batch)
+        # psql runs under the same uid. No named password file survives a killed installer.
+        anonymous = sys.platform == "linux"
+        factory = tempfile.TemporaryFile if anonymous else tempfile.NamedTemporaryFile
+        cfg = cleanup.enter_context(factory(dir=scratch or VOLATILE, mode="w", **(
+            {} if anonymous else {"delete":False})))
+        if not anonymous:
+            cleanup.callback(Path(cfg.name).unlink, missing_ok=True)
+            cleanup.callback(cfg.close)
+        for module, name in names.items():
+            password = secrets.token_hex(32)
+            db, user, sql = grants(batch, module, password)
+            cfg.write(f"[{name}]\nhost={peer['container']}\nhostaddr={addr}\nuser={user}\n"
+                      f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={ca}\n"
+                      "connect_timeout=5\noptions=-c default_transaction_read_only=on\n")
+            execute(peer, module, db, sql)
         cfg.flush()
         previous = os.environ.get("PGSERVICEFILE")
         try:
-            execute(peer, module, db, sql)
-            os.environ["PGSERVICEFILE"] = cfg.name
+            os.environ["PGSERVICEFILE"] = f"/proc/{os.getpid()}/fd/{cfg.fileno()}" if anonymous else cfg.name
             yield
         finally:
             if previous is None:
                 os.environ.pop("PGSERVICEFILE", None)
             else:
                 os.environ["PGSERVICEFILE"] = previous
-            revoke(batch, module)
+
+
+def service(root, batch, module, name, *, scratch=None):
+    return services(root, batch, {module:name}, scratch=scratch)

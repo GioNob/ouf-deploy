@@ -79,7 +79,7 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 
 def model():
-    return dict(read(HERE/"laboratorio.json"), postgres={}, csvTerms={}, backupRecipient="")
+    return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={}, backupRecipient="")
 
 
 def parameters(path):
@@ -87,7 +87,7 @@ def parameters(path):
     require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
     defaults = model()
     if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() | {"tls", "postgres", "csvTerms", "backupRecipient"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+        require(supplied.keys() | {"iamKind", "iamExternal", "tls", "postgres", "csvTerms", "backupRecipient"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
     if isinstance(supplied.get("tls"), dict):
         supplied["tls"] = tls.MODEL | supplied["tls"]
     if isinstance(supplied["zone"], str):
@@ -108,6 +108,8 @@ def weekly(p):
 def validate(p):
     defaults = model()
     require(isinstance(p, dict) and p.keys() == defaults.keys(), "parametri.json — usare i campi di modello")
+    from scripts.a5 import iam_esterno
+    iam_esterno.validate(p)
     weekly(p)
     from scripts.a5.ripristina import RECIPIENT
     key = p["backupRecipient"]
@@ -279,6 +281,8 @@ def local_hosts(c, site, services):
         names[c["iamHost"]] = services["addresses"]["iam"]
     require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
             "Servono nomi distinti per la macchina e gli ingressi")
+    if c.get("iamKind") == "existing-iam":
+        del names[c["iamHost"]]
     return "".join(f"{ipaddress.IPv4Address(ip)} {name}\n" for name, ip in names.items()).encode()
 
 
@@ -292,10 +296,12 @@ def render(p, folder, data):
     paths = dict(root=root, bundle=media+"/pacchetti", runner="/home/"+p["runnerAccount"],
                  custodian="/home/"+p["custode"])
     c = dict(generation=gen, previous=dict(absent=True), dnsName=p["dnsName"], address=p["address"],
-             domain=settings["api"], iamHost=settings["iam"], iamKind="keycloak-ouf",
+             domain=settings["api"], iamHost=settings["iam"], iamKind=p.get("iamKind", "keycloak-ouf"),
              custodian=p["custode"], runnerAccount=p["runnerAccount"], paths=paths, network=net,
              networks={net:p["subnet"], aux:p["etcdSubnet"], gen+"-s3":p["storageSubnet"]},
              **{k:data[k] for k in ("packages","docker","containerd","python")})
+    if c["iamKind"] == "existing-iam":
+        c["iamClients"] = p["iamExternal"]["clientDir"]
     m.validate(c)
     cfg = dict(offlineDelivery=True, control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"],
                subnet=p["subnet"], storageSubnet=p["storageSubnet"], weed=data["images"]["weed"],
@@ -349,9 +355,13 @@ def render(p, folder, data):
     else:
         s["runner"] = dict(mode="locale", ambiente=p["ambiente"], custode=p["custode"], label=label,
                            unit=unit, windowHours=p["windowHours"])
+    iam_docs = {}
+    if c["iamKind"] == "existing-iam":
+        from scripts.a5 import iam_esterno
+        iam_docs.update(iam_esterno.bind(p, site, s, media))
     errors = services.parameters(s)
     require(not errors, "\n".join(errors))
-    docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
+    docs = {**iam_docs, PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
             "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
     if "caddy" in site.get("recovery", {}):
         docs["ingressi/firewall.json"] = tls.firewall(p["address"])
@@ -429,7 +439,7 @@ def main(argv=None):
             print(*first_features.lines(), sep="\n")
         elif args.action == "modello":
             defaults = model()
-            print(encode({k:defaults[k] for k in (*SITE, "tls", "postgres", "backupRecipient")}).decode(), end="")
+            print(encode({k:defaults[k] for k in (*SITE, "iamKind", "iamExternal", "tls", "postgres", "backupRecipient")}).decode(), end="")
         elif args.action == "raccogli":
             from scripts.a5.raccolta import gather
             p = parameters(args.parametri)

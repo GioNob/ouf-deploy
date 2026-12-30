@@ -80,7 +80,12 @@ def matches(pattern, value):
 
 
 def validate(c):
-    fields(c, model(), "parametri")
+    spec = model()
+    if isinstance(c, dict) and "iamClients" in c:
+        spec["iamClients"] = ""
+        require(c.get("iamKind") == "existing-iam" and matches(r"/[A-Za-z0-9_./-]+", c["iamClients"])
+                and ".." not in c["iamClients"].split("/"), "Controllare la directory dei client IAM")
+    fields(c, spec, "parametri")
     require(c["previous"] == {"absent": True} and c["previous"]["absent"] is True,
             "Dichiarare esplicitamente l’assenza di predecessori")
     require(c["iamKind"] in ("keycloak-ouf", "existing-iam"), "Indicare IAM interno o esterno")
@@ -243,7 +248,7 @@ def material_groups(kind):
     return groups
 
 
-def materials(kind, existing=None):
+def materials(kind, existing=None, *, clients=None):
     aliases = {"gateway-oidc": "gateway", "mcp-client": "mcp", "identity": "identity",
                "onboarding-private-value": "ths"}
     groups = material_groups(kind)
@@ -252,7 +257,12 @@ def materials(kind, existing=None):
     for name, gid in groups.items():
         if name in aliases:
             continue
-        if existing and (existing/name).exists():
+        if clients and name.startswith("clients/"):
+            path = clients/name.split("/")[1]
+            checked_file(path, mode=0o400)
+            raw = path.read_bytes()
+            require(re.fullmatch(rb"[0-9a-f]{64}", raw), "Verificare il formato del client IAM")
+        elif existing and (existing/name).exists():
             path = existing/name
             require(not path.is_symlink() and path.is_file(), "Materiale precedente non regolare")
             raw = path.read_bytes()
@@ -500,7 +510,11 @@ def verify_authority(c, home):
 def build_root(c, ca, stage, plan, network_id):
     for name in ("journal", "clients", "inbox"):
         (stage/name).mkdir(mode=0o700)
-    for name, (value, gid) in materials(c["iamKind"]).items():
+    clients = Path(c["iamClients"]) if "iamClients" in c else None
+    if clients:
+        seed.trusted(clients)
+        private_directory(clients)
+    for name, (value, gid) in materials(c["iamKind"], clients=clients).items():
         path = stage/name
         path.write_bytes(value)
         os.chown(path, 0, gid)

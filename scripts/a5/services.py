@@ -56,7 +56,7 @@ def materials(host):
 
 def steps(host):
     if getattr(host, "c", {}).get("iamKind") == "existing-iam":
-        return EXTERNAL_STEPS
+        return (*EXTERNAL_STEPS[:-2], "caddy", "avvio", "salute") if "tls" in getattr(host, "cfg", {}) else EXTERNAL_STEPS
     if "tls" in getattr(host, "cfg", {}):
         return (*STEPS[:-2], "caddy", "avvio", "salute")
     return STEPS
@@ -505,7 +505,7 @@ class Host:
         if "tls" in self.cfg:
             from scripts.a5 import tls_pubblico
             t = self.cfg["tls"]
-            require(local and self.site["iamPort"] == self.site["gatewayPort"] == 443
+            require(self.site["iamPort"] == self.site["gatewayPort"] == 443
                     and (t["api"], t["iam"]) == (self.site["domain"], self.site["iamHost"])
                     and self.site["recovery"]["caddy"] == tls_pubblico.recovery(self.c["generation"], self.c["network"]),
                     "Controllare i due nomi, la porta e l'inventario Caddy")
@@ -766,16 +766,35 @@ class Host:
 
     def authorization(self, final):
         # The operator attests the actual publication, not just receipt of a job.
+        if final and not self.local and not (self.work/"bootstrap-session.verified").exists():
+            self.authorization(False)
         name = "active" if final else "bootstrap"
         path = self.created/"authorization.json"
         plan = load(path)
         pin = contract.digest(dict(stage=name, installation=self.plan, authorization=plan))
         approval = self.work/("human-"+name+".sha256")
         if not approval.exists():
-            print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
+            if self.local:
+                print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
+            else:
+                from scripts.a5 import ingresso
+                ingresso.prepare(self)
+                print("Ingresso amministrativo verificato. Usare ingresso.py nella fase",
+                      "attiva" if final else "persona e bootstrap")
             raise TimeoutError
         m.checked_file(approval, mode=0o600)
         require(approval.read_text().strip() == pin, "Riesaminare autorizzazione HUMAN "+name)
+        if not self.local:
+            require(not (self.work/"ritorno-ths.json").exists(), "Riprendere ingresso.py per ritirare il callback THS")
+            decision = private(str(self.work/"pubblica.decision.json"))
+            view = decision["view"]
+            require(view["installation"] == self.plan and view["action"] == "pubblica"
+                    and view["request"]["bundle"] == plan["bundle"] and decision["sha256"] == contract.digest(view),
+                    "Riconciliare la decisione iniziale con la politica")
+            if final:
+                outcome = private(str(self.work/"attiva.json"))
+                require(outcome["installation"] == self.plan and outcome["result"]["action"] == "ALIGNED"
+                        and outcome["proposal"]["state"] == "PUBLISHED", "Verificare la pubblicazione THS")
         temporary, closed = bootstrap_state(self, plan)
         if temporary:
             print("Rimuovere lo scope di bootstrap dal client THS")
@@ -789,6 +808,8 @@ class Host:
             print("Chiudere la sessione THS del bootstrap e riprendere")
             raise TimeoutError
         base.put(receipt, stamp)
+        if final and not self.local:
+            base.put(self.work/"ingresso.ristretto", stamp)
 
     def local_steps(self, batch, *, opening):
         for _ in range(len(d213.MODULES)+3):
@@ -881,7 +902,7 @@ class Host:
                     "Verificare le cinque ricevute di bootstrap")
             base.database_files(batch)
             service.postgres(batch["instanceReceipt"]["postgresCid"])
-            if pending == "catalogo" or (self.local and pending == "moduli"):
+            if pending == "catalogo" or pending == "moduli":
                 # Power may have failed before the reader's finally block.
                 # Close it as soon as PostgreSQL is back, even if IAM must wait.
                 from scripts.a5 import lettura
