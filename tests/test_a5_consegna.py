@@ -625,3 +625,14 @@ class LocalExecutor(unittest.TestCase):
         plan.assert_called_once()
         self.assertEqual(apply.call_count,2)
         self.assertEqual(apply.call_args.args[1],digest(body))
+        # The first refusal can be lost with the connection. Every later attempt reads it back.
+        apply.return_value = dict(status="HELD",reason="READINESS_NOT_UP")
+        with self.assertRaisesRegex(Exception,"READINESS_NOT_UP"):
+            local_a2.execute(host,cfg,final,flow,state)
+        for _ in range(2):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaises(kit.Stop) as stopped:
+                local_a2.execute(host,cfg,final,flow,state)
+            self.assertEqual(output.getvalue(),"Codice READINESS_NOT_UP\n")
+            self.assertEqual(kit.diagnostics.reason(stopped.exception),"READINESS_NOT_UP")
+        self.assertEqual(apply.call_count,3)

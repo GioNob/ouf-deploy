@@ -514,7 +514,7 @@ def diagnostics(lines):
              ("Risorse insufficienti", "risorse"), ("Custode sintetico:", "custode"), ("Verificare il comando", "comando"),
              ("Verifica della macchina", "input"), ("Verificare la consegna", "supporto"),
              ("Fermo. APT", "apt"), ("Fermo. Verificare distinta", "distinta"),
-             ("Fermo. A2", "a2"), ("Fermo. Comando", "comando"),
+             ("Fermo. Comando", "comando"),
              ("Fermo. Verificare la prima emissione", "certificati"),
              ("Fermo. Verificare sincronizzazione", "clock"), ("Fermo.", "piano"),
              ("Controllare input", "input"), ("In attesa", "attesa"),
@@ -542,11 +542,8 @@ def diagnostics(lines):
             result["log"].append(line)
         if re.fullmatch(r"Motivo [A-Z][A-Z0-9_]{1,59}", line):
             result["code"] = line.split()[1]
-        code = re.search(r"\(([^()]*)\)([.] Contesto: (.*))?$", line) if line.startswith("Fermo. A2") else None
-        if code:
-            found = "Codice "+code[1]
-            if re.fullmatch(CODE, found):
-                result["log"].append(found)
+        if re.fullmatch(CODE, line):
+            result["log"].append(line)
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
                 result["reason"] = code
