@@ -122,10 +122,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def position(exc):
     """Where our own code refused, innermost last. File names and lines only, never values."""
-    frames = [Path(f.filename) for f in traceback.extract_tb(exc.__traceback__)]
-    lines = [f.lineno for f in traceback.extract_tb(exc.__traceback__)]
-    ours = [f"{path.name}:{line}" for path, line in zip(frames, lines) if path.is_relative_to(ROOT)]
-    return " ".join(ours[-3:]) or "-"
+    while exc.__cause__ is not None:
+        exc = exc.__cause__
+    rows = [(Path(f.filename), f.lineno) for f in traceback.extract_tb(exc.__traceback__)]
+    return " ".join(f"{path.name}:{line}" for path, line in rows[-6:] if path.is_relative_to(ROOT)) or "-"
 
 
 def transient(exc):

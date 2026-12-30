@@ -23,9 +23,17 @@ LIMITS = {
 }
 
 
-def compare(role, actual):
+# The disposable bench shares 16 GiB with the runner and brings its own etcd.
+# A5 always declares etcd (recovery.a5_keys), so a real site never gets these.
+BENCH = {"iam": 1024}
+RESERVE, BENCH_RESERVE = 2048, 1024
+
+
+def compare(role, actual, bench=False):
     require(role in LIMITS, "Minimi mancanti per "+role)
     memory, pids, cpus = LIMITS[role]
+    if bench:
+        memory = BENCH.get(role, memory)
     h = protections.normalized(actual)
     require(h.get("SecurityOpt") == ["no-new-privileges"] and not h.get("Privileged")
             and h.get("CapDrop") == ["ALL"]
@@ -47,10 +55,10 @@ def inventory(spec, *, site, bench=False):
         expected.remove("etcd")
     if "caddy" not in site["recovery"]:
         expected.remove("caddy")
-    require(spec["services"].keys() == expected and spec["reserveMiB"] >= 2048,
+    require(spec["services"].keys() == expected and spec["reserveMiB"] >= (BENCH_RESERVE if bench else RESERVE),
             "Inventario o riserva non conforme")
     for role, row in spec["services"].items():
-        compare(role, protections.host(role, row["memoryBytes"]))
+        compare(role, protections.host(role, row["memoryBytes"]), bench)
 
 
 def applications(site, profiles, readers, directory, gateway, instance):
