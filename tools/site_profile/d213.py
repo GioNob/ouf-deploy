@@ -136,19 +136,19 @@ def inputs(site, folder, inbox=None):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 132, "135"),
-        "udp": ("UDP", "ouf_udp", 95, "96"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 135, "138"),
+        "udp": ("UDP", "ouf_udp", 97, "98"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
-        "semantic": ("SEM", "ouf_sem", 61, "61")}
+        "semantic": ("SEM", "ouf_sem", 62, "62")}
 
 
 MCP_REQUIRED = "042_iam_probe.sql"
 
 
 def required_migrations(module, scripts):
-    required = {"onboarding": {"V135__quarantine_reminder.sql"},
-                "udp": {"V94__lot_row_quarantine.sql", "V96__lake_shadow_verification.sql"},
-                "semantic": {"V61__tls_probe_schedule.sql"}}
+    required = {"onboarding": {"V138__csv_references.sql"},
+                "udp": {"V94__lot_row_quarantine.sql", "V98__reference_governance.sql"},
+                "semantic": {"V62__reference_definitions.sql"}}
     missing = required.get(module, set()).difference(scripts)
     require(not missing, "Migrazioni mancanti " + module + " " + ", ".join(sorted(missing)))
 

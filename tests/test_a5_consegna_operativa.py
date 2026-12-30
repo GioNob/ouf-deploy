@@ -124,11 +124,12 @@ class Operazioni(unittest.TestCase):
             paths = [root+"migration/V"+str(i)+"__ok.sql" for i in range(1,count)]
             paths.append(root+"migration/V"+last+"__ok.sql")
             if role == "onboarding":
-                paths[-1] = root+"migration/V135__quarantine_reminder.sql"
+                paths[-1] = root+"migration/V138__csv_references.sql"
             if role == "udp":
-                paths[-2:] = [root+"lot/V94__lot_row_quarantine.sql",root+"migration/V96__lake_shadow_verification.sql"]
+                paths[93] = root+"lot/V94__lot_row_quarantine.sql"
+                paths[-1] = root+"migration/V98__reference_governance.sql"
             if role == "semantic":
-                paths[-1] = root+"migration/V61__tls_probe_schedule.sql"
+                paths[-1] = root+"migration/V62__reference_definitions.sql"
             def get(endpoint):
                 self.assertEqual(endpoint, "/git/trees/"+"c"*40+"?recursive=1")
                 return dict(truncated=False,tree=[dict(path=p,type="blob",sha="d"*40) for p in paths])
