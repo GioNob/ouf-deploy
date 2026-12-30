@@ -579,9 +579,9 @@ class Lab(unittest.TestCase):
             args = app.start.call_args.args[1]
             self.assertIn("--entrypoint",args)
             self.assertIn("--listen-client-urls=http://192.0.2.9:3001",args)
-            with self.assertRaises(TimeoutError):
-                app.apisix(True,None)
-            self.assertEqual(app.apisix(True,None),PIN)
+            with patch.object(endpoints.time, "sleep"):  # The refused listener is awaited in place.
+                self.assertEqual(app.apisix(True,None),PIN)
+            self.assertEqual(listener.call_count,2)
             listener.assert_called_with(table)
 
     def test_workflow_no_exports(self):
