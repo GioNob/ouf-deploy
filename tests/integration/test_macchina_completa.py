@@ -20,7 +20,7 @@ import custode_macchina as custode
 import macchina_guest as guest
 import prova_macchina as bench
 import test_prova_macchina as fixture
-from scripts.a5 import consegna, destinazione, endpoints, lettura, machine, services
+from scripts.a5 import consegna, destinazione, endpoints, lettura, machine, ripresa, services
 from tools.module_release import postgres
 from tools.site_profile import access
 
@@ -277,6 +277,25 @@ class Lab(unittest.TestCase):
             postgres.application_identity(p,dict(State=dict(Pid=1)),SimpleNamespace(hostname="db",port=1,password=None),"192.0.2.3")
             env = run.call_args.kwargs["env"]
             self.assertEqual((env["PGSSLMODE"],env["PGSSLROOTCERT"]),("verify-full",bind["source"]))
+
+    def test_the_rehearsal_follows_the_custody_step_of_the_guide(self):
+        media, lab = self.work/"supporto", self.work/"prova"
+        media.mkdir(), lab.mkdir()
+        guide = (consegna.REPO/"docs/INSTALLARE_OUF.md").read_text(encoding="utf-8")
+        self.assertIn(ripresa.CUSTODY_COPY, guide)
+        (media/"INSTALLARE_OUF.md").write_text(guide, encoding="utf-8")
+        with patch.object(guest, "MEDIA", media), patch.object(guest, "LAB", lab), \
+                patch.object(guest.os, "sync", create=True), \
+                patch.object(guest.sp, "check_output", return_value="/root/consegna.Ab12Cd34\n") as copy:
+            self.assertEqual(guest.custody(), Path("/root/consegna.Ab12Cd34"))
+            self.assertEqual(guest.custody(), Path("/root/consegna.Ab12Cd34"))
+            copy.assert_called_once()
+            self.assertEqual(copy.call_args.kwargs["cwd"], media)
+            (lab/"consegna").unlink()
+            copy.return_value = "/tmp/altrove\n"
+            with self.assertRaises(ValueError):
+                guest.custody()
+            self.assertFalse((lab/"consegna").exists())
 
     def test_redaction_both_sides_and_archive(self):
         marker = "DO_NOT_PRINT"

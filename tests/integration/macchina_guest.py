@@ -87,6 +87,23 @@ def effect(root, phase):
     return True
 
 
+def custody():
+    """The medium is gone after a reboot. Follow the guide: its own command makes the private copy."""
+    chosen = LAB/"consegna"
+    if not chosen.exists():
+        command, = [line for line in (MEDIA/"INSTALLARE_OUF.md").read_text(encoding="utf-8").splitlines()
+                    if line.startswith("umask 077 && CONSEGNA=$(mktemp -d /root/consegna.")]
+        copied = Path(sp.check_output(["bash", "-ec", command], cwd=MEDIA, text=True, timeout=1800).strip())
+        require(copied.parent == Path("/root") and copied.name.startswith("consegna."))
+        # Written last: a power cut during the copy starts a new one.
+        os.sync()
+        partial = chosen.with_suffix(".tmp")
+        partial.write_text(str(copied))
+        os.replace(partial, chosen)
+        os.sync()
+    return Path(chosen.read_text())
+
+
 def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
     mount()
     if identity != "-":
@@ -106,6 +123,7 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
     else:
         sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
                cwd=MEDIA, stdout=sp.DEVNULL, check=True, timeout=600)
+    folder = MEDIA if small else custody()
     args = ["bash", "./installa.sh"]
     if small:
         args.append("prepara" if prepare else phase)
@@ -114,7 +132,7 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
         root = Path(read(MEDIA/"macchina.json")["paths"]["root"])
         journals += (root/"journal/servizi.json",)
     with (LOG.open("wb") if identity != "-" else open(os.devnull, "wb")) as log, sp.Popen(
-            args, cwd=MEDIA, stdout=log, stderr=sp.STDOUT if identity != "-" else None,
+            args, cwd=folder, stdout=log, stderr=sp.STDOUT if identity != "-" else None,
             env=dict(os.environ, PYTHONUNBUFFERED="1"), stdin=sp.DEVNULL) as child:
         if phase != "-":
             deadline = time.monotonic() + 6600
