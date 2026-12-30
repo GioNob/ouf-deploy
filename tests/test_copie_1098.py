@@ -60,9 +60,15 @@ class Guasti(unittest.TestCase):
             host.verify_iam(info)
 
     def test_auxiliary_inactive(self):
-        with patch.object(host,"command",return_value="inactive"):
-            with self.assertRaises(BlockingIOError):
-                host.auxiliaries(self.info["enabled"])
+        for state in ("ActiveState=inactive\nType=notify\nResult=success",
+                      "ActiveState=failed\nType=oneshot\nResult=exit-code", ""):
+            with self.subTest(state), patch.object(host,"command",return_value=state):
+                with self.assertRaises(BlockingIOError):
+                    host.auxiliaries(self.info["enabled"])
+
+    def test_finished_oneshot(self):
+        with patch.object(host,"command",return_value="Type=oneshot\nResult=success\nActiveState=inactive"):
+            host.auxiliaries(self.info["enabled"])
 
     def test_code_only(self):
         from scripts.a5 import destinazione
@@ -223,7 +229,7 @@ class Guasti(unittest.TestCase):
             if "ouf-permessi-csv.service" in args:
                 cli.save(policy, dict(state="REVIEW", reason="Permesso tecnico revocato o identità di servizio diversa"))
                 raise TimeoutError
-            return "active"
+            return "ActiveState=active"
         cli.save(host.RESUME, [host.BOOT,"ouf-permessi-csv.service","ouf-guardian.timer"])
         with patch.object(host, "command", side_effect=command) as run, \
                 patch.object(host.time,"sleep", side_effect=AssertionError("retry")):
@@ -231,7 +237,7 @@ class Guasti(unittest.TestCase):
                 host.restart_until_ready((1,2))
             self.assertEqual(cli.read_json(host.RESUME)["pending"],["ouf-permessi-csv.service"])
             run.side_effect = None
-            run.return_value = "active"
+            run.return_value = "ActiveState=active"
             host.restart_until_ready((1,2))
         self.assertFalse(host.RESUME.exists())
         self.assertEqual(sum("/usr/local/sbin/ouf-accendi" in c.args for c in run.call_args_list),1)

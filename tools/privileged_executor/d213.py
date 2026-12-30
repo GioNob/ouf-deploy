@@ -341,6 +341,24 @@ def reopen(cfg, state, run, pin, until):
     save(path, dict(plan=pin, until=until, previous=before["until"]), replace=True)
 
 
+def next_step(state, run):
+    """A job which expired before its claim has no authorised rerun. It needs one new dispatch."""
+    parent = state / run
+    if not (parent / "bootstrap.result").exists():
+        return f"Riprendere i job falliti del run {run}."
+    for name in ORDER[2:]:
+        if name in ORDINARY and (state / ("module-" + name + ".installed")).exists():
+            continue
+        slot = parent / (name + ".run")
+        if slot.exists() and name == "gateway-AVVIO" and any(
+                (parent / (later + ".run")).exists() for later in ORDER[ORDER.index(name)+1:]):
+            continue
+        if slot.exists():
+            return f"Passo {name}, riprendere i job falliti del run {read(slot)['run']}."
+        return f"Passo {name}, avviare un run nuovo con window_run {run}. Il run fallito non aveva effetti."
+    return "Tutti i passi hanno una ricevuta."
+
+
 def bind_window(cfg, state, req, origin):
     parent = state / req["windowRun"]
     gateway_step = req.get("operation") == "gateway-release"
@@ -516,6 +534,7 @@ if __name__ == "__main__":
         with trusted(STATE.parent / "lock", private=True).open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             reopen(complete_policy(STATE.parent), STATE, args.run, args.digest, args.until)
+            following = next_step(STATE, args.run)
     except (BlockingIOError, TimeoutError, Waiting):
         print("A2 occupato o verifica rinviata. Ripetere lo stesso comando.")
         sys.exit(75)
@@ -524,4 +543,4 @@ if __name__ == "__main__":
               "Verificare piano, ricevute, run attivo e scadenza UTC. Conservare i giornali.")
         sys.exit(2)
     print("Finestra aperta fino a", args.until, "per il piano", args.digest,
-          "Riprendere i lavori originali dal primo passo incompleto.")
+          following)

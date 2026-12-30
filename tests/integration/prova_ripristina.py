@@ -685,7 +685,7 @@ class Interruzioni(unittest.TestCase):
             log.append(args[0])
             if args[0].endswith("accendi") and log.count(args[0]) < 3:
                 raise Held("READINESS_NOT_UP")
-            return "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
+            return "ActiveState=active" if "ouf-guardian.timer" in args and "ActiveState" in args else "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
         self.use(patch.object(host,"command",command))
         self.use(patch.object(identity,"maintenance_lock",lock))
         delay = self.use(patch.object(host.time,"sleep"))

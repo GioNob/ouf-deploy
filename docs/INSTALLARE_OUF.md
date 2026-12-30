@@ -298,7 +298,7 @@ gh run view -R "${REPO:?}" "${RUN:?}"
 gh run rerun -R "${REPO:?}" "${RUN:?}" --failed
 ```
 
-Se il lavoro è in coda, controlla il runner. Se compare `WINDOW_EXPIRED`, il custode apre la [finestra successiva](OUF_FINESTRA_TECNICA.md#finestra-successiva) con il run delle banche, l'impronta del piano e la nuova fine UTC. Riprendi solo i job falliti del run interrotto. Con stato incerto o rifiuto conserva ricevute e giornali e verifica gli effetti. Non inviare un duplicato. [Decisioni della finestra](OUF_FINESTRA.md).
+Se il lavoro è in coda, controlla il runner. Se compare `WINDOW_EXPIRED`, il custode apre la [finestra successiva](OUF_FINESTRA_TECNICA.md#finestra-successiva) con il run delle banche, l'impronta del piano e la nuova fine UTC. Il comando di apertura dice se riprendere i job falliti di un run o avviarne uno nuovo. Con stato incerto o rifiuto conserva ricevute e giornali e verifica gli effetti. Non inviare un duplicato. [Decisioni della finestra](OUF_FINESTRA.md).
 
 ## Permessi
 

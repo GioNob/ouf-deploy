@@ -468,13 +468,21 @@ class IncompleteCoverage(BlockingIOError):
         super().__init__("INCOMPLETE_COVERAGE")
 
 
+def settled(unit):
+    """A finished oneshot is inactive by design. Its last result is the proof."""
+    rows = dict(line.split("=", 1) for line in command(
+        "systemctl", "show", unit, "-p", "ActiveState", "-p", "Type", "-p", "Result").splitlines() if "=" in line)
+    return rows.get("ActiveState") == "active" or (
+        rows.get("ActiveState") == "inactive" and rows.get("Type") == "oneshot" and rows.get("Result") == "success")
+
+
 def auxiliaries(enabled, *, pending=None):
     missing = []
     for unit in companions(enabled):
         try:
             if pending is None or unit in pending:
                 command("systemctl", "start", unit, wait=True, timeout=90)
-            if command("systemctl", "show", unit, "-p", "ActiveState", "--value") == "active":
+            if settled(unit):
                 continue
         except (OSError, subprocess.SubprocessError, Held):
             pass

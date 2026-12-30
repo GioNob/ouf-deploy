@@ -161,7 +161,7 @@ class Site(unittest.TestCase):
         log = []
         def command(*args,**kwargs):
             log.append(args)
-            return "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
+            return "ActiveState=active" if "ouf-guardian.timer" in args and "ActiveState" in args else "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
         self.use(patch.object(host,"command",command))
         self.use(patch.object(host.cold,"seal",side_effect=Held("CAPTURE_FREE_SPACE")))
         with self.assertRaises(Held):

@@ -731,6 +731,7 @@ class Pipeline(unittest.TestCase):
                 executor.active(state, state/"123", plan)
                 executor.check_deadline(req)
                 self.assertEqual(store.read(state/"123/approvals"), ["apply"])
+                self.assertIn("onboarding, avviare un run nuovo con window_run 123", executor.next_step(state, "123"))
                 self.assertEqual(mandate.digest(store.read(state/"123/bootstrap.result")), stamp)
                 with patch("time.time", return_value=4200000000), self.assertRaises(mandate.Held):
                     executor.active(state, state/"123", plan)
@@ -843,6 +844,7 @@ class Pipeline(unittest.TestCase):
             with patch.dict(cfg,commit="0"*40), self.assertRaisesRegex(mandate.Held,"WINDOW_PARENT_DRIFT"):
                 executor.reopen(cfg,state,"123",claim["window"],"2105-01-01T00:00:00Z")
             executor.reopen(cfg,state,"123",claim["window"],"2105-01-01T00:00:00Z")
+            self.assertIn("onboarding, riprendere i job falliti del run 124", executor.next_step(state, "123"))
             self.assertEqual(invoke(req, 2)["status"], "RETRY")
             self.assertEqual(store.read(state/"123/onboarding.run"),claim)
         self.assertEqual(invoke(req, 3)["status"], "RETRY")

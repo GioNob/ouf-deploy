@@ -70,7 +70,7 @@ python3 -I -B /opt/ouf-a2/lib/d213.py "${WINDOW_RUN:?}" "${PIANO:?}" "${END:?}"
 
 A2 prende il blocco dell'esecutore, ricostruisce il piano, confronta le approvazioni presenti, l'attivazione e le ricevute già pubblicate. Registra la scadenza successiva separatamente senza riscrivere il piano. Il comando è ripetibile con gli stessi dati. Con 75 attendi e ripeti. Una finestra chiusa da un ritorno resta chiusa. Se cambia l'oggetto approvato occorrono un nuovo piano e la relativa approvazione.
 
-Dopo la conferma riprendi i soli job falliti del run interrotto con `gh run rerun "$RUN" --failed`. Mantieni l'input originale e `window_run`. Se mancava la prima approvazione, completala. Le approvazioni acquisite rimangono valide per lo stesso piano. Ogni fase riconcilia gli effetti incompleti con il proprio giornale e verifica la scadenza prima di scrivere. Se manca persino il piano, verifica che non esistano effetti prima di iniziare una nuova pianificazione.
+Il comando dice qual è il primo passo incompleto. Se il passo ha già un run registrato riprendi i soli job falliti con `gh run rerun "$RUN" --failed`. Se il suo piano è scaduto prima della registrazione avvia un run nuovo dello stesso workflow con lo stesso `window_run`. Mantieni l'input originale e `window_run`. Se mancava la prima approvazione, completala. Le approvazioni acquisite rimangono valide per lo stesso piano. Ogni fase riconcilia gli effetti incompleti con il proprio giornale e verifica la scadenza prima di scrivere. Se manca persino il piano, verifica che non esistano effetti prima di iniziare una nuova pianificazione.
 
 ### Gateway privato al passo 11
 
