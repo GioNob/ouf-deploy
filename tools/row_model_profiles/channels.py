@@ -7,7 +7,8 @@ from . import ROOT, load, require
 FOLDER = ROOT / "profiles/row-model"
 TEMPLATE = "$CSV"
 # When a channel may be missing. Which channels exist is written only in the shared files.
-OPTIONAL = {"CUSTODY", "VISIBILITY", "DISTINCT", "DECISION"}
+REFERENCES = {"REFERENCES", "REFERENCE_PREVIEW", "REFERENCE_DEFINITION"}
+OPTIONAL = {"CUSTODY", "VISIBILITY", "DISTINCT", "DECISION"} | REFERENCES
 PERIODIC = {"PREFLIGHT", "INSTALLED", "HEAD"}
 TEMPLATE_ONLY = {"CUSTODY"}
 
@@ -56,6 +57,8 @@ def catalogue(source, folder=FOLDER):
 def required(rows, source, present, visibility):
     """Paths that the file must hold. A periodic source brings all its reads or none."""
     skipped = set(OPTIONAL)
+    if any(rows[path]["operation"] in REFERENCES for path in present):
+        skipped -= REFERENCES
     if visibility and source == TEMPLATE:
         skipped.discard("VISIBILITY")
     if source != TEMPLATE and not any(rows[path]["operation"] in PERIODIC for path in present):

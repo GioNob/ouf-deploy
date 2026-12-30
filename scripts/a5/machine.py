@@ -82,6 +82,9 @@ def matches(pattern, value):
 
 def validate(c):
     spec = model()
+    if isinstance(c, dict) and "meaningVerification" in c:
+        spec["meaningVerification"] = True
+        require(c["meaningVerification"] is True, "Verifica privata dei termini incoerente")
     if isinstance(c, dict) and "iamClients" in c:
         spec["iamClients"] = ""
         require(c.get("iamKind") == "existing-iam" and matches(r"/[A-Za-z0-9_./-]+", c["iamClients"])
@@ -234,11 +237,13 @@ def publish_directory(dest, build):
         seed.sync_directory(dest.parent)
 
 
-def material_groups(kind):
+def material_groups(kind, *, meaning=False):
     from tools.site_profile.evidence import PROFILES
     roles = [*MODULES, *PROFILES, "authorization", "identity", "ths", "gateway", "human", "control", "certificates"]
     if kind == "keycloak-ouf":
         roles.append("master")
+    if meaning:
+        roles.append("meaning")
     groups = dict.fromkeys(ACCESS_SECRETS, 0)
     groups.update({"clients/"+role: 0 for role in roles})
     for module, names in dict(mcp=("mcp-client", "mcp-fingerprint"), onboarding=("onboarding-private-value",),
@@ -249,10 +254,10 @@ def material_groups(kind):
     return groups
 
 
-def materials(kind, existing=None, *, clients=None):
+def materials(kind, existing=None, *, clients=None, meaning=False):
     aliases = {"gateway-oidc": "gateway", "mcp-client": "mcp", "identity": "identity",
                "onboarding-private-value": "ths"}
-    groups = material_groups(kind)
+    groups = material_groups(kind, meaning=meaning)
     aliases.update({name: name[7:] for name in groups if name.startswith("client-")})
     items = {}
     for name, gid in groups.items():
@@ -515,7 +520,7 @@ def build_root(c, ca, stage, plan, network_id):
     if clients:
         seed.trusted(clients)
         private_directory(clients)
-    for name, (value, gid) in materials(c["iamKind"], clients=clients).items():
+    for name, (value, gid) in materials(c["iamKind"], clients=clients, meaning=c.get("meaningVerification", False)).items():
         path = stage/name
         path.write_bytes(value)
         os.chown(path, 0, gid)
@@ -575,7 +580,7 @@ def verify_root(c, ca, root, plan, *, table_pin=None):
         require(checked_file(root/"inbox"/name, mode=0o600) == original["files"][name] == pins[name],
                 "Verificare le copie iniziali della fiducia TLS")
     verify_trust(root, c["generation"], pins, table_pin)
-    for name, gid in material_groups(c["iamKind"]).items():
+    for name, gid in material_groups(c["iamKind"], meaning=c.get("meaningVerification", False)).items():
         items[name] = checked_file(root/name, gid, 0o440 if gid else 0o400)
         require((root/name).stat().st_size == (32 if name in ("fingerprint", "csv-semantic")
                 else 44 if name in ("udp-private-value", "udp-recovery-cursor") else 64), "Formato dei materiali cambiato")

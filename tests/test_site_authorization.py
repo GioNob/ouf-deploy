@@ -18,7 +18,7 @@ from tools.site_profile.authorization_step import check_policy, next_action
 PUBLISHED = "96e11f918e7fc9bf6b68347e9a638f112bf19581d54d70962b05737a6bfff03f"
 
 ROLES = dict(titolare="csv", vocabolari="esperto", openData="csv",
-             scadenza="archivio", amministratore="custode", lettore="lettura")
+             riferimenti="riferimenti", scadenza="archivio", amministratore="custode", lettore="lettura")
 
 
 class Authorization(unittest.TestCase):
@@ -383,7 +383,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.plan["confirmations"], 1)
         change = card["arguments"]
         self.assertEqual(change["operation"], "INSTALL_CSV_POLICY")
-        self.assertEqual(len(change["entries"]), 11)
+        self.assertEqual(len(change["entries"]), 13)
         self.assertEqual([x.get("grantId") for x in change["entries"][4:6]], ["csv-draft-v2", "csv-execution-v2"])
         self.assertTrue(all(x["reason"] for x in change["entries"]))
         post = self.advance()
@@ -419,7 +419,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.current()["approvalPath"], self.status["approvalPath"])
         self.q.update(state="REJECTED",revision=1)
         self.status.update(state="REJECTED",revision=1,reviewOutcome="CHANGES_REQUESTED",
-                           feedback=dict(entry=4,comment="confirm\n$(exit)"))
+                           feedback=dict(entry=13,comment="confirm\n$(exit)"))
         result = self.current()
         self.assertEqual(result["action"], "CHANGES_REQUESTED")
         self.assertEqual(result["untrustedFeedback"], self.status["feedback"])
@@ -651,7 +651,7 @@ class Authorization(unittest.TestCase):
             self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope],
                              [plan["clients"]["onboarding"]])
         self.assertEqual(plan["confirmations"], 1)
-        self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 11)
+        self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 13)
         self.assertIn("ouf.authorization.bootstrap.superadmin-role="+site["authorization"]["roles"]["amministratore"],
                       (self.stage / "onboarding.properties").read_text())
         for page in human.MATRIX:

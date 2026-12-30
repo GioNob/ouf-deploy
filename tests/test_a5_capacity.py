@@ -248,6 +248,20 @@ class Readers(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "produttore"):
                 endpoints.inventory("onboarding", buf.getvalue(), {})
 
+    def test_review_and_metadata_producers(self):
+        from tools.site_profile import first_features as f
+        buf = BytesIO()
+        with ZipFile(buf, "w") as jar:
+            for name in ("ReferenceScheduler", "ReferenceDelivery"):
+                jar.writestr("BOOT-INF/classes/sample/"+name+".class", b"fixture")
+        with patch.object(endpoints, "annotations", return_value=({}, [])):
+            with self.assertRaisesRegex(ValueError, "ReferenceReview"):
+                endpoints.inventory("onboarding", buf.getvalue(), {})
+            with patch.dict(f.FEATURES, references=(False, *f.FEATURES["references"][1:])):
+                endpoints.inventory("onboarding", buf.getvalue(), {})
+                with self.assertRaisesRegex(ValueError, "MeaningMetadata"):
+                    endpoints.inventory("onboarding", buf.getvalue(), {}, live=True)
+
     def test_missing_lot_reader(self):
         buf = BytesIO()
         with ZipFile(buf, "w") as jar:

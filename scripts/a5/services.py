@@ -45,6 +45,12 @@ def materials(host):
         require(ontopia.file_hash(path) == load(host.draft/"d213.json")["access"]["files"][name],
                 "Directory dei certificati discordanti")
         run("systemd-tmpfiles", "--create", path)
+    if "liveCatalog" in host.site:
+        root = host.root/"meaning-tokens"
+        root.mkdir(mode=0o700, exist_ok=True)
+        seed.trusted(root)
+        os.chown(root, 0, host.site["access"]["certificates"]["gateway"]["uid"])
+        root.chmod(0o750)
     base.provision(host.root, gateway, host.draft, host.issue)
     control.prepare(host.site, gateway, host.work, host.issue)
     evidence.prepare(host, load(host.draft/"d213.json"))
@@ -436,6 +442,7 @@ class Host:
         a, pg = s["access"], s["postgres"]
         storage = a["storage"]
         net = c["network"]
+        require(c.get("meaningVerification", False) == ("liveCatalog" in s), "Verifica privata dei termini incoerente")
         require(all(s[k] == c[k] for k in ("domain","iamHost")) and s["root"] == str(self.root)
                 and a["iamKind"] == c["iamKind"] and storage["generation"] == c["generation"]
                 and a["installationId"] == c["generation"] and pg["network"] == net

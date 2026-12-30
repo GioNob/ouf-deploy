@@ -106,10 +106,13 @@ if first_features.enabled("references"):
     OUTBOUND["onboarding"].extend(("ouf.udp.onboarding.references.preview", "ouf.udp.onboarding.references.write",
                                    "ouf.semantic.reference-definition.read"))
     # Semantic authorizes the definition itself, independently of the CSV execution grant.
-    STABLE.append(("onboarding", "ouf.semantic.reference-definition.read", "semantic.reference-definition", "SEMANTIC"))
+    STABLE.extend((role, "ouf.semantic.reference-definition.read", "semantic.reference-definition", "SEMANTIC")
+                  for role in ("onboarding", "udp"))
     ROLES["riferimenti"] = ("Responsabile riferimenti", "Esamina i dubbi fra elenchi",
                             "La decisione richiede anche l'autorità sul singolo gruppo.",
                             " ".join((*human.REFERENCE_PAGE.read, *human.REFERENCE_PAGE.decide)))
+# One role catalogue, two CSV policies and one entry per stable grant.
+POLICY_ENTRIES = 3 + len(STABLE)
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
@@ -300,7 +303,7 @@ def prepare(site, onboarding, mcp, gateway):
             "Matrice degli scambi discordante")
     from .continuity import publication
     from .csv_config import mcp_features
-    _, tools = publication(mcp/"internal/manifest/capabilities.json", mcp_features())
+    _, tools = publication(mcp/"internal/manifest/capabilities.json", mcp_features(site))
     required = tool_scopes(tools, {k: entries[k]["descriptor"] for k in humans})
     access.same_scopes(required, a["humanScopes"], "Authorization e chatbot")
     schema = load(onboarding / "contracts/row-control-routes.schema.json")
@@ -312,6 +315,19 @@ def prepare(site, onboarding, mcp, gateway):
         row = {k: props[k]["const"] for k in keys}
         if access.control_enabled(row["operation"]):
             contract.append(dict(row, path=props["url"]["pattern"].removesuffix("$")))
+    if first_features.enabled("references"):
+        # RowControlGateway validates these commands separately in older Onboarding versions.
+        # Check the publisher's pinned schema even when Onboarding also declares them.
+        from tools.row_model_profiles import H
+        from tools.row_model_profiles.vectors import PINS
+        published = load(gateway / "contracts/row-control-routes.schema.json")
+        require(H(published) == PINS["row-control-routes.schema"], "Contratto Gateway dei collegamenti discordante")
+        if not any(row["operation"] in access.channels.REFERENCES for row in contract):
+            for rule in published["properties"]["routes"]["items"]["then"]["oneOf"]:
+                props = rule["properties"]
+                if props["operation"]["const"] in access.channels.REFERENCES:
+                    contract.append(dict({k: props[k]["const"] for k in keys},
+                                         path=props["url"]["pattern"].removesuffix("$")))
     generated = access.controls(site, access.origins(site))["routes"]
     projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
     require(sorted(map(digest, projected)) == sorted(map(digest, contract)), "Contratto rotte Onboarding")
@@ -474,7 +490,8 @@ def finish(site, ctx, staging, plan):
         scopes[role].add(descriptors[cap]["requiredScope"])
     for _, role, cap in DRAFT + EXECUTION:
         scopes[role].add(descriptors[cap]["requiredScope"])
-    require(all(not {"authority.override", "lineage.raw.read"}.intersection(values) for values in scopes.values()),
+    require(all("lineage.raw.read" not in values and ("authority.override" not in values or
+                role == "ths" and first_features.enabled("references")) for role, values in scopes.items()),
             "Permesso di governo o lettura grezza nella configurazione generale")
     require(all(BOOT not in values for values in scopes.values()), "Bootstrap permanente")
     require(access.quarantine_scopes_reserved(scopes), "Quarantene riservate al servizio Onboarding")
@@ -531,6 +548,9 @@ def check_routes(plan, routes):
                 and row["sslBundle"] == ("ingresso" if rule["producer"] == "ONBOARDING" else rule["producer"].lower())
                 and row["tokenFile"] == "/tokens/"+rule["producer"].lower()+"/"+access.control_file(rule),
                 "Rotta o credenziale CSV discordante")
+        if rule["operation"].startswith("REFERENCE"):
+            require(row.get("lookupUrl") == (row["url"]+"/lookup" if rule["operation"] == "REFERENCES" else None),
+                    "Riferimenti: recupero esito discordante")
         if rule["operation"] != "CSV_VERSION":
             actual.append((row["clientId"], row["scope"]))
     require(not catalogue and len(origins) == 1, "Rotte CSV incomplete o di origini diverse")

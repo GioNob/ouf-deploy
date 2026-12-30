@@ -119,6 +119,7 @@ class Services:
             if role in ("gateway", "public"):
                 mounts = json.loads(self.docker("inspect", "-f", "{{json .Mounts}}", cid))
                 base.verify_apisix(self.root/role, image, mounts)
+                base.verify_meaning_mount(self.s, role, mounts)
                 if role == "gateway":
                     profile.wait_mount(role, str(self.work/"oidc-waits"), mounts)
             wanted = {network, self.store["network"]} if role == "gateway" else {network}
@@ -205,7 +206,7 @@ class Services:
                 "--group-add",str(uid)]
         if private:
             base.wait_directory(self.work/"oidc-waits", profile.WAIT_DIRS[role][1])
-            args += base.oidc_args(self.work)
+            args += base.oidc_args(self.work) + base.meaning_mount(self.s)
             env = self.work/"gateway.env"
             source = Path(load(host.draft/"m8-init.json")["root"])/"config"
             keys = base.gateway_env(self.root,a["storage"],source,self.work,env, a["control"]["sources"])

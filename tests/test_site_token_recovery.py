@@ -200,7 +200,8 @@ class Recovery(unittest.TestCase):
         from tools.semantic_policy_token_owner import producer
         self.enterContext(patch.object(producer.CredentialFile, "read", return_value="fixture"))
         self.enterContext(patch("socket.create_connection", side_effect=AssertionError))
-        for status, body, reason, refused in [(429, b"", "RATE", False), (503, b"", "IAM", False),
+        for status, body, reason, refused in [(408, b"", "IAM", False), (425, b"", "IAM", False),
+                                              (429, b"", "RATE", False), (503, b"", "IAM", False),
                                               (401, b'{"error":"invalid_client"}', "CLIENT", True),
                                               (400, b'{"error":"invalid_scope"}', "DENIED", True)]:
             response = BytesIO(body)

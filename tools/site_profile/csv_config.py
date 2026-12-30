@@ -69,15 +69,15 @@ def mcp(site, ctx):
         setting, = first_features.switches("picker")
         key, value = setting.split("=")
         env[key] = value
-    env.update(mcp_features())
+    env.update(mcp_features(site))
     if "nativeMode" not in site["access"]["control"]:
         # Older profiles do not publish the protected table page.
         env.pop("OUF_MCP_TABLE_REVIEW_ENABLED")
     return env
 
 
-def mcp_features():
-    env = {k:str(v).lower() for k, v in first_features.mcp_switches().items()}
+def mcp_features(site=None):
+    env = {k:str(v).lower() for k, v in first_features.mcp_switches(site).items()}
     for family in ("analysis", "mcp"):
         for option, enabled in first_features.switches(family).items():
             env[f"OUF_{family.upper()}_{option}_ENABLED"] = str(enabled).lower()
@@ -150,6 +150,8 @@ def properties(site, ctx, role):
                          if key.startswith(role+".") or role == "onboarding" and key.startswith("managed-file-picker.")})
     if first_features.enabled("references") and role in ("onboarding", "udp"):
         root[first_features.REFERENCE_PRODUCER if role == "onboarding" else first_features.REFERENCE_INPUT] = True
+    if role == "onboarding" and first_features.live_catalog(site):
+        root[first_features.MEANING_METADATA] = True
     version = first_features.enabled("csvVersion")
     periodic = first_features.enabled("periodic")
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)

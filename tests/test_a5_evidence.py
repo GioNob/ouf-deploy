@@ -38,7 +38,9 @@ class Mappings(unittest.TestCase):
             buf = BytesIO()
             with ZipFile(buf, "w") as jar:
                 jar.writestr("BOOT-INF/classes/"+root+"Adapter.class", data)
-            endpoints.inventory("onboarding", buf.getvalue(), {}, quarantine=True)
+            from tools.site_profile import first_features
+            with patch.dict(first_features.FEATURES, references=(False, *first_features.FEATURES["references"][1:])):
+                endpoints.inventory("onboarding", buf.getvalue(), {}, quarantine=True)
         for data in (b"", raw.replace(b"Service;", b"Unknown;"), raw.replace(b"true", b"nope"),
                      raw.replace(b"QuarantineChannel", b"DifferentChannelX")):
             with self.assertRaisesRegex(ValueError, "QuarantineChannel"):
@@ -103,7 +105,17 @@ class Readers(unittest.TestCase):
     def test_first_boot(self):
         from tools.site_profile import csv_config
         props = csv_config.properties(self.site, self.ctx, "udp")
-        self.assertEqual(props["ouf.udp.references.enabled"], "false")
+        self.assertEqual(props["ouf.udp.references.enabled"], "true")
+        self.assertEqual(props["ouf.udp.references.onboarding-enabled"], "true")
+        for role in ("udp", "onboarding"):
+            scope = "ouf.semantic.reference-definition.read"
+            self.assertIn(scope, self.ctx["scopes"][role])
+            self.assertIn(scope, self.ctx["producers"][role]["files"].values())
+            self.assertTrue(any(g.get("servicePrincipalId") == self.plan["clients"][role]
+                                and g["capabilityId"] == scope and g["constraints"]["resourceType"] == "semantic.reference-definition"
+                                for g in self.plan["proposals"][0]["members"]))
+        self.assertEqual([role for role, scopes in self.ctx["scopes"].items() if "authority.override" in scopes], ["ths"])
+        self.assertNotIn("authority.override", {g["capabilityId"] for g in self.plan["proposals"][0]["members"]})
         self.assertEqual(props["ouf.udp.open-data.object-url-enabled"], "true")
         self.assertEqual(props["ouf.udp.deferred-visibility.enabled"], "true")
         self.assertEqual(props["ouf.udp.deferred-visibility.csv-local-key-enabled"], "true")
@@ -117,10 +129,10 @@ class Readers(unittest.TestCase):
         self.ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"] += "/"
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             csv_config.mcp(self.site, self.ctx)
-        props["udp"]["ouf.udp.references.enabled"] = "true"
+        props["udp"]["ouf.udp.references.enabled"] = "false"
         with self.assertRaisesRegex(ValueError, "produttore"):
             surfaces.check_features(self.site, props, csv_config.mcp_features())
-        with patch.dict(first_features.FEATURES, references=(True, *first_features.FEATURES["references"][1:])):
+        with patch.dict(first_features.FEATURES, references=(False, *first_features.FEATURES["references"][1:])):
             with self.assertRaisesRegex(ValueError, "produttore"):
                 surfaces.check_features(self.site, props, csv_config.mcp_features())
 
@@ -229,6 +241,7 @@ class Readers(unittest.TestCase):
         props = dict(line.split("=", 1) for line in (stage/"onboarding.properties").read_text().splitlines())
         a = site["access"]
         decisions = {key: features.enabled(key) for key in features.FEATURES}
+        decisions["external"] = features.live_catalog(site)
         observed = {
             "openData": all(a["openData"]["switches"].values()),
             "territory": all(a["openData"][k] for k in ("stableRowIds", "includeTerritorial")),

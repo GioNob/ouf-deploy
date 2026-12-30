@@ -366,6 +366,20 @@ def wait_directory(path, uid):
     sync_dir(path.parent)
 
 
+def meaning_mount(site):
+    from .first_features import live_catalog
+    return mount(site["root"]+"/meaning-tokens", "/tokens") if live_catalog(site) else []
+
+
+def verify_meaning_mount(site, role, mounts):
+    from .first_features import live_catalog
+    source = site["root"]+"/meaning-tokens"
+    expected = [(source, "/tokens", "bind", False)] if role == "gateway" and live_catalog(site) else []
+    actual = [(m["Source"], m["Destination"], m["Type"], m.get("RW")) for m in mounts
+              if m["Destination"].split("/")[:2] == ["", "tokens"] or m["Source"] == source]
+    require(actual == expected, "Montaggio privato del token di verifica discordante")
+
+
 def oidc_args(root):
     from tools.platform_restart.profile import WAIT_DIRS
     target, uid = WAIT_DIRS["gateway"]

@@ -74,7 +74,28 @@ def versioned(name, body):
         body["labels"]["ouf-protocol"] = "MCP"
 
 
-def synthetic(folder, matrix=None, directories=None, *, certificates=False):
+def reference(name, body, ths, owner="ONBOARDING_OWNER_KEY", receipt="UDP_OWNER_KEY"):
+    from tools.privileged_executor import gateway_policy as p
+    if name not in p.REFERENCE_ROUTES:
+        return
+    plugins, labels = body["plugins"], body["labels"]
+    plugins["serverless-pre-function"] = dict(functions=["guard"])
+    if name not in p.REFERENCE_SCOPES:
+        labels["ouf-capability"] = "reference.doubt." + ("decide" if name.endswith("-decide") else "read")
+        return
+    scopes = p.REFERENCE_SCOPES[name]
+    labels["ouf-capability"] = scopes[int(name == "ths-reference-doubts-decide")]
+    labels["ouf-caller"] = "onboarding-or-udp" if name == p.REFERENCE_READ else "onboarding"
+    if name.startswith("ths-"):
+        labels.update({"ouf-caller":"human", "ouf-ths-client-id":ths})
+    if name in (p.REFERENCE_ROUTE, p.REFERENCE_ROUTE+"-preview"):
+        labels.update({"ouf-delegation-key-env":owner, "ouf-owner-key-env":receipt})
+    plugins["openid-connect"] = dict(ssl_verify=True, bearer_only=True, required_scopes=scopes)
+    plugins["serverless-post-function"] = dict(functions=["guard"])
+    plugins["proxy-rewrite"] = dict(uri=body["uri"])
+
+
+def synthetic(folder, matrix=None, directories=None, *, certificates=False, live=False):
     site = example(folder, directories, certificates=certificates)
     site["secrets"] = list(d213.ACCESS_SECRETS)
     del site["files"]["postgres.crt"]
@@ -88,6 +109,8 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
                       keytool="/jdk/keytool", cacerts="/jdk/cacerts", trustedEntries=10,
                       keytoolSha256=digest("keytool"), cacertsSha256=digest("cacerts"))
     clients = {k: "app-"+k for k in (*access.CSV, "semantic", "ths", "human", "identity")}
+    if live:
+        clients["meaning"] = "app-meaning"
     clients["mcp"] = site["client"]
     pins = {k: hashlib.sha256(("spiffe://site-next/ouf/"+k).encode()).hexdigest() for k in (*access.CSV, "semantic", "gateway", "m8", "mcp")}
     data = load(ROOT / "profiles/row-model/open-data-settings.example.json")["openData"]
@@ -138,7 +161,35 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
     from tools.privileged_executor.gateway_policy import CSV_GRANTS, ROUTES
     from tools.site_profile import first_features
     version_ids = {ROUTES[k].paths[0]: k for k in CSV_GRANTS} if first_features.enabled("csvVersion") else {}
+    if first_features.enabled("references"):
+        from tools.privileged_executor.gateway_policy import REFERENCE_ROUTES
+        for name, spec in REFERENCE_ROUTES.items():
+            route(a["privateHost"] if spec.host else site["domain"], spec.paths[0])
+            rows[-1]["id"] = name
+            body = rows[-1]["body"]
+            if not spec.host:
+                del body["host"]
+            if len(spec.paths) > 1:
+                del body["uri"]
+                body["uris"] = list(spec.paths)
+            body["methods"] = [spec.methods]
+            reference(name, body, clients["ths"])
+    if live:
+        route(a["privateHost"], ROUTES["row-model-read"].paths[0], {"ouf-owner-key-env":"ONBOARDING_OWNER_KEY"})
+        rows[-1]["id"] = "row-model-read"
+        rows[-1]["body"]["plugins"]["serverless-post-function"] = dict(functions=["MEANING_METADATA_V1"])
+        onb = site["modules"]["onboarding"]
+        rid = "mcp-semantic-discovery-request"
+        route(a["privateHost"], ROUTES[rid].paths[0], {"ouf-verify-host":onb["container"],
+              "ouf-verify-port":str(onb["port"]), "ouf-verify-key-env":"ONBOARDING_OWNER_KEY"})
+        rows[-1]["id"] = rid
+        body = rows[-1]["body"]
+        body["desc"] = first_features.MEANING_TOKEN
+        body["plugins"]["serverless-post-function"] = dict(functions=[
+            first_features.MEANING_SCOPE+" "+first_features.MEANING_PATH])
     for entry in access.controls(site, urls)["routes"]:
+        if entry["operation"].startswith("REFERENCE"):
+            continue
         if entry["operation"] == "CSV_VERSION":
             continue
         for key in ("url", "lookupUrl"):
@@ -533,7 +584,7 @@ class Access(unittest.TestCase):
     def test_batch(self):
         batch = self.build()
         routes = load(self.stage/"rotte.json")["routes"]
-        self.assertEqual(len(routes), 19)
+        self.assertEqual(len(routes), 22)
         self.assertEqual({(r["producer"], r["recipient"], r["scope"]) for r in routes
                           if r["operation"] == "QUARANTINE"}, {
             ("ONBOARDING", "UDP", "ouf.udp.lot.onboarding.quarantine.read"),
@@ -624,7 +675,7 @@ class Access(unittest.TestCase):
     def test_missing_gateway_route(self):
         original = access.gateway
         def incomplete(*args):
-            return [r for r in original(*args) if "lot-preflights" not in r["body"]["uri"]]
+            return [r for r in original(*args) if "lot-preflights" not in r["body"].get("uri", "")]
         with patch.object(access, "gateway", incomplete), self.assertRaisesRegex(ValueError, "control route"):
             self.build()
 
@@ -908,4 +959,4 @@ class SiteInventories(unittest.TestCase):
             self.assertEqual(d213.main(["--require-access", str(source), str(dest)]), 0)
             batch = load(dest / "d213.json")
             self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 370)
-            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 19)
+            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 22)

@@ -142,7 +142,7 @@ def applications(site, profiles, readers, directory, gateway, instance):
                 access.check_upstream(upstream)
                 require(upstream["nodes"][0]["port"] == site["modules"]["mcp"]["port"], "Porta MCP")
     mcp = env("mcp")
-    require(csv_config.mcp_features().items() <= mcp.items()
+    require(csv_config.mcp_features(site).items() <= mcp.items()
             and mcp["MCP_MANAGED_UPLOAD_ENABLED"] == "picker"
             and {k:v for k,v in mcp.items() if k.startswith(reprocessing.PREFIX)} == reprocessing.options(site, []),
             "Configurazione MCP")
@@ -201,6 +201,7 @@ def installed(src):
         if role in ("gateway", "public"):
             import yaml
             foundation.verify_apisix(src.base/role, image, mounts)
+            foundation.verify_meaning_mount(src.site, role, mounts)
             gateway_config(yaml.safe_load((src.base/role/"config.yaml").read_bytes()), role, src.batch["readers"])
         if role in ("gateway", "mcp"):
             from tools.platform_restart.profile import wait_mount

@@ -108,8 +108,16 @@ def token(site, staging, plan, role, member, scope, mount):
 def check(site, staging, mcp, artifact, handlers, profiles, extra):
     from . import surfaces
     result, plan, routes, service = check_tools(site, staging, mcp, artifact, handlers, profiles, extra)
-    if "liveCatalog" in site:
+    from . import first_features as features
+    if features.live_catalog(site):
         from tools.ontopia_egress import projection
+        token(site, staging, plan, "meaning", "verify", features.MEANING_SCOPE, site["root"]+"/meaning-tokens")
+        profile = load(staging/"tokens-meaning.json")
+        require(profile["gid"] == site["access"]["certificates"]["gateway"]["uid"]
+                and profile["files"] == {"verify":features.MEANING_SCOPE}
+                and plan["scopes"]["meaning"] == [features.MEANING_SCOPE]
+                and [role for role, scopes in plan["scopes"].items() if features.MEANING_SCOPE in scopes] == ["meaning"]
+                and ("onboarding", "POST", features.MEANING_PATH) in handlers, access.MEANING_ERROR)
         from .catalogues import configuration
         config = configuration(site)
         scope = config["gateway"]["scope"]

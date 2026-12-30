@@ -629,7 +629,8 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         def inspect(content):
             if managed:
                 handlers.update(endpoints.inventory(module, content, mains,
-                                                    quarantine=module == "onboarding" and channel))
+                                                    quarantine=module == "onboarding" and channel,
+                                                    live=first_features.live_catalog(site)))
             if module == "semantic" and ontopia_policy:
                 inspect_semantic(content)
 

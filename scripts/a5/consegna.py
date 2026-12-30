@@ -34,6 +34,7 @@ SOURCES = {
                    *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
     "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
                 "tools/gateway_operational_collector.py",
+                *(["contracts/row-control-routes.schema.json"] if first_features.enabled("references") else []),
                 *("ouf-config/capabilities/"+n+".yaml" for n in authorization.GATEWAY_CAPABILITIES)],
     "mcp": ["internal/manifest/capabilities.json", "internal/manifest/codelist_doubts.json",
             "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
@@ -162,7 +163,7 @@ def check_raw(p, folder, data, files):
     check(RAW, data["lock"] == contract.digest(lock) and data["runner"] is p["runner"])
     edge = tls.options(p)["profilo"] != "interno"
     images = (*IMAGES, "caddy") if edge else IMAGES
-    if "liveCatalog" in p:
+    if first_features.live_catalog(p):
         images = (*images, "catalog-egress")
         check("cataloghi", "sorgenti/catalog-egress.json" in pins)
     if edge:
@@ -174,7 +175,7 @@ def check_raw(p, folder, data, files):
                  "ontopia/resources.json", "ontopia/closure.json", "pacchetti/docker.tgz",
                  "pacchetti/containerd.tgz"):
         check(name, name in pins)
-    for role, parts in sources("liveCatalog" in p).items():
+    for role, parts in sources(first_features.live_catalog(p)).items():
         for part in parts:
             name = "sorgenti/"+role+"/"+part
             check(name, name in pins)
@@ -298,6 +299,8 @@ def render(p, folder, data):
              **{k:data[k] for k in ("packages","docker","containerd","python")})
     if c["iamKind"] == "existing-iam":
         c["iamClients"] = p["iamExternal"]["clientDir"]
+    if first_features.live_catalog(p):
+        c["meaningVerification"] = True
     m.validate(c)
     cfg = dict(offlineDelivery=True, control=data["images"]["control"], modules=data["modules"], gateway=data["gateway"],
                subnet=p["subnet"], storageSubnet=p["storageSubnet"], weed=data["images"]["weed"],
@@ -314,7 +317,7 @@ def render(p, folder, data):
     # Validate the empty-origin shape without inventing an engine identity.
     access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
     policy = dict(data["policy"], decisionRef=p["decisionRef"], weekly=weekly(p))
-    if "liveCatalog" in p:
+    if first_features.live_catalog(p):
         national = read(folder/"sorgenti/catalog-egress.json")["catalogs"]
         site["liveCatalog"], policy["liveCatalogues"] = catalog(
             site, p["liveCatalog"], data["images"], national, c["networks"])
@@ -424,6 +427,8 @@ def build(folder, param=None, *, temporary=None):
         refused = diagnostics.position(exc)
         errors.append(RAW+" — ripristinare con raccogli o componi")
     except (ValueError, KeyError) as exc:
+        if str(exc) in (access.MEANING_ERROR, access.REFERENCE_ERROR):
+            raise DeliveryError("A5_ARTIFACT", RAW, str(exc)) from None
         # Continuity may append site-specific failures after the public heading.
         if isinstance(exc, ValueError) and str(exc).partition("\n")[0] in diagnostics.TOOL_FAILURES:
             raise DeliveryError("A5_TOOLS", "ingressi/sito.json",
@@ -469,7 +474,7 @@ def main(argv=None):
     sub.add_argument("cartella",type=Path)
     sub.add_argument("--run",type=int,required=True)
     sub.add_argument("--ssh",required=True)
-    commands.add_parser("funzioni")
+    commands.add_parser("funzioni").add_argument("parametri", nargs="?", type=Path)
     for action in ("raccogli","componi","controlla"):
         sub = commands.add_parser(action)
         if action != "controlla":
@@ -478,7 +483,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.action == "funzioni":
-            print(*first_features.lines(), sep="\n")
+            print(*first_features.lines(parameters(args.parametri) if args.parametri else None), sep="\n")
         elif args.action == "modello":
             from scripts.a5.parametri import template
             print(encode(template(normalized(model()),args.ambiente)).decode(), end="")

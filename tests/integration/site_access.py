@@ -32,7 +32,7 @@ def bundle(site, folder, checkout):
         out = Path(work)
         args = [sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", str(out),
                 "--workflow-path", ".github/workflows/"+ci["workflow"], "--run-id", str(ci["runId"]),
-                *first_features.gateway_options(load(Path(__file__).with_name("prova-generale.json"))["gatewayOptions"]),
+                *first_features.gateway_options(load(Path(__file__).with_name("prova-generale.json"))["gatewayOptions"], live=first_features.live_catalog(site)),
                 "--open-data-prefix", data["path"], "--open-data-file-stem", data["fileStem"]]
         subprocess.run(args, cwd=checkout, check=True)
         urls = access.origins(site)

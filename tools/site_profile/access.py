@@ -69,6 +69,53 @@ def native_registry(mode, sources):
     return sources
 
 
+MEANING_FILE = "gateway.rowModel.meaningTokenFile"
+MEANING_PORT = "gateway.rowModel.meaningVerifyPort"
+REFERENCE_KEY = "gateway.rowModel.referenceReceiptKeyEnv"
+MEANING_ERROR = "Gateway e liveCatalog discordanti, verificare file del token, porta e lettura privata"
+REFERENCE_ERROR = "Gateway, chiave delle ricevute dei riferimenti assente o discordante"
+
+
+def check_placeholders(declarations, live):
+    expected = {MEANING_FILE: "string", MEANING_PORT: "string"} if live else {}
+    names = [row["name"] for row in declarations]
+    require(len(names) == len(set(names)), "Gateway, parametro duplicato")
+    require({row["name"]:row.get("type") for row in declarations
+             if row["name"] in (MEANING_FILE, MEANING_PORT)} == expected, MEANING_ERROR)
+    require([row.get("type") for row in declarations if row["name"] == REFERENCE_KEY]
+            == (["secret"] if first_features.enabled("references") else []), REFERENCE_ERROR)
+
+
+def check_private_verification(routes, live, site=None):
+    """Check both publisher placeholders and the resolved private listener."""
+    def binding(name, value):
+        return {"$installation": name} if site is None else value
+
+    def hooks(body):
+        return body.get("plugins", {}).get("serverless-post-function", {}).get("functions", [])
+
+    read = routes.get("row-model-read", {})
+    discovery = routes.get("mcp-semantic-discovery-request", {})
+    labels = discovery.get("labels", {})
+    verify = {k:v for k,v in labels.items() if k.startswith("ouf-verify-")}
+    path, scope = first_features.MEANING_PATH, first_features.MEANING_SCOPE
+    require(not any(path in body.get("uris", [body.get("uri")]) for body in routes.values()), MEANING_ERROR)
+    metadata = any("MEANING_METADATA_V1" in hook for hook in hooks(read))
+    if live:
+        owner = binding("gateway.sourceApi.onboardingReceiptKeyEnv", "ONBOARDING_OWNER_KEY")
+        row = site["modules"]["onboarding"] if site else {}
+        require(metadata and read.get("labels", {}).get("ouf-owner-key-env") == owner
+                and discovery.get("desc") == binding(MEANING_FILE, first_features.MEANING_TOKEN)
+                and verify == {"ouf-verify-key-env":owner,
+                               "ouf-verify-host":binding("services.bindings.ouf-onboarding", row.get("container")),
+                               "ouf-verify-port":binding(MEANING_PORT, str(row.get("port")))}
+                and all(b.get("labels", {}).get("ouf-exposure") == "internal" for b in (read, discovery))
+                and any(path in hook and scope in hook for hook in hooks(discovery)), MEANING_ERROR)
+    else:
+        require(not metadata and not verify and discovery.get("desc") != first_features.MEANING_TOKEN
+                and not any(path in hook or scope in hook for hook in hooks(discovery)), MEANING_ERROR)
+
+
 def gateway_values(site, urls, data):
     a = site["access"]
     c = a["clients"]
@@ -99,6 +146,11 @@ def gateway_values(site, urls, data):
         values["services.ports.ouf-source-api-adapter"] = node["port"]
     for key, value in data["bindings"]["gateway.rateLimits.openData"].items():
         values["gateway.rateLimits.openData." + key] = value
+    if first_features.live_catalog(site):
+        port = site["modules"]["onboarding"].get("port")
+        require(type(port) is int and 1 <= port <= 65535, MEANING_ERROR)
+        # APISIX labels are strings. The socket uses the module's TLS listener.
+        values.update({MEANING_FILE:first_features.MEANING_TOKEN, MEANING_PORT:str(port)})
     values["gateway.rowModel.semanticOriginUrl"] = peer(site, "semantic")
     return values | {"gateway.publicApiBaseUrl": urls["public"]}
 
@@ -249,6 +301,8 @@ def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
     from .foundation import ingress_rows
     ingress_rows(site, bundle["resources"])
+    check_private_verification({r["id"]:r["body"] for r in bundle["resources"] if r["kind"] == "routes"},
+                               first_features.live_catalog(site), site)
     scopes = published(bundle["resources"], source=True)
     urls = origins(site)
     expected = oauth(urls["issuer"], urls["public"], scopes)
@@ -468,7 +522,7 @@ def route_index(resources, site, data):
 
 
 def control_enabled(operation):
-    if operation in ("REFERENCES", "REFERENCE_PREVIEW", "REFERENCE_DEFINITION"):
+    if operation in channels.REFERENCES:
         return first_features.enabled("references")
     return operation != "CUSTODY" and (operation != "CSV_VERSION" or first_features.enabled("csvVersion"))
 
@@ -568,12 +622,20 @@ def tokens(site, index, routes, exchange):
         scopes["ths"].update((*page.read, *page.decide, *page.transport))
         if page.link:
             scopes["ths"].add(page.link)
+    if first_features.enabled("references"):
+        # OAuth admits the THS request. Only a scoped policy grant can authorize it at UDP.
+        scopes["ths"].add("authority.override")
     scopes["ths"].discard(MANAGE)
     require(not any({READ, MANAGE} & values for values in scopes.values()), "Reserved certificate scopes")
     if "certificateSettings" in a:
         scopes["ths"].add(MANAGE)
         files["certificates"] = {"settings": READ}
         scopes["certificates"].add(READ)
+    require(all(first_features.MEANING_SCOPE not in values for values in scopes.values()),
+            "Verifica dei termini riservata al Gateway")
+    if first_features.live_catalog(site):
+        files["meaning"] = {"verify": first_features.MEANING_SCOPE}
+        scopes["meaning"].add(first_features.MEANING_SCOPE)
     return files, scopes
 
 
@@ -696,7 +758,8 @@ def prepare(site, folder, staging, uids):
             all(0 < m["port"] <= 65535 for m in site["modules"].values()), "Listener port")
     clients, pins = a["clients"], a["pins"]
     control = " control " + " ".join(evidence.PROFILES) if "sources" in a["control"] else ""
-    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + control + (" certificates" if cert else ""))
+    fields(clients, "semantic mcp onboarding authorization udp ingestion identity ths human" + control
+           + (" certificates" if cert else "") + (" meaning" if first_features.live_catalog(site) else ""))
     fields(pins, "semantic mcp onboarding authorization udp ingestion gateway m8"+control)
     fields(a["control"], "container port" + (" uid ip image sources nativeMode" if control else ""))
     if control:
@@ -753,6 +816,11 @@ def prepare(site, folder, staging, uids):
             directory, gid = site["root"]+"/"+role+"-tokens", evidence.profiles(site)[role]["uid"]
         elif role == "control":
             directory, gid = site["root"]+"/control-tokens", a["control"]["uid"]
+        elif role == "meaning":
+            from tools.platform_restart.profile import WAIT_DIRS
+            directory, gid = site["root"]+"/meaning-tokens", a["certificates"]["gateway"]["uid"]
+            require(gid == WAIT_DIRS["gateway"][1] and frame_spec.disjoint(frame_spec.path(directory), [frame_spec.path(cfg["root"])]),
+                    "Directory di verifica dei termini non isolata")
         elif role == "certificates":
             directory, gid = tokens_root, cert["gid"]
         else:

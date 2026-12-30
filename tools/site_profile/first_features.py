@@ -8,7 +8,7 @@ FILE_MEDIA_TYPES = "text/csv,application/vnd.openxmlformats-officedocument.sprea
 FEATURES = {
     "openData": (True, "D-204", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
                  "semantic udp gateway mcp onboarding"),
-    "references": (False, "D-245", "Collegamenti decisi. Da completare: rotte del Gateway e pagine dei dubbi.",
+    "references": (True, "D-245", "Regole confermate in revisione e gestione dei dubbi fra elenchi.",
                    "ouf.udp.references.enabled"),
     "csvVersion": (True, "D-245", "Prima acquisizione o aggiornamento su scelta della persona.",
                    "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "
@@ -16,7 +16,8 @@ FEATURES = {
     "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
                  "authorization.row-control.periodic-enabled onboarding.row-control.periodic-enabled "
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
-    "external": (False, "D-245", "Termini esterni decisi. Da completare: catalogo dal vivo, porta e chiave della verifica.", "schema_gov R3 providers.live.gateway-auth.enabled"),
+    "external": (True, "D-245", "Termini nazionali verificati alla fonte tramite la porta privata.",
+                 "liveCatalog OUF_ANALYSIS_LIVE_CATALOGS_ENABLED ouf.onboarding.row-model.meaning-metadata-enabled"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
     "csvPublicLinks": (True, "D-245", "Indirizzi pubblici stabili per le sole righe approvate.",
                        "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"),
@@ -78,23 +79,35 @@ FEATURES = {
 }
 
 
-def lines():
+def lines(site=None):
     for group, (state, decision, reason, members) in FEATURES.items():
+        if group == "mirror" and live_catalog(site):
+            members = "OntoPiA MIRROR_THEN_LIVE"
+        if group == "external" and not live_catalog(site):
+            state = False
+            reason = ("Parametro liveCatalog assente, ricerca solo locale." if not site or "liveCatalog" not in site
+                      else "Verifica esterna disabilitata.")
         status = "ON" if state else "OFF"
         yield f"{status:3} {group} [{decision}] {members} — {reason}"
 
 
 def live_catalog(site):
-    # The legacy switch controls only the old provider. The new port is site-owned.
-    return "liveCatalog" in site
+    if site is None or "liveCatalog" not in site:
+        return False
+    value = site["liveCatalog"]
+    if not (isinstance(value, dict) and value or isinstance(value, str) and value.strip()):
+        raise ValueError("liveCatalog incompleto, fornire i parametri della porta o omettere il campo")
+    return enabled("external")
 
 
 def enabled(name):
     return FEATURES[name][0]
 
 
-def switches(name):
+def switches(name, site=None):
     state, _, _, members = FEATURES[name]
+    if name == "external":
+        state = live_catalog(site)
     return dict.fromkeys(members.split(), state)
 
 
@@ -103,8 +116,17 @@ REFERENCE_INPUT = "ouf.udp.references.onboarding-enabled"
 REFERENCE_DEFINITIONS = "ouf.semantic.reference-definitions.enabled"
 
 
-def mcp_switches():
+MEANING_METADATA = "ouf.onboarding.row-model.meaning-metadata-enabled"
+MEANING_SCOPE = "ouf.onboarding.meaning-metadata.verify"
+MEANING_PATH = "/api/internal/v2/onboarding/row-model/meaning-metadata/verify"
+MEANING_TOKEN = "/tokens/meaning/verify"
+MEANING_ENV = "OUF_ANALYSIS_LIVE_CATALOGS_ENABLED"
+
+
+def mcp_switches(site=None):
     refs = {"OUF_ANALYSIS_REFERENCES_ENABLED": True} if enabled("references") else {}
+    if live_catalog(site):
+        refs[MEANING_ENV] = True
     return {**refs, **switches("run"), **switches("tableReview"), **switches("csvPublicLinks"),
             "OUF_ANALYSIS_CSV_VERSION_ENABLED": enabled("csvVersion")}
 
@@ -120,14 +142,14 @@ def review_paths():
     return paths
 
 
-def gateway_options(options=()):
+def gateway_options(options=(), *, live=False):
     if enabled("csvPublicLinks") and not enabled("openData"):
         raise ValueError("Gli indirizzi pubblici richiedono open data")
-    # Verified terms need the live catalogue and the private check together. Do not select them from liveCatalog alone.
     flags = {"--certificate-settings": "certificates", "--csv-version": "csvVersion",
              "--open-data-object-url": "csvPublicLinks", "--references": "references",
              "--verified-meaning-terms": "external", "--table-review": "tableReview"}
-    return [arg for arg, key in flags.items() if enabled(key)] + [arg for arg in options if arg not in flags]
+    selected = [arg for arg, key in flags.items() if enabled(key) and (key != "external" or live)]
+    return selected + [arg for arg in options if arg not in flags]
 
 
 def open_data(template):
@@ -137,13 +159,15 @@ def open_data(template):
     return values
 
 
-def csv_decisions():
+def csv_decisions(site=None):
     from tools.row_model_profiles import require
     values = {}
     for group in ("csv", "ingest", "udp", "csvVersion", "periodic", "vocabularies", "sourceApi", "optional"):
         for name, state in switches(group).items():
             require("ouf."+name not in values, "Decisione CSV duplicata")
             values["ouf."+name] = state
+    if live_catalog(site):
+        values[MEANING_METADATA] = True
     values.update(switches("references"))
     if enabled("references"):
         values.update({REFERENCE_PRODUCER: True, REFERENCE_INPUT: True})

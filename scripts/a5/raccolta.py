@@ -61,7 +61,7 @@ def _attempt(p, folder, pin, deadline, end):
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
                    "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)()),pin]
-        if "liveCatalog" in p:
+        if kit.first_features.live_catalog(p):
             command.append("live")
         timeout = 4200 if end is None else min(4200, end-time.time())
         if timeout <= 0:
@@ -176,6 +176,8 @@ def collect(commit, use_runner, pin="-", live=False):
     else:
         raise TimeoutError
     cfg = ci.publisher_inputs()
+    if live:
+        cfg["meaningVerification"] = True
     ci.fetch_publishers(cfg,token, hosted=use_runner)
     del token
     work = Path("/lab/proof")

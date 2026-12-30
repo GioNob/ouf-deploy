@@ -134,11 +134,11 @@ def properties(site, ctx, directory, policy):
                   invalidate_uri=model+"catalog-changed", token_endpoint=urls["issuer"]+"/protocol/openid-connect/token",
                   client_id=clients["semantic"], client_secret_file="/private/client-semantic")
     row = dict(csv_key_file="/private/csv-semantic", index_readers=clients["ingestion"]+","+clients["udp"], remote=remote)
-    providers = dict(source_policy="MIRROR_ONLY", schema_gov=dict(enabled=first_features.enabled("external")),
+    providers = dict(source_policy="MIRROR_ONLY", schema_gov=dict(enabled=False),
                      ontopia_mirror=dict(enabled=first_features.enabled("mirror"), snapshot_directory=str(directory),
                                          manifest_sha256=directory.name,
                                          namespace_prefixes=",".join(policy["namespaces"])))
-    providers["live"] = dict(gateway_auth=dict(enabled=first_features.enabled("external")))
+    providers["live"] = dict(gateway_auth=dict(enabled=False))
     publication = dict(policy_ref="D-180")
     workload = clients["mcp"]
     settings = flatten(dict(discovery=dict(selfcheck=dict(policy["search"], tenant=site["tenant"])),

@@ -529,7 +529,7 @@ REFERENCE_ROUTES = {
     **{"ths-reference-doubts-"+op: Route(
         APERTO, INTERNAL, "POST", ("/api/udp/v1/governance/references/doubts/"+op,), "ouf-udp-object-resolution")
        for op in ("read", "decide")},
-    "trusted-human-reference-doubts": Route(APERTO, None, "GET", (DOUBTS, DOUBTS+"api/page"), "ouf-onboarding"),
+    "trusted-human-reference-doubts": Route(APERTO, None, "GET", (DOUBTS, DOUBTS+"review.js", DOUBTS+"review.css", DOUBTS+"api/page"), "ouf-onboarding"),
     "trusted-human-reference-doubts-decide": Route(APERTO, None, "POST", (DOUBTS+"api/decide",), "ouf-onboarding"),
 }
 REFERENCE_SCOPES = {
@@ -582,7 +582,10 @@ def reference_routes_valid(resources, private, ths, enabled):
             return False
         if name in (REFERENCE_ROUTE, REFERENCE_ROUTE+"-preview"):
             incoming, outgoing = (labels.get(k) for k in ("ouf-delegation-key-env", "ouf-owner-key-env"))
-            if not incoming or not outgoing or incoming == outgoing:
+            expected = ({"$installation":"gateway.rowModel.onboardingDelegationKeyEnv"},
+                        {"$installation":"gateway.rowModel.referenceReceiptKeyEnv"}) if isinstance(private, dict) else (
+                        "ONBOARDING_OWNER_KEY", "UDP_OWNER_KEY")
+            if (incoming, outgoing) != expected:
                 return False
     return seen == (REFERENCE_ROUTES.keys() if enabled else set())
 

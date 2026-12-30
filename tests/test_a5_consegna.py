@@ -11,12 +11,12 @@ from unittest.mock import patch
 from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
-from test_site_access import package, synthetic, versioned, public_objects
+from test_site_access import package, synthetic, versioned, public_objects, reference
 from tools.privileged_executor.gateway_policy import ROUTES
 from tools.site_profile import control, human, surfaces
 
 
-def publisher(folder, site):
+def publisher(folder, site, *, live=False):
     from urllib.parse import urlsplit
     a = site["access"]
     matrix = kit.read(folder/(a["exchangeSha256"]+".json"))
@@ -72,7 +72,23 @@ def publisher(folder, site):
             row = controls[body["uri"]]
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
+        if live and name in ("row-model-read", "mcp-semantic-discovery-request"):
+            owner = ref("gateway.sourceApi.onboardingReceiptKeyEnv", "secret")
+            if name == "row-model-read":
+                body["labels"]["ouf-owner-key-env"] = owner
+                body["plugins"]["serverless-post-function"] = dict(functions=["MEANING_METADATA_V1"])
+            else:
+                body["desc"] = ref("gateway.rowModel.meaningTokenFile")
+                body["labels"].update({"ouf-verify-host":ref("services.bindings.ouf-onboarding"),
+                                       "ouf-verify-port":ref("gateway.rowModel.meaningVerifyPort"),
+                                       "ouf-verify-key-env":owner})
+                body["plugins"]["serverless-post-function"] = dict(functions=[
+                    kit.first_features.MEANING_SCOPE+" "+kit.first_features.MEANING_PATH])
         versioned(name, body)
+        if name.startswith(("row-model-udp-onboarding-references", "row-model-reference-", "ths-reference-", "trusted-human-reference-")):
+            reference(name, body, ref("iam.thsClientId"),
+                      ref("gateway.rowModel.onboardingDelegationKeyEnv", "secret"),
+                      ref("gateway.rowModel.referenceReceiptKeyEnv", "secret"))
         if name == "trusted-human-onboarding-review":
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
@@ -113,13 +129,13 @@ def publisher(folder, site):
     return package(folder, rows, "c", types=types)
 
 
-def fixture(folder, tmp):
+def fixture(folder, tmp, *, live=False):
     source = tmp/"fake"
     source.mkdir()
     original = synthetic(source)
     a = original["access"]
     modules = {}
-    gateway = publisher(source, original)
+    gateway = publisher(source, original, live=live)
     lock = kit.read(kit.LOCK)
     inbox = folder/"inbox"
     inbox.mkdir(parents=True)
@@ -183,7 +199,7 @@ class Delivery(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.folder = self.tmp/"consegna con spazi"
-        self.data = fixture(self.folder,self.tmp)
+        self.data = fixture(self.folder,self.tmp, live=getattr(self, "live", False))
         self.enterContext(patch.object(kit,"LOCK",self.tmp/"lock"))
         self.enterContext(patch.object(kit.access,"STORE_SOURCE",d213.sha(b"fixture")))
         self.enterContext(patch.object(control,"COLLECTOR",d213.sha(b"fixture")))
@@ -208,38 +224,6 @@ class Delivery(unittest.TestCase):
         self.assertEqual(plan["values"], options)
         self.assertEqual(plan["settings"]["max_wal_size"], "1536MB")
         self.assertEqual(before, kit.hashes(self.folder))
-
-    @patch.object(d213, "check_delivery")
-    def test_catalog_delivery(self, check):
-        from tools.site_profile import catalogues
-        from tools.row_model_profiles import load
-        example = kit.read(kit.REPO/"ops/live-catalog.example.json")
-        port = example["fence"]
-        options = dict(bridge=example["bridge"], semantic=example["semantic"],
-                       scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
-                       **{k:port[k] for k in ("uplink", "resolver", "exclude_cidrs")})
-        self.param.write_bytes(kit.encode(dict(kit.read(self.param), liveCatalog=options)))
-        self.data["images"]["catalog-egress"] = port["image"]
-        for name in kit.CATALOG_SOURCES:
-            dest = self.folder/"sorgenti/gateway"/name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"fixture")
-        (self.folder/"immagini/catalog-egress.tar").write_bytes(b"archive")
-        (self.folder/"sorgenti/catalog-egress.json").write_bytes(kit.encode(port))
-        self.data["files"] = {k:v for k,v in kit.hashes(self.folder).items() if k != kit.RAW}
-        (self.folder/kit.RAW).write_bytes(kit.encode(self.data))
-        kit.build(self.folder, self.param)
-        kit.build(self.folder)
-        site = load(self.folder/"ingressi/sito.json")
-        policy = load(self.folder/"ingressi/policy.json")
-        catalogues.validate(policy, site)
-        config = catalogues.configuration(site)
-        self.assertEqual(config["gateway"]["network"], site["postgres"]["network"])
-        self.assertEqual(config["gateway"]["workload"], site["access"]["clients"]["semantic"])
-        self.assertEqual(config["fence"]["catalogs"], port["catalogs"])
-        self.assertEqual(config["semantic"], options["semantic"])
-        self.assertNotIn(config["gateway"]["hostname"], (self.folder/"ingressi/hosts").read_text())
-        self.assertEqual(check.call_count, 2)
 
     def test_incomplete_tools_prevent_sealing(self):
         with patch.object(d213, "check_delivery", side_effect=ValueError("ACTIVE incompleti")) as check:
@@ -581,6 +565,89 @@ class Delivery(unittest.TestCase):
         s = kit.services.model()
         s["runner"] = dict(mode="locale",custode="laboratorio",ambiente="produzione",label="l",unit="u",windowHours=1)
         self.assertIn("laboratorio"," ".join(kit.services.parameters(s)))
+
+
+class LiveDelivery(unittest.TestCase):
+    live = True
+    setUp = Delivery.setUp
+    published = Delivery.published
+
+    @patch.object(d213, "check_delivery")
+    def test_catalog_delivery(self, check):
+        from tools.site_profile import catalogues
+        from tools.row_model_profiles import load
+        self.assertIn("contracts/row-control-routes.schema.json", kit.SOURCES["gateway"])
+        example = kit.read(kit.REPO/"ops/live-catalog.example.json")
+        port = example["fence"]
+        options = dict(bridge=example["bridge"], semantic=example["semantic"],
+                       scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
+                       **{k:port[k] for k in ("uplink", "resolver", "exclude_cidrs")})
+        self.param.write_bytes(kit.encode(dict(kit.read(self.param), liveCatalog=options)))
+        self.data["images"]["catalog-egress"] = port["image"]
+        for name in kit.CATALOG_SOURCES:
+            dest = self.folder/"sorgenti/gateway"/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"fixture")
+        (self.folder/"immagini/catalog-egress.tar").write_bytes(b"archive")
+        (self.folder/"sorgenti/catalog-egress.json").write_bytes(kit.encode(port))
+        self.data["files"] = {k:v for k,v in kit.hashes(self.folder).items() if k != kit.RAW}
+        (self.folder/kit.RAW).write_bytes(kit.encode(self.data))
+        kit.build(self.folder, self.param)
+        kit.build(self.folder)
+        site = load(self.folder/"ingressi/sito.json")
+        policy = load(self.folder/"ingressi/policy.json")
+        catalogues.validate(policy, site)
+        config = catalogues.configuration(site)
+        self.assertEqual(config["gateway"]["network"], site["postgres"]["network"])
+        self.assertEqual(config["gateway"]["workload"], site["access"]["clients"]["semantic"])
+        self.assertEqual(config["fence"]["catalogs"], port["catalogs"])
+        self.assertEqual(config["semantic"], options["semantic"])
+        from tools.site_profile import access, csv_config, foundation, first_features as f
+        from datetime import timezone
+        site = kit.first_site.issue(site, datetime.now(timezone.utc))
+        site["files"]["ca.pem"] = "a"*64
+        site["files"]["truststore"] = "d"*64
+        site["origin"]["networkId"] = "b"*64
+        a = site["access"]
+        a["catalogHash"] = "sha256:"+digest("tables")
+        values = access.executor_values(site)
+        self.assertEqual(values["gateway.rowModel.meaningVerifyPort"], str(site["modules"]["onboarding"]["port"]))
+        self.assertEqual(values["gateway.rowModel.meaningTokenFile"], "/tokens/meaning/verify")
+        for invalid in (None, True, 0, 65536, "8080", 8.5):
+            with patch.dict(site["modules"]["onboarding"], port=invalid), self.assertRaisesRegex(ValueError, "liveCatalog"):
+                access.executor_values(site)
+        self.assertEqual(values["gateway.rowModel.referenceReceiptKeyEnv"], "UDP_OWNER_KEY")
+        self.assertEqual(values["gateway.rowModel.onboardingDelegationKeyEnv"], "ONBOARDING_OWNER_KEY")
+        self.assertEqual(kit.read(self.folder/"macchina.json")["meaningVerification"], True)
+        materials = kit.m.materials("keycloak-ouf", meaning=True)
+        self.assertEqual(materials["clients/meaning"][1], 0)
+        self.assertNotEqual(materials["clients/meaning"][0], materials["clients/gateway"][0])
+        stage = self.tmp/"staging"
+        stage.mkdir()
+        ctx = access.prepare(site, self.folder/"inbox", stage, {k:v[0] for k,v in d213.MODULES.items()})
+        self.assertEqual([role for role, scopes in ctx["scopes"].items() if f.MEANING_SCOPE in scopes], ["meaning"])
+        self.assertEqual(ctx["scopes"]["meaning"], {f.MEANING_SCOPE})
+        self.assertEqual(csv_config.mcp(site, ctx)[f.MEANING_ENV], "true")
+        for role in ("onboarding", "udp", "ingestion"):
+            props = csv_config.properties(site, ctx, role)
+            (stage/(role+".properties")).write_bytes(d213.properties_bytes(props))
+        self.assertIn(f.MEANING_METADATA+"=true", (stage/"onboarding.properties").read_text())
+        (stage/"semantic.properties").write_bytes(b"")
+        access.write_producers(site, ctx, stage)
+        row = load(stage/"tokens-meaning.json")
+        self.assertEqual(row["gid"], a["certificates"]["gateway"]["uid"])
+        self.assertEqual(row["files"], {"verify":f.MEANING_SCOPE})
+        self.assertEqual(row["credential"], site["root"]+"/clients/meaning")
+        self.assertEqual(row["directory"], site["root"]+"/meaning-tokens/meaning")
+        self.assertEqual(foundation.meaning_mount(site), foundation.mount(site["root"]+"/meaning-tokens", "/tokens"))
+        for key in ("ouf-verify-host", "ouf-verify-port", "ouf-verify-key-env"):
+            bundle = self.published(site)
+            route = next(r["body"] for r in bundle["resources"] if r["id"] == "mcp-semantic-discovery-request")
+            del route["labels"][key]
+            with self.assertRaisesRegex(ValueError, "liveCatalog"):
+                access.transport(site, bundle)
+        self.assertNotIn(config["gateway"]["hostname"], (self.folder/"ingressi/hosts").read_text())
+        self.assertEqual(check.call_count, 2)
 
 
 class LocalExecutor(unittest.TestCase):

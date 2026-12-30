@@ -15,10 +15,11 @@ from uuid import UUID
 from tools.module_release.contract import digest
 from tools.row_model_profiles import load, require, uuid
 from . import permission
-from .authorization import ADMIN, BOOT, BOOT_CLIENT, sha, validity
+from .authorization import ADMIN, BOOT, BOOT_CLIENT, POLICY_ENTRIES, sha, validity
 
 API = "/api/trusted-human/v1/authorization"
 CARDS = API + "/permission-proposals"
+POLICY_COUNT_TEXT = "undici" if POLICY_ENTRIES == 11 else str(POLICY_ENTRIES)
 
 
 def http_result(code, retry_after=None):
@@ -162,7 +163,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
     require(version == db["versions"], "Storia inattesa")
     step, = plan["proposals"]
     change = step["arguments"]
-    require(change["operation"] == "INSTALL_CSV_POLICY" and len(change["entries"]) == 11
+    require(change["operation"] == "INSTALL_CSV_POLICY" and len(change["entries"]) == POLICY_ENTRIES
             and digest(change) == step["sha256"], "Scheda CSV non valida")
     catalogue, = [e["roleCatalogue"] for e in change["entries"] if e["operation"] == "REPLACE_ROLES"]
     expected = [] if version == 1 else [dict(tenant=tenant, payload=catalogue)]
@@ -220,7 +221,7 @@ def next_action(plan, db, iam, published=None, status=None, prepare_after=None):
         if prepare_after != ident:
             if q["state"] == "REJECTED" and status.get("reviewOutcome") == "CHANGES_REQUESTED":
                 feedback = status["feedback"]
-                require(type(feedback["entry"]) is int and 1 <= feedback["entry"] <= 11
+                require(type(feedback["entry"]) is int and 1 <= feedback["entry"] <= len(change["entries"])
                         and isinstance(feedback["comment"], str), "Riscontro non valido")
                 return dict(action="CHANGES_REQUESTED", proposalId=ident,
                             untrustedFeedback=dict(entry=feedback["entry"], comment=feedback["comment"]))

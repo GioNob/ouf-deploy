@@ -115,7 +115,7 @@ def reader_inventory(module, content):
             module+" - manca POST "+spec.endpoint)
 
 
-def gateway_inventory(bundle):
+def gateway_inventory(bundle, *, live=False):
     from tools.privileged_executor.gateway_policy import ROUTES, PUBLIC, INTERNAL, object_routes_valid, reference_routes_valid
     routes = {r["id"]:r["body"] for r in bundle["resources"] if r["kind"] == "routes"}
     require(routes and all((body.get("labels") or {}).get("ouf-exposure") in ("public", "internal")
@@ -127,6 +127,8 @@ def gateway_inventory(bundle):
     require(reference_routes_valid(bundle["resources"], private, {"$installation":"iam.thsClientId"},
                                    first_features.enabled("references")), "Gateway - riferimenti discordanti")
     access.check_version_routes(bundle["resources"], private)
+    access.check_placeholders(bundle["placeholders"], live)
+    access.check_private_verification(routes, live)
     names = {p["name"] for p in bundle["placeholders"]}
     for name, route in ROUTES.items():
         if route.service in evidence.PROFILES:
@@ -156,7 +158,7 @@ def collect(root, source, cfg, run=run, *, inspect_onboarding=None):
                 require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
                 bundle = json.loads(z.read("bundle.json"))
                 require(bundle["sourceCommit"] == ci["sourceCommit"], "Commit Gateway")
-                gateway_inventory(bundle)
+                gateway_inventory(bundle, live=cfg.get("meaningVerification", False))
                 names = {p["name"] for p in bundle["placeholders"]}
                 require("gateway.managedUploadMediaTypes" not in names or
                         row["values"].get("gateway.managedUploadMediaTypes") == first_features.FILE_MEDIA_TYPES,
@@ -418,7 +420,7 @@ def bundle(cfg):
     with tempfile.TemporaryDirectory() as work:
         run(sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", work,
                 "--workflow-path", ".github/workflows/ci.yml", "--run-id", str(ci["runId"]),
-                *first_features.gateway_options(LOCK["gatewayOptions"]), cwd=src)
+                *first_features.gateway_options(LOCK["gatewayOptions"], live=cfg.get("meaningVerification", False)), cwd=src)
         path = CI/"gateway.zip"
         with zipfile.ZipFile(path, "w") as archive:
             for name in ("SHA256SUMS", "bundle.json", "manifest.json"):
@@ -577,7 +579,7 @@ def selected_sql(role, commit, get):
             and max(versions,key=flyway.version_key) == last)
 
 
-def preflight(*, hosted=True):
+def preflight(*, hosted=True, live=False):
     """Check all selected Actions ZIPs before the first checkout or download."""
     missing = [role+" SQL" for role in MODULES if role not in LOCK["runs"]]
     for role, (repo, commit, run_id, prefix, *extra) in LOCK["runs"].items():
@@ -615,10 +617,10 @@ def preflight(*, hosted=True):
               "— qualificare nuove run e aggiornare la selezione", flush=True)
         raise ValueError("Pubblicazioni: "+", ".join(missing))
     if hosted:
-        published_bundle(first_site_owner()+"/"+LOCK["runs"]["gateway"][0], published)
+        published_bundle(first_site_owner()+"/"+LOCK["runs"]["gateway"][0], published, live=live)
 
 
-def published_bundle(repo, item):
+def published_bundle(repo, item, *, live=False):
     """Read the selected bundle before the long collection: its routes must already match the chosen features."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"bundle.zip"
@@ -628,7 +630,7 @@ def published_bundle(repo, item):
             require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
             resources = json.loads(z.read("bundle.json"))
     try:
-        gateway_inventory(resources)
+        gateway_inventory(resources, live=live)
     except ValueError as exc:
         print("Bundle Gateway pubblicato non coerente con le funzioni scelte:", exc,
               "— rigenerarlo con le opzioni dell'installazione", flush=True)
@@ -664,7 +666,7 @@ def fetch_publishers(cfg, token, *, hosted=False):
     TOKEN = token
     CI.mkdir(parents=True, exist_ok=True)
     try:
-        preflight(hosted=hosted)
+        preflight(hosted=hosted, live=cfg.get("meaningVerification", False))
         for role, coords in LOCK["runs"].items():
             publisher(cfg, role, *coords)
         shared_contracts.check(cfg["sources"], LOCK["runs"])
