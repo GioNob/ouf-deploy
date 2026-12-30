@@ -1026,6 +1026,7 @@ class Rehearsal(unittest.TestCase):
                 self.assertEqual(public, {k for k, body in active.items()
                                           if body["labels"]["ouf-exposure"] == "public" and body["status"]})
                 self.assertEqual("public-open-data" in public, stage == "APERTO")
+                self.assertEqual("public-open-data-object-refusal" in public, stage == "APERTO")
                 self.assertEqual(active["public-open-data"]["status"], int(stage == "APERTO"))
                 self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
                 self.assertNotIn("row-model-destinations", public)

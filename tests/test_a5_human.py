@@ -13,7 +13,7 @@ class FeatureProfile(unittest.TestCase):
         from tools.privileged_executor import gateway_policy as policy
         from tools.site_profile import csv_config
         self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_VERSION_ENABLED"], "true")
-        self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"], "false")
+        self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"], "true")
         self.assertTrue(first_features.enabled("csvVersion"))
         self.assertFalse(first_features.enabled("publication"))
         self.assertEqual(first_features.gateway_options(["--csv-version"]).count("--csv-version"), 1)
@@ -31,7 +31,7 @@ class FeatureProfile(unittest.TestCase):
         with patch.dict(first_features.FEATURES, csvVersion=(False, *first_features.FEATURES["csvVersion"][1:])):
             self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_VERSION_ENABLED"], "false")
             self.assertFalse(any(first_features.switches("csvVersion").values()))
-            self.assertEqual(first_features.gateway_options(["--csv-version"]), ["--certificate-settings"])
+            self.assertEqual(first_features.gateway_options(["--csv-version"]), ["--certificate-settings", "--open-data-object-url"])
             routes, _ = policy.route_inventory(first_features)
             self.assertFalse(routes.keys() & policy.CSV_ROUTES.keys())
             self.assertFalse(access.control_enabled("CSV_VERSION"))
@@ -43,6 +43,44 @@ class FeatureProfile(unittest.TestCase):
         route = policy.ROUTES["public-open-data"]
         self.assertEqual((route.minimum, route.host, route.methods, route.paths),
                          (policy.APERTO, policy.PUBLIC, "GET HEAD", ("/opendata/*",)))
+
+    def test_object_switch(self):
+        from unittest.mock import patch
+        from tools.site_profile import csv_config
+        options = delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"]
+        flag = "--open-data-object-url"
+        self.assertIn(flag, options)
+        self.assertEqual(first_features.gateway_options(options+[flag]).count(flag), 1)
+        self.assertFalse({"--verified-meaning-terms", "--references"} & set(first_features.gateway_options(options)))
+        with patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:])):
+            self.assertNotIn(flag, first_features.gateway_options(options))
+            self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_VERSION_ENABLED"], "true")
+            self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"], "false")
+        with patch.dict(first_features.FEATURES, openData=(False, *first_features.FEATURES["openData"][1:])):
+            with self.assertRaises(ValueError):
+                first_features.gateway_options(options)
+
+    def test_public_object_routes(self):
+        from tools.privileged_executor import gateway_policy as policy
+        from test_site_access import public_objects
+        host = "p.invalid"
+        rows = public_objects(host, "dati")
+        self.assertTrue(policy.object_routes_valid(rows, host, True))
+        for index, changes in [(0, dict(vars=[["uri","~~",".*"]])), (0, dict(methods=["GET","POST"])),
+                               (0, dict(host="q.invalid")), (1, dict(upstream={})), (1, dict(priority=0)),
+                               (1, dict(methods=["POST"])), (1, dict(plugins={})), (1, dict(status=0))]:
+            bad = copy.deepcopy(rows)
+            bad[index]["body"].update(changes)
+            self.assertFalse(policy.object_routes_valid(bad, host, True))
+        bad = copy.deepcopy(rows)
+        bad[0]["body"]["plugins"]["serverless-post-function"]["functions"] = ["return true"]
+        self.assertFalse(policy.object_routes_valid(bad, host, True))
+        self.assertFalse(policy.object_routes_valid(rows[:1], host, True))
+        self.assertFalse(policy.object_routes_valid(rows+rows, host, True))
+        self.assertFalse(policy.object_routes_valid(rows, host, False))
+        relay = policy.public_routes(rows, host, "gateway.invalid", 443)
+        self.assertNotIn("methods", relay[1])
+        self.assertNotIn("plugins", relay[1])
 
     def test_gateway_options(self):
         from scripts.a5 import artifacts
@@ -81,6 +119,59 @@ print(json.dumps([ROUTES, TABLE_SELECTORS]))
 """, work])
                 self.assertEqual(json.loads(raw), json.loads(json.dumps(
                     [gateway_policy.ROUTES, gateway_policy.TABLE_SELECTORS])))
+
+    def test_reference_permissions_and_missing_producer(self):
+        # Inventories are compiled on import, so the isolated on-profile cannot leak to other tests.
+        import subprocess
+        import sys
+        from pathlib import Path
+        subprocess.run([sys.executable, "-B", "-c", """
+from tools.site_profile import first_features as f
+f.FEATURES["references"] = (True, *f.FEATURES["references"][1:])
+from tools.site_profile import authorization as a, human, access, surfaces, first_site
+from tools.privileged_executor import gateway_policy as p
+from unittest import TestCase
+t = TestCase()
+roles = first_site.first_roles(dict(operatorRole="operator", adminRole="admin"))
+a.validate_roles(roles, "operator", True)
+t.assertIn("reference-capabilities", a.ONBOARDING_CATALOGUES)
+t.assertTrue(p.REFERENCE_ROUTES.keys() <= p.ROUTES.keys())
+t.assertTrue({"reference.doubt.read", "reference.doubt.decide"} <= human.THS_ONLY)
+t.assertFalse({"authority.override","lineage.raw.read"} & a.human_ids(roles))
+for cap in ("reference.doubt.read","reference.doubt.decide"):
+    t.assertEqual([role for role, spec in a.role_specs(roles).items() if cap in spec[-1].split()], ["riferimenti"])
+for name in (p.REFERENCE_READ, p.REFERENCE_ROUTE, p.REFERENCE_ROUTE+"-preview"):
+    t.assertEqual([role for _, role, cap in a.EXECUTION if cap == p.REFERENCE_SCOPES[name][0]], ["onboarding"])
+from unittest.mock import patch
+with patch.object(access.channels, "catalogue", return_value={}), t.assertRaisesRegex(ValueError, "produttore"):
+    access.controls(dict(access={}), {})
+rules = {p.REFERENCE_ROUTES[key].paths[0]:dict(producer="ONBOARDING", recipient=recipient, operation=op,
+         scope=p.REFERENCE_SCOPES[key][0], fields=["lookupUrl"] if op == "REFERENCES" else [])
+         for key, op, recipient in [(p.REFERENCE_READ,"REFERENCE_DEFINITION","SEMANTIC"),
+                                    (p.REFERENCE_ROUTE,"REFERENCES","UDP"),
+                                    (p.REFERENCE_ROUTE+"-preview","REFERENCE_PREVIEW","UDP")]}
+with patch.object(access.channels, "catalogue", return_value=rules):
+    routes = access.controls(dict(tenant="t",access=dict(clients=dict(onboarding="o"))),
+                             dict(private="https://p.invalid"))["routes"]
+    t.assertEqual(len(routes), 3)
+    t.assertEqual([r["lookupUrl"] for r in routes if "lookupUrl" in r],
+                  ["https://p.invalid"+p.REFERENCE_BASE+"/lookup"])
+props = dict(onboarding={f.REFERENCE_PRODUCER:"true"}, semantic={f.REFERENCE_DEFINITIONS:"true"},
+             udp={f.REFERENCE_INPUT:"true","ouf.udp.references.enabled":"true","ouf.udp.deferred-visibility.enabled":"true"})
+for role in ("onboarding","udp"):
+    props[role].update({"ouf."+role+".open-data."+key:value for key, value in
+                        {"object-url-enabled":"true","enabled":"true","public-base-url":"https://p.invalid/opendata"}.items()})
+site = dict(domain="p.invalid")
+env = dict(OUF_ANALYSIS_REFERENCES_ENABLED="true", OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED="true",
+           MCP_OPEN_DATA_PUBLIC_BASE_URL="https://p.invalid/opendata")
+surfaces.check_features(site, props, env)
+for part in (*props.values(),env):
+    for key in list(part):
+        original = part.pop(key)
+        with t.assertRaises(ValueError):
+            surfaces.check_features(site, props, env)
+        part[key] = original
+"""], cwd=Path(__file__).resolve().parents[1], check=True)
 
     def test_table_review_enabled(self):
         # Inventories are compiled on import. Load the alternate profile in a clean interpreter.
@@ -301,7 +392,8 @@ class FirstSite(unittest.TestCase):
                                                dict(certFile=site["root"]+"/postgres-tls/server.crt"))
         plan["scopes"]["ths"].append("ouf.analysis.mandate.revoke")
         fixture.ctx["scopes"]["ths"] = set(plan["scopes"]["ths"])
-        fixture.demo()
+        profiles = fixture.demo()[5]
+        env = {r["name"]:r["value"] for r in profiles["mcp"]["install"]["env"]}
         with (stage/"semantic.properties").open("a", encoding="ascii") as f:
             for feature in ["review-batch.enabled","row-model.enabled","row-model.v2-enabled","row-model.remote-enabled"]:
                 print("ouf.semantic."+feature+"=true", file=f)
@@ -332,7 +424,10 @@ class FirstSite(unittest.TestCase):
         result = {k:dict(permission=human.UPLOAD, roles=[plan["roles"]["titolare"]]) for k in surfaces.TOOLS}
         result["ouf.wait"] = dict(boundRead=["source.analysis.read"])
         def verify():
-            surfaces.check(site, stage, plan, routes, handlers, lambda service:site["modules"][service], result)
+            surfaces.check(site, stage, plan, routes, handlers, lambda service:site["modules"][service], result, env)
+        with self.assertRaisesRegex(ValueError, "gestore UDP"):
+            verify()
+        handlers.add(("udp", "REQUEST", "/api/public/v1/open-data/{slug}/oggetti/{*tail}"))
         verify()
         doc = json.loads((stage/"pagine.json").read_bytes())
         enabled = first_features.enabled("tableReview")

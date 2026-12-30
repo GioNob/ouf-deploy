@@ -121,7 +121,8 @@ def check(site, staging, mcp, artifact, handlers, profiles, extra):
                 b["target"] == projection.MOUNT+name and b["source"] == site["root"]+"/"+name
                 and b["mode"] == "ro" and b["sha256"] == extra["ontopia"]["liveFiles"][name]
                 for b in mounts), "Configurazione dei cataloghi discordante")
-    surfaces.check(site, staging, plan, routes, handlers, service, result)
+    surfaces.check(site, staging, plan, routes, handlers, service, result,
+                   {r["name"]:r["value"] for r in profiles["mcp"]["install"]["env"]})
     _write(staging/"strumenti.json", result)
 
 

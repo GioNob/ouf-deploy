@@ -17,7 +17,7 @@ from prova_iam import Lab
 from tools.collaudo.sentinelle import Finder
 from tools.row_model_profiles import load, require
 from tools.platform_restart.profile import save as save_private
-from tools.site_profile import first_features, ontopia
+from tools.site_profile import first_features, ontopia, public_objects
 
 PICKER = "/trusted-human/managed-files/"
 REVIEW = "/trusted-human/onboarding/"
@@ -513,6 +513,11 @@ class Pilot:
                 result = operation()
                 self.pause(0)
                 return result
+            except ValueError as exc:
+                if str(exc) != "TLS":
+                    raise
+                self.pause(delay)
+                delay = min(30, 2*delay)
             except (TimeoutError, subprocess.TimeoutExpired) as exc:
                 frame = exc.__traceback__
                 while frame.tb_next:
@@ -1078,16 +1083,22 @@ class Pilot:
                     return page
             self.pause(5)
 
+    @property
+    def public_name(self):
+        return self.sample.name + ("-bis" if self.predecessor and first_features.enabled("csvPublicLinks") else "")
+
     def publish(self):
         practice = self.practice[1]
         page = self.state(lambda p: True)
         form, state = page["form"], page["state"]
+        previous = self.predecessor and self.base+"/opendata/"+self.predecessor.public_name
+        published = (state.get("published") or {}).get("url")
         if self.publication and self.publication.get("approvedHash"):
-            if not state.get("published"):
+            if not published or published == previous and page.get("cardHash"):
                 require(page.get("cardHash") == self.publication["approvedHash"], "Bozza cambiata alla ripresa")
                 self.approve_open(page)
             return self.verify_live()
-        require(not state.get("published") and (self.publication or not page.get("cardHash"))
+        require((not published or published == previous) and (self.publication or not page.get("cardHash"))
                 and not form["person"] and not form["organization"], "Pubblicazione inattesa")
         columns, accepted = [], []
         for c in form["columns"]:
@@ -1104,7 +1115,7 @@ class Pilot:
         require([c["header"] for c in columns] == self.sample.public_fields, "Colonne internet")
         require("REGI" in form["themes"] and "IRREG" in form["frequencies"]
                 and len(form["offices"]) == 1, "Metadati catalogo")
-        answers = dict(title=self.sample.name, name=self.sample.name, description="Indirizzi artificiali di prova",
+        answers = dict(title=self.public_name, name=self.public_name, description="Indirizzi artificiali di prova",
                        office=next(iter(form["offices"])), frequency="IRREG", theme="REGI",
                        territorial="YES", hvd="NO", category="", answer="THINGS",
                        reason="Solo indirizzi sintetici senza persone", rows=[], columns=columns, accepted=accepted)
@@ -1125,7 +1136,10 @@ class Pilot:
         preview = self.post(OPEN+"/preview", page, dict(practice=practice, cardHash=page["cardHash"],
                             draftHash=draft["draftHash"], part="FILE", cursor=None))
         require(not preview["nextCursor"] and preview["draftHash"] == draft["draftHash"], "Anteprima")
-        self.preview = [preview["header"], *[[i["id"],*i["values"]] for i in preview["items"]]]
+        if first_features.enabled("csvPublicLinks"):
+            self.preview = public_objects.preview(self.base+"/opendata/"+self.public_name, preview)
+        else:
+            self.preview = [preview["header"], *[[i["id"],*i["values"]] for i in preview["items"]]]
         require(LABEL in preview["header"] and DATE in preview["header"] and CITY+"_uri" in preview["header"],
                 "Colonne anteprima")
         for row in self.preview[1:]:
@@ -1152,10 +1166,12 @@ class Pilot:
         require(approved["commandId"] == command, "Ricevuta pubblicazione")
 
     def verify_live(self):
-        live = self.state(lambda p: p["state"].get("published"))["state"]
+        previous = self.predecessor and self.base+"/opendata/"+self.predecessor.public_name
+        live = self.state(lambda p: p["state"].get("published")
+                          and p["state"]["published"]["url"] != previous)["state"]
         require(live["status"] == "ACTIVE" and live["published"]["rows"] == self.receipt[-1]
                 and live["published"]["notIncluded"] == self.sample.held
-                and live["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Stato internet")
+                and live["published"]["url"] == self.base+"/opendata/"+self.public_name, "Stato internet")
         self.mark("pubblicazione")
 
     def rdf(self, graph):
@@ -1182,7 +1198,7 @@ class Pilot:
         require(not expected, "Righe RDF mancanti")
 
     def public(self):
-        name = self.sample.name
+        name = self.public_name
         media = {"csv":"text/csv", "jsonld":"application/ld+json", "ttl":"text/turtle", "rdf":"application/rdf+xml"}
         for path in ("",name,name+"/dati.csv",name+"/dati.jsonld",name+"/dati.ttl",
                      "catalogo.rdf","catalogo.jsonld","catalogo.ttl"):
@@ -1211,6 +1227,16 @@ class Pilot:
                 if kind == "csv":
                     rows = list(csv.reader(io.StringIO(text)))
                     require(rows == self.preview and len(rows) > 1, "CSV diverso dalla bozza")
+                    if first_features.enabled("csvPublicLinks"):
+                        dataset = self.base+"/opendata/"+name
+                        public_objects.distribution(dataset, rows[0], rows[1:])
+                        if self.predecessor:
+                            previous = self.predecessor
+                            row = public_objects.changed(previous.preview, rows, LABEL,
+                                                         previous.sample.rows[1][1], self.sample.rows[1][1])
+                        else:
+                            row = public_objects.sample_row(rows, LABEL, self.sample.rows[1][1])
+                        self.retry(lambda: public_objects.check(self.anonymous, dataset, rows[0], row))
             else:
                 require(name in text, "Voce pubblica assente")
                 if path == name or path.startswith("catalogo."):
@@ -1481,6 +1507,9 @@ def run(root, site, refresh, phase):
                 update.follow()
             receipts(update)
             update.protected()
+            if first_features.enabled("csvPublicLinks"):
+                update.publish()
+                update.public()
             update.follow(reopen=True)
             require(update.asset != pilot.asset and update.receipt[0] == first[0]
                     and all(update.receipt[i] != first[i] for i in (1, 2, 4)), "Ricevuta aggiornamento discordante")

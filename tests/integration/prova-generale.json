@@ -18,7 +18,7 @@
   "seaweed": "releases/seaweedfs-452-generation33-candidate-lock-20261104.json",
   "ontopia": ["italia/daf-ontologie-vocabolari-controllati", "696a5b505bb03ae7518e5586350ba0f5713359a8"],
   "gatewayOptions": [
-    "--certificate-settings", "--csv-version", "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+    "--certificate-settings", "--csv-version", "--open-data-object-url", "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
     "--include-row-model", "--include-row-model-v2", "--open-data", "--publishedData",
     "--codelist-doubts", "--csv-local-key", "--include-row-model-exchange", "--lot-bulk",
     "--codelist-v2", "--column-meaning", "--csv-meaning-review", "--csv-reader-proofs", "--codelist-v3"

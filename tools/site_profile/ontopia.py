@@ -150,6 +150,9 @@ def properties(site, ctx, directory, policy):
                         ontopia_publication=publication),
                    "ouf.semantic.")
     settings.update(flatten(first_features.switches("semantic"), "ouf.semantic."))
+    if first_features.enabled("references"):
+        settings[first_features.REFERENCE_DEFINITIONS] = "true"
+        settings["ouf.semantic.reference-definitions.udp-client"] = clients["udp"]
     if "weekly" in policy:
         # Spring reads this overlay once, before binding the provider and row-model beans.
         updates = directory.parent.parent / "ontopia-updates"

@@ -12,6 +12,7 @@ on:
       - tools/capture/**
       - tests/test_a5_*.py
       - tests/test_site_*.py
+      - tests/test_gateway_release.py
       - tests/test_first_recovery.py
       - tests/test_collaudo*.py
       - tests/integration/test_macchina_completa.py
@@ -86,6 +87,11 @@ jobs:
               env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
                          OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"))
               subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                              "test_gateway_release.PublishedGateway.test_reference_delivery",
+                              "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
+                              "test_gateway_release.PublishedGateway.test_internal_review_denials",
+                              "test_gateway_release.PublishedGateway.test_selectors",
+                              "test_gateway_release.PublishedGateway.test_open_data_and_private_versions_fail_closed",
                               "test_live_egress", "test_catalog_fence"], env=env, check=True)
           PY
 

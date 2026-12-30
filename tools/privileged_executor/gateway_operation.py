@@ -8,7 +8,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes, version_routes_valid
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes, version_routes_valid, object_routes_valid, reference_routes_valid
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -137,6 +137,10 @@ def chatbot_routes(projection, values, state, uninstalled=()):
     stage = Stage[state]
     need(version_routes_valid(projection["resources"], values[INTERNAL], first_features.enabled("csvVersion")),
          "GATEWAY_CSV_VERSION")
+    need(object_routes_valid(projection["resources"], values[PUBLIC], first_features.enabled("csvPublicLinks")),
+         "GATEWAY_OPENING_INCOMPLETE")
+    need(reference_routes_valid(projection["resources"], values[INTERNAL], values.get("iam.thsClientId"),
+                                first_features.enabled("references")), "GATEWAY_OPENING_INCOMPLETE")
     domains = [values[key].lower() for key in (PUBLIC, INTERNAL, EXCHANGE)]
     need(len(set(domains)) == 3, "GATEWAY_DOMAIN_COLLISION")
     active = set()
@@ -149,7 +153,7 @@ def chatbot_routes(projection, values, state, uninstalled=()):
         need(route and not {"service_id", "upstream_id"}.intersection(body)
              and "hosts" not in body and ("host" in body) == bool(route.host)
              and body.get("host") == values.get(route.host)
-             and body.get("methods") == route.methods.split()
+             and body.get("methods", []) == route.methods.split()
              and ("uri" in body) != ("uris" in body)
              and body.get("uris", [body.get("uri")]) == list(route.paths)
              and type(body.get("status", 1)) is int and body.get("status", 1) in (0, 1), code)

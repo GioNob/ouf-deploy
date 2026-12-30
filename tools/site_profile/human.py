@@ -91,6 +91,19 @@ PAGES = {
                        ("ths-resolution-package-read", "ths-resolution-package-confirm"),
                        ("onboarding:ouf.resolution.ths.gateway-base-url", "udp:ouf.udp.execution.enabled")),
 }
+REFERENCE_PAGE = Page("riferimenti", "Dubbi sui riferimenti fra elenchi",
+                      ("reference.doubt.read", "urban.object.read", "urban.relationship.read"),
+                      ("reference.doubt.decide",),
+                      ("trusted-human-reference-doubts", "trusted-human-reference-doubts-decide"),
+                      ("ths-reference-doubts-read", "ths-reference-doubts-decide"),
+                      ("onboarding:"+first_features.REFERENCE_PRODUCER, "udp:"+first_features.REFERENCE_INPUT,
+                       "udp:ouf.udp.references.enabled", "udp:ouf.udp.deferred-visibility.enabled"))
+if first_features.enabled("references"):
+    PAGES["reference-doubts"] = REFERENCE_PAGE
+    page = PAGES["onboarding"]
+    PAGES["onboarding"] = page._replace(transport=(*page.transport, "ouf.managed-source.onboarding.read",
+                                                  "ouf.managed-source.onboarding.review.prepare"))
+
 if first_features.enabled("certificates"):
     PAGES["onboarding/certificate-settings"] = Page(
         "amministratore", "Anteprima e modifica dei tempi dei certificati", (MANAGE,), (MANAGE,), (REVIEW,),
@@ -124,6 +137,8 @@ THS_ONLY = {*OPERATOR, *PROPOSALS.values(), RELEASE, REJECT, WRITE, ADMIN, MANAG
             *TABLE_ROUTES.values(),
             "ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review",
             "codelist.doubt.read", "codelist.doubt.decide"}
+if first_features.enabled("references"):
+    THS_ONLY.update(("reference.doubt.read", "reference.doubt.decide"))
 # ingestion.run.read is also one of the three preconditions for acquisition evidence.
 THS_ONLY.discard("ingestion.run.read")
 

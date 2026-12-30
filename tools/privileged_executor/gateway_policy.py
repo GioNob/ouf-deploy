@@ -80,6 +80,82 @@ class Stage(IntEnum):
     APERTO = 2
 
 
+OPEN = "public-open-data"
+REFUSAL = OPEN + "-object-refusal"
+SLUG = r"(?!(?:catalogo|ente|ufficio)(?:/|$))(?=[a-z0-9-]{1,80}(?:/|$))[a-z0-9]+(?:-[a-z0-9]+)*"
+OBJECT = SLUG + r"/oggetti/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+REFUSAL_PATH = "^/opendata/.*/oggetti(?:/|$)"
+
+
+def public_path(stem):
+    return rf"^/opendata/(?:catalogo\.(?:ttl|rdf|jsonld)|{SLUG}(?:/{stem}\.(?:csv|jsonld|ttl))?|{OBJECT})?$"
+
+
+def terminal_refusal(body):
+    plugins = body.get("plugins", {})
+    guard = plugins.get("serverless-pre-function", {}) if isinstance(plugins, dict) else None
+    if not isinstance(guard, dict):
+        return False
+    functions = guard.get("functions", [])
+    return ("methods" not in body and body.get("priority") == -1
+            and not {"upstream", "upstream_id", "service_id", "plugin_config_id"} & body.keys()
+            and body.get("vars") == [["uri", "~~", REFUSAL_PATH]]
+            and plugins.keys() == {"serverless-pre-function"} and guard.get("phase") == "rewrite"
+            and isinstance(functions, list) and len(functions) == 1 and isinstance(functions[0], str)
+            and all(s in functions[0] for s in ("^/opendata/"+OBJECT+"$", "405 or 404", "return ngx.exit(")))
+
+
+def object_stream(plugins):
+    if not isinstance(plugins, dict) or plugins.keys() != {
+            "serverless-pre-function", "serverless-post-function", "limit-count", "client-control"}:
+        return False
+    if not all(isinstance(plugin, dict) for plugin in plugins.values()):
+        return False
+    client, stream = plugins["serverless-pre-function"], plugins["serverless-post-function"]
+    for plugin, phase in ((client, "rewrite"), (stream, "access")):
+        code = plugin.get("functions")
+        if (plugin.get("phase") != phase or not isinstance(code, list) or len(code) != 1
+                or not isinstance(code[0], str) or not code[0]):
+            return False
+    return (plugins["limit-count"].get("rejected_code") == 429
+            and plugins["client-control"].get("max_body_size") == 1
+            and all(part in stream["functions"][0] for part in (
+                "/oggetti/", "path='/api/public/v1/open-data' .. suffix")))
+
+
+def object_routes_valid(resources, domain, enabled):
+    seen = set()
+    for row in resources:
+        if row["kind"] != "routes":
+            continue
+        name, body = row["id"], row["body"]
+        if not enabled:
+            if name == REFUSAL or name == OPEN and "/oggetti/" in str(body.get("vars")):
+                return False
+            continue
+        if name not in (OPEN, REFUSAL):
+            if "/opendata/*" in body.get("uris", [body.get("uri")]):
+                return False
+            continue
+        labels = body.get("labels", {})
+        if (name in seen or body.get("host") != domain or body.get("uri") != "/opendata/*"
+                or {"hosts", "uris", "filter_func", "remote_addr", "remote_addrs"} & body.keys()
+                or labels.get("ouf-exposure") != "public" or body.get("status", 1) != 1):
+            return False
+        seen.add(name)
+        if name == REFUSAL:
+            if not terminal_refusal(body):
+                return False
+        else:
+            stem = labels.get("ouf-file-stem")
+            if not (match("[a-z0-9]+(?:-[a-z0-9]+)*", stem)
+                    and body.get("methods") == ["GET", "HEAD"] and body.get("priority", 0) == 0
+                    and body.get("vars") == [["uri", "~~", public_path(stem)]]
+                    and object_stream(body.get("plugins"))):
+                return False
+    return not enabled or seen == {OPEN, REFUSAL}
+
+
 def public_routes(resources, domain, private_host, private_port):
     """Project only selectors. The second hop retains the original Host and all authorization."""
     result, internal = [], []
@@ -100,11 +176,16 @@ def public_routes(resources, domain, private_host, private_port):
             raise ValueError("Gateway route status")
         if body.get("status", 1) == 0:
             continue
+        refusal = item["id"] == REFUSAL
+        if refusal and not (terminal_refusal(body) and exposure == "public" and "host" in body
+                            and body.get("uri") == "/opendata/*"):
+            raise ValueError("Gateway open data refusal")
         methods = body.get("methods")
         paths = body.get("uris", [body.get("uri")])
         if (("uri" in body) == ("uris" in body) or not isinstance(paths, list) or not paths
                 or not all(match(r"/[^*?#\s]+\*?|/", path) for path in paths)
-                or not isinstance(methods, list) or not methods or not all(match("[A-Z]+", m) for m in methods)):
+                or not refusal and (not isinstance(methods, list) or not methods
+                                    or not all(match("[A-Z]+", m) for m in methods))):
             raise ValueError("Gateway route selector")
         if item["id"] == "public-open-data" and not (
                 exposure == "public" and "host" in body and methods == ["GET", "HEAD"] and paths == ["/opendata/*"]):
@@ -135,7 +216,7 @@ def public_routes(resources, domain, private_host, private_port):
     # A hostless internal selector would still match a forwarded public request.
     for row in result:
         for paths, methods in internal:
-            if set(methods).intersection(row["methods"]) and any(
+            if ("methods" not in row or set(methods).intersection(row["methods"])) and any(
                     overlaps(x, y) for x in paths for y in row.get("uris", [row.get("uri")])):
                 raise ValueError("Gateway public and internal routes overlap")
     return sorted(result, key=lambda row: row["id"])
@@ -435,10 +516,85 @@ def version_routes_valid(resources, private, enabled):
     return seen == (CSV_GRANTS.keys() if enabled else set())
 
 
+REFERENCE_BASE = "/api/internal/v1/udp/row-model/onboarding/references"
+REFERENCE_ROUTE = "row-model-udp-onboarding-references"
+REFERENCE_READ = "row-model-reference-definitions-read"
+DOUBTS = "/trusted-human/reference-doubts/"
+REFERENCE_ROUTES = {
+    REFERENCE_READ: Route(AVVIO, INTERNAL, "POST", ("/api/internal/v1/semantic/reference-definitions/read",),
+                          "ouf-semantic-registry"),
+    **{REFERENCE_ROUTE+suffix.replace("/", "-"): Route(
+        AVVIO, INTERNAL, "POST", (REFERENCE_BASE+suffix,), "ouf-udp-object-resolution")
+       for suffix in ("", "/lookup", "/preview")},
+    **{"ths-reference-doubts-"+op: Route(
+        APERTO, INTERNAL, "POST", ("/api/udp/v1/governance/references/doubts/"+op,), "ouf-udp-object-resolution")
+       for op in ("read", "decide")},
+    "trusted-human-reference-doubts": Route(APERTO, None, "GET", (DOUBTS, DOUBTS+"api/page"), "ouf-onboarding"),
+    "trusted-human-reference-doubts-decide": Route(APERTO, None, "POST", (DOUBTS+"api/decide",), "ouf-onboarding"),
+}
+REFERENCE_SCOPES = {
+    REFERENCE_READ: ["ouf.semantic.reference-definition.read"],
+    REFERENCE_ROUTE: ["ouf.udp.onboarding.references.write"],
+    REFERENCE_ROUTE+"-lookup": ["ouf.udp.onboarding.references.write"],
+    REFERENCE_ROUTE+"-preview": ["ouf.udp.onboarding.references.preview"],
+    "ths-reference-doubts-read": ["reference.doubt.read", "urban.object.read", "urban.relationship.read"],
+    "ths-reference-doubts-decide": ["reference.doubt.read", "reference.doubt.decide", "authority.override"],
+}
+
+
+def reference_routes_valid(resources, private, ths, enabled):
+    """Check publisher selectors and credentials. This does not qualify the IAM override."""
+    seen = set()
+    for item in resources:
+        if item["kind"] != "routes":
+            continue
+        name, body = item["id"], item["body"]
+        labels = body.get("labels", {})
+        paths = body.get("uris", [body.get("uri", "")])
+        if name not in REFERENCE_ROUTES:
+            if "ouf-reference" in labels or any(
+                    p.startswith((REFERENCE_BASE, DOUBTS, "/api/udp/v1/governance/references/",
+                                  "/api/internal/v1/semantic/reference-definitions/")) for p in paths):
+                return False
+            continue
+        spec = REFERENCE_ROUTES[name]
+        plugins = body.get("plugins", {})
+        if (not enabled or name in seen or paths != list(spec.paths) or "hosts" in body
+                or ("uri" in body) == ("uris" in body) or body.get("methods") != [spec.methods]
+                or body.get("status", 1) != 1 or not plugins.get("serverless-pre-function", {}).get("functions")):
+            return False
+        seen.add(name)
+        if name not in REFERENCE_SCOPES:
+            scope = "reference.doubt." + ("read" if spec.methods == "GET" else "decide")
+            if "host" in body or labels.get("ouf-exposure") != "public" or labels.get("ouf-capability") != scope:
+                return False
+            continue
+        human = name.startswith("ths-")
+        caller = "human" if human else "onboarding-or-udp" if name == REFERENCE_READ else "onboarding"
+        oidc = plugins.get("openid-connect", {})
+        if not (body.get("host") == private and labels.get("ouf-exposure") == "internal"
+                and labels.get("ouf-caller") == caller and labels.get("ouf-capability") == REFERENCE_SCOPES[name][int(name == "ths-reference-doubts-decide")]
+                and (not human or ths and labels.get("ouf-ths-client-id") == ths)
+                and oidc.get("required_scopes") == REFERENCE_SCOPES[name]
+                and oidc.get("ssl_verify") is True and oidc.get("bearer_only") is True
+                and plugins.get("proxy-rewrite", {}).get("uri") == spec.paths[0]
+                and plugins.get("serverless-post-function", {}).get("functions")):
+            return False
+        if name in (REFERENCE_ROUTE, REFERENCE_ROUTE+"-preview"):
+            incoming, outgoing = (labels.get(k) for k in ("ouf-delegation-key-env", "ouf-owner-key-env"))
+            if not incoming or not outgoing or incoming == outgoing:
+                return False
+    return seen == (REFERENCE_ROUTES.keys() if enabled else set())
+
+
 def route_inventory(features):
     routes = dict(_BASE_ROUTES)
     routes["public-open-data"] = Route(APERTO if features.enabled("openData") else None,
                                        PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution")
+    if features.enabled("csvPublicLinks"):
+        routes[REFUSAL] = Route(APERTO, PUBLIC, "", ("/opendata/*",), None)
+    if features.enabled("references"):
+        routes.update(REFERENCE_ROUTES)
     if features.enabled("csvVersion"):
         routes.update(CSV_ROUTES)
     routes["trusted-human-onboarding-review"] = Route(

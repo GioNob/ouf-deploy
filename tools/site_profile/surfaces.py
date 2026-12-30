@@ -1,7 +1,7 @@
 """Cross the public selectors, MVC mappings, feature flags and proposed HUMAN roles."""
 import re
 
-from tools.privileged_executor.gateway_policy import ROUTES, TABLE_SELECTORS
+from tools.privileged_executor.gateway_policy import ROUTES, TABLE_SELECTORS, REFERENCE_SCOPES
 from tools.row_model_profiles import require
 from . import access, csv_config, first_features, human as h
 from .generate import _write
@@ -57,6 +57,10 @@ ACTIONS = {
     "codelist-doubts": ("review.js review.css api/page", "api/approve"),
     "onboarding/certificate-settings": ("settings.js settings.css api/settings", "api/preview api/settings"),
 }
+if "reference-doubts" in h.PAGES:
+    ACTIONS["reference-doubts"] = ("review.js review.css api/page", "api/decide")
+    get, post = ACTIONS["onboarding"]
+    ACTIONS["onboarding"] = (get+" api/x/references", post+" api/x/references/preview api/x/references/decide")
 if "table-review" in h.PAGES:
     ACTIONS["table-review"] = ("review.js review.css api/x api/x/semantic",
                                "api/x/patch api/x/submit api/x/confirm api/x/semantic/decision")
@@ -68,6 +72,7 @@ NEW_SCOPES = {
     **{"semantic-discovery-operations-"+op: h.DISCOVERY+op for op in ("read", "resume")},
 }
 SCOPES = {
+    **{rid:scopes for rid, scopes in REFERENCE_SCOPES.items() if rid.startswith("ths-")},
     **{rid:[scope] for rid, scope in NEW_SCOPES.items()},
     "semantic-human-terms": ["ouf.semantic.review"],
     "semantic-artifact-search": ["ouf.semantic.search"],
@@ -156,6 +161,28 @@ if "table-review" not in h.PAGES:
     OUTSIDE["table-review"] = first_features.FEATURES["tableReview"][2]
 
 
+def check_features(site, props, env):
+    refs = first_features.enabled("references")
+    udp, onb = props["udp"], props["onboarding"]
+    expected = str(refs).lower()
+    require(udp.get("ouf.udp.references.enabled") == expected
+            and udp.get(first_features.REFERENCE_INPUT, "false") == expected
+            and onb.get(first_features.REFERENCE_PRODUCER, "false") == expected
+            and props.get("semantic", {}).get(first_features.REFERENCE_DEFINITIONS, "false") == expected
+            and env.get("OUF_ANALYSIS_REFERENCES_ENABLED", "false") == expected
+            and (not refs or udp.get("ouf.udp.deferred-visibility.enabled") == "true"),
+            "Riferimenti: motore, produttore, definizioni o ingresso discordanti")
+    objects = first_features.enabled("csvPublicLinks")
+    expected = str(objects).lower()
+    base = "https://"+site["domain"]+"/opendata"
+    require(env.get("OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED") == expected
+            and (not objects or env.get("MCP_OPEN_DATA_PUBLIC_BASE_URL") == base)
+            and all(props[k].get("ouf."+k+".open-data.object-url-enabled", "false") == expected
+                    and (not objects or props[k].get("ouf."+k+".open-data.public-base-url") == base
+                         and props[k].get("ouf."+k+".open-data.enabled") == "true")
+                    for k in ("udp","onboarding")), "Indirizzi pubblici discordanti")
+
+
 def disabled(site, routes, props):
     ctrl = site["access"]["control"]
     sources = access.native_registry(ctrl["nativeMode"], ctrl["sources"])
@@ -184,12 +211,24 @@ def tool_pages(result):
     wait["pages"] = sorted({p for tool in wait["boundRead"] for p in result[tool]["pages"]})
 
 
-def check(site, staging, plan, routes, handlers, service, result):
+def check(site, staging, plan, routes, handlers, service, result, env):
     tool_pages(result)
+    if first_features.enabled("references"):
+        for rid in REFERENCE_SCOPES:
+            spec = ROUTES[rid]
+            require(endpoint(handlers, access.SERVICES[spec.service], "POST", spec.paths[0]),
+                    "Riferimenti: endpoint mancante "+rid)
+        # §4.11. A general THS token must never stand in for a group-bound override.
+        require("authority.override" not in plan["scopes"]["ths"], "Override generale non ammesso")
+        page_routes("reference-doubts", routes, handlers)
     if first_features.enabled("tableReview"):
         service("mcp")
     props = {k:dict(l.split("=", 1) for l in (staging/(k+".properties")).read_text("ascii").splitlines())
              for k in ("onboarding", "semantic", "udp", "ingestion")}
+    check_features(site, props, env)
+    if first_features.enabled("csvPublicLinks"):
+        require(("udp", "REQUEST", "/api/public/v1/open-data/{slug}/oggetti/{*tail}") in handlers,
+                "Indirizzi pubblici: manca il gestore UDP")
     urls = access.origins(site)
     onb = props["onboarding"]
     reminders = csv_config.flatten(csv_config.reminder_properties(site["access"]))

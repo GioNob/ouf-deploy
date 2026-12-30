@@ -42,6 +42,21 @@ def package(folder, routes, revision, pins=(), types=None):
     return dict(ci=ci, values={})
 
 
+def public_objects(host, stem):
+    from tools.privileged_executor import gateway_policy as policy
+    common = dict(host=host, uri="/opendata/*", labels={"ouf-exposure":"public"})
+    data = dict(common, methods=["GET", "HEAD"], vars=[["uri","~~",policy.public_path(stem)]],
+                plugins={"serverless-post-function":dict(phase="access", functions=[
+                             "/oggetti/ path='/api/public/v1/open-data' .. suffix"]),
+                         "serverless-pre-function":dict(phase="rewrite", functions=["client"]),
+                         "limit-count":dict(rejected_code=429), "client-control":dict(max_body_size=1)})
+    data["labels"] = data["labels"] | {"ouf-file-stem":stem}
+    script = "^/opendata/"+policy.OBJECT+"$ 405 or 404 return ngx.exit("
+    refusal = dict(common, priority=-1, vars=[["uri","~~",policy.REFUSAL_PATH]],
+                   plugins={"serverless-pre-function":dict(phase="rewrite", functions=[script])})
+    return [dict(kind="routes", id=policy.OPEN, body=data), dict(kind="routes", id=policy.REFUSAL, body=refusal)]
+
+
 def versioned(name, body):
     from tools.privileged_executor.gateway_policy import CSV_GRANTS
     from tools.site_profile import first_features
@@ -117,6 +132,9 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
         route(site["domain"], "/trusted-human/onboarding/*")
         rows[-1]["body"].update(methods=["GET", "POST"], plugins={"serverless-pre-function": {"functions": ["ths"]}})
     route(site["domain"], data["path"]+"/*", {"ouf-file-stem": access.open_data_settings(data)["fileStem"]})
+    opened, refusal = public_objects(site["domain"], access.open_data_settings(data)["fileStem"])
+    opened["body"]["upstream"] = rows.pop()["body"]["upstream"]
+    rows.extend([opened, refusal])
     from tools.privileged_executor.gateway_policy import CSV_GRANTS, ROUTES
     from tools.site_profile import first_features
     version_ids = {ROUTES[k].paths[0]: k for k in CSV_GRANTS} if first_features.enabled("csvVersion") else {}

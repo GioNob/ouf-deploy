@@ -21,6 +21,10 @@ def gateway_defaults(names):
                 udpReadOwnerKeyEnv="UDP_OWNER_KEY", gatewayOperationalOwnerKeyEnv="GATEWAY_SUMMARY_KEY",
                 ingestionOperationalOwnerKeyEnv="INGESTION_SUMMARY_KEY", analysisStartKeyEnv="ANALYSIS_START_KEY")
     values = {"gateway."+name:value for name,value in refs.items()}
+    # O signs the short-lived delegation, UDP verifies the separate owner receipt.
+    values.update({"gateway.rowModel.onboardingDelegationKeyEnv": refs["sourceRevisionOwnerKeyEnv"],
+                   "gateway.rowModel.csvDifferencesReceiptKeyEnv": refs["udpReadOwnerKeyEnv"],
+                   "gateway.rowModel.referenceReceiptKeyEnv": refs["udpReadOwnerKeyEnv"]})
     values.update({"gateway.managedUploadMediaTypes":first_features.FILE_MEDIA_TYPES,
                    "revision":"1", "gateway.sourceApi.readTimeoutSeconds":25,
                    "gateway.sourceApi.fetchScope":"ouf.source.api.fetch",
@@ -68,9 +72,12 @@ def first_clients():
 
 
 def first_roles(settings):
-    return dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv",
-                openData="csv", vocabolari="esperto", amministratore=settings["adminRole"],
-                lettore="lettore", scadenza="scadenza")
+    roles = dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv",
+                 openData="csv", vocabolari="esperto", amministratore=settings["adminRole"],
+                 lettore="lettore", scadenza="scadenza")
+    if first_features.enabled("references"):
+        roles["riferimenti"] = "riferimenti"
+    return roles
 
 
 def sql_directories(cfg):

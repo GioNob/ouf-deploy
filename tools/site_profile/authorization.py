@@ -7,7 +7,7 @@ from uuid import UUID
 from tools.iam_profile.plan import csv_additions
 from tools.module_release.contract import digest
 from tools.row_model_profiles import fields, load, require
-from . import access, evidence, human
+from . import access, evidence, first_features, human
 from .generate import _json, _write
 from .permission import UNTIL_REVOKED, instant, window
 
@@ -102,6 +102,14 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
            "ingestion": [CONFIG, CANDIDATE, FILE, "ouf.onboarding.mapping-evidence.read",
                          "ouf.onboarding.lot-outcome.write", "ouf.onboarding.lot-grant.request",
                          "ouf.onboarding.ingestion-decision.read", "ouf.authorization.ingestion-decision.read"]}
+if first_features.enabled("references"):
+    OUTBOUND["onboarding"].extend(("ouf.udp.onboarding.references.preview", "ouf.udp.onboarding.references.write",
+                                   "ouf.semantic.reference-definition.read"))
+    # Semantic authorizes the definition itself, independently of the CSV execution grant.
+    STABLE.append(("onboarding", "ouf.semantic.reference-definition.read", "semantic.reference-definition", "SEMANTIC"))
+    ROLES["riferimenti"] = ("Responsabile riferimenti", "Esamina i dubbi fra elenchi",
+                            "La decisione richiede anche l'autorità sul singolo gruppo.",
+                            " ".join((*human.REFERENCE_PAGE.read, *human.REFERENCE_PAGE.decide)))
 EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS).items() for cap in caps]
 
 
@@ -109,6 +117,8 @@ ONBOARDING_CATALOGUES = ("r4a-managed-profile-recovery", "chatbot-source-review-
                  "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
                  "quarantine-reminder-capabilities", "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search")
+if first_features.enabled("references"):
+    ONBOARDING_CATALOGUES += ("reference-capabilities",)
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
 
@@ -231,7 +241,7 @@ def validate_roles(roles, operator, first):
                 "Operatore dei recuperi o proprietario del file discordante")
     require(all(re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", role) and not role.startswith("default-roles-")
                 and role not in ("offline_access", "uma_authorization")
-                for role in roles.values()) and len(set(roles.values())) == (6 if first else 5)
+                for role in roles.values()) and len(set(roles.values())) == (6 if first else 5) + int(first_features.enabled("references"))
             and roles["openData"] == roles["titolare"] and (first or operator not in roles.values()),
             "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
 
@@ -464,6 +474,8 @@ def finish(site, ctx, staging, plan):
         scopes[role].add(descriptors[cap]["requiredScope"])
     for _, role, cap in DRAFT + EXECUTION:
         scopes[role].add(descriptors[cap]["requiredScope"])
+    require(all(not {"authority.override", "lineage.raw.read"}.intersection(values) for values in scopes.values()),
+            "Permesso di governo o lettura grezza nella configurazione generale")
     require(all(BOOT not in values for values in scopes.values()), "Bootstrap permanente")
     require(access.quarantine_scopes_reserved(scopes), "Quarantene riservate al servizio Onboarding")
     check_exchange(ctx["exchange"], scopes, descriptors)
