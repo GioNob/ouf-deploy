@@ -598,8 +598,8 @@ class Host:
             storage=s["access"]["storage"]["renewal"]["server"]["image"]))
         for role, image in images.items():
             self.check("immagine "+role, "Caricare e verificare l'immagine locale "+role, lambda: require(
-                m.matches(contract.IMAGE, image) and self.docker("image","inspect","-f","{{.Id}}",image) == image,
-                "ID immagine diverso"))
+                m.matches(contract.IMAGE, image) and self.docker("image","inspect","-f","{{.Id}} {{.Architecture}}",image) == image+" amd64",
+                "ID immagine diverso o contenuto incompleto"))
         if self.state is None:
             self.check("generazione", "Controllare l'assenza di generazioni precedenti", self.empty)
         if self.state is not None:
