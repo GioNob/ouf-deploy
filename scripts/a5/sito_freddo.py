@@ -158,6 +158,34 @@ def public_der(raw, pin):
     return raw
 
 
+def recipient_pin(key):
+    # Il commento di una chiave SSH non partecipa alla sua identità.
+    return sha(" ".join(key.split()[:2]).encode())
+
+
+def materials(info):
+    return dict(version=1, revision=info["revision"],
+                recipient=recipient_pin(info["backup"]["recipients"][0]),
+                signatures=sorted({sha(bytes.fromhex(der)) for name, der in info["receiptKeys"].items()
+                                   if name != "transitions"}),
+                external=["manifest-pin", "clean-deploy-checkout", "decryption-identity", "original-network"],
+                included=["host-files.age", "docker-inventory.age", "public-receipt-keys"],
+                regenerate=["private-receipt-keys"],
+                afterRestore=["ssh-access", "tls-renewal", "runner-registration-if-used",
+                              "external-iam-if-used"])
+
+
+def verify_signatures(rescue, keys):
+    # Le vecchie private sono escluse. Delle pubbliche controlliamo formato
+    # e impronta prima di creare il giornale o muovere un solo file.
+    found = set()
+    for name, der in keys.items():
+        if name != "transitions":
+            raw = bytes.fromhex(der)
+            found.add(sha(public_der(raw, sha(raw))))
+    require(sorted(found) == rescue["signatures"], "SIGNATURE_INVENTORY")
+
+
 def receipt_material(policy):
     """Include the DER itself in the encrypted inventory, even outside the tar roots."""
     transitions = identity.history.receipt_transitions(JOURNAL, identity.MACHINE, identity.read)
@@ -473,6 +501,15 @@ def executables(gen, machine):
         "scripts/a5/machine.py", "scripts/a5/install-docker.sh", "scripts/a5/ripristina.py",
         "scripts/a5/sito_freddo.py", "scripts/a5/attese.py", "scripts/a5/ripresa.py", "tools/capture/cold.py")}
     files[f"opt/{gen}-media/macchina.json"] = sha(encode(machine))
+    # cold.inspect verifica gli archivi nel flusso decifrato, prima di
+    # estrarre. runtime_args presuppone invece che i media siano sul disco.
+    if "packages" in machine:
+        directory = f"opt/{gen}-media/pacchetti"
+        require(machine["paths"]["bundle"] == "/"+directory, "A5_MACHINE")
+        for name, pin in machine["packages"].items():
+            files[f"{directory}/{name}.deb"] = pin["sha256"]
+        for name in ("docker", "containerd"):
+            files[f"{directory}/{name}.tgz"] = machine[name]["sha256"]
     return files
 
 
@@ -563,6 +600,8 @@ def capture_locked(cfg, folder, info, locks):
             raise BlockingIOError("POLICY_CHANGED")
         info["receiptKeys"], excluded = receipt_material(policy)
         require(identity.digest(info["receiptKeys"]) == measured["receiptKeysSha256"], "SIGNATURE_INVENTORY")
+        if "revision" in info:
+            info["rescue"] = materials(info)
         module_mounts(policy,info["paths"])
         excluded = [*excluded, *measured["waitSources"].values()]
     # Anche un rilascio interrotto può avere un giornale aperto senza un processo.
@@ -666,6 +705,9 @@ def inventory(data):
             and isinstance(data.get("receiptKeys"),dict)
             and identity.digest(data["receiptKeys"]) == catalogue.get("receiptKeysSha256"),
             "SIGNATURE_INVENTORY")
+    if "rescue" in data:
+        require(data["rescue"] == materials(data), "RESCUE_INVENTORY")
+        verify_signatures(data["rescue"], data["receiptKeys"])
     kind = data["machine"]["iamKind"]
     local = kind == "keycloak-ouf"
     require(kind in ("keycloak-ouf","existing-iam") and len(set(databases)) == 5 + int(local)
@@ -735,7 +777,7 @@ def cleanup_finished(pin):
     return True
 
 
-def restore(data, tar, pin, schedule, *, arm=None):
+def destination(data):
     inventory(data)
     require(data.get("revision") == revision(), "DEPLOY_REVISION")
     gen = data["generation"]
@@ -757,6 +799,29 @@ def restore(data, tar, pin, schedule, *, arm=None):
         m.accounts(machine, False)
     else:
         custody(JOURNAL)
+    return gen, root, machine, paths, machine_id
+
+
+def preflight(data, tar):
+    require("rescue" in data, "RESCUE_INVENTORY")
+    require(not os.path.lexists(JOURNAL), "RESTORE_IN_PROGRESS")
+    _, _, machine, paths, _ = destination(data)
+    m.host_requirements(machine)
+    require(shutil.disk_usage(STAGE.parent).free > tar.size + (data["backup"]["minFreeMiB"] << 20),
+            "RESTORE_SPACE")
+    for path in paths:
+        parent = next(p for p in path.parents if p.exists())
+        require(parent.stat().st_dev == STAGE.parent.stat().st_dev and os.access(parent, os.W_OK),
+                "RESTORE_FILESYSTEM")
+    for tool in ("openssl", "tar", "systemctl"):
+        require(shutil.which(tool), "RESTORE_TOOLS")
+    require(shutil.which("nft") or "nftables" in machine["packages"], "RESTORE_TOOLS")
+    require(not any(os.path.lexists(p) for p in data["receiptKeys"] if p != "transitions"),
+            "SIGNATURE_PATH")
+
+
+def restore(data, tar, pin, schedule, *, arm=None):
+    gen, root, machine, paths, machine_id = destination(data)
     if arm:
         arm()
     journal = cold.begin(JOURNAL, pin, [*paths, STAGE], machine_id)

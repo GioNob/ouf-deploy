@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 from uuid import UUID
 
 REPO = Path(__file__).resolve().parents[2]
@@ -21,7 +22,7 @@ from capture.contract import Held, MIB, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from tools.platform_restart.profile import Held as SiteHeld
 from tools.module_release.contract import Held as ModuleHeld
-from scripts.a5 import sito_freddo as host, ripresa
+from scripts.a5 import sito_freddo as host, diagnostics, ripresa
 from scripts.a5.campione import CHECKS, compare
 
 ROOT = Path("/var/backups/ouf-a5")
@@ -252,7 +253,8 @@ def waiting(exc):
     return (isinstance(exc,(TimeoutError,BlockingIOError,ConnectionError,http.client.IncompleteRead,
                             subprocess.TimeoutExpired,host.identity.OpenTransaction))
             or isinstance(exc,socket.gaierror) and exc.errno == socket.EAI_AGAIN
-            or isinstance(exc,subprocess.CalledProcessError) and exc.returncode == 75)
+            or isinstance(exc,subprocess.CalledProcessError) and exc.returncode in (75, 255)
+            or isinstance(exc, Held) and str(exc) == "NO_BACKUP")
 
 
 def reason_code(exc):
@@ -428,10 +430,77 @@ def verify_recipient(folder, identity, keygen):
     return "Destinatario del kit verificato"
 
 
+def workstation(peer, generation, folder, identity, age):
+    host.generation(generation)
+    remote = dict(host=peer)
+    name = transfer.peer(remote)
+    require(all(shutil.which(x) for x in (age, "ssh", "scp")), "PC_TOOLS")
+    require(folder.is_dir() and not folder.is_symlink() and folder.resolve() != folder.resolve().parent
+            and identity.is_file() and not identity.is_symlink()
+            and not identity.resolve().is_relative_to(folder.resolve()), "DEDICATED_DESTINATION")
+    if os.name == "posix":
+        require(not identity.stat().st_mode & 0o077 and not folder.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
+    script = transfer.safe(f"/opt/{generation}-deploy/scripts/a5/ripristina.py")
+    info = json.loads(transfer.ssh(remote, "/usr/bin/python3", "-I", "-B", script, "ultima"))
+    run, pin = info["folder"], info["pin"]
+    require(re.fullmatch(RUN, run) and re.fullmatch("[0-9a-f]{64}", pin), "REMOTE_COPY")
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        path = Path(temp)
+        transfer.execute(["scp", *transfer.OPTIONS, name+":/var/backups/ouf-a5/"+run+"/manifest.json",
+                          str(path/"manifest.json")])
+        doc = cold.manifest(path, pin)
+        require("rescue" in doc and doc["rescue"]["revision"] == doc["revision"], "RESCUE_INVENTORY")
+        require(shutil.disk_usage(path).free > sum(r["cipherBytes"] for r in doc["archives"].values()),
+                "DESTINATION_SPACE")
+        # Prova reale della chiave e del binario sul solo inventario cifrato.
+        item = "docker-inventory"
+        archive = path/(item+".age")
+        row = doc["archives"][item]
+        require(0 < row["plainBytes"] <= 16*MIB, "INVENTORY_SIZE")
+        transfer.execute(["scp", *transfer.OPTIONS, name+":/var/backups/ouf-a5/"+run+"/"+archive.name,
+                          str(archive)])
+        data = cold.open_inventory(path, doc, identity, age, off_host=True)
+        require(data["generation"] == generation, "RESCUE_INVENTORY")
+        host.inventory(data)
+    return "Postazione, accesso e identità verificati. Resta da prelevare e aprire la copia completa."
+
+
+def linux_timer(generation, args, folder):
+    host.generation(generation)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = "ouf-prelievo-"+generation
+
+    def quote(arg):
+        require(arg.isprintable(), "PC_ARGUMENT")
+        return '"'+arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")+'"'
+
+    command = " ".join(map(quote, [sys.executable, *args]))
+    service = ("[Unit]\nDescription=Prelievo OUF\n[Service]\nType=oneshot\nUMask=0077\n"
+               "Restart=on-failure\nRestartSec=1h\nRestartPreventExitStatus=2\nExecStart="+command+"\n")
+    timer = ("[Unit]\nDescription=Prelievo giornaliero OUF\n[Timer]\nOnCalendar=*-*-* 07:30:00\n"
+             "Persistent=true\n[Install]\nWantedBy=timers.target\n")
+    for suffix, content in ((".service", service), (".timer", timer)):
+        path = folder/(name+suffix)
+        if not os.path.lexists(path):
+            with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
+                out.write(content.encode())
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.link(out.name, path)
+                sync_dir(folder)
+            finally:
+                Path(out.name).unlink()
+        require(not path.is_symlink() and path.read_bytes() == content.encode(), "PC_TIMER_CONFLICT")
+    for action in (["daemon-reload"], ["enable", "--now", name+".timer"]):
+        subprocess.run(["systemctl", "--user", "--no-ask-password", *action], stdin=subprocess.DEVNULL,
+                       timeout=30, check=True, capture_output=True)
+    return "Prelievo programmato alle 07:30"
+
+
 def schedule_pc(peer, generation, folder, identity, age):
     import csv
-    import tempfile
-    require(sys.platform == "win32", "WINDOWS_SCHEDULER")
+    require(sys.platform in ("win32", "linux"), "PC_SCHEDULER")
     host.generation(generation)
     transfer.peer(dict(host=peer))
     binary = shutil.which(age)
@@ -442,6 +511,10 @@ def schedule_pc(peer, generation, folder, identity, age):
             "DEDICATED_DESTINATION")
     args = ["-I", "-B", str(SCRIPT), "preleva", peer, f"/opt/{generation}-deploy/scripts/a5/ripristina.py",
             str(destination), str(identity.resolve()), "--age", str(Path(binary).resolve())]
+    if sys.platform == "linux":
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")
+        require(config.is_absolute(), "PC_SCHEDULER")
+        return linux_timer(generation, args, config/"systemd/user")
     account = subprocess.check_output(["whoami.exe","/user","/fo","csv","/nh"], timeout=10)
     _, sid = next(csv.reader([account.decode("ascii", errors="replace").strip()]))
     require(re.fullmatch("S-1-[0-9-]+", sid), "PC_USER")
@@ -527,19 +600,22 @@ def run(argv):
     ack.add_argument("folder")
     ack.add_argument("pin")
     ack.add_argument("opening")
-    for name in ("ripristina","verifica","preleva","programma-prelievo"):
+    pc = ("preleva", "programma-prelievo", "controlla-postazione")
+    for name in ("ripristina", "verifica", "controlla-destinazione", *pc):
         sub = subs.add_parser(name)
-        if name in ("preleva", "programma-prelievo"):
+        if name in pc:
             sub.add_argument("peer")
             sub.add_argument("script" if name == "preleva" else "generation")
         sub.add_argument("folder", type=Path)
         sub.add_argument("identity", type=Path)
-        if name not in ("preleva", "programma-prelievo"):
+        if name not in pc:
             sub.add_argument("pin")
         sub.add_argument("--age", default="age")
     a = parser.parse_args(argv)
     if a.action == "verifica-prelievo":
         return verify_recipient(a.folder,a.identity,a.age_keygen)
+    if a.action == "controlla-postazione":
+        return workstation(a.peer, a.generation, a.folder, a.identity, a.age)
     if a.action == "programma-prelievo":
         return schedule_pc(a.peer,a.generation,a.folder,a.identity,a.age)
     if a.action == "preleva":
@@ -556,6 +632,14 @@ def run(argv):
         except BlockingIOError:
             return "Controllo rinviato, operazione in corso"
     with locked(wait=a.action == "riaccendi"):
+        if a.action == "controlla-destinazione":
+            private_identity(a.identity)
+            binary = Path(shutil.which(a.age) or a.age).resolve(strict=True)
+            custody(binary)
+            require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
+            with cold.opened(a.folder, a.pin, a.identity, binary, off_host=True) as (data, tar):
+                host.preflight(data, tar)
+            return "OK"
         if a.action == "ripristina":
             if host.cleanup_finished(a.pin):
                 if host.RESUME.exists():
@@ -605,14 +689,17 @@ def main(argv):
         print(json.dumps(result or "OK"))
         return 0
     except host.MirrorBusy:
+        print("Fase copia · controllo aggiornamento OntoPiA · azione attendere il prossimo ciclo.", file=sys.stderr)
         return 76
     except Exception as exc:
-        if waiting(exc):
-            print("ATTESA",reason_code(exc),file=sys.stderr)
-            return 75
-        # Never pass through paths, process arguments, SQL, identities or service payloads.
-        print("STOP", reason_code(exc),file=sys.stderr)
-        return 2
+        wait = waiting(exc)
+        phase = argv[0] if argv and argv[0] in (
+            "salva", "preleva", "programma-prelievo", "verifica", "ripristina", "controlla",
+            "controlla-postazione", "controlla-destinazione", "verifica-prelievo", "riaccendi",
+            "conferma", "programma", "ultima", "scarta") else "soccorso"
+        print("ATTESA" if wait else "STOP", diagnostics.stop(phase, exc, wait=wait,
+              check=reason_code(exc) if isinstance(exc, (Held, SiteHeld, ModuleHeld)) else None), file=sys.stderr)
+        return 75 if wait else 2
 
 
 if __name__ == "__main__":

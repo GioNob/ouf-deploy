@@ -11,7 +11,7 @@ import tempfile
 import warnings
 
 from . import gateway
-from .report import BAD, OK, UNKNOWN
+from .report import BAD, OK, UNKNOWN, WAIT
 from .wire import ADMITTED, REFUSED, UNCLEAR, twin
 
 METADATA = "/.well-known/oauth-protected-resource"
@@ -140,7 +140,7 @@ def ports(src, report, patience):
             if ("tcp", port) in reachable:
                 report.add(6, "porta dichiarata "+name, OK)
             else:
-                report.add(6, "porta dichiarata "+name, UNKNOWN, "nessun ascolto, verificare il servizio")
+                report.add(6, "porta dichiarata "+name, UNKNOWN, WAIT)
         extra = sorted(row for row in reachable if row not in {("tcp", p) for p in declared["host"].values()})
         for kind, port in extra:
             report.add(6, f"porta host {kind} {port}", BAD if kind == "tcp" else UNKNOWN,
@@ -328,7 +328,7 @@ def certificates(src, report, patience, access=None):
                 positive = patience(handshake, endpoint, endpoint.context(), preface)
                 twin(report, 3, point, ADMITTED if negative else REFUSED, ADMITTED if positive else UNCLEAR,
                      accepted="versione TLS superata accettata, verificare la configurazione dell'ascolto")
-    report.add(3, "versione TLS minima", UNKNOWN,
+    report.limit(3, "versione TLS minima",
                "la distinta non la dichiara, il confronto usa 1.2 come soglia del collaudo")
     if "postgres" in legacy:
         with report.reading(3, "database senza TLS"):

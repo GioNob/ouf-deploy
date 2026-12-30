@@ -117,10 +117,12 @@ In `integrita.json` registra le cartelle e i pin in `copies`, l’ora in
 `when` e l’esito in `ok`. Un controllo mancante, vecchio o fallito richiede
 una verifica. Il solo avviso locale non rileva un server spento.
 
+Per controllare la postazione sul primo inventario pubblicato e programmare il prelievo anche con systemd utente seguire la [guida operativa](INSTALLARE_OUF.md#copia).
+
 ### Dopo la perdita
 
 Isolare la vecchia macchina e preparare una Debian 13 amd64 pulita con
-Python 3.13, Git, age, GNU tar, systemd, ip, nome e indirizzo coerenti con la
+Python 3.13, Git, age, GNU tar, OpenSSL, nftables, systemd, ip, nome e indirizzo coerenti con la
 consegna e ora sincronizzata. Riapplicare DNS e `ingressi/hosts` del kit.
 Usare la stessa organizzazione dei dischi, con le destinazioni sullo
 stesso filesystem della radice, supporto per attributi estesi e spazio
@@ -129,6 +131,7 @@ fidato root esterno alle destinazioni, per esempio sotto `/root`. Da root
 con il supporto di soccorso privato e l'identità 0600 montata solo qui
 
 ```sh
+python3 -I -B scripts/a5/ripristina.py controlla-destinazione "$COPIA" "$IDENTITA" "$PIN"
 python3 -I -B scripts/a5/ripristina.py ripristina "$COPIA" "$IDENTITA" "$PIN"
 ouf-stato
 systemctl list-timers 'ouf-salvataggio*'

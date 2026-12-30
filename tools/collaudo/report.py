@@ -31,6 +31,10 @@ class Report:
     def add(self, area, point, status, reason="", count=1):
         self.rows.append(dict(area=AREAS[area], punto=point, esito=status, motivo=reason, casi=count))
 
+    def limit(self, area, point, reason, count=1):
+        self.add(area, point, UNKNOWN, reason, count)
+        self.rows[-1]["limite"] = True
+
     def compare(self, area, point, equal, reason, count=1):
         self.add(area, point, OK if equal else BAD, "" if equal else reason, count)
 
@@ -54,12 +58,17 @@ class Report:
             totals[area] = {state: sum(r["casi"] for r in rows if r["esito"] == state)
                             for state in (OK, BAD, UNKNOWN)}
             totals[area]["provato"] = totals[area][OK] + totals[area][BAD]
-        code = 2 if any(t[BAD] for t in totals.values()) else 75 if (
-            any(t[UNKNOWN] for t in totals.values()) or not self.rows) else 0
-        # A declared limit stays. These two can change, by trying again or by repairing the reader.
-        waiting = sum(r["motivo"] == WAIT for r in self.rows)
-        broken = sum(r["motivo"] in (INCOMPLETE, MISSING) for r in self.rows)
-        return dict(versione="ouf.collaudo.v1", modo=self.mode, codice=code, attese=waiting, incomplete=broken,
+        waiting = sum(r["motivo"] == WAIT and r["esito"] == UNKNOWN for r in self.rows)
+        broken = sum(r["esito"] == UNKNOWN and r["motivo"] != WAIT and not r.get("limite")
+                     for r in self.rows)
+        code = (2 if any(r["esito"] == BAD for r in self.rows) else 75 if waiting
+                else 3 if broken or not any(t["provato"] for t in totals.values()) else 0)
+        outcome = {0: "conforme per quanto provato", 2: "difforme", 3: "copertura incompleta",
+                   75: "attesa"}[code]
+        return dict(versione="ouf.collaudo.v1", modo=self.mode, codice=code, esito=outcome,
+                    attese=waiting, incomplete=broken,
+                    provati=("difformi" if code == 2 else "conformi" if any(t["provato"] for t in totals.values())
+                             else "nessuno"),
                     impronte=self.pins, copertura=self.coverage, aree=totals, controlli=self.rows)
 
 
@@ -77,4 +86,5 @@ def display(doc):
         print(key, value)
     if doc["attese"]:
         print("Controlli da ripetere quando i servizi sono pronti", doc["attese"])
-    print("Esito", doc["codice"])
+    print("Controlli eseguiti", doc["provati"])
+    print("Esito", doc["codice"], doc["esito"])

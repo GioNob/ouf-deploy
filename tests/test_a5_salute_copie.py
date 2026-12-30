@@ -259,7 +259,10 @@ class Automatic(unittest.TestCase):
             db, user, sql = salute.grants(batch, module, "0"*64)
             spec = sources["incidents"]
             columns = ",".join(owners.shape(spec))
-            self.assertEqual(sql.count("GRANT SELECT"), 1)
+            self.assertEqual(sql.count("GRANT SELECT"), 2)
+            self.assertIn("SET LOCAL ROLE", sql)
+            self.assertIn("security_barrier=true", sql)
+            self.assertIn("GRANT SELECT (code,affected,oldest) ON "+owners.projection(module), sql)
             self.assertIn(f"GRANT SELECT ({columns}) ON {spec['table']} TO {user}", sql)
             self.assertIn("default_transaction_read_only=on", sql)
             self.assertIn("pg_auth_members", sql)
@@ -377,7 +380,7 @@ class Automatic(unittest.TestCase):
             (folder/"d213.json").write_text(json.dumps(batch))
             config = cli.template(root)
             for online, level in ((True,0),(False,2),(True,0)):
-                with patch.object(owners,"database",return_value=[0,None]), \
+                with patch.object(owners,"database",side_effect=lambda m,r,q,h: {} if "ouf_health_attention" in q else [0,None]), \
                         patch.object(site.controller,"http_ready",side_effect=[True]*5+[online]):
                     rows = site.Site(config,{},1000).modules()
                     self.assertEqual(max(row.level for row in rows.values()),level)

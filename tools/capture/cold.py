@@ -142,6 +142,8 @@ def seal(folder, cfg, inventory, producer, *, defer_verification=False):
                registerSha256=sha(canonical(registry())), maxTotalBytes=limit, minFreeBytes=floor)
     if "revision" in inventory:
         doc["revision"] = inventory["revision"]
+    if "rescue" in inventory:
+        doc["rescue"] = inventory["rescue"]
     opening = secrets.token_hex(32)
     doc["openingSha256"] = sha(opening.encode())
     raw = canonical(dict(inventory, run=run, origin=origin, opening=opening))
@@ -186,24 +188,27 @@ def manifest(folder, pin):
     return doc
 
 
-@contextmanager
-def opened(folder, pin, identity, age="age", *, work=None, off_host=False):
-    doc = manifest(folder, pin)
+def open_inventory(folder, doc, identity, age, *, off_host):
     if off_host and os.name == "posix" and Path("/etc/machine-id").exists():
         require(Host({}).origin(doc["run"]) != doc["origin"], "OFF_HOST_REQUIRED")
-    def stream(name):
-        return Stream(folder/(name+".age"), doc["archives"][name], identity, age)
-    inventory = stream("docker-inventory")
+    inventory = Stream(folder/"docker-inventory.age", doc["archives"]["docker-inventory"], identity, age)
     require(inventory.size <= 16*MIB, "INVENTORY_SIZE")
     with inventory.open() as src:
         raw = b"".join(iter(lambda: src.read(CHUNK), b""))
     data = json.loads(raw, object_pairs_hook=unique)
     require(data["run"] == doc["run"] and data["origin"] == doc["origin"] and
             HEX.fullmatch(data["opening"]) and sha(data["opening"].encode()) == doc["openingSha256"] and
-            data.get("revision") == doc.get("revision") and
+            data.get("revision") == doc.get("revision") and data.get("rescue") == doc.get("rescue") and
             all(row["counts"] == dict(roots=len(data["paths"])) for row in doc["archives"].values()),
             "COLD_INVENTORY")
-    archive = stream("host-files")
+    return data
+
+
+@contextmanager
+def opened(folder, pin, identity, age="age", *, work=None, off_host=False):
+    doc = manifest(folder, pin)
+    data = open_inventory(folder, doc, identity, age, off_host=off_host)
+    archive = Stream(folder/"host-files.age", doc["archives"]["host-files"], identity, age)
     with archive.open() as src:
         inspect(src, data["paths"], data.get("executables"))
     yield data, archive

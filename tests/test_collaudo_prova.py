@@ -437,7 +437,7 @@ class Data(unittest.TestCase):
                 self.assertEqual(self.database(**change)["codice"], 2)
         # A role that cannot even use its own schema proves nothing about the others.
         blind = self.database(attempts=[["own", "lettura", None], ["out", "creazione di un ruolo", False]])
-        self.assertEqual(blind["codice"], 75)
+        self.assertEqual(blind["codice"], 3)
         self.assertEqual(self.database(connects=False, reachable=[])["codice"], 2)
 
     def test_every_write_is_rolled_back(self):

@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import traceback
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -114,8 +113,8 @@ def parameters(cfg):
             require(env in ("laboratorio", "produzione") and settings["profilo"] in ("acme", "catena-fornita")
                     and settings["api"] and settings["iam"] and
                     tls_pubblico.options(dict(tls=settings, ambiente=env)) == settings, "Profilo TLS non valido")
-        except (ValueError, Stop) as exc:
-            errors.append(str(exc))
+        except (ValueError, Stop):
+            errors.append("Profilo TLS non valido")
     return errors
 
 
@@ -142,7 +141,11 @@ def converge(host, apply):
             if step not in done:
                 state["pending"] = step
                 host.save(state)
-            value = host.reconcile(step, done.get(step))
+            try:
+                value = host.reconcile(step, done.get(step))
+            except Exception as exc:
+                exc.a5_phase = step
+                raise
             if value is None:
                 raise TimeoutError
             if step in done:
@@ -629,7 +632,7 @@ class Host:
             require(contract.digest(draft) == self.state["done"]["distinta"], "Distinta cambiata")
             baseline = draft["ontopia"]
         with contextlib.redirect_stderr(io.StringIO()):
-            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline)
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline, propagate=True)
         if result == 75:
             raise TimeoutError
         require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")
@@ -1021,7 +1024,9 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         os.umask(0o077)
         cfg = private(argv[1])
         errors = parameters(cfg)
-        require(not errors, "\n".join(errors))
+        if errors:
+            print("Fase servizi · controllo parametri · azione", " / ".join(errors), file=sys.stderr)
+            return 2
         with contextlib.ExitStack() as stack:
             fd = os.open(m.STATE.parent, os.O_DIRECTORY|os.O_NOFOLLOW)
             stack.callback(os.close, fd)
@@ -1043,22 +1048,12 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
             print("Avvio e guardiano abilitati")
         return 0
     except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError) as exc:
-        print("Motivo", diagnostics.reason(exc), file=sys.stderr)
-        print("In attesa del servizio o della ricevuta", file=sys.stderr)
+        print(diagnostics.stop(getattr(exc, "a5_phase", "servizi"), exc, wait=True), file=sys.stderr)
         return 75
-    except Stop as exc:
-        if exc.args and diagnostics.code(exc.args[0]):
-            print("Motivo", diagnostics.code(exc.args[0]), file=sys.stderr)
-            return 2
-        print("Fermo.",exc,file=sys.stderr)
     except Exception as exc:
-        # The message may quote a value. Our own file, line and error type never do.
-        for frame in traceback.extract_tb(exc.__traceback__):
-            if Path(frame.filename).is_relative_to(Path(__file__).resolve().parents[2]):
-                print("Posizione",Path(frame.filename).name,frame.lineno,type(exc).__name__,file=sys.stderr)
-        print("Motivo", diagnostics.reason(exc), file=sys.stderr)
-        print("Controllare input e permessi della fase corrente.",type(exc).__name__,file=sys.stderr)
-    return 2
+        wait = isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75
+        print(diagnostics.stop(getattr(exc, "a5_phase", "servizi"), exc, wait=wait), file=sys.stderr)
+        return 75 if wait else 2
 
 
 if __name__ == "__main__":

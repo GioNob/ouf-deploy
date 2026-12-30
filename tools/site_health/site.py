@@ -525,10 +525,28 @@ class Site:
         cfg = self.config
         for module in owners.MODULES:
             specs = cfg.get("modules", {}).get(module, {})
+            if module in self.receipts:
+                key = "Lettore attese "+module
+                try:
+                    rows = owners.attention(module, self.receipts.get(module), self.now, self.hostaddr)
+                except Exception:
+                    self.rows[key] = Result(1, "proiezione operativa non leggibile",
+                                            human="verificare migrazione, vista e permessi salute")
+                else:
+                    self.rows[key] = Result(0, "proiezione operativa verificata")
+                    for code, row in rows.items():
+                        if code == "MCP_RECEIPT_WAIT" and specs.get("queue") == owners.SOURCES["mcp"]["queue"]:
+                            # Conservare l’identità dell’avviso già inviato dal lettore UNKNOWN.
+                            self.rows["Lavori fermi mcp"] = Result(
+                                row.level, code+" · "+row.cause, row.automatic, row.human, row.since)
+                        else:
+                            self.rows[module+" "+code] = row
             for field, kind in (("incidents", "incidenti"), ("queue", "lavori fermi")):
                 if field == "queue" and field not in specs and module != "mcp":
                     continue
                 key = kind.capitalize()+" "+module
+                if key == "Lavori fermi mcp" and key in self.rows:
+                    continue
                 if field in specs:
                     self.check(key, owners.observe, module, self.receipts.get(module), specs[field], kind,
                                self.now, self.hostaddr)

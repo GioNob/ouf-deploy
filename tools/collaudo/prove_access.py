@@ -297,9 +297,12 @@ class Access:
                     continue
                 probe = self.choose(cap, holders[0])
                 if not probe:
-                    report.add(1, point, UNKNOWN, "nessuna lettura pubblica la raggiunge, la prova positiva "
-                               "creerebbe dati" if self.capabilities[cap]["operation"] not in READING else
-                               "nessuna rotta o strumento di lettura isola questa autorizzazione", cases)
+                    if self.capabilities[cap]["operation"] not in READING:
+                        report.limit(1, point, "nessuna lettura pubblica la raggiunge, la prova positiva "
+                                     "creerebbe dati", cases)
+                    else:
+                        report.add(1, point, UNKNOWN,
+                                   "nessuna rotta o strumento di lettura isola questa autorizzazione", cases)
                     continue
                 nobody, answer = outsider(self.status(probe, NOBODY)), self.status(probe, holders[0])
                 positive = entitled(answer)
@@ -372,7 +375,7 @@ class Access:
 
     def tokens(self):
         report = self.report
-        report.add(5, "emittente diverso con firma valida", UNKNOWN,
+        report.limit(5, "emittente diverso con firma valida",
                    "richiederebbe la chiave privata dell'emittente, provato solo con una chiave estranea")
         for way in ("Gateway", "MCP"):
             if way in self.canaries:

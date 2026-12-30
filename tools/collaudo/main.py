@@ -1,6 +1,7 @@
 """Collaudo locale di una generazione D-213 installata."""
 import argparse
 import json
+import re
 import signal
 import sys
 from pathlib import Path
@@ -82,7 +83,21 @@ def prove(src, report, patience):
                                 access.people.known() if access else ())
 
 
-def run(root, mode, bench=False, *, factory=Installed, patience=None):
+def application(report, path):
+    # Riga finale prodotta dal passo percorso di prova_generale, custodita
+    # separatamente. Non accettare log, valori applicativi o esiti parziali.
+    with report.reading(8, "ricevuta applicativa"):
+        with path.open("rb") as stream:
+            raw = stream.read(256)
+        match = re.fullmatch(rb"Fine ([0-9a-f]{64}) ([0-9a-f]{64})(?:\r?\n)?", raw)
+        valid = bool(match and match[1].decode() == report.pins.get("distinta"))
+        report.compare(8, "chatbot, THS e pubblicazione", valid,
+                       "ricevuta non valida o distinta diversa, verificare la prova applicativa")
+        if valid:
+            report.pins["lotto"] = match[2].decode()
+
+
+def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=None):
     report = Report(mode)
     src = None
     with report.reading(0, "profilo e distinta"):
@@ -115,8 +130,12 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None):
         if i != 8 and not any(r["area"] == area for r in report.rows):
             report.add(i, "copertura", UNKNOWN, "mancano gli input o il lettore dell'area")
     if mode == "prova":
-        report.add(8, "percorso completo", UNKNOWN, LIMITS[8])
-    return dict(report.result(), limiti={AREAS[k]: v for k, v in LIMITS.items()})
+        if receipt is None or src is None:
+            report.add(8, "percorso completo", UNKNOWN, LIMITS[8])
+        else:
+            application(report, receipt)
+    return dict(report.result(), limiti={AREAS[k]: v for k, v in LIMITS.items()
+                                         if k != 8 or "lotto" not in report.pins})
 
 
 def main(argv=None):
@@ -125,14 +144,17 @@ def main(argv=None):
     cli.add_argument("radice", type=Path, help="radice del sito oppure del banco con --banco")
     cli.add_argument("--banco", action="store_true", help="struttura della prova generale")
     cli.add_argument("--json", action="store_true", help="sola ricevuta su stdout")
+    cli.add_argument("--ricevuta-percorso", type=Path, help="riga Fine della prova applicativa")
     args = cli.parse_args(argv)
+    if args.ricevuta_percorso and args.modo != "prova":
+        cli.error("--ricevuta-percorso richiede prova")
     if args.modo == "prova":
         # A stop from systemd, SSH or the keyboard still removes the temporary users.
         for name in ("SIGTERM", "SIGHUP"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), signal.default_int_handler)
     try:
-        doc = run(args.radice.absolute(), args.modo, args.banco)
+        doc = run(args.radice.absolute(), args.modo, args.banco, receipt=args.ricevuta_percorso)
     except KeyboardInterrupt:
         print("Collaudo interrotto, ripetere", file=sys.stderr)
         return 75

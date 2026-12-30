@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import time
 
+from tools.platform_restart.profile import canonical
 from . import monitor, owners, site
 
 CONFIG = Path("/etc/ouf/salute/sito.json")
@@ -26,7 +27,35 @@ def template(root):
                 reserveMiB=batch["recovery"]["reserveMiB"], modules=deepcopy(owners.SOURCES))
 
 
-def execute(mode):
+def configure_mail(host, port, sender, recipient):
+    smtp = dict(host=host, port=port, From=sender, To=recipient)
+    monitor.validate_mail(smtp)
+    cfg = site.load(CONFIG)
+    if os.name == "posix" and CONFIG.stat().st_mode & 0o077:
+        raise PermissionError
+    if cfg.get("smtp") != smtp:
+        if monitor.previous(STATE).get("pending"):
+            raise ValueError("posta ancora in coda")
+        monitor.save(CONFIG, dict(cfg, smtp=smtp))
+
+
+def test_mail():
+    smtp = site.load(CONFIG).get("smtp")
+    if not smtp:
+        raise ValueError("destinatario non configurato")
+    monitor.validate_mail(smtp)
+    # Il tentativo incerto sopravvive anche alla perdita del processo.
+    path = CONFIG.with_name("prova-posta.json")
+    pin = hashlib.sha256(canonical(smtp)).hexdigest()
+    item = site.load(path) if path.exists() else {}
+    if item.get("pin") != pin:
+        item = dict(monitor.message(["OUF · prova di consegna della posta"], {}, []), pin=pin)
+        monitor.save(path, item)
+    monitor.deliver(smtp, item["text"], message_id=item["id"])
+    path.unlink()
+
+
+def execute(mode, args=None):
     if mode == "leggi":
         now = time.time()
         row = site.night(site.COPY_ROOT, now)
@@ -65,6 +94,15 @@ def execute(mode):
     STATE.parent.mkdir(mode=0o700, exist_ok=True)
     with (STATE.parent/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode == "configura-posta":
+            configure_mail(args.host, args.porta, args.mittente, args.destinatario)
+            print("Posta configurata. Verificare con ouf-salute prova-posta.")
+            return 0
+        if mode == "prova-posta":
+            test_mail()
+            print("Prova accettata dal relay. Verificare la ricezione nella casella.")
+            return 0
+        cfg = site.load(CONFIG)
         samples = monitor.previous(STATE)["samples"]
         now = time.time()
         rows = site.Site(cfg, samples, now).collect()
@@ -82,13 +120,29 @@ def main():
     sub.add_parser("colonne", help="elenca i nomi candidati già leggibili nei cinque moduli")
     sub.add_parser("controlla", help="aggiorna il riepilogo ed eventualmente avvisa")
     sub.add_parser("leggi", help="mostra il riepilogo")
+    mail = sub.add_parser("configura-posta", allow_abbrev=False)
+    mail.add_argument("--host", required=True)
+    mail.add_argument("--porta", type=int, default=465)
+    mail.add_argument("--mittente", required=True)
+    mail.add_argument("--destinatario", required=True)
+    sub.add_parser("prova-posta")
     args = parser.parse_args()
     try:
         if args.mode == "prepara":
             print(json.dumps(template(args.root), indent=2))
             return 0
-        return execute(args.mode or "leggi")
+        return execute(args.mode or "leggi", args)
+    except (monitor.Uncertain, OSError) as exc:
+        if args.mode in ("configura-posta", "prova-posta") and not isinstance(exc, (PermissionError, FileNotFoundError)):
+            print("Posta · attesa del blocco o del relay TLS · ripetere lo stesso comando.", file=sys.stderr)
+            return 75
+        print("Salute · accesso alle risorse · verificare file, permessi e timer.", file=sys.stderr)
+        return 3
     except Exception:
+        if args.mode in ("configura-posta", "prova-posta"):
+            print("Posta · configurazione o coda · verificare relay, destinatario e consegne pendenti.",
+                  file=sys.stderr)
+            return 3
         print("OUF — da guardare · controllo incompleto. Verificare configurazione, "
               "accesso alle ricevute e timer concorrenti.", file=sys.stderr)
         return 3

@@ -253,7 +253,7 @@ class Audit(unittest.TestCase):
 
     def test_prova_does_not_certify_an_unobserved_path(self):
         doc = self.audit("prova")
-        self.assertEqual(doc["codice"], 75)
+        self.assertEqual(doc["codice"], 3)
         self.assertEqual(doc["aree"]["Percorso umano"][UNKNOWN], 1)
         self.assertEqual(doc["aree"]["Percorso umano"]["provato"], 0)
 
@@ -317,8 +317,8 @@ class Audit(unittest.TestCase):
     def test_cli_missing_installation_and_pin_mismatch(self):
         with tempfile.TemporaryDirectory() as work:
             with redirect_stdout(io.StringIO()) as stream:
-                self.assertEqual(main.main(["leggi", work, "--json"]), 75)
-            self.assertEqual(json.loads(stream.getvalue())["codice"], 75)
+                self.assertEqual(main.main(["leggi", work, "--json"]), 3)
+            self.assertEqual(json.loads(stream.getvalue())["codice"], 3)
             src = readers.Installed.__new__(readers.Installed)
             src.out = Path(work).resolve()
             src.files = {"gateway.json": "0"*64}

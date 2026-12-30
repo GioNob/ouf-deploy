@@ -86,9 +86,10 @@ class Sources(unittest.TestCase):
                 patch.object(site, "releases", return_value=checks.Result(0, "verificato")), \
                 patch.object(renewal_state, "clock", return_value=(NOW, 30, "a")), \
                 patch.object(site.controller, "http_ready", return_value=True) as ready, \
-                patch.object(owners.subprocess, "run", return_value=Mock(stdout=b"[0,null]")) as sql:
+                patch.object(owners.subprocess, "run", side_effect=lambda cmd, **kw: Mock(
+                    stdout=b"{}" if "ouf_health_attention" in cmd[-1] else b"[0,null]")) as sql:
             rows = site.Site(self.cfg, {}, NOW).collect()
-            self.assertEqual(sql.call_count, 10)
+            self.assertEqual(sql.call_count, 15)
             self.assertEqual(ready.call_count, 6)
             self.assertEqual(ready.call_args.args[0]["address"], "192.0.2.10")
             self.assertIn("BEGIN READ ONLY", sql.call_args.args[0][-1])

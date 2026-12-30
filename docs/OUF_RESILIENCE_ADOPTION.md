@@ -1,3 +1,5 @@
+> **Regola vigente per la ripresa (D-155 e D-174).** Le tranche e i budget HUMAN descritti sotto documentano prove storiche. Per i guasti transitori vale la [policy aggiornata](OUF_RESILIENCE_POLICY.md). Una sola sonda alla volta sulla causa, intervalli crescenti, incidente aperto e ripresa automatica senza limite complessivo. Richiedere nuova autorizzazione umana solo per modifica dell’oggetto autorizzato o scadenza del mandato.
+
 # Platform resilience v3 — adoption ledger (11 October 2026)
 
 [Normative policy](OUF_RESILIENCE_POLICY.md). The owner's decisions authorize implementation choices consistent with the PETs/AWS references; they do not manufacture runtime HUMAN grants or reopen consumed target activation claims.
@@ -9,7 +11,7 @@
 | Project rule | Policy v3 and AGENTS instructions in all seven OUF repos | RECORDED |
 | Finite lease recovery protocol | Bounded pause/retry, durable journal, fresh DNS, finite TTL and revocation | QUALIFIED in isolated synthetic-authority CI38102725541;16 tests plus native DNS/nft and four virtual outage hours |
 | HUMAN original-run recovery | New budget after exhaustion, preserved history, atomic grants, worker/session fencing, scheduler exclusion and ACK-gated issue resolution | MERGED PR34; PostgreSQL38104209271:35 tests; module38104209251:134 tests; all named candidate checks SUCCESS |
-| Initial runs and publication/scheduler activation | Finite incident budget, job slots/checkpoint preservation, no automatic budget renewal | OPEN; scheduler exclusion of exhausted HUMAN run incidents is implemented, but source-health rolling circuit counters are not recovery grants |
+| Initial runs and publication/scheduler activation | Finite sessions, job slots/checkpoint preservation, automatic continuation after a successful dependency probe | OPEN; scheduler exclusion of exhausted HUMAN run incidents is implemented, but source-health rolling circuit counters are not recovery grants |
 | Dependency and downstream scope | Circuit isolation, retries at one owner level, downstream ambiguous-effect reconciliation and finite dispatcher/historical replay budgets | OPEN |
 | Quarantine capacity and operator flow | Capacity/retention/backpressure, owner/age/severity, governed actions and safe MCP/THS projection | PARTIAL existing PET mechanisms; complete policy-v3 integration/tests OPEN |
 | Gradual recovery across sources/tenants | Protected control capacity, per-dependency/tenant quotas and monitored ramp-up | OPEN; first HUMAN profile serializes batches within one recovered run |
@@ -23,7 +25,7 @@ The first HUMAN profile counts existing owned worker batches (100 records/45seco
 
 Work already confirmed by durable ACK is preserved; a late immutable lake object remains retained evidence requiring dedup/reconciliation, not an imaginary no-effect outcome. No job is marked successful solely because it was quarantined or granted a new budget.
 
-Future acceptance requires all of: outage/recovery, exactly one grant under operator concurrency, old worker fenced, no duplicate logical effects across sessions, scheduler unable to bypass exhausted incidents, pressure/capacity handling, and usable authorized operator surfaces. Existing Cinema/Teatri results and PET ownership/HUMAN/THS/default-deny contracts remain.
+Future acceptance requires all of: outage/recovery, one successful dependency probe and one fenced resumption under concurrency, old worker fenced, no duplicate logical effects across sessions, scheduler unable to bypass exhausted incidents, pressure/capacity handling, and usable authorized operator surfaces. Existing Cinema/Teatri results and PET ownership/HUMAN/THS/default-deny contracts remain.
 
 
 ## 11 ottobre2026 — policy di piattaforma v2 e prima tranche HUMAN integrata

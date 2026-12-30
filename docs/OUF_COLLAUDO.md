@@ -185,13 +185,13 @@ di copertura sono in `limiti`. Non salva ricevute su disco.
 | Codice | Significato | Azione |
 | --- | --- | --- |
 | 0 | Conformi tutti i controlli del perimetro di lettura selezionato | Verificare anche la copertura richiesta prima di decidere sul rilascio |
-| 75 | Attesa o controllo non verificabile | Leggere il motivo. Ripetere solo se la causa è transitoria o è stato ripristinato il lettore |
+| 3 | Copertura incompleta | Verificare il lettore o fornire la ricevuta mancante |
+| 75 | Attesa temporanea | Ripetere quando torna la dipendenza |
 | 2 | Una o più difformità, anche in presenza di attese | Confrontare il punto indicato con il contratto della stessa generazione |
 
-In 75 il campo `attese` conta i controlli da ripetere e `incomplete` quelli
-fermati da un lettore da riparare. Se sono entrambi zero restano solo limiti
-dichiarati, che una ripetizione non cambia. `prova` dichiara sempre almeno
-un limite, quindi non restituisce 0.
+`esito` indica il risultato complessivo. Una difformità prevale sull’attesa e l’attesa sulla copertura incompleta. `provati` riassume i soli controlli eseguiti. `attese` e `incomplete` contano le due cause separatamente. Le righe con `limite: true` restano non verificate e non impediscono da sole lo 0. Senza alcuna prova lo 0 è escluso.
+
+Per includere il percorso usare [il comando con ricevuta](INSTALLARE_OUF.md#collaudo). La riga `Fine` deve provenire da una prova fidata e riportare i due digest esadecimali di 64 caratteri. Si controllano formato e corrispondenza della distinta, senza autenticare l’autore della riga. Una distinta diversa dà 2, l’assenza del file dà 3.
 
 Una riga con zero prove non certifica l'area. La continuità durante la rotazione
 e il percorso umano completo richiedono riscontri dedicati. Il comando non interpreta

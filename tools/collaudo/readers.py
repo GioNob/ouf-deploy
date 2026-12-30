@@ -21,6 +21,7 @@ from tools.cert_autorenew import authority, flow, identity, runtime
 from tools.module_release import flyway, instance, postgres
 from tools.module_release.contract import Held, digest
 from tools.site_profile import access, d213, renew
+from tools.site_health import owners
 from .report import Drift, expect
 from .wire import Endpoint
 
@@ -89,6 +90,36 @@ ROLLBACK;
 """
 
 
+def health_grants(statement, module, receipt):
+    # Il marker è quello del bootstrap salute di questa banca. Non esentare
+    # privilegi di tabella, grant option, altri ruoli o altre colonne.
+    if module not in owners.MODULES or (statement not in (ACL, postgres.GENERATION_SQL)
+                                        and "/* reader grants */" not in statement):
+        return statement
+    user = "ouf_salute_"+module
+    pin = digest([user, receipt])
+    reader = f"""(SELECT oid FROM pg_roles h WHERE rolname='{user}'
+        AND shobj_description(h.oid,'pg_authid')='{pin}' AND NOT rolsuper AND NOT rolcreatedb
+        AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls AND NOT rolinherit
+        AND rolconnlimit=1 AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=h.oid OR roleid=h.oid))"""
+    if "/* reader grants */" in statement:
+        spec = owners.SOURCES[module]["incidents"]
+        schema = spec["table"].split(".")[0]
+        columns = ",".join("'"+k+"'" for k in owners.shape(spec))
+        allowed = f"""/* reader grants */
+         AND NOT (g.grantee IS NOT DISTINCT FROM {reader} AND NOT g.is_grantable AND g.nspname='{schema}'
+          AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE')
+           OR (g.class='pg_class'::regclass AND g.privilege='SELECT' AND g.sub>0
+            AND EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=g.oid AND a.attnum=g.sub
+             AND NOT a.attisdropped AND (
+              (g.oid=to_regclass('{spec["table"]}') AND a.attname IN ({columns}))
+              OR (g.oid=to_regclass('{owners.projection(module)}') AND a.attname IN ('code','affected','oldest')))))))"""
+        return statement.replace("/* reader grants */", allowed)
+    owner = "d.datdba" if statement == ACL else "r.oid"
+    permit = f"grantee IS NOT DISTINCT FROM {reader} AND privilege_type='CONNECT' AND NOT is_grantable"
+    return statement.replace(f"grantee<>{owner})", f"NOT ({permit}) AND grantee<>{owner})")
+
+
 class Installed:
     def __init__(self, root, bench=False):
         self.base = root/"new" if bench else root
@@ -126,20 +157,23 @@ class Installed:
                and (db, role) == tuple(self.site["modules"][module][k] for k in ("database", "role")),
                "destinazione SQL discordante, verificare istanza e ricevute")
         spec = self.batch.get("readers", {}).get(module+"-acquisition-reader")
+        original = statement
+        if not self.bench:
+            statement = health_grants(statement, module, rec)
         if spec:
             username, _, schema, tables = evidence.binding(batch, module)
             # Only the CONNECT granted to the exact attested read-only role
             # is compatible with owner isolation. Never exempt PUBLIC.
             permitted = (f"grantee=(SELECT oid FROM pg_roles WHERE rolname='{username}') "
                          "AND privilege_type='CONNECT' AND NOT is_grantable")
-            if statement == postgres.GENERATION_SQL:
+            if original == postgres.GENERATION_SQL:
                 statement = statement.replace("AND grantee<>r.oid)", "AND grantee<>r.oid AND NOT ("+permitted+"))")
-            elif statement == ACL:
+            elif original == ACL:
                 statement = statement.replace("grantee<>d.datdba)", "grantee<>d.datdba AND NOT ("+permitted+"))"
                                               +" AND "+evidence.predicate(batch, module))
             else:
                 from .prove_data import GRANTS
-                if statement == GRANTS:
+                if original == GRANTS:
                     allowed = f"""AND NOT (g.grantee=(SELECT oid FROM pg_roles WHERE rolname='{username}')
                       AND NOT g.is_grantable AND g.nspname='{schema}' AND g.sub=0
                       AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE') OR
