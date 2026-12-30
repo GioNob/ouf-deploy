@@ -1246,6 +1246,10 @@ def reason(text):
 
 def position(exc):
     """Where it stopped: our own frames and a reason without values."""
+    if isinstance(exc, artifacts.shared_contracts.ContractError):
+        for line in str(exc).splitlines():
+            print("Motivo", line, flush=True)
+        return
     import traceback
     stage = "avvio"
     for frame in traceback.extract_tb(exc.__traceback__):

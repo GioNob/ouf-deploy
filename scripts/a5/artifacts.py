@@ -15,7 +15,7 @@ import zipfile
 from tools.module_release import contract, provenance
 from tools.release_kit import github_retry
 from tools.row_model_profiles import load, require
-from tools.site_profile import d213, endpoints, evidence, first_features, ontopia
+from tools.site_profile import d213, endpoints, evidence, first_features, ontopia, shared_contracts
 from tools.site_profile.d213 import MODULES
 from tools.site_profile.first_site import sql_directories, SOCKET
 from tools.site_profile.foundation import put
@@ -132,6 +132,7 @@ def gateway_inventory(bundle):
 
 
 def collect(root, source, cfg, run=run, *, inspect_onboarding=None):
+    shared_contracts.check(cfg["sources"], LOCK["runs"])
     inbox = root/"new/inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     rows = cfg["modules"]
@@ -622,6 +623,15 @@ def first_site_owner():
     return publisher_inputs()["gateway"]["ci"]["repository"].split("/")[0]
 
 
+def check_contracts(work):
+    owner = first_site_owner()
+    sources = {}
+    for role, (repo, commit, *_) in LOCK["runs"].items():
+        sources[role] = work/role
+        checkout(owner+"/"+repo, commit, sources[role])
+    shared_contracts.check(sources)
+
+
 def fetch_publishers(cfg, token, *, hosted=False):
     global TOKEN
     github_retry.wait()
@@ -631,6 +641,7 @@ def fetch_publishers(cfg, token, *, hosted=False):
         preflight(hosted=hosted)
         for role, coords in LOCK["runs"].items():
             publisher(cfg, role, *coords)
+        shared_contracts.check(cfg["sources"], LOCK["runs"])
         if hosted:
             print("Verifica del bundle Gateway pubblicato per il runner GitHub", flush=True)
             hosted_bundle(cfg)
