@@ -98,7 +98,7 @@ class Versione(unittest.TestCase):
     def test_immagine_incompleta(self):
         import io
         import tarfile
-        from scripts.a5 import machine, raccolta
+        from contextlib import redirect_stdout
         digest = lambda c: "sha256:"+c*64
         image = dict(config=dict(digest=digest("c")), layers=[dict(digest=digest("1")), dict(digest=digest("2"))])
         rows = [dict(digest=digest("a"), platform=dict(os="linux", architecture="amd64")),
@@ -116,12 +116,13 @@ class Versione(unittest.TestCase):
                     tar.addfile(info, io.BytesIO(raw))
         for items in (single, multiple):
             save(items)
-            raccolta.complete_image(path, "control")
+            artifacts.complete_image(path, "control")
             for part in items.keys()-{"index.json"}:
                 with self.subTest(part=part, index="e" in items):
                     save({k:v for k,v in items.items() if k!=part})
-                    with self.assertRaisesRegex(machine.Stop, "Immagine incompleta control"):
-                        raccolta.complete_image(path, "control")
+                    with self.assertRaisesRegex(ValueError, "Immagine incompleta control"), \
+                            redirect_stdout(io.StringIO()):
+                        artifacts.complete_image(path, "control")
 
     def test_importa(self):
         delivery.Delivery.setUp(self)

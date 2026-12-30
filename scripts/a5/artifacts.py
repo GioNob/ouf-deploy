@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -501,6 +502,45 @@ def java_env():
     return dict(os.environ, JAVA_HOME=str(Path(javac).resolve().parents[1]))
 
 
+def complete_image(path, role):
+    """Docker saves and loads an image with missing content without an error. Only creating a container fails."""
+    with tarfile.open(path) as tar:
+        blobs = {n.rpartition("/")[2] for n in tar.getnames() if n.startswith("blobs/sha256/")}
+        found = []
+
+        def read(name):
+            with tar.extractfile(name) as f:
+                return json.loads(f.read())
+
+        def walk(row):
+            digest = row["digest"].removeprefix("sha256:")
+            platform = row.get("platform")
+            if platform and (platform["os"], platform["architecture"]) != ("linux", "amd64"):
+                return
+            if digest not in blobs:
+                found.append("manifest")
+                return
+            doc = read("blobs/sha256/"+digest)
+            if "manifests" in doc:
+                for item in doc["manifests"]:
+                    walk(item)
+                return
+            present = [part["digest"].removeprefix("sha256:") in blobs for part in (doc["config"], *doc["layers"])]
+            found.append("" if all(present) else "%s, livelli %d su %d" % (
+                "configurazione presente" if present[0] else "configurazione assente", sum(present[1:]), len(present)-1))
+
+        for item in read("index.json")["manifests"]:
+            walk(item)
+    if "" not in found:
+        print("Immagine incompleta", role, *found, flush=True)
+        raise ValueError("Immagine incompleta "+role)
+
+
+def save_image(ident, role, target):
+    docker("image", "save", "--output", target, ident, timeout=600)
+    complete_image(target, role)
+
+
 def control_image(cfg):
     # The Gateway CI tests this producer but publishes only the authority image.
     src = Path(cfg["sources"]["gateway"])
@@ -518,6 +558,8 @@ def control_image(cfg):
     jar.chmod(0o644)
     cfg["control"] = docker("build", "--quiet", src/"operational-owner", timeout=600).splitlines()[-1]
     require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")
+    save_image(cfg["control"], "control", CI/"control.tar")
+    print("Immagine control completa", flush=True)
 
 
 def selected_sql(role, commit, get):
