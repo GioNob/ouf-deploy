@@ -8,7 +8,6 @@ SCRIPT=HERE/'read.py'
 if not SCRIPT.exists():SCRIPT=ROOT/'scripts/prepare-ingestion-read-owner-inputs.py'
 spec=importlib.util.spec_from_file_location('auth_reader',SCRIPT);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 RECEIPT=ROOT/'evidence/installation-route-reconciliation-target-20261019.json'
-if not RECEIPT.exists():RECEIPT=ROOT.parent/'installation_route_reconcile/completed-target.json'
 def routes():
  result={str(n):{'id':str(n)}for n in range(80)}
  for mode in('status','history'):

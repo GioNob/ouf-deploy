@@ -19,10 +19,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT=Path(__file__).resolve().parents[1]
-def component(path, sibling):
-    return ROOT if (ROOT/path).is_file() else ROOT.parent/sibling
-APP=component('tools/semantic_application_cutover/file_only_profile.py','file-profile-work')
-TOKEN=component('tools/semantic_policy_token_owner/owner_installation.py','token-owner-installer-work')
+APP=TOKEN=ROOT
 sys.path[:0]=[str(ROOT),str(TOKEN),str(APP),str(ROOT/'tests'),str(APP/'tests'),
     str(TOKEN/'tools/semantic_policy_token_owner'),str(APP/'tools/semantic_application_cutover'),
     str(APP/'tools/semantic_database_cutover'),str(APP/'tools/semantic_cohort_admission/cohort-draft')]

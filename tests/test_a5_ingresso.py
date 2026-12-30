@@ -180,6 +180,118 @@ class Ingresso(unittest.TestCase):
                 ingresso.invite(self.host,session,"users/id",dict(emailVerified=False),None)
         self.assertEqual(len([c for c in session.admin.call_args_list if c.args[0].endswith("email")]),1)
 
+    def test_no_implicit_password_or_external_reset(self):
+        from scripts.a5 import ingresso
+        args = SimpleNamespace(file="/persona.json",servizi="/servizi.json",senza_posta=False,smtp=None)
+        self.host.c = dict(iamKind="keycloak-ouf")
+        session = Mock()
+        session.admin.return_value.json.return_value = {}
+        with patch.object(services,"private",return_value=self.person):
+            with self.assertRaises(ingresso.Check) as stop:
+                ingresso.first_person(self.host,session,self.plan,args)
+            self.assertEqual(ingresso.shlex.split("python3 "+str(stop.exception).split("python3 ")[1]),
+                             ["python3","-I","-B",str(ingresso.HERE/"ingresso.py"),args.servizi,
+                              "persona",args.file,"--senza-posta"])
+            args.senza_posta = True
+            session.admin.return_value.json.return_value = dict(smtpServer={"host":"relay"})
+            with self.assertRaises(ingresso.Check):
+                ingresso.first_person(self.host,session,self.plan,args)
+            self.host.c["iamKind"] = "existing-iam"
+            with self.assertRaises(ingresso.Check):
+                ingresso.first_person(self.host,session,self.plan,args)
+        self.assertFalse(any(self.work.iterdir()))
+
+    def test_email_after_password_never_reenrols(self):
+        from scripts.a5 import ingresso
+        args = SimpleNamespace(file="/persona.json",servizi="/servizi.json",senza_posta=False,smtp=None,conferma=None)
+        self.host.c = dict(iamKind="keycloak-ouf")
+        uid = str(uuid4())
+        path = "users/"+uid
+        ingresso.save(self.work/"cambio.json",dict(path=path))
+        actual = dict(ingresso.user(self.plan,self.person),requiredActions=[])
+        session = Mock()
+        def admin(url, *args, **kwargs):
+            data = {path:actual,path+"/credentials":[dict(type="password")],"":{"smtpServer":{"host":"relay"}}}
+            return Mock(json=lambda:data[url])
+        session.admin.side_effect = admin
+        with patch.object(services,"private",side_effect=lambda name:self.person if name==args.file else dict(id=uid)), \
+                patch.object(ingresso,"vote"), patch.object(ingresso,"enrol") as enrol:
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    ingresso.first_person(self.host,session,self.plan,args)
+            actual["emailVerified"] = True
+            ingresso.first_person(self.host,session,self.plan,args)
+            enrol.assert_not_called()
+        writes = [c for c in session.admin.call_args_list if len(c.args)>1]
+        self.assertEqual(len(writes),1)
+        self.assertEqual(writes[0].kwargs["json"],["VERIFY_EMAIL"])
+
+    def test_temporary_password_resume(self):
+        from scripts.a5 import ingresso
+        path = "users/"+str(uuid4())
+        self.host.c = dict(iamKind="keycloak-ouf")
+        actual = ingresso.user(self.plan,self.person)
+        credentials = []
+        secret = self.work/"password-iniziale"
+        def admin(url, method="GET", json=None):
+            if url == path and method == "PUT":
+                actual.update(json)
+            if url == path+"/reset-password":
+                self.assertEqual(json["value"], secret.read_text().strip())
+                self.assertTrue(json["temporary"])
+                credentials.append(dict(type="password", id=str(uuid4())))
+                raise TimeoutError
+            return Mock(json=lambda: credentials if url.endswith("/credentials") else actual)
+        session = Mock()
+        session.admin.side_effect = admin
+        with patch.object(ingresso, "watch_password") as watch, patch("builtins.print") as output:
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    ingresso.temporary(self.host,session,path,"/servizi.json")
+            watch.assert_called()
+            self.assertEqual(len(credentials),1)
+            self.assertEqual(actual["requiredActions"], ["UPDATE_PASSWORD"])
+            password = secret.read_text().strip()
+            self.assertGreaterEqual(len(password),32)
+            self.assertNotIn(password,str(output.call_args_list)+str(watch.call_args_list))
+            for receipt in self.work.glob("*.json"):
+                self.assertNotIn(password,receipt.read_text())
+            if os.name == "posix":
+                self.assertEqual(secret.stat().st_mode & 0o777,0o600)
+                self.assertEqual(secret.stat().st_uid,os.geteuid())
+            actual["requiredActions"] = []
+            ingresso.verify_password(self.host,session,path)
+            ingresso.temporary(self.host,session,path,"/servizi.json")
+            self.assertFalse(secret.exists())
+            self.assertFalse(actual["emailVerified"])
+            self.assertEqual(len(credentials),1)
+
+    def test_expiry_revokes_only_pending_password(self):
+        from scripts.a5 import ingresso
+        path = "users/"+str(uuid4())
+        key = str(uuid4())
+        session = Mock()
+        credentials = [dict(type="password",id=key)]
+        def admin(url, method="GET"):
+            if url.endswith("/credentials"):
+                return Mock(json=lambda:credentials)
+            if method == "DELETE":
+                credentials.clear()
+                raise TimeoutError
+            return Mock(json=lambda:dict(requiredActions=["UPDATE_PASSWORD"]))
+        session.admin.side_effect = admin
+        ingresso.save(self.work/"scadenza.json",dict(path=path,expires=1,installation=self.host.plan))
+        secret = self.work/"password-iniziale"
+        secret.write_text("expired")
+        with self.assertRaises(TimeoutError):
+            ingresso.verify_password(self.host,session,path)
+        self.assertFalse(secret.exists())
+        self.assertTrue((self.work/"scadenza.json").exists())
+        self.assertFalse(ingresso.verify_password(self.host,session,path))
+        self.assertFalse((self.work/"scadenza.json").exists())
+        session.admin.assert_any_call(path+"/credentials/"+key,"DELETE")
+        self.assertEqual(sum("DELETE" in c.args for c in session.admin.call_args_list),1)
+
     def test_operational_publication(self):
         import test_site_authorization as fixture
         from scripts.a5 import ingresso

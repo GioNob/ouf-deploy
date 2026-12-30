@@ -6,8 +6,8 @@ import sys
 import unittest
 from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1]
-TOKEN=ROOT if (ROOT/'tools/semantic_policy_token_owner/owner_installation.py').exists() else ROOT.parent/'token-owner-installer-work'
-COHORT=ROOT if (ROOT/'tools/chatbot_file_cohort/authorization.py').exists() else ROOT.parent/'cohort-delivery-work'
+TOKEN=ROOT
+COHORT=ROOT
 sys.path[:0]=[str(COHORT),str(TOKEN),str(ROOT),str(ROOT/'tests'),str(TOKEN/'tools/semantic_policy_token_owner'),
     str(ROOT/'tools/semantic_application_cutover'),str(ROOT/'tools/semantic_database_cutover'),
     str(ROOT/'tools/semantic_frame_compiler'),str(ROOT/'tools/semantic_cohort_admission/cohort-draft')]

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import signal
 import ipaddress
 import socket
@@ -150,11 +151,116 @@ def enrol(host, session, plan, person):
     return path, actual
 
 
-def invite(host, session, path, actual, smtp):
+def watch_password(host, config):
+    # Arm before writing any secret. Retry across process failure and reboot.
+    unit = "ouf-primo-accesso-"+host.plan[:16]+".service"
+    script = services.trusted(str(HERE/"ingresso.py"))
+    config = services.trusted(config)
+    body = f"""[Unit]
+Description=Verifica password iniziale OUF
+ConditionPathExists={host.work}/scadenza.json
+[Service]
+ExecStart=/usr/bin/python3 -I -B {script} {config} verifica
+Restart=on-failure
+RestartSec=10
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+"""
+    foundation.put(Path("/etc/systemd/system")/unit, body.encode())
+    services.run("systemctl","daemon-reload")
+    services.run("systemctl","enable","--now",unit)
+
+
+def passwords(session, path):
+    return [c for c in session.admin(path+"/credentials").json() if c["type"] == "password"]
+
+
+def verify_password(host, session, path):
+    deadline = host.work/"scadenza.json"
+    secret = host.work/"password-iniziale"
+    if not deadline.exists():
+        if (host.work/"cambio.json").exists():
+            return True
+        print("Nessuna password iniziale in corso")
+        return False
+    state = json.loads(deadline.read_bytes())
+    require(state["path"] == path and state["installation"] == host.plan,
+            "Verificare installazione e destinatario della password iniziale")
+    expired = time.time() >= state["expires"]
+    if expired:
+        secret.unlink(missing_ok=True)
+    credentials = passwords(session,path)
+    actions = session.admin(path).json().get("requiredActions",[])
+    if "UPDATE_PASSWORD" not in actions and credentials:
+        save(host.work/"cambio.json",dict(path=path))
+        secret.unlink(missing_ok=True)
+        deadline.unlink()
+        return True
+    if expired:
+        if credentials:
+            credential, = credentials
+            session.admin(path+"/credentials/"+uuid(credential["id"]),"DELETE")
+        deadline.unlink()
+        print("Password iniziale scaduta. Ripetere persona con --senza-posta")
+        return False
+    return None
+
+
+def temporary(host, session, path, config):
+    require(host.c["iamKind"] == "keycloak-ouf" and not (host.work/"invito.json").exists(),
+            "Password iniziale riservata a IAM locale senza invito")
+    deadline = host.work/"scadenza.json"
+    secret = host.work/"password-iniziale"
+    if deadline.exists():
+        if verify_password(host,session,path):
+            return
+        if deadline.exists() and passwords(session,path):
+            print("Cambiare la password iniziale tramite il login del bootstrap. File privato",secret)
+            raise TimeoutError
+    if (host.work/"cambio.json").exists():
+        return
+    realm = session.admin("").json()
+    require(not realm.get("smtpServer") and not realm.get("verifyEmail")
+            and not realm.get("adminEventsDetailsEnabled"),
+            "Verificare SMTP, verifica email obbligatoria e registrazione dettagli IAM")
+    require(not passwords(session,path), "Credenziale già presente, verificare IAM")
+    actions = session.admin(path).json()["requiredActions"]
+    require(set(actions) in ({"VERIFY_EMAIL","UPDATE_PASSWORD"},{"UPDATE_PASSWORD"}),
+            "Verificare le azioni obbligatorie IAM")
+    if "VERIFY_EMAIL" in actions:
+        session.admin(path,"PUT",json=dict(requiredActions=["UPDATE_PASSWORD"]))
+    if not deadline.exists():
+        save(deadline,dict(path=path,expires=int(time.time())+900,installation=host.plan))
+    watch_password(host,config)
+    # A retry after an ambiguous PUT must use exactly the same value.
+    value = ""
+    if secret.exists():
+        checked_file(secret,mode=0o600)
+        value = secret.read_text(encoding="ascii")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{43}aA1!",value):
+            secret.unlink()  # interrupted before fsync and before the PUT
+            value = ""
+    if not value:
+        value = secrets.token_urlsafe(32)+"aA1!"
+        with os.fdopen(os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as stream:
+            stream.write(value.encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "posix":
+            seed.sync_directory(host.work)
+    if time.time() >= json.loads(deadline.read_bytes())["expires"]:
+        raise TimeoutError
+    session.admin(path+"/reset-password","PUT",json=dict(type="password",temporary=True,value=value))
+    print("Cambiare la password iniziale tramite il login del bootstrap. File privato",secret)
+    raise TimeoutError
+
+
+def invite(host, session, path, actual, smtp, *, email_only=False):
     if actual["emailVerified"] and not actual.get("requiredActions") and any(
             c["type"] == "password" for c in session.admin(path+"/credentials").json()):
         return
-    marker = host.work/"invito.json"
+    marker = host.work/("verifica-email.json" if email_only else "invito.json")
     if not marker.exists():
         realm = session.admin("").json()
         if not realm.get("smtpServer"):
@@ -168,7 +274,11 @@ def invite(host, session, path, actual, smtp):
                 raise TimeoutError
         # The mail API has no idempotency key. Retain the intent even on lost reply.
         save(marker, dict(path=path))
-        session.admin(path+"/execute-actions-email","PUT",json=["VERIFY_EMAIL","UPDATE_PASSWORD"])
+        actions = ["VERIFY_EMAIL"] if email_only else ["VERIFY_EMAIL","UPDATE_PASSWORD"]
+        session.admin(path+"/execute-actions-email","PUT",json=actions)
+    if email_only:
+        print("Aprire il messaggio IAM per verificare l'indirizzo di posta")
+        raise TimeoutError
     print("Attesa persona. Aprire il messaggio IAM nel browser amministrativo e impostare la password."
           " Se manca, verificare la consegna e richiedere un nuovo invito al gestore IAM.")
     raise TimeoutError
@@ -451,7 +561,54 @@ def graph(host, args):
     print("Doppia lettura confermata, artefatti per consumatore",count)
 
 
+def first_person(host, session, plan, args):
+    person = services.private(args.file)
+    record = user(plan,person)
+    local = host.c["iamKind"] == "keycloak-ouf"
+    changed = (host.work/"cambio.json").exists()
+    pending = (host.work/"scadenza.json").exists()
+    command = shlex.join(["python3","-I","-B",str(HERE/"ingresso.py"),args.servizi,"persona",args.file])
+    if args.senza_posta:
+        require(local, "Per IAM esterno configurare la posta con il gestore")
+        if not changed and not pending:
+            require(not session.admin("").json().get("smtpServer"), "Posta configurata, usare "+command)
+    elif local and not changed and (pending or (not args.smtp and not session.admin("").json().get("smtpServer"))):
+        raise Check("Per il primo accesso senza posta eseguire "+command+" --senza-posta")
+    vote(host,"persona",dict(record=record,roles={k:plan["roles"][k] for k in person["roles"]}),args.conferma)
+    if changed:
+        # A later email verification must never restore revoked roles.
+        path = "users/"+uuid(services.private(str(host.work/"identita.json"))["id"])
+        actual = session.admin(path).json()
+        require(actual["username"] == record["username"] and actual["email"] == record["email"]
+                and actual["enabled"] and passwords(session,path) and not actual.get("requiredActions"),
+                "Verificare la persona e la credenziale IAM")
+    else:
+        path, actual = enrol(host,session,plan,person)
+    if args.senza_posta:
+        temporary(host,session,path,args.servizi)
+    if (host.work/"cambio.json").exists():
+        if not actual["emailVerified"]:
+            if args.senza_posta or not (args.smtp or session.admin("").json().get("smtpServer")):
+                print("Indirizzo non verificato. Quando la posta sarà disponibile eseguire",command)
+            else:
+                invite(host,session,path,actual,args.smtp,email_only=True)
+    else:
+        invite(host,session,path,actual,args.smtp)
+    print("Credenziale verificata")
+
+
 def operate(host, args):
+    if args.phase == "verifica":
+        require(not host.errors and host.c["iamKind"] == "keycloak-ouf", "Verificare IAM locale")
+        services.m.private_directory(host.work)
+        path = "users/"+uuid(services.private(str(host.work/"identita.json"))["id"])
+        result = verify_password(host,Identity(host,None),path)
+        if result is None:
+            print("Cambio password in attesa")
+            raise TimeoutError
+        if result:
+            print("Cambio password verificato")
+        return
     require(not host.errors and services.journal_state(host)["done"], "Ripristinare configurazione e giornale A5")
     host.bindings()
     host.code_root()
@@ -472,6 +629,8 @@ def operate(host, args):
         require("apertura" in host.state["done"], "Completare prima l'apertura del Gateway")
         return chat(host,plan,session,args)
     if "moduli" in host.state["done"]:
+        if args.phase == "persona" and (host.work/"cambio.json").exists():
+            return first_person(host,session,plan,args)
         print("Fase iniziale conclusa, accesso di bootstrap ritirato")
         return
     if host.state["pending"] != "moduli":
@@ -482,13 +641,7 @@ def operate(host, args):
         raise TimeoutError
     prepare(host)
     if args.phase == "persona":
-        person = services.private(args.file)
-        record = user(plan,person)
-        vote(host,"persona",dict(record=record,roles={k:plan["roles"][k] for k in person["roles"]}),args.conferma)
-        path, actual = enrol(host,session,plan,person)
-        invite(host,session,path,actual,args.smtp)
-        print("Identità e credenziale verificate. Proseguire con bootstrap")
-        return
+        return first_person(host,session,plan,args)
     steps = window.window(batch,services.A2/"state",routes=host.inputs["routes"])["steps"]
     final = args.phase == "attiva"
     if not steps[4]["done"] or final and not all(row["done"] for row in steps
@@ -502,6 +655,7 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("servizi")
     commands = cli.add_subparsers(dest="phase",required=True)
+    commands.add_parser("verifica")
     for name in ("persona","bootstrap","attiva","chatbot","grafo"):
         cmd = commands.add_parser(name)
         if name != "grafo":
@@ -511,7 +665,9 @@ def main(argv=None):
             cmd.add_argument("--conferma")
         if name == "persona":
             cmd.add_argument("file")
-            cmd.add_argument("--smtp")
+            delivery = cmd.add_mutually_exclusive_group()
+            delivery.add_argument("--smtp")
+            delivery.add_argument("--senza-posta",action="store_true")
         elif name == "attiva":
             cmd.add_argument("--sostituisce")
         elif name == "chatbot":
@@ -532,10 +688,21 @@ def main(argv=None):
             signal.signal(signum,interrupt)
         fd = os.open(services.m.STATE.parent,os.O_DIRECTORY|os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            # Bootstrap may hold the installation lock throughout a browser login.
+            if args.phase != "verifica":
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             cfg = services.private(args.servizi)
             require(not services.parameters(cfg),"Verificare il profilo dei servizi")
-            operate(services.Host(cfg),args)
+            host = services.Host(cfg)
+            if args.phase in ("persona","verifica"):
+                guard = os.open(host.work,os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    operate(host,args)
+                finally:
+                    os.close(guard)
+            else:
+                operate(host,args)
         finally:
             os.close(fd)
         return 0
@@ -544,7 +711,8 @@ def main(argv=None):
         return 75
     except Exception as exc:
         # Never echo HTTP, libpq, JSON or OAuth exceptions.
-        tip = {"persona":"controllare anagrafica, ruoli e relay IAM",
+        tip = {"verifica":"controllare la password temporanea in IAM",
+               "persona":"controllare anagrafica, ruoli e relay IAM",
                "bootstrap":"controllare client THS, bozza e decisione",
                "attiva":"controllare la scheda THS e la versione attiva",
                "chatbot":"controllare callback, ambiti e lettura richiesta",

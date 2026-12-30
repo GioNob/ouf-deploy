@@ -515,11 +515,18 @@ class MemoryAdmin:
         return deepcopy(value)
 
 
+def gateway_source():
+    source = os.environ.get("OUF_GATEWAY_SOURCE")
+    if not source:
+        raise unittest.SkipTest("Set OUF_GATEWAY_SOURCE to the Gateway checkout")
+    return Path(source)
+
+
 @cache
 def publisher_zip():
     """Run the Gateway publisher in its own checkout. Only synthetic bindings enter the test."""
     import subprocess
-    gateway = Path(os.environ.get("OUF_GATEWAY_SOURCE", ROOT.parent / "wt-629"))
+    gateway = gateway_source()
     if not (gateway / "tools/gateway_release_bundle.py").is_file():
         raise unittest.SkipTest("Set OUF_GATEWAY_SOURCE to the Gateway checkout")
     with tempfile.TemporaryDirectory() as directory:
@@ -595,7 +602,7 @@ class PublishedGateway(unittest.TestCase):
     def test_published_scopes_and_real_keycloak_fixture(self):
         from tools.site_profile import access, authorization
         from integration.prova_keycloak_chatbot import Chatbot
-        root = Path(os.environ.get("OUF_GATEWAY_SOURCE", ROOT.parent / "wt-629"))
+        root = gateway_source()
         rows = json.loads((root/"contracts/mcp-capabilities.json").read_bytes())["capabilities"]
         tools = [r for r in rows if r["publicationState"] == "ACTIVE" and r["toolEligible"]
                  and r["mcpClass"] in ("MCP_TOOL", "MCP_PROPOSAL_ONLY")]

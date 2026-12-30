@@ -27,7 +27,6 @@ import image_custody
 def fixture(folder):
     p=pf.NativeReview();p.setUp()
     tool=ROOT/'tools/readiness_patch_review'
-    if not tool.exists():tool=ROOT.parent/'readiness-patch-review'
     spec=importlib.util.spec_from_file_location('patch_template_fixture',tool/'tests/test_compiler.py')
     f=importlib.util.module_from_spec(spec);spec.loader.exec_module(f)
     values=f.fixture();values[0]['candidateSourceCommit']=values[1]['candidateMetadata']['sourceCommit']='2'*40

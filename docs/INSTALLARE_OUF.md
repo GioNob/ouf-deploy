@@ -262,17 +262,44 @@ Usa un profilo browser dedicato con proxy SOCKS5 su localhost porta 1080 e risol
 
 Sul server usa root, file privati 0600 e percorsi assoluti. Prepara `PERSONA` come JSON con `username` ed `email` minuscoli, `firstName`, `lastName` e `roles` come elenco di chiavi di `roles` in `$SITO/servizi/created/authorization.json`. Per chi pubblicherà includi `amministratore`. Aggiungi `titolare` o `vocabolari` solo se autorizzati. Usa un nome nuovo. Il programma rifiuta una persona preesistente. Non inserire password.
 
-Se il realm locale è ancora senza posta, prepara `SMTP` con l'oggetto Keycloak `smtpServer` del relay raggiungibile da IAM, con mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Eventuali credenziali tecniche restano nel file privato. Se la posta è già configurata ometti `--smtp`.
+#### Primo avvio senza posta
+
+Se usi Keycloak di OUF e il realm non ha ancora SMTP, scegli esplicitamente la password temporanea. Il realm deve consentire l'accesso prima della verifica email e avere disattivata la registrazione dei dettagli degli eventi amministrativi.
 
 ```sh
 INGRESSO="$CODICE/scripts/a5/ingresso.py"
-python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --smtp "$SMTP"
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --senza-posta
 ```
 
 Esamina `$SITO/servizi/persona.review.json`. Verifica tenant, account, indirizzo e corrispondenza dei ruoli. Solo se approvi, imposta `IMPRONTA_PERSONA` al valore mostrato e invia
 
 ```sh
-python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --smtp "$SMTP" --conferma "${IMPRONTA_PERSONA:?}"
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --senza-posta --conferma "${IMPRONTA_PERSONA:?}"
+```
+
+Il comando rimane in attesa. Entro 15 minuti fai importare alla persona il contenuto di `$SITO/servizi/password-iniziale` dal server tramite un canale riservato, per esempio direttamente in un gestore di password con importazione da SSH. Il file appartiene a root e ha modo 0600. Evita terminale, chat, cronologia e copie permanenti. **Avvia subito il comando bootstrap del passo 8** e apri il login nel browser dedicato. La persona usa la password iniziale e deve sostituirla per completare l'accesso. Elimina la voce temporanea dal gestore.
+
+Il servizio systemd `ouf-primo-accesso-…` controlla il cambio e cancella il file. Alla scadenza elimina anche la credenziale ancora temporanea da IAM. Puoi controllare subito da un secondo terminale sul server con
+
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" verifica
+```
+
+Se IAM è irraggiungibile, il servizio ritenta la revoca. Prima di considerarla conclusa controlla l'esito. In caso di interruzione o scadenza ripeti `persona --senza-posta` con lo stesso file anagrafico. L'indirizzo resta da verificare. Quando il relay è pronto, anche dopo l'installazione, ripeti `persona` come sotto per inviare solo la verifica dell'indirizzo.
+
+#### Con la posta
+
+Se il realm locale non ha ancora un relay, prepara `SMTP` con l'oggetto Keycloak `smtpServer`, mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Tieni le credenziali tecniche nel file privato e aggiungi `--smtp "$SMTP"` ai comandi. Con IAM esterno il gestore configura il relay.
+
+```sh
+INGRESSO="$CODICE/scripts/a5/ingresso.py"
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA"
+```
+
+Per una nuova persona esamina `persona.review.json` come sopra e conferma con l'impronta mostrata.
+
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --conferma "${IMPRONTA_PERSONA:?}"
 ```
 
 La persona apre l'invito nel browser dedicato, verifica la posta e imposta la password direttamente su IAM. Ripeti il comando per verificare la credenziale. Se manca l'invito, verifica `invito.json` e la consegna con il gestore IAM prima di farlo riemettere. L'API di posta non permette di distinguere una risposta persa da un invio mancato.
@@ -344,7 +371,13 @@ Riapri il tunnel del passo 7. Scegli in `$SITO/servizi/live/strumenti.json` uno 
 python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --strumento "$LETTURA" --argomenti "$ARGOMENTI"
 ```
 
-Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Il JSON contiene il segreto del client. Usalo solo nel gestore riservato del connettore, senza stamparlo. Importa URL, issuer, client, segreto, callback HTTPS e scope nel prodotto scelto. Se il prodotto non importa JSON usa il suo sistema di configurazione protetta. Verifica anche da quel prodotto il login con PKCE S256 e la stessa lettura. La prova locale usa il ritorno temporaneo e non certifica l'integrazione con il fornitore.
+Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Questa prova usa il ritorno temporaneo locale.
+
+1. Nel pannello amministrativo del chatbot crea un connettore MCP remoto con OAuth 2.0 e client riservato. Assicurati che dal prodotto siano raggiungibili via HTTPS sia il Gateway sia IAM e che le catene TLS siano riconosciute.
+2. Importa `connettore.json` nella configurazione protetta del prodotto. Se non supporta l'importazione, usa il gestore dei segreti del prodotto per trasferire `client_secret`. Non stampare il file e non incollarlo nella conversazione.
+3. Usa `url` come indirizzo MCP e `issuer` per la discovery OpenID Connect. Associa `client_id` al segreto appena importato. Controlla che l'indirizzo di ritorno HTTPS mostrato dal prodotto coincida esattamente con `redirect_uri`. Se differisce, fermati e allinea la callback con il gestore IAM.
+4. Seleziona Authorization Code (`response_type` uguale a `code`) e PKCE con `code_challenge_method` uguale a `S256`. Copia tutti gli ambiti di `scope`, separati da spazi, incluso `openid`. Salva.
+5. Dal chatbot avvia la connessione, accedi con la persona autorizzata e completa il ritorno al prodotto. Aggiorna l'elenco degli strumenti, cerca il nome usato in `LETTURA` e richiedi la stessa lettura con gli stessi argomenti. Verifica che il chatbot mostri il risultato atteso prima di procedere.
 
 ## Collaudo
 

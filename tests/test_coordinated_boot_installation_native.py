@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 if not (ROOT/'install-coordinated-boot-guard.py').exists(): ROOT = ROOT.parent/'scripts'
-SOURCE = ROOT.parent/'gateway-source' if ROOT.name == 'scripts' else ROOT/'coordinated-work'
+SOURCE = Path(os.environ.get('OUF_GATEWAY_SOURCE', ROOT.parent/'gateway-source'))
+if not SOURCE.is_dir():
+    raise unittest.SkipTest('Use the pinned gateway-source checkout or set OUF_GATEWAY_SOURCE')
 spec = importlib.util.spec_from_file_location('installation', ROOT/'install-coordinated-boot-guard.py')
 install = importlib.util.module_from_spec(spec); spec.loader.exec_module(install)
 guard_spec = importlib.util.spec_from_file_location('guard', SOURCE/'scripts/restore_semantic_runtime_boot_guard.py')

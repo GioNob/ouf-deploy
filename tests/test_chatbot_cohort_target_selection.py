@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import types
@@ -11,8 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from test_chatbot_cohort_gateway import crypto,Engine,ROOT
 from tools.chatbot_file_cohort import target_selection as s
 
-SOURCE=ROOT.parent/'onboarding-review-work/scripts/r4a_picker_onboarding_rollout.py'
-if not SOURCE.is_file():SOURCE=ROOT/'.pairwise/onboarding/scripts/r4a_picker_onboarding_rollout.py'
+SOURCE=Path(os.environ.get('OUF_CHATBOT_ONBOARDING_ROOT',ROOT/'.pairwise/onboarding'))/'scripts/r4a_picker_onboarding_rollout.py'
 CONFIG=b'''spring:
   security:
     oauth2:
@@ -31,6 +31,7 @@ ouf:
       public-origin: https://api.example.invalid
 '''
 
+@unittest.skipUnless(SOURCE.is_file(),'Set OUF_CHATBOT_ONBOARDING_ROOT to the Onboarding checkout')
 class TargetSelection(unittest.TestCase):
     def fixture(self):
         f=crypto.SignedCutover();f.setUp();self.addCleanup(f.doCleanups)

@@ -2,7 +2,6 @@ import copy,hashlib,http.server,importlib.util,io,json,os,shutil,stat,sys,tarfil
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'scripts/prepare-acquisition-read-native-plan-20261025.py'
 spec=importlib.util.spec_from_file_location('acquisition_native_plan',SOURCE);p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
-GATEWAY=Path(os.environ.get('OUF_GATEWAY_QUALIFIED_SOURCE',str(SOURCE.parents[1]/'gateway-evidence')))
 PRIVATE='private-configuration-never-print'
 
 def clear_tools():
@@ -10,6 +9,9 @@ def clear_tools():
         if name=='tools'or name.startswith('tools.'):del sys.modules[name]
 
 def tar_source(root):
+    if not os.environ.get('OUF_GATEWAY_QUALIFIED_SOURCE'):
+        raise unittest.SkipTest('Set OUF_GATEWAY_QUALIFIED_SOURCE to the qualified Gateway checkout')
+    GATEWAY=Path(os.environ['OUF_GATEWAY_QUALIFIED_SOURCE'])
     stream=io.BytesIO()
     with tarfile.open(fileobj=stream,mode='w:gz')as archive:
         for name,wanted in p.SOURCE_HASHES.items():
