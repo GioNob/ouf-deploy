@@ -682,13 +682,25 @@ def verify_readers(root, batch, observe=None):
     return ids
 
 
+def strict_differences(resources, get, matches, differences):
+    lines = []
+    for item in resources:
+        live = get(item)
+        if not matches(item["kind"], live, item["body"]):
+            fields = [re.sub(r"[^A-Za-z0-9_.$\[\]-]", "_", path.split(":")[0])[:80]
+                      for path in differences(live, item["body"], exact=True)[:4]]
+            lines.append(f"{item['kind']}/{item['id']} campi={','.join(fields)}")
+    return lines
+
+
 def publish(root, site, out, stage):
     """A2 selectors and relay. Use the ordinary installation policy in both stages."""
     tools = REPO/"tools"
     sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
     try:
         from gateway_admin import connect
-        from gateway_operation import chatbot_routes, publish_ingress, conforms, body_of, uninstalled_services
+        from gateway_operation import (chatbot_routes, publish_ingress, conforms, body_of, uninstalled_services,
+                                       window_matches, field_differences)
     finally:
         del sys.path[:2]
     profile = first_site.gateway_admin(site)
@@ -716,6 +728,11 @@ def publish(root, site, out, stage):
         wanted = {r["id"]:r["body"] for r in resources if r["kind"] == "routes"}
         require(active.keys() == wanted.keys() and all(conforms(body_of(active[k]), body)
                 for k, body in wanted.items()), "Rotte Gateway discordanti")
+        # The installer refuses every field APISIX adds or rewrites. Name them all in one run, never their values.
+        different = strict_differences(resources, admin.get, window_matches, field_differences)
+        for line in different:
+            print("Motivo Gateway", line, flush=True)
+        require(not different, "Risorse Gateway diverse da quelle scritte")
     publish_ingress(dict(path=str(root/"new/public/apisix.yaml")), relay, site["domain"])
 
 

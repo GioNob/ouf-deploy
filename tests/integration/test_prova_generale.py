@@ -1076,6 +1076,18 @@ class Rehearsal(unittest.TestCase):
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
 
+    def test_gateway_additions_are_named_without_values(self):
+        import sys
+        tools = lab.REPO/"tools"
+        with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]):
+            from gateway_operation import window_matches, field_differences
+        rows = [dict(kind="routes", id="one", body=dict(uri="/a", plugins={"limit-count":{"count":1}})),
+                dict(kind="plugin_configs", id="two", body=dict(plugins={"cors":{}}))]
+        live = {"one":dict(uri="/a", priority=0, status=1, plugins={"limit-count":{"count":1}}),
+                "two":dict(plugins={"cors":{"secret":"PRIVATE"}})}
+        lines = lab.strict_differences(rows, lambda row: live[row["id"]], window_matches, field_differences)
+        self.assertEqual(lines, ["plugin_configs/two campi=plugins.cors"])
+
     def check_publication(self, root, site, cfg, out):
         import sys
         from tools.site_profile import keycloak
