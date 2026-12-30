@@ -706,7 +706,12 @@ def main(argv=None) -> None:
         def error(self, message): raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
     cli = Arguments(description=__doc__, allow_abbrev=False)
     cli.add_argument("mode", choices=("bootstrap", "plan", "apply", "finish"))
-    cli.add_argument("profile", type=Path)
+    def profile_path(value):
+        if not value:
+            raise argparse.ArgumentTypeError("INSTALL_ARGUMENTS_REQUIRED")
+        return Path(value)
+
+    cli.add_argument("profile", type=profile_path)
     cli.add_argument("--profile-kind", choices=("initial", "promotion", "complete"), default="complete")
     cli.add_argument("--operation")
     cli.add_argument("--target-id")

@@ -14,7 +14,7 @@ import sys
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools"), str(ROOT / "scripts")]
+sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools"), str(ROOT / "scripts"), str(ROOT)]
 
 import gateway_admin
 import gateway_bundle

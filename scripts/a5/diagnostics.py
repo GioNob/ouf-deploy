@@ -14,16 +14,8 @@ class DeliveryError(Stop):
 
 
 CODES = set(CATALOG) | set("""
-DATABASE_ROLE_NOT_ADMITTED INVALID_DATABASE_ROLES INVALID_EVIDENCE_ROLES
-POSTGRES_CONNECTION_BUDGET POSTGRES_MEMORY_BUDGET POSTGRES_CONNECTION_LIMIT_DRIFT
-POSTGRES_SETTINGS_DRIFT ADMIN_PREPARATION_UNPROVEN BOOTSTRAP_NAME_OCCUPIED
-POSTGRES_PAUSED DATABASE_FILES_REQUIRED DATABASE_FILE_CUSTODY APPLICATION_CA_AMBIGUOUS
-MANIFEST_PIN RESCUE_INVENTORY DEPLOY_REVISION TRANSFER_MISMATCH OPENING_REQUIRED
-JAVA_INVENTORY_CHANGED POSTGRES_PROOF_TIMEOUT POSTGRES_PROOF_UNAVAILABLE
-TLS_INITIAL_PENDING TLS_BLOCKED MCP_SCHEMA_PROOF_MISSING
-MAVEN_BUILD_FAILED MAVEN_DEPENDENCY_UNAVAILABLE LOCAL_TOOL_FAILED
-GATEWAY_ROUTE_MISSING GATEWAY_DRIFT WINDOW_GATEWAY_DRIFT
-RESUME_CUSTODY CODE_UNKNOWN READY RETRY HELD CREATED PLANNED
+JAVA_INVENTORY_CHANGED TLS_INITIAL_PENDING TLS_BLOCKED GATEWAY_ROUTE_MISSING GATEWAY_DRIFT
+CODE_UNKNOWN READY RETRY HELD CREATED PLANNED
 """.split())
 
 # Only exact, value-free checks. A suffix such as a file name must not pass.
@@ -160,24 +152,15 @@ def stop(phase, exc, *, wait=False, check=None):
         safe = exc.args[0]
         if safe in MESSAGES or code(safe):
             detail = code(safe) or safe
+    identifier = "A5_WAIT" if wait else code(detail) or "A5_CHECK"
     if detail == "RESUME_CUSTODY":
         from scripts.a5.ripresa import CUSTODY_ACTION
         action = CUSTODY_ACTION
-    elif not wait:
-        action = {
-            "DEPLOY_REVISION": "usare il clone pulito alla revisione della distinta di soccorso",
-            "SITE_EXISTS": "scegliere una destinazione vuota, conservare i dati esistenti",
-            "RESTORE_SPACE": "predisporre spazio sulla radice per estrazione e riserva",
-            "RESTORE_FILESYSTEM": "verificare scrittura e filesystem comune con la radice",
-            "RESTORE_IN_PROGRESS": "riprendere ripristina con gli stessi percorsi e impronta",
-            "RESCUE_INVENTORY": "verificare versione del clone e distinta della copia",
-            "PRIVATE_IDENTITY": "controllare custodia e permessi della chiave esterna",
-            "MANIFEST_PIN": "confrontare la copia con il pin custodito separatamente",
-            "PC_TOOLS": "verificare la disponibilità di age e ssh nella sessione del custode",
-            "PC_TIMER_CONFLICT": "verificare le unità della generazione senza sovrascriverle",
-            "DESTINATION_SPACE": "verificare lo spazio disponibile sulla postazione",
-        }.get(detail, action)
+    elif detail in CATALOG:
+        subject, reason_text, remedy = CATALOG[detail]
+        if not wait:
+            action = remedy
+        detail = f"{detail} · {subject} · {reason_text}"
     if isinstance(exc, ValueError) and detail.startswith("Dati non validi in "):
         detail = "dati non validi"
-    identifier = "A5_WAIT" if wait else code(detail) or "A5_CHECK"
     return f"{identifier} · Fase {phase} · file {control(exc)} · controllo {detail} · azione {action}."

@@ -1,6 +1,7 @@
 """Synthetic Docker documents. Only the transport and external observations are stubbed."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -237,6 +238,7 @@ class Return(unittest.TestCase):
 
 
 class Inventory(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("go"), "Serve Go per eseguire il modello di inspect")
     def test_real_inspect_template(self):
         # Execute Docker's Go text/template with its json helper on synthetic inspect JSON.
         with tempfile.TemporaryDirectory() as folder:

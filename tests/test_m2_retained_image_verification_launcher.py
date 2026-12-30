@@ -44,6 +44,7 @@ esac
             self.assertIs(body[key],False)
         self.assertEqual(list(root.glob('ouf-retained-image-verification.*')),[])
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "La modalità verify richiede root o sudo senza password")
     def test_tampered_empty_and_oversized_downloads_do_not_execute_in_either_mode(self):
         for raw in (b'print("UNTRUSTED_BODY_EXECUTED")',b'',b'x'*262145):
             for args in ((),('--inspect-source',)):

@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -112,6 +113,9 @@ class ReadStartupTest(unittest.TestCase):
         self.assertNotIn('preparedCredential', reader.counts)
 
     def test_native_openssl_validity_and_host_match(self):
+        if not shutil.which("/usr/bin/openssl") or not subprocess.check_output(
+                ["/usr/bin/openssl", "version"]).startswith(b"OpenSSL 3.0."):
+            self.skipTest("Prova nativa con OpenSSL 3.0 di Ubuntu 24.04")
         with tempfile.TemporaryDirectory() as tmp:
             key, crt = Path(tmp)/'key.pem', Path(tmp)/'cert.pem'
             proc = subprocess.run(['/usr/bin/openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(crt),'-days','1','-subj','/CN=ouf-semantic-provider-v2','-addext','subjectAltName=DNS:ouf-semantic-provider-v2'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)

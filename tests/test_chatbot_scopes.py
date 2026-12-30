@@ -177,6 +177,9 @@ class Connector(unittest.TestCase):
         self.assertEqual(len(report.rows), len(prove_access.FAMILIES)+1)
         for refusal in ("generic", "wrong"):
             self.assertEqual(self.probe(refusal=refusal).result()["codice"], 2)
-        self.assertEqual(self.probe(error=True).result()["codice"], 75)
+        failed = self.probe(error=True).result()
+        self.assertEqual(failed["codice"], 3)
+        self.assertGreater(failed["incomplete"], 0)
+        self.assertEqual(failed["attese"], 0)
         with self.assertRaises(Drift):
             self.probe(missing=True)

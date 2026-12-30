@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import ssl
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -185,6 +186,9 @@ class Public(unittest.TestCase):
         self.assertEqual(rows["internet-iam"]["level"], 0)
 
     def test_chain(self):
+        if not shutil.which("openssl") or not subprocess.check_output(
+                ["openssl", "version"]).startswith(b"OpenSSL 3.0."):
+            self.skipTest("Prova nativa con OpenSSL 3.0 di Ubuntu 24.04")
         def openssl(*args):
             subprocess.run(["openssl", *args], cwd=self.base, capture_output=True, check=True, timeout=12)
         for name in ("ca", "foreign"):

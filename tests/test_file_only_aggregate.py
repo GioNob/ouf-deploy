@@ -1,6 +1,7 @@
 """Real current dual-role signatures and Journal; synthetic phase effects only."""
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -27,6 +28,8 @@ SCOPES=('policyTokenOwnerInstallation','policyTokenOutputCustody','policyTokenLe
 
 class Aggregate(unittest.TestCase):
     def fixture(self):
+        if sys.platform != "linux" or os.geteuid() != 0:
+            self.skipTest("Servono file di prova sotto la custodia di root su Linux")
         helper=fixture.FileOnlyCutover();f,p,e,calls=helper.fixture();self.addCleanup(helper.doCleanups)
         scope={'schema':'ouf.semantic-file-only-installation-scope.v1','preparedHash':'1'*64,
             'creationRequestHash':digest(p.request),'executionProfileHash':p.sha256,

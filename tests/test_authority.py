@@ -220,10 +220,12 @@ class Authority(unittest.TestCase):
         with patch.object(runtime, "prepare_clients"), \
                 patch.object(runtime, "inspect", side_effect=lambda t, r, **kw: (r, 1, None, {})) as inspect, \
                 patch.object(runtime, "docker") as command, patch.object(runtime, "ready"), \
-                patch.object(runtime, "update_apisix"), patch.object(runtime, "sample", return_value=1), \
+                patch.object(runtime, "publish_listener") as publish, patch.object(runtime, "update_apisix"), \
+                patch.object(runtime, "sample", return_value=1), \
                 patch.object(runtime, "restart_module") as restart:
             runtime.reload_service(table, "gateway")
             runtime.reload_service(table, "mcp")
+            publish.assert_called_once_with(table)
             inspect.assert_called_once_with(table, "public", allow_stopped=True)
             command.assert_not_called()
             restart.assert_not_called()

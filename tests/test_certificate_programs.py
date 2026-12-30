@@ -141,6 +141,7 @@ class Entrypoints(unittest.TestCase):
         self.launch("issue", role, CREDENTIALS_DIRECTORY=str(self.private), STATE_DIRECTORY=str(self.state))
         return self.state/job["attempt"]
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "Serve root per verificare proprietà e permessi dei file")
     def test_internal(self):
         leaf = self.issue("mcp", "mcp.example", "1", ["server", "client"])
         table = self.home/"table.json"

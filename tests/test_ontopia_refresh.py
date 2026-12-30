@@ -5,6 +5,7 @@ import json
 from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
+import os
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +70,7 @@ class PowerLoss(BaseException):
     pass
 
 
+@unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "Serve root per verificare proprietà e permessi dei file")
 class Weekly(unittest.TestCase):
     real_confirm = staticmethod(refresh.confirm)
 

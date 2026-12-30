@@ -213,6 +213,7 @@ class Guasti(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             destinazione.install_backup(dict(generation="test"),cfg)
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "Serve root per verificare proprietà e permessi dei file")
     def test_notice_survives(self):
         host.notice(self.root/"notice",True)
         self.assertIn("ripristina", (self.root/"notice").read_text())
@@ -261,6 +262,7 @@ class Guasti(unittest.TestCase):
             self.assertEqual(cli.main(args),0)
             self.assertEqual(derive.call_args.args[0][:2], ["age-keygen","-y"])
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "Serve root per verificare proprietà e permessi dei file")
     def test_finished_cleanup_needs_no_media(self):
         machine = self.pin
         self.use(patch.multiple(host, ISSUE=self.root/"issue", NOTICE=self.root/"motd"))
@@ -435,6 +437,7 @@ class Guasti(unittest.TestCase):
         self.assertIn(protected.name,cli.list_runs())
         self.assertEqual(len(cli.list_runs()),2)
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() != 0, "Serve root per verificare proprietà e permessi dei file")
     def test_gate_persists_until_open(self):
         rules = self.root/"rules"
         drop = host.UNITS/"docker.service.d/90-ouf-ripristino.conf"
