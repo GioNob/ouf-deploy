@@ -22,6 +22,12 @@ def prepare(site, gateway, keys, issue):
         require(not path.is_symlink() and path.is_dir() and path.stat().st_uid == 0, "Gateway custody")
         os.chown(path, 0, uid)
         path.chmod(0o750)
+    # Reading positions of the incidents. They survive a new container and never hold incident data.
+    path = root/"control-positions"
+    path.mkdir(mode=0o700, exist_ok=True)
+    require(not path.is_symlink() and path.is_dir() and path.stat().st_uid in (0, uid), "Gateway custody")
+    os.chown(path, uid, uid)
+    path.chmod(0o700)
     issue(root/"control", uid, "control")
     foundation.put(root/"control/receipt", foundation.key(keys/"gateway-summary"), uid)
     storage = site["access"]["storage"]
@@ -51,7 +57,8 @@ def args(site):
         "server.ssl.certificate-private-key": "file:/config/control.key",
         "server.ssl.trust-certificate": "file:/config/ca.pem",
         "management.endpoint.health.probes.enabled": "true",
-        "ouf.summary.database-file": "/store/"+STORE, "ouf.summary.max-evidence-age-seconds": FRESH,
+        "ouf.summary.database-file": "/store/"+STORE,
+        "ouf.incidents.position-directory": "/positions", "ouf.summary.max-evidence-age-seconds": FRESH,
         "ouf.summary.receipt-key-file": "/config/receipt", "ouf.summary.tenant-id": site["tenant"],
         "ouf.summary.issuer": urls["issuer"], "ouf.summary.audience": site["audience"],
         "ouf.summary.workload": site["client"],
@@ -62,6 +69,7 @@ def args(site):
             *foundation.protections.cli("control", site["recovery"]["control"] << 20), "--user", f"{uid}:{uid}",
             "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
             *foundation.mount(root+"/control", "/config"), *foundation.mount(root+"/control-store", "/store"),
+            "--mount", f"type=bind,src={root}/control-positions,dst=/positions",
             *foundation.mount(root+"/control-tokens", "/tokens"), *foundation.mount(root+"/truststore", "/trust/cacerts"),
             "--env", "JAVA_TOOL_OPTIONS="+access.java_truststore("/trust/cacerts"),
             c["image"], *("--"+k+"="+str(v) for k,v in props.items())]

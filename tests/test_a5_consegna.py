@@ -448,6 +448,9 @@ class Delivery(unittest.TestCase):
         self.assertIn("--server.ssl.client-auth=need", args)
         self.assertIn("--ouf.summary.receipt-key-file=/config/receipt", args)
         self.assertIn("--ouf.authorization.registry-token-file=/tokens/control/policy", args)
+        self.assertIn("--ouf.incidents.position-directory=/positions", args)
+        writable = [m for m in args if m.startswith("type=bind") and not m.endswith(",readonly")]
+        self.assertEqual(writable, [f"type=bind,src={site['root']}/control-positions,dst=/positions"])
         self.assertTrue(any("dst=/store,readonly" in x for x in args))
         self.assertNotIn(site["dockerSocket"], " ".join(args))
         units = control.units(site, "a"*64, "b"*64)
