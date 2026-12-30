@@ -201,8 +201,10 @@ def calculate(content, raw, probe, *, required=None):
         return matches[0].decode()
 
 
-def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
-    directory = snapshot(site["root"], policy)
+def prepare(site, policy, ctx, staging, content, service, *, baseline=None, delivery=False):
+    """The delivery check has neither the target's mirror nor its Java: same settings, unbound frame."""
+    directory = (Path(site["root"])/"ontopia"/policy["manifestSha256"] if delivery
+                 else snapshot(site["root"], policy))
     catalog, release = base(site["tenant"], directory.name)
     _write(staging / "catalogo.json", catalog)
     _write(staging / "rilascio.json", release)
@@ -213,14 +215,16 @@ def prepare(site, policy, ctx, staging, content, service, *, baseline=None):
     path.write_bytes(raw)
     inputs = dict(tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content),
                   propertiesSha256=d213.sha(raw), snapshot=str(directory))
-    if baseline is None:
+    if delivery:
+        frame = d213.digest(["unbound", "frame"])
+    elif baseline is None:
         frame = calculate(content, raw, policy["search"])
     else:
         # Only the in-process rehearsal supplies its own earlier D-144 result.
         require(all(baseline[k] == v for k, v in inputs.items()) and baseline["phase"] == "BASE"
                 and contract.matches(contract.SHA, baseline["frame"]), "Input D-144 cambiati")
         frame = baseline["frame"]
-    require(snapshot(site["root"], policy) == directory, "Mirror cambiato")
+    require(delivery or snapshot(site["root"], policy) == directory, "Mirror cambiato")
     result = dict(inputs, frame=frame, catalogHash=release["catalogHash"], phase="BASE")
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}

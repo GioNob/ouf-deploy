@@ -25,6 +25,15 @@ class Delivery(unittest.TestCase):
         live = dict(base, publicationSetId="02345678-0000-4000-8000-000000000001")
         self.assertEqual(ontopia.hash_json(live), "sha256:335d961f86d347fbd322298051cca4213f79a15b3c4e052ac8955e1434dc54fd")
 
+    def test_delivery_check_has_the_ontopia_settings(self):
+        site = dict(access=dict(iamKind="keycloak-ouf", storage={}), origin={})
+        with patch.object(ontopia, "initial", side_effect=lambda s, _: s), \
+                patch("tools.site_profile.first_site.issue", side_effect=lambda s, _: s), \
+                patch.object(d213, "_compose") as compose:
+            d213.check_delivery(site, self.root, self.policy, ["o", "m", "g"])
+        self.assertIs(compose.call_args.args[5], self.policy)
+        self.assertEqual(compose.call_args.kwargs, dict(delivery=True))
+
     def test_health_is_not_delivery(self):
         for absent in ("ingestion", "udp"):
             with self.subTest(absent=absent), self.assertRaises(TimeoutError):
@@ -88,6 +97,17 @@ class Delivery(unittest.TestCase):
             with patch.object(ontopia, "calculate", return_value="1"*64):
                 result = ontopia.prepare(prepared, policy, ctx, out, b"jar", None)
             self.assertIn(b"source-policy=MIRROR_ONLY", path.read_bytes())
+            # The kit is checked on a computer without the target's mirror or Java:
+            # the same switches must be on, or its human pages would be refused.
+            kit = self.root / (str(i)+"-kit")
+            kit.mkdir()
+            (kit/"semantic.properties").write_bytes(b"")
+            with patch.object(ontopia, "snapshot", side_effect=AssertionError("mirror")), \
+                    patch.object(ontopia, "calculate", side_effect=AssertionError("java")):
+                checked = ontopia.prepare(prepared, policy, ctx, kit, b"jar", None, delivery=True)
+            self.assertEqual((kit/"semantic.properties").read_bytes(), path.read_bytes())
+            self.assertEqual(checked["catalogHash"], result["catalogHash"])
+            self.assertNotEqual(checked["frame"], result["frame"])
             self.assertEqual(result["policy"].get("liveCatalogues", []), sources or [])
             decisions.add(digest(result["policy"]))
             if local is None:

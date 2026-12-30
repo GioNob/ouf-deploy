@@ -23,8 +23,8 @@ LIMITS = {
 }
 
 
-# The disposable bench shares 16 GiB with the runner and brings its own etcd.
-# A5 always declares etcd (recovery.a5_keys), so a real site never gets these.
+# The disposable bench shares 16 GiB with the runner. Only the rehearsal program
+# can ask for these, by an in-process argument: no site file or command line can.
 BENCH = {"iam": 1024}
 RESERVE, BENCH_RESERVE = 2048, 1024
 
@@ -51,7 +51,7 @@ def inventory(spec, *, site, bench=False):
     expected = set(LIMITS)
     if site["access"]["iamKind"] == "existing-iam":
         expected.remove("iam")
-    if bench:
+    if bench and "etcd" not in site["recovery"]:
         expected.remove("etcd")
     if "caddy" not in site["recovery"]:
         expected.remove("caddy")

@@ -214,7 +214,7 @@ def generate(root, cfg, phase, **extra):
     baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
     said = io.StringIO()
     with contextlib.redirect_stderr(said):
-        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline)
+        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline, bench=True)
     for line in said.getvalue().splitlines()[-3:]:
         code = diagnostics.code(line.rsplit("(", 1)[-1].removesuffix(")"))
         if code:

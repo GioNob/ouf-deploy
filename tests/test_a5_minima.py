@@ -252,6 +252,15 @@ class Composition(TestCase):
         weakened["services"]["iam"]["memoryBytes"] = 1536 << 20
         with self.assertRaises(ValueError):
             minima.inventory(weakened, site=site)
+        # Lower limits belong to the rehearsal program, whatever the site declares.
+        weakened["services"]["iam"]["memoryBytes"] = 1024 << 20
+        weakened["reserveMiB"] = 1024
+        with self.assertRaises(ValueError):
+            minima.inventory(weakened, site=site)
+        minima.inventory(weakened, site=site, bench=True)
+        weakened["services"]["iam"]["memoryBytes"] -= 1 << 20
+        with self.assertRaises(ValueError):
+            minima.inventory(weakened, site=site, bench=True)
         spec["services"]["extra"] = {}
         with self.assertRaises(ValueError):
             minima.inventory(spec, site=site)

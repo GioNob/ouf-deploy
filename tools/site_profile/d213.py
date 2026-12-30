@@ -462,7 +462,7 @@ def admit(p, defaults, ids):
 
 
 def build(site, folder, staging, authorization_sources=None, ontopia_policy=None, semantic_service=None, *,
-          inbox=None, baseline=None):
+          inbox=None, baseline=None, bench=False):
     original_access = site.get("access")
     if original_access:
         from .foundation import certificate_pins
@@ -477,7 +477,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         site = ontopia.initial(site, ontopia_policy)
     inputs(site, folder, inbox)
     return _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
-                    semantic_service, inbox, baseline)
+                    semantic_service, inbox, baseline, bench=bench)
 
 
 def check_delivery(site, folder, policy, sources):
@@ -492,7 +492,7 @@ def check_delivery(site, folder, policy, sources):
     projected["files"] = {k: digest(["unbound", k]) for k in ("ca.pem", "truststore")}
     with tempfile.TemporaryDirectory() as tmp:
         staging = Path(tmp)
-        _compose(projected, folder, staging, site["access"], sources, None, None, folder, None)
+        _compose(projected, folder, staging, site["access"], sources, policy, None, folder, None, delivery=True)
         if site["access"]["iamKind"] == "existing-iam":
             require(not load(staging/"iam-additions.json")["additions"] and
                     not load(staging/"authorization.json")["iamAfterAccess"]["additions"],
@@ -521,7 +521,7 @@ def database_roles(site):
 
 
 def _compose(site, folder, staging, original_access, authorization_sources, ontopia_policy,
-             semantic_service, inbox, baseline):
+             semantic_service, inbox, baseline, *, bench=False, delivery=False):
     if original_access and "certificateSettings" in site["access"]:
         a = site["access"]
         option = a.pop("certificateSettings")
@@ -589,13 +589,14 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
     channel = site.get("access", {}).get("quarantineChannel", False)
     require(not channel or managed, "QuarantineChannel richiede la verifica del JAR Onboarding")
     mains, handlers = {}, set()
-    delivery = {}
+    catalogue = {}
 
     def inspect_semantic(content):
         from . import ontopia
-        delivery.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service, baseline=baseline))
-        ctx["mirror"] = delivery
-        site["access"]["catalogHash"] = delivery["catalogHash"]
+        catalogue.update(ontopia.prepare(site, ontopia_policy, ctx, staging, content, semantic_service,
+                                         baseline=baseline, delivery=delivery))
+        ctx["mirror"] = catalogue
+        site["access"]["catalogHash"] = catalogue["catalogHash"]
 
     for module in MODULES:
         row = site["modules"][module]
@@ -631,7 +632,7 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         inventories[module] = dict(initial=initial, final=final, history=rows, artifact=facts, profileSha256=digest(p))
     release.separate(site, plan, observed, databases, profiles, inventories, receipts)
     status = "CREATED" if receipts.keys() == profiles.keys() else "PLANNED" if observed else "DRAFT"
-    extra = {"ontopia": delivery} if delivery else {}
+    extra = {"ontopia": catalogue} if catalogue else {}
     if ctx:
         if managed:
             require(permissions is not None, "Permessi governati richiesti per A5")
@@ -643,7 +644,7 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         extra["recovery"] = inventory(site, profiles, load(staging / "tls.json")["inventory"])
         if managed:
             from . import continuity, minima
-            minima.inventory(extra["recovery"], site=site, bench="etcd" not in site["recovery"])
+            minima.inventory(extra["recovery"], site=site, bench=bench)
             minima.applications(site, profiles, extra["readers"], staging, load(staging/"gateway.json"), pg)
             control = load(authorization_sources[2]/"control-endpoints.json")
             require(control["image"] == site["access"]["control"]["image"], "Endpoint controllo Gateway")
@@ -751,7 +752,7 @@ def with_receipts(site, draft, records):
     return dict(site, instanceReceipt=records["instanceReceipt"], bootstrapReceipts=records["bootstrapReceipts"])
 
 
-def main(argv=None, *, baseline_frame=None, propagate=False):
+def main(argv=None, *, baseline_frame=None, propagate=False, bench=False):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
@@ -772,7 +773,7 @@ def main(argv=None, *, baseline_frame=None, propagate=False):
             with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
                 draft = build(site, args.distinta.parent, Path(tmp), args.authorization_sources,
                               load(args.ontopia) if args.ontopia else None, inbox=args.artifact_inbox,
-                              baseline=baseline_frame)
+                              baseline=baseline_frame, bench=bench)
                 records = (database_result(args.database_state, draft) if args.database_state
                            else load(args.database_receipts))
                 site = with_receipts(site, draft, records)
@@ -780,7 +781,7 @@ def main(argv=None, *, baseline_frame=None, propagate=False):
             staging = Path(tmp)
             sources = (args.authorization_sources, load(args.ontopia) if args.ontopia else None, args.semantic_service)
             batch = build(site, args.distinta.parent, staging, *sources, inbox=args.artifact_inbox,
-                          baseline=baseline_frame)
+                          baseline=baseline_frame, bench=bench)
             if "returnProof" in site or "approved" in site:
                 release.separate_return(batch, site["approved"], site["returnProof"])
             _write(staging / "d213.json", batch)
