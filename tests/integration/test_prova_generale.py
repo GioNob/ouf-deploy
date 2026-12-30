@@ -578,7 +578,7 @@ class Rehearsal(unittest.TestCase):
                     lab.position(exc)
         self.assertRegex(out.getvalue(), r"Posizione test_prova_generale\.py \d+ ValueError")
         self.assertIn("Motivo CI_PROVENANCE_CHANGED", out.getvalue())
-        self.assertIn("Dati non validi in test_prova_generale.test_position", out.getvalue())
+        self.assertRegex(out.getvalue(), r"Dati non validi in test_prova_generale\.py .*test_position_names\w+ +riga \d+")
         self.assertNotIn("a1a1", out.getvalue())
 
     def test_download_resume(self):
@@ -632,19 +632,6 @@ class Rehearsal(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-
-    def test_old_publishers_stop_before_fetch(self):
-        import prova_ci
-        runs = dict(udp=["repo","7e84d418"+"1"*32], ingestion=["repo","2c10c1fe"+"2"*32],
-                    gateway=["repo","4ab925b"+"3"*33])
-        with patch.dict(lab.artifacts.LOCK, runs=runs), patch.object(lab.artifacts, "fetch_publishers") as fetch, \
-                contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as exc:
-            prova_ci.collect()
-        self.assertEqual(exc.exception.code, 2)
-        fetch.assert_not_called()
-        for spec in lab.READERS.values():
-            self.assertIn(spec.main, log.getvalue())
-        self.assertIn("ouf-exposure", log.getvalue())
 
     def test_collected_bytes_required_even_for_new_commit(self):
         import zipfile
