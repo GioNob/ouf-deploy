@@ -96,9 +96,7 @@ class Versione(unittest.TestCase):
             collect.saved_images(record, {"postgres":"sha256:"+"b"*64}, ("postgres",))
 
     def test_immagine_incompleta(self):
-        import io
         import tarfile
-        from scripts.a5 import machine, raccolta
         digest = lambda c: "sha256:"+c*64
         image = dict(config=dict(digest=digest("c")), layers=[dict(digest=digest("1")), dict(digest=digest("2"))])
         rows = [dict(digest=digest("a"), platform=dict(os="linux", architecture="amd64")),
@@ -116,12 +114,43 @@ class Versione(unittest.TestCase):
                     tar.addfile(info, io.BytesIO(raw))
         for items in (single, multiple):
             save(items)
-            raccolta.complete_image(path, "control")
+            artifacts.complete_image(path, "control")
             for part in items.keys()-{"index.json"}:
                 with self.subTest(part=part, index="e" in items):
                     save({k:v for k,v in items.items() if k!=part})
-                    with self.assertRaisesRegex(machine.Stop, "Immagine incompleta control"):
-                        raccolta.complete_image(path, "control")
+                    with self.assertRaisesRegex(ValueError, "Immagine incompleta control"), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        artifacts.complete_image(path, "control")
+
+    def test_immagini_costruite_prima_di_ogni_caricamento(self):
+        # Docker skips the content of base layers already unpacked by a loaded image.
+        def docker(*args, **kw):
+            steps.append(args[0])
+            return "sha256:"+"c"*64
+        lock = dict(runs={role:("repo","a"*40,1,role) for role in ("udp","gateway","semantic")},
+                    sha256=dict(udp="1",m8="2",semantic="3"))
+        names = ("preflight", "hosted_bundle", "bundle", "media_types", "storage", "snapshot", "save", "checkout",
+                 "save_image")
+        meta = dict(head_branch="b", path="w/ci.yml", run_attempt=1)
+        def get(path):
+            if path.endswith("/pulls"):
+                return [dict(head=dict(ref="b"), number=1)]
+            if path.endswith("/artifacts"):
+                return [dict(name=role+"-1", id=1) for role in lock["runs"]]
+            return meta
+        for live in (False, True):
+            steps = []
+            cfg = dict(sources={role:str(self.root) for role in lock["runs"]}, gateway=dict(ci={}),
+                       modules={role:dict(ci={}) for role in ("udp","semantic")})
+            with self.subTest(live=live), patch.object(artifacts.shared_contracts, "check"), patch.multiple(
+                    artifacts, LOCK=lock, CI=self.root/"ci", TOKEN="", docker=docker,
+                    first_site_owner=lambda: "owner", repository_reader=lambda repo: get,
+                    download=lambda *a: self.root/"a.zip", control_image=lambda cfg: steps.append("control"),
+                    image=lambda ci, key, *a: (steps.append("load "+key), ci.update(imageId="i")),
+                    **{name: lambda *a, **k: None for name in names}), contextlib.redirect_stdout(io.StringIO()):
+                artifacts.fetch_publishers(cfg, "token", live=live)
+            self.assertEqual(steps[:4+live], ["control", *(["build"] if live else []),
+                                              "load m8", "load udp", "load semantic"])
 
     def test_importa(self):
         delivery.Delivery.setUp(self)

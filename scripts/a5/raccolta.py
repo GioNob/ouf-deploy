@@ -1,14 +1,12 @@
 """Network boundary. The inner Linux engine never uses the host Docker socket."""
 from datetime import datetime, timezone
 import errno
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 
@@ -176,33 +174,11 @@ def collect(commit, use_runner, pin="-", live=False):
     else:
         raise TimeoutError
     cfg = ci.publisher_inputs()
-    ci.fetch_publishers(cfg,token, hosted=use_runner)
+    ci.fetch_publishers(cfg,token, hosted=use_runner, live=live)
     del token
     work = Path("/lab/proof")
     ci.collect(work,ci.CI,cfg)
     export_server(export, data, cfg, work, pin, live=live)
-
-
-def complete_image(path, role):
-    """Docker saves and loads an image with missing content without an error. Only creating a container fails."""
-    with tarfile.open(path) as tar:
-        blobs = {n.rpartition("/")[2] for n in tar.getnames() if n.startswith("blobs/sha256/")}
-
-        def read(name):
-            with tar.extractfile(name) as f:
-                return json.loads(f.read())
-
-        def usable(row):
-            digest = row["digest"].removeprefix("sha256:")
-            platform = row.get("platform")
-            if digest not in blobs or platform and (platform["os"], platform["architecture"]) != ("linux", "amd64"):
-                return False
-            doc = read("blobs/sha256/"+digest)
-            if "manifests" in doc:
-                return any(map(usable, doc["manifests"]))
-            return all(part["digest"].removeprefix("sha256:") in blobs for part in (doc["config"], *doc["layers"]))
-
-        require(any(map(usable, read("index.json")["manifests"])), "Immagine incompleta "+role)
 
 
 def export_images(images, cfg, roles, saved):
@@ -212,9 +188,11 @@ def export_images(images, cfg, roles, saved):
         target = images/(role+".tar")
         if saved and role in saved:
             os.link(saved[role],target)
+        elif role in ci.BUILT:
+            # Built here, with no registry to read it from again: use the copy checked after the build.
+            shutil.copyfile(ci.CI/(role+".tar"), target)
         else:
-            ci.docker("image","save","--output",target,cfg[role],timeout=600)
-            complete_image(target, role)
+            ci.save_image(cfg[role], role, target)
 
 
 def export_server(export, data, cfg, work, pin, *, saved=None, live=False):
@@ -250,9 +228,6 @@ def export_server(export, data, cfg, work, pin, *, saved=None, live=False):
         data["caddyDigest"] = pin
         roles = (*roles, "caddy")
     if live:
-        src = Path(cfg["sources"]["gateway"])
-        cfg["catalog-egress"] = ci.docker("build", "--quiet", "-f", src/"deploy/live-catalog/Dockerfile",
-                                         src, timeout=600).splitlines()[-1]
         roles = (*roles, "catalog-egress")
     export_images(images, cfg, roles, saved)
     sources = export/"sorgenti"

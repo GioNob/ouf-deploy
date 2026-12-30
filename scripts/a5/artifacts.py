@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -372,7 +373,7 @@ def image(ci, name, dest, get):
     ci["imageId"] = ident
 
 
-def publisher(cfg, role, repo, commit, run, prefix, *extra):
+def publisher(cfg, role, repo, commit, run, prefix, *extra, live=False):
     repo = first_site_owner()+"/"+repo
     print(role, commit, run, flush=True)
     src = Path(cfg["sources"][role])
@@ -401,6 +402,7 @@ def publisher(cfg, role, repo, commit, run, prefix, *extra):
         if key == "m8":
             # The artifact ID identifies the authority image. The local bundle has no GitHub ID.
             cfg["gateway"]["ci"].update(common)
+            built_images(cfg, live)
             ci = dict(manifestSchema="ouf.gateway-authority-tested-image.v1")
         else:
             ci = cfg["modules"][role]["ci"]
@@ -507,6 +509,59 @@ def java_env():
     return dict(os.environ, JAVA_HOME=str(Path(javac).resolve().parents[1]))
 
 
+def complete_image(path, role):
+    """Docker saves and loads an image with missing content without an error. Only creating a container fails."""
+    with tarfile.open(path) as tar:
+        blobs = {n.rpartition("/")[2] for n in tar.getnames() if n.startswith("blobs/sha256/")}
+        found = []
+
+        def read(name):
+            with tar.extractfile(name) as f:
+                return json.loads(f.read())
+
+        def walk(row):
+            digest = row["digest"].removeprefix("sha256:")
+            platform = row.get("platform")
+            if platform and (platform["os"], platform["architecture"]) != ("linux", "amd64"):
+                return
+            if digest not in blobs:
+                found.append("manifest")
+                return
+            doc = read("blobs/sha256/"+digest)
+            if "manifests" in doc:
+                for item in doc["manifests"]:
+                    walk(item)
+                return
+            present = [part["digest"].removeprefix("sha256:") in blobs for part in (doc["config"], *doc["layers"])]
+            found.append("" if all(present) else "%s, livelli %d su %d" % (
+                "configurazione presente" if present[0] else "configurazione assente", sum(present[1:]), len(present)-1))
+
+        for item in read("index.json")["manifests"]:
+            walk(item)
+    if "" not in found:
+        print("Immagine incompleta", role, *found, flush=True)
+        raise ValueError("Immagine incompleta "+role)
+
+
+def save_image(ident, role, target):
+    docker("image", "save", "--output", target, ident, timeout=600)
+    complete_image(target, role)
+
+
+BUILT = ("control", "catalog-egress")
+
+
+def built_images(cfg, live):
+    """Docker does not download again the content of base layers that a loaded image already unpacked. An image
+    built after loading another one with the same base would be saved empty: build before the first load."""
+    control_image(cfg)
+    if live:
+        src = Path(cfg["sources"]["gateway"])
+        cfg["catalog-egress"] = docker("build", "--quiet", "-f", src/"deploy/live-catalog/Dockerfile",
+                                       src, timeout=600).splitlines()[-1]
+        save_image(cfg["catalog-egress"], "catalog-egress", CI/"catalog-egress.tar")
+
+
 def control_image(cfg):
     # The Gateway CI tests this producer but publishes only the authority image.
     src = Path(cfg["sources"]["gateway"])
@@ -524,6 +579,8 @@ def control_image(cfg):
     jar.chmod(0o644)
     cfg["control"] = docker("build", "--quiet", src/"operational-owner", timeout=600).splitlines()[-1]
     require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")
+    save_image(cfg["control"], "control", CI/"control.tar")
+    print("Immagine control completa", flush=True)
 
 
 def selected_sql(role, commit, get):
@@ -658,15 +715,16 @@ def check_contracts(work):
     shared_contracts.check(sources)
 
 
-def fetch_publishers(cfg, token, *, hosted=False):
+def fetch_publishers(cfg, token, *, hosted=False, live=False):
     global TOKEN
     github_retry.wait()
     TOKEN = token
     CI.mkdir(parents=True, exist_ok=True)
     try:
         preflight(hosted=hosted)
-        for role, coords in LOCK["runs"].items():
-            publisher(cfg, role, *coords)
+        # The Gateway comes first: its sources build the only local images.
+        for role, coords in sorted(LOCK["runs"].items(), key=lambda row: row[0] != "gateway"):
+            publisher(cfg, role, *coords, live=live)
         shared_contracts.check(cfg["sources"], LOCK["runs"])
         if hosted:
             print("Verifica del bundle Gateway pubblicato per il runner GitHub", flush=True)
@@ -674,7 +732,6 @@ def fetch_publishers(cfg, token, *, hosted=False):
         else:
             bundle(cfg)
         media_types(cfg)
-        control_image(cfg)
         etcd = "quay.io/coreos/etcd:v3.5.21"
         docker("pull", "--platform=linux/amd64", etcd, timeout=300)
         cfg["etcd"] = docker("image", "inspect", "-f", "{{.Id}}", etcd)
