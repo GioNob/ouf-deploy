@@ -46,6 +46,52 @@ def mount():
 LOG = LAB/"installazione.log"
 
 
+def dns_answer(cfg, query):
+    """Zona sintetica sul collegamento del banco. Nessun inoltro al DNS esterno."""
+    names = {cfg[k] for k in ("dnsName", "domain", "iamHost")}
+    require(cfg["address"] == "10.0.2.15/24" and len(names) == 3
+            and all(name.endswith(".test") for name in names))
+    for name in names:
+        labels = name.encode("ascii").split(b".")
+        question = b"".join(bytes([len(label)])+label for label in labels)+b"\0\0\1\0\1"
+        if query[2:] == bytes.fromhex("01000001000000000000")+question:
+            return (query[:2]+bytes.fromhex("85000001000100000000")+question
+                    + bytes.fromhex("c00c000100010000001e0004")+socket.inet_aton("10.0.2.15"))
+    return None
+
+
+def serve_dns():
+    cfg = read(MEDIA/"macchina.json")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("192.0.2.2", 53))
+        while True:
+            query, peer = sock.recvfrom(1024)
+            reply = dns_answer(cfg, query)
+            if reply:
+                sock.sendto(reply, peer)
+
+
+def lab_dns(cfg):
+    # Il seed rifiuta cache locali e indirizzi della macchina stessa.
+    # Il peer ha solo la veth, senza route predefinita. QEMU resta restrict=on.
+    dns_answer(cfg, b"")
+    unit = "banco-dns.service"
+    if sp.run(["systemctl", "is-active", "--quiet", unit], timeout=10).returncode:
+        run("ip", "netns", "add", "banco")
+        run("ip", "link", "add", "dns0", "type", "veth", "peer", "name", "dns1", "netns", "banco")
+        run("ip", "addr", "add", "192.0.2.1/30", "dev", "dns0")
+        run("ip", "link", "set", "dns0", "up")
+        run("ip", "-n", "banco", "addr", "add", "192.0.2.2/30", "dev", "dns1")
+        run("ip", "-n", "banco", "link", "set", "dns1", "up")
+        run("systemd-run", "--quiet", "--unit="+unit, "--property=NetworkNamespacePath=/run/netns/banco",
+            "/usr/bin/python3", "-I", "-B", "/root/banco-guest.py", "dns")
+    link, = [i["ifname"] for i in json.loads(run("ip", "-j", "-4", "addr"))
+             if any(a["local"] == "10.0.2.15" for a in i["addr_info"])]
+    if shutil.which("resolvectl") and not sp.run(["resolvectl", "dns", link, "192.0.2.2"], timeout=10).returncode:
+        return
+    Path("/etc/resolv.conf").write_text("nameserver 192.0.2.2\n")
+
+
 def lab_session(identity, pin, stamp):
     cfg = read(MEDIA/"macchina.json")
     params = read(MEDIA/"ingressi/parametri.json")
@@ -115,6 +161,13 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
         except TimeoutError:
             LOG.write_text("Attesa preparazione, orologio\n")
             return 75
+        cfg = read(MEDIA/"macchina.json")
+        if not (Path(cfg["paths"]["bundle"]).parent/"macchina.pronta").exists():
+            try:
+                lab_dns(cfg)
+            except (OSError, ValueError, sp.SubprocessError):
+                LOG.write_text("Preparazione DNS del banco fallita\n")
+                return 2
         if not Path("/var/lib/ouf-a5.json").exists():
             if (shutil.disk_usage("/").free < 20 << 30 or
                     os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") < 14 << 30):
@@ -442,15 +495,17 @@ POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
 CODE = "Codice [A-Z][A-Z0-9_]{2,59}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
 # From diagnostics.stop: names and lines of the distributed code, never values.
-STOP = (r"([A-Z][A-Z0-9_]{1,59}) · Fase ([a-z]+) · file .{1,200}? · punto "
-        r"((?:[A-Za-z]{1,40} )?(?:[a-z0-9_]{1,40}[.]py(?::[0-9]{1,5})? ?){1,6}|-) · .*")
-POINT = "Punto (?:[A-Za-z]{1,40} )?[a-z0-9_]{1,40}[.]py(?::[0-9]{1,5})?(?: [a-z0-9_]{1,40}[.]py:[0-9]{1,5}){0,5}"
+if __name__ != "__main__":
+    from scripts.a5.diagnostics import POINT as SOURCE_POINT, MESSAGES, UNIT, STOP_LINE
+# Eseguito via stdin, il guest riceve queste costanti dal motore prima del codice.
+POINT = "Punto "+SOURCE_POINT
 STOP_CAUSES = ("OutOfMemoryError", "Permission denied", "Connection refused", "SSLHandshakeException",
                "FlywayException", "PSQLException", "BeanCreationException", "FATAL", "ERROR", "corrupt")
 
 
 def diagnostics(lines):
-    rules = (("Fermo. Verificare reti A5", "rete"), ("Fermo. Reti diverse", "rete"),
+    rules = (("Preparazione DNS del banco fallita", "dns-banco"),
+             ("Fermo. Verificare reti A5", "rete"), ("Fermo. Reti diverse", "rete"),
              ("Fermo. Verificare motore", "motore"), ("Fermo. Caricare e verificare", "immagine"),
              ("Fermo. Uscita D-213 cambiata", "distinta"), ("Fermo. Riconciliare sito", "distinta"),
              ("Fermo. Verificare i permessi del lettore", "lettore"),
@@ -470,12 +525,17 @@ def diagnostics(lines):
     for line in lines:
         if re.fullmatch("Fase [a-z]+", line):
             result.pop("code", None)
+            result.pop("detail", None)
             result["phase"] = line.split()[1]
             result["reason"] = "fase"
             result["log"].append("fase:"+result["phase"])
-        stop = re.fullmatch(STOP, line)
+        stop = re.fullmatch(STOP_LINE, line)
         if stop:
-            result["code"] = stop[1]
+            detail = stop[4].partition(" · ")[0]
+            result.pop("detail", None)
+            if detail in MESSAGES or re.fullmatch(UNIT, detail):
+                result["detail"] = detail
+            result["code"] = detail if re.fullmatch("[A-Z][A-Z0-9_]{1,59}", detail) else stop[1]
             result["reason"] = "input"
             result["log"].append("Punto "+stop[3])
         if re.fullmatch(POSITION, line):
@@ -525,9 +585,9 @@ def diagnose(root):
                         data["stopped"][roles[name]] = stopped(name)
         except (OSError, sp.SubprocessError):
             pass
-    if (root/"journal/servizi.json").exists() and "avvio" in read(root/"journal/servizi.json")["done"]:
-        data.pop("code", None)
-        data.update(phase="avvio", reason="installata")
+    services = root/"journal/servizi.json"
+    if services.exists() and "salute" in read(services)["done"] and "code" not in data:
+        data.update(phase="salute", reason="installata")
     print(json.dumps(data))
 
 
@@ -595,4 +655,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]))
+    if sys.argv[1:] == ["dns"]:
+        serve_dns()
+    else:
+        sys.exit(main(*sys.argv[1:]))

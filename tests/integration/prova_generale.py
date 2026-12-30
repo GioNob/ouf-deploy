@@ -214,14 +214,13 @@ def generate(root, cfg, phase, **extra):
     baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
     said = io.StringIO()
     with contextlib.redirect_stderr(said):
-        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline, bench=True)
+        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline, propagate=True, bench=True)
     for line in said.getvalue().splitlines()[-3:]:
         code = diagnostics.code(line.rsplit("(", 1)[-1].removesuffix(")"))
         if code:
             reason(code)
-        elif result == 2:
-            # Laboratorio inventato: il testo del controllo dice che cosa correggere.
-            print("Motivo Controllo", line[:300], flush=True)
+        elif line in diagnostics.MESSAGES:
+            print("Motivo", line, flush=True)
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
@@ -314,7 +313,7 @@ def certificate_command(root, role, *options, returning=False):
     tx = transaction(root, role)
     if result.returncode:
         tls_reason(tx)
-    require(result.returncode in (0, 75), "Comando certificati")
+    diagnostics.check_child(result, pending=True)
     return tx
 
 
@@ -407,8 +406,7 @@ def rotate_authority(root):
                   rows={k:dict(days=3650, advance=3500, overlapDays=91) for k in ("ca", *owners.values())})
     manager.settings.resolve(rows, config)
     put(root/"new/certificate-settings.json", json.dumps(config).encode())
-    run("systemctl", "start", timer)
-    run("systemctl", "is-active", "--quiet", timer)
+    services.start_timer(timer)
     before = load(baseline)
     tx = transaction(root, "ca")
     tls_reason(tx)
@@ -1153,8 +1151,7 @@ def main():
                 Lab(root, site).iam_state(load(out/"authorization.json"))
                 refresh(out)
                 for timer in timers:
-                    run("systemctl", "start", timer)
-                    run("systemctl", "is-active", "--quiet", timer)
+                    services.start_timer(timer)
             with phase(11):
                 service.apisix(False, None)
                 service.control(None)
@@ -1185,11 +1182,11 @@ def main():
                 install(root,final,"mcp")
                 publish(root, site, final, "APERTO")
             # All client namespaces now exist. Run the same control as the boot timer.
-            control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600)
+            control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600, capture_output=True)
             for name, row in load(root/"new/tls.json")["rows"].items():
                 if row["adapter"] == "internal":
                     tls_reason(transaction(root, name))
-            require(control.returncode in (0, 75), "Controllo TLS iniziale")
+            diagnostics.check_child(control, pending=True)
             check_health(root)
 
         elif args.step == "rinnova":
@@ -1244,8 +1241,10 @@ def position(exc):
             if path.name == "prova_percorso.py" and frame.name.isidentifier():
                 stage = frame.name
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
+    if isinstance(exc, diagnostics.ChildStop) and hasattr(exc, "refused"):
+        print("Motivo Punto", exc.refused, flush=True)
     message = prova_postgres.reason(exc)
-    if prova_postgres.valid(message) or diagnostics.code(message) or message in diagnostics.MESSAGES:
+    if prova_postgres.valid(message) or diagnostics.public(message):
         print("Motivo", message, flush=True)
         return
     if sys.argv[1:2] == ["sentinelle"]:
@@ -1279,8 +1278,8 @@ if __name__ == "__main__":
     except (OSError,subprocess.TimeoutExpired,generation.Retry,contract.Held) as exc:
         position(exc)
         # Exact codes and exception names only: say which wait this is.
-        if len(exc.args) == 1 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,79}", str(exc.args[0])):
-            print("Motivo Attesa",exc.args[0],flush=True)
+        if len(exc.args) == 1 and diagnostics.code(exc.args[0]):
+            print("Motivo Attesa", diagnostics.code(exc.args[0]), flush=True)
         if isinstance(exc,contract.Held) and not generation.transient(exc):
             sys.exit(2)
         print("Attesa, ripetere lo stesso passo",type(exc).__name__)

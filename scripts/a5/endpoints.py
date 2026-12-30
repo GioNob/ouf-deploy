@@ -246,7 +246,7 @@ class Services:
         return cid
 
     def control(self, expected):
-        from scripts.a5.services import UNITS, enabled, install_units
+        from scripts.a5.services import UNITS, enabled, install_units, unit_status
         from tools.site_profile import control
         c = self.a["control"]
         done = self.h.state["done"]
@@ -255,6 +255,8 @@ class Services:
         collectors = sorted(name for name in units if not name.endswith("-etcd.service"))
         for name in collectors:
             enabled(name)
+        # Il timer può essere attivo anche se l'ultima sonda è fallita.
+        unit_status(next(name for name in units if name.endswith("-etcd.service")), probe=True)
         control.observed(self.root, time.time())
         cid = self.start("control", control.args(self.s), c["image"], expected and expected["cid"])
         ctx = ssl.create_default_context(cafile=self.root/"ca.pem")

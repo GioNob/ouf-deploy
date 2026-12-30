@@ -5,6 +5,11 @@ export DEBIAN_FRONTEND=noninteractive
 case $# in
     0) docker_version=29.8.1; runtime_version=2.3.5 ;;
     7)
+        # machine.py esegue il ramo offline con Bash. Nessun comando o argomento su stderr pubblico.
+        if [ -n "${BASH_VERSION:-}" ]; then
+            set -E
+            trap 'printf "OUF_DOCKER %s\n" "$LINENO" >&2' ERR
+        fi
         test "$1" = --local
         docker_version=$2; docker_archive=$3; docker_sha=$4
         runtime_version=$5; runtime_archive=$6; runtime_sha=$7

@@ -761,13 +761,28 @@ def main(argv=None) -> None:
     print("OUF_A2_INSTALLED")
 
 
+def failure_point(error):
+    # Restare eseguibile senza importare il checkout che si sta verificando.
+    frame = error.__traceback__
+    points = []
+    while frame:
+        path = Path(frame.tb_frame.f_code.co_filename)
+        if path.is_relative_to(REPO) and re.fullmatch(r"[a-z0-9_.-]+[.]py", path.name):
+            points.append(f"{path.name}:{frame.tb_lineno}")
+        frame = frame.tb_next
+    if points:
+        print("Punto", *points[-6:], file=sys.stderr)
+
+
 if __name__ == "__main__":
     try:
         main()
-    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired, ConnectionError):
+    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired, ConnectionError) as error:
+        failure_point(error)
         print(json.dumps({"status": "WAITING", "reason": "INSTALL_RETRY"}))
         sys.exit(75)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.CalledProcessError) as error:
+        failure_point(error)
         reason = str(error) if isinstance(error, ValueError) else ""
         reason = reason if re.fullmatch("[A-Z][A-Z0-9_]+", reason) else "INSTALL_INPUT_OR_IO_UNPROVEN"
         usage = {"INSTALL_ARGUMENTS_REQUIRED": "ARGUMENTS_REQUIRED_OR_INVALID", "INSTALL_PLAN_SHA256_REQUIRED": "APPROVED_PLAN_SHA256_REQUIRED"}

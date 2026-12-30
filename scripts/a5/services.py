@@ -174,6 +174,10 @@ def private(raw):
 
 def run(*args, timeout=180, wait=False, env=None):
     p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env or seed.ENV, cwd="/")
+    if p.returncode and INSTALL in args:
+        diagnostics.check_child(p, a2=True)
+    if p.returncode and args[0] == "systemctl" and args[1] in ("start", "enable", "is-enabled", "is-active"):
+        unit_status(args[-1], refused=True)
     if p.returncode == 75 or (p.returncode and wait):
         raise TimeoutError
     require(not p.returncode, "Comando non riuscito. Controllare "+Path(args[0]).name+" e il profilo della fase")
@@ -233,11 +237,55 @@ def install_executor(batch, approvals):
     return contract.digest(load(target))
 
 
-def enabled(timer):
-    run("systemctl", "enable", "--now", timer, wait=True)
-    for check, want in (("is-enabled", "enabled"), ("is-active", "active")):
-        if run("systemctl", check, timer, wait=True) != want:
-            raise TimeoutError
+def unit_status(name, *, refused=False, require_enabled=False, probe=False):
+    """Un'unica lettura anche se enable/start è fallito. Mai StatusText o journal."""
+    if not re.fullmatch(diagnostics.UNIT_NAME, name):
+        raise Stop("Stato systemd non disponibile")
+    keys = "ActiveState,SubState,Result,ExecMainStatus,NRestarts,UnitFileState"
+    result = subprocess.run(["systemctl", "show", "--property="+keys, name], capture_output=True,
+                            timeout=15, env=seed.ENV, stdin=subprocess.DEVNULL)
+    fields = dict(line.split("=", 1) for line in result.stdout.decode(errors="replace").splitlines() if "=" in line)
+    def field(key, allowed):
+        value = fields.get(key)
+        return value if value in allowed else "-"
+    def number(key, digits):
+        value = fields.get(key, "")
+        return value if re.fullmatch(r"[0-9]{1,"+str(digits)+"}", value) else "-"
+    state = field("ActiveState", diagnostics.STATES)
+    sub = field("SubState", diagnostics.SUBSTATES)
+    outcome = field("Result", diagnostics.RESULTS)
+    status = number("ExecMainStatus", 3)
+    count = number("NRestarts", 10)
+    disabled = require_enabled and fields.get("UnitFileState") != "enabled"
+    restarting = sub in ("auto-restart", "auto-restart-queued")
+    if outcome == "start-limit-hit" or (restarting or state == "failed") and count not in ("0", "-"):
+        reason = "fallisce a ripetizione"
+    elif state == "failed" or restarting or outcome not in ("-", "success") and state != "active":
+        reason = "fallita"
+    elif probe and not result.returncode:
+        # Servizio oneshot del timer. Inattivo dopo l'esecuzione è normale.
+        return
+    elif state == "activating":
+        reason = "sta partendo"
+    elif disabled:
+        reason = "non abilitata"
+    elif state == "active" and not refused and not result.returncode:
+        return
+    else:
+        reason = "non attiva"
+    error = TimeoutError if reason == "sta partendo" else Stop
+    raise error(f"Unità {name} {reason} ActiveState={state} SubState={sub} Result={outcome} "
+                f"ExecMainStatus={status} NRestarts={count}")
+
+
+def enabled(name):
+    run("systemctl", "enable", "--now", name, wait=True)
+    unit_status(name, require_enabled=True)
+
+
+def start_timer(name):
+    run("systemctl", "start", name, wait=True)
+    unit_status(name)
 
 
 def clocked(path):
@@ -736,7 +784,7 @@ class Host:
             def first():
                 p = subprocess.run([CERT,"rinnova","--riga",role,"--iniziale"], timeout=600,
                                    capture_output=True, env=seed.ENV, stdin=subprocess.DEVNULL)
-                require(p.returncode in (0,75), "Verificare la prima emissione di "+role)
+                diagnostics.check_child(p, pending=True)
                 return observe()
             base.initial(self.root, role, directory, observe, first)
 
@@ -1003,7 +1051,7 @@ class Host:
                 install_units({UNITS/reader:policy.unit(self.root, REPO, batch)})
                 run("systemctl", "enable", reader)
                 probe = subprocess.run([CERT, "controlla"], timeout=900, capture_output=True, env=seed.ENV)
-                require(probe.returncode in (0, 75), "Controllare le ricevute TLS")
+                diagnostics.check_child(probe, pending=True)
                 directory = Path("/var/lib")/("ouf-"+self.c["generation"]+"-tls")
                 items = clocked(directory/"giornale.json")["items"]
                 from tools.cert_autorenew import manager

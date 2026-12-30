@@ -417,9 +417,8 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, KeyError) as error:
-        print(str(error), file=sys.stderr)
-        sys.exit(2)
-    except OSError:
-        print("Risorsa indisponibile, ripresa al prossimo controllo", file=sys.stderr)
-        sys.exit(75)
+    except Exception as error:
+        from scripts.a5 import diagnostics
+        wait = isinstance(error, OSError) or diagnostics.transient(error)
+        print(diagnostics.stop("certificati", error, wait=wait), file=sys.stderr)
+        sys.exit(75 if wait else 2)

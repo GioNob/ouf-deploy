@@ -152,6 +152,13 @@ def install_backup(c, cfg):
         ripristina.schedule(ripristina.automatic(c["generation"], key))
 
 
+def prepare(script, config, timeout):
+    # Lo stdout conserva gli avanzamenti e le richieste al custode.
+    result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", script, "prepara", config],
+                            stderr=subprocess.PIPE, timeout=timeout)
+    diagnostics.check_child(result)
+
+
 def install(folder, *, plan_only=False):
     kit.build(folder)
     c = kit.read(folder/"macchina.json")
@@ -187,7 +194,7 @@ def install(folder, *, plan_only=False):
     if "archive" in cfg["runner"]:
         copy(folder/"pacchetti/runner.tgz", Path(cfg["runner"]["archive"]), 0o644)
     if not os.path.lexists(marker):
-        subprocess.run([sys.executable,"-I","-B",m.HERE/"machine.py","prepara",cfg["machine"]], check=True, timeout=2700)
+        prepare(m.HERE/"machine.py", cfg["machine"], 2700)
         foundation.put(marker, pin)
     m.checked_file(marker, mode=0o600)
     require(marker.read_bytes() == pin, "Verificare la consegna preparata")
@@ -205,15 +212,11 @@ def install(folder, *, plan_only=False):
     storage = site["access"]["storage"]
     storage["networkId"] = owner.state["done"]["reti"][storage["renewal"]["network"]]
     issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))
-    result = subprocess.call([sys.executable,"-I","-B",code/"scripts/a5/services.py","prepara",media/"servizi.json"], timeout=5400)
-    if result == 0 and cfg["runner"].get("mode") != "locale":
+    prepare(code/"scripts/a5/services.py", media/"servizi.json", 5400)
+    if cfg["runner"].get("mode") != "locale":
         install_backup(c, cfg)
-    if result == 0:
-        ripresa.transition(ripresa.MARKER, "IDLE")
-    if result:
-        print(f"Fase consegna · controllo preparazione servizi ({result}) · "
-              "azione verificare il controllo dei servizi e riprendere la consegna.", file=sys.stderr)
-    return result
+    ripresa.transition(ripresa.MARKER, "IDLE")
+    return 0
 
 
 if __name__ == "__main__":
@@ -225,7 +228,6 @@ if __name__ == "__main__":
         require(sys.argv[1:] in ([], ["--piano-postgres"]), "Opzione A5 sconosciuta")
         sys.exit(install(Path.cwd(), plan_only=bool(sys.argv[1:])))
     except Exception as exc:
-        wait = (isinstance(exc, (BlockingIOError, TimeoutError, ConnectionError, subprocess.TimeoutExpired))
-                or isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75)
+        wait = diagnostics.transient(exc)
         print(diagnostics.stop("consegna", exc, wait=wait), file=sys.stderr)
         sys.exit(75 if wait else 2)

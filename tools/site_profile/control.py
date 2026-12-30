@@ -105,7 +105,7 @@ def observed(root, now, required=("APISIX", "ETCD")):
         db.close()
     for key in required:
         if key not in evidence:
-            raise TimeoutError
+            raise TimeoutError("Attesa osservazione "+key)
         age = now - datetime.fromisoformat(evidence[key]).astimezone(timezone.utc).timestamp()
         if not 0 <= age < FRESH:
-            raise TimeoutError
+            raise TimeoutError("Attesa osservazione "+key)

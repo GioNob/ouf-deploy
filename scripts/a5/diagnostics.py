@@ -1,4 +1,5 @@
 """Public failure vocabulary shared by the two installer rehearsals."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -16,7 +17,8 @@ class DeliveryError(Stop):
 
 CODES = set(CATALOG) | set("""
 JAVA_INVENTORY_CHANGED TLS_INITIAL_PENDING TLS_BLOCKED GATEWAY_ROUTE_MISSING GATEWAY_DRIFT
-CODE_UNKNOWN READY RETRY HELD CREATED PLANNED
+CODE_UNKNOWN READY RETRY HELD CREATED PLANNED INSTALL_RETRY INSTALL_INPUT_OR_IO_UNPROVEN
+ARGUMENTS_REQUIRED_OR_INVALID APPROVED_PLAN_SHA256_REQUIRED
 """.split())
 
 # Only exact, value-free checks. A suffix such as a file name must not pass.
@@ -56,6 +58,23 @@ MESSAGES = {
     "Serve Debian 13 amd64", "Serve Python 3.13 per il bootstrap Debian",
     "Nome macchina diverso da dnsName", "Verificare le impronte del mirror",
     "Verificare il profilo TLS e il guardiano", "Istanza salute diversa",
+    "Attesa sincronizzazione orologio", "Indirizzo host assente o ambiguo",
+    "APT non risolve le dipendenze locali. Completare il pacchetto offline",
+    "APT richiede rimozioni, versioni o dipendenze fuori distinta",
+    "Versione Python diversa dopo la transazione APT", "Giornale di preparazione incoerente",
+    "Stato dpkg incompleto fuori dal piano. Verificare dpkg --audit",
+    "Parametri o macchina diversi dalla prima esecuzione", "Reti Docker preesistenti",
+    "Rete occupata o diversa da quella richiesta", "Sottorete in conflitto con il bridge Docker",
+    "Sottorete in conflitto con una rotta", "Pacchetto Debian assente o diverso dalla distinta",
+    "Permessi o proprietà del file non validi", "Percorso richiesto assente",
+    "Verificare le copie iniziali della fiducia TLS", "Controllare la preparazione macchina",
+    "Dipendenza locale assente", "Permessi insufficienti", "Tempo di attesa esaurito",
+    "Connessione non disponibile", "Errore di accesso alle risorse locali", "Operazione locale fallita",
+    "Campo richiesto assente", "Verifica non superata", "Verifica della fase fallita", "dati non validi",
+    "Attesa osservazione APISIX", "Attesa osservazione ETCD",
+    "Usare root e Python isolato (-I) su Debian 13", "Indicare il percorso assoluto dei parametri",
+    "Custodia del giornale non valida", "Installazione del motore Docker fallita",
+    "Installazione A2 non riuscita", "Stato systemd non disponibile",
 }
 
 
@@ -71,16 +90,84 @@ def code(value):
     return ""
 
 
+# La stessa lista positiva vale per figli, guest e CI.
+POINT = r"(?:[A-Za-z]{1,40} )?(?:[a-z0-9_.-]{1,64}\.py|install-docker\.sh)(?::[0-9]{1,5})?(?: [a-z0-9_.-]{1,64}\.py:[0-9]{1,5}){0,5}"
+STOP_LINE = (r"([A-Z][A-Z0-9_]{1,59}) · Fase ([a-z0-9-]+) · file .{1,200}? · punto ("+
+             POINT+r"|-) · controllo (.{1,512}?) · azione .*")
+UNIT_NAME = r"(?:docker|containerd|ouf-[a-z0-9-]{1,100})\.(?:service|timer|socket)"
+STATES = "activating active failed inactive deactivating reloading maintenance".split()
+SUBSTATES = ("auto-restart auto-restart-queued start start-pre start-post running waiting listening elapsed "
+             "dead failed exited stop stop-post stop-sigterm condition reload cleaning").split()
+RESULTS = ("success exit-code signal core-dump timeout watchdog resources protocol start-limit-hit "
+           "oom-kill exec-condition dependency trigger-limit-hit").split()
+UNIT = (rf"Unità {UNIT_NAME} (?:sta partendo|fallisce a ripetizione|fallita|non attiva|non abilitata) "
+        rf"ActiveState=(?:{'|'.join(STATES)}|-) SubState=(?:{'|'.join(SUBSTATES)}|-) "
+        rf"Result=(?:{'|'.join(RESULTS)}|-) ExecMainStatus=(?:[0-9]{{1,3}}|-) NRestarts=(?:[0-9]{{1,10}}|-)")
+
+
+def public(detail):
+    return isinstance(detail, str) and bool(detail in MESSAGES or code(detail) or re.fullmatch(UNIT, detail))
+
+
+class ChildStop(Stop):
+    pass
+
+
+class ChildWait(ChildStop, TimeoutError):
+    pass
+
+
+def check_child(result, *, a2=False, pending=False):
+    """Solo motivi pubblici e coordinate, mai la riga di comando o lo stderr."""
+    if not result.returncode:
+        return
+    lines = (result.stderr or b"").decode(errors="replace").splitlines()
+    error = ChildWait if result.returncode == 75 else ChildStop
+    for line in lines:
+        match = re.fullmatch(STOP_LINE, line)
+        if match:
+            detail = match[4].partition(" · ")[0]
+            if public(detail):
+                exc = error(code(detail) or detail)
+                if match[3] != "-":
+                    exc.refused = match[3]
+                raise exc
+    if pending and result.returncode == 75:
+        # Un ciclo TLS può avere altre righe in attesa. Fa fede la singola ricevuta.
+        return
+    if a2:
+        # L'installatore A2 autonomo conserva il suo protocollo JSON su stdout.
+        try:
+            row = json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, ValueError):
+            row = {}
+        cause = code(row.get("reason")) if isinstance(row, dict) else ""
+        exc = error(cause or "Installazione A2 non riuscita")
+        for line in lines:
+            if re.fullmatch("Punto "+POINT, line):
+                exc.refused = line[6:]
+        raise exc
+    raise error("Tempo di attesa esaurito" if result.returncode == 75 else "Operazione locale fallita")
+
+
 def reason(exc):
-    # Never stringify a command, OS exception, KeyError or arbitrary payload.
-    from tools.module_release import contract, generation
-    if isinstance(exc, (ValueError, TimeoutError, contract.Held, generation.Retry)) and len(exc.args) == 1:
-        detail = exc.args[0]
-        if isinstance(detail, str) and detail in MESSAGES:
-            return detail
-        known = code(detail)
-        if known:
-            return known
+    # Mai il testo libero delle eccezioni, dei comandi o dei dati.
+    known = code(getattr(exc, "code", None))
+    if known:
+        return known
+    if len(exc.args) == 1 and public(exc.args[0]):
+        return code(exc.args[0]) or exc.args[0]
+    if len(exc.args) == 1 and isinstance(exc.args[0], str):
+        for prefix, message in (
+            ("Manca il pacchetto locale verificato ", "Pacchetto Debian assente o diverso dalla distinta"),
+            ("Pacchetto Debian diverso dalla distinta ", "Pacchetto Debian assente o diverso dalla distinta"),
+            ("Controllare proprietario, permessi e collegamenti del file ", "Permessi o proprietà del file non validi"),
+            ("Directory non privata ", "Directory non privata"),
+            ("Una sottorete richiesta si sovrappone alla rotta ", "Sottorete in conflitto con una rotta"),
+            ("Manca il percorso ", "Percorso richiesto assente"),
+        ):
+            if exc.args[0].startswith(prefix):
+                return message
     for kind, message in (
         (FileNotFoundError, "Dipendenza locale assente"),
         (PermissionError, "Permessi insufficienti"),
@@ -145,25 +232,23 @@ class ServiceWait(ServiceChecks, TimeoutError):
 
 
 def service_check(component, action, exc, wait):
-    value = exc.args[0] if len(exc.args) == 1 else None
-    known = code(value) or (value if isinstance(value, str) and value in MESSAGES else "")
+    known = reason(exc)
+    if not public(known):
+        known = "dati non validi"
     if wait:
         action += ", attendere la dipendenza e riprendere con gli stessi input"
     status = "A5_WAIT" if wait else "A5_CHECK"
-    detail = " · " + known if known else ""
-    return f"{status}{detail} · componente {component} · azione {action}"
+    point = getattr(exc, "refused", None) or position(exc)
+    return f"{status} · file {control(exc)} · punto {point} · controllo {known} · azione {component} · {action}"
 
 
 def stop(phase, exc, *, wait=False, check=None):
     if isinstance(exc, ServiceChecks):
-        return "\n".join(f"Fase {phase} · {row}" for row in exc.checks)
+        return "\n".join(row.replace(" · file ", f" · Fase {phase} · file ", 1)
+                         if " · file " in row else f"Fase {phase} · {row}" for row in exc.checks)
     action = ("attendere la dipendenza e riprendere con gli stessi input" if wait else
               "verificare input e permessi del controllo indicato, poi riprendere la stessa fase")
     detail = check or reason(exc)
-    if not check and len(exc.args) == 1 and isinstance(exc.args[0], str):
-        safe = exc.args[0]
-        if safe in MESSAGES or code(safe):
-            detail = code(safe) or safe
     identifier = "A5_WAIT" if wait else code(detail) or "A5_CHECK"
     if detail == "RESUME_CUSTODY":
         from scripts.a5.ripresa import CUSTODY_ACTION

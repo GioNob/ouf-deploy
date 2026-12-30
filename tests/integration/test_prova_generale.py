@@ -11,6 +11,129 @@ from unittest.mock import Mock, patch
 import prova_generale as lab
 
 
+class SystemUnits(unittest.TestCase):
+    def failure(self, state, sub, result, status, restarts=0, unit="ouf-csv732-collector.service"):
+        from scripts.a5 import services
+        def systemctl(args, **kw):
+            if args[1] == "show":
+                data = (f"ActiveState={state}\nSubState={sub}\nResult={result}\n"
+                        f"ExecMainStatus={status}\nNRestarts={restarts}\nDescription=/root/privato")
+                return subprocess.CompletedProcess(args, 0, data.encode(), b"")
+            return subprocess.CompletedProcess(args, 1, b"", b"/root/privato")
+        out = io.StringIO()
+        with patch.object(subprocess, "run", systemctl), contextlib.redirect_stdout(out):
+            try:
+                services.enabled(unit)
+            except Exception as exc:
+                lab.position(exc)
+                return exc, out.getvalue()
+        self.fail("unit? non attiva accettata")
+
+    def test_failure_after_timer_start_names_missing_source(self):
+        from tools.site_profile import control
+        import sqlite3
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"control-store").mkdir()
+            db = sqlite3.connect(root/"control-store"/control.STORE)
+            db.execute("CREATE TABLE gateway_operational_collector_state(source,last_observed_at)")
+            db.execute("INSERT INTO gateway_operational_collector_state VALUES('APISIX','1970-01-01T00:00:00+00:00')")
+            db.commit()
+            db.close()
+            with self.assertRaisesRegex(TimeoutError, "ETCD"):
+                control.observed(root, 1)
+            with self.assertRaisesRegex(TimeoutError, "APISIX"):
+                control.observed(root, control.FRESH)
+
+    def test_d213_keeps_public_code_only(self):
+        exc = lab.d213.Invalid("INSTALL_PLAN_DRIFT", "/root/private")
+        self.assertEqual(lab.diagnostics.reason(exc), "INSTALL_PLAN_DRIFT")
+
+    def test_d213_never_exports_unclassified_output(self):
+        def fail(*args, **kwargs):
+            import sys
+            print("controllo /root/privato", file=sys.stderr)
+            return 2
+        output = io.StringIO()
+        cfg = dict(sources=dict(onboarding="a", mcp="b", gateway="c"))
+        with patch.object(lab.d213, "main", fail), contextlib.redirect_stdout(output), self.assertRaises(ValueError):
+            lab.generate(Path("."), cfg, "draft")
+        self.assertNotIn("privato", output.getvalue())
+
+    def test_tls_pending_preserves_explicit_stop_only(self):
+        error = TimeoutError("TLS_INITIAL_PENDING")
+        error.refused = "manager.py:39"
+        for stderr in (b"", lab.diagnostics.stop("certificati", error, wait=True).encode()):
+            result = subprocess.CompletedProcess([], 75, b"", stderr)
+            with patch.object(subprocess, "run", return_value=result), patch.object(lab, "transaction", return_value={}):
+                if not stderr:
+                    self.assertEqual(lab.certificate_command(Path("."), "gateway"), {})
+                    continue
+                with self.assertRaisesRegex(TimeoutError, "TLS_INITIAL_PENDING") as caught:
+                    lab.certificate_command(Path("."), "gateway")
+                self.assertEqual(caught.exception.refused, "manager.py:39")
+
+    def test_success_and_oneshot(self):
+        for state, sub, probe in (("active", "waiting", False), ("inactive", "dead", True)):
+            result = subprocess.CompletedProcess([], 0, (f"ActiveState={state}\nSubState={sub}\n"
+                                                 "Result=success\nUnitFileState=enabled\n").encode())
+            with patch.object(subprocess, "run", return_value=result):
+                lab.services.unit_status("ouf-csv732-collector-etcd.service", probe=probe)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, b"ActiveState=activating\nSubState=auto-restart\nNRestarts=5\nResult=exit-code\n")):
+            with self.assertRaisesRegex(lab.machine.Stop, "ripetizione"):
+                lab.services.enabled("ouf-csv732-collector.service")
+
+    def test_later_children_keep_their_own_location(self):
+        for command, detail, point in (([lab.services.INSTALL], "INSTALL_PLAN_DRIFT", "install-ouf-a2.py:184"),
+                                       ([lab.services.CERT], "TLS_BLOCKED", "manager.py:39")):
+            error = ValueError(detail)
+            error.refused = point
+            if command[0] == lab.services.INSTALL:
+                stdout = json.dumps(dict(reason=detail, path="/root/private")).encode()
+                stderr = ("Punto "+point).encode()
+            else:
+                stdout = b"private"
+                stderr = lab.diagnostics.stop("prepara", error).encode()
+            result = subprocess.CompletedProcess(command, 2, stdout, stderr)
+            out = io.StringIO()
+            with patch.object(subprocess, "run", return_value=result), contextlib.redirect_stdout(out):
+                try:
+                    if command[0] == lab.services.INSTALL:
+                        lab.services.run(*command)
+                    else:
+                        with patch.object(lab, "transaction", return_value={}):
+                            lab.certificate_command(Path("."), "gateway")
+                except Exception as exc:
+                    lab.position(exc)
+                self.assertIn("Motivo "+detail, out.getvalue())
+                self.assertIn(point, out.getvalue())
+                self.assertNotIn("private", out.getvalue())
+
+    def test_restart_is_not_a_wait(self):
+        import macchina_guest, prova_macchina
+        for state, sub, count in (("activating", "auto-restart", 4), ("failed", "failed", 0)):
+            error, output = self.failure(state, sub, "exit-code", 203, count)
+            self.assertFalse(lab.diagnostics.transient(error))
+            stop = lab.diagnostics.stop("control", error)
+            shown = prova_macchina.diagnosis(json.dumps(macchina_guest.diagnostics([stop])))
+            for message in (output, shown["motivo"]):
+                for part in ("ouf-csv732-collector.service", state, sub, "Result=exit-code", "ExecMainStatus=203"):
+                    self.assertIn(part, message)
+                if count:
+                    self.assertIn("ripetizione", message)
+                self.assertNotIn("privato", message)
+
+    def test_timer_start_and_untrusted_properties(self):
+        error, output = self.failure("activating", "start", "success", 0, unit="ouf-csv732-collector-etcd.timer")
+        self.assertTrue(lab.diagnostics.transient(error))
+        self.assertIn("Motivo ", output)
+        self.assertIn("sta partendo", output)
+        self.assertIn("ouf-csv732-collector-etcd.timer", output)
+        _, output = self.failure("failed", "/privato", "privato", "token", unit="/root/privato")
+        self.assertNotIn("privato", output)
+
+
 class PostgresProof(unittest.TestCase):
     def test_fresh_proof_admits_five_distinct_clients_and_covers_their_pools(self):
         import test_postgres_generation as pg
@@ -190,7 +313,8 @@ class Rehearsal(unittest.TestCase):
             states[key] = dict(phase=manager.DONE, force=False, renewCA=False)
         clock = self.root/"overlap-observed.json"
         with patch.object(lab, "transaction", side_effect=lambda root, role:states[role]), \
-                patch.object(lab, "docker", return_value="fixture") as engine, patch.object(lab, "run") as timer:
+                patch.object(lab, "docker", return_value="fixture") as engine, patch.object(lab, "run") as timer, \
+                patch.object(lab.services, "start_timer") as start:
             for key, issuer in owners.items():
                 with self.assertRaises(TimeoutError):
                     lab.rotate_authority(self.root)
@@ -203,7 +327,7 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(set(lab.load(base/"certificate-settings.json")["rows"]), {"ca", *owners.values()})
             if "r3-provider" not in owners:
                 engine.assert_not_called()
-            timer.assert_any_call("systemctl", "start", "ouf-certificati.timer")
+            start.assert_any_call("ouf-certificati.timer")
             (base/"ca.pem").write_bytes(b"new")
             states["ca"].update(phase=manager.DONE, result="RINNOVATO", new=lab.d213.sha(b"new"))
             for key in owners:

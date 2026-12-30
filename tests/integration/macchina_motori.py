@@ -13,9 +13,13 @@ import threading
 import time
 import uuid
 
+from scripts.a5.diagnostics import MESSAGES, POINT, STOP_LINE, UNIT
+
 HERE = Path(__file__).resolve().parent
 A5 = HERE.parents[1]/"scripts/a5"
-GUEST = (HERE/"macchina_guest.py").read_bytes()
+GUEST = (f"SOURCE_POINT = {POINT!r}\nSTOP_LINE = {STOP_LINE!r}\n"
+         f"UNIT = {UNIT!r}\nMESSAGES = {sorted(MESSAGES)!r}\n".encode()
+         + (HERE/"macchina_guest.py").read_bytes())
 IMAGE = "debian-13-generic-amd64.qcow2"
 
 
@@ -155,7 +159,8 @@ class Qemu(Engine):
                     and all(line.endswith(b".test") for line in entries.splitlines()))
             entries = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n" + entries.decode()
             cloud.update(manage_etc_hosts=False, write_files=[
-                dict(path="/etc/hosts", permissions="0644", content=entries)])
+                dict(path="/etc/hosts", permissions="0644", content=entries),
+                dict(path="/root/banco-guest.py", permissions="0600", content=GUEST.decode())])
         (f/"meta").write_text("instance-id: "+self.s["id"]+"\n")
         (f/"user").write_text("#cloud-config\n"+json.dumps(cloud)+"\n")
         run("cloud-localds", "seed.img", "user", "meta", cwd=f)

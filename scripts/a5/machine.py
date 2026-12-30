@@ -430,7 +430,7 @@ def accounts(c, started, apply=False, *, expected=None):
 
 
 def runtime_args(c):
-    args = ["/bin/sh", HERE/"install-docker.sh", "--local"]
+    args = ["/bin/bash", HERE/"install-docker.sh", "--local"]
     for name in ("docker", "containerd"):
         pin = c[name]
         path = Path(c["paths"]["bundle"])/(name+".tgz")
@@ -666,7 +666,15 @@ class Host:
         elif step == "utenti":
             accounts(c, True, apply=True)
         elif step == "docker":
-            run(*runtime_args(c))
+            result = subprocess.run(runtime_args(c), input=b"", capture_output=True, env=seed.ENV,
+                                    cwd="/", timeout=1800)
+            if result.returncode:
+                error = Stop("Installazione del motore Docker fallita")
+                for line in result.stderr.splitlines():
+                    if marker := re.fullmatch(rb"OUF_DOCKER ([0-9]{1,5})", line):
+                        error.refused = "install-docker.sh:"+marker[1].decode()
+                        break
+                raise error
         elif step == "reti":
             networks(c, state["plan"], True, apply=True)
         elif step == "autorita":
@@ -731,20 +739,11 @@ Dopo la consegna ai servizi non ripetere la preparazione della macchina vuota.""
         print("Da preparare " + ", ".join(remaining) if remaining else
               "Macchina preparata. Parametri per D-213 in " + cfg["paths"]["root"] + "/machine.json")
         return 0
-    except Stop as exc:
-        print("Fermo.", exc, file=sys.stderr)
-    except FileNotFoundError as exc:
-        print("Manca il file o il comando", exc.filename, file=sys.stderr)
-    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired):
-        print("Attesa preparazione, orologio o comando locale", file=sys.stderr)
-        return 75
-    except seed.Held as exc:
-        print("Controllo A5 fallito", exc, file=sys.stderr)
-    except subprocess.CalledProcessError as exc:
-        print("Verificare il comando", Path(exc.cmd[0]).name, "uscito con codice", exc.returncode, file=sys.stderr)
     except Exception as exc:
-        print("Verifica della macchina fallita", type(exc).__name__, file=sys.stderr)
-    return 2
+        from scripts.a5 import diagnostics
+        wait = diagnostics.transient(exc)
+        print(diagnostics.stop("macchina", exc, wait=wait), file=sys.stderr)
+        return 75 if wait else 2
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -33,7 +34,7 @@ import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
 PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati "
-          "etcd gateway a2 runner banche iam proxy control moduli catalogo apertura avvio").split()
+          "etcd gateway a2 runner banche iam proxy control moduli lettori catalogo apertura caddy avvio salute").split()
 COMMANDS = "immagine crea installa riavvia stacca aggiorna ritorno copia verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
@@ -45,7 +46,8 @@ MOTORS = {"qemu": Qemu, "hyperv": HyperV}
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
                                    "semantic", "udp", "ingestion", "mcp", "apertura"))}
-REASONS = {"iam-voto": "aggiunte IAM da esaminare", "risorse": "spazio o RAM insufficienti nel guest", "installata": "installazione conclusa",
+REASONS = {"dns-banco": "Preparazione DNS del banco fallita",
+           "iam-voto": "aggiunte IAM da esaminare", "risorse": "spazio o RAM insufficienti nel guest", "installata": "installazione conclusa",
            "attesa": "servizio o ricevuta in attesa", "custode": "piano o decisione HUMAN rifiutata",
            "input": "verificare input e permessi", "piano": "verificare piano e ricevute",
            "apt": "verificare pacchetti Debian", "clock": "verificare ora e nome macchina",
@@ -73,6 +75,11 @@ def diagnosis(value):
         elif item.startswith("fase:") and item[5:] in PHASES:
             lines.append("Fase "+item[5:])
     cause = diagnostics.code(row.get("code"))
+    if cause in diagnostics.CATALOG:
+        lines.append(diagnostics.CATALOG[cause][1])
+    detail = row.get("detail")
+    if diagnostics.public(detail):
+        cause = diagnostics.code(detail) or detail
     return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
                 motivo=cause or REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
@@ -362,6 +369,16 @@ class Bench:
         return 0
 
 
+def installation_diagnosis(bench, summary):
+    if summary["comando"] == "installa" and bench.s.get("synthetic") and "boot" in bench.s:
+        try:
+            rc, value = bench.vm.ssh("diagnosi", timeout=30)
+            if rc == 0:
+                summary.update(diagnosis(value))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass  # Conservare comunque il risultato del comando originale.
+
+
 def main(argv=None, engines=MOTORS):
     args = parser().parse_args(argv)
     bench = None
@@ -391,6 +408,8 @@ def main(argv=None, engines=MOTORS):
                 bench.save(result="errore")
                 raise
             summary = report(bench.s)
+            if code:
+                installation_diagnosis(bench, summary)
             if args.command == "collaudo" and hasattr(bench, "audit"):
                 summary["collaudo"] = bench.audit
             print(json.dumps(summary))
@@ -398,6 +417,8 @@ def main(argv=None, engines=MOTORS):
     except Exception as exc:
         summary = dict(comando=args.command, esito="errore") if bench is None else report(bench.s)
         summary["motivo"] = diagnostics.reason(exc)
+        if bench is not None:
+            installation_diagnosis(bench, summary)
         print(json.dumps(summary))
         return 2
 

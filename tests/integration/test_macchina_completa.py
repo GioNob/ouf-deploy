@@ -28,6 +28,119 @@ PIN = "a"*64
 
 
 class Lab(unittest.TestCase):
+    def test_synthetic_dns_serves_the_uplink_outside_the_guest_resolver(self):
+        cfg = dict(dnsName="vm.test", domain="api.test", iamHost="iam.test", address="10.0.2.15/24")
+        seed = machine.seed
+        # Il controllo introdotto da c5accceb non consulta /etc/hosts.
+        with patch.object(seed, "dns_servers", return_value=[]), self.assertRaisesRegex(seed.Held, "SEED_DNS"):
+            seed.site_dns(cfg, "10.0.2.15", "eth0")
+        seen = []
+        def exchange(server, query, until):
+            seen.append(query[12:-4])
+            return guest.dns_answer(cfg, query)
+        with patch.object(seed, "dns_servers", return_value=[None]), patch.object(seed, "dns_exchange", exchange):
+            seed.site_dns(cfg, "10.0.2.15", "eth0")
+            self.assertEqual(len(set(seen)), 3)
+            with self.assertRaises(seed.Held):
+                seed.site_dns(cfg, "10.0.2.16", "eth0")
+        with self.assertRaises(ValueError):
+            guest.dns_answer(dict(cfg, domain="example.org"), b"")
+
+    def test_guest_dns_isolated_and_reused(self):
+        cfg = dict(dnsName="vm.test", domain="api.test", iamHost="iam.test", address="10.0.2.15/24")
+        def command(*args):
+            if args[:4] == ("ip", "-j", "-4", "addr"):
+                return json.dumps([dict(ifname="ens3", addr_info=[dict(local="10.0.2.15")])])
+        statuses = [SimpleNamespace(returncode=rc) for rc in (3, 0, 0, 0)]
+        with patch.object(guest, "run", side_effect=command) as issued, patch.object(guest.shutil, "which", return_value=True), \
+                patch.object(guest.sp, "run", side_effect=statuses) as checked:
+            guest.lab_dns(cfg)
+            guest.lab_dns(cfg)
+        servers = [call.args for call in issued.call_args_list if call.args[0] == "systemd-run"]
+        self.assertEqual(len(servers), 1)
+        self.assertIn("--property=NetworkNamespacePath=/run/netns/banco", servers[0])
+        self.assertEqual(checked.call_args.args[0], ["resolvectl", "dns", "ens3", "192.0.2.2"])
+
+    def test_dns_setup_failure_is_visible_before_the_first_journal(self):
+        cfg = dict(paths=dict(bundle=str(self.work/"packages")))
+        with patch.object(guest, "LAB", self.work), patch.object(guest, "LOG", self.work/"log"), \
+                patch.object(guest, "mount"), patch.object(guest.os, "umask"), patch.object(guest, "lab_session"), \
+                patch.object(guest, "read", return_value=cfg), \
+                patch.object(guest, "lab_dns", side_effect=FileNotFoundError("/privato")):
+            self.assertEqual(guest.install(False, "-", identity="test"), 2)
+            line = guest.LOG.read_text()
+        self.assertNotIn("privato", line)
+        self.assertIn("DNS", bench.diagnosis(json.dumps(guest.diagnostics([line.strip()])))["motivo"])
+
+    def test_late_failure_not_reported_as_installed(self):
+        journal = self.work/"journal"
+        journal.mkdir()
+        (journal/"servizi.json").write_text(json.dumps(dict(done=dict(avvio=True), pending="salute")))
+        log = self.work/"log"
+        log.write_text(services.diagnostics.stop("salute", PermissionError()), encoding="utf-8")
+        with patch.object(guest, "LOG", log), patch("builtins.print") as output:
+            guest.diagnose(self.work)
+        shown = bench.diagnosis(output.call_args.args[0])
+        self.assertEqual(shown["fase"], "salute")
+        self.assertEqual(shown["motivo"], "Permessi insufficienti")
+
+    def test_docker_installer_stop_uses_only_fixed_reason_and_line(self):
+        host = object.__new__(machine.Host)
+        host.c, host.progress = {}, {}
+        args = ["/bin/bash", "install-docker.sh", "--local"]
+        result = subprocess.CompletedProcess(args, 1, b"", b"/privato\nOUF_DOCKER 103\n")
+        with patch.object(machine, "runtime_args", return_value=args), patch.object(subprocess, "run", return_value=result):
+            with self.assertRaises(machine.Stop) as caught:
+                host.execute("docker")
+        line = services.diagnostics.stop("docker", caught.exception)
+        self.assertIn("install-docker.sh:103", line)
+        self.assertNotIn("privato", line)
+        self.assertIn("Punto install-docker.sh:103", bench.diagnosis(json.dumps(guest.diagnostics([line])))["giornale"])
+
+    def test_real_machine_child_and_private_output(self):
+        with self.assertRaises(machine.Stop) as caught:
+            destinazione.prepare(Path(machine.__file__), self.work/"privato", 30)
+        self.assertRegex(caught.exception.refused, r"machine\.py:[0-9]+")
+        self.assertNotIn("privato", str(caught.exception))
+        bad = b"/private/error\nPunto /private/name:1\n"
+        with self.assertRaises(machine.Stop) as caught:
+            services.diagnostics.check_child(subprocess.CompletedProcess([], 2, bad, bad))
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_machine_failure_omits_the_package_and_path(self):
+        try:
+            machine.packages(dict(packages={"segreto":dict(version="segreto")}), self.work, {})
+        except machine.Stop as exc:
+            result = services.diagnostics.stop("macchina", exc)
+        self.assertIn("Pacchetto Debian assente o diverso dalla distinta", result)
+        self.assertNotIn("segreto", result)
+
+    def test_child_stop_survives_both_ci_filters(self):
+        d = services.diagnostics
+        for program, rc, error, expected in (
+                ("machine.py", 2, machine.seed.Held("SEED_DNS_UNAVAILABLE"), "SEED_DNS_UNAVAILABLE"),
+                ("services.py", 75, TimeoutError("TLS_INITIAL_PENDING"), "TLS_INITIAL_PENDING"),
+                ("services.py", 2, PermissionError("/root/privato"), "Permessi insufficienti")):
+            try:
+                raise error
+            except Exception as exc:
+                line = d.stop("prepara", exc, wait=rc == 75)
+                point = d.position(exc)
+            result = subprocess.CompletedProcess([program], rc, b"/root/privato", (line+"\n/root/privato").encode())
+            try:
+                d.check_child(result)
+            except (machine.Stop, TimeoutError) as fault:
+                self.assertEqual(d.transient(fault), rc == 75)
+                outer = d.stop("consegna", fault, wait=rc == 75)
+            else:
+                self.fail("fermata persa")
+            data = guest.diagnostics([outer])
+            shown = bench.diagnosis(json.dumps(data))
+            self.assertIn(expected, shown["motivo"])
+            self.assertIn("Punto "+point, shown["giornale"])
+            self.assertNotIn("privato", outer + json.dumps(data))
+            self.assertNotIn("privato", json.dumps(bench.diagnosis(json.dumps(dict(data, detail="/root/privato")))))
+
     def setUp(self):
         self.enterContext(patch.object(os, "fchown", create=True))
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
