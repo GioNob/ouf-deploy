@@ -16,9 +16,195 @@ class Ingresso(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.host = SimpleNamespace(work=self.work, plan="a"*64, root=self.work)
-        self.plan = dict(tenant="ente", roles={"amministratore": "custode", "lettore": "lettura"})
+        self.plan = dict(tenant="ente",bundle=dict(grants=[]),proposals=[], roles={"amministratore": "custode", "lettore": "lettura"})
         self.person = dict(username="nuova", firstName="Nome", lastName="Cognome",
                            email="nuova@example.invalid", roles=["amministratore"])
+
+    def test_lab_entry(self):
+        from scripts.a5 import ingresso
+        self.host.created = self.work
+        self.host.local = True
+        (self.work/"authorization.json").write_text(json.dumps(self.plan))
+        with patch.object(ingresso, "prepare") as prepare, self.assertRaises(TimeoutError):
+            services.Host.authorization(self.host, False)
+        prepare.assert_called_once_with(self.host)
+        names = consegna.local_hosts(dict(address="192.0.2.1/24", dnsName="n.test", domain="p.test",
+            iamHost="i.test"), dict(access=dict(privateHost="a.test",exchangeHost="b.test",m8Host="c.test",
+            m8Ip="192.0.2.2")), dict(addresses=dict(public="192.0.2.3",iam="192.0.2.4",gateway="192.0.2.5")))
+        self.assertIn(b"192.0.2.3 p.test", names)
+        self.assertIn(b"192.0.2.4 i.test", names)
+
+    def test_external_http(self):
+        from scripts.a5 import ingresso
+        self.host.c = dict(iamKind="existing-iam", iamClients="/clients")
+        self.host.site = dict(realm="r")
+        session = Mock(issuer="https://iam.test/realms/r")
+        session.admin.return_value.json.side_effect = [[dict(id=str(uuid4()),clientId="t")],[],[],[]]
+        with patch.object(ingresso,"Identity",return_value=session) as identity, \
+                patch.object(services,"run",side_effect=AssertionError):
+            self.assertEqual(services.bootstrap_state(self.host,dict(issuer=session.issuer,clients={"ths":"t"})),
+                             (False,True))
+            identity.assert_called_once_with(self.host,"/clients/lettura.json")
+            self.assertEqual(session.admin.call_count,4)
+
+    def test_external_read_diagnostic(self):
+        from scripts.a5 import ingresso
+        self.host.c=dict(iamKind="existing-iam",iamClients="/clients")
+        for failure in (FileNotFoundError("private"),TimeoutError("private")):
+            with patch.object(ingresso,"Identity",side_effect=failure), patch("builtins.print") as output:
+                with self.assertRaises(type(failure)):
+                    services.bootstrap_state(self.host,{})
+                self.assertIn("lettura.json",str(output.call_args_list))
+                self.assertNotIn("private",str(output.call_args_list))
+
+    def test_personal_receipt(self):
+        from scripts.a5 import ingresso
+        with patch.object(services.m,"private_directory"):
+            person=ingresso.person_space(self.host,"persona",create=True)
+        session=Mock(public="https://api.test",issuer="https://iam.test/realms/r",clients={"human":"human"})
+        session.read.return_value="fixture"
+        person.cfg=dict(iam={"callback":"https://chat.test/oauth"})
+        scopes=["mcp.connect"]
+        person.site=dict(access=dict(humanScopes=scopes))
+        plan=dict(scopes=dict(human=scopes))
+        session.send.return_value.json.return_value=json.loads(ingresso.access.oauth(
+            session.issuer,session.public,scopes)[ingresso.access.META])
+        args=SimpleNamespace(strumento="read",argomenti=None,porta=8080)
+        uid=str(uuid4())
+        ingresso.save(person.work/"identita.json",dict(id=uid))
+        with patch.object(ingresso,"login",return_value="token") as login, patch.object(ingresso,"read_chat"), \
+                patch.object(services,"private",side_effect=lambda f:json.loads(Path(f).read_bytes())):
+            ingresso.chat(person,plan,session,args)
+        self.assertIs(login.call_args.args[0],person)
+        self.assertEqual(json.loads((person.work/"chatbot.verificato.json").read_bytes())["sub"],uid)
+        self.assertFalse((self.work/"chatbot.verificato.json").exists())
+
+    def test_people(self):
+        from scripts.a5 import ingresso
+        with patch.object(services.m,"private_directory"):
+            a,b = [ingresso.person_space(self.host,name,create=True) for name in ("uno","due")]
+        self.assertEqual(len({a.work,b.work,self.host.work}),3)
+        self.assertNotEqual(ingresso.password_unit(a),ingresso.password_unit(b))
+        with self.assertRaises(services.Stop):
+            ingresso.person_space(self.host,"../altro",create=True)
+
+    def test_shared_role(self):
+        from scripts.a5 import ingresso
+        grants = [dict(capabilityId=k,constraints=dict(externalRoleRef=v))
+                  for k,v in (("x","shared"),("y","shared"),("z","other"))]
+        plan = dict(roles=dict(a="shared",b="shared",c="other"),bundle=dict(grants=grants[:1]),
+                    proposals=[dict(members=grants[1:])])
+        view = ingresso.effective_roles(plan,["a"])["shared"]
+        self.assertEqual(view["roles"],["a","b"])
+        self.assertEqual(view["grants"],grants[:2])
+
+    def test_mail_states(self):
+        from scripts.a5 import ingresso
+        session=Mock()
+        marker=self.work/"invito.json"
+        def send(path,*args,**kwargs):
+            if not path:
+                return Mock(json=lambda:dict(smtpServer={"host":"relay"}))
+            self.assertEqual(json.loads(marker.read_bytes())["state"],"INTENT")
+            return Mock(status_code=403 if session.admin.call_count==2 else 204)
+        session.admin.side_effect=send
+        args=(self.host,session,"users/id",dict(emailVerified=False),None)
+        with self.assertRaises(TimeoutError):
+            ingresso.invite(*args)
+        refused=json.loads(marker.read_bytes())
+        self.assertEqual(refused["state"],"REJECTED")
+        with self.assertRaises(TimeoutError):
+            ingresso.invite(*args,reissue=digest(refused))
+        self.assertEqual(json.loads(marker.read_bytes())["state"],"ACCEPTED")
+        with self.assertRaises(services.Stop):
+            ingresso.invite(*args,reissue=digest(refused))
+
+    def test_no_procedure(self):
+        from scripts.a5 import ingresso
+        self.host.waits=[]
+        self.host.errors=[]
+        self.host.c=dict(iamKind="keycloak-ouf")
+        with patch.object(services.m,"private_directory"):
+            self.assertEqual(ingresso.operate(self.host,SimpleNamespace(phase="verifica",utente=None)),4)
+
+    def test_additional_external_without_mail(self):
+        from scripts.a5 import ingresso
+        self.host.c=dict(iamKind="existing-iam")
+        self.host.waits=self.host.errors=[]
+        uid=str(uuid4())
+        ingresso.save(self.work/"identita.json",dict(id=uid,roles=["amministratore"]))
+        self.enterContext(patch.object(services.m,"private_directory"))
+        self.enterContext(patch.object(services,"private",side_effect=lambda f:json.loads(Path(f).read_bytes())))
+        self.enterContext(patch.object(ingresso,"watch_password"))
+        for username in ("seconda","terza"):
+            person=dict(self.person,username=username,email=username+"@example.invalid",roles=["lettore"])
+            file=self.work/(username+".json")
+            ingresso.save(file,person)
+            args=SimpleNamespace(phase="aggiungi",file=str(file),senza_posta=True,smtp=None,servizi="/config",
+                                 iam_token="/session",conferma=None)
+            folder=self.work/"persone"/username
+            rows,roles,credentials=[],[],[]
+            def admin(url,method="GET",json=None):
+                if url=="users":
+                    rows.append(dict(json,id=str(uuid4())))
+                if url.startswith("users?"):
+                    return Mock(json=lambda:rows)
+                if url.endswith("/role-mappings/realm"):
+                    if method=="POST":
+                        roles.extend(json)
+                    return Mock(json=lambda:roles)
+                if url.startswith("roles/"):
+                    return Mock(json=lambda:dict(name="lettura"))
+                if url.endswith("/credentials"):
+                    return Mock(json=lambda:credentials)
+                if url.endswith("/reset-password"):
+                    credentials.append(dict(type="password"))
+                elif method=="PUT":
+                    rows[0].update(json)
+                return Mock(json=lambda:rows[0] if url else {})
+            session=Mock()
+            session.admin.side_effect=admin
+            with self.assertRaises(TimeoutError):
+                ingresso.first_person(self.host,session,self.plan,args)
+            self.assertFalse(rows)
+            args.conferma=digest(json.loads((folder/"persona.review.json").read_bytes()))
+            with self.assertRaises(TimeoutError):
+                ingresso.first_person(self.host,session,self.plan,args)
+            self.assertTrue((folder/"password-iniziale").exists())
+            rows[0]["requiredActions"]=[]
+            with patch.object(ingresso,"Identity",return_value=session) as identity:
+                self.assertEqual(ingresso.operate(self.host,SimpleNamespace(phase="verifica",utente=username)),0)
+                identity.assert_called_once()
+                self.assertEqual(identity.call_args.args[1],"/session")
+            self.assertFalse((folder/"password-iniziale").exists())
+            self.assertEqual(json.loads((folder/"identita.json").read_bytes())["roles"],["lettore"])
+            self.assertEqual(roles,[dict(name="lettura")])
+        ids={json.loads(f.read_bytes())["id"] for f in self.work.rglob("identita.json")}
+        self.assertIn(uid,ids)
+        self.assertEqual(len(ids),3)
+
+    def test_interrupted_mail(self):
+        from scripts.a5 import ingresso
+        for email_only,name in ((True,"verifica-email"),(False,"invito")):
+            marker=self.work/(name+".json")
+            ingresso.save(marker,dict(path="users/id",state="INTENT",attempt=1))
+            session=Mock()
+            with self.assertRaises(TimeoutError):
+                ingresso.invite(self.host,session,"users/id",dict(emailVerified=False),None,email_only=email_only)
+            session.admin.assert_not_called()
+            self.assertEqual(json.loads(marker.read_bytes())["state"],"UNCERTAIN")
+
+    def test_unit_and_revocation(self):
+        from scripts.a5 import ingresso
+        with patch.object(services,"trusted",side_effect=Path),patch.object(services,"run") as run, \
+                patch.object(ingresso.foundation,"put") as put:
+            ingresso.watch_password(self.host,"/config")
+            self.assertEqual(run.call_args.args[-1],"ouf-primo-accesso-"+self.host.plan[:16]+".service")
+            self.assertIn(b"SuccessExitStatus=3 4",put.call_args.args[1])
+        self.host.waits=self.host.errors=[]
+        ingresso.save(self.work/"revoca.json",dict(installation=self.host.plan))
+        with patch.object(services.m,"private_directory"):
+            self.assertEqual(ingresso.operate(self.host,SimpleNamespace(phase="verifica",utente=None)),3)
 
     def test_graph(self):
         for module, expected in (("udp", {"lot_profile", "lot_installation"}),
@@ -212,7 +398,7 @@ class Ingresso(unittest.TestCase):
         session = Mock()
         def admin(url, *args, **kwargs):
             data = {path:actual,path+"/credentials":[dict(type="password")],"":{"smtpServer":{"host":"relay"}}}
-            return Mock(json=lambda:data[url])
+            return Mock(status_code=204,json=lambda:data[url])
         session.admin.side_effect = admin
         with patch.object(services,"private",side_effect=lambda name:self.person if name==args.file else dict(id=uid)), \
                 patch.object(ingresso,"vote"), patch.object(ingresso,"enrol") as enrol:

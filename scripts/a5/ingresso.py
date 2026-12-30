@@ -1,6 +1,7 @@
 """Primo ingresso A5. Solo sul server, dal checkout approvato."""
 import argparse
 import base64
+from copy import copy
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -98,11 +99,36 @@ def prepare(host):
          api=host.site["domain"], iam=host.site["iamHost"], transport="SSH SOCKS5h"))
 
 
+USERNAME = r"[a-z0-9][a-z0-9_.-]{0,62}"
+
+
+def person_space(host, username, *, create=False):
+    require(isinstance(username,str) and re.fullmatch(USERNAME,username), "Controllare il nome utente")
+    person = copy(host)
+    person.username = username
+    person.shared = host.work
+    person.work = host.work/"persone"/username
+    for folder in (person.work.parent, person.work):
+        if create:
+            folder.mkdir(mode=0o700,exist_ok=True)
+        services.m.private_directory(folder)
+    return person
+
+
+def effective_roles(plan, requested):
+    roles = plan["roles"]
+    grants = [*plan["bundle"]["grants"], *(g for proposal in plan["proposals"] for g in proposal["members"])]
+    return {name:dict(roles=sorted(k for k,v in roles.items() if v == name),
+                      protectedBinding=[step.ADMIN] if name == roles.get("amministratore") else [],
+                      grants=[g for g in grants if g.get("constraints",{}).get("externalRoleRef") == name])
+            for name in sorted({roles[k] for k in requested})}
+
+
 def user(plan, person):
     require(isinstance(person, dict) and set(person) == {"username","email","firstName","lastName","roles"}
             and all(isinstance(v,str) and v.strip() == v and v and v.isprintable()
                     for k,v in person.items() if k != "roles")
-            and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", person["username"])
+            and re.fullmatch(USERNAME, person["username"])
             and re.fullmatch(r"[^\s@]+@[^\s@]+", person["email"]) and person["email"].islower()
             and isinstance(person["roles"], list) and person["roles"]
             and all(isinstance(k,str) and k in plan["roles"] for k in person["roles"]),
@@ -133,6 +159,10 @@ def enrol(host, session, plan, person):
             and all(actual["attributes"].get(k) == v for k,v in record["attributes"].items())
             and not actual.get("federationLink") and not actual.get("serviceAccountClientId"),
             "Persona diversa, verificare identità e attributi IAM")
+    if hasattr(host,"shared"):
+        others = [host.shared/"identita.json", *(host.shared/"persone").glob("*/identita.json")]
+        require(all(services.private(str(other))["id"] != row["id"] for other in others if other != target),
+                "Identità IAM già associata a un’altra persona")
     save(target, dict(id=row["id"], roles=person["roles"]))
     url = path+"/role-mappings/realm"
     expected = {plan["roles"][key] for key in person["roles"]}
@@ -151,16 +181,23 @@ def enrol(host, session, plan, person):
     return path, actual
 
 
+def password_unit(host):
+    suffix = "-"+host.username if hasattr(host,"username") else ""
+    return "ouf-primo-accesso-"+host.plan[:16]+suffix+".service"
+
+
 def watch_password(host, config):
     # Arm before writing any secret. Retry across process failure and reboot.
-    unit = "ouf-primo-accesso-"+host.plan[:16]+".service"
+    unit = password_unit(host)
+    selector = " --utente "+host.username if hasattr(host,"username") else ""
     script = services.trusted(str(HERE/"ingresso.py"))
     config = services.trusted(config)
     body = f"""[Unit]
 Description=Verifica password iniziale OUF
 ConditionPathExists={host.work}/scadenza.json
 [Service]
-ExecStart=/usr/bin/python3 -I -B {script} {config} verifica
+ExecStart=/usr/bin/python3 -I -B {script} {config} verifica{selector}
+SuccessExitStatus=3 4
 Restart=on-failure
 RestartSec=10
 UMask=0077
@@ -168,8 +205,8 @@ UMask=0077
 WantedBy=multi-user.target
 """
     foundation.put(Path("/etc/systemd/system")/unit, body.encode())
-    services.run("systemctl","daemon-reload")
-    services.run("systemctl","enable","--now",unit)
+    services.run("systemctl","daemon-reload",wait=True)
+    services.run("systemctl","enable","--now",unit,wait=True)
 
 
 def passwords(session, path):
@@ -179,11 +216,6 @@ def passwords(session, path):
 def verify_password(host, session, path):
     deadline = host.work/"scadenza.json"
     secret = host.work/"password-iniziale"
-    if not deadline.exists():
-        if (host.work/"cambio.json").exists():
-            return True
-        print("Nessuna password iniziale in corso")
-        return False
     state = json.loads(deadline.read_bytes())
     require(state["path"] == path and state["installation"] == host.plan,
             "Verificare installazione e destinatario della password iniziale")
@@ -201,22 +233,25 @@ def verify_password(host, session, path):
         if credentials:
             credential, = credentials
             session.admin(path+"/credentials/"+uuid(credential["id"]),"DELETE")
+            if passwords(session,path):
+                raise TimeoutError
+        services.profile.save(host.work/"revoca.json",state)
         deadline.unlink()
-        print("Password iniziale scaduta. Ripetere persona con --senza-posta")
+        print("Password iniziale scaduta e revocata. Ripetere la creazione con --senza-posta")
         return False
     return None
 
 
 def temporary(host, session, path, config):
-    require(host.c["iamKind"] == "keycloak-ouf" and not (host.work/"invito.json").exists(),
-            "Password iniziale riservata a IAM locale senza invito")
+    require(not (host.work/"invito.json").exists(), "Riconciliare prima l’invito IAM")
+    print("Unità di verifica",password_unit(host),flush=True)
     deadline = host.work/"scadenza.json"
     secret = host.work/"password-iniziale"
     if deadline.exists():
         if verify_password(host,session,path):
             return
         if deadline.exists() and passwords(session,path):
-            print("Cambiare la password iniziale tramite il login del bootstrap. File privato",secret)
+            print("Cambiare la password iniziale tramite il login personale. File privato",secret)
             raise TimeoutError
     if (host.work/"cambio.json").exists():
         return
@@ -252,16 +287,26 @@ def temporary(host, session, path, config):
     if time.time() >= json.loads(deadline.read_bytes())["expires"]:
         raise TimeoutError
     session.admin(path+"/reset-password","PUT",json=dict(type="password",temporary=True,value=value))
-    print("Cambiare la password iniziale tramite il login del bootstrap. File privato",secret)
+    print("Cambiare la password iniziale tramite il login personale. File privato",secret)
     raise TimeoutError
 
 
-def invite(host, session, path, actual, smtp, *, email_only=False):
-    if actual["emailVerified"] and not actual.get("requiredActions") and any(
-            c["type"] == "password" for c in session.admin(path+"/credentials").json()):
+def invite(host, session, path, actual, smtp, *, email_only=False, reissue=None):
+    if actual["emailVerified"] and not actual.get("requiredActions") and passwords(session,path):
         return
     marker = host.work/("verifica-email.json" if email_only else "invito.json")
-    if not marker.exists():
+    actions = ["VERIFY_EMAIL"] if email_only else ["VERIFY_EMAIL","UPDATE_PASSWORD"]
+    previous = json.loads(marker.read_bytes()) if marker.exists() else None
+    if previous is not None:
+        require(previous.get("installation",host.plan) == host.plan and previous["path"] == path,
+                "Destinatario diverso, riconciliare IAM")
+        if previous.get("state") in (None,"INTENT"):
+            # Also retain the old path-only marker. A crash may precede or follow the PUT.
+            previous = dict(previous,state="UNCERTAIN",attempt=previous.get("attempt",1),installation=host.plan)
+            services.profile.save(marker,previous)
+    if reissue is not None:
+        require(previous and digest(previous) == reissue, "Riesaminare l’ultimo tentativo di invio")
+    if previous is None or reissue is not None:
         realm = session.admin("").json()
         if not realm.get("smtpServer"):
             require(smtp and host.c["iamKind"] == "keycloak-ouf", "Configurare SMTP in IAM o fornire --smtp")
@@ -272,15 +317,25 @@ def invite(host, session, path, actual, smtp, *, email_only=False):
             session.admin("", "PUT", json=dict(smtpServer=config))
             if not session.admin("").json().get("smtpServer"):
                 raise TimeoutError
-        # The mail API has no idempotency key. Retain the intent even on lost reply.
-        save(marker, dict(path=path))
-        actions = ["VERIFY_EMAIL"] if email_only else ["VERIFY_EMAIL","UPDATE_PASSWORD"]
-        session.admin(path+"/execute-actions-email","PUT",json=actions)
-    if email_only:
-        print("Aprire il messaggio IAM per verificare l'indirizzo di posta")
-        raise TimeoutError
-    print("Attesa persona. Aprire il messaggio IAM nel browser amministrativo e impostare la password."
-          " Se manca, verificare la consegna e richiedere un nuovo invito al gestore IAM.")
+        if previous:
+            save(marker.with_name(marker.stem+"-"+str(previous["attempt"])+".json"),previous)
+        number = previous["attempt"]+1 if previous else 1
+        attempt = dict(path=path,installation=host.plan,actions=actions,attempt=number,
+                       authorization=reissue,state="INTENT")
+        services.profile.save(marker,attempt)
+        try:
+            response = session.admin(path+"/execute-actions-email","PUT",json=actions,
+                                     accept=range(400,500))
+        except BaseException:
+            services.profile.save(marker,dict(attempt,state="UNCERTAIN"))
+            raise
+        code = response.status_code
+        state = ("ACCEPTED" if 200 <= code < 300 else
+                 "REJECTED" if 400 <= code < 500 and code not in (408,425,429) else "UNCERTAIN")
+        previous = dict(attempt,state=state,http=code)
+        services.profile.save(marker,previous)
+    print(marker,previous["state"],"Aprire il messaggio se ricevuto. Solo dopo verifica con IAM,"
+          " per autorizzare un nuovo invio ripetere con --riemetti",digest(previous))
     raise TimeoutError
 
 
@@ -290,7 +345,10 @@ class Identity(Session):
         self.external = host.c["iamKind"] == "existing-iam"
         if self.external:
             require(token, "IAM esterno, fornire il file privato --iam-token del gestore")
-            self.auth = {"Authorization":"Bearer "+services.private(token)["access_token"]}
+            value = services.private(token)["access_token"]
+            require(isinstance(value,str) and value and not any(c.isspace() for c in value),
+                    "Verificare il token IAM")
+            self.auth = {"Authorization":"Bearer "+value}
             self.expiry = float("inf")
 
     def send(self, url, method="GET", **kwargs):
@@ -318,7 +376,7 @@ def callback(host, session, role, original, port, *, cleanup=False):
     """Only allow an exact loopback callback during a local PKCE login."""
     path = client_path(session, role)
     redirect = f"http://localhost:{port}/ritorno"
-    mark = host.work/("ritorno-"+role+".json")
+    mark = getattr(host,"shared",host.work)/("ritorno-"+role+".json")
     save(mark, dict(client=path, original=original, redirect=redirect))
 
     def read():
@@ -353,7 +411,7 @@ def callback(host, session, role, original, port, *, cleanup=False):
 
 def reconcile_callbacks(host, session):
     for role in ("ths","human"):
-        mark = host.work/("ritorno-"+role+".json")
+        mark = getattr(host,"shared",host.work)/("ritorno-"+role+".json")
         if mark.exists():
             data = services.private(str(mark))
             original = (session.public+"/login/oauth2/code/ouf-ths" if role == "ths"
@@ -549,7 +607,10 @@ def chat(host, plan, session, args):
     save(host.work/"connettore.json",doc)
     token = login(host,session,"human",scopes,args.porta)
     read_chat(Chat(session),token,args.strumento,services.private(args.argomenti) if args.argomenti else {})
-    save(host.work/"chatbot.verificato.json",dict(installation=host.plan, tool=args.strumento))
+    receipt = dict(installation=host.plan,tool=args.strumento)
+    if hasattr(host,"username"):
+        receipt["sub"] = uuid(services.private(str(host.work/"identita.json"))["id"])
+    save(host.work/"chatbot.verificato.json",receipt)
     print("Configurazione privata in connettore.json. Elenco e lettura MCP riusciti")
 
 def graph(host, args):
@@ -565,19 +626,34 @@ def graph(host, args):
 def first_person(host, session, plan, args):
     person = services.private(args.file)
     record = user(plan,person)
+    phase = getattr(args,"phase","persona")
+    if phase == "aggiungi":
+        host = person_space(host,record["username"],create=True)
+        print("Ricevute personali",host.work)
     local = host.c["iamKind"] == "keycloak-ouf"
+    reissue = getattr(args,"riemetti",None)
     changed = (host.work/"cambio.json").exists()
     pending = (host.work/"scadenza.json").exists()
-    command = shlex.join(["python3","-I","-B",str(HERE/"ingresso.py"),args.servizi,"persona",args.file])
+    command = shlex.join(["python3","-I","-B",str(HERE/"ingresso.py"),args.servizi,phase,args.file])
+    if not local:
+        require(not args.smtp, "Con IAM esterno il gestore configura la posta")
+        if getattr(args,"iam_token",None):
+            command += " --iam-token "+shlex.quote(args.iam_token)
     if args.senza_posta:
-        require(local, "Per IAM esterno configurare la posta con il gestore")
+        require(not reissue, "Riemissione disponibile solo con la posta")
+        require(local or getattr(args,"iam_token",None), "Indicare il file della sessione IAM")
         if not changed and not pending:
             require(not session.admin("").json().get("smtpServer"), "Posta configurata, usare "+command)
-    elif local and not changed and (pending or (not args.smtp and not session.admin("").json().get("smtpServer"))):
+    elif not changed and (pending or (not args.smtp and not session.admin("").json().get("smtpServer"))):
         raise Check("Per il primo accesso senza posta eseguire "+command+" --senza-posta")
-    vote(host,"persona",dict(record=record,roles={k:plan["roles"][k] for k in person["roles"]}),args.conferma)
-    if changed:
-        # A later email verification must never restore revoked roles.
+    review = dict(record=record,roles={k:plan["roles"][k] for k in person["roles"]},
+                  effective=effective_roles(plan,person["roles"]))
+    # Retain earlier decisions intact and require a fresh review with effective grants.
+    old = host.work/"persona.review.json"
+    legacy = old.exists() and "effective" not in json.loads(old.read_bytes())["request"]
+    vote(host,"persona-capacita" if legacy else "persona",review,args.conferma)
+    if changed or (host.work/"credenziale.verificata.json").exists():
+        # A later check must never restore revoked roles.
         path = "users/"+uuid(services.private(str(host.work/"identita.json"))["id"])
         actual = session.admin(path).json()
         require(actual["username"] == record["username"] and actual["email"] == record["email"]
@@ -586,30 +662,52 @@ def first_person(host, session, plan, args):
     else:
         path, actual = enrol(host,session,plan,person)
     if args.senza_posta:
+        if not local and not changed:
+            save(host.work/"sessione.json",dict(file=args.iam_token))
         temporary(host,session,path,args.servizi)
     if (host.work/"cambio.json").exists():
         if not actual["emailVerified"]:
             if args.senza_posta or not (args.smtp or session.admin("").json().get("smtpServer")):
                 print("Indirizzo non verificato. Quando la posta sarà disponibile eseguire",command)
             else:
-                invite(host,session,path,actual,args.smtp,email_only=True)
+                invite(host,session,path,actual,args.smtp,email_only=True,reissue=reissue)
     else:
-        invite(host,session,path,actual,args.smtp)
+        invite(host,session,path,actual,args.smtp,reissue=reissue)
+    save(host.work/"credenziale.verificata.json",dict(installation=host.plan,path=path))
     print("Credenziale verificata")
 
 
 def operate(host, args):
+    if host.waits:
+        raise TimeoutError
     if args.phase == "verifica":
-        require(not host.errors and host.c["iamKind"] == "keycloak-ouf", "Verificare IAM locale")
+        require(not host.errors, "Verificare configurazione IAM")
         services.m.private_directory(host.work)
+        if args.utente is not None:
+            host = person_space(host,args.utente)
+        deadline = host.work/"scadenza.json"
+        if not deadline.exists():
+            if (host.work/"cambio.json").exists():
+                print("Cambio password verificato")
+                return 0
+            if (host.work/"revoca.json").exists():
+                print("Password iniziale revocata")
+                return 3
+            print("Nessuna procedura di password iniziale")
+            return 4
+        if time.time() >= json.loads(deadline.read_bytes())["expires"]:
+            (host.work/"password-iniziale").unlink(missing_ok=True)
         path = "users/"+uuid(services.private(str(host.work/"identita.json"))["id"])
-        result = verify_password(host,Identity(host,None),path)
+        token = (services.private(str(host.work/"sessione.json"))["file"]
+                 if host.c["iamKind"] == "existing-iam" else None)
+        result = verify_password(host,Identity(host,token),path)
         if result is None:
             print("Cambio password in attesa")
             raise TimeoutError
         if result:
             print("Cambio password verificato")
-        return
+            return 0
+        return 3
     require(not host.errors and services.journal_state(host)["done"], "Ripristinare configurazione e giornale A5")
     host.bindings()
     host.code_root()
@@ -626,8 +724,15 @@ def operate(host, args):
     session = Identity(host,args.iam_token)
     reconcile_callbacks(host,session)
     require(1024 <= args.porta <= 65535, "Indicare una porta locale non privilegiata")
+    if args.phase in ("aggiungi","chatbot") and "apertura" not in host.state["done"]:
+        print("Attendere l’apertura del Gateway")
+        raise TimeoutError
+    if args.phase == "aggiungi":
+        return first_person(host,session,plan,args)
     if args.phase == "chatbot":
-        require("apertura" in host.state["done"], "Completare prima l'apertura del Gateway")
+        if args.utente is not None:
+            host = person_space(host,args.utente)
+            require((host.work/"identita.json").exists(), "Completare la creazione della persona")
         return chat(host,plan,session,args)
     if "moduli" in host.state["done"]:
         if args.phase == "persona" and (host.work/"cambio.json").exists():
@@ -656,15 +761,16 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("servizi")
     commands = cli.add_subparsers(dest="phase",required=True)
-    commands.add_parser("verifica")
-    for name in ("persona","bootstrap","attiva","chatbot","grafo"):
+    commands.add_parser("verifica").add_argument("--utente")
+    for name in ("persona","aggiungi","bootstrap","attiva","chatbot","grafo"):
         cmd = commands.add_parser(name)
         if name != "grafo":
             cmd.add_argument("--iam-token")
             cmd.add_argument("--porta",type=int,default=8765)
-        if name in ("persona","bootstrap"):
+        if name in ("persona","aggiungi","bootstrap"):
             cmd.add_argument("--conferma")
-        if name == "persona":
+        if name in ("persona","aggiungi"):
+            cmd.add_argument("--riemetti")
             cmd.add_argument("file")
             delivery = cmd.add_mutually_exclusive_group()
             delivery.add_argument("--smtp")
@@ -672,6 +778,7 @@ def main(argv=None):
         elif name == "attiva":
             cmd.add_argument("--sostituisce")
         elif name == "chatbot":
+            cmd.add_argument("--utente")
             cmd.add_argument("--strumento",required=True)
             cmd.add_argument("--argomenti")
         elif name == "grafo":
@@ -695,11 +802,11 @@ def main(argv=None):
             cfg = services.private(args.servizi)
             require(not services.parameters(cfg),"Verificare il profilo dei servizi")
             host = services.Host(cfg)
-            if args.phase in ("persona","verifica"):
+            if args.phase in ("persona","aggiungi","verifica"):
                 guard = os.open(host.work,os.O_DIRECTORY|os.O_NOFOLLOW)
                 try:
                     fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                    operate(host,args)
+                    return operate(host,args) or 0
                 finally:
                     os.close(guard)
             else:
@@ -713,6 +820,7 @@ def main(argv=None):
     except Exception as exc:
         # Never echo HTTP, libpq, JSON or OAuth exceptions.
         tip = {"verifica":"controllare la password temporanea in IAM",
+               "aggiungi":"controllare anagrafica, ruoli e relay IAM",
                "persona":"controllare anagrafica, ruoli e relay IAM",
                "bootstrap":"controllare client THS, bozza e decisione",
                "attiva":"controllare la scheda THS e la versione attiva",

@@ -1,5 +1,4 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
-import contextlib
 import io
 import json
 import os
@@ -200,8 +199,10 @@ class Lab(unittest.TestCase):
         a = dict(privateHost="p.test",privatePort=9443,exchangeHost="e.test",m8Host="m.test",m8Ip="192.0.2.4",
                  control=dict(container="control",port=8080,enabled=False))
         site = dict(access=a,domain=c["domain"],modules={})
-        entries = consegna.local_hosts(c, site, dict(addresses=dict(gateway="192.0.2.3")))
-        self.assertIn(b"192.0.2.8 i.test\n",entries)
+        entries = consegna.local_hosts(c, site, dict(addresses=dict(gateway="192.0.2.3",
+            public="192.0.2.5",iam="192.0.2.6")))
+        self.assertIn(b"192.0.2.5 a.test\n",entries)
+        self.assertIn(b"192.0.2.6 i.test\n",entries)
         self.assertIn(b"192.0.2.3 e.test\n",entries)
         key = "ouf.gateway.operations.summary"
         body = dict(uri="/internal/capabilities/v1/execute/"+key,upstream=dict(nodes=[dict(host="control",port=8080)]))
@@ -337,18 +338,30 @@ class Lab(unittest.TestCase):
             self.assertIn("ouf-rilasci",bench.ERRORS[35])
 
     def test_two_distinct_human_decisions(self):
-        host = SimpleNamespace(created=self.work, work=self.work, plan=PIN)
-        observe = patch.object(services, "bootstrap_state", return_value=(False, True))
-        probe = observe.start()
-        self.addCleanup(observe.stop)
+        from scripts.a5 import ingresso
+        host = SimpleNamespace(created=self.work, work=self.work, plan=PIN, local=True)
+        probe = self.enterContext(patch.object(services,"bootstrap_state",return_value=(False,True)))
+        prepare = self.enterContext(patch.object(ingresso,"prepare"))
+        self.enterContext(patch.object(services,"private",side_effect=lambda f:json.loads(Path(f).read_bytes())))
         path = self.work/"authorization.json"
-        path.write_text('{"bundle":{}}')
+        plan = dict(bundle={})
+        ingresso.save(path,plan)
         votes = []
         for final in (False,True):
-            stream = io.StringIO()
-            with contextlib.redirect_stdout(stream), self.assertRaises(TimeoutError):
+            with self.assertRaises(TimeoutError):
                 services.Host.authorization(host,final)
-            vote = stream.getvalue().split("depositare ")[1].split()[0]
+            prepare.assert_called_once_with(host)
+            prepare.reset_mock()
+            if final:
+                ingresso.save(self.work/"attiva.json",dict(installation=PIN,result=dict(action="ALIGNED"),
+                                                            proposal=dict(state="PUBLISHED")))
+            else:
+                with self.assertRaises(TimeoutError):
+                    ingresso.vote(host,"pubblica",plan,None)
+                review = json.loads((self.work/"pubblica.review.json").read_bytes())
+                ingresso.vote(host,"pubblica",plan,services.contract.digest(review))
+            vote = services.contract.digest(dict(stage="active" if final else "bootstrap",
+                                                 installation=PIN,authorization=plan))
             target = self.work/("human-active.sha256" if final else "human-bootstrap.sha256")
             target.write_text(vote)
             with patch.object(machine,"checked_file"):

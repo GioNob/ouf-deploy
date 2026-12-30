@@ -50,7 +50,8 @@ Con `HELD` fai correggere le differenze autorizzate al gestore e ripeti la lettu
 * Inserisci i contenuti JSON come oggetti `profile`, `snapshot` e `receipt`. Verifica installazione, issuer del realm, origine API, audience e ID di MCP e THS.
 * Usa in `observation` l'oggetto con `issuer` e `facts` rilevato dal gestore. Segui i [campi CSV](../tools/iam_profile/plan.py) e i [controlli del compositore](../scripts/a5/iam_esterno.py). Occorrono tutti i flussi, mapper e scope, `role/<ruolo-di-realm>` vero per ogni ruolo della politica, `client/<human>/pkce` uguale a `S256`, `client/<human>/redirect/<callback>` vero e `client/<ths>/optional/authorization.bootstrap` vero soltanto per THS. Sostituisci i segnaposto con gli ID effettivi. La composizione si ferma se restano aggiunte. Non copiare segreti nell'osservazione.
 * Indica i percorsi assoluti sul server di `chain` e `certificate`, CA e certificato pubblico IAM root 0444, e di `clientDir`, directory root 0700 fuori dalla consegna. Per ogni nome sotto `clients/` in [material_groups](../scripts/a5/machine.py) il custode deposita qui un file root 0400 con quel nome breve, 64 caratteri esadecimali minuscoli senza a capo. I valori devono coincidere con quelli registrati. Il profilo esterno esclude `master`. Il gestore deve rendere il servizio raggiungibile anche dalle reti applicative e predisporre la fiducia TLS.
-* Per le verifiche indipendenti dell'installatore serve la sessione di lettura `kcadm.sh` del gestore. Per i comandi dei passi 7–9 e 11 aggiungi `--iam-token "$TOKEN_IAM"` indicando un JSON root 0600 con il campo `access_token`. Deve consentire le operazioni su persona, ruoli, client e sessioni nel realm. Rinnova il file alla scadenza. Nessuna credenziale va nella riga di comando.
+* Prima di avviare A5 deposita in `clientDir/lettura.json` un JSON root 0600 con il campo `access_token`. Il processo automatico usa il client HTTP di A5 e la CA `chain`. Il controllo preliminare dei servizi legge nel realm il client THS, i suoi scope predefiniti e opzionali e le sessioni utente del client. Concedi solo queste letture. Mantieni valida la sessione fino alla fine della fase moduli. Se scade, rinnova il file allo stesso percorso e riprendi.
+* Per `persona`, `bootstrap`, `attiva`, `aggiungi` e `chatbot` usa una sessione distinta. Aggiungi `--iam-token "$TOKEN_IAM"` con il percorso assoluto di un JSON root 0600 dello stesso formato. Servono lettura del realm e operazioni autorizzate su persone, credenziali, ruoli, client, scope e sessioni. Senza posta il servizio di verifica rilegge questo file per controllare il cambio ed eventualmente revocare la password. Rinnovalo allo stesso percorso fino all’esito. Non inserire token nei comandi o nel kit.
 
 Prosegui con la stessa raccolta e composizione del ramo locale. Il ramo locale usa `iamKind` uguale a `keycloak-ouf` e `iamExternal` vuoto, anche se omessi.
 
@@ -226,7 +227,7 @@ Il primo comando mostra i file interessati e `planSha256`. Il secondo legge le r
 (umask 077; set -C; printf '%s\n' "${DIGEST:?}" > "${DESTINAZIONE:?}")
 ```
 
-La stessa modalità vale per le richieste successive di deposito di un'impronta. I file devono essere root, modo 0600. Se un file esiste già confronta il piano e l'esito precedente. Non sovrascriverlo. Il programma riprende, ricalcola l'impronta e applica il piano. In laboratorio con runner locale attendi le richieste `Custode laboratorio` al posto dei lavori GitHub. Anche lì rimangono le decisioni delle persone.
+La stessa modalità vale per le richieste successive di deposito di un'impronta. I file devono essere root, modo 0600. Se un file esiste già confronta il piano e l'esito precedente. Non sovrascriverlo. Il programma riprende, ricalcola l'impronta e applica il piano. In laboratorio con runner locale attendi le richieste `Custode laboratorio` al posto dei lavori GitHub. Anche con TLS interno e senza runner segui i passi 7–9 per le decisioni personali. La consegna installa la risoluzione interna di API e IAM locale sul server. Per IAM esterno resta il DNS del gestore.
 
 ### 6. Crea le banche e l'accesso riservato
 
@@ -283,11 +284,13 @@ ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -D localhost:1080 -L localho
 
 Usa un profilo browser dedicato con proxy SOCKS5 su localhost porta 1080 e risoluzione dei nomi sul proxy. Escludi localhost dal proxy. Importa la CA pubblica `$SITO/ca.pem` per il sito dopo verifica indipendente dell'impronta. Con IAM esterno serve anche la sua CA. Se cambi porta di ritorno, modifica entrambe le porte 8765 e passa `--porta` ai comandi. Il programma registra temporaneamente un solo ritorno esatto su localhost per OAuth con PKCE S256. Dopo il login lo ritira. Se interrotto, rilancialo per completare il ritiro.
 
-Sul server usa root, file privati 0600 e percorsi assoluti. Prepara `PERSONA` come JSON con `username` ed `email` minuscoli, `firstName`, `lastName` e `roles` come elenco di chiavi di `roles` in `$SITO/servizi/created/authorization.json`. Per chi pubblicherà includi `amministratore`. Aggiungi `titolare` o `vocabolari` solo se autorizzati. Usa un nome nuovo. Il programma rifiuta una persona preesistente. Non inserire password.
+Sul server usa root, file privati 0600 e percorsi assoluti. Prepara `PERSONA` come JSON con `username` ed `email` minuscoli, `firstName`, `lastName` e `roles` come elenco di chiavi di `roles` in `$SITO/servizi/created/authorization.json`. Per chi pubblicherà i permessi scegli `amministratore`. Riserva la prova CSV a un’altra persona al passo 11. Usa un nome nuovo. Il programma rifiuta una persona preesistente. Non inserire password.
+
+Prima di confermare leggi `request.effective` nella revisione indicata. Per ogni ruolo IAM controlla tutte le chiavi associate e ogni concessione con i suoi vincoli. Nel profilo iniziale `titolare`, `openData` e `recuperoFile` condividono il ruolo `csv`. Sceglierne una abilita tutte e tre, compresa la decisione THS sulla pubblicazione. Pubblicare i dati richiede comunque una decisione esplicita. Se l’insieme supera il mandato, fermati.
 
 #### Primo avvio senza posta
 
-Se usi Keycloak di OUF e il realm non ha ancora SMTP, scegli esplicitamente la password temporanea. Il realm deve consentire l'accesso prima della verifica email e avere disattivata la registrazione dei dettagli degli eventi amministrativi.
+Se il realm locale o esterno non ha ancora SMTP, scegli esplicitamente la password temporanea. Il realm deve consentire l'accesso prima della verifica email e avere disattivata la registrazione dei dettagli degli eventi amministrativi.
 
 ```sh
 INGRESSO="$CODICE/scripts/a5/ingresso.py"
@@ -300,19 +303,25 @@ Esamina `$SITO/servizi/persona.review.json`. Verifica tenant, account, indirizzo
 python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --senza-posta --conferma "${IMPRONTA_PERSONA:?}"
 ```
 
-Il comando rimane in attesa. Entro 15 minuti fai importare alla persona il contenuto di `$SITO/servizi/password-iniziale` dal server tramite un canale riservato, per esempio direttamente in un gestore di password con importazione da SSH. Il file appartiene a root e ha modo 0600. Evita terminale, chat, cronologia e copie permanenti. **Avvia subito il comando bootstrap del passo 8** e apri il login nel browser dedicato. La persona usa la password iniziale e deve sostituirla per completare l'accesso. Elimina la voce temporanea dal gestore.
+Il comando stampa il nome completo dell’unità e termina con **75** dopo aver predisposto la password. Entro 15 minuti fai importare alla persona il contenuto di `$SITO/servizi/password-iniziale` dal server tramite un canale riservato, per esempio direttamente in un gestore di password con importazione da SSH. Il file appartiene a root e ha modo 0600. Evita terminale, chat, cronologia e copie permanenti. **Avvia subito il comando bootstrap del passo 8** e apri il login nel browser dedicato. La persona usa la password iniziale e deve sostituirla per completare l'accesso. Elimina la voce temporanea dal gestore.
 
-Il servizio systemd `ouf-primo-accesso-…` controlla il cambio e cancella il file. Alla scadenza elimina anche la credenziale ancora temporanea da IAM. Puoi controllare subito da un secondo terminale sul server con
+Il servizio systemd `ouf-primo-accesso-<primi 16 caratteri dell’impronta del piano>.service` controlla il cambio e cancella il file. Alla scadenza elimina anche la credenziale ancora temporanea da IAM. Puoi controllare subito da un secondo terminale sul server con
 
 ```sh
 python3 -I -B "$INGRESSO" "$SERVIZI" verifica
 ```
 
-Se IAM è irraggiungibile, il servizio ritenta la revoca. Prima di considerarla conclusa controlla l'esito. In caso di interruzione o scadenza ripeti `persona --senza-posta` con lo stesso file anagrafico. L'indirizzo resta da verificare. Quando il relay è pronto, anche dopo l'installazione, ripeti `persona` come sotto per inviare solo la verifica dell'indirizzo.
+Per `verifica`, 0 indica cambio verificato, 3 password iniziale revocata, 4 nessuna procedura e 75 attesa. Se IAM è irraggiungibile, il servizio ritenta la verifica o la revoca. Prima di considerarla conclusa controlla l'esito. In caso di interruzione o scadenza ripeti `persona --senza-posta` con lo stesso file anagrafico. L'indirizzo resta da verificare. Quando il relay è pronto, anche dopo l'installazione, ripeti `persona` come sotto per inviare solo la verifica dell'indirizzo.
 
 #### Con la posta
 
-Se il realm locale non ha ancora un relay, prepara `SMTP` con l'oggetto Keycloak `smtpServer`, mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Tieni le credenziali tecniche nel file privato e aggiungi `--smtp "$SMTP"` ai comandi. Con IAM esterno il gestore configura il relay.
+Se il realm locale non ha ancora un relay, prepara `SMTP` con l'oggetto Keycloak `smtpServer`, mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Tieni le credenziali tecniche nel file privato e aggiungi `--smtp "$SMTP"` ai comandi. Con IAM esterno il gestore configura il relay. Esempio del file `SMTP` locale con le proprietà direttamente alla radice dell’oggetto.
+
+```json
+{"host":"inviti.example.invalid","from":"accesso@example.invalid","port":"587","starttls":"true"}
+```
+
+Questo relay serve per inviti e verifiche email. Gli avvisi di salute hanno una configurazione separata.
 
 ```sh
 INGRESSO="$CODICE/scripts/a5/ingresso.py"
@@ -325,7 +334,9 @@ Per una nuova persona esamina `persona.review.json` come sopra e conferma con l'
 python3 -I -B "$INGRESSO" "$SERVIZI" persona "$PERSONA" --conferma "${IMPRONTA_PERSONA:?}"
 ```
 
-La persona apre l'invito nel browser dedicato, verifica la posta e imposta la password direttamente su IAM. Ripeti il comando per verificare la credenziale. Se manca l'invito, verifica `invito.json` e la consegna con il gestore IAM prima di farlo riemettere. L'API di posta non permette di distinguere una risposta persa da un invio mancato.
+La persona apre l'invito nel browser dedicato, verifica la posta e imposta la password direttamente su IAM. Ripeti il comando per verificare la credenziale. Se manca il messaggio, ripeti lo stesso comando e leggi `invito.json` o `verifica-email.json`. `INTENT` registra l’intenzione, `ACCEPTED` l’accettazione da parte di IAM, `REJECTED` il rifiuto e `UNCERTAIN` un esito sconosciuto. La ripresa tratta un’intenzione interrotta come incerta e non duplica l’invio.
+
+Verifica con il gestore gli eventi IAM, il relay e la ricezione. L’accettazione non prova la consegna. Solo se autorizzi un altro invio, ripeti il comando con `--riemetti "$IMPRONTA_INVIO"` usando l’impronta dell’ultimo tentativo mostrata in attesa. Un messaggio precedente potrebbe ancora arrivare. Conserva le ricevute.
 
 ### 8. Pubblica i permessi iniziali
 
@@ -388,13 +399,22 @@ Con ingresso pubblico verifica anche `phase` in `$SITO/journal/tls-pubblico.json
 
 ### 11. Collega il chatbot della persona
 
-Riapri il tunnel del passo 7. Scegli in `$SITO/servizi/live/strumenti.json` uno strumento di lettura autorizzato alla persona. Imposta `LETTURA` al nome esatto e `ARGOMENTI` a un JSON privato valido per quello strumento. Per un oggetto vuoto puoi omettere `--argomenti`.
+Dopo l’apertura del Gateway riapri il tunnel del passo 7. Prepara `ALTRA_PERSONA` nel formato del passo 7 con username e indirizzo nuovi. Per la prova CSV scegli `titolare` e verifica il gruppo di capacità condivise. Imposta `UTENTE` allo username di questa persona.
 
 ```sh
-python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --strumento "$LETTURA" --argomenti "$ARGOMENTI"
+python3 -I -B "$INGRESSO" "$SERVIZI" aggiungi "$ALTRA_PERSONA"
+python3 -I -B "$INGRESSO" "$SERVIZI" aggiungi "$ALTRA_PERSONA" --conferma "${IMPRONTA_ALTRA:?}"
 ```
 
-Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Questa prova usa il ritorno temporaneo locale.
+Tra i due comandi esamina la revisione in `$SITO/servizi/persone/$UTENTE/` e imposta `IMPRONTA_ALTRA` solo se approvi. Qui trovi decisione, `identita.json` e ricevute della singola persona. Con posta fai completare l’invito e ripeti `aggiungi` con lo stesso file. Se serve la riemissione, applica il passo 7 alla ricevuta personale. Senza posta aggiungi `--senza-posta` a entrambi i comandi e segui il passo 7 usando la directory personale. Quando il comando confermato indica il file privato ed esce con 75, usa subito il login `chatbot` qui sotto per cambiare la password. Controlla il cambio con `python3 -I -B "$INGRESSO" "$SERVIZI" verifica --utente "$UTENTE"`. Il nome dell’unità include anche lo username. Ripeti la procedura per ciascuna persona.
+
+Usa un profilo browser dedicato alla persona. Scegli in `$SITO/servizi/live/strumenti.json` uno strumento di lettura autorizzato alla persona. Imposta `LETTURA` al nome esatto e `ARGOMENTI` a un JSON privato valido per quello strumento. Per un oggetto vuoto puoi omettere `--argomenti`.
+
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --utente "$UTENTE" --strumento "$LETTURA" --argomenti "$ARGOMENTI"
+```
+
+Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/persone/$UTENTE/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Questa prova usa il ritorno temporaneo locale. Controlla `chatbot.verificato.json` nella stessa directory. Ometti `--utente` solo per la prima persona, le cui ricevute restano in `$SITO/servizi/`.
 
 1. Nel pannello amministrativo del chatbot crea un connettore MCP remoto con OAuth 2.0 e client riservato. Assicurati che dal prodotto siano raggiungibili via HTTPS sia il Gateway sia IAM e che le catene TLS siano riconosciute.
 2. Importa `connettore.json` nella configurazione protetta del prodotto. Se non supporta l'importazione, usa il gestore dei segreti del prodotto per trasferire `client_secret`. Non stampare il file e non incollarlo nella conversazione.
@@ -497,7 +517,7 @@ ouf-salute prova
 
 `leggi` mostra l'ultimo riepilogo. `prova` esegue una lettura senza salvataggio o invio. `sano`, `da guardare`, `fermo` corrispondono a 0, 1, 2. Durante una manutenzione verifica la causa. 3 indica controllo incompleto. Il timer si ripete due minuti dopo il controllo precedente. Oltre sei minuti il riepilogo è scaduto.
 
-**Avvisi.** La posta parte spenta. Da root, solo dopo la scelta del destinatario, imposta `RELAY`, `MITTENTE` e `DESTINATARIO`. Il relay deve accettare il sito con TLS implicito e certificato verificabile. La porta predefinita è 465, modificabile con `--porta`. Il primo comando abilita anche il timer all’invio. Il secondo invia una prova separata.
+**Avvisi.** La posta di salute parte spenta. Usa `/etc/ouf/salute/sito.json` e un relay senza autenticazione locale. La prova non verifica gli inviti IAM. Da root, dopo la scelta del destinatario, imposta `RELAY`, `MITTENTE` e `DESTINATARIO` sostituendo i valori di esempio `avvisi.example.invalid`, `salute@example.invalid` e `presidio@example.invalid` con quelli concordati. Il relay deve accettare il sito con TLS implicito e certificato verificabile. La porta predefinita è 465, modificabile con `--porta`. Il primo comando abilita anche il timer all’invio. Il secondo invia una prova separata.
 
 ```sh
 ouf-salute configura-posta --host "$RELAY" --mittente "$MITTENTE" --destinatario "$DESTINATARIO"

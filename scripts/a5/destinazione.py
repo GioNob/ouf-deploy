@@ -182,8 +182,7 @@ def install(folder, *, plan_only=False):
     for path in (folder/"inbox").iterdir():
         copy(path, root/"inbox"/path.name)
     load_images(folder, site, data)
-    if "caddy" in site["recovery"]:
-        kit.tls.install_names(site, cfg)
+    kit.tls.install_names(site, cfg)
     storage = site["access"]["storage"]
     storage["networkId"] = owner.state["done"]["reti"][storage["renewal"]["network"]]
     issue_site(complete(site, c, receipt), Path(cfg["site"]), datetime.now(timezone.utc))

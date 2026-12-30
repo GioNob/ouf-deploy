@@ -210,12 +210,10 @@ def check_raw(p, folder, data, files):
 def local_hosts(c, site, services):
     access = site["access"]
     address = str(ipaddress.IPv4Interface(c["address"]).ip)
-    names = {c["dnsName"]:address, c["domain"]:address, c["iamHost"]:address,
+    names = {c["dnsName"]:address, c["domain"]:services["addresses"]["public"],
+             c["iamHost"]:services["addresses"]["iam"],
              access["privateHost"]:services["addresses"]["gateway"],
              access["exchangeHost"]:services["addresses"]["gateway"], access["m8Host"]:access["m8Ip"]}
-    if "caddy" in site.get("recovery", {}):
-        names[c["domain"]] = services["addresses"]["public"]
-        names[c["iamHost"]] = services["addresses"]["iam"]
     require(len(names) == 6 and all(m.matches(r"[a-z0-9.-]+", n) for n in names),
             "Servono nomi distinti per la macchina e gli ingressi")
     if c.get("iamKind") == "existing-iam":
