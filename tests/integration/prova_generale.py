@@ -221,7 +221,7 @@ def generate(root, cfg, phase, **extra):
             reason(code)
         elif result == 2:
             # Laboratorio inventato: il testo del controllo dice che cosa correggere.
-            print("Controllo", line[:300], flush=True)
+            print("Motivo Controllo", line[:300], flush=True)
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
