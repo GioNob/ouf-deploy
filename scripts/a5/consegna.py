@@ -283,6 +283,12 @@ def catalog(site, params, images, national, networks):
     return json.dumps(config, sort_keys=True, allow_nan=False), entries
 
 
+def bind_catalog(site, policy, params, images, national, networks):
+    # The bundle, IAM client and the Semantic inventory are one installation choice.
+    require("meaning" in site["access"]["clients"], "Client di verifica dei significati assente")
+    site["liveCatalog"], policy["liveCatalogues"] = catalog(site, params, images, national, networks)
+
+
 def render(p, folder, data):
     from tools.site_profile import csv_limits, foundation
     foundation.numeric_assets(data["images"]["apisix"], read(LOCK)["images"]["apisix"])
@@ -319,8 +325,7 @@ def render(p, folder, data):
     policy = dict(data["policy"], decisionRef=p["decisionRef"], weekly=weekly(p))
     if first_features.live_catalog(p):
         national = read(folder/"sorgenti/catalog-egress.json")["catalogs"]
-        site["liveCatalog"], policy["liveCatalogues"] = catalog(
-            site, p["liveCatalog"], data["images"], national, c["networks"])
+        bind_catalog(site, policy, p["liveCatalog"], data["images"], national, c["networks"])
     actual = ontopia.inventory(folder/"ontopia")
     lock = read(LOCK)
     require(all(policy[k] == v for k,v in actual.items()) and policy["commit"] == lock["ontopia"][1]

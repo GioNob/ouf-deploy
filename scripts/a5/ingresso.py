@@ -675,7 +675,8 @@ def verify_csv(state, preview, bundle, url, count, excluded, raw, *, objects=Fal
     if state.get("waiting") or state.get("pending"):
         raise TimeoutError
     published = state.get("published") or {}
-    require(type(published.get("rows")) is int and type(published.get("notIncluded")) is int
+    require(type(count) is int and type(excluded) is int
+            and type(published.get("rows")) is int and type(published.get("notIncluded")) is int
             and state.get("status") == "ACTIVE" and state.get("bundleRef") == bundle
             and published.get("url") == url and published.get("rows") == count > 0
             and published.get("notIncluded") == excluded >= 0,

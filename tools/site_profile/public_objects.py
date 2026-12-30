@@ -72,6 +72,7 @@ def document(raw, dataset, header, row):
 
 def check(client, dataset, header, row, *, withdrawn=False):
     distribution(dataset, header, [row])
+    signature = []
     for method in ("GET", "HEAD"):
         client.http.cookies.clear()
         try:
@@ -82,6 +83,10 @@ def check(client, dataset, header, row, *, withdrawn=False):
             raise TimeoutError from None
         h = response.headers
         http_result(response.status_code, h.get("Retry-After"))
+        require(not any(k in h for k in ("ETag","Last-Modified","Content-Range","Set-Cookie","Location")),
+                "Metadati inattesi per un oggetto pubblico")
+        signature.append(tuple(h.get(k) for k in ("Content-Type","Content-Length","Content-Encoding",
+                                                   "Cache-Control","Vary","WWW-Authenticate")))
         require(response.status_code == (404 if withdrawn else 200) and h.get("Cache-Control") == "no-store"
                 and h.get("Access-Control-Allow-Origin") == "*" and h.get("X-Content-Type-Options") == "nosniff",
                 "Stato o intestazioni dell'oggetto discordanti")
@@ -93,6 +98,7 @@ def check(client, dataset, header, row, *, withdrawn=False):
             require(response.content == b"Pagina o file non trovato.", "Ritiro non uniforme")
         else:
             document(response.content, dataset, header, row)
+    return signature
 
 
 def sample_row(rows, column, value):

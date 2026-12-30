@@ -170,8 +170,9 @@ def public(site, slug):
         path = data["path"].rstrip("/")+"/"+slug+"/"+data["fileStem"]+".csv"
 
         def check(response):
-            if response.status >= 500 or response.status in (408, 425, 429):
-                raise TimeoutError
+            from tools.site_profile.authorization_step import http_result
+            if response.status != 200:
+                http_result(response.status, response.headers.get("Retry-After"))
             require(response.status == 200 and response.headers.get_content_type() == "text/csv", "OPEN_DATA")
 
         conn.request("HEAD", path, headers={"Accept":"text/csv"})
@@ -190,7 +191,7 @@ def public(site, slug):
             if response.length:
                 raise TimeoutError
             return digest.hexdigest()
-    except (ConnectionError, socket.gaierror, http.client.HTTPException, ssl.SSLEOFError):
+    except (ConnectionError, socket.gaierror, http.client.HTTPException, ssl.SSLError):
         raise TimeoutError from None
     finally:
         conn.close()

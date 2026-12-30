@@ -19,6 +19,14 @@ from tools.platform_restart.profile import ORDER, READERS
 
 
 class Mappings(unittest.TestCase):
+    def test_reference_preview_frozen_hash(self):
+        from pathlib import Path
+        from tools.row_model_profiles import H
+        directory = Path(__file__).parent/"integration/prova-campioni"
+        preview = load(directory/"e-preview.json")
+        self.assertEqual(preview["binding"],load(directory/"e-binding.json"))
+        self.assertEqual(H(preview),"sha256:e1a27f54bd22d438ab83b456df1ea2f9eb093d4b5b7f851676544cd00b67b20b")
+
     def test_quarantine_channel(self):
         from tools.site_profile.csv_config import CHANNEL
         def u(n):
