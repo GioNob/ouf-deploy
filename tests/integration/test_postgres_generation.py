@@ -32,7 +32,7 @@ INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',1
 """
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 128, "131"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 132, "135"),
         "udp": ("UDP", "ouf_udp", 95, "96"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
         "semantic": ("SEM", "ouf_sem", 61, "61")}
