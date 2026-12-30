@@ -3,13 +3,13 @@
     "gateway": ["ouf-api-gateway", "885f96c7bd96b269c92ea0e08bf1027d39badeda", 52678179908, "gateway-authority-image"],
     "udp": ["ouf-udp-object-resolution", "83c6bf6ff91259f66b365b733f3034e4b823b320", 52683209467, "udp-governed-image"],
     "ingestion": ["ouf-ingestion-runtime", "17a56588cbbb511125488df4371bee9d412619e4", 52664890751, "ingestion-governed-image"],
-    "mcp": ["ouf-mcp-server", "9f2079c71a44d47ec5f7d1eb343328537904cb5c", 52671443404, "acquisition-mcp-image", "mcp-release-evidence"],
+    "mcp": ["ouf-mcp-server", "6544a82464673a82572f6d48612bfb1327e7f3ad", 52695991623, "acquisition-mcp-image", "mcp-release-evidence"],
     "onboarding": ["ouf-source-onboarding", "6a393e945ead0735a46d4dda2a85dcb21416e9b9", 52675971832, "source-onboarding-governed-image"],
     "semantic": ["ouf-semantic-registry", "6b4d80d490be18ee1ae7244c8616c4d4c0dba97e", 52665052719, "semantic-registry-governed-image"]
   },
   "sha256": {
-    "gateway": null, "m8": "dcac3a075839139446639790ebf6d8471298a3685cb041d50cf42521316cc04b", "udp": "09a0f92a6af1a775976087dcf08bbbfdf296b1057b9de0a8c1d22c9483749dbf", "ingestion": "acd5cfd864b138a5b67045272dd25190afd6f1d2ba1ca44e8616b5573140eafc", "mcp": "1e983a789c9094a9c4a8ca230995670e78caae2d9f175f2f7889e9b3eec7233b",
-    "evidence": "7666a2dada304d83f68b1c00121a4d96f223d8e8daa8f3933ba47c26509a2459", "onboarding": "384c30c882bf68b14043d8ab3af587080c5c09554b0285cfe3e42d376811542e", "semantic": "c1f941d0dd566a5c6242408c0e3de1ab8aba631287630d3108473e01d92bae61", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+    "gateway": null, "m8": "dcac3a075839139446639790ebf6d8471298a3685cb041d50cf42521316cc04b", "udp": "09a0f92a6af1a775976087dcf08bbbfdf296b1057b9de0a8c1d22c9483749dbf", "ingestion": "acd5cfd864b138a5b67045272dd25190afd6f1d2ba1ca44e8616b5573140eafc", "mcp": "dcdba8929767ce98b2feacf2d60aaf4e02934f03da0c844cb04108f6048e0634",
+    "evidence": "cda84aab80c45290ab262bc6d08096b36c4662b8566d2e4bc6e95c1a1d286b04", "onboarding": "384c30c882bf68b14043d8ab3af587080c5c09554b0285cfe3e42d376811542e", "semantic": "c1f941d0dd566a5c6242408c0e3de1ab8aba631287630d3108473e01d92bae61", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
   },
   "images": {
     "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
