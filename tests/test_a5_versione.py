@@ -95,6 +95,34 @@ class Versione(unittest.TestCase):
         with self.assertRaises(store.Invalid):
             collect.saved_images(record, {"postgres":"sha256:"+"b"*64}, ("postgres",))
 
+    def test_immagine_incompleta(self):
+        import io
+        import tarfile
+        from scripts.a5 import machine, raccolta
+        digest = lambda c: "sha256:"+c*64
+        image = dict(config=dict(digest=digest("c")), layers=[dict(digest=digest("1")), dict(digest=digest("2"))])
+        rows = [dict(digest=digest("a"), platform=dict(os="linux", architecture="amd64")),
+                dict(digest=digest("b"), platform=dict(os="linux", architecture="arm64")),
+                dict(digest=digest("d"), platform=dict(os="unknown", architecture="unknown"))]
+        single = {"index.json":dict(manifests=[dict(digest=digest("a"))]), "a":image, "c":{}, "1":{}, "2":{}}
+        multiple = dict(single, **{"index.json":dict(manifests=[dict(digest=digest("e"))]), "e":dict(manifests=rows)})
+        path = self.root/"image.tar"
+        def save(items):
+            with tarfile.open(path, "w") as tar:
+                for name, doc in items.items():
+                    raw = json.dumps(doc).encode()
+                    info = tarfile.TarInfo(name if name=="index.json" else "blobs/sha256/"+name*64)
+                    info.size = len(raw)
+                    tar.addfile(info, io.BytesIO(raw))
+        for items in (single, multiple):
+            save(items)
+            raccolta.complete_image(path, "control")
+            for part in items.keys()-{"index.json"}:
+                with self.subTest(part=part, index="e" in items):
+                    save({k:v for k,v in items.items() if k!=part})
+                    with self.assertRaisesRegex(machine.Stop, "Immagine incompleta control"):
+                        raccolta.complete_image(path, "control")
+
     def test_importa(self):
         delivery.Delivery.setUp(self)
         source = self.root/"versione"

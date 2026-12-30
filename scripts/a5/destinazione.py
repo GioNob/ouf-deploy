@@ -89,16 +89,17 @@ def checkout(folder, code, commit):
 
 def load_images(folder, site, data):
     def loaded(ident):
-        p = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", ident],
+        # With missing content Docker still reports the ID. Only the architecture is empty.
+        p = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}} {{.Architecture}}", ident],
                            capture_output=True, timeout=30, env=seed.ENV)
-        return p.returncode == 0 and p.stdout.decode().strip() == ident
+        return p.returncode == 0 and p.stdout.decode().strip() == ident+" amd64"
 
     def load(ident, archive):
         result = subprocess.run(["docker", "image", "load"], stdin=archive, env=seed.ENV,
                                 capture_output=True, timeout=600)
         if result.returncode:
             raise TimeoutError
-        require(loaded(ident), "Verificare ID immagine caricata")
+        require(loaded(ident), "Verificare ID e contenuto dell'immagine caricata")
 
     for role, ident in data["images"].items():
         if not loaded(ident):

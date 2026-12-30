@@ -137,11 +137,13 @@ class Docker:
         ci = self.p["ci"]
         if image is None:
             image = self.api("GET", "/images/" + quote(ci["imageId"], safe="") + "/json", missing=True)
-        if image is None:
+        # An image with missing content still has its ID, but no architecture. Loading it again repairs it.
+        if image is None or image.get("Architecture") == "":
             (guard or before_effect)()
             self.api("POST", "/images/load?quiet=1", archive=archive)
             image = self.api("GET", path)
         require(image["Id"] == ci["imageId"], "LOADED_IMAGE_CHANGED")
+        require(image.get("Architecture") != "", "LOADED_IMAGE_INCOMPLETE")
         verify_labels(image["Config"].get("Labels") or {}, ci["repository"], package["testedCommit"],
                       optional=ci.get("publisherFormat") == "acquisition-mcp")
 

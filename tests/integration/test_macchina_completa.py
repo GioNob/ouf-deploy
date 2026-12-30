@@ -336,7 +336,8 @@ class Lab(unittest.TestCase):
         calls = []
         def run(args, **kw):
             calls.append(args[2])
-            return SimpleNamespace(returncode=0,stdout=PIN.encode() if len(calls)>1 else b"")
+            # The ID is present before loading, but the content is not.
+            return SimpleNamespace(returncode=0,stdout=PIN.encode()+(b" amd64\n" if len(calls)>1 else b" \n"))
         with patch.object(destinazione.subprocess, "run",side_effect=run), \
              patch.object(destinazione.tempfile,"TemporaryFile",return_value=io.BytesIO()), \
              patch.object(destinazione.contract,"package") as package:
