@@ -67,6 +67,7 @@ if __name__ == "__main__":
             # Where, never what: an unexpected message may carry a value.
             frames = traceback.extract_tb(error.__traceback__)
             own = [f for f in frames if collect.ROOT in Path(f.filename).resolve().parents] or frames
-            reason = type(error).__name__ + " in " + Path(own[-1].filename).name + ":" + str(own[-1].lineno)
+            places = [Path(f.filename).parent.name + "/" + Path(f.filename).name + ":" + str(f.lineno) for f in own[-4:]]
+            reason = type(error).__name__ + " in " + " < ".join(reversed(places))
         print("Arresto", reason, file=sys.stderr)
         sys.exit(2)

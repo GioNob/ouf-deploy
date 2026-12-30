@@ -706,6 +706,9 @@ group("Gateway", "fase di avvio o apertura incompleta",
 group("Gateway", "conflitto tra rotte o domini",
       "verificare quali risorse usano lo stesso indirizzo",
       "GATEWAY_DOMAIN_COLLISION GATEWAY_ROUTE_CONFLICT")
+group("Gateway", "rotte della versione CSV diverse dalle funzioni scelte",
+      "rigenerare il pacchetto Gateway con le stesse opzioni dell’installazione",
+      "GATEWAY_CSV_VERSION")
 group("Gateway", "configurazione di ingresso non conforme",
       "verificare file, percorso e porta di ascolto",
       "GATEWAY_INGRESS_FILE GATEWAY_INGRESS_LISTENER GATEWAY_INGRESS_PATH")

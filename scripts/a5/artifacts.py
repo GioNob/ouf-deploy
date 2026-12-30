@@ -596,6 +596,8 @@ def preflight(*, hosted=True):
             found = [r for r in rows if r.get("name") == f"{label}-{run_id}"]
             if len(found) != 1 or not available(found[0], LOCK["sha256"][key]):
                 missing.append(key)
+            elif key == "gateway":
+                published = found[0]
     sea = load(REPO/LOCK["seaweed"])
     producer = sea["producerArtifact"]
     art = request(f"https://api.github.com/repos/{deploy_repository()}/actions/artifacts/{producer['id']}")
@@ -606,6 +608,25 @@ def preflight(*, hosted=True):
         print("Pubblicazioni assenti, scadute o discordanti:", *missing,
               "— qualificare nuove run e aggiornare la selezione", flush=True)
         raise ValueError("Pubblicazioni: "+", ".join(missing))
+    if hosted:
+        published_bundle(first_site_owner()+"/"+LOCK["runs"]["gateway"][0], published)
+
+
+def published_bundle(repo, item):
+    """Read the selected bundle before the long collection: its routes must already match the chosen features."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/"bundle.zip"
+        request(f"https://api.github.com/repos/{repo}/actions/artifacts/{item['id']}/zip", path)
+        require("sha256:"+ontopia.file_hash(path) == item["digest"], "ZIP")
+        with zipfile.ZipFile(path) as z:
+            require(z.getinfo("bundle.json").file_size <= 64 << 20, "Dimensione Gateway")
+            resources = json.loads(z.read("bundle.json"))
+    try:
+        gateway_inventory(resources)
+    except ValueError as exc:
+        print("Bundle Gateway pubblicato non coerente con le funzioni scelte:", exc,
+              "— rigenerarlo con le opzioni dell'installazione", flush=True)
+        raise
 
 
 def available(item, expected):

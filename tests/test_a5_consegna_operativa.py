@@ -24,6 +24,21 @@ class Operazioni(unittest.TestCase):
             for role in artifacts.MODULES:
                 self.assertIn(role+" SQL", str(error.exception))
 
+    def test_bundle_pubblicato_incoerente_prima_della_raccolta(self):
+        import hashlib, zipfile
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as z:
+            z.writestr("bundle.json", json.dumps(dict(resources=[dict(kind="routes", id="muta", body={})], placeholders=[])))
+        def fetch(url, path):
+            self.assertTrue(url.endswith("/actions/artifacts/7/zip"))
+            path.write_bytes(raw.getvalue())
+        item = dict(id=7, digest="sha256:"+hashlib.sha256(raw.getvalue()).hexdigest())
+        with patch.object(artifacts, "request", side_effect=fetch):
+            with self.assertRaisesRegex(ValueError, "ouf-exposure"):
+                artifacts.published_bundle("owner/gateway", item)
+            with self.assertRaisesRegex(ValueError, "ZIP"):
+                artifacts.published_bundle("owner/gateway", dict(item, digest="sha256:"+"0"*64))
+
     def test_parametri(self):
         p = kit.model()
         for key in ("iamKind","iamExternal","backupRecipient"):

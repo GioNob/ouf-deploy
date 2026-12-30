@@ -231,7 +231,7 @@ class IntegrationTests(unittest.TestCase):
         from prova_iam import Lab
         p = self.pilot()
         client = Lab.__new__(Lab)
-        client.public = client.iam = p.base
+        client.public = client.internal = client.iam = p.base
         client.http = Mock()
         client.observe = p.observe
         m = p.sample.markers
