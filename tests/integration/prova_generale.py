@@ -217,6 +217,26 @@ def prepare(root, cfg, label):
     return site
 
 
+def catalog_binding(root):
+    """Use the same JAR and local snapshot, without starting a service or acquiring tokens."""
+    from tools.ontopia_egress import live, projection
+    from tools.site_profile.ontopia_refresh import builder
+    draft = root/"draft"
+    batch = load(draft/"d213.json")
+    delivery = batch["ontopia"]
+    source = (batch["modules"]["semantic"]["ci"], delivery["jarSha256"])
+    jar = builder(root/"new", batch, source)
+    config = live.read(REPO/"ops/live-catalog.example.json")
+    raw = (draft/"semantic.properties").read_bytes()
+    files = projection.files(config)
+    supplied = {line.partition(b"=")[0] for line in files["live.properties"].splitlines()}
+    supplied.add(b"spring.config.import")
+    mixed = b"".join(line for line in raw.splitlines(keepends=True) if line.partition(b"=")[0] not in supplied)
+    mixed += d213.properties_bytes({"spring.config.import": projection.IMPORT})
+    frame = ontopia.calculate(jar, mixed, delivery["policy"]["search"], live=files)
+    require(frame != delivery["frame"], "Inventario cataloghi assente dal frame Semantic")
+
+
 def generate(root, cfg, phase, **extra):
     print("Profili",phase,flush=True)
     inbox = root/"new/inbox"
@@ -1143,6 +1163,7 @@ def main():
         if args.step == "distinta":
             with phase(1):
                 generate(root,cfg,"draft")
+                catalog_binding(root)
             return
         hostnames(root,site)
         if (root/"created").is_dir():

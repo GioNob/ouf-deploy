@@ -107,6 +107,10 @@ def errors(p, defaults):
         for key in fields:
             if key not in values:
                 fail(prefix+key)
+    if "liveCatalog" in p:
+        defaults = dict(defaults, liveCatalog={})
+        if not isinstance(p["liveCatalog"], dict) or not p["liveCatalog"]:
+            fail("liveCatalog", "fornire i parametri della porta o omettere il campo")
     structure(p, defaults)
     for key in ("tls", "ontopia", "deploy"):
         structure(p[key] if isinstance(p.get(key),dict) else {}, defaults[key], key+".")

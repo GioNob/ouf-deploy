@@ -173,7 +173,8 @@ def provision(base, gateway, out, tls):
         if role == "semantic":
             for name in ("semanticReadKey","semanticDiscoveryKey"):
                 put(dest/name, (folder/name).read_bytes(), uid)
-            for name in ("catalogo.json","rilascio.json"):
+            extra = ("live.json", "live.properties") if (out/"live.properties").is_file() else ()
+            for name in ("catalogo.json","rilascio.json", *extra):
                 put(base/name, (out/name).read_bytes(), uid)
     (base/"sql").mkdir(exist_ok=True)
     for file in (out/"sql").glob("*.sql"):

@@ -66,7 +66,7 @@ def initial(site, policy):
            + (" liveCatalogues" if "liveCatalogues" in policy else ""))
     if "weekly" in policy:
         weekly(policy["weekly"])
-    catalogues.validate(policy)
+    catalogues.validate(policy, site)
     require("access" in site and "catalogHash" not in site["access"], "Omettere i digest derivati, fornire access")
     require(re.fullmatch("[0-9a-f]{40}", policy["commit"])
             and all(contract.matches(contract.SHA, policy[k]) for k in ("manifestSha256", "licenseSha256", "labelsSha256"))
@@ -154,14 +154,30 @@ def properties(site, ctx, directory, policy):
         # Spring reads this overlay once, before binding the provider and row-model beans.
         updates = directory.parent.parent / "ontopia-updates"
         settings["spring.config.import"] = "optional:file:" + str(updates / "current.properties")
+    if first_features.live_catalog(site):
+        from tools.ontopia_egress import projection
+        # The imported resource owns the provider switches. Keep the mirror pins here.
+        for key in ("source-policy", "schema-gov.enabled", "live.gateway-auth.enabled", "ontopia-mirror.enabled"):
+            del settings["ouf.semantic.providers."+key]
+        settings["spring.config.import"] = ",".join(filter(None, (settings.get("spring.config.import"),
+                                                                  projection.IMPORT)))
     return settings
 
 
-def calculate(content, raw, probe, *, required=None):
+def calculate(content, raw, probe, *, required=None, live=None):
     """Run the existing D-144 reader against only BOOT-INF from the qualified JAR."""
     source = Path(__file__).resolve().parents[1] / "semantic_discovery_digest/DiscoveryDigest.java"
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        if live is not None:
+            from tools.ontopia_egress import projection
+            # Reproduce the container import in this isolated JVM, with no mounted secret.
+            require(raw.count(projection.IMPORT.encode()) == 1, "Import cataloghi mancante")
+            document = json.loads(live["live.json"])["ouf"]
+            expected = "".join(sorted(projection.indexed(document))).encode("ascii")
+            require(live["live.properties"] == expected, "Proiezioni cataloghi discordanti")
+            (work / "live.properties").write_bytes(expected)
+            raw = raw.replace(projection.IMPORT.encode(), b"file:./live.properties")
         (work / "application.properties").write_bytes(raw)
         with zipfile.ZipFile(io.BytesIO(content)) as jar:
             for name in jar.namelist():
@@ -198,6 +214,11 @@ def calculate(content, raw, probe, *, required=None):
         matches = re.findall(rb"^D144=([0-9a-f]{64})$", output, re.M)
         require(len(matches) == 1 and output.splitlines().count(b"D213-LOCAL") == 1,
                 "Frame D-144 assente o ambiguo o ricerca locale fallita")
+        if live is not None:
+            from .ontopia_check import registered
+            reports = re.findall(rb"^D213-BIND=(.+)$", output, re.M)
+            require(len(reports) == 1, "Inventario del calcolatore assente")
+            registered(document["semantic"]["providers"], json.loads(reports[0]))
         return matches[0].decode()
 
 
@@ -213,12 +234,20 @@ def prepare(site, policy, ctx, staging, content, service, *, baseline=None, deli
     settings = properties(site, ctx, directory, policy)
     raw = basic + d213.properties_bytes(settings)
     path.write_bytes(raw)
+    files = {}
+    if first_features.live_catalog(site):
+        from tools.ontopia_egress import projection
+        files = projection.files(catalogues.configuration(site))
+        for name, data in files.items():
+            d213.private_bytes(staging/name, data)
     inputs = dict(tenant=site["tenant"], policy=policy, jarSha256=d213.sha(content),
                   propertiesSha256=d213.sha(raw), snapshot=str(directory))
+    if files:
+        inputs["liveFiles"] = {name: d213.sha(data) for name, data in files.items()}
     if delivery:
         frame = d213.digest(["unbound", "frame"])
     elif baseline is None:
-        frame = calculate(content, raw, policy["search"])
+        frame = calculate(content, raw, policy["search"], **({"live": files} if files else {}))
     else:
         # Only the in-process rehearsal supplies its own earlier D-144 result.
         require(all(baseline[k] == v for k, v in inputs.items()) and baseline["phase"] == "BASE"
@@ -228,6 +257,8 @@ def prepare(site, policy, ctx, staging, content, service, *, baseline=None, deli
     result = dict(inputs, frame=frame, catalogHash=release["catalogHash"], phase="BASE")
     result["readOnly"] = {"semantic.properties": d213.SPRING, "catalogo.json": "/catalogo/catalogo.json",
                           "rilascio.json": "/catalogo/rilascio.json", str(directory): str(directory)}
+    if files:
+        result["readOnly"].update({name: projection.MOUNT+name for name in (*files, "client-semantic")})
     if "weekly" in policy:
         updates = str(directory.parent.parent / "ontopia-updates")
         result["readOnly"][updates] = updates

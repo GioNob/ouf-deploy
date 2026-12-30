@@ -108,6 +108,19 @@ def token(site, staging, plan, role, member, scope, mount):
 def check(site, staging, mcp, artifact, handlers, profiles, extra):
     from . import surfaces
     result, plan, routes, service = check_tools(site, staging, mcp, artifact, handlers, profiles, extra)
+    if "liveCatalog" in site:
+        from tools.ontopia_egress import projection
+        from .catalogues import configuration
+        config = configuration(site)
+        scope = config["gateway"]["scope"]
+        require([role for role, scopes in plan["scopes"].items() if scope in scopes] == ["semantic"],
+                "Scope dei cataloghi riservato a Semantic")
+        mounts = profiles["semantic"]["install"]["binds"]
+        for name, data in projection.files(config).items():
+            require((staging/name).read_bytes() == data and any(
+                b["target"] == projection.MOUNT+name and b["source"] == site["root"]+"/"+name
+                and b["mode"] == "ro" and b["sha256"] == extra["ontopia"]["liveFiles"][name]
+                for b in mounts), "Configurazione dei cataloghi discordante")
     surfaces.check(site, staging, plan, routes, handlers, service, result)
     _write(staging/"strumenti.json", result)
 

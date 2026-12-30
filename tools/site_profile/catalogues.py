@@ -1,4 +1,5 @@
 """Validate the optional live sources in the approved discovery policy. No I/O."""
+import json
 import re
 
 from tools.module_release import contract, frame_spec
@@ -8,7 +9,40 @@ IDENTIFIER = r"[a-z][a-z0-9_-]{0,62}"
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
-def validate(policy):
+def configuration(site):
+    # The D-213 envelope is integer-only. Carry the exact JSON as text to preserve
+    # the fractional HLazy thresholds without relaxing that envelope's reader.
+    raw = site["liveCatalog"]
+    value = json.loads(raw)
+    require(json.dumps(value, sort_keys=True, allow_nan=False) == raw, "LIVE_CATALOG_CONFIGURATION_INVALID")
+    return value
+
+
+def validate(policy, site=None):
+    if site is not None and "liveCatalog" in site:
+        from tools.ontopia_egress import gateway
+        from .access import origins
+        try:
+            config = configuration(site)
+            require(config.keys() == {"gateway", "bridge", "settings", "semantic", "fence"},
+                    "Configurazione porta incompleta")
+            gateway.validate(config)
+            entries = config["fence"]["catalogs"]
+            g = config["gateway"]
+            a = site["access"]
+            require(policy["liveCatalogues"] == entries and entries[0]["order"] == min(
+                    row["order"] for row in entries), "Ordine dei cataloghi")
+            require(g["workload"] == a["clients"]["semantic"] and g["issuer"] == origins(site)["issuer"]
+                    and g["tenants"] == [site["tenant"]] and g["audience"] == site["audience"]
+                    and g["network"] == site["postgres"]["network"]
+                    and g["installation"] == a["installationId"] and g["semanticUid"] == 10001
+                    and g["semanticSecret"] == site["root"]+"/client-semantic"
+                    and contract.matches(r"[A-Za-z0-9._:-]{1,128}", g["scope"]),
+                    "Identità della porta discordante")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("LIVE_CATALOG_CONFIGURATION_INVALID") from None
+        return
+    # Historical inactive policy. Never derive an authority from a numeric weight.
     entries = policy.get("liveCatalogues", [])
     require(isinstance(entries, list), "liveCatalogues richiede un elenco")
     ids, order = set(), set()

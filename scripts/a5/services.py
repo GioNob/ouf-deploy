@@ -53,6 +53,25 @@ def materials(host):
     return timers
 
 
+def catalog_timer(host):
+    """Schedule local reconciliation only. No listener or remote probe on the boot path."""
+    from tools.ontopia_egress import live
+    from tools.site_profile import catalogues
+    config = catalogues.configuration(host.site)
+    directory = live.REQUEST.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    seed.trusted(directory)
+    m.private_directory(directory)
+    g = config["gateway"]
+    require(Path(g["oidcEnv"]) == directory/"oidc.env", "Percorso OIDC cataloghi")
+    credential = host.root/"clients/gateway"
+    m.checked_file(credential, mode=0o400)
+    base.put(directory/"oidc.env", b"CATALOG_OIDC="+credential.read_bytes()+b"\n")
+    base.put(live.REQUEST, host.site["liveCatalog"].encode())
+    install_units(live.units(Path(host.cfg["sources"]["gateway"])))
+    enabled(live.TIMER)
+
+
 def steps(host):
     if getattr(host, "c", {}).get("iamKind") == "existing-iam":
         return (*EXTERNAL_STEPS[:-2], "caddy", "avvio", "salute") if "tls" in getattr(host, "cfg", {}) else EXTERNAL_STEPS
@@ -460,6 +479,9 @@ class Host:
                             role == "gateway" and name == etcd) or (
                             role in ("onboarding", "udp") and name == deposit):
                         members.add(item["name"])
+                if "liveCatalog" in site and name == c["network"]:
+                    from tools.ontopia_egress.private_bridge import GW
+                    members.add(GW)
             require(m.inspect_network(net, name, subnet, self.owner, members=members) == self.machine_done["reti"][name],
                     "Rete sostituita "+name)
 
@@ -468,6 +490,9 @@ class Host:
                *(row["ip"] for row in site["modules"].values()), *filter(None,cfg["addresses"].values())]
         private = [storage["ip"], *(d213.storage_endpoint(storage, role, row["name"])["ipv4"]
                                     for role, row in storage["renewal"]["clients"].items())]
+        if "liveCatalog" in site:
+            from tools.site_profile import catalogues
+            ips.append(catalogues.configuration(site)["gateway"]["address"])
         ips.extend(private)
         if c["iamKind"] == "keycloak-ouf":
             require(cfg["addresses"]["iam"] == d213.database_roles(site)["databaseClients"]["iam"],
@@ -1128,6 +1153,8 @@ class Host:
             require(run("systemctl", "is-enabled", "ouf-tls-pubblico.timer") == "enabled",
                     "Abilitare il controllo TLS pubblico")
             run("systemctl", "is-active", "ouf-tls-pubblico.timer", wait=True)
+        if "liveCatalog" in self.site and "avvio" not in self.state["done"]:
+            catalog_timer(self)
         return meta["profileSha256"]
 
 

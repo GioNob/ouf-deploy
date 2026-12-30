@@ -47,24 +47,57 @@ class Live(unittest.TestCase):
         self.assertEqual(gateway.binding(self.config)["liveCatalog"]["peerAddress"], port)
 
     def test_optional_plan(self):
+        source = os.environ.get("OUF_GATEWAY_SOURCE")
+        if source:
+            from scripts.a5.consegna import CATALOG_SOURCES
+            # Prove the subset shipped on A5, without importing from the full checkout.
+            for relative in CATALOG_SOURCES:
+                target = self.root/relative
+                target.parent.mkdir(exist_ok=True, parents=True)
+                shutil.copyfile(Path(source)/relative, target)
+            self.enterContext(patch.object(sys, "path", [*sys.path, str(self.root)]))
         try:
             from tools import materialize_live_catalog
         except ImportError:
+            if source:
+                raise
             self.skipTest("Gateway bundle not on PYTHONPATH")
         with patch.object(gateway, "secret", side_effect=AssertionError):
             before = gateway.plan(self.config)
             entries = self.config["fence"]["catalogs"]
             entries.append(dict(entries[0], id="two", order=2, baseUrl="https://two.example"))
+            self.config["semantic"]["two"] = self.config["semantic"]["one"]
             after = gateway.plan(self.config)
             self.assertEqual(after["sources"], {"one": "one.example", "two": "two.example"})
             self.assertEqual(before["route"], after["route"])
             self.assertNotIn("Secret", json.dumps(after))
+            from tools import live_catalog as port
+            from urllib.parse import urlencode
+            path = self.root/"quota.sqlite"
+            now = 1000
+            service = port.Service(entries, path, lambda: now)
+            self.assertEqual([row["id"] for row in json.loads(service.handle("GET", "/catalogs", b"").body)],
+                             ["one", "two"])
+            def fetch(name):
+                query = urlencode(dict(uri=self.config["semantic"][name]["probe-resource"]))
+                return service.handle("GET", "/catalogs/"+name+"/fetch?"+query, b"")
+            accepted = port.relay.ProviderResponse(b"ok", "text/turtle", "OUTGOING_ASSERTED_SUBJECT_TRIPLES")
+            with patch.object(port.relay, "send_fetch", side_effect=[
+                    port.relay.ProviderHTTPError(429, "20"), accepted, accepted]) as send:
+                self.assertEqual(fetch("one").status, 429)
+                service = port.Service(entries, path, lambda: now)
+                self.assertEqual(fetch("one").status, 429)
+                self.assertEqual(fetch("two").status, 200)
+                now += 20
+                self.assertEqual(fetch("one").status, 200)
+                self.assertEqual(send.call_count, 3)
             entries[1]["profile"] = "unknown"
             with self.assertRaises(ValueError):
                 gateway.plan(self.config)
 
     def test_failed_renewal_closes_only_port(self):
-        with patch.object(live, "ROOT", self.root), patch.object(net, "prepare"), \
+        with patch.object(live, "ROOT", self.root), patch.object(net, "prepare"), patch.object(gateway, "render", return_value={}), \
+                patch.object(net, "owned", return_value=None), \
                 patch.object(net, "activate") as start, patch.object(net, "stop_port") as stop, \
                 patch.object(c, "renew", side_effect=ValueError), redirect_stderr(io.StringIO()) as out:
             for _ in range(2):
@@ -144,6 +177,21 @@ class Live(unittest.TestCase):
             c.renew(self.config, self.root, prove)
         self.assertEqual(prove.call_count, 7)
         c.confirmed(self.root)
+        # Reuse a disposable laboratory issuer. No site key is copied.
+        from tools.cert_autorenew import table
+        ca = self.root/c.SERVER
+        leaf, key = self.root/"listener.pem", self.root/"listener.key"
+        self.config["gateway"].update(hostname="catalog-lab", trust=str(ca/"ca.pem"),
+                                      listener=str(leaf), key=str(key))
+        with patch.object(table, "issuer_path", return_value=ca/"issuer.key"):
+            c.listener(self.config, self.root)
+            original = identity.fingerprint(leaf)
+            c.listener(self.config, self.root)
+            self.assertEqual(identity.fingerprint(leaf), original)
+            end, = c.expiry.dates(leaf)
+            with patch.object(time, "time", return_value=end):
+                c.listener(self.config, self.root)
+            self.assertNotEqual(identity.fingerprint(leaf), original)
 
 
 if __name__ == "__main__":

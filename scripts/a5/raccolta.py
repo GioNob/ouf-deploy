@@ -59,6 +59,8 @@ def _attempt(p, folder, pin, deadline, end):
                    "--volume","/var/lib/docker","--volume","/var/lib/containerd",
                    "debian:13","/bin/sh","-ec",script,"raccogli",commit,
                    "runner" if p["runner"] else "locale",str(getattr(os,"getuid",lambda:0)()),pin]
+        if "liveCatalog" in p:
+            command.append("live")
         timeout = 4200 if end is None else min(4200, end-time.time())
         if timeout <= 0:
             return 75
@@ -150,7 +152,7 @@ def nested_cgroups(root=Path("/sys/fs/cgroup")):
     raise TimeoutError
 
 
-def collect(commit, use_runner, pin="-"):
+def collect(commit, use_runner, pin="-", live=False):
     from scripts.a5 import artifacts as ci
     token = sys.stdin.readline().strip()
     export = Path("/export")
@@ -176,7 +178,7 @@ def collect(commit, use_runner, pin="-"):
     del token
     work = Path("/lab/proof")
     ci.collect(work,ci.CI,cfg)
-    export_server(export, data, cfg, work, pin)
+    export_server(export, data, cfg, work, pin, live=live)
 
 
 def export_images(images, cfg, roles, saved):
@@ -190,7 +192,7 @@ def export_images(images, cfg, roles, saved):
             ci.docker("image","save","--output",target,cfg[role],timeout=600)
 
 
-def export_server(export, data, cfg, work, pin, *, saved=None):
+def export_server(export, data, cfg, work, pin, *, saved=None, live=False):
     from scripts.a5 import artifacts as ci
     modules, gateway = cfg["modules"], cfg["gateway"]
     print("Prova schema PostgreSQL e inventari JDK", flush=True)
@@ -222,13 +224,20 @@ def export_server(export, data, cfg, work, pin, *, saved=None):
         require(version.split()[0] == "v2.11.4", "Verificare la versione di Caddy")
         data["caddyDigest"] = pin
         roles = (*roles, "caddy")
+    if live:
+        src = Path(cfg["sources"]["gateway"])
+        cfg["catalog-egress"] = ci.docker("build", "--quiet", "-f", src/"deploy/live-catalog/Dockerfile",
+                                         src, timeout=600).splitlines()[-1]
+        roles = (*roles, "catalog-egress")
     export_images(images, cfg, roles, saved)
     sources = export/"sorgenti"
     sources.mkdir()
     ci.run("git","-c","safe.directory="+str(kit.REPO),"-C",kit.REPO,"archive","-o",sources/"avvio.tar",data["commit"],"scripts/a5","scripts/bootstrap-runner.sh",
            "tools","config/site-profile","config/iam-profile","profiles/row-model","tests/integration/prova-generale.json",
            "docs/INSTALLARE_OUF.md")
-    for role, parts in kit.SOURCES.items():
+    if live:
+        shutil.copyfile(kit.REPO/"ops/catalog-egress.example.json", sources/"catalog-egress.json")
+    for role, parts in kit.sources(live).items():
         for part in parts:
             src = Path(cfg["sources"][role])/part
             dest = sources/role/part
@@ -272,7 +281,7 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["debian"]:
             debian()
         else:
-            collect(sys.argv[1], sys.argv[2] == "runner", sys.argv[3])
+            collect(sys.argv[1], sys.argv[2] == "runner", sys.argv[3], sys.argv[4:] == ["live"])
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
         report(exc)
         sys.exit(75)

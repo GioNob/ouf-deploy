@@ -205,6 +205,38 @@ class Delivery(unittest.TestCase):
         self.assertEqual(plan["settings"]["max_wal_size"], "1536MB")
         self.assertEqual(before, kit.hashes(self.folder))
 
+    @patch.object(d213, "check_delivery")
+    def test_catalog_delivery(self, check):
+        from tools.site_profile import catalogues
+        from tools.row_model_profiles import load
+        example = kit.read(kit.REPO/"ops/live-catalog.example.json")
+        port = example["fence"]
+        options = dict(bridge=example["bridge"], semantic=example["semantic"],
+                       scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
+                       **{k:port[k] for k in ("uplink", "resolver", "exclude_cidrs")})
+        self.param.write_bytes(kit.encode(dict(kit.read(self.param), liveCatalog=options)))
+        self.data["images"]["catalog-egress"] = port["image"]
+        for name in kit.CATALOG_SOURCES:
+            dest = self.folder/"sorgenti/gateway"/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"fixture")
+        (self.folder/"immagini/catalog-egress.tar").write_bytes(b"archive")
+        (self.folder/"sorgenti/catalog-egress.json").write_bytes(kit.encode(port))
+        self.data["files"] = {k:v for k,v in kit.hashes(self.folder).items() if k != kit.RAW}
+        (self.folder/kit.RAW).write_bytes(kit.encode(self.data))
+        kit.build(self.folder, self.param)
+        kit.build(self.folder)
+        site = load(self.folder/"ingressi/sito.json")
+        policy = load(self.folder/"ingressi/policy.json")
+        catalogues.validate(policy, site)
+        config = catalogues.configuration(site)
+        self.assertEqual(config["gateway"]["network"], site["postgres"]["network"])
+        self.assertEqual(config["gateway"]["workload"], site["access"]["clients"]["semantic"])
+        self.assertEqual(config["fence"]["catalogs"], port["catalogs"])
+        self.assertEqual(config["semantic"], options["semantic"])
+        self.assertNotIn(config["gateway"]["hostname"], (self.folder/"ingressi/hosts").read_text())
+        self.assertEqual(check.call_count, 2)
+
     def test_incomplete_tools_prevent_sealing(self):
         with patch.object(d213, "check_delivery", side_effect=ValueError("ACTIVE incompleti")) as check:
             with self.assertRaisesRegex(kit.Stop, "ACTIVE incompleti"):

@@ -196,6 +196,24 @@ class Composition(TestCase):
                 with self.assertRaises(ValueError):
                     d213.required_migrations(module, set(names)-{name})
 
+    def test_live_pair_reserved_but_not_gated(self):
+        site, stage, _, _, _, profiles, extra = self.demo()
+        site["liveCatalog"] = "configured"
+        spec = recovery.inventory(site, profiles, d213.load(stage/"tls.json")["inventory"])
+        minima.inventory(spec, site=site)
+        self.assertEqual(spec["services"], extra["recovery"]["services"])
+        self.assertEqual(spec["reserveMiB"], 2048+1664)
+        with self.assertRaises(ValueError):
+            minima.inventory(extra["recovery"], site=site)
+        for size in (17408, 17407):
+            with patch.object(os, "sysconf", create=True, side_effect={
+                    "SC_PHYS_PAGES":size*256, "SC_PAGE_SIZE":4096}.__getitem__):
+                if size == 17408:
+                    recovery.check_memory(recovery.limits(spec))
+                else:
+                    with self.assertRaisesRegex(recovery.profile.Held, "HOST_MEMORY_INSUFFICIENT"):
+                        recovery.check_memory(recovery.limits(spec))
+
     def test_site(self):
         site, stage, _, _, _, profiles, extra = self.demo()
         spec = extra["recovery"]

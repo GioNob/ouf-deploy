@@ -170,7 +170,11 @@ class Delivery(unittest.TestCase):
         self.policy["weekly"] = dict(repository="group/example", branch="stable")
         self.test_generation()
 
-    def test_generation(self):
+    def test_live_generation(self):
+        self.policy["weekly"] = dict(repository="group/example", branch="stable")
+        self.test_generation(mixed=True)
+
+    def test_generation(self, mixed=False):
         self.enterContext(patch.object(d213.bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
         sources = None
         if os.getenv("OUF_AUTHORIZATION_SOURCES"):
@@ -194,6 +198,15 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             ontopia.initial(site, self.policy)
         del site["access"]["catalogHash"]
+        if mixed:
+            from tools.site_profile import access
+            cfg = json.loads((Path(__file__).parents[1]/"ops/live-catalog.example.json").read_bytes())
+            cfg["gateway"].update(issuer=access.origins(site)["issuer"], tenants=[site["tenant"]],
+                                  installation=site["access"]["installationId"], audience=site["audience"],
+                                  workload=site["access"]["clients"]["semantic"], network=site["postgres"]["network"],
+                                  semanticSecret=site["root"]+"/client-semantic")
+            site["liveCatalog"] = json.dumps(cfg, sort_keys=True)
+            self.policy["liveCatalogues"] = cfg["fence"]["catalogs"]
         from pathlib import PurePosixPath
         self.enterContext(patch.object(ontopia, "snapshot", return_value=PurePosixPath(site["root"], "ontopia", self.mirror.name)))
         calculate = self.enterContext(patch.object(ontopia, "calculate", return_value="1"*64))
@@ -242,7 +255,11 @@ class Delivery(unittest.TestCase):
                                            batch["ontopia"], PurePosixPath(target, "7"*64))
                 self.assertIn(("snapshot-directory="+target+"/"+"7"*64).encode(), new)
                 self.assertIn(("manifest-sha256="+"7"*64).encode(), new)
-                self.assertNotIn(b"spring.config.import=", new)
+                if mixed:
+                    self.assertIn(b"spring.config.import=file:/live-catalog/live.properties\n", new)
+                    self.assertNotIn(b"current.properties", new)
+                else:
+                    self.assertNotIn(b"spring.config.import=", new)
                 self.assertIn(frame_id.encode(), new)
             self.assertEqual(install["user"], "10001:10001")
             self.assertTrue(install["readonlyRootfs"])
@@ -266,7 +283,18 @@ class Delivery(unittest.TestCase):
             self.assertEqual(ontopia.hash_json(load(out/"catalogo.json")), expected)
             self.assertEqual(load(out/"rilascio.json")["catalogHash"], expected)
             raw = (out/"semantic.properties").read_text()
-            for item in ("source-policy=MIRROR_ONLY", "schema-gov.enabled=false", "live-catalog=true",
+            if mixed:
+                self.assertIn(",file:/live-catalog/live.properties\n", raw)
+                self.assertNotIn("MIRROR_ONLY", raw)
+                for name in ("live.json", "live.properties"):
+                    self.assertEqual(mounts["/live-catalog/"+name]["sha256"], d213.sha((out/name).read_bytes()))
+                self.assertIn(b"source-policy=MIRROR_THEN_LIVE", (out/"live.properties").read_bytes())
+                self.assertEqual(batch["recovery"]["reserveMiB"], 2048+1664)
+                self.assertNotIn("ouf-catalog-gateway", json.dumps(batch["recovery"]["services"]))
+            else:
+                self.assertIn("source-policy=MIRROR_ONLY", raw)
+                self.assertIn("schema-gov.enabled=false", raw)
+            for item in ("live-catalog=true",
                          "ontopia-publication.policy-ref=D-180", "codelist-v3-enabled=true"):
                 self.assertIn(item, raw)
             batches.append(batch)

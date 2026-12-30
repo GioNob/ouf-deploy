@@ -34,7 +34,7 @@ def preview(pins):
 
 def target(site, pins):
     cfg = recovery.DEFAULTS | site["recovery"]
-    used = sum(cfg[k] for k in recovery.DEFAULTS)
+    used = sum(cfg[k] for k in recovery.DEFAULTS) + minima.catalog_mib(site)
     used += sum(cfg[k]["memoryMiB"] for k in ("etcd", "caddy") if k in cfg)
     used += sum(row["memoryMiB"] for row in site["modules"].values())
     used += sum(row["memoryMiB"] for row in evidence.profiles(site).values())
