@@ -242,38 +242,43 @@ def install_units(files):
 
 def bootstrap_state(host, plan):
     """Check the THS client independently of the HUMAN vote."""
+    from tools.site_profile.authorization import BOOT_CLIENT
+    from scripts.a5.ingresso import Identity
+    external = host.c["iamKind"] == "existing-iam"
+    try:
+        token = (Path(host.c["iamClients"])/"lettura.json").as_posix() if external else None
+        session = Identity(host, token)
+        try:
+            require(session.issuer == plan["issuer"], "Issuer del bootstrap diverso")
+            return read_bootstrap(session, plan["clients"][BOOT_CLIENT])
+        finally:
+            session.http.close()
+    except Exception:
+        if external:
+            print("Verificare clientDir/lettura.json root 0600, scadenza, TLS e lettura di client, scope e sessioni THS",
+                  file=sys.stderr)
+        raise
+
+
+def read_bootstrap(session, name):
+    from urllib.parse import quote
     from tools.row_model_profiles import uuid
-    from tools.site_profile.authorization import BOOT, BOOT_CLIENT
-    if host.c["iamKind"] == "keycloak-ouf":
-        from tools.collaudo.people import Session
-        session = Session(host.root, host.site, admin=host.cfg["iam"]["admin"])
-        require(session.issuer == plan["issuer"], "Issuer del bootstrap diverso")
-
-        def get(path, fields, query=None):
-            return session.admin(path+("?"+query if query else "")).json()
-    else:
-        # Same read-only operator session as site_authorization_iam.py.
-        from urllib.parse import urlsplit
-        issuer = urlsplit(plan["issuer"])
-        require(issuer.scheme == "https" and issuer.path == "/realms/"+host.site["realm"], "Issuer IAM")
-
-        def get(path, fields, query=None):
-            return json.loads(run("kcadm.sh", "get", path, "--server", "https://"+issuer.netloc,
-                                  "-r", host.site["realm"], "--fields", fields,
-                                  *(["-q", query] if query else []), wait=True))
-
-    name = plan["clients"][BOOT_CLIENT]
-    client, = get("clients", "clientId,id", "clientId="+name)
+    from tools.site_profile.authorization import BOOT
+    clients = session.admin("clients?clientId="+quote(name,safe="")).json()
+    if not clients:
+        raise TimeoutError
+    client, = clients
     require(client["clientId"] == name, "Client THS diverso")
     prefix = "clients/"+uuid(client["id"])+"/"
+    temporary = False
     for group in ("default", "optional"):
-        scopes = get(prefix+group+"-client-scopes", "name")
+        scopes = session.admin(prefix+group+"-client-scopes").json()
         require(isinstance(scopes, list), "Scope THS non verificabili")
         if any(s["name"] == BOOT for s in scopes):
-            return True, False
-    sessions = get(prefix+"user-sessions", "id", "max=1")
+            temporary = True
+    sessions = session.admin(prefix+"user-sessions?max=1").json()
     require(isinstance(sessions, list), "Sessioni THS non verificabili")
-    return False, not sessions
+    return temporary, not temporary and not sessions
 
 
 class Host:
@@ -450,6 +455,11 @@ class Host:
             os.uname().nodename == c["dnsName"], "Correggere orologio o DNS"))
         self.check("Verificare runner e checkout", self.routing)
         self.check("Controllare IAM", self.check_iam)
+        if c.get("iamKind") == "existing-iam" and not self.errors and (
+                not self.state or "moduli" not in self.state["done"]):
+            self.check("Verificare la sessione di lettura IAM",
+                       lambda: bootstrap_state(self, dict(issuer=access.origins(s)["issuer"],
+                                                         clients=s["access"]["clients"])))
         self.check("Correggere access.codeRoot", lambda: self.code_root())
         if not self.local:
             self.check("Installare l'archivio runner fissato", self.archive)
@@ -772,7 +782,7 @@ class Host:
 
     def authorization(self, final):
         # The operator attests the actual publication, not just receipt of a job.
-        if final and not self.local and not (self.work/"bootstrap-session.verified").exists():
+        if final and not (self.work/"bootstrap-session.verified").exists():
             self.authorization(False)
         name = "active" if final else "bootstrap"
         path = self.created/"authorization.json"
@@ -780,27 +790,23 @@ class Host:
         pin = contract.digest(dict(stage=name, installation=self.plan, authorization=plan))
         approval = self.work/("human-"+name+".sha256")
         if not approval.exists():
-            if self.local:
-                print("Verificare HUMAN", name, path, "e depositare", pin, "in", approval)
-            else:
-                from scripts.a5 import ingresso
-                ingresso.prepare(self)
-                print("Ingresso amministrativo verificato. Usare ingresso.py nella fase",
-                      "attiva" if final else "persona e bootstrap")
+            from scripts.a5 import ingresso
+            ingresso.prepare(self)
+            print("Ingresso amministrativo verificato. Usare ingresso.py nella fase",
+                  "attiva" if final else "persona e bootstrap")
             raise TimeoutError
         m.checked_file(approval, mode=0o600)
         require(approval.read_text().strip() == pin, "Riesaminare autorizzazione HUMAN "+name)
-        if not self.local:
-            require(not (self.work/"ritorno-ths.json").exists(), "Riprendere ingresso.py per ritirare il callback THS")
-            decision = private(str(self.work/"pubblica.decision.json"))
-            view = decision["view"]
-            require(view["installation"] == self.plan and view["action"] == "pubblica"
-                    and view["request"]["bundle"] == plan["bundle"] and decision["sha256"] == contract.digest(view),
-                    "Riconciliare la decisione iniziale con la politica")
-            if final:
-                outcome = private(str(self.work/"attiva.json"))
-                require(outcome["installation"] == self.plan and outcome["result"]["action"] == "ALIGNED"
-                        and outcome["proposal"]["state"] == "PUBLISHED", "Verificare la pubblicazione THS")
+        require(not (self.work/"ritorno-ths.json").exists(), "Riprendere ingresso.py per ritirare il callback THS")
+        decision = private(str(self.work/"pubblica.decision.json"))
+        view = decision["view"]
+        require(view["installation"] == self.plan and view["action"] == "pubblica"
+                and view["request"]["bundle"] == plan["bundle"] and decision["sha256"] == contract.digest(view),
+                "Riconciliare la decisione iniziale con la politica")
+        if final:
+            outcome = private(str(self.work/"attiva.json"))
+            require(outcome["installation"] == self.plan and outcome["result"]["action"] == "ALIGNED"
+                    and outcome["proposal"]["state"] == "PUBLISHED", "Verificare la pubblicazione THS")
         temporary, closed = bootstrap_state(self, plan)
         if temporary:
             print("Rimuovere lo scope di bootstrap dal client THS")
@@ -814,7 +820,7 @@ class Host:
             print("Chiudere la sessione THS del bootstrap e riprendere")
             raise TimeoutError
         base.put(receipt, stamp)
-        if final and not self.local:
+        if final:
             base.put(self.work/"ingresso.ristretto", stamp)
 
     def local_steps(self, batch, *, opening):
