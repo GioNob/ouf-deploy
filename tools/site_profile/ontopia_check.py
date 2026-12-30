@@ -280,8 +280,17 @@ def publication(site, service, delivery, *, observe=None, successor=None, curren
     receipt = site.get("bootstrapReceipts", {}).get("semantic")
     wait_for(receipt and receipt.get("status") == "CREATED", "Attesa ricevuta Semantic CREATED")
 
+    sql = HEAD
+    if "liveFiles" in delivery:
+        # DiscoveryRecovery binds scope_subject to created_by_subject. A normal
+        # authorized search must not invalidate the next mirror publication.
+        values["catalogs"] = json.dumps([entry["id"] for entry in policy["liveCatalogues"]])
+        sql = HEAD.replace("where provider_id<>'ONTOPIA_MIRROR'",
+                           """where provider_id<>'ONTOPIA_MIRROR' and
+                           (scope_subject='ouf-discovery-selfcheck' or not (:'catalogs'::jsonb ? provider_id))""")
+
     def read():
-        row = query(service, receipt, HEAD, observe=observe, tenant=site["tenant"], **values)
+        row = query(service, receipt, sql, observe=observe, tenant=site["tenant"], **values)
         proof = reconcile(row, site["tenant"], delivery, successor=successor, current=current)
         if current:
             continuity(current, proof)
@@ -347,6 +356,19 @@ def graph_delivery(site, service, delivery, active, observe=None):
     return publication(site, service, expected, observe=observe, current=active)
 
 
+def registered(providers, receipt):
+    """Compare one inventory with the declared order, independently of local readiness."""
+    from tools.ontopia_egress import projection
+    wait_for(receipt is not None, "LIVE_CATALOG_UNAVAILABLE")
+    require(isinstance(receipt, dict) and receipt.keys() == {"policy", "state", "registered"}
+            and receipt["policy"] == projection.POLICY, "LIVE_CATALOG_CONFIGURATION_INVALID")
+    wait_for(receipt["state"] != "TEMPORARILY_UNAVAILABLE", "LIVE_CATALOG_UNAVAILABLE")
+    require(receipt["state"] != "INVALID_CONFIGURATION", "LIVE_CATALOG_CONFIGURATION_INVALID")
+    expected = [entry["id"] for entry in providers["catalogs"]]
+    require(expected and providers["source-policy"] == projection.POLICY, "LIVE_CATALOG_CONFIGURATION_INVALID")
+    require(receipt["state"] == "READY" and receipt["registered"] == expected, "LIVE_CATALOG_NOT_REGISTERED")
+
+
 def verify(args, *, observe=None, active=None):
     batch = load(args.batch)
     delivery = batch["ontopia"]
@@ -356,7 +378,7 @@ def verify(args, *, observe=None, active=None):
     require(modules["semantic"]["semanticFrameSha256"] == delivery["frame"]
             and [e["value"] for e in modules["mcp"]["install"]["env"]
                  if e["name"] == "OUF_ANALYSIS_TABLE_CATALOG_HASH"] == [delivery["catalogHash"]], "Frame o MCP discordante")
-    for name in ("semantic.properties", "catalogo.json", "rilascio.json"):
+    for name in ("semantic.properties", "catalogo.json", "rilascio.json", *delivery.get("liveFiles", {})):
         require(file_hash(args.batch.parent/name) == batch["access"]["files"][name], "Materiali Semantic cambiati")
     root = Path(delivery["snapshot"]).parent.parent
     require(str(snapshot(root, delivery["policy"])) == delivery["snapshot"], "Mirror discordante")

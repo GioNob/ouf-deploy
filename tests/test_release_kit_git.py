@@ -204,7 +204,8 @@ class GitProof(unittest.TestCase):
 
     def test_cli_wait_then_resume_with_repository_now_private(self):
         self.deliveries()
-        (self.root / "ci.json").write_bytes(b"{}")
+        (self.repo / "contracts").mkdir()
+        (self.root / "ci.json").write_bytes(store.encode(dict(sources=dict(mcp=str(self.repo)))))
         script = collect.ROOT / "scripts/ouf-kit.py"
         with patch.object(collect, "plan", return_value=self.plan), patch.object(collect, "CI", self.root), \
                 patch.object(collect, "git", return_value=""), patch.object(sys, "path", list(sys.path)), \

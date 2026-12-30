@@ -10,7 +10,7 @@ import time
 from urllib.parse import urlsplit, urlencode
 
 from tools.cert_autorenew import adapters, identity
-from . import fence as f
+from . import fence as f, projection
 from . import private_bridge as net
 
 ROOT = net.ROOT
@@ -29,17 +29,14 @@ def binding(config):
         rateLimitStateDirectory="/quota"))
 
 
-def plan(config):
-    from tools.live_catalog import Catalog
-    from tools.materialize_semantic_provider_runtime import compile_plan, hostname
+def validate(config):
     from tools.cert_autorenew import settings
     from .certificates import rows
-    f.require(set(config) == {"fence", "gateway", "bridge", "settings"}, "configuration fields")
+    f.require(set(config) == {"fence", "gateway", "bridge", "settings", "semantic"}, "configuration fields")
     fence, g = config["fence"], config["gateway"]
+    projection.files(config)
     result = f.plan(fence)
     f.require(fence["control"] == "local", "private bridge requires local enforcement")
-    for entry in fence["catalogs"]:
-        Catalog(entry)
     paths = ("trust", "listener", "key", "oidcEnv", "semanticSecret")
     f.require(set(g) == {*IDENTITY, *paths, "image", "hostname", "address", "network",
                          "issuerAddress", "uid", "semanticUid", "quota"}, "gateway fields")
@@ -48,8 +45,9 @@ def plan(config):
         f.require(re.fullmatch(r"/[A-Za-z0-9._/-]+", g[key])
                   and not set(g[key][1:].split("/")) & {"", ".", ".."}, "file reference")
     f.require(len({g[k] for k in paths}) == len(paths), "separate credentials")
-    hostname(g["hostname"])
-    hostname(g["installation"])
+    for key in ("hostname", "installation"):
+        f.require(len(g[key]) <= 253 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                                            for part in g[key].split(".")), "private host")
     f.require(all(len(s) <= 64 for s in (fence["tlsName"], g["hostname"]))
               and len({g["hostname"], fence["tlsName"], urlsplit(g["issuer"]).hostname}) == 3,
               "separate identities")
@@ -66,17 +64,31 @@ def plan(config):
         f.require(type(g["quota"][k]) is int and 1 <= g["quota"][k] <= cap, "quota")
     for key in ("workload", "scope", "audience"):
         f.require(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", g[key]), "service binding")
-    compile_plan(binding(config))
     table = rows(config, ROOT)
     settings.resolve(table, config["settings"])
     return dict(result, route="semantic-live-catalog", roles=list(table),
                 network=g["network"], workload=g["workload"], publishedPorts=[])
 
 
-def secret(path):
+def plan(config):
+    from tools.live_catalog import Catalog
+    from tools.materialize_semantic_provider_runtime import compile_plan, hostname
+    result = validate(config)
+    for entry in config["fence"]["catalogs"]:
+        Catalog(entry)
+    for field in ("hostname", "installation"):
+        hostname(config["gateway"][field])
+    compile_plan(binding(config))
+    return result
+
+
+def secret(path, *, group=None):
     path = Path(path)
     adapters.guard(path)
-    f.require(not path.stat().st_mode & 0o077 and 0 < path.stat().st_size <= 4096,
+    info = path.stat()
+    site_file = (group is not None and info.st_uid == 0 and info.st_gid == group
+                 and info.st_mode & 0o777 == 0o440)
+    f.require((site_file or not info.st_mode & 0o077) and 0 < info.st_size <= 4096,
               "private input required")
     value = path.read_bytes().strip()
     f.require(value, "empty input")
@@ -103,17 +115,11 @@ def render(config):
 
 def project(config):
     g = config["gateway"]
-    # Optional directory bind, read only in Semantic. No secrets in configuration.
-    document = dict(gatewayBaseUrl="https://"+g["hostname"]+":9443",
-                    gatewayAuth=dict(enabled=True, clientId=g["workload"], scope=g["scope"],
-                                     tokenEndpoint=g["issuer"].rstrip("/")+"/protocol/openid-connect/token",
-                                     clientSecretFile="/live-catalog/client-semantic"),
-                    catalogs=[dict(id=e["id"], order=e["order"], authority=e["authority"],
-                                   searchPath="/catalogs/"+e["id"]+"/search",
-                                   fetchPath="/catalogs/"+e["id"]+"/fetch")
-                              for e in config["fence"]["catalogs"]])
-    return {"client-semantic": secret(g["semanticSecret"]),
-            "live.json": json.dumps(document, sort_keys=True).encode()}
+    return {**projection.files(config), "client-semantic": secret(g["semanticSecret"], group=g["semanticUid"])}
+
+
+def changed(runtime):
+    return any(not (ROOT/k).is_file() or (ROOT/k).read_bytes() != v for k, v in runtime.items())
 
 
 def install(config, runtime):
@@ -121,7 +127,7 @@ def install(config, runtime):
     # APISIX configuration is file-mounted. Replacing an inode under a
     # running process would leave the old listener loaded.
     plane = net.owned(net.GW, config)
-    if plane and any(not (ROOT/k).is_file() or (ROOT/k).read_bytes() != v for k, v in runtime.items()):
+    if plane and changed(runtime):
         f.run("docker", "rm", "-fv", net.GW)
         plane = None
     adapters.atomic(ROOT/"catalog/quota.json", json.dumps(g["quota"]).encode(), g["uid"])
@@ -133,7 +139,9 @@ def install(config, runtime):
         for name, data in runtime.items():
             adapters.atomic(ROOT/name, data, g["uid"])
         args = ["docker", "create", "--pull=never", "--restart=no", "--name", net.GW,
+                f"--memory={f.GATEWAY_MIB}m", f"--memory-swap={f.GATEWAY_MIB}m",
                 "--label", net.OWNER+"="+g["installation"], "--cap-drop=NET_RAW",
+                "--dns", f.resolver(config["fence"]),
                 "--network", g["network"], "--network-alias", g["hostname"], "--ip", g["address"],
                 "--env-file", g["oidcEnv"], "--sysctl=net.ipv6.conf.all.disable_ipv6=1",
                 "--mount", f"type=bind,src={ROOT}/catalog,dst=/catalog,readonly",
@@ -141,7 +149,13 @@ def install(config, runtime):
         for name in runtime:
             args.extend(["--mount", f"type=bind,src={ROOT/name},dst={CONF+name},readonly"])
         f.run(*args, g["image"])
+    # Resume a create interrupted immediately before the private bridge attachment.
+    if not plane or pending_attachment(config, plane):
         f.run("docker", "network", "connect", "--ip", net.peers(config)[0], f.NETWORK, net.GW)
+
+
+def pending_attachment(config, plane):
+    return not plane["running"] and plane["networks"].keys() == {config["gateway"]["network"]}
 
 
 def request(host, address, port, context, path, body=None, headers=None, leaf=None):
@@ -163,11 +177,11 @@ def request(host, address, port, context, path, body=None, headers=None, leaf=No
 
 
 def token(g):
-    auth = json.loads((SEMANTIC/"live.json").read_bytes())["gatewayAuth"]
-    url = urlsplit(auth["tokenEndpoint"])
-    f.require(auth["tokenEndpoint"] == g["issuer"].rstrip("/")+"/protocol/openid-connect/token",
+    auth = json.loads((SEMANTIC/"live.json").read_bytes())["ouf"]["semantic"]["providers"]["live"]["gateway-auth"]
+    url = urlsplit(auth["token-endpoint"])
+    f.require(auth["token-endpoint"] == g["issuer"].rstrip("/")+"/protocol/openid-connect/token",
               "issuer mismatch")
-    form = urlencode(dict(grant_type="client_credentials", client_id=auth["clientId"],
+    form = urlencode(dict(grant_type="client_credentials", client_id=auth["client-id"],
                           client_secret=secret(SEMANTIC/"client-semantic"), scope=auth["scope"]))
     status, _, data = request(url.hostname, g["issuerAddress"], url.port or 443,
                               ssl.create_default_context(cafile=g["trust"]), url.path, form,

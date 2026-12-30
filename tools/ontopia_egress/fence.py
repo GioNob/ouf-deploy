@@ -27,6 +27,9 @@ spec.loader.exec_module(dns)
 BRIDGE = "br-ouf-cat"
 NETWORK = "ouf-catalog"
 APP = "ouf-ontopia-egress"
+RELAY_MIB = 1024
+# Budget the same ceiling as the site's private APISIX until a load measurement is available.
+GATEWAY_MIB = 640
 TABLE = "ouf_catalog"
 OWNER = "ouf.catalog.owner"
 SITE = "/usr/local/sbin/ouf-catalog-control"

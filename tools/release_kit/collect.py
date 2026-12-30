@@ -377,6 +377,11 @@ def register(work, specs, repeat=None):
     sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests/integration")]
     cfg = json.loads((CI / "ci.json").read_bytes())
     selection = plan()
+    from tools.site_profile import shared_contracts
+    try:
+        shared_contracts.check(cfg.get("sources", {}), selection["lock"]["runs"])
+    except shared_contracts.ContractError as exc:
+        raise Invalid(str(exc)) from None
     require(not git(ROOT, "status", "--porcelain", "--untracked-files=no"), "Checkout Deploy modificato")
 
     def capture(entry, tmp):

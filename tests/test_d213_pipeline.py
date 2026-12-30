@@ -558,6 +558,12 @@ class Pipeline(unittest.TestCase):
                 with self.assertRaisesRegex(mandate.Held, reason):
                     reader.worker(pin, frame)
             sql = query.call_args.args[0]
+            self.assertNotIn("discovery_attempt", sql)
+            with self.assertRaisesRegex(mandate.Held, "FAILED"):
+                reader.worker(pin, frame, mixed=True)
+            guard = query.call_args.args[0]
+            self.assertIn("ouf_sem.discovery_attempt a WHERE a.request_id=r.request_id", guard)
+            self.assertIn("a.provider_id <> 'ONTOPIA_MIRROR'", guard)
             import re
             binding = json.loads(bytes.fromhex(re.search(r"decode\('([a-f0-9]+)'", sql)[1]))
             self.assertEqual(binding["identity"], "2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f")

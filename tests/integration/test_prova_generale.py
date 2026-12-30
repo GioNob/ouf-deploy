@@ -351,6 +351,9 @@ class Rehearsal(unittest.TestCase):
         import yaml
         doc = yaml.safe_load((lab.REPO/".github/workflows/prova-generale.yml").read_bytes())
         job = doc["jobs"]["laboratorio"]
+        self.assertEqual(job["needs"], "contratti")
+        self.assertTrue(any("artifacts.check_contracts(" in step.get("run", "")
+                            for step in doc["jobs"]["contratti"]["steps"]))
         self.assertEqual(job["timeout-minutes"], 195)
         self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
         for branch in ("tls", "funzionale", "estensioni"):

@@ -23,6 +23,12 @@ on:
       - tests/integration/site_*
       - tools/collaudo/**
       - tools/site_profile/**
+      - tools/ontopia_egress/**
+      - ops/*egress*.json
+      - ops/live-catalog.example.json
+      - tests/test_live_egress.py
+      - tests/test_d213_pipeline.py
+      - tests/test_catalog_fence.py
       - tools/cert_autorenew/**
       - tools/row_model_profiles/**
       - tools/analysis_mandate_deploy/**
@@ -44,6 +50,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
+      PYTHONUTF8: "1"
       PYTHONPATH: tests/integration:tests:tools:.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -55,12 +62,35 @@ jobs:
         run: |
           test "$(id -u)" != 0
           /usr/bin/python3 -B -m unittest test_prova_generale test_prova_percorso test_prova_sentinelle test_macchina_completa \
-            test_first_recovery.Recovery.test_postgres_follows_dynamic_address_after_restart
+            test_first_recovery.Recovery.test_postgres_follows_dynamic_address_after_restart test_d213_pipeline.Pipeline.test_selfcheck
           for group in 'test_a5_*.py' 'test_site_*.py' 'test_collaudo*.py'; do
             /usr/bin/python3 -B -m unittest discover -s tests -p "$group"
           done
 
+  contratti:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Confronta i contratti dei commit della distinta
+        run: |
+          python3 -B - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from scripts.a5 import artifacts
+          with TemporaryDirectory() as work:
+              artifacts.check_contracts(Path(work))
+              env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
+                         OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"))
+              subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                              "test_live_egress", "test_catalog_fence"], env=env, check=True)
+          PY
+
   laboratorio:
+    needs: contratti
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +155,7 @@ jobs:
         timeout-minutes: 20
         run: bash "$STEP" prepara
       - name: distinta
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: bash "$STEP" distinta
       - name: accendi
         timeout-minutes: 12

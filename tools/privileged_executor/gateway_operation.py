@@ -336,8 +336,10 @@ def opening_proof(root, cfg, head):
     pair = plan["generation"]
     frame = active_frame(queue, pair["destination"]["databaseOid"], quiescent=False)
     need(frame["digest"] == pin["frame"], "SEMANTIC_DISCOVERY_FRAME_DRIFT")
+    mixed = any(b["target"] == "/live-catalog/live.properties"
+                for b in cfg.get("modules", {}).get("semantic", {}).get("install", {}).get("binds", ()))
     return dict(semantic=tip, maintenance=installed_worker(root, cfg), profileSha256=digest(cfg),
-                frame=frame, discoverySha256=queue.worker(pin, frame))
+                frame=frame, discoverySha256=queue.worker(pin, frame, **({"mixed": True} if mixed else {})))
 
 
 def catalogue_pending(error):

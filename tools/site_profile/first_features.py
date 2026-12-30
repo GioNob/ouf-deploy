@@ -84,6 +84,11 @@ def lines():
         yield f"{status:3} {group} [{decision}] {members} — {reason}"
 
 
+def live_catalog(site):
+    # The legacy switch controls only the old provider. The new port is site-owned.
+    return "liveCatalog" in site
+
+
 def enabled(name):
     return FEATURES[name][0]
 

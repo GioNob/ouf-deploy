@@ -39,6 +39,21 @@ SOURCES = {
             "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
             "internal/kernel/profile_analysis.go", "internal/kernel/kernel.go", "internal/kernel/wait.go"],
 }
+CATALOG_SOURCES = [
+    *("tools/"+name+".py" for name in (
+        "materialize_live_catalog", "materialize_semantic_provider", "materialize_semantic_provider_runtime",
+        "materialize_semantic_provider_tls", "semantic_provider_admission", "semantic_provider_boundary",
+        "semantic_provider_relay", "southbound_security", "live_cache", "live_catalog", "live_gate",
+        "live_sparql", "oidc_availability", "retry_after", "csv_lua", "mcp_dispatch_contract",
+        "release_family_semantic_mcp", "delegation_functions")),
+    *("tools/lua/"+name+".lua" for name in ("admit_semantic_workload", "limit_semantic_provider",
+                                           "live_catalog", "oidc_availability", "owner_exit", "retry_after"))]
+
+
+def sources(live):
+    return dict(SOURCES, gateway=SOURCES["gateway"] + CATALOG_SOURCES) if live else SOURCES
+
+
 README = """# Consegna OUF per il server
 
 Segui [Installare OUF e mantenerlo in esercizio](INSTALLARE_OUF.md).
@@ -147,6 +162,9 @@ def check_raw(p, folder, data, files):
     check(RAW, data["lock"] == contract.digest(lock) and data["runner"] is p["runner"])
     edge = tls.options(p)["profilo"] != "interno"
     images = (*IMAGES, "caddy") if edge else IMAGES
+    if "liveCatalog" in p:
+        images = (*images, "catalog-egress")
+        check("cataloghi", "sorgenti/catalog-egress.json" in pins)
     if edge:
         check("Caddy", m.matches(tls.PIN, data.get("caddyDigest", "")))
     check(RAW+" moduli e immagini", set(data["modules"]) == set(d213.MODULES)
@@ -156,7 +174,7 @@ def check_raw(p, folder, data, files):
                  "ontopia/resources.json", "ontopia/closure.json", "pacchetti/docker.tgz",
                  "pacchetti/containerd.tgz"):
         check(name, name in pins)
-    for role, parts in SOURCES.items():
+    for role, parts in sources("liveCatalog" in p).items():
         for part in parts:
             name = "sorgenti/"+role+"/"+part
             check(name, name in pins)
@@ -228,6 +246,42 @@ def local_hosts(c, site, services):
     return "".join(f"{ipaddress.IPv4Address(ip)} {name}\n" for name, ip in names.items()).encode()
 
 
+def catalog(site, params, images, national, networks):
+    """Derive private identities from the same site as the mirror and IAM."""
+    from tools.ontopia_egress import fence
+    from ipaddress import IPv4Network
+    a = site["access"]
+    required = {"bridge", "uplink", "resolver", "exclude_cidrs", "scope", "quota", "semantic"}
+    external = a.get("iamKind") == "existing-iam"
+    if external:
+        required.add("issuerAddress")
+    require(isinstance(params, dict) and required <= params.keys() <= required | {"catalogs", "settings"},
+            "Parametri dei cataloghi incompleti")
+    entries = params.get("catalogs", national)
+    subnet = IPv4Network(site["postgres"]["subnet"])
+    bridge = IPv4Network(params["bridge"])
+    require(bridge.is_private and bridge.prefixlen == 29 and not any(
+        bridge.overlaps(IPv4Network(value)) for value in networks.values()), "Ponte cataloghi non separato")
+    root = site["root"]
+    name = a["installationId"]
+    base = "/etc/"+fence.UNIT
+    g = dict(installation=name, hostname="catalog-"+name, network=site["postgres"]["network"],
+             address=str(subnet[15]), issuer=access.origins(site)["issuer"],
+             issuerAddress=params["issuerAddress"] if external else str(subnet[13]),
+             workload=a["clients"]["semantic"], tenants=[site["tenant"]], audience=site["audience"],
+             scope=params["scope"], quota=params["quota"], uid=a["certificates"]["gateway"]["uid"],
+             semanticUid=d213.MODULES["semantic"][0], image=images["apisix"], trust=root+"/ca.pem",
+             listener=base+"/listener.pem", key=base+"/listener.key", oidcEnv=base+"/oidc.env",
+             semanticSecret=root+"/client-semantic")
+    port = dict(control="local", tlsName="egress-"+name, catalogs=entries, image=images["catalog-egress"],
+                **{k:params[k] for k in ("resolver", "uplink", "exclude_cidrs")})
+    config = dict(gateway=g, fence=port, bridge=str(bridge), semantic=params["semantic"],
+                  settings=params.get("settings"))
+    from tools.ontopia_egress import gateway
+    gateway.validate(config)
+    return json.dumps(config, sort_keys=True, allow_nan=False), entries
+
+
 def render(p, folder, data):
     from tools.site_profile import csv_limits, foundation
     foundation.numeric_assets(data["images"]["apisix"], read(LOCK)["images"]["apisix"])
@@ -260,6 +314,10 @@ def render(p, folder, data):
     # Validate the empty-origin shape without inventing an engine identity.
     access.spaces(dict(site, origin=dict(site["origin"], networkId=None)), {k:v[0] for k,v in d213.MODULES.items()})
     policy = dict(data["policy"], decisionRef=p["decisionRef"], weekly=weekly(p))
+    if "liveCatalog" in p:
+        national = read(folder/"sorgenti/catalog-egress.json")["catalogs"]
+        site["liveCatalog"], policy["liveCatalogues"] = catalog(
+            site, p["liveCatalog"], data["images"], national, c["networks"])
     actual = ontopia.inventory(folder/"ontopia")
     lock = read(LOCK)
     require(all(policy[k] == v for k,v in actual.items()) and policy["commit"] == lock["ontopia"][1]

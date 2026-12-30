@@ -701,6 +701,11 @@ def prepare(site, folder, staging, uids):
     index = route_index(resources, site, data)
     routes = controls(site, urls)
     files, scopes = tokens(site, index, routes, exchange)
+    if "liveCatalog" in site:
+        from .catalogues import configuration
+        scope = configuration(site)["gateway"]["scope"]
+        require(all(scope not in values for values in scopes.values()), "Scope cataloghi non dedicato")
+        scopes["semantic"].add(scope)
     listener, mcp = m8(site, urls)
     env["mcp"].update(mcp)
     iam = plan.csv_additions(a["iamKind"], urls["issuer"], a["observation"], clients, scopes,

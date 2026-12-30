@@ -160,24 +160,43 @@ public class DiscoveryDigest {
   @Bean
   String discoveryDigestValue(List<SemanticDiscoveryProvider> providers, ObjectMapper json,
       BuildProperties build, ProviderCapacityProfile capacity, DiscoveryRecoveryPolicy recovery,
-      ConfigurableEnvironment environment,
+      ConfigurableEnvironment environment, org.springframework.context.ApplicationContext context,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy policy,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publication) throws ReflectiveOperationException, java.io.IOException {
+    boolean mixed = "MIRROR_THEN_LIVE".equals(policy.name());
     if (REGISTRY) {
-      // The registry supplies Inventory separately from Spring's provider list.
-      // D-213 qualifies only an empty inventory. Never omit configured providers from D-144.
+      // Bind the packaged registry itself, including its validation and OAuth identity.
       var type = Class.forName(PACKAGE + "LiveCatalogRegistry$Settings");
       var settings = org.springframework.boot.context.properties.bind.Binder.get(environment)
           .bindOrCreate("ouf.semantic.providers", type);
-      if (providers.size() != 1 || !"MIRROR_ONLY".equals(policy.name())
-          || !((List<?>) type.getMethod("catalogs").invoke(settings)).isEmpty()) throw new IllegalStateException();
-    } else if (providers.size() != 2) throw new IllegalStateException();
+      var catalogs = (List<?>) type.getMethod("catalogs").invoke(settings);
+      if (providers.size() != 1 || (mixed ? catalogs.isEmpty()
+          : !"MIRROR_ONLY".equals(policy.name()) || !catalogs.isEmpty())) throw new IllegalStateException();
+      if (mixed) {
+        var inventory = Class.forName(PACKAGE + "LiveCatalogRegistry$Inventory");
+        var entries = (List<?>) inventory.getMethod("entries").invoke(context.getBean(inventory));
+        if (entries.size() != catalogs.size()) throw new IllegalStateException();
+        providers = new ArrayList<>(providers);
+        var ids = new ArrayList<String>();
+        for (int i = 0; i < entries.size(); i++) {
+          var entry = (SemanticDiscoveryProvider) entries.get(i);
+          var declared = catalogs.get(i);
+          if (!entry.providerId().equals(declared.getClass().getMethod("id").invoke(declared))
+              || !entry.enabled()) throw new IllegalStateException();
+          providers.add(entry);
+          ids.add(entry.providerId());
+        }
+        // This is the packaged binder in the isolated D-144 process, never a service health receipt.
+        System.out.println("D213-BIND=" + json.writeValueAsString(java.util.Map.of(
+            "policy", policy.name(), "state", "READY", "registered", ids)));
+      }
+    } else if (mixed || providers.size() != 2) throw new IllegalStateException();
     String probe = System.getProperty("d213.search");
     if (probe != null) {
-      if (!publish || !"D-180".equals(publication) || !"MIRROR_ONLY".equals(policy.name())
-          || providers.stream().filter(SemanticDiscoveryProvider::enabled).count() != 1) {
+      if (!publish || !"D-180".equals(publication) || (!mixed && !"MIRROR_ONLY".equals(policy.name()))
+          || (!mixed && providers.stream().filter(SemanticDiscoveryProvider::enabled).count() != 1)) {
         throw new IllegalStateException();
       }
       var mirror = providers.stream().filter(p -> p instanceof OntopiaMirrorProvider && p.enabled())
@@ -230,7 +249,9 @@ public class DiscoveryDigest {
       }
     }
     if (sources.size() != 3) throw new IllegalStateException();
-    if (!REGISTRY) {
+    if (REGISTRY) {
+      sources.add(Class.forName(PACKAGE + "LiveCatalogRegistry"));
+    } else {
       sources.add(Class.forName(PACKAGE + "SchemaGovProvider"));
       sources.add(Class.forName(PACKAGE + "RateLimitOriginConfiguration"));
     }

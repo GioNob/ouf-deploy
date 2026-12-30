@@ -87,19 +87,21 @@ def owned(name, config):
     fields = [f'(index .Config.Labels "{OWNER}")', ".State.Running",
               ".HostConfig.RestartPolicy.Name", ".HostConfig.Privileged", ".HostConfig.PortBindings",
               ".HostConfig.CapDrop", ".Config.Image", ".HostConfig.ReadonlyRootfs",
-              ".HostConfig.CapAdd", ".HostConfig.Dns", ".Config.User"]
+              ".HostConfig.CapAdd", ".HostConfig.Dns", ".Config.User",
+              ".HostConfig.Memory", ".HostConfig.MemorySwap", ".Mounts"]
     # Read only requested and assigned addresses. No environment or MACs.
     endpoints = ('[{{range $name,$endpoint := .NetworkSettings.Networks}}'
-                 '[{{json $name}},{{json $endpoint.IPAddress}},{{json $endpoint.IPAMConfig}}],'
+                 '[{{json $name}},{{json $endpoint.IPAddress}},{{json $endpoint.IPAMConfig}},{{json $endpoint.Aliases}}],'
                  '{{end}}null]')
     fmt = "[" + ",".join("{{json "+field+"}}" for field in fields) + "," + endpoints + "]"
-    owner, running, restart, privileged, ports, caps, image, readonly, added, dns, user, endpoints = json.loads(
+    owner, running, restart, privileged, ports, caps, image, readonly, added, dns, user, memory, swap, mounts, endpoints = json.loads(
         f.run("docker", "container", "inspect", "--format", fmt, name))
-    networks = {key: dict(IPAddress=ip, IPAMConfig=ipam) for key, ip, ipam in endpoints[:-1]}
+    networks = {key: dict(IPAddress=ip, IPAMConfig=ipam, aliases=aliases or [])
+                for key, ip, ipam, aliases in endpoints[:-1]}
     gateway = config["gateway"]
     f.require(owner == gateway["installation"], "foreign container")
     return dict(running=running, networks=networks, restart=restart, privileged=privileged,
-                added=added, dns=dns, user=user,
+                added=added, dns=dns, user=user, memory=memory, swap=swap, mounts=mounts,
                 ports=ports, caps=caps, image=image, readonly=readonly)
 
 
@@ -110,15 +112,22 @@ def inspect(config, name):
     targets = {f.NETWORK: relay} if name == f.APP else {
         f.NETWORK: gw, gateway["network"]: gateway["address"]}
     image = config["fence" if name == f.APP else "gateway"]["image"]
+    size = (f.GATEWAY_MIB if name == GW else f.RELAY_MIB) << 20
+    state, target = (QUOTA, "/quota") if name == GW else (STATE, "/state")
+    f.require(info and info["memory"] == info["swap"] == size and any(
+        m["Type"] == "bind" and m["Source"] == str(state) and m["Destination"] == target and m["RW"]
+        for m in info["mounts"]), "catalog budget or state drift")
     f.require(info and info["restart"] == "no" and not info["privileged"] and not info["ports"]
               and not info["added"] and info["image"] == image
-              and (name == GW or (info["readonly"] and info["user"] == "10001:10001"
-                                  and info["dns"] == [f.resolver(config["fence"])]))
+              and info["dns"] == [f.resolver(config["fence"])]
+              and (name == GW or (info["readonly"] and info["user"] == "10001:10001"))
               and ("ALL" if name == f.APP else "NET_RAW") in
               [v.removeprefix("CAP_") for v in info["caps"]]
               and not (info["networks"].keys() - targets.keys()), "container drift")
     for net, address in targets.items():
         endpoint = info["networks"].get(net, {})
+        if name == GW and net == gateway["network"]:
+            f.require(gateway["hostname"] in endpoint.get("aliases", []), "missing gateway alias")
         if info["running"]:
             f.require(endpoint.get("IPAddress") == address, "unexpected address")
         else:
@@ -157,12 +166,13 @@ def port_command(config):
     args = f.create_args(config["fence"])
     args[args.index(f"type=bind,src=/etc/{f.UNIT}/tls,dst=/tls,readonly")] = (
         f"type=bind,src={ROOT}/tls,dst=/tls,readonly")
-    return [*args[:-1], "--ip", peers(config)[1], "--label", OWNER+"="+config["gateway"]["installation"],
+    return [*args[:-1], f"--memory-swap={f.RELAY_MIB}m", "--ip", peers(config)[1], "--label", OWNER+"="+config["gateway"]["installation"],
             "--sysctl=net.ipv6.conf.all.disable_ipv6=1", args[-1]]
 
 
 def activate(config):
     # The server loads TLS at start. The Gateway reopens its pair on each request.
+    restarted = False
     path = ROOT/"served"
     current = hashlib.sha256((ROOT/"tls/server.pem").read_bytes()).hexdigest()
     if inspect(config, f.APP) and (not path.exists() or path.read_text() != current):
@@ -173,9 +183,12 @@ def activate(config):
         f.run("docker", "start", f.APP)
         f.require(inspect(config, f.APP), "port failed")
         path.write_text(current)
+        restarted = True
     if not inspect(config, GW):
         f.run("docker", "start", GW)
         f.require(inspect(config, GW), "gateway failed")
+        restarted = True
+    return restarted
 
 
 def verify(config):

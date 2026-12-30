@@ -101,7 +101,7 @@ class Queue:
              and live != pin["base"] and state not in ("BLOCKED", "EXHAUSTED"), "MCP_CATALOGUE_DRIFT")
         need(state == "ACKED", "MCP_WORKER_PROOF_PENDING")
 
-    def worker(self, pin, frame):
+    def worker(self, pin, frame, *, mixed=False):
         # Jackson serializes these arrays as compact UTF-8 (DiscoveryJobService).
         def fingerprint(values):
             return hashlib.sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
@@ -112,6 +112,10 @@ class Queue:
         spec = dict(search, tenant=pin["tenant"], identity=identity, frame=frame,
                     legacy=fingerprint(args + [[]]), current=fingerprint(args))
         binding = json.dumps(spec).encode().hex()
+        local_only = """
+          AND NOT EXISTS (
+            SELECT FROM ouf_sem.discovery_attempt a WHERE a.request_id=r.request_id
+            AND a.provider_id <> 'ONTOPIA_MIRROR')""" if mixed else ""
         # Recheck the active frame in the same snapshot as the latest attempt.
         rows = self.query(f"""
         WITH input AS (SELECT convert_from(decode('{binding}', 'hex'), 'UTF8')::jsonb AS p),
@@ -128,7 +132,7 @@ class Queue:
         SELECT json_build_array(state, request_id, worker_generation, check_info->'attempt',
           requested_artifact_type=p->>'kind' AND intent=p->>'intent' AND preferred_languages=ARRAY['it','en']
           AND check_info->>'tenant'=p->>'tenant' AND check_info->>'digest'=p->>'identity'
-          AND NOT (policy ? 'discoveryContext') AND policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb
+          AND NOT (policy ? 'discoveryContext') AND policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb{local_only}
           AND policy->'legacyProviderIds'='[]'::jsonb AND request_fingerprint=p->>'legacy'
           AND policy->'requestFingerprint'=jsonb_build_object('version',2,'sha256',p->>'current')
           AND idempotency_key_hash=encode(sha256(convert_to('selfcheck:v1:'||(p->>'identity')||':'||

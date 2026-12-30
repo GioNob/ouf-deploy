@@ -7,8 +7,8 @@ if [[ $# == 4 ]]; then
     [[ -f $3 && -f $4 && $1 != -* ]]
     unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
     export DOCKER_HOST=unix:///var/run/docker.sock
-    tar -C "$root" -cf - ops/live-catalog.example.json tools/ontopia_egress/{fence,certificates,gateway,live,private_bridge}.py \
-        tools/cert_autorenew/{manager,settings,adapters,identity,issue,common,certs,site_profile}.py \
+    tar -C "$root" -cf - ops/live-catalog.example.json tools/ontopia_egress/{fence,certificates,gateway,live,projection,private_bridge}.py \
+        tools/cert_autorenew/{manager,model,flow,authority,settings,adapters,identity,issue,common,certs,site_profile}.py \
         tools/cert_autorenew/settings.schema.json tools/site_profile/expiry.py \
         tools/semantic_cohort_admission/cohort-draft/tools/semantic_provider_dns.py \
         tests/integration/live_egress.{py,sh} -C "$gateway" \
@@ -16,8 +16,9 @@ if [[ $# == 4 ]]; then
         tests/fixtures/semantic-hlazy-queries/standalone-address-native.rq \
         tools/materialize_{live_catalog,semantic_provider,semantic_provider_runtime,semantic_provider_tls}.py \
         tools/{semantic_provider_admission,semantic_provider_boundary,semantic_provider_relay,southbound_security}.py \
-        tools/{live_cache,live_catalog,live_gate,live_sparql,oidc_availability}.py \
-        tools/lua/{admit_semantic_workload,limit_semantic_provider,live_catalog,oidc_availability}.lua |
+        tools/{live_cache,live_catalog,live_gate,live_sparql,oidc_availability,retry_after}.py \
+        tools/{csv_lua,mcp_dispatch_contract,release_family_semantic_mcp,delegation_functions}.py \
+        tools/lua/{admit_semantic_workload,limit_semantic_provider,live_catalog,oidc_availability,owner_exit,retry_after}.lua |
         docker run --pull=never --privileged --network none --rm -i \
             --mount "type=bind,src=$(realpath "$3"),dst=/gateway.tar,readonly" \
             --mount "type=bind,src=$(realpath "$4"),dst=/relay.tar,readonly" \
@@ -101,6 +102,23 @@ cli plan "$site"
 cli apply "$site"
 cli verify
 lab search
+# Read the kernel high-water mark, not a single sample of docker stats.
+peak_memory() {
+    local container process group directory peak limit
+    for container in "$plane" "$port"; do
+        process=$(docker inspect -f '{{.State.Pid}}' "$container")
+        group=$(awk -F: '$1=="0" {print $3}' "/proc/$process/cgroup")
+        [[ $group == /* && $group != / ]]
+        directory=/sys/fs/cgroup$group
+        peak=$(<"$directory/memory.peak")
+        limit=$(<"$directory/memory.max")
+        [[ $limit == "$(docker inspect -f '{{.HostConfig.Memory}}' "$container")" ]]
+        (( peak > 0 && peak <= limit ))
+        grep -qx 'oom_kill 0' "$directory/memory.events"
+        printf '%s peakBytes=%s limitBytes=%s\n' "$container" "$peak" "$limit"
+    done
+}
+peak_memory
 echo 'OK ricerca autenticata'
 # Positive control from the lab, then the very same listener from the port.
 python3 -c 'import socket; socket.create_connection(("192.0.2.14",443),1).close()'
@@ -171,6 +189,7 @@ echo 'OK riavvio brusco e Gateway per primo'
 kill -TERM "$fake"
 wait "$fake" || [[ $? == 143 ]]
 lab offline
+peak_memory
 echo 'OK catalogo irraggiungibile'
 cli remove
 cli remove

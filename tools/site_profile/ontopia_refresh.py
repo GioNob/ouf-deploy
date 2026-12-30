@@ -144,6 +144,9 @@ def candidate_properties(raw, delivery, path):
     # Never let the installed overlay shadow the candidate in the D-144 JVM.
     raw = b"".join(line for line in raw.splitlines(keepends=True)
                    if not line.startswith(b"spring.config.import=optional:file:"))
+    if "liveFiles" in delivery:
+        from tools.ontopia_egress import projection
+        raw += d213.properties_bytes({"spring.config.import": projection.IMPORT})
     for key, old, new in (("snapshot-directory", delivery["snapshot"], str(path)),
                           ("manifest-sha256", delivery["policy"]["manifestSha256"], path.name)):
         prop = "ouf.semantic.providers.ontopia-mirror."+key
@@ -180,7 +183,13 @@ def build(root, batch, commit, work, source=None):
               else root/"ontopia-updates"/pin)
     raw = candidate_properties((root/"servizi/live/semantic.properties").read_bytes(), delivery, target)
     policy = delivery["policy"]
-    return candidate, lambda: ontopia.calculate(jar, raw, policy["search"],
+    files = {}
+    for name, pin in delivery.get("liveFiles", {}).items():
+        data = (root/name).read_bytes()
+        require(d213.sha(data) == pin, "Configurazione cataloghi cambiata")
+        files[name] = data
+    extra = {"live": files} if files else {}
+    return candidate, lambda: ontopia.calculate(jar, raw, policy["search"], **extra,
                                                  required=policy["terms"]+policy["schemes"])
 
 

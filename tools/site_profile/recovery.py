@@ -85,7 +85,9 @@ def inventory(site, modules, tls):
     if "spaces" in storage:
         services["mcp"]["waitSource"] = storage["root"]+"/"+storage["spaces"]["probes"]["name"]
         services["gateway"]["waitSource"] = site["root"]+"/servizi/oidc-waits"
-    return dict(services=services, reserveMiB=cfg["reserveMiB"])
+    # Account for the optional pair even while offline. Never put it in boot levels.
+    from .minima import catalog_mib
+    return dict(services=services, reserveMiB=cfg["reserveMiB"] + catalog_mib(site))
 
 
 def limits(spec):

@@ -1,4 +1,4 @@
-"""Two optional D-216 rows. No changes to the platform inventory or timer."""
+"""Independent mTLS journal and A5 private listener. No platform readiness dependency."""
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +14,36 @@ from tools.site_profile import expiry
 
 SERVER, CLIENT = "catalog-port", "catalog-gateway-client"
 IMPACT = "ricerca dal vivo sospesa, copia locale disponibile"
+
+
+def listener(config, directory):
+    """The site already trusts its issuer. Only this installation's private DNS name is eligible."""
+    from tools.cert_autorenew import issue, table
+    import tempfile
+    g = config["gateway"]
+    name = g["installation"]
+    role = "catalog-listener"
+    leaf, key = directory/"listener.pem", directory/"listener.key"
+    ca = Path(table.issuer_path(name)).parent
+    if (g["hostname"] != "catalog-"+name or g["listener"] != str(leaf) or g["key"] != str(key)
+            or digest(ca/"ca.pem") != digest(Path(g["trust"]))):
+        raise ValueError("Identità del listener non valida")
+    row = dict(chain=g["trust"], names=[g["hostname"]], usage=["server"], uri=f"spiffe://{name}/ouf/{role}")
+    if leaf.exists() and key.exists():
+        adapters.guard(leaf)
+        adapters.guard(key)
+        end, = expiry.dates(leaf)
+        if end > time.time()+30*expiry.DAY:
+            validate(row, leaf, key)
+            return
+    # Stage and validate before replacing the listener. The key stays outside the containers.
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        staged = Path(tmp)/"initial"
+        issue.stage(Path(tmp), ca, digest(ca/"ca.pem"), "initial", role, g["hostname"],
+                    uri=row["uri"], usage=row["usage"])
+        validate(row, staged/"server.pem", staged/"server.key")
+        adapters.atomic(key, (staged/"server.key").read_bytes())
+        adapters.atomic(leaf, (staged/"server.pem").read_bytes())
 
 
 def rows(config, root):
@@ -41,7 +71,7 @@ def digest(path):
     return hashlib.sha256(expiry.read(path)).hexdigest()
 
 
-def initialize(config, root):
+def initialize(config, root, *, destination=None):
     # The only keys in the two mounts are leaf keys. A separate authority
     # per EKU prevents any other internal client from entering the port.
     pins = {}
@@ -63,8 +93,9 @@ def initialize(config, root):
     adapters.atomic(root/"tls/gateway-ca.pem", (root/CLIENT/"ca.pem").read_bytes(), 10001)
     adapters.atomic(root/"catalog/trust.pem", (root/SERVER/"ca.pem").read_bytes() + b"\n" +
                     expiry.read(Path(gateway["trust"])), gateway["uid"])
-    table = dict(schema="ouf.certificates.v1", rows=rows(config, root),
-                 inventory=dict(root=str(root), issuers=pins))
+    destination = destination or root
+    table = dict(schema="ouf.certificates.v1", rows=rows(config, destination),
+                 inventory=dict(root=str(destination), issuers=pins))
     adapters.save(root/"table.json", table)
 
 

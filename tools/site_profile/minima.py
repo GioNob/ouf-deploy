@@ -29,6 +29,21 @@ BENCH = {"iam": 1024}
 RESERVE, BENCH_RESERVE = 2048, 1024
 
 
+def pair_mib():
+    from tools.ontopia_egress.fence import GATEWAY_MIB, RELAY_MIB
+    require(GATEWAY_MIB >= LIMITS["gateway"][0], "Limite APISIX cataloghi insufficiente")
+    return GATEWAY_MIB + RELAY_MIB
+
+
+def catalog_mib(site):
+    return pair_mib() if "liveCatalog" in site else 0
+
+
+def minimum_mib(*, caddy, live):
+    return (sum(value[0] for role, value in LIMITS.items() if caddy or role != "caddy")
+            + RESERVE + (pair_mib() if live else 0))
+
+
 def compare(role, actual, bench=False):
     require(role in LIMITS, "Minimi mancanti per "+role)
     memory, pids, cpus = LIMITS[role]
@@ -55,7 +70,7 @@ def inventory(spec, *, site, bench=False):
         expected.remove("etcd")
     if "caddy" not in site["recovery"]:
         expected.remove("caddy")
-    require(spec["services"].keys() == expected and spec["reserveMiB"] >= (BENCH_RESERVE if bench else RESERVE),
+    require(spec["services"].keys() == expected and spec["reserveMiB"] >= (BENCH_RESERVE if bench else RESERVE) + catalog_mib(site),
             "Inventario o riserva non conforme")
     for role, row in spec["services"].items():
         compare(role, protections.host(role, row["memoryBytes"]), bench)

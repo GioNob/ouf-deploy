@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 
 from tools.cert_autorenew import adapters
 from . import certificates, fence as f, gateway, private_bridge as net
@@ -15,6 +16,7 @@ CURRENT, PREVIOUS, PENDING = (ROOT/(k+".json") for k in ("current", "previous", 
 UNIT = "ouf-live-catalog"
 TIMER = UNIT+".timer"
 MARKER = ROOT/"owner.json"
+REQUEST = Path("/etc")/f.UNIT/"a5.json"
 
 
 def read(path):
@@ -25,15 +27,17 @@ def read(path):
     return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
-def units():
-    from tools import materialize_live_catalog
+def units(bundle=None):
+    if bundle is None:
+        from tools import materialize_live_catalog
+        bundle = Path(materialize_live_catalog.__file__).resolve().parents[1]
     deploy = Path(__file__).resolve().parents[2]
-    bundle = Path(materialize_live_catalog.__file__).resolve().parents[1]
     for path in (deploy, bundle):
         f.require(re.fullmatch(r"/[A-Za-z0-9._/-]+", str(path)), "release path")
     return {f.UNITS/(UNIT+".service"): f"""[Unit]
 Description=Refresh optional live catalog bridge and certificates
-ConditionPathExists={MARKER}
+ConditionPathExists=|{MARKER}
+ConditionPathExists=|{REQUEST}
 
 [Service]
 Type=oneshot
@@ -65,6 +69,15 @@ def owner():
     return config
 
 
+def desired():
+    info = REQUEST.stat()
+    f.require(REQUEST.resolve(strict=True) == REQUEST and REQUEST.is_file() and info.st_nlink == 1
+              and info.st_uid == 0 and not info.st_mode & 0o077, "private request")
+    config = read(REQUEST)
+    gateway.plan(config)
+    return config
+
+
 def preflight(config, previous):
     gateway.plan(config)
     g = config["gateway"]
@@ -72,8 +85,9 @@ def preflight(config, previous):
         f.require(config["bridge"] == previous["bridge"] and g == previous["gateway"]
                   and config["fence"]["tlsName"] == previous["fence"]["tlsName"],
                   "remove before changing identity")
+    managed = REQUEST.exists() and desired() == config
     for path, data in units().items():
-        f.require(not path.is_symlink() and (not path.exists() or previous and path.read_bytes() == data),
+        f.require(not path.is_symlink() and (not path.exists() or (previous or managed) and path.read_bytes() == data),
                   "foreign unit")
     for name in (net.GW, f.APP):
         f.require(not net.owned(name, config) or previous, "occupied name")
@@ -85,6 +99,8 @@ def preflight(config, previous):
     for image in (g["image"], config["fence"]["image"]):
         f.run("docker", "image", "inspect", "--format", "{{.Id}}", image)
     gateway.project(config)
+    if managed:
+        certificates.listener(config, REQUEST.parent)
     return gateway.render(config)
 
 
@@ -102,7 +118,20 @@ def storage(config):
 
 def ensure(config, force=None):
     try:
-        net.prepare(config)
+        status = net.prepare(config)
+        if status and "unavailable" in status.values():
+            if not (ROOT/"dns-alert").exists():
+                print("AVVISO risoluzione cataloghi in attesa, mirror disponibile", file=sys.stderr)
+                (ROOT/"dns-alert").touch()
+        else:
+            (ROOT/"dns-alert").unlink(missing_ok=True)
+        if REQUEST.exists():
+            f.require(config == desired(), "site configuration drift")
+            certificates.listener(config, REQUEST.parent)
+        runtime = gateway.render(config)
+        reload_listener = gateway.changed(runtime)
+        if reload_listener:
+            gateway.install(config, runtime)
         proved = False
 
         def activate():
@@ -115,12 +144,19 @@ def ensure(config, force=None):
 
         certificates.renew(config, ROOT, activate, force)
         if not proved:
-            net.activate(config)
+            if reload_listener or (ROOT/"alert").exists():
+                activate()
+            elif net.activate(config):
+                gateway.probe(config)
+                proved = True
         (ROOT/"alert").unlink(missing_ok=True)
         return proved
     except Exception:
         try:
             net.stop_port(config)
+            plane = net.owned(net.GW, config)
+            if plane and plane["running"]:
+                f.run("docker", "kill", net.GW)
         finally:
             if not (ROOT/"alert").exists():
                 print("AVVISO cataloghi dal vivo indisponibili, controllare recinto e rinnovo",
@@ -183,18 +219,26 @@ def apply(config):
     old = read(CURRENT) if CURRENT.exists() else None
     runtime = preflight(config, previous)
     if not previous:
-        ROOT.mkdir(mode=0o700)
-        adapters.save(MARKER, config)
-    adapters.save(PENDING, config)
+        # A power loss must never publish an owner without both issuers and its retry input.
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as tmp:
+            stage = Path(tmp)/"new"
+            stage.mkdir(mode=0o700)
+            certificates.initialize(config, stage, destination=ROOT)
+            adapters.save(stage/MARKER.name, config)
+            adapters.save(stage/PENDING.name, config)
+            adapters.sync(stage)
+            f.require(not ROOT.exists(), "occupied installation")
+            stage.rename(ROOT)
+            adapters.sync(ROOT.parent)
+    else:
+        adapters.save(PENDING, config)
     try:
-        if not previous:
-            certificates.initialize(config, ROOT)
         result = deploy(config, runtime)
     except Exception:
         if old and old != config:
             deploy(old, gateway.render(old))
             PENDING.unlink()
-        elif not old:
+        elif not old and not REQUEST.exists():
             remove()
         raise
     if old and old != config:
@@ -206,24 +250,31 @@ def apply(config):
 
 def remove():
     config = owner()
-    if not config:
+    managed = desired() if REQUEST.exists() else None
+    if not config and not managed:
         return dict(removed=True)
     paths = units()
     for path, data in paths.items():
         f.require(not path.is_symlink() and (not path.exists() or path.read_bytes() == data), "foreign unit")
+    f.require(not managed or not config or config == managed, "site configuration drift")
     if (f.UNITS/TIMER).exists():
         f.run("systemctl", "disable", "--now", TIMER)
     for name in (net.GW, f.APP):
-        if net.owned(name, config):
+        if config and net.owned(name, config):
             f.run("docker", "rm", "-fv", name)
-    if net.network(config):
+    if config and net.network(config):
         f.run("docker", "network", "rm", f.NETWORK)
-    if f.owned_table():
+    if config and f.owned_table():
         f.run("nft", "delete", "table", "inet", f.TABLE)
     for path in paths:
         path.unlink(missing_ok=True)
     f.run("systemctl", "daemon-reload")
-    shutil.rmtree(ROOT)
+    if config:
+        shutil.rmtree(ROOT)
+    if managed:
+        for filename in ("listener.pem", "listener.key", "oidc.env"):
+            (REQUEST.parent/filename).unlink(missing_ok=True)
+        REQUEST.unlink()
     return dict(removed=True, quotasPreserved=True)
 
 
@@ -232,12 +283,16 @@ def run(action, config=None, role=None):
         return gateway.plan(config) if config != {} else dict(enabled=False)
     if action == "remove":
         return remove()
+    if action == "refresh" and REQUEST.exists() and not CURRENT.exists():
+        return apply(desired())
     if action == "apply":
+        f.require(not REQUEST.exists() or config == desired(), "site configuration drift")
         if config == {}:
             f.require(not owner(), "use remove to retire live catalogs")
             return dict(enabled=False)
         return apply(config)
     if not owner():
+        f.require(not REQUEST.exists(), "catalog installation pending")
         f.require(action in ("refresh", "verify"), "absent")
         return dict(enabled=False)
     if action == "rollback":
@@ -248,7 +303,19 @@ def run(action, config=None, role=None):
         raise RuntimeError("interrupted apply")
     current = read(CURRENT)
     if action == "verify":
+        if REQUEST.exists():
+            f.require(current == desired(), "site configuration drift")
+            from .projection import files
+            site = Path(current["gateway"]["semanticSecret"]).parent
+            for name, data in files(current).items():
+                f.require((site/name).read_bytes() == data, "site projection drift")
         return verify(current)
+    if action == "refresh" and REQUEST.exists():
+        f.require(current == desired(), "site configuration drift")
+        plane = net.owned(net.GW, current)
+        if (not plane or gateway.pending_attachment(current, plane)
+                or not net.owned(f.APP, current) or not net.network(current)):
+            return apply(current)
     ensure(current, role)
     return dict(active=True)
 

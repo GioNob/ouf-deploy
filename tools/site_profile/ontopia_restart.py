@@ -81,7 +81,11 @@ def maintenance(root, batch):
         require(source["module"] == "semantic" and source["journalRoot"] == module["journal"]
                 and source["source"] == "module-install", "Rilascio Semantic diverso")
         raw = (root/"servizi/live/semantic.properties").read_bytes()
+        suffix = ""
+        if "liveFiles" in batch["ontopia"]:
+            from tools.ontopia_egress import projection
+            suffix = "," + projection.IMPORT
         require(profile.sha(raw) == batch["ontopia"]["propertiesSha256"]
-                and ("spring.config.import=optional:file:"+str(root/"ontopia-updates/current.properties")).encode()
+                and ("spring.config.import=optional:file:"+str(root/"ontopia-updates/current.properties")+suffix).encode()
                 in raw.splitlines(), "Importazione settimanale assente")
         yield Semantic(ctl, name)

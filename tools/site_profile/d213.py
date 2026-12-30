@@ -66,7 +66,7 @@ def inputs(site, folder, inbox=None):
         need(origin, "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
                                               "approved", "returnProof", "access", "authorization", "recovery",
-                                              "rawRetentionDays", "reprocessing"}, "Campi della distinta non ammessi")
+                                              "rawRetentionDays", "reprocessing", "liveCatalog"}, "Campi della distinta non ammessi")
     for module in MODULES:
         row = site.get("modules", {}).get(module, {})
         common = "container ip port database role memoryMiB tmpMiB".split()
@@ -126,7 +126,9 @@ def inputs(site, folder, inbox=None):
         require(not path.is_symlink() and sha(path.read_bytes()) == site["files"][name], f"Impronta {name} — PKI")
     # The receipt includes PostgreSQL settings such as password_encryption=scram-sha-256.
     # Its entire content is compared with the regenerated instance plan below.
-    _check_literals({k: v for k, v in site.items() if k != "instanceReceipt"})
+    from .catalogues import configuration
+    _check_literals({k: configuration(site) if k == "liveCatalog" else v
+                     for k, v in site.items() if k != "instanceReceipt"})
     require(matches(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}", site["domain"])
             and matches(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}", site["iamHost"])
             and all(matches(contract.NAME, site[k]) for k in ("tenant", "audience", "client", "realm"))
@@ -386,6 +388,13 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
                 for file in ("catalogo.json", "rilascio.json"):
                     binds.append(dict(source=root+"/"+file, target="/catalogo/"+file, mode="ro",
                                       sha256=sha((staging/file).read_bytes())))
+                if "liveFiles" in ctx["mirror"]:
+                    from tools.ontopia_egress import projection
+                    for name in projection.FILES:
+                        binds.append(dict(source=root+"/"+name, target=projection.MOUNT+name, mode="ro",
+                                          sha256=sha((staging/name).read_bytes())))
+                    binds.append(dict(source=root+"/client-semantic", target=projection.MOUNT+"client-semantic",
+                                      mode="ro"))
                 snapshot = ctx["mirror"]["snapshot"]
                 binds.append(dict(source=snapshot, target=snapshot, mode="dirRo"))
                 if "weekly" in ctx["mirror"]["policy"]:
@@ -471,6 +480,7 @@ def build(site, folder, staging, authorization_sources=None, ontopia_policy=None
         pins = certificate_pins(a["installationId"], control="uid" in a.get("control", {}))
         require(a.get("pins", pins) == pins, "Certificate pin diverso dall'URI")
         a["pins"] = pins
+    require("liveCatalog" not in site or ontopia_policy, "Serve la policy dei cataloghi")
     require(not semantic_service or ontopia_policy, "Serve --ontopia")
     if ontopia_policy is not None:
         from . import ontopia
