@@ -1025,7 +1025,7 @@ class Phases(unittest.TestCase):
         self.cfg["d213"] = dict(path=str(self.root / "d213.json"))
         photo = operation.window_snapshot(self.cfg, self.root, files)
         store.Journal(self.root / "123")
-        proposal = dict(gateway=photo, request=dict(until="2099-01-01T00:00:00Z"))
+        proposal = dict(gateway=photo, request=dict(run="123",until="2099-01-01T00:00:00Z"))
         store.save(self.root / "123/plan", proposal)
         store.save(self.root / "d213-active", dict(run="123", digest=mandate.digest(proposal)))
         self.enterContext(patch("d213.gateway_onboarding", return_value="onboarding"))
@@ -1143,6 +1143,14 @@ class Phases(unittest.TestCase):
         req["digest"] = mandate.intent(req)
         apply = dict(req, phase="apply", digest=self.phase(req)["digest"])
         return item, apply
+
+    def test_deadline_preserves_gateway_retry(self):
+        import d213
+        _, apply = self.planned_window()
+        with patch.object(d213,"STATE",self.root), patch.object(d213.time,"time",return_value=4200000000):
+            self.assertEqual(self.phase(apply)["status"],"RETRY")
+        self.assertFalse((self.root/apply["run"]/"gateway.apply.held").exists())
+        self.assertEqual(self.phase(apply)["status"],"APPLIED")
 
     def interrupted_window(self):
         item, apply = self.planned_window()

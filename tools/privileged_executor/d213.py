@@ -6,6 +6,22 @@ from pathlib import Path
 import re
 import time
 
+STATE = Path("/opt/ouf-a2/state")
+
+if __name__ == "__main__":
+    import fcntl
+    import os
+    import sys
+    if not sys.flags.isolated or os.geteuid() != 0:
+        sys.exit("Usare Python isolato come root sul server A2.")
+    installation = os.open(STATE.parent.parent, os.O_DIRECTORY)
+    try:
+        fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Installazione A2 in corso. Riprovare con gli stessi parametri.")
+        sys.exit(75)
+    sys.path.insert(0, str(STATE.parent / "lib"))
+
 from mandate import Held, digest, hex64, intent, need
 from module_release import bootstrap, contract, instance, operation
 from module_release.operation import confirm
@@ -35,12 +51,34 @@ RULES = {
 }
 
 
-def check_deadline(req):
+class WindowExpired(Held, TimeoutError):
+    # A2 refuses dispatch. An in-flight Gateway transaction must remain resumable.
+    public_context = "Finestra scaduta. Riaprire sullo stesso piano A2 e riprendere il run originale."
+
+
+def deadline(req):
     try:
         end = datetime.strptime(req["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         need(False, "WINDOW_DEADLINE_INVALID")
-    need(time.time() < end.timestamp(), "WINDOW_EXPIRED")
+    return end.timestamp()
+
+
+def check_deadline(req):
+    if time.time() < deadline(req):
+        return
+    run = req["run"]
+    need(re.fullmatch("[1-9][0-9]{0,19}", run), "WINDOW_RUN_DRIFT")
+    parent = STATE / run
+    renewal = parent / "next-window"
+    if not renewal.is_file():
+        raise WindowExpired("WINDOW_EXPIRED")
+    plan = read(parent / "plan")
+    record = read(renewal)
+    need(plan["request"] == dict(req, phase="plan", digest=intent(req))
+         and record["plan"] == digest(plan), "WINDOW_PARENT_DRIFT")
+    if time.time() >= deadline(record):
+        raise WindowExpired("WINDOW_EXPIRED")
 
 
 def guarded(proposal, action, *args):
@@ -231,6 +269,78 @@ def window_parent(cfg, state, req, run, get):
     return bind_window(cfg, state, req, origin)
 
 
+def database_receipts(parent, proposal, batch, cfg, module):
+    request = proposal["request"]
+    records = read(parent / "bootstrap.result")
+    group = read(parent / "apply.result")
+    peer = group["instanceReceipt"]
+    need(group["parent"] == digest(proposal) and records["batchSha256"] == digest(batch)
+         and records["instanceReceipt"] == peer and read(parent / "bootstrap.review")["request"] ==
+         dict(request, phase="bootstrap", digest=digest(group)), "WINDOW_DATABASE_DRIFT")
+    need(set(records["bootstrapReceipts"]) == set(MODULES) and set(group["plans"]) == set(MODULES),
+         "WINDOW_DATABASE_DRIFT")
+    for name in MODULES:
+        receipt = records["bootstrapReceipts"][name]
+        body = bootstrap.proposal(batch["databases"][name], peer)
+        need(body == group["plans"][name] and receipt == dict(body, status="CREATED", planSha256=digest(body),
+             roleOid=receipt["roleOid"], databaseOid=receipt["databaseOid"]), "WINDOW_DATABASE_DRIFT")
+        if cfg is not None and (name != "mcp" or module == "mcp"):
+            verify_profile(batch, cfg, name, receipt)
+    return records
+
+
+def reopen(cfg, state, run, pin, until):
+    """The custodian changes only the time limit. Keep every native claim and review."""
+    need(re.fullmatch("[1-9][0-9]{0,19}", run) and hex64(pin), "WINDOW_RUN_DRIFT")
+    parent = state / run
+    proposal = read(parent / "plan")
+    request = proposal["request"]
+    need(request["run"] == run and pin == digest(proposal), "WINDOW_PARENT_DRIFT")
+    batch = json.loads(bound(proposal["draft"]).read_bytes())
+    verify_transport(batch)
+    need(proposal == proposal_for(dict(cfg, d213=proposal["draft"]), request, batch, proposal.get("gateway"))
+         and read(parent / "plan.review")["request"] == request, "WINDOW_PARENT_DRIFT")
+    token = dict(run=run, digest=pin)
+    approvals = read(parent / "approvals")
+    if approvals:
+        need(approvals == ["apply"] and read(parent / "apply.review")["request"] ==
+             dict(request, phase="apply", digest=pin), "WINDOW_PARENT_DRIFT")
+    if (parent / "activated").exists() or (parent / "apply.result").exists():
+        need(approvals and read(parent / "activated") == token
+             and read(state / "d213-active") == token, "WINDOW_CLOSED")
+    else:
+        need(cfg.get("d213") == proposal["draft"], "WINDOW_PARENT_DRIFT")
+    if (parent / "apply.result").exists():
+        group = read(parent / "apply.result")
+        peer = instance.approved(batch["databases"]["mcp"])
+        need(group["parent"] == pin and group["instanceReceipt"] == peer and group["plans"] ==
+             {m:bootstrap.proposal(batch["databases"][m], peer) for m in MODULES}, "WINDOW_DATABASE_DRIFT")
+    if (parent / "bootstrap.result").exists():
+        profiles = cfg if "d213" not in cfg else None
+        records = database_receipts(parent, proposal, batch, profiles, None)
+        if (parent / "guard-retirement/detached.json").exists():
+            verify_retirement(parent, proposal)
+        for name in ORDER[2:]:
+            slot = parent / (name + ".run")
+            if not slot.exists():
+                continue
+            claim = read(slot)
+            need(claim["window"] == pin and claim["databases"] == digest(records), "WINDOW_RUN_DRIFT")
+            previous_steps(state, parent, name, cfg)
+            # A READY result can precede its installed pointer. The original
+            # apply owns the live recheck and publication of a missing pointer.
+            if name in ORDINARY and (state / ("module-" + name + ".installed")).exists():
+                need(name != "mcp", "WINDOW_ALREADY_USED")
+                previous_steps(state, parent, ORDER[ORDER.index(name)+1], cfg)
+    path = parent / "next-window"
+    before = read(path) if path.exists() else dict(plan=pin, until=request["until"])
+    need(before["plan"] == pin and deadline(dict(until=until)) > time.time(), "WINDOW_DEADLINE_INVALID")
+    if before["until"] == until:
+        return
+    need(deadline(before) <= time.time(), "WINDOW_STILL_OPEN")
+    save(path, dict(plan=pin, until=until, previous=before["until"]), replace=True)
+
+
 def bind_window(cfg, state, req, origin):
     parent = state / req["windowRun"]
     gateway_step = req.get("operation") == "gateway-release"
@@ -247,21 +357,7 @@ def bind_window(cfg, state, req, origin):
          and read(parent / "apply.review")["request"] == dict(request, phase="apply", digest=digest(proposal)),
          "WINDOW_PARENT_DRIFT")
     origin(parent, request)
-    records = read(parent / "bootstrap.result")
-    group = read(parent / "apply.result")
-    peer = group["instanceReceipt"]
-    need(group["parent"] == digest(proposal) and records["batchSha256"] == digest(batch)
-         and records["instanceReceipt"] == peer and read(parent / "bootstrap.review")["request"] ==
-         dict(request, phase="bootstrap", digest=digest(group)), "WINDOW_DATABASE_DRIFT")
-    need(set(records["bootstrapReceipts"]) == set(MODULES) and set(group["plans"]) == set(MODULES),
-         "WINDOW_DATABASE_DRIFT")
-    for name in MODULES:
-        receipt = records["bootstrapReceipts"][name]
-        body = bootstrap.proposal(batch["databases"][name], peer)
-        need(body == group["plans"][name] and receipt == dict(body, status="CREATED", planSha256=digest(body),
-             roleOid=receipt["roleOid"], databaseOid=receipt["databaseOid"]), "WINDOW_DATABASE_DRIFT")
-        if name != "mcp" or module == "mcp":
-            verify_profile(batch, cfg, name, receipt)
+    records = database_receipts(parent, proposal, batch, cfg, module)
     verify_retirement(parent, proposal)
     previous_steps(state, parent, module, cfg)
     if gateway_step:
@@ -399,7 +495,33 @@ def execute(cfg, state, req, review):
         result = dict(batchSha256=stamp, instanceReceipt=group["instanceReceipt"], bootstrapReceipts=receipts)
         confirm(directory, "bootstrap.result", result)
         return dict(status="CREATED", digest=digest(result), receipts={m: digest(r) for m, r in receipts.items()})
+    except WindowExpired:
+        raise
     except (Waiting, OSError):
         pending = dict(status="RETRY", digest=req["digest"], reason="DATABASE_UNAVAILABLE")
         confirm(directory, phase + ".retry", pending)
         return pending
+
+
+if __name__ == "__main__":
+    import argparse
+    from store import complete_policy, prepare_entry_environment, trusted
+    parser = argparse.ArgumentParser(description="Aprire la finestra successiva sullo stesso piano A2.")
+    parser.add_argument("run")
+    parser.add_argument("digest")
+    parser.add_argument("until")
+    args = parser.parse_args()
+    prepare_entry_environment()
+    try:
+        with trusted(STATE.parent / "lock", private=True).open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            reopen(complete_policy(STATE.parent), STATE, args.run, args.digest, args.until)
+    except (BlockingIOError, TimeoutError, Waiting):
+        print("A2 occupato o verifica rinviata. Ripetere lo stesso comando.")
+        sys.exit(75)
+    except (Held, contract.Held, OSError, KeyError, ValueError, TypeError) as error:
+        print("Finestra non aperta.", str(error) if isinstance(error, Held) else type(error).__name__,
+              "Verificare piano, ricevute, run attivo e scadenza UTC. Conservare i giornali.")
+        sys.exit(2)
+    print("Finestra aperta fino a", args.until, "per il piano", args.digest,
+          "Riprendere i lavori originali dal primo passo incompleto.")

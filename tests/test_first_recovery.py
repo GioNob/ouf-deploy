@@ -35,6 +35,32 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(recovery.os, "sysconf", create=True,
                                        side_effect=lambda key:4096 if key == "SC_PAGE_SIZE" else 1 << 19))
 
+    def test_power_cut_after_each_stop_effect(self):
+        for count in range(len(self.names) + 1):
+            with self.subTest(stopped=count):
+                self.assertEqual(self.ctl.run("boot","start",boot_id=str(uuid.uuid4()))["status"],"SUCCEEDED")
+                marker = recovery.request_stop(self.root)
+                plan = self.ctl.run("plan","stop")
+                marker = recovery.begin_stop(marker)
+                self.engine.changes.clear()
+                change = self.engine.change
+                def cut(*args):
+                    if len(self.engine.changes) == count:
+                        raise InterruptedError
+                    change(*args)
+                with patch.object(self.engine,"change",side_effect=cut):
+                    self.ctl.run("apply","stop",plan["planSha256"])
+                self.assertEqual(len(self.engine.changes),count)
+                # Process loss before the durable stopped transition, including
+                # loss after the final effect but before publication.
+                with patch.object(recovery,"lock_marker"):
+                    recovery.reconcile_stops(self.root)
+                self.assertTrue(marker.with_suffix(".cancelled").exists())
+                self.engine.changes.clear()
+                result = self.ctl.run("boot","start",boot_id=str(uuid.uuid4()))
+                self.assertEqual(result["status"],"SUCCEEDED")
+                self.assertEqual(len(self.engine.changes),count)
+
     def test_waiting_start_cannot_clear_a_later_stop(self):
         marker = self.root/"stopped"
         recovery.request_stop(self.root).replace(marker)

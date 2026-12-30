@@ -135,8 +135,16 @@ class Interruzioni(unittest.TestCase):
         batch.parent.mkdir(parents=True)
         (site/"public").mkdir()
         (site/"public/apisix.yaml").write_bytes(b"fixture")
+        # This fixture has UDP and etcd only. The MCP wait volumes and SQL
+        # probe are exercised separately in test_ripristina_a5.
+        self.use(patch.object(host.attese,"sources",return_value={}))
+        self.use(patch.object(host.attese,"recreate"))
+        self.use(patch.object(host.attese,"shared_probe"))
+        iam = dict(chain=str(self.root/"chain.pem"),certificate=str(site/"certificate.pem"))
+        for role, name in iam.items():
+            Path(name).write_text(role)
         cli.save(site/"inbox/sito.json",dict(postgres=dict(volume="pg"),
-                 access=dict(installationId=site.name,iamKind="existing-iam")))
+                 access=dict(installationId=site.name,iamKind="existing-iam",certificates=dict(iam=iam))))
         services = dict(udp=dict(name="fixture"),etcd=dict(name="etcd"))
         cli.save(batch,dict(recovery=dict(services=services),instanceReceipt=dict(postgresCid="pg",system="system"),
                  receipts={name:dict(database=name) for name in d213.MODULES}))
@@ -304,12 +312,16 @@ class Interruzioni(unittest.TestCase):
         self.assertEqual(excluded,[str(private)])
         host.module_mounts(policy,paths)
         data = dict(generation="test",units=[host.BOOT],enabled=[host.BOOT],paths=paths,
-                    revision="c"*40,executables=host.executables("test",machine),machine=machine,
-                    account={},transfer=dict(origin="a"*64),backup=dict(generation="test",sample=None),sample={},
+                    revision=policy["commit"],executables=host.executables("test",machine),machine=machine,
+                    account={},transfer=dict(origin="a"*64),backup=dict(generation="test",sample=None,recipients=["age1"+"x"*58]),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,"a"*64),catalogue=catalogue,receiptKeys=keys)
+        data["iam"] = host.iam_inventory(read_json(site/"inbox/sito.json")["access"]["certificates"]["iam"])
+        data["executables"].update(host.archived_iam(data))
         archive = self.root/"fixture.tar"
         self.use(patch.object(host,"selected",return_value=paths))
         pin = self.offline_copy(site,data,archive)
+        self.assertTrue(data["rescue"]["iam"]["chain"]["external"])
+        self.assertFalse(data["rescue"]["iam"]["certificate"]["external"])
         self.assertEqual(wakes,[True])
         wakes.clear()
         stream = SimpleNamespace(size=archive.stat().st_size,open=lambda:archive.open("rb"))
@@ -673,7 +685,7 @@ class Interruzioni(unittest.TestCase):
             log.append(args[0])
             if args[0].endswith("accendi") and log.count(args[0]) < 3:
                 raise Held("READINESS_NOT_UP")
-            return "inactive" if "show" in args else ""
+            return "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
         self.use(patch.object(host,"command",command))
         self.use(patch.object(identity,"maintenance_lock",lock))
         delay = self.use(patch.object(host.time,"sleep"))
@@ -689,7 +701,7 @@ class Interruzioni(unittest.TestCase):
     def test_operator_stop_wins(self):
         cli.save(host.RESUME,self.info["enabled"])
         host.recovery.stopping.return_value = True
-        with patch.object(host,"command"), patch.object(host,"wake") as wake:
+        with patch.object(host,"command",return_value="active"), patch.object(host,"wake") as wake:
             host.restart_until_ready(None)
             wake.assert_not_called()
         self.assertFalse(host.RESUME.exists())
@@ -698,11 +710,13 @@ class Interruzioni(unittest.TestCase):
         media, code, site = [self.root/name for name in ("media","deploy","site")]
         paths = list(map(str,[media,code,site]))
         machine = dict(generation="test",iamKind="keycloak-ouf",paths=dict(root=str(site)))
+        self.use(patch.object(host.attese,"recreate"))
+        self.use(patch.object(host.attese,"shared_probe"))
         data = dict(self.info, generation="test", units=self.info["enabled"], paths=paths,
                     revision="c"*40, executables=host.executables("test",machine), machine=machine, account={}, transfer=dict(origin="a"*64),
                     backup=dict(generation="test",sample=None),sample={},
                     witnesses=dict.fromkeys(cli.CHECKS,"a"*64),
-                    receiptKeys={},catalogue=dict(databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
+                    receiptKeys={},catalogue=dict(waitSources={},databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
                         generation={},policySha256=identity.digest(dict(modules={})),receiptKeysSha256=identity.digest({})))
         self.use(patch.object(identity,"read",return_value=dict(modules={})))
         self.use(patch.object(host,"release_generation",return_value={}))

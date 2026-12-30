@@ -276,14 +276,14 @@ gh workflow run gateway-release.yml -f action=release -f window_run="${WINDOW_RU
 
 In `AVVIO` si amministrano i permessi. Chatbot e pagine complete restano chiusi. Se compare una richiesta di revisione separata del Gateway, verifica le differenze nella [procedura tecnica](OUF_FINESTRA_TECNICA.md#gateway-privato-al-passo-11).
 
-**In caso di interruzione, per tutti i lavori GitHub** leggi prima il run in Actions. Se esiste già usa il suo ID in `RUN`. La seconda riga vale solo per un esito `RETRY` dello stesso piano ancora valido.
+**In caso di interruzione, per tutti i lavori GitHub** leggi prima il run in Actions. Se esiste già usa il suo ID in `RUN`. La seconda riga vale per `RETRY` sul piano valido o dopo la riapertura confermata della stessa installazione.
 
 ```sh
 gh run view "${RUN:?}"
 gh run rerun "${RUN:?}" --failed
 ```
 
-Se il lavoro è in coda, controlla il runner. Con stato incerto, rifiuto o finestra scaduta conserva ricevute e giornali e fai verificare gli effetti. Non inviare un duplicato. [Decisioni della finestra](OUF_FINESTRA.md).
+Se il lavoro è in coda, controlla il runner. Se compare `WINDOW_EXPIRED`, il custode apre la [finestra successiva](OUF_FINESTRA_TECNICA.md#finestra-successiva) con il run delle banche, l'impronta del piano e la nuova fine UTC. Riprendi solo i job falliti del run interrotto. Con stato incerto o rifiuto conserva ricevute e giornali e verifica gli effetti. Non inviare un duplicato. [Decisioni della finestra](OUF_FINESTRA.md).
 
 ## Permessi
 
@@ -530,7 +530,9 @@ Deve risultare `ouf-platform-start.service`. Il [vecchio avviatore](OUF_ACCENDI_
 | Spegnere OUF lasciando acceso il server | `ouf-spegni --prova` poi `ouf-spegni` | Attendi `PLAN_READY` e poi `SUCCEEDED`. Il fermo esplicito persiste anche al riavvio del server. |
 | Accendere OUF | `ouf-accendi --prova` poi `ouf-accendi` | Attendi `PLAN_READY`. Solo l'accensione esplicita rimuove il fermo completato. Verifica `SUCCEEDED`, poi `ouf-stato`. |
 | Riavviare OUF | `ouf-spegni` poi, solo a fermo riuscito, `ouf-accendi` | Controlla salute e accesso. Se compare `FERMO` o `HELD` leggi il motivo e il giornale. Conserva le ricevute. |
-| Riavviare il server | `systemctl reboot` nella finestra concordata | Dopo il ritorno verifica i comandi sopra. Se avevi chiesto il fermo di OUF, accendilo esplicitamente. |
+| Riavviare il server | `systemctl reboot` nella finestra concordata | Dopo il ritorno verifica i comandi sopra. Se il fermo era completato, accendi OUF esplicitamente. |
+
+Lo spegnimento passa da **richiesto** durante l'attesa e il piano a **in corso** durante l'esecuzione, poi a **fermo** solo dopo il successo. Un errore porta ad **annullato**. Se il processo muore, al successivo avvio il sistema riconosce le richieste rimaste senza proprietario e le annulla. Un altro spegnimento ancora attivo conserva la precedenza. Dopo un errore verifica il motivo e usa `ouf-accendi` anche se lo spegnimento è rimasto a metà. Con 75 attendi e riprova. Non modificare i marcatori.
 
 Il guardiano controlla le uscite inattese. Per un guasto consulta
 
@@ -579,8 +581,11 @@ git fetch --no-tags "$KIT_NUOVO/codice.bundle" HEAD &&
   test "$(git rev-parse FETCH_HEAD)" = "${REV:?}" &&
   git switch --detach "$REV" || exit 2
 python3 -B -m tools.module_release.aggiorna riallinea "$KIT_NUOVO" "$CAMBIO" --sha256 "$IMPRONTA" &&
+  python3 -I -B scripts/a5/services.py checkout "${SERVIZI:?}" "$REV" &&
   python3 -I -B scripts/install-ouf-a2.py plan "$CAMBIO/distributore.json"
 ```
+
+Il passo `checkout` usa il file `SERVIZI` della generazione installata. Ripristina i permessi dei file tracciati e delle loro cartelle, lascia invariati i file privati fuori indice e controlla i cinque pacchetti di `codeRoot`. Se fallisce correggi il percorso o il clone e ripeti prima del piano A2.
 
 Controlla che il profilo conservi moduli, firme e rilasci e cambi solo `commit`. Confronta `$CAMBIO/routes.json` con `$KIT_NUOVO/ingressi/routes.json`. Dopo approvazione usa il `planSha256` in `PIANO`.
 
@@ -662,6 +667,8 @@ Verifica tutte e tre le righe `active`. Annota `folder`, `pin` e `revision`. Con
 journalctl -u ouf-salvataggio.service -u ouf-salvataggio-ripresa.service --no-pager
 ```
 
+Con `ATTESA copertura incompleta` il giornale elenca le unità mancanti. La ripresa automatica riprova quelle unità e verifica che siano attive. Controlla `journalctl -u ouf-salvataggio-ripresa.service` e lo stato delle unità indicate. Attendi la conferma prima di usare la copia.
+
 Il servizio di copia riprova dopo 15 minuti per gli esiti 75 e 76. Con 76 controlla se la copia locale di OntoPiA è in fase di cambio o è cambiata durante i controlli. Conserva i parziali e lascia lavorare la ripresa. Per un errore persistente verifica spazio e operazioni concorrenti prima di programmare un altro fermo.
 
 **Fuori macchina**, sul PC del custode nel clone fidato, usa l’alias SSH del custode con le tre autorizzazioni sudo del passo 6. Imposta `CARTELLA` e `PIN` ai valori `folder` e `pin` annotati sul server. `COPIE` è una cartella dedicata esistente. `IDENTITA` è il percorso della chiave privata esterna. Imposta `GEN` anche qui.
@@ -681,11 +688,11 @@ python3 -I -B scripts/a5/ripristina.py verifica "$COPIE/$CARTELLA" "$IDENTITA" "
 Attendi `"OK"`. Conserva insieme i tre file `manifest.json`, `host-files.age` e `docker-inventory.age`. Conserva a parte anche il clone completo alla revisione indicata, la chiave e le istruzioni per la rete. Sul server verifica la conferma con
 
 ```sh
-python3 -I -B scripts/a5/ripristina.py controlla
-ouf-salute leggi
+python3 -I -B scripts/a5/ripristina.py controlla --attesa "${CARTELLA:?}" "${PIN:?}" &&
+  ouf-salute leggi
 ```
 
-`OFFHOST_OVERDUE` richiede di verificare la prima conferma o l'età di copia e conferma. La soglia è 48 ore. Ripetere la verifica locale non ringiovanisce una copia.
+Confronta `folder` e `pin` restituiti con quelli annotati. Il codice 75 rinvia il controllo. Attendi e ripeti con gli stessi riferimenti. Senza `--attesa` il controllo orario verifica la conferma più recente. `OFFHOST_OVERDUE` richiede di verificare la prima conferma o l'età di copia e conferma. La soglia è 48 ore. Ripetere la verifica locale non ringiovanisce una copia.
 
 Se era già programmato il vecchio comando con il percorso remoto, conserva la configurazione precedente e sostituiscila con quella della nuova revisione. Su Linux disattiva il timer utente e archivia fuori dalla directory delle unità i due file `ouf-prelievo-$GEN.service` e `ouf-prelievo-$GEN.timer` dopo averne verificato la proprietà. Su Windows esporta e ritira la precedente attività `OUF-prelievo-$Generazione`.
 
@@ -709,7 +716,9 @@ Controlla `Prelievo programmato alle 07:30` e la prima esecuzione. Il timer pers
 
 1. Isola il vecchio server. Evita che le due macchine ricevano scritture. Per una prova usa una rete separata anche dopo la riapertura automatica.
 2. Prepara una nuova Debian 13 amd64 pulita con Python 3.13, Git, age, GNU tar, OpenSSL, nftables, systemd, `ip` e ora sincronizzata. Riproduci nome, indirizzo, DNS e risoluzione locale della consegna. Devono essere disponibili gli identificativi utente e gruppo originari. Prevedi spazio per estrarre l'archivio e destinazioni sul filesystem della radice con attributi estesi.
-3. Da root usa il clone completo pulito della revisione `revision`, esterno alle directory da ripristinare. Monta temporaneamente il supporto privato. `COPIA` è il percorso assoluto della cartella verificata. `IDENTITA` indica il file privato protetto con modo 0600. Usa il `PIN` conservato separatamente.
+3. Da root usa il clone completo pulito della revisione `revision`, esterno alle directory da ripristinare. Monta temporaneamente il supporto privato. `COPIA` è il percorso assoluto della cartella verificata. `IDENTITA` indica il file privato protetto con modo 0600. Usa il `PIN` conservato separatamente. Il file della chiave, il programma age e lo script del clone devono essere file regolari di root con un solo collegamento. Tutte le cartelle superiori devono appartenere a root e impedire la scrittura a gruppo e altri. Evita collegamenti simbolici.
+
+4. Con IAM esterno leggi `rescue.iam` nel manifesto verificato. Per catena e certificato, conserva a parte i file con `external=true` e ripristinali ai percorsi originali prima del controllo. Le impronte dei file inclusi vengono confrontate durante la lettura dell'archivio. Il ripristino ricontrolla entrambi i file prima di avviare i servizi.
 
 ```sh
 git rev-parse HEAD
@@ -721,7 +730,7 @@ Controlla la distinta `rescue` di `manifest.json`. Indica revisione, impronta de
 
 `controlla-destinazione` apre i due archivi e controlla codice, sistema, nome, rete, ora, account, percorsi e spazio prima di creare il giornale. Verifica a parte il supporto per attributi estesi e la disponibilità dell’eventuale IAM esterno. Confronta la revisione prima di procedere. Attendi `"OK"` per ciascun comando Python. La ricostruzione recupera motore, dati, codice, configurazione, identità locali e giornali. Controlla i servizi e i campioni presenti nella copia prima di riaprire gli ingressi. I campioni assenti alla cattura non sono provati.
 
-Se si interrompe lascia clone, copia e identità agli stessi percorsi. Rimonta il supporto se richiesto. Dopo l'attivazione della ripresa il servizio riparte dal giornale. Per un arresto prima di quella fase correggi la causa e ripeti con gli stessi input. Non eseguire anche l'installazione iniziale.
+Se si interrompe lascia clone, copia e identità agli stessi percorsi. Rimonta il supporto se richiesto. Dopo l'attivazione della ripresa il servizio riparte dal giornale. Con copertura incompleta verifica le unità elencate e attendi la ripresa automatica prima di considerare conclusa la ricostruzione. Per un arresto prima di quella fase correggi la causa e ripeti con gli stessi input. Non eseguire anche l'installazione iniziale.
 
 ```sh
 journalctl -u ouf-salvataggio-ripresa.service -b --no-pager

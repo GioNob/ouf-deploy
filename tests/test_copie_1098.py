@@ -32,6 +32,88 @@ class Guasti(unittest.TestCase):
         self.info = dict(enabled=[host.BOOT,"ouf-guardian.timer"])
         self.pin = "a"*64
 
+    def test_exact_confirmation(self):
+        record = dict(folder="1"*20,pin=self.pin,when=cli.time.time(),captured=cli.time.time())
+        cli.save(cli.ACK,record)
+        with patch.object(cli,"locked",return_value=ExitStack()), patch.object(cli,"integrity"):
+            for folder,pin in [(record["folder"],"b"*64),("2"*20,self.pin)]:
+                self.assertEqual(cli.main(["controlla","--attesa",folder,pin]),2)
+            self.assertEqual(cli.run(["controlla","--attesa",record["folder"],self.pin]),record)
+
+    def test_clone_custody_before_preflight(self):
+        with patch.object(cli,"locked",return_value=ExitStack()), patch.object(cli,"private_identity"), \
+                patch.object(cli,"custody") as check, patch.object(cli,"ROOT",self.root/"absent"), \
+                patch.object(cli.cold,"opened") as opened, patch.object(host,"preflight"):
+            opened.return_value.__enter__.return_value = ({},None)
+            cli.run(["controlla-destinazione",str(self.root),"key",self.pin,"--age",sys.executable])
+            check.assert_any_call(cli.SCRIPT)
+
+    def test_iam_pins(self):
+        paths = {k:str(self.root/k) for k in ("chain","certificate")}
+        for name,path in paths.items():
+            Path(path).write_text(name)
+        info = dict(paths=[],machine=dict(iamKind="existing-iam"))
+        info["iam"] = host.iam_inventory(paths)
+        host.verify_iam(info)
+        Path(paths["chain"]).write_text("different")
+        with self.assertRaises(Held):
+            host.verify_iam(info)
+
+    def test_auxiliary_inactive(self):
+        with patch.object(host,"command",return_value="inactive"):
+            with self.assertRaises(BlockingIOError):
+                host.auxiliaries(self.info["enabled"])
+
+    def test_code_only(self):
+        from scripts.a5 import destinazione
+        code = self.root/"tools/example.py"
+        code.parent.mkdir()
+        code.touch()
+        (self.root/"private").touch()
+        with patch.object(Path,"chmod",autospec=True) as chmod:
+            destinazione.normalize_checkout(self.root, ["tools/example.py"])
+            chmod.assert_any_call(code,0o644)
+            self.assertNotIn(self.root/"private",[c.args[0] for c in chmod.call_args_list])
+
+    def test_realign_checks_installed_packages(self):
+        from scripts.a5 import services
+        item = object.__new__(services.Host)
+        item.site = dict(access=dict(codeRoot=str(self.root)))
+        rev = "f"*40
+        with patch.object(services,"REPO",self.root), patch.object(services,"trusted",return_value=self.root), \
+                patch.object(services,"run",side_effect=[rev,"","tools/fixture.py\0"]), \
+                patch("scripts.a5.destinazione.normalize_checkout") as normalize, \
+                patch("tools.site_profile.operations.check_code_root") as verify:
+            item.realign_checkout(rev)
+            normalize.assert_called_once_with(self.root,["tools/fixture.py"])
+            self.assertEqual({Path(c.args[0]).name for c in verify.call_args_list},
+                             {"cert_autorenew","site_profile","storage","site_health","capture"})
+
+    def test_separate_emergency(self):
+        doc = Path("docs/OUF_CERTIFICATI.md").read_text(encoding="utf8")
+        for block in doc.split("```")[1::2]:
+            self.assertFalse("ouf-certificati rinnova" in block and "ouf-certificati ritorna" in block)
+
+    def test_interrupted_stop(self):
+        recovery = host.recovery
+        lock = self.use(patch.object(recovery, "lock_marker"))
+        for phase in ("requested","running","stopped","cancelled"):
+            with self.subTest(phase):
+                marker = recovery.request_stop(self.root)
+                if phase != "requested":
+                    marker = recovery.begin_stop(marker)
+                if phase in ("stopped","cancelled"):
+                    recovery.finish_stop(marker, phase == "stopped")
+                if phase in ("requested","running"):
+                    lock.side_effect = BlockingIOError
+                    recovery.reconcile_stops(self.root)
+                    self.assertTrue(recovery.stopping(self.root))
+                    lock.side_effect = None
+                recovery.reconcile_stops(self.root)
+                self.assertEqual(recovery.stopping(self.root),phase=="stopped")
+                stopped = self.root/"stopped"
+                recovery.resume_after_stop(self.root, stopped.stat() if stopped.exists() else None)
+
     def test_registered_runner(self):
         from scripts.a5 import destinazione
         key = "age1"+"x"*58
@@ -136,18 +218,26 @@ class Guasti(unittest.TestCase):
         from tools.site_health import site
         policy = self.root/"journal/policy/status.json"
         policy.parent.mkdir(parents=True)
+        self.use(patch.object(host,"current_boot",return_value="boot"))
         def command(*args, **kwargs):
             if "ouf-permessi-csv.service" in args:
                 cli.save(policy, dict(state="REVIEW", reason="Permesso tecnico revocato o identità di servizio diversa"))
                 raise TimeoutError
+            return "active"
         cli.save(host.RESUME, [host.BOOT,"ouf-permessi-csv.service","ouf-guardian.timer"])
         with patch.object(host, "command", side_effect=command) as run, \
                 patch.object(host.time,"sleep", side_effect=AssertionError("retry")):
+            with self.assertRaises(host.IncompleteCoverage):
+                host.restart_until_ready((1,2))
+            self.assertEqual(cli.read_json(host.RESUME)["pending"],["ouf-permessi-csv.service"])
+            run.side_effect = None
+            run.return_value = "active"
             host.restart_until_ready((1,2))
         self.assertFalse(host.RESUME.exists())
+        self.assertEqual(sum("/usr/local/sbin/ouf-accendi" in c.args for c in run.call_args_list),1)
         self.assertEqual(cli.read_json(policy)["state"], "REVIEW")
         self.assertIn("revocato", site.permissions(self.root).cause)
-        self.assertEqual(sum("ouf-guardian.timer" in call.args for call in run.call_args_list), 1)
+        self.assertEqual(sum("ouf-guardian.timer" in call.args and "start" in call.args for call in run.call_args_list), 1)
 
     def test_pc_identity_before_delivery(self):
         from scripts.a5 import consegna
@@ -365,7 +455,7 @@ class Guasti(unittest.TestCase):
     def test_busy_hourly_deferred(self):
         with patch.object(cli,"locked",side_effect=BlockingIOError):
             for _ in range(2):
-                self.assertEqual(cli.main(["controlla"]),0)
+                self.assertEqual(cli.main(["controlla"]),75)
         unit = cli.units(Path("/opt/test"))[host.UNITS/(cli.NAME+"-controllo.service")]
         self.assertNotIn(b"OnFailure",unit)
 

@@ -167,16 +167,56 @@ def recipient_pin(key):
     return sha(" ".join(key.split()[:2]).encode())
 
 
+def iam_inventory(paths):
+    require(set(paths) == {"chain", "certificate"}, "IAM_INVENTORY")
+    result = {}
+    for key, name in paths.items():
+        path = Path(name)
+        custody(path)
+        result[key] = dict(path=name, sha256=digest_file(path))
+    return result
+
+
+def archived_iam(data):
+    # cold.inspect compares these bytes while streaming the archive before extraction.
+    return {entry["path"].lstrip("/"):entry["sha256"] for entry in data.get("iam", {}).values()
+            if any(Path(entry["path"]).is_relative_to(root) for root in data["paths"])}
+
+
+def verify_iam(data, *, restored=False):
+    if data["machine"]["iamKind"] != "existing-iam":
+        return
+    entries = data.get("iam", {})
+    require(set(entries) == {"chain", "certificate"}, "IAM_INVENTORY")
+    for item in entries.values():
+        path = Path(item["path"])
+        require(path.is_absolute() and ".." not in path.parts and identity.HEX.fullmatch(item["sha256"]),
+                "IAM_INVENTORY")
+        if not restored and any(path.is_relative_to(base) for base in data["paths"]):
+            continue
+        if not path.exists():
+            print("Materiale IAM assente. Ripristinare catena e certificato nei percorsi inventariati.", file=sys.stderr)
+            raise BlockingIOError("IAM_MISSING")
+        custody(path)
+        require(digest_file(path) == item["sha256"], "IAM_MATERIAL_CHANGED")
+
+
 def materials(info):
-    return dict(version=1, revision=info["revision"],
+    iam = {}
+    if "iam" in info:
+        entries = info["iam"]
+        require(set(entries) == {"chain", "certificate"}, "IAM_INVENTORY")
+        included = archived_iam(info)
+        iam["iam"] = {key:dict(row, external=row["path"].lstrip("/") not in included)
+                      for key,row in entries.items()}
+    return dict(version=1, revision=info["revision"], **iam,
                 recipient=recipient_pin(info["backup"]["recipients"][0]),
                 signatures=sorted({sha(bytes.fromhex(der)) for name, der in info["receiptKeys"].items()
                                    if name != "transitions"}),
                 external=["manifest-pin", "clean-deploy-checkout", "decryption-identity", "original-network"],
                 included=["host-files.age", "docker-inventory.age", "public-receipt-keys"],
                 regenerate=["private-receipt-keys"],
-                afterRestore=["ssh-access", "tls-renewal", "runner-registration-if-used",
-                              "external-iam-if-used"])
+                afterRestore=["ssh-access", "tls-renewal", "runner-registration-if-used"])
 
 
 def verify_signatures(rescue, keys):
@@ -422,14 +462,25 @@ def wake(enabled, locks=None):
     auxiliaries(enabled)
 
 
-def auxiliaries(enabled):
-    # L'osservatore scrive REVIEW prima di uscire con 2. Non rieseguire
-    # l'accensione né sovrascrivere la decisione per quell'esito.
+class IncompleteCoverage(BlockingIOError):
+    def __init__(self, units):
+        self.units = units
+        super().__init__("INCOMPLETE_COVERAGE")
+
+
+def auxiliaries(enabled, *, pending=None):
+    missing = []
     for unit in companions(enabled):
         try:
-            command("systemctl", "start", unit, wait=True, timeout=90)
-        except Exception as exc:
-            print("Servizio ausiliario da verificare", unit, type(exc).__name__, file=sys.stderr)
+            if pending is None or unit in pending:
+                command("systemctl", "start", unit, wait=True, timeout=90)
+            if command("systemctl", "show", unit, "-p", "ActiveState", "--value") == "active":
+                continue
+        except (OSError, subprocess.SubprocessError, Held):
+            pass
+        missing.append(unit)
+    if missing:
+        raise IncompleteCoverage(missing)
 
 
 def resume(locks=None):
@@ -443,6 +494,10 @@ def resume(locks=None):
         with maintenance_lock(site=True) as owned:
             return restart_until_ready(owned)
     restart_until_ready(locks)
+
+
+def current_boot():
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() if os.name == "posix" else None
 
 
 def restart_until_ready(locks):
@@ -461,20 +516,26 @@ def restart_until_ready(locks):
             recovery.COPY_PAUSE.unlink(missing_ok=True)
             # Il registro salute è nell'archivio. Solo a tar chiuso può tornare
             # a scrivere, anche se wake deve ancora riprovare per ore.
-            if "ouf-salute.timer" in enabled:
+            retry_units = isinstance(marker, dict) and marker.get("pending") and marker["boot"] == current_boot()
+            if not retry_units and "ouf-salute.timer" in enabled:
                 try:
                     command("systemctl", "start", "ouf-salute.timer", wait=True, timeout=15)
                 except Exception:
                     # Non subordinare la riaccensione al monitor. wake riprova
                     # anche il timer insieme agli altri servizi.
                     print("Timer salute in attesa di riavvio", file=sys.stderr)
-            if recovery.stopping("/var/lib/ouf-platform/receipts"):
+            if retry_units:
+                auxiliaries(enabled, pending=marker["pending"])
+            elif recovery.stopping(identity.RECEIPTS):
                 # Anche lo spegnimento esplicito ha bisogno del motore.
                 command("systemctl","start","containerd.service","docker.service", wait=True)
                 auxiliaries(enabled)
             else:
                 wake(enabled, locks)
             ripresa.transition(RESUME, "IDLE", woken=True)
+        except IncompleteCoverage as exc:
+            ripresa.transition(RESUME, "WAKE", failure=str(exc), pending=exc.units, boot=current_boot())
+            raise
         except Exception as exc:
             safe = isinstance(exc,WakeFailure) or (isinstance(exc, Held)
                                                   and re.fullmatch("[A-Z0-9_]{1,64}",str(exc)))
@@ -548,6 +609,9 @@ def backup(cfg, folder):
     for name in (*m.material_groups(machine["iamKind"]), "ca.pem", "truststore",
                  "servizi/etcd-data/member/snap/db", "servizi/live/d213.json"):
         require((root/name).is_file() and not (root/name).is_symlink(), "MISSING_MATERIAL")
+    if machine["iamKind"] == "existing-iam":
+        info["iam"] = iam_inventory(site["access"]["certificates"]["iam"])
+        info["executables"].update(archived_iam(info))
     store = site["access"]["storage"]
     require(Path(store["root"]).is_relative_to(root) and
             any((Path(store["root"])/store["dataDir"]).iterdir()), "MISSING_STORAGE")
@@ -575,7 +639,7 @@ def stopped_copy(cfg, folder, info):
             # Il rilascio successivo può partire solo dopo la seconda misura.
             verify_site(generation(info["generation"]), info, restoring=False)
             return pin
-    except MirrorBusy:
+    except (MirrorBusy, IncompleteCoverage):
         raise
     except BlockingIOError:
         # Il timer potrebbe avere acquisito i blocchi fra misura e prenotazione.
@@ -596,7 +660,8 @@ def check_mirror(info):
 
 def capture_locked(cfg, folder, info, locks):
     enabled = info["enabled"]
-    require(not recovery.stopping("/var/lib/ouf-platform/receipts"), "STOP_REQUESTED")
+    recovery.reconcile_stops(identity.RECEIPTS)
+    require(not recovery.stopping(identity.RECEIPTS), "STOP_REQUESTED")
     check_mirror(info)
     excluded = []
     if "catalogue" in info:
@@ -715,6 +780,7 @@ def inventory(data):
             and identity.digest(data["receiptKeys"]) == catalogue.get("receiptKeysSha256"),
             "SIGNATURE_INVENTORY")
     if "rescue" in data:
+        require(("iam" in data) == (data["machine"]["iamKind"] == "existing-iam"), "IAM_INVENTORY")
         require(data["rescue"] == materials(data), "RESCUE_INVENTORY")
         verify_signatures(data["rescue"], data["receiptKeys"])
     kind = data["machine"]["iamKind"]
@@ -789,10 +855,11 @@ def cleanup_finished(pin):
 def destination(data):
     inventory(data)
     require(data.get("revision") == revision(), "DEPLOY_REVISION")
+    verify_iam(data)
     gen = data["generation"]
     root = generation(gen)
     machine = data["machine"]
-    require(data.get("executables") == executables(gen,machine), "DEPLOY_EXECUTABLES")
+    require(data.get("executables") == (archived_iam(data) | executables(gen,machine)), "DEPLOY_EXECUTABLES")
     m.validate(machine)
     require(machine["generation"] == gen and machine["paths"]["root"] == str(root), "A5_MACHINE")
     paths = list(map(Path, data["paths"]))
@@ -872,9 +939,25 @@ def restore(data, tar, pin, schedule, *, arm=None):
     # abilitata finché il confronto non ha una ricevuta persistente.
     if "verified" not in journal.state["done"]:
         ingress(root, True)
+    if machine["iamKind"] == "existing-iam":
+        site = read_json(root/"inbox/sito.json")
+        require(site["access"]["certificates"]["iam"] == {k:v["path"] for k,v in data["iam"].items()},
+                "IAM_INVENTORY")
+        verify_iam(data, restored=True)
     journal.step("services", lambda: activate(machine, data["enabled"]))
     journal.step("iam-probe", lambda: attese.shared_probe(root, data["catalogue"]["generation"], command))
-    wake(data["enabled"])
+    try:
+        pending = journal.state.get("coverage")
+        if pending and pending["boot"] == current_boot():
+            auxiliaries(data["enabled"], pending=pending["units"])
+        else:
+            wake(data["enabled"])
+    except IncompleteCoverage as exc:
+        journal.state["coverage"] = dict(boot=current_boot(), units=exc.units)
+        save(JOURNAL, journal.state)
+        raise
+    if journal.state.pop("coverage", None):
+        save(JOURNAL, journal.state)
     journal.step("verified", lambda: verify_site(root, data))
     def signing():
         policy = identity.read(identity.EXECUTOR/"profile.json")

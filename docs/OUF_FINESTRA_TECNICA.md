@@ -60,6 +60,18 @@ Dopo il bootstrap usare i comandi aggiornati di `operations plan`. Il parametro 
 4. Al passo 18 avviare il solo workflow Gateway con `action=open-chatbot`. La distinta genera `ouf.semantic.discovery.selfcheck.{kind,intent,iri}` da `policy.search` e `tenant` dal sito. Semantic esegue il lavoro interno per generazione e frame. Il piano controlla la nuova banca, il catalogo ACKED, la richiesta del soggetto riservato, la chiave e le impronte, il candidato RDF del mirror e l’audit. Una prova assente o in corso lascia AVVIO e fa riprovare il job entro 35 minuti. Una prova fallita ferma il piano prima della revisione.
 5. Confermare una volta l’impronta del piano. Prima di scrivere, il gestore rilegge distinta, generazione, frame, prova e destinazioni. Una differenza ferma l’apertura. Una scrittura fallita attiva il ripristino di AVVIO tramite il giornale. Un guasto temporaneo mantiene la stessa approvazione durante la ripresa. Dopo la pratica privata eseguire `ontopia_check` con source e bundle della pratica per gli ACK UDP e Ingestion. La decisione Internet resta separata.
 
+### Finestra successiva
+
+Se la scadenza interrompe il lavoro dopo il piano, conserva `WINDOW_RUN` del workflow delle banche e il digest `PIANO` della sua revisione apply. Il custode concorda la nuova fine UTC `END` e sul server, da root, esegue
+
+```sh
+python3 -I -B /opt/ouf-a2/lib/d213.py "${WINDOW_RUN:?}" "${PIANO:?}" "${END:?}"
+```
+
+A2 prende il blocco dell'esecutore, ricostruisce il piano, confronta le approvazioni presenti, l'attivazione e le ricevute già pubblicate. Registra la scadenza successiva separatamente senza riscrivere il piano. Il comando è ripetibile con gli stessi dati. Con 75 attendi e ripeti. Una finestra chiusa da un ritorno resta chiusa. Se cambia l'oggetto approvato occorrono un nuovo piano e la relativa approvazione.
+
+Dopo la conferma riprendi i soli job falliti del run interrotto con `gh run rerun "$RUN" --failed`. Mantieni l'input originale e `window_run`. Se mancava la prima approvazione, completala. Le approvazioni acquisite rimangono valide per lo stesso piano. Ogni fase riconcilia gli effetti incompleti con il proprio giornale e verifica la scadenza prima di scrivere. Se manca persino il piano, verifica che non esistano effetti prima di iniziare una nuova pianificazione.
+
 ### Gateway privato al passo 11
 
 Al passo 6 A2 legge con il canale amministrativo già configurato i sei inventari gestiti da Gateway. Vincola nel piano generazione, profilo, puntatore, impronta delle liste complete, predecessore, proiezione AVVIO e ritiri dichiarati. `gateway-return.json` identifica il predecessore. Possono esistere soltanto sue risorse conformi comprese nella nuova proiezione o nei ritiri. Le altre devono mancare. Le liste includono anche i campi opachi e i tempi restituiti da APISIX. GitHub mostra solo l’impronta. Conservare i file del DRAFT accanto a `d213.json`.
@@ -140,7 +152,7 @@ Le opzioni sono facoltative e indipendenti salvo la coppia review/proof. Usare g
 
 La prova di ritorno usa `release.separate_return` e la revisione indipendente delle osservazioni. `returnAvailable` vale alla data della prova, non garantisce disponibilità in tempo reale. Bloccare ingressi, isolare i nuovi writer, mantenere revoche e ACK. Invertire solo il prefisso installato, rileggendo dopo ogni ritorno. Ripristinare listener e binding ai vecchi archivi e verificare identità, SQL, permessi e prova applicativa prima di riaprire. Nessun downgrade o cancellazione.
 
-Per RETRY riprendere i soli job falliti con `gh run rerun "$RUN" --failed`. WINDOW_EXPIRED e WINDOW_CLOSED fermano la derivazione. Non rinnovare il termine modificando il giornale. Se manca la ricevuta di un effetto già richiesto, conservare il giornale e riconciliare il run prima di procedere.
+Per RETRY riprendere i soli job falliti con `gh run rerun "$RUN" --failed`. Con `WINDOW_EXPIRED` usa la [finestra successiva](#finestra-successiva). `WINDOW_CLOSED` impedisce di proseguire una finestra ritirata. Non rinnovare il termine modificando il giornale. Se manca la ricevuta di un effetto già richiesto, conservare il giornale e riconciliare il run prima di procedere.
 
 Ogni riga indica la ripresa. Codice 75 significa attesa e nuova lettura con gli stessi input. Codice 2 indica materiali assenti o incoerenti. Non ripetere dispatch o claim. Il percorso applicativo del banco può richiedere una ripresa manuale. Mancano ricevute uniformi per isolamento, decisioni esterne e pubblicazione reale. Verificarle prima del verbale.
 

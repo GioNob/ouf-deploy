@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Operator CLI, also installed as the archive's __main__.py."""
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import sys
@@ -35,6 +36,9 @@ def main():
         inherited = os.environ.get("OUF_COPY_SITE_FD")
         fd = os.open(args.receipts, os.O_DIRECTORY) if inherited is None else int(inherited)
         require(os.path.samestat(os.fstat(fd), Path(args.receipts).stat()), "SITE_LOCK_CHANGED")
+        recovery = None
+        owner = ExitStack()
+        stop = None
         try:
             fallback = dict(schema="ouf.platform-restart-receipt.v1", mode=args.mode, action=action,
                             startedAt=stamp(), status="HELD", level=None, container=None, events=[],
@@ -45,8 +49,8 @@ def main():
                     marker = Path(args.receipts)/"stopped"
                     previous = marker.stat() if marker.exists() else None
                 if args.mode == "auto" and action == "stop":
-                    from platform_restart.recovery import request_stop
-                    request_stop(args.receipts)
+                    from platform_restart import recovery
+                    stop = recovery.request_stop(args.receipts, owner)
                 if args.mode != "status":
                     fcntl.flock(fd, fcntl.LOCK_EX if args.mode == "auto" else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if args.mode == "boot":
@@ -70,7 +74,10 @@ def main():
             else:
                 ctl = Controller(cfg, args.profile_sha256, Docker(cfg), source_hash=source_hash)
                 if "recovery" in cfg:
-                    from platform_restart.recovery import monitor
+                    from platform_restart import recovery
+                    monitor = recovery.monitor
+                    if args.mode != "status":
+                        recovery.reconcile_stops(args.receipts)
                     current = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                     if args.mode in ("watch", "status"):
                         return monitor(ctl, args.mode, current)
@@ -78,31 +85,35 @@ def main():
                     require(args.mode not in ("watch", "status", "auto"), "RECOVERY_NOT_INSTALLED")
                 if args.mode == "auto":
                     if action == "start" and inherited is None:
-                        from platform_restart.recovery import resume_after_stop
-                        resume_after_stop(args.receipts, previous)
+                        recovery.resume_after_stop(args.receipts, previous)
                     result = ctl.run("plan", action)
                     if result["status"] != "PLAN_READY":
                         print("FERMO", result["reason"], result.get("message") or messages.describe(result["reason"]))
-                        return 1
+                        return 75 if recovery.retry_boot(result) else 1
                     args.mode, args.plan_sha256 = "apply", result["planSha256"]
                 if "recovery" in cfg and args.mode == "apply" and action == "stop":
-                    from platform_restart.recovery import request_stop, stopping
-                    if not stopping(args.receipts):
-                        request_stop(args.receipts)
-                    pending = list(Path(args.receipts).glob("stop-*.pending"))
+                    if stop is None:
+                        stop = recovery.request_stop(args.receipts, owner)
+                    stop = recovery.begin_stop(stop)
                     monitor(ctl, "stop", current)
                 on_boot = None
                 if "recovery" in cfg and args.mode == "boot":
                     on_boot = lambda: monitor(ctl, "start", current)
                 result = ctl.run(args.mode, action, args.plan_sha256, boot_id, on_boot_success=on_boot)
                 if "recovery" in cfg and action == "stop" and result["status"] == "SUCCEEDED":
-                    for marker in pending:
-                        os.replace(marker, Path(args.receipts)/"stopped")
-                    os.fsync(fd)
+                    recovery.finish_stop(stop, True)
+                    stop = None
                 if "recovery" in cfg and args.mode != "boot" and action == "start" and result["status"] == "SUCCEEDED":
                     monitor(ctl, "start", current)
         finally:
-            os.close(fd)
+            try:
+                if stop is not None and stop.exists() and stop != recovery.COPY_PAUSE:
+                    recovery.finish_stop(stop, False)
+                    print("Spegnimento annullato. Verificare la causa e usare ouf-accendi per ripartire.",
+                          file=sys.stderr)
+            finally:
+                owner.close()
+                os.close(fd)
     except (OSError, ImportError, Held, ValueError, KeyError, TypeError) as error:
         code = str(error) if isinstance(error, Held) else "PLATFORM_RESTART_CUSTODY_OR_IO_FAILED"
         print("<3>" + code, messages.describe(code), file=sys.stderr)
@@ -114,7 +125,9 @@ def main():
         if result["reason"] in ("STOP_REQUESTED", "BOOT_ALREADY_ATTEMPTED"):
             return 0
         # Exit 2 inhibits automatic restart for a terminal refusal.
-        return 1 if result.get("deferred") or result["reason"] == "OPERATION_BUSY" else 2
+        return 75 if result.get("deferred") or result["reason"] == "OPERATION_BUSY" else 2
+    if result["status"] == "HELD" and (result["reason"] == "OPERATION_BUSY" or recovery and recovery.retry_boot(result)):
+        return 75
     return int(result["status"] == "HELD")
 
 

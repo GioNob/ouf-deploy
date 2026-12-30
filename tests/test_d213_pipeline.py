@@ -706,6 +706,11 @@ class Pipeline(unittest.TestCase):
             stamp = result["digest"]
             if phase == "plan":
                 self.assertEqual(result["detachPredecessor"], not fresh)
+                if not fresh:
+                    with patch.object(executor,"STATE",state), patch("time.time",return_value=4102444800):
+                        executor.reopen(cfg,state,"123",stamp,"2101-01-01T00:00:00Z")
+                        self.assertEqual(store.read(state/"123/approvals"),[])
+                        executor.check_deadline(req)
             if phase == "apply":
                 with self.subTest("apply reply lost"), patch.dict(github.run, run_attempt=2), \
                         patch.object(executor.instance, "apply", side_effect=AssertionError("replayed")):
@@ -714,6 +719,21 @@ class Pipeline(unittest.TestCase):
         with self.subTest("bootstrap reply lost"), patch.dict(github.run, run_attempt=2), \
                 patch.object(executor.bootstrap, "apply", side_effect=AssertionError("replayed")):
             self.assertEqual(executor.execute(cfg, state, req, github.invoke(req))["digest"], stamp)
+        if fresh:
+            plan = store.read(state/"123/plan")
+            pin = mandate.digest(plan)
+            with patch.object(executor, "STATE", state, create=True), patch("time.time", return_value=4102444800):
+                with self.assertRaisesRegex(mandate.Held, "WINDOW_EXPIRED"):
+                    executor.active(state, state/"123", plan)
+                with self.assertRaises(mandate.Held):
+                    executor.reopen(cfg, state, "123", "0"*64, "2101-01-01T00:00:00Z")
+                executor.reopen(cfg, state, "123", pin, "2101-01-01T00:00:00Z")
+                executor.active(state, state/"123", plan)
+                executor.check_deadline(req)
+                self.assertEqual(store.read(state/"123/approvals"), ["apply"])
+                self.assertEqual(mandate.digest(store.read(state/"123/bootstrap.result")), stamp)
+                with patch("time.time", return_value=4200000000), self.assertRaises(mandate.Held):
+                    executor.active(state, state/"123", plan)
         with patch.dict(draft["transport"], inbox="/other"), self.assertRaisesRegex(mandate.Held, "TRANSPORT"):
             executor.verify_transport(draft)
         parent = dict(github.run, conclusion="success", actor=dict(id=7), updated_at="2026-01-01T10:00:00Z")
@@ -816,7 +836,15 @@ class Pipeline(unittest.TestCase):
         for action in ("create", "start", "migrate"):
             with self.subTest(action):
                 getattr(install.engine.return_value, action).assert_not_called()
-        self.assertEqual(invoke(req, 2)["status"], "RETRY")
+        with patch.object(executor,"STATE",state), patch("time.time",return_value=4200000000):
+            claim = store.read(state/"123/onboarding.run")
+            with self.assertRaisesRegex(mandate.Held,"WINDOW_EXPIRED"):
+                invoke(req, 2)
+            with patch.dict(cfg,commit="0"*40), self.assertRaisesRegex(mandate.Held,"WINDOW_PARENT_DRIFT"):
+                executor.reopen(cfg,state,"123",claim["window"],"2105-01-01T00:00:00Z")
+            executor.reopen(cfg,state,"123",claim["window"],"2105-01-01T00:00:00Z")
+            self.assertEqual(invoke(req, 2)["status"], "RETRY")
+            self.assertEqual(store.read(state/"123/onboarding.run"),claim)
         self.assertEqual(invoke(req, 3)["status"], "RETRY")
         self.assertEqual(store.read(state/"124/approvals"), [])
         store.save(state/"124/apply.result", dict(status="READY"))

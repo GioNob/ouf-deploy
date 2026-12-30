@@ -36,7 +36,7 @@ class Site(unittest.TestCase):
                     witnesses=dict.fromkeys(cli.CHECKS,self.pin),
                     receiptKeys={},catalogue=dict(waitSources={},databases=["ouf_iam","a","b","c","d","e"],images={"pg":"image"},
                         generation={},policySha256=host.identity.digest(dict(modules={})),receiptKeysSha256=host.identity.digest({})),
-                    units=[host.BOOT],enabled=[host.BOOT],paths=paths,account={})
+                    units=[host.BOOT,"ouf-guardian.timer"],enabled=[host.BOOT,"ouf-guardian.timer"],paths=paths,account={})
         self.use(patch.object(host.identity,"read",return_value=dict(modules={})))
         self.use(patch.object(host,"release_generation",return_value={}))
         self.use(patch.object(host,"executables",return_value=data["executables"]))
@@ -70,16 +70,20 @@ class Site(unittest.TestCase):
         activate = self.use(patch.object(host,"activate",side_effect=[TimeoutError(),None]))
         empty = self.use(patch.object(host.attese,"recreate"))
         probe = self.use(patch.object(host.attese,"shared_probe"))
-        self.use(patch.object(host,"wake"))
+        self.use(patch.object(host,"current_boot",return_value="boot"))
+        wake = self.use(patch.object(host,"wake",side_effect=[host.IncompleteCoverage(["ouf-guardian.timer"]),None]))
+        retry = self.use(patch.object(host,"auxiliaries"))
         check = self.use(patch.object(host,"verify_site",side_effect=[TimeoutError(),None]))
-        for _ in range(2):
-            with self.assertRaises(TimeoutError):
+        for error in (TimeoutError,host.IncompleteCoverage,TimeoutError):
+            with self.assertRaises(error):
                 host.restore(data,tar,self.pin,lambda cfg:None)
             self.assertFalse(json.loads(journal.read_text())["finished"])
             self.assertTrue(gate.call_args.args[1])
         host.restore(data,tar,self.pin,lambda cfg:None)
         self.assertFalse(gate.call_args.args[1])
         self.assertEqual((unpack.call_count,activate.call_count,check.call_count),(1,2,2))
+        retry.assert_called_once_with(data["enabled"],pending=["ouf-guardian.timer"])
+        self.assertEqual(wake.call_count,2)
         empty.assert_called_once()
         probe.assert_called_once()
         with self.assertRaises(Held):
@@ -157,14 +161,14 @@ class Site(unittest.TestCase):
         log = []
         def command(*args,**kwargs):
             log.append(args)
-            return "inactive" if "show" in args else ""
+            return "active" if "ouf-guardian.timer" in args else "inactive" if "show" in args else ""
         self.use(patch.object(host,"command",command))
         self.use(patch.object(host.cold,"seal",side_effect=Held("CAPTURE_FREE_SPACE")))
         with self.assertRaises(Held):
             host.stopped_copy({},self.tmp,dict(enabled=[host.BOOT,"ouf-guardian.timer"]))
         self.assertIn(("/usr/local/sbin/ouf-spegni",),log)
         self.assertIn(("/usr/local/sbin/ouf-accendi",),log)
-        self.assertEqual(log[-1],("systemctl","start","ouf-guardian.timer"))
+        self.assertIn(("systemctl","start","ouf-guardian.timer"),log)
         self.assertFalse(marker.exists())
 
     def test_busy_writer_blocks_before_sealing(self):
