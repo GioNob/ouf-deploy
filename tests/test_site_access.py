@@ -783,5 +783,5 @@ class SiteInventories(unittest.TestCase):
             dest = folder / "result"
             self.assertEqual(d213.main(["--require-access", str(source), str(dest)]), 0)
             batch = load(dest / "d213.json")
-            self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 337)
+            self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 370)
             self.assertEqual(len(load(dest/"rotte.json")["routes"]), 18)

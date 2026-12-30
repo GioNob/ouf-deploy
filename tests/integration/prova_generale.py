@@ -219,6 +219,9 @@ def generate(root, cfg, phase, **extra):
         code = diagnostics.code(line.rsplit("(", 1)[-1].removesuffix(")"))
         if code:
             reason(code)
+        elif result == 2:
+            # Laboratorio inventato: il testo del controllo dice che cosa correggere.
+            print("Controllo", line[:300], flush=True)
     if result == 75:
         raise TimeoutError
     require(result == 0, "Generazione "+phase)

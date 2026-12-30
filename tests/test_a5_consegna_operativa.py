@@ -281,5 +281,5 @@ class Operazioni(unittest.TestCase):
                 patch.object(kit,"read",return_value={}),patch.object(kit,"check_raw",side_effect=kit.Stop("riservato")), \
                 contextlib.redirect_stderr(out):
             self.assertEqual(kit.main(["componi","input",str(self.root)]),2)
-        self.assertIn("A5_ARTIFACT",out.getvalue())
+        self.assertRegex(out.getvalue(),r"A5_ARTIFACT.*consegna\.py:\d+")
         self.assertNotIn("riservato",out.getvalue())

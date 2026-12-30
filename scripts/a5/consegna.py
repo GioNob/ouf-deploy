@@ -320,6 +320,7 @@ def render(p, folder, data):
 def build(folder, param=None, *, temporary=None):
     files = hashes(folder)
     errors = []
+    refused = "consegna.py"
     check = param is None
     if check:
         expected = {}
@@ -356,21 +357,27 @@ def build(folder, param=None, *, temporary=None):
     except DeliveryError:
         raise
     except Stop as exc:
+        refused = diagnostics.position(exc)
         errors.extend(str(exc).splitlines())
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        refused = diagnostics.position(exc)
         errors.append(RAW+" — ripristinare con raccogli o componi")
     except (ValueError, KeyError) as exc:
         # Continuity may append site-specific failures after the public heading.
         if isinstance(exc, ValueError) and str(exc).partition("\n")[0] in diagnostics.TOOL_FAILURES:
             raise DeliveryError("A5_TOOLS", "ingressi/sito.json",
                                 "Strumenti ACTIVE incompleti, verificare catalogo e permessi") from None
-        errors.append(RAW+" — correggere gli ingressi e verificare gli artefatti")
+        refused = diagnostics.position(exc)
+        errors.append(RAW+" — correggere gli ingressi e verificare gli artefatti ("+refused+")")
     except Exception as exc:
-        errors.append(RAW+" — verificare parametri e artefatti ("+type(exc).__name__+")")
+        refused = type(exc).__name__+" "+diagnostics.position(exc)
+        errors.append(RAW+" — verificare parametri e artefatti ("+refused+")")
     if errors:
         if temporary is not None:
-            raise DeliveryError("A5_ARTIFACT", RAW, "verificare impronte, inventari e prodotti del kit")
-        raise Stop("\n".join(dict.fromkeys(errors)))
+            raise DeliveryError("A5_ARTIFACT", RAW, "verificare impronte, inventari e prodotti del kit · controllo "+refused)
+        stop = Stop("\n".join(dict.fromkeys(errors)))
+        stop.refused = refused
+        raise stop
     if not check:
         for name, raw in generated.items():
             pin = hashlib.sha256(raw).hexdigest()
@@ -459,6 +466,8 @@ def main(argv=None):
                          *("immagini/"+name+".tar" for name in IMAGES)}
                 names = {line.partition(" — ")[0] for line in str(exc).splitlines()}
                 file = ", ".join(sorted(known & names)) or RAW
+            # Solo il punto del controllo: il testo libero può riportare un parametro.
+            message += " · controllo "+getattr(exc, "refused", diagnostics.position(exc))
         print(diagnostics.notice(code,args.action,file,message),file=sys.stderr)
         return 2
 

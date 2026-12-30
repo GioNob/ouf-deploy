@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import subprocess
+import traceback
 
 from scripts.a5.machine import Stop
 from tools.module_release.messages import CATALOG
@@ -114,6 +115,17 @@ def control(exc):
 
 def notice(code, phase, file, action):
     return f"{code} · Fase {phase} · file {file} · azione {action}"
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def position(exc):
+    """Where our own code refused, innermost last. File names and lines only, never values."""
+    frames = [Path(f.filename) for f in traceback.extract_tb(exc.__traceback__)]
+    lines = [f.lineno for f in traceback.extract_tb(exc.__traceback__)]
+    ours = [f"{path.name}:{line}" for path, line in zip(frames, lines) if path.is_relative_to(ROOT)]
+    return " ".join(ours[-3:]) or "-"
 
 
 def transient(exc):
