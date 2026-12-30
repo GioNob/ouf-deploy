@@ -131,7 +131,12 @@ def services(root, batch, names, *, scratch=None):
         for module in names:
             revoke(batch, module)
         ca = root/"ca.pem"
-        require(ontopia.file_hash(ca) == ontopia.file_hash(root/"inbox/ca.pem"), "CA del lettore diversa")
+        if ontopia.file_hash(ca) != ontopia.file_hash(root/"inbox/ca.pem"):
+            from scripts.a5.machine import verify_trust, checked_file
+            original = seed.decode((root/"machine.json").read_bytes())
+            pins = {name:checked_file(root/"inbox"/name, mode=0o600) for name in ("ca.pem","truststore")}
+            require(pins == original["files"], "Verificare le ancore iniziali del lettore")
+            verify_trust(root, original["generation"], pins, batch["access"]["files"]["tls.json"])
         addr = address(batch)
         # psql runs under the same uid. No named password file survives a killed installer.
         anonymous = sys.platform == "linux"

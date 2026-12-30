@@ -72,11 +72,17 @@ class Ingresso(unittest.TestCase):
         args=SimpleNamespace(strumento="read",argomenti=None,porta=8080)
         uid=str(uuid4())
         ingresso.save(person.work/"identita.json",dict(id=uid))
-        with patch.object(ingresso,"login",return_value="token") as login, patch.object(ingresso,"read_chat"), \
+        summary = dict(valueCount=2,rowCount=3)
+        with patch.object(ingresso,"login",return_value="token") as login, \
+                patch.object(ingresso,"read_chat",return_value=summary),patch("builtins.print") as output, \
                 patch.object(services,"private",side_effect=lambda f:json.loads(Path(f).read_bytes())):
             ingresso.chat(person,plan,session,args)
         self.assertIs(login.call_args.args[0],person)
-        self.assertEqual(json.loads((person.work/"chatbot.verificato.json").read_bytes())["sub"],uid)
+        receipt = json.loads((person.work/"chatbot.verificato.json").read_bytes())
+        self.assertEqual(receipt["sub"],uid)
+        self.assertEqual(receipt["summary"],summary)
+        self.assertEqual(receipt["proof"],"OAuth/MCP")
+        output.assert_any_call(json.dumps(summary,sort_keys=True))
         self.assertFalse((self.work/"chatbot.verificato.json").exists())
 
     def test_people(self):
@@ -205,6 +211,112 @@ class Ingresso(unittest.TestCase):
         ingresso.save(self.work/"revoca.json",dict(installation=self.host.plan))
         with patch.object(services.m,"private_directory"):
             self.assertEqual(ingresso.operate(self.host,SimpleNamespace(phase="verifica",utente=None)),3)
+
+    def test_internet(self):
+        from scripts.a5 import ingresso
+        preview = dict(header=["id","via"], items=[dict(id="1",values=["A,B"])],
+                       nextCursor=None,draftHash="d")
+        state = dict(status="ACTIVE",bundleRef="b",published=dict(rows=1,notIncluded=0,url="https://api.test/opendata/test"))
+        args = (state,preview,"b","https://api.test/opendata/test",1,0)
+        data = b'id,via\n1,"A,B"\n'
+        ingresso.verify_csv(*args,data)
+        for wrong in (data.replace(b"A",b"C"),data+data):
+            with self.assertRaises(services.Stop):
+                ingresso.verify_csv(*args,wrong)
+        state["published"]["rows"] = 2
+        with self.assertRaises(services.Stop):
+            ingresso.verify_csv(*args,data)
+        with self.assertRaises(TimeoutError):
+            ingresso.verify_csv(dict(waiting=True),*args[1:],data)
+
+    def test_external_table(self):
+        from scripts.a5 import iam_esterno
+        p = dict(generation="ente", zone="example.test",realm="ufficio",operatorRole="operatore",
+                 adminRole="admin",tenant="t",callback="https://chat.test/oauth",
+                 tls=dict(api="",iam="login.test"),iamKind="existing-iam",iamExternal={"omit":"private"})
+        table = iam_esterno.expected(p)
+        self.assertEqual(table["installationId"],"ente")
+        self.assertEqual(table["issuer"],"https://login.test/realms/ufficio")
+        self.assertEqual(table["gatewayOrigin"],"https://api.example.test")
+        self.assertEqual(table["gatewayAudience"],"ouf-api")
+        self.assertEqual(table["client.mcp"],"ouf-mcp-server")
+        self.assertEqual(table["client.ths"],"ouf-authorization-ths")
+        self.assertNotIn("private",str(table))
+
+    def test_rotation(self):
+        from tools.cert_autorenew import trust, authority, manager
+        inv = dict(root=str(self.work),generation="ente",caSha256="initial")
+        table = dict(inventory=inv,rows={})
+        tx = dict(role="ca",binding=authority.binding(table),phase=manager.DONE,
+                  result="RINNOVATO",old="initial",new="current",dual="both")
+        log = dict(items=dict(ca=tx),caSha256="current")
+        trust.transition(table,log,"current")
+        for bad in ("initial","other"):
+            with self.assertRaises(ValueError):
+                trust.transition(table,log,bad)
+        tx["phase"] = authority.HOLD
+        log["caSha256"] = "both"
+        trust.transition(table,log,"both")
+        tx["binding"]="unrelated"
+        with self.assertRaises(ValueError):
+            trust.transition(table,log,"both")
+
+    def test_summary(self):
+        from scripts.a5 import ingresso
+        client=Mock()
+        name="source.values.doubts.read"
+        client.list_tools.return_value=[dict(name=name,annotations=dict(readOnlyHint=True))]
+        def read(body):
+            client.rpc.return_value=(200,dict(content=[dict(type="text",text=json.dumps(body))]))
+            return ingresso.read_chat(client,"token",name,dict(view="SUMMARY"))
+        empty = dict(valueCount=0,rowCount=0,notice=False,doubts=[],next=dict(action="DONE"))
+        self.assertEqual(read(empty),dict(code="DOUBTS_NONE",valueCount=0,rowCount=0))
+        item = dict(valueCount=2,rowCount=3,columnTitle="private")
+        self.assertEqual(read(dict(empty,**item,doubts=[item])),dict(valueCount=2,rowCount=3))
+        with self.assertRaises(services.Stop):
+            read(dict(empty,valueCount=True))
+        with self.assertRaises(TimeoutError):
+            read(dict(empty,next=dict(action="WAIT")))
+        with self.assertRaises(services.Stop):
+            read(dict(values=["private"]))
+        with self.assertRaises(TimeoutError):
+            read(dict(retryable=True))
+
+    def test_browser_resume(self):
+        from scripts.a5 import ingresso
+        self.assertIn("5 minuti",ingresso.LOGIN_WAIT)
+        self.assertIn("15 minuti",ingresso.LOGIN_WAIT)
+        self.assertIn("senza rigenerare",ingresso.LOGIN_WAIT)
+
+    def test_graph_reads_release_under_lock(self):
+        from scripts.a5 import ingresso
+        from contextlib import nullcontext
+        refresh = services.ontopia_refresh
+        batch = dict(ontopia={"tenant":"ente"})
+        self.host.live = self.work
+        self.host.cfg = dict(semanticService="service")
+        self.host.local = True
+        self.host.state = dict(done=dict(apertura=digest(batch)))
+        args = SimpleNamespace(source="s",bundle="b")
+        active = dict(frameGeneration=3,baseEpoch=4)
+        row = dict(reason="SWITCH",active=active)
+        with patch.object(services,"private",return_value=batch), patch.object(ingresso,"checked_file"), \
+                patch.object(refresh,"Update") as job, patch.object(refresh.state,"locked",return_value=nullcontext()), \
+                patch.object(refresh.mirror,"selected",return_value=True) as selected, \
+                patch.object(lettura,"services",return_value=nullcontext()) as readers, \
+                patch.object(ingresso.ontopia_check,"verify",return_value=3) as check:
+            job.return_value.read.return_value=row
+            with self.assertRaises(TimeoutError):
+                ingresso.graph(self.host,args)
+            readers.assert_not_called()
+            row["reason"]="OK"
+            ingresso.graph(self.host,args)
+            selected.assert_called_once_with(self.work,batch,active,4)
+            self.assertEqual(check.call_args.kwargs["active"],active)
+            selected.return_value=False
+            with self.assertRaises(services.Stop):
+                ingresso.graph(self.host,args)
+            check.assert_called_once()
 
     def test_graph(self):
         for module, expected in (("udp", {"lot_profile", "lot_installation"}),

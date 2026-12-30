@@ -53,6 +53,20 @@ def publisher_template():
     return modules, gateway
 
 
+AUDIENCE = "ouf-api"
+
+
+def first_clients():
+    from .evidence import PROFILES
+    clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
+    clients.update(control="ouf-control", mcp="ouf-mcp-server", human="ouf-chatbot",
+                   identity="ouf-identita", ths="ouf-authorization-ths")
+    clients.update({role: "ouf-"+role for role in PROFILES})
+    if first_features.enabled("certificates"):
+        clients["certificates"] = "ouf-certificati"
+    return clients
+
+
 def first_roles(settings):
     return dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv",
                 openData="csv", vocabolari="esperto", amministratore=settings["adminRole"],
@@ -140,15 +154,16 @@ def gateway_admin(site):
 
 
 def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, settings):
+    clients = first_clients()
     subnet = ipaddress.IPv4Network(cfg["subnet"])
     ip = lambda i: str(subnet[i])
     zone = settings["zone"]
     site = dict(root=str(base), recovery=cfg["recovery"], dockerSocket=SOCKET, nsenter="/usr/bin/nsenter", files={}, origin=origin,
                 observer=settings["observer"], attempts=120, modules={}, secrets=list(d213.FIRST_SECRETS),
                 domain=settings.get("tls", {}).get("api") or "api."+zone, realm=settings["realm"],
-                tenant=settings["tenant"], audience="ouf-api", gatewayPort=443,
+                tenant=settings["tenant"], audience=AUDIENCE, gatewayPort=443,
                 iamHost=settings.get("tls", {}).get("iam") or "iam."+zone,
-                iamPort=443 if "caddy" in cfg["recovery"] or settings.get("iamKind") == "existing-iam" else 8443, client="ouf-mcp-server",
+                iamPort=443 if "caddy" in cfg["recovery"] or settings.get("iamKind") == "existing-iam" else 8443, client=clients["mcp"],
                 postgres=dict(container=prefix+"-pg", network=network, subnet=str(subnet), volume=prefix+"-data",
                               **postgres.preview(settings.get("postgres", {}))))
     site["rawRetentionDays"] = settings.get("rawRetentionDays", 90)
@@ -170,10 +185,6 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         if name in renewal["clients"]:
             renewal["clients"][name].update(jdk[name], name=m["container"], uid=MODULES[name][0],
                 application={"udp":"UdpApplication","onboarding":"OnboardingApplication"}[name])
-    clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
-    clients.update(control="ouf-control", mcp=site["client"], human="ouf-chatbot", identity="ouf-identita", ths="ouf-authorization-ths")
-    from .evidence import PROFILES
-    clients.update({role: "ouf-"+role for role in PROFILES})
     data = load(REPO/"profiles/row-model/open-data-settings.example.json")["openData"]
     if "publisher" in settings:
         data.update(publisher=settings["publisher"], ipaCode=settings["ipaCode"],
@@ -197,8 +208,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     for key in ("mandateOwnerPath", "quarantineChannel"):
         if settings.get(key):
             a[key] = settings[key]
-    if first_features.enabled("certificates"):
-        clients["certificates"] = "ouf-certificati"
+    if "certificates" in clients:
         a["certificateSettings"] = dict(enabled=True, client=clients["certificates"], gid=19001)
     site["authorization"] = dict(roles=first_roles(settings))
     urls = access.origins(site)

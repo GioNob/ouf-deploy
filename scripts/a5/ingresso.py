@@ -1,6 +1,8 @@
 """Primo ingresso A5. Solo sul server, dal checkout approvato."""
 import argparse
 import base64
+import csv
+import io
 from copy import copy
 from contextlib import contextmanager
 import hashlib
@@ -27,13 +29,18 @@ if __name__ == "__main__":
 from scripts.a5 import diagnostics, endpoints, iam_read, lettura, services
 from scripts.a5.machine import Stop, checked_file, seed
 from tools.collaudo.people import Session
-from tools.collaudo.prove_access import Access
+from tools.collaudo.prove_access import Access, refusal
 from tools.module_release.contract import digest
 from tools.row_model_profiles import uuid
 from tools.site_profile import access, authorization_step as step, foundation, ontopia_check, window
 
 
 REVIEW_REQUIRED = "esaminare revisione-*.json prima di usare --sostituisce"
+PASSWORD_SECONDS = 900
+LOGIN_SECONDS = 300
+LOGIN_WAIT = (f"Attesa browser terminata dopo {LOGIN_SECONDS//60} minuti. Ripetere lo stesso comando "
+              "e aprire il nuovo login senza rigenerare la password. La credenziale temporanea dura "
+              f"{PASSWORD_SECONDS//60} minuti dall’emissione. Controllare il cambio con verifica.")
 
 
 class ReviewRequired(Stop):
@@ -273,7 +280,7 @@ def temporary(host, session, path, config):
     if "VERIFY_EMAIL" in actions:
         session.admin(path,"PUT",json=dict(requiredActions=["UPDATE_PASSWORD"]))
     if not deadline.exists():
-        save(deadline,dict(path=path,expires=int(time.time())+900,installation=host.plan))
+        save(deadline,dict(path=path,expires=int(time.time())+PASSWORD_SECONDS,installation=host.plan))
     watch_password(host,config)
     # A retry after an ambiguous PUT must use exactly the same value.
     value = ""
@@ -474,9 +481,10 @@ def login(host, session, role, scopes, port):
         url = base+"auth?"+urlencode(dict(client_id=ident, redirect_uri=redirect, response_type="code",
             state=state, scope=" ".join(["openid",*scopes]), code_challenge_method="S256", code_challenge=challenge))
         print(f"Accesso IAM nel browser del tunnel su http://localhost:{port}/", flush=True)
-        end = time.monotonic()+300
+        end = time.monotonic()+LOGIN_SECONDS
         while not codes:
             if time.monotonic() > end:
+                print(LOGIN_WAIT, file=sys.stderr)
                 raise TimeoutError
             listener.handle_request()
         secret = session.read(role)
@@ -598,8 +606,29 @@ def read_chat(client, token, tool, arguments):
     row, = [item for item in client.list_tools(token) if item["name"] == tool]
     require(row.get("annotations",{}).get("readOnlyHint") is True, "Scegliere uno strumento di lettura")
     status, result = client.rpc(token,"tools/call",name=tool,arguments=arguments)
-    require(status == 200 and not result.get("isError") and (result.get("content") or result.get("structuredContent")),
+    admission, _ = refusal(result)
+    require(status == admission == 200 and not result.get("isError") and (result.get("content") or result.get("structuredContent")),
             "Lettura MCP negata o vuota, verificare ruolo e argomenti")
+    if tool != "source.values.doubts.read" or arguments.get("view") != "SUMMARY":
+        return None
+    body = result.get("structuredContent")
+    if not body:
+        body = json.loads(result["content"][0]["text"])
+    require(isinstance(body, dict), "Richiedere il riepilogo dei dubbi in formato JSON")
+    action = body.get("next",{}).get("action")
+    if action == "WAIT":
+        raise TimeoutError
+    details = body.get("doubts")
+    fields = ("valueCount","rowCount")
+    require(action == "DONE" and body.get("notice") is False and isinstance(details,list)
+            and all(isinstance(item,dict) and item.keys() <= {*fields,"sourceId","columnTitle"} for item in details)
+            and all(type(item.get(k)) is int and item[k] >= 0 for item in [body,*details] for k in fields),
+            "Riepilogo dei dubbi incompleto, verificare i conteggi e lo stato SUMMARY")
+    summary = {k:body[k] for k in fields}
+    if not summary["valueCount"]:
+        require(not details and not summary["rowCount"], "Conteggi discordanti, verificare il riepilogo")
+        summary["code"] = "DOUBTS_NONE"
+    return summary
 
 
 def chat(host, plan, session, args):
@@ -613,20 +642,70 @@ def chat(host, plan, session, args):
                scope=" ".join(["openid",*scopes]),response_type="code",code_challenge_method="S256")
     save(host.work/"connettore.json",doc)
     token = login(host,session,"human",scopes,args.porta)
-    read_chat(Chat(session),token,args.strumento,services.private(args.argomenti) if args.argomenti else {})
-    receipt = dict(installation=host.plan,tool=args.strumento)
+    summary = read_chat(Chat(session),token,args.strumento,services.private(args.argomenti) if args.argomenti else {})
+    receipt = dict(installation=host.plan,tool=args.strumento,proof="OAuth/MCP")
+    if isinstance(summary,dict):
+        receipt["summary"] = summary
     if hasattr(host,"username"):
         receipt["sub"] = uuid(services.private(str(host.work/"identita.json"))["id"])
     save(host.work/"chatbot.verificato.json",receipt)
-    print("Configurazione privata in connettore.json. Elenco e lettura MCP riusciti")
+    print("Prova OAuth/MCP riuscita. Importare connettore.json e ripetere la lettura nel chatbot.")
+    if "summary" in receipt:
+        print(json.dumps(receipt["summary"],sort_keys=True))
+
+
+def verify_csv(state, preview, bundle, url, count, excluded, raw):
+    if state.get("waiting") or state.get("pending"):
+        raise TimeoutError
+    published = state.get("published") or {}
+    require(type(published.get("rows")) is int and type(published.get("notIncluded")) is int
+            and state.get("status") == "ACTIVE" and state.get("bundleRef") == bundle
+            and published.get("url") == url and published.get("rows") == count > 0
+            and published.get("notIncluded") == excluded >= 0,
+            "Controllare stato ACTIVE, pubblicazione, URL, righe e scarti nella scheda THS")
+    require(preview["draftHash"] and not preview["nextCursor"] and len(preview["items"]) == count,
+            "Usare l’anteprima FILE completa della bozza approvata")
+    expected = [preview["header"], *[[item["id"],*item["values"]] for item in preview["items"]]]
+    rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"),newline=""), strict=True)
+    require(list(rows) == expected, "CSV diverso dall’anteprima, controllare la versione pubblicata in THS")
+
+
+def internet(host, args):
+    page = services.private(args.stato)
+    if page.get("pending") or page.get("waiting"):
+        print("Pubblicazione in corso, aggiornare la scheda THS e ripetere la verifica")
+        raise TimeoutError
+    url = access.origins(host.site)["public"]+"/opendata/"+quote(args.nome,safe="")
+    path = services.trusted(args.csv)
+    checked_file(path,mode=0o600)
+    raw = path.read_bytes()
+    preview = services.private(args.anteprima)
+    require(preview.get("draftHash") == args.bozza, "Usare l’anteprima della bozza approvata in THS")
+    verify_csv(page["state"],preview,args.bundle,url,args.righe,args.escluse,raw)
+    print("ACTIVE",url,"righe",args.righe,"escluse",args.escluse,"CSV conforme, SHA256",hashlib.sha256(raw).hexdigest())
+
 
 def graph(host, args):
     path = host.live/"d213.json"
     batch = services.private(str(path))
     require(digest(batch) == host.state["done"].get("apertura"), "Riconciliare la distinta di apertura")
     names = {role:role for role in ("semantic","udp","ingestion")}
-    with lettura.services(host.root,batch,names):
-        count = ontopia_check.verify(SimpleNamespace(batch=path,source=args.source,bundle=args.bundle,**names))
+    job = services.ontopia_refresh.Update(host.root,batch,host.cfg["semanticService"],host.local)
+    with services.ontopia_refresh.state.locked(job.lock):
+        if not job.path.exists():
+            print("Ricevuta del catalogo in attesa, completare l’apertura e ripetere grafo")
+            raise TimeoutError
+        checked_file(job.path, gid=services.ontopia_refresh.GID)
+        row = job.read()
+        if row.get("unpublished") or row["reason"] in ("SWITCH","RETURN"):
+            print("Cambio del catalogo in corso, ripetere grafo dopo la conferma della pubblicazione")
+            raise TimeoutError
+        active = row["active"]
+        require(services.ontopia_refresh.mirror.selected(host.root,batch,active,active["baseEpoch"]),
+                "Verificare il selettore del catalogo e la ricevuta OntoPiA")
+        with lettura.services(host.root,batch,names):
+            count = ontopia_check.verify(SimpleNamespace(batch=path,source=args.source,bundle=args.bundle,**names),
+                                         active=active)
     print("Doppia lettura confermata, artefatti per consumatore",count)
 
 
@@ -718,7 +797,10 @@ def operate(host, args):
     require(not host.errors and services.journal_state(host)["done"], "Ripristinare configurazione e giornale A5")
     host.bindings()
     host.code_root()
-    require(services.m.verify_root(host.c, host.ca, host.root, host.owner) == host.machine_done["materiali"],
+    if args.phase == "internet":
+        return internet(host,args)
+    require(services.m.verify_root(host.c, host.ca, host.root, host.owner,
+                                   table_pin=host.state["done"].get("certificati")) == host.machine_done["materiali"],
             "Verificare i materiali della generazione")
     if args.phase == "grafo":
         return graph(host,args)
@@ -769,6 +851,11 @@ def main(argv=None):
     cli.add_argument("servizi")
     commands = cli.add_subparsers(dest="phase",required=True)
     commands.add_parser("verifica").add_argument("--utente")
+    public = commands.add_parser("internet",help="Confronta la scheda THS e il CSV scaricato con l’anteprima")
+    for key in ("stato","anteprima","csv","bundle","nome","bozza"):
+        public.add_argument("--"+key,required=True)
+    for key in ("righe","escluse"):
+        public.add_argument("--"+key,type=int,required=True)
     for name in ("persona","aggiungi","bootstrap","attiva","chatbot","grafo"):
         cmd = commands.add_parser(name)
         if name != "grafo":
@@ -836,6 +923,7 @@ def main(argv=None):
                "bootstrap":"controllare client THS, bozza e decisione",
                "attiva":"controllare la scheda THS e la versione attiva",
                "chatbot":"controllare callback, ambiti e lettura richiesta",
+               "internet":"controllare i file privati della scheda, l’anteprima FILE e il CSV scaricato",
                "grafo":"controllare ricevute del lotto, lettori e accesso TLS"}
         if isinstance(exc, Check):
             print(args.phase, exc, file=sys.stderr)
