@@ -94,6 +94,9 @@ class Generation(unittest.TestCase):
 
     def test_ordinary_install(self):
         batch = self.complete()
+        mcp = batch["modules"]["mcp"]
+        self.assertEqual(mcp["readiness"]["port"], 8080)
+        self.assertFalse(any(row["name"].startswith("MCP_SERVER_") for row in mcp["install"]["env"]))
         p = batch["modules"]["semantic"]
         install_contract.validate(p)
         self.assertIn("install", p)

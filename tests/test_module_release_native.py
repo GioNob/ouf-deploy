@@ -202,7 +202,7 @@ class NativeRelease(unittest.TestCase):
                 p["module"] = "mcp"
                 p["migration"].update(mode="dedicated", command=["/usr/local/bin/ouf-mcp", "migrate"])
             if busybox:
-                p["readiness"] = dict(path="/health/ready", port=8080, acceptStatus=[204], attempts=20)
+                p["readiness"] = dict(path="/health/ready", port=8081, acceptStatus=[204], attempts=20)
             ci = p["ci"]
             ci.update(repository="fixture/module", imageName=image_name, imageId=candidate,
                       runId=1, runAttempt=1, artifactId=1)

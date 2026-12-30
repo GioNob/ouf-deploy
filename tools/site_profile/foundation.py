@@ -414,7 +414,7 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
         cert["client"] = dict(ca=(folder/"ca.pem").read_text(), depth=2)
     tls_name = upstream_name or "$upstream_host"
     upstream = "/lab" if private else "/upstream"
-    snippet = ("proxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
+    snippet = ("proxy_ssl_protocols TLSv1.3;\nproxy_ssl_trusted_certificate /lab/ca.pem;\nproxy_ssl_verify on;\n"
                f"proxy_ssl_name {tls_name};\nproxy_ssl_server_name on;\n"
                f"proxy_ssl_certificate {upstream}/gateway.pem;\nproxy_ssl_certificate_key {upstream}/gateway.key;\n"
                "set $ouf_source_api_tls_verified 1;\nlua_check_client_abort on;")
@@ -458,6 +458,7 @@ server {{
         proxy_read_timeout 300s;
         proxy_set_header Host {site["domain"]};
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_ssl_protocols TLSv1.3;
         proxy_ssl_trusted_certificate /lab/ca.pem;
         proxy_ssl_verify on;
         proxy_ssl_name {a["privateHost"]};

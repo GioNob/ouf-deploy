@@ -310,7 +310,10 @@ class Access(unittest.TestCase):
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)
         bundle["resources"].pop()
-        self.assertEqual(access.transport(self.site, bundle), bundle)
+        projected = access.transport(self.site, bundle)
+        access.check_upstream(projected["resources"][0]["body"]["upstream"])
+        self.assertEqual(projected["resources"][1], metadata)
+        self.assertEqual(endpoint["body"]["upstream"]["scheme"], "http")
         metadata["id"] = "elsewhere"
         with self.assertRaises(ValueError):
             access.transport(self.site, bundle)
@@ -320,7 +323,7 @@ class Access(unittest.TestCase):
         site = self.site
         mounts, _ = access.spaces(site, {k: v[0] for k, v in d213.MODULES.items()})
         profiles = {k: dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
-                            ci=row["ci"], readiness=dict(port=row["port"])) for k, row in site["modules"].items()}
+                            ci=row["ci"], readiness=d213.module_readiness(site, k)) for k, row in site["modules"].items()}
         generate(site, dict(mounts=mounts), access.inventory(site), self.stage, profiles,
                  dict(certFile=site["root"]+"/postgres-tls/server.crt"))
         table = load(self.stage/"tls.json")
@@ -341,6 +344,51 @@ class Access(unittest.TestCase):
                 self.assertLess(row["overlapDays"], row["advance"])
                 self.assertLess(row["advance"], row["days"])
         self.assertEqual(rows["iam"]["adapter"], "watch")
+
+    def test_mcp_transport(self):
+        batch = self.build()
+        profile = batch["modules"]["mcp"]
+        env = {r["name"]: r["value"] for r in profile["install"]["env"] if r["name"].startswith("MCP_SERVER_")}
+        self.assertEqual(env, dict(MCP_SERVER_CA_FILE="/config/ca.pem", MCP_SERVER_CERT_FILE="/config/mcp.pem",
+                                   MCP_SERVER_KEY_FILE="/config/mcp.key", MCP_SERVER_CLIENT_NAME=self.a["privateHost"]))
+        self.assertEqual(profile["readiness"]["port"], 8081)
+        self.assertNotIn("tls", profile["readiness"])
+        table = load(self.stage/"tls.json")
+        self.assertEqual(table["inventory"]["docker"]["mcp"]["gatewayPort"], 8080)
+        self.assertEqual(table["inventory"]["docker"]["mcp"]["readiness"], profile["readiness"])
+        config, = [b for b in profile["install"]["binds"] if b["target"] == "/config"]
+        self.assertEqual(config["mode"], "dirRo")
+        self.assertEqual(config["source"]+"/mcp.pem", table["rows"]["mcp"]["certificate"])
+        from tools.site_profile import window
+        member = window.module_member(self.root, "mcp", profile, dict(timeoutSeconds=2, budgetSeconds=120))
+        self.assertEqual((member["readiness"]["address"], member["readiness"]["port"]), ("127.0.0.1", 8081))
+        install = profile["install"]
+        entries = install["env"]
+        for entry in [r for r in entries if r["name"] in env]:
+            for changes in ([], [entry, entry], [dict(entry, value=None)], [dict(entry, value="wrong.test")],
+                            [dict(entry, name="MCP_SERVER_UNKNOWN")]):
+                revised = [r for r in entries if r != entry] + changes
+                with self.subTest(field=entry["name"]), patch.dict(install, env=revised), self.assertRaises(ValueError):
+                    access.check_mcp_server(self.site, profile)
+        with patch.dict(config, mode="rw"), self.assertRaises(ValueError):
+            access.check_mcp_server(self.site, profile)
+        for port in (0, 8080, 8081.0, "8081", 65536):
+            with patch.dict(profile["readiness"], port=port), self.assertRaises(ValueError):
+                access.check_mcp_server(self.site, profile)
+        route = load(self.stage/"gateway.json")["resources"][0]["body"]
+        self.assertEqual(route["upstream"]["scheme"], "https")
+        self.assertEqual(route["upstream"]["upstream_host"], self.site["modules"]["mcp"]["container"])
+        self.assertEqual(route["upstream"]["pass_host"], "rewrite")
+        for field in ("scheme", "upstream_host", "pass_host"):
+            bad = dict(route["upstream"])
+            bad[field] = "http"
+            with self.assertRaises(ValueError):
+                access.check_upstream(bad)
+
+    def test_mcp_local_port_reserved(self):
+        self.a["statePort"] = 8081
+        with self.assertRaisesRegex(ValueError, "Listener port"):
+            self.build()
 
     def test_certificati(self):
         batch = self.build()

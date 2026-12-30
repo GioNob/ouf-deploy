@@ -17,29 +17,46 @@ sys.path.insert(0, str(REPO))
 from tools.cert_autorenew import adapters, authority, common, identity, manager, runtime, table
 from tools.module_release import protections, supervised_gate
 from tools.module_release.docker import Docker
-from tools.site_profile import minima, renew
+from tools.site_profile import access, d213, foundation, minima, renew
 from tools.site_profile.foundation import APISIX_START, apisix_mounts
 
 
 # Only the two endpoints are stand-ins. They load their key and CA once.
 SERVER = """
-import http.server, signal, ssl, sys, threading
+import http.server, os, signal, ssl, sys, threading
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/check" and self.server is not main:
+            self.send_error(404)
+            return
+        if self.server is main:
+            names = self.connection.getpeercert()["subjectAltName"]
+            if ("DNS", os.environ["MCP_SERVER_CLIENT_NAME"]) not in names:
+                self.send_error(403)
+                return
         self.send_response(204)
         self.end_headers()
     def log_message(self, *args):
         pass
-role, port = sys.argv[1:]
+role, port = sys.argv[1:3]
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.verify_mode = ssl.CERT_REQUIRED
 tls.load_verify_locations('/config/ca.pem')
 tls.load_cert_chain('/config/'+role+'.pem', '/config/'+role+'.key')
 server = http.server.HTTPServer(('', int(port)), Handler)
 server.socket = tls.wrap_socket(server.socket, server_side=True)
+main = None
 if role == 'mcp':
-    health = http.server.HTTPServer(('127.0.0.1', 8080), Handler)
+    gateway = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    gateway.minimum_version = ssl.TLSVersion.TLSv1_3
+    gateway.verify_mode = ssl.CERT_REQUIRED
+    gateway.load_verify_locations(os.environ["MCP_SERVER_CA_FILE"])
+    gateway.load_cert_chain(os.environ["MCP_SERVER_CERT_FILE"], os.environ["MCP_SERVER_KEY_FILE"])
+    main = http.server.HTTPServer(('', int(sys.argv[3])), Handler)
+    main.socket = gateway.wrap_socket(main.socket, server_side=True)
+    threading.Thread(target=main.serve_forever, daemon=True).start()
+    health = http.server.HTTPServer(('127.0.0.1', int(sys.argv[4])), Handler)
     threading.Thread(target=health.serve_forever, daemon=True).start()
 server.serve_forever()
 """
@@ -66,7 +83,7 @@ def inventory(base, code, gen, network, image):
     services = {}
     site = dict(root=str(base), access=dict(control={}, codeRoot=str(code), privateHost="private."+gen+".test",
                 exchangeHost="exchange."+gen+".test", m8Host="batch."+gen+".test"),
-                modules=dict(mcp=dict(container=gen+"-mcp")))
+                attempts=10, modules=dict(mcp=dict(container=gen+"-mcp", port=8080)))
     for role, client in zip(ROLES, ("mcp", "m8", "mcp")):
         folder = base/role
         files = [table.target(str(folder/(role+ext)), UID[role]) for ext in (".pem", ".key")]
@@ -75,8 +92,11 @@ def inventory(base, code, gen, network, image):
                                files, "ouf-tls@"+role+".service", client, usage=["server", "client"],
                                certificate=files[0]["path"], chain=ca, sha256=identity.pin(uri), uri=uri)
         services[role] = dict(name=gen+"-"+role, port=PORT[role], mount="/lab" if role == "gateway" else "/config")
-    services["mcp"].update(command=command("mcp"), imageId=image, journal=str(base/"journal"),
-                           readiness=dict(port=8080, path="/health/ready", acceptStatus=[204]))
+    module = site["modules"]["mcp"]
+    ready = d213.module_readiness(site, "mcp")
+    services["mcp"].update(command=command("mcp")+[str(module["port"]), str(ready["port"])],
+                           imageId=image, journal=str(base/"journal"), gatewayPort=module["port"],
+                           readiness=ready, env=access.mcp_server(site))
     inv = dict(root=str(base), storageRoot=str(base/"unused"), generation=gen, realm="lab",
                stores={}, docker=services, network=gen, networkId=network, socket=SOCKET,
                caSha256=authority.digest(Path(ca).read_bytes()))
@@ -108,16 +128,15 @@ def install(base, cleanup):
     adapters.run("systemctl", "daemon-reload")
 
 
-def gateway(folder, row):
+def gateway(folder, row, mcp):
     import yaml
-    config = dict(apisix=dict(extra_lua_path="/usr/local/apisix/conf/?.lua", lua_module_hook="ouf_json_precision",
-                  node_listen=[9080], enable_admin=False,
-                  ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem", listen=[dict(port=8443)])),
-                  deployment=dict(role="data_plane", role_data_plane=dict(config_provider="yaml")),
-                  nginx_config=dict(worker_processes=1))
+    upstream = dict(type="roundrobin", nodes=[dict(host=mcp["name"], port=mcp["gatewayPort"], weight=1)])
+    access.module_upstream(upstream)
+    routes = [dict(id="check", uri="/check", methods=["GET"], upstream=upstream, plugins={"request-id": {}})]
+    site = dict(domain=row["names"][1], gatewayPort=443, modules={},
+                access=dict(privateHost=row["names"][0], privatePort=PORT["gateway"], control={}))
+    config, listener = foundation.apisix(site, "gateway", folder, row["names"], routes, [])
     adapters.atomic(folder/"config.yaml", yaml.safe_dump(config).encode(), 636)
-    listener = dict(id="gateway", snis=row["names"], client=dict(depth=2))
-    routes = [dict(id="check", uri="/check", plugins={"mocking":dict(response_status=204)})]
     adapters.atomic(folder/"apisix.yaml", yaml.safe_dump(dict(routes=routes, ssls=[listener])).encode(), 636)
     runtime.update_apisix(row, "gateway")
     # Same protected sources as the first installation.
@@ -134,6 +153,7 @@ def module_request(inv, stamp):
               for name, dest in (("mcp", app["mount"]), ("ca.pem", "/trust/ca.pem"))]
     return dict(Image=app["imageId"], User="10005:10005", Labels={"ouf.install.plan":stamp},
                 Entrypoint=supervised_gate.ENTRY, Cmd=app["command"],
+                Env=[k+"="+v for k, v in app["env"].items()],
                 HostConfig=dict(NetworkMode=inv["network"], Mounts=mounts, ReadonlyRootfs=True,
                                 **protections.host("mcp", minima.LIMITS["mcp"][0] << 20)))
 
@@ -146,7 +166,7 @@ def launch(cleanup, data, role, image):
     args = [*protections.cli(role, memory), "--name", app["name"], "--network", inv["network"], "--mount",
             f"type=bind,src={folder},dst={app['mount']},readonly"]
     if role == "gateway":
-        gateway(folder, data["rows"][role])
+        gateway(folder, data["rows"][role], inv["docker"]["mcp"])
         args += [*apisix_mounts(folder, image), "--group-add", "636", "--env", "APISIX_STAND_ALONE=true", "--entrypoint", "/bin/sh",
                  image, "-ec", APISIX_START]
     elif role == "m8":
@@ -162,7 +182,7 @@ def launch(cleanup, data, role, image):
     docker("start", cid)
     if role == "mcp":
         deadline = time.monotonic()+15
-        gate = dict(entrypoint=supervised_gate.ENTRY, command=command(role))
+        gate = dict(entrypoint=supervised_gate.ENTRY, command=app["command"])
         found, pid, *_ = runtime.inspect(data, role)
         check(found == cid and docker("inspect", "-f", "{{.Image}}", cid) == image, "MODULE")
         while supervised_gate.pid1_state(Path("/proc")/str(pid), gate) != "armed":
@@ -276,14 +296,24 @@ def run(cleanup, apisix, python):
         check(leaf == tx["new"] == runtime.ready(data, role, 10), "DER_"+role)
         return leaf
 
+    def through_gateway():
+        from tools.collaudo.wire import Endpoint, Patience
+        # The stand-in accepts /check only with TLS 1.3 and the Gateway SAN.
+        target = Endpoint(runtime.inspect(data, "gateway")[2], PORT["gateway"],
+                          data["rows"]["gateway"]["names"][0], base/"ca.pem",
+                          (base/"mcp/mcp.pem", base/"mcp/mcp.key"))
+        check(Patience(30)(target.call, "GET", "/check").status == 204, "GATEWAY_MCP_TLS")
+
     # Only gateway is allowed a turn here. MCP cannot fix itself later.
     complete(invoke("rinnova", "--riga", "gateway"), "gateway")
     check(before != docker("inspect", "-f", "{{.State.StartedAt}}", module), "NO_RESTART")
     items = cycle("controlla")
     first = {role:complete(items, role) for role in ROLES}
+    through_gateway()
     print("TLS iniziali verificati", flush=True)
     for role in ROLES:
         check(complete(cycle("rinnova", "--riga", role), role) != first[role], "UNCHANGED")
+    through_gateway()
     print("TLS rinnovi verificati", flush=True)
     tx = cycle("rinnova", "--riga", "ca")["ca"]
     check(tx["phase"] == authority.HOLD and tx["until"] > tx["latest"], "OVERLAP")
@@ -295,6 +325,7 @@ def run(cleanup, apisix, python):
     data["inventory"]["caSha256"] = tx["new"]
     for role in ROLES:
         complete(items, role)
+    through_gateway()
     print("TLS cambio autorità verificato")
 
 

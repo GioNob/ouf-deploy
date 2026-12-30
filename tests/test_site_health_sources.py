@@ -20,13 +20,13 @@ def put(path, data):
 
 def module_profile(name, network="interna"):
     target = "192.0.2.10"
-    ready = dict(port=8080, attempts=3, functionsPath=None, path="/health/ready", acceptStatus=[204])
+    ready = dict(port=8081 if name == "mcp" else 8080, attempts=3, functionsPath=None, path="/health/ready", acceptStatus=[204])
     if name != "mcp":
         ready.update(path="/actuator/health/readiness", acceptStatus=[200], jsonStatus="UP",
                      tls=dict(address=target, serverName=name, caFile="/lab/ca.pem"))
         if name == "onboarding":
             ready["functionsPath"] = "/actuator/health/functions"
-    return dict(module=name, readiness=ready, networks={network:dict(ipv4=target)})
+    return dict(module=name, container=name, readiness=ready, networks={network:dict(ipv4=target)})
 
 
 class Sources(unittest.TestCase):

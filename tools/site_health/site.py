@@ -35,7 +35,7 @@ def load(path):
     return json.loads(expiry.read(path))
 
 
-def probe(module, network, name=None):
+def probe(module, network, name=None, root=None):
     # L'indirizzo di loopback del cancello appartiene al namespace del processo.
     spec = module["readiness"]
     role = module.get("module", name)
@@ -49,7 +49,17 @@ def probe(module, network, name=None):
         raise ValueError
     start = time.monotonic()
     request = dict(spec, address=target, timeoutSeconds=2)
-    ok = controller.http_ready(request)
+    if role == "mcp" and (spec["port"] == 8081 or any(
+            row["name"].startswith("MCP_SERVER_") for row in module.get("install", {}).get("env", []))):
+        if spec["port"] != 8081 or "tls" in spec:
+            raise ValueError
+        # The monitor has no Docker socket or container namespace. Use the same
+        # authenticated endpoint as the Gateway, never the loopback port by IP.
+        tls = dict(address=target, serverName=module["container"], caFile=str(root/"ca.pem"))
+        ok = controller.http_ready(dict(request, port=8080, tls=tls),
+                                   client=(root/"gateway/gateway.pem", root/"gateway/gateway.key"))
+    else:
+        ok = controller.http_ready(request)
     if ok and spec.get("functionsPath") is not None:
         ok = controller.http_ready(dict(request, path=spec["functionsPath"]))
     elapsed = round(1000*(time.monotonic()-start))
@@ -430,7 +440,7 @@ class Site:
         for name in owners.MODULES:
             module = batch["modules"][name]
             key = "Disponibilità "+name
-            result = self.check(key, probe, module, batch["instance"]["network"], name)
+            result = self.check(key, probe, module, batch["instance"]["network"], name, Path(self.config["root"]))
             if result is not None:
                 self.rows[key], elapsed = result
                 self.check("Latenza "+name, latency, self.samples.setdefault(name, []),

@@ -225,6 +225,26 @@ def policy_callers(body, clients):
     functions[0] = functions[0].replace(allow(current), allow((*current, *extra)))
 
 
+MCP_LOCAL_PORT = 8081
+
+
+def mcp_server(site):
+    from .renew import names
+    return dict(MCP_SERVER_CA_FILE="/config/ca.pem", MCP_SERVER_CERT_FILE="/config/mcp.pem",
+                MCP_SERVER_KEY_FILE="/config/mcp.key", MCP_SERVER_CLIENT_NAME=names(site, "gateway")[0])
+
+
+def module_upstream(upstream):
+    node, = upstream["nodes"]
+    upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
+
+
+def check_upstream(upstream):
+    node, = upstream["nodes"]
+    require(upstream.get("scheme") == "https" and upstream.get("pass_host") == "rewrite"
+            and upstream.get("upstream_host") == node["host"], "Gateway TLS destination")
+
+
 def transport(site, bundle):
     """Project the listener transport separately from the verified publisher bytes."""
     from .foundation import ingress_rows
@@ -313,9 +333,8 @@ def transport(site, bundle):
                                ("/api/internal/v1/ingestion/", "ingestion"),
                                ("/api/internal/v1/semantic/", "semantic")):
             require(not path.startswith(prefix) or owner == target, "Gateway route owner")
-        if owner in (*evidence.PROFILES, "control", "onboarding", "udp", "ingestion", "semantic"):
-            # Spring has a single TLS listener. Do not send legacy cleartext to its port.
-            upstream.update(scheme="https", pass_host="rewrite", upstream_host=node["host"])
+        # Project every module, including both MCP service names, from the signed bundle.
+        module_upstream(upstream)
     if managed:
         from . import first_features
         page, = [r["body"] for r in projected["resources"] if r["id"] == "trusted-human-onboarding-review"]
@@ -658,7 +677,7 @@ def prepare(site, folder, staging, uids):
         require(type(a[key]) is int and 0 < a[key] <= 65535, "Access port")
     # Two-second IAM call inside M8, four-second MCP HTTP client (batch_mandate.go).
     require(type(a["timeoutSeconds"]) is int and 2 < a["timeoutSeconds"] < 4, "M8 timeout outside MCP deadline")
-    require(a["statePort"] != site["modules"]["mcp"]["port"] and
+    require(a["statePort"] not in (MCP_LOCAL_PORT, site["modules"]["mcp"]["port"]) and
             all(0 < m["port"] <= 65535 for m in site["modules"].values()), "Listener port")
     clients, pins = a["clients"], a["pins"]
     control = " control " + " ".join(evidence.PROFILES) if "sources" in a["control"] else ""
@@ -708,6 +727,7 @@ def prepare(site, folder, staging, uids):
         scopes["semantic"].add(scope)
     listener, mcp = m8(site, urls)
     env["mcp"].update(mcp)
+    env["mcp"].update(mcp_server(site))
     iam = plan.csv_additions(a["iamKind"], urls["issuer"], a["observation"], clients, scopes,
                              site["audience"], site["tenant"], urls["public"] + "/login/oauth2/code/ouf-ths")
     cfg = a["storage"]
@@ -766,6 +786,23 @@ def write_producers(site, ctx, staging):
         _write(staging / ("tokens-" + role + ".json"), profile)
 
 
+def check_mcp_server(site, profile):
+    install = profile["install"]
+    entries = [r for r in install["env"] if r["name"].startswith("MCP_SERVER_")]
+    expected = mcp_server(site)
+    require(len(entries) == len(expected) and {r["name"]: r["value"] for r in entries} == expected,
+            "MCP server TLS drift")
+    storage = site["access"]["storage"]
+    folder = storage["root"]+"/"+storage["spaces"]["mcp.config"]["name"]
+    require([(b["source"], b["mode"]) for b in install["binds"]
+             if b["target"] == "/config" or b["target"].startswith("/config/")] == [(folder, "dirRo")],
+            "MCP server mount drift")
+    ready = profile["readiness"]
+    require(type(ready["port"]) is int and ready["port"] == MCP_LOCAL_PORT and "tls" not in ready
+            and ready["path"] == "/health/ready"
+            and ready["acceptStatus"] == [204], "MCP local probe drift")
+
+
 def check(site, ctx, profiles, staging):
     """Check published bytes, not just the input parameters."""
     from . import csv_config, d213
@@ -788,6 +825,7 @@ def check(site, ctx, profiles, staging):
         expected = dict(ctx["env"][role])
         if role == "mcp":
             expected.update(csv_config.mcp(site, ctx))
+            check_mcp_server(site, profiles[role])
             base = ctx["urls"]["services"] + "/internal/capabilities/v1/"
             expected.update(MCP_GATEWAY_ENDPOINT=base+"execute", MCP_GATEWAY_RECOVERY_ENDPOINT=base+"recovery",
                             MCP_AUTHORIZATION_BUNDLE_ENDPOINT=base+"authorization/policy-bundle/active",

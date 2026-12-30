@@ -165,6 +165,10 @@ def chatbot_routes(projection, values, state, uninstalled=()):
             need(isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], dict)
                  and nodes[0].get("host") == values["services.bindings." + route.service]
                  and nodes[0].get("port") == values["services.ports." + route.service], "GATEWAY_UPSTREAM_MISMATCH")
+            if route.service in ("ouf-mcp-server", "mcp-operational-aggregate"):
+                need(nodes[0]["port"] == 8080 and upstream.get("scheme") == "https"
+                     and upstream.get("pass_host") == "rewrite" and upstream.get("upstream_host") == nodes[0]["host"],
+                     "GATEWAY_UPSTREAM_MISMATCH")
         else:
             need("upstream" not in body, code)
         # Explicit status also makes read-back catch a disabled APISIX default.

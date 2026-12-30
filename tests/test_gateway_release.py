@@ -574,6 +574,9 @@ def publisher():
     values.update(access.oauth(values["gateway.issuerUrl"], "https://gateway.test", scopes))
     endpoint, = [r["body"] for r in verified["resources"] if r["id"] == "public-mcp-endpoint"]
     endpoint["plugins"]["openid-connect"]["scope"] = " ".join(scopes)
+    for resource in verified["resources"]:
+        if resource["kind"] == "routes" and resource["id"] not in access.NATIVE and "upstream" in resource["body"]:
+            access.module_upstream(resource["body"]["upstream"])
     return ci, verified, values
 
 
@@ -727,6 +730,13 @@ class PublishedGateway(unittest.TestCase):
             body["vars"] = []
             with self.assertRaises(mandate.Held):
                 operation.chatbot_routes(projected, self.values, "APERTO")
+
+    def test_mcp_reject_cleartext(self):
+        for row in self.resources["resources"]:
+            if operation.ROUTES[row["id"]].service in ("ouf-mcp-server", "mcp-operational-aggregate"):
+                with self.subTest(route=row["id"]), patch.dict(row["body"]["upstream"], scheme="http"):
+                    with self.assertRaises(mandate.Held):
+                        operation.chatbot_routes(deepcopy(self.resources), self.values, "APERTO")
 
     def test_selectors(self):
         for state in ("AVVIO", "APERTO"):

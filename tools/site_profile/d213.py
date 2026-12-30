@@ -17,7 +17,7 @@ import zipfile
 from tools.module_release import bootstrap, contract, flyway, frame, frame_spec, generation, instance, install_contract
 from tools.module_release.contract import digest, matches, SHA
 from tools.row_model_profiles import require, load, release
-from . import first_features
+from . import access, first_features
 from .generate import _package, _check_literals, _publish, _write, Invalid
 
 # Dockerfile, application.yml e contratti di avvio dei cinque publisher.
@@ -323,6 +323,12 @@ def properties_bytes(props):
     return "".join(f"{key}={escape(value)}\n" for key, value in sorted(props.items())).encode("ascii")
 
 
+def module_readiness(site, module):
+    port = site["modules"][module]["port"]
+    return dict(port=access.MCP_LOCAL_PORT if "access" in site and module == "mcp" else port,
+                attempts=site["attempts"], functionsPath=None, path="/health/ready", acceptStatus=[204])
+
+
 def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None, inbox=None):
     row, root = site["modules"][module], site["root"]
     peer = site.get("instanceReceipt")
@@ -342,8 +348,7 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
     elif module == "mcp":
         binds.append(dict(source=root+"/stato/probes", target="/var/lib/ouf-mcp", mode="rw"))
     env = application(site, module, row, staging, binds, ctx=ctx)
-    ready = dict(port=row["port"], attempts=site["attempts"], functionsPath=None,
-                 path="/health/ready", acceptStatus=[204])
+    ready = module_readiness(site, module)
     memory = dict(limitBytes=row["memoryMiB"] << 20)
     command = ["/usr/local/bin/ouf-mcp", "server"]
     binding = dict(database=db["database"], postgresCid=peer and peer["postgresCid"], socket="/var/run/postgresql")

@@ -96,13 +96,13 @@ def exchange(ctx, address, host, role, path):
             channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}Connection: close\r\n\r\n".encode("ascii"))
             with http.client.HTTPResponse(channel) as response:
                 response.begin()
-                if response.status in (502, 503, 504):
+                if response.status >= 500 or response.status in (408, 425, 429):
                     raise flow.failure(role, "READINESS")
                 if relay:
                     expected = ((400, "ANALYSIS_REQUEST_ENVELOPE_INVALID") if role == "authorization"
                                 else (403, "ANALYSIS_HUMAN_REQUIRED"))
                     require(response.status == expected[0] and json.loads(response.read(4096)).get("code") == expected[1])
-                elif role == "m8":
+                elif role == "m8" or role == "mcp" and path == "/health/ready":
                     require(response.status == 204)
                 elif path == "/actuator/health/readiness":
                     require(response.status == 200 and json.loads(response.read(65536))["status"] == "UP")
@@ -122,6 +122,8 @@ def connect(job):
     if hashlib.sha256(ca).hexdigest() not in job["caPins"]:
         raise flow.failure(job["role"], "CA")
     ctx = ssl.create_default_context(cadata=ca.decode("ascii"))
+    if job["role"] == "mcp" and job["path"] == "/health/ready":
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     def request(role):
         try:
             return exchange(ctx, (job["ip"], job["port"]), job["host"], role, job["path"])
@@ -130,7 +132,7 @@ def connect(job):
         except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
             raise flow.failure(role, "CONNECT") from None
         except ssl.SSLError:
-            raise flow.failure(role, "TLS") from None
+            raise flow.failure(role, "CONNECT" if role == "mcp" else "TLS") from None
         except (OSError, http.client.RemoteDisconnected):
             raise flow.failure(role, "CONNECT") from None
         except Exception:
@@ -140,7 +142,12 @@ def connect(job):
     if "cert" in job:
         with open(job["cert"], "rb") as cert:
             pinned = Path(f"/proc/self/fd/{cert.fileno()}")
-            ctx.load_cert_chain(pinned, job["key"], password="")
+            try:
+                ctx.load_cert_chain(pinned, job["key"], password="")
+            except ssl.SSLError:
+                if job["role"] == "mcp":
+                    raise flow.failure("mcp", "CONNECT") from None
+                raise
             sent = fingerprint(pinned)
     observed = request(job["role"])
     if job["role"] == "authorization":
@@ -161,6 +168,12 @@ def module_ready(service, pid):
 
 
 def probe(table, role, *, client=None):
+    if role == "mcp" and client is None and "gatewayPort" in table["inventory"]["docker"][role]:
+        # Both listeners must serve the same renewed leaf, each to its own client.
+        state = probe(table, role, client="m8")
+        if probe(table, role, client="gateway") != state:
+            raise flow.failure(role, "LEAF")
+        return state
     inv, rows = table["inventory"], table["rows"]
     client = client or rows[role]["verify"]
     peer = "m8" if role == "authorization" else role
@@ -168,7 +181,7 @@ def probe(table, role, *, client=None):
     _, pid, _, binds = inspect(table, client)
     _, peer_pid, ip, _ = inspect(table, peer)
     service = inv["docker"][peer]
-    if peer == "mcp":
+    if peer == "mcp" and client == "m8":
         with checking(peer, "READINESS"):
             module_ready(service, peer_pid)
     files = rows[identity]["files"]
@@ -181,6 +194,8 @@ def probe(table, role, *, client=None):
             "authorization": "/internal/analysis-batch/v1/revoke"}.get(role, "/actuator/health/readiness")
     job = dict(role=role, peer=peer, host=rows[peer]["names"][0], ip=ip, port=service["port"],
                uid=files[0]["uid"], caPins=inv.get("caPins", [inv["caSha256"]]), path=path)
+    if peer == "mcp" and client == "gateway":
+        job.update(port=service["gatewayPort"], path="/health/ready")
     # Pin the live mount before dropping privileges. No key bytes in argv, stdin or stdout.
     with checking(client, "NAMESPACE"), ExitStack() as stack:
         net = stack.enter_context(open(f"/proc/{pid}/ns/net", "rb"))
@@ -497,6 +512,8 @@ def peers(table, role):
     names = [role, table["rows"][role]["verify"]]
     if role == "authorization":
         names.append("m8")
+    if role == "mcp" and "gatewayPort" in table.get("inventory", {}).get("docker", {}).get(role, {}):
+        names.append("gateway")
     if role == "postgres" and table.get("inventory", {}).get("iamPostgres"):
         names.append("iam")
     return list(dict.fromkeys(names))

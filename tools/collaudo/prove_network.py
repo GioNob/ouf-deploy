@@ -160,8 +160,13 @@ def ports(src, report, patience):
                            "controllare rete interna, soli membri Gateway ed etcd e porte non pubblicate")
     for role, wanted in sorted(declared["services"].items()):
         with report.reading(6, "porte di "+role):
-            seen = {port for kind, address, port in src.listeners(role) if kind == "tcp" and not address.is_loopback}
-            if not wanted & seen or role in ("gateway", "caddy") and not wanted <= seen:
+            sockets = src.listeners(role)
+            if role == "mcp":
+                local = {str(address) for kind, address, port in sockets if kind == "tcp" and port == 8081}
+                report.compare(6, "sonde MCP solo locali", local == {"127.0.0.1"},
+                               "ascolto di servizio MCP assente o esposto")
+            seen = {port for kind, address, port in sockets if kind == "tcp" and not address.is_loopback}
+            if not wanted & seen or role in ("gateway", "caddy", "mcp") and not wanted <= seen:
                 raise TimeoutError
             extra = sorted(seen-wanted)
             report.add(6, "porte di "+role, UNKNOWN if extra else OK, "" if not extra else
@@ -273,11 +278,67 @@ def application_certificate(src, report, patience, access, role, own):
     report.add(3, point, UNKNOWN, "nessuna lettura protetta riuscita con certificato e token validi")
 
 
+def mcp_tls(endpoint, expected_alert=None, version=ssl.TLSVersion.TLSv1_3):
+    try:
+        context = endpoint.context()
+        context.minimum_version = context.maximum_version = version
+        # Go may send the TLS 1.3 client-auth alert only after the handshake.
+        response = endpoint.exchange(context, "GET", "/health/ready")
+    except ssl.SSLError as error:
+        if expected_alert and getattr(error, "reason", None) == expected_alert:
+            return REFUSED
+        raise TimeoutError from None
+    except (OSError, http.client.HTTPException):
+        raise TimeoutError from None
+    if expected_alert:
+        return ADMITTED  # Even an HTTP denial proves that TLS admitted this client.
+    return ADMITTED if response.status == 204 else REFUSED
+
+
+def mcp_clear(endpoint):
+    conn = http.client.HTTPConnection(endpoint.address, endpoint.port, timeout=10)
+    try:
+        conn.request("GET", "/health/ready", headers={"Host": endpoint.host, "Connection": "close"})
+        reply = conn.getresponse()
+        if reply.status >= 500 or reply.status in (408, 425, 429):
+            raise TimeoutError
+        if reply.status == 400 and reply.read(128) == b"Client sent an HTTP request to an HTTPS server.\n":
+            return REFUSED
+        return ADMITTED
+    except (OSError, http.client.HTTPException):
+        raise TimeoutError from None
+    finally:
+        conn.close()
+
+
+def mcp_transport(src, table, report, patience):
+    from .report import expect
+    port = table["inventory"]["docker"]["mcp"].get("gatewayPort")
+    expect(port == src.site["modules"]["mcp"]["port"] == 8080, "Porta Gateway verso MCP discordante")
+    own = src.listener(table, "mcp", "gateway")._replace(port=port)
+    sibling = own._replace(pair=src.pair(table, "semantic"))
+    for name, check, args in (
+            ("senza certificato", mcp_tls, (own._replace(pair=()), "TLSV13_ALERT_CERTIFICATE_REQUIRED")),
+            ("certificato di altro modulo", mcp_tls, (sibling, "SSLV3_ALERT_BAD_CERTIFICATE")),
+            ("TLS 1.2", mcp_tls, (own, "TLSV1_ALERT_PROTOCOL_VERSION", ssl.TLSVersion.TLSv1_2)),
+            ("in chiaro", mcp_clear, (own,))):
+        point = "Gateway verso MCP "+name
+        with report.reading(3, point):
+            before = patience(mcp_tls, own)
+            negative = patience(check, *args)
+            after = patience(mcp_tls, own)
+            twin(report, 3, point, negative, after if before == ADMITTED else before,
+                 accepted="MCP ammette una connessione senza mTLS 1.3 del Gateway")
+
+
 def certificates(src, report, patience, access=None):
     table = src.tls_table()
     rows, services = table["rows"], table["inventory"]["docker"]
     modules = src.batch["modules"]
     legacy = {}
+    if "mcp" in services:
+        with report.reading(3, "Gateway verso MCP"):
+            mcp_transport(src, table, report, patience)
     for role in sorted(services):
         if rows[role].get("verify") not in rows or role in ("public", "iam", "postgres"):
             continue

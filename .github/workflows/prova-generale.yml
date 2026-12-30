@@ -96,7 +96,7 @@ jobs:
       matrix:
         prova: [tls, funzionale, estensioni]
     runs-on: ubuntu-24.04
-    timeout-minutes: 195
+    timeout-minutes: 200
     env:
       STEP: tests/integration/prova_step.sh
       PROVA: ${{ matrix.prova }}

@@ -436,7 +436,8 @@ class Rehearsal(unittest.TestCase):
             data = mini.inventory(self.root, Path("/opt/test"), "tls968", "a"*64, "sha256:"+"b"*64)
         self.assertEqual(data["rows"]["gateway"]["verify"], "mcp")
         self.assertEqual(data["rows"]["mcp"]["verify"], "m8")
-        self.assertEqual(data["inventory"]["docker"]["mcp"]["command"], mini.command("mcp"))
+        # The Gateway enters by mTLS, the readiness probe stays on loopback.
+        self.assertEqual(data["inventory"]["docker"]["mcp"]["command"], [*mini.command("mcp"), "8080", "8081"])
         self.assertIs(mini.supervised_gate.ENTRY, supervised_gate.ENTRY)
         request = mini.module_request(data["inventory"], "a"*64)
         self.assertEqual(request["Entrypoint"], supervised_gate.ENTRY)

@@ -49,6 +49,8 @@ def compare(role, actual, bench=False):
     memory, pids, cpus = LIMITS[role]
     if bench:
         memory = BENCH.get(role, memory)
+    if role == "mcp":
+        require(not actual.get("PortBindings") and not actual.get("PublishAllPorts"), "Porte MCP pubblicate")
     h = protections.normalized(actual)
     require(h.get("SecurityOpt") == ["no-new-privileges"] and not h.get("Privileged")
             and h.get("CapDrop") == ["ALL"]
@@ -132,6 +134,13 @@ def applications(site, profiles, readers, directory, gateway, instance):
     require(env("udp").get("SPRING_FLYWAY_LOCATIONS") == "classpath:db/migration,classpath:db/lot"
             and props("semantic").get("ouf.semantic.discovery-worker.frame-id") == site["access"]["installationId"],
             "Migrazioni UDP o identita Semantic")
+    access.check_mcp_server(site, profiles["mcp"])
+    for resource in gateway["resources"]:
+        if resource["kind"] == "routes":
+            upstream = resource["body"].get("upstream", {})
+            if any(node["host"] == site["modules"]["mcp"]["container"] for node in upstream.get("nodes", [])):
+                access.check_upstream(upstream)
+                require(upstream["nodes"][0]["port"] == site["modules"]["mcp"]["port"], "Porta MCP")
     mcp = env("mcp")
     require(csv_config.mcp_features().items() <= mcp.items()
             and mcp["MCP_MANAGED_UPLOAD_ENABLED"] == "picker"
@@ -161,7 +170,13 @@ def gateway_config(config, role, readers):
             and config["apisix"]["extra_lua_path"] == "/usr/local/apisix/conf/?.lua"
             and int(nginx["http"]["client_max_body_size"]) == csv_limits.BYTES,
             "Configurazione Gateway")
+    location = nginx["http_server_location_configuration_snippet"].splitlines()
+    folder = "/lab" if role == "gateway" else "/upstream"
+    require({"proxy_ssl_protocols TLSv1.3;", "proxy_ssl_verify on;", "proxy_ssl_server_name on;",
+             "proxy_ssl_trusted_certificate /lab/ca.pem;", f"proxy_ssl_certificate {folder}/gateway.pem;",
+             f"proxy_ssl_certificate_key {folder}/gateway.key;"} <= set(location), "TLS Gateway")
     if role == "gateway":
+        require("proxy_ssl_name $upstream_host;" in location, "SNI Gateway")
         require(nginx.get("envs", []).count("OUF_OIDC_WAIT_DIR") == 1, "Ambiente OIDC Gateway")
         lines = [line.strip() for line in nginx["http_configuration_snippet"].splitlines()]
         require("proxy_read_timeout 300s;" in lines and "deny all;" in lines and all("allow "+r["ip"]+";" in lines[:lines.index("deny all;")]

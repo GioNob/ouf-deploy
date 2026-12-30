@@ -282,7 +282,7 @@ class Delivery(unittest.TestCase):
         from tools.site_profile import access
         mounts, _ = access.spaces(site, {k: v[0] for k,v in d213.MODULES.items()})
         profiles = {k:dict(install={}, journal="/srv/new/journal", gate=dict(command=["java"]),
-                           ci=row["ci"], readiness=dict(port=row["port"]), container=row["container"],
+                           ci=row["ci"], readiness=d213.module_readiness(site, k), container=row["container"],
                            resilience=dict(restart=True, memory=dict(limitBytes=row["memoryMiB"] << 20)))
                     for k,row in site["modules"].items()}
         stage.mkdir()

@@ -101,6 +101,8 @@ def compile_rows(site, ctx, inv, plan):
             "server", "client"]
         client = spec.get("client", {"postgres": "onboarding", "gateway": "mcp", "m8": "mcp", "mcp": "m8",
                                      "authorization": "onboarding", "iam": "mcp", "public": "mcp"}.get(role, "gateway"))
+        if role == "mcp":
+            require(client == "m8", "Verifica stato MCP riservata a M8")
         unit = ("ouf-tls@" + role + ".service" if role in required
                 else spec.get("unit", "ouf-" + inv["generation"] + "-" + service + ".service"))
         if role in required:
@@ -218,6 +220,8 @@ def generate(site, ctx, inv, staging, profiles, plan):
         docker[role] = dict(name=name, port=ports.get(role, service.get("port")),
                             mount=mount.get(role, "/config"))
         if role in site["modules"]:
+            if role == "mcp":
+                docker[role]["gatewayPort"] = service["port"]
             profile = profiles[role]
             docker[role].update(command=profile["gate"]["command"], imageId=profile["ci"]["imageId"],
                                 readiness=profile["readiness"])

@@ -201,7 +201,7 @@ def tcp_ready(address, port, timeout):
     return False
 
 
-def http_ready(probe):
+def http_ready(probe, *, client=None):
     conn = None
     try:
         if "tls" in probe:
@@ -209,6 +209,8 @@ def http_ready(probe):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.load_verify_locations(cafile=tls["caFile"])
+            if client:
+                context.load_cert_chain(*client, password=b"")
             conn = http.client.HTTPSConnection(tls["serverName"], probe["port"],
                                                timeout=probe["timeoutSeconds"], context=context)
             with socket.create_connection((tls["address"], probe["port"]), timeout=probe["timeoutSeconds"]) as raw:

@@ -559,7 +559,7 @@ class GatedRestartTests(unittest.TestCase):
         command = ["/usr/local/bin/ouf-mcp", "server"]
         member["gate"]["command"] = self.engine.config["command"] = command
         probe = member["readiness"]
-        probe.update(path="/health/ready", acceptStatus=[204])
+        probe.update(path="/health/ready", port=8081, acceptStatus=[204])
         del probe["jsonStatus"]
 
         def cmdline():

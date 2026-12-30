@@ -22,6 +22,10 @@ class Baseline(TestCase):
             size = mib << 20
             spec = protections.host(role, size)
             minima.compare(role, spec)
+            if role == "mcp":
+                for publication in (dict(PortBindings={"8081/tcp": [{}]}), dict(PublishAllPorts=True)):
+                    with self.assertRaises(ValueError):
+                        minima.compare(role, dict(spec, **publication))
             args = protections.cli(role, size)
             self.assertEqual(protections.check_cli(role, args), size)
             with self.assertRaises(contract.Held):
@@ -253,6 +257,12 @@ class Composition(TestCase):
             args = reader["args"]
             self.assertEqual(args[args.index("--pids-limit")+1], "128")
         self.assertIn("deny all;", snippet)
+        key = "http_server_location_configuration_snippet"
+        for term in ("proxy_ssl_verify on;", "proxy_ssl_protocols TLSv1.3;", "proxy_ssl_name $upstream_host;",
+                     "proxy_ssl_certificate /lab/gateway.pem;", "proxy_ssl_certificate_key /lab/gateway.key;"):
+            with self.subTest(term=term), patch.dict(config["nginx_config"], {key: config["nginx_config"][key].replace(term, "")}):
+                with self.assertRaises(ValueError):
+                    minima.gateway_config(config, "gateway", self.readers)
         with patch.dict(config["nginx_config"], http_configuration_snippet="deny all;"), self.assertRaises(ValueError):
             minima.gateway_config(config, "gateway", self.readers)
         self.assertEqual(config["apisix"]["lua_module_hook"], "ouf_json_precision")

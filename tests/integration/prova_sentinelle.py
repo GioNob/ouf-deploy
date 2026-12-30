@@ -295,7 +295,8 @@ class Pilot(path.Pilot):
             try:
                 plan = load(self.root/"live"/(name+".json"))
                 rt = self.lab.instance.Docker(plan)
-                status, body = rt.probe(rt.inspect(plan["container"]), "/actuator/prometheus")
+                path = "/metrics" if name == "mcp" else "/actuator/prometheus"
+                status, body = rt.probe(rt.inspect(plan["container"]), path)
                 if status != 200 or not body or b"\n" not in body:
                     self.audit.issue("metriche")
                 if body:

@@ -522,6 +522,8 @@ ROLLBACK;""")
         services = {role: {row["port"]} for role, row in self.batch["recovery"]["services"].items() if "port" in row}
         for role, row in self.document("tls.json")["inventory"]["docker"].items():
             services.setdefault(role, set()).add(row["port"])
+            if role == "mcp":
+                services[role].add(row["gatewayPort"])
         if "gateway" in services:
             services["gateway"].add(self.site["gatewayPort"])
         if "caddy" in services:

@@ -150,6 +150,7 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
         (mcp/path).read_text(encoding="utf-8") for path in
         ("cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/kernel/kernel.go",
          "internal/kernel/profile_analysis.go", "internal/kernel/wait.go", "internal/operational/aggregator.go")]
+    require("mainListenerTLS()" in main and "listenMain(" in main, "Server MCP senza TLS")
     handlers.update(mcp_handlers(main))
     paths = execution_paths(dispatch)
     routes = {r["id"]: r["body"] for r in load(staging/"gateway.json")["resources"] if r["kind"] == "routes"}
@@ -209,6 +210,10 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
             policy = routes["mcp-authorization-policy-bundle-read"]
             require(policy["labels"].get("ouf-"+role+"-workload") == clients[role], "IAM policy "+role)
         if role == "mcp":
+            access.check_mcp_server(site, p)
+            require(binding["port"] == a["statePort"] and binding.get("gatewayPort") == site["modules"][role]["port"]
+                    and tls["rows"]["gateway"]["names"][0] == env["MCP_SERVER_CLIENT_NAME"]
+                    and tls["rows"][role]["names"] == [p["container"]], "Identità TLS MCP")
             require("NewWorkloadTokenSource(" in main and "c.TokenSource.Token(" in dispatch
                     and env["MCP_OIDC_CLIENT_SECRET_FILE"] == "/private/client"
                     and mounts["/private/client"] == site["root"]+"/mcp-client"
@@ -236,8 +241,9 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
         upstream = body["upstream"]
         node, = upstream["nodes"]
         spec = ROUTES[rid]
+        access.check_upstream(upstream)
         require(spec.minimum is not None and body.get("status", 1) == 1 and body["methods"] == [verb]
-                and body["uri"] in spec.paths and (target == "mcp" or upstream.get("scheme") == "https")
+                and body["uri"] in spec.paths
                 and access.SERVICES[spec.service] == target and body.get("host") == values.get(spec.host)
                 and node["host"] == services[target]["name"]
                 and node["port"] == site["modules"].get(target, services[target])["port"], "Rotta "+rid)

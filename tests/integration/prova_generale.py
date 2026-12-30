@@ -1031,6 +1031,7 @@ def check(root, site, label, ca):
         from tools.cert_autorenew.runtime import ready
         table = load(root/"new/tls.json")
         table["inventory"]["caSha256"] = ca
+        ready(table, "mcp", 5)
         ready(table, "m8", 5)
         ready(table, "control", 5)
 
@@ -1056,13 +1057,16 @@ def check(root, site, label, ca):
         sea.g.verify(profile,doc,False)
 
     def collaudo():
-        from tools.collaudo import checks as audit
+        from tools.collaudo import checks as audit, prove_network
+        from tools.collaudo.wire import Patience
         from tools.collaudo.readers import Installed
         from tools.collaudo.report import Report, display
         src = Installed(root, bench=True)
         report = Report("configurazione installata")
         with report.reading(2, "Gateway e relay"):
             audit.routes(src, report)
+        with report.reading(3, "Gateway verso MCP"):
+            prove_network.mcp_transport(src, src.tls_table(), report, Patience())
         audit.databases(src, report)
         with report.reading(6, "deposito"):
             audit.storage(src, report)
