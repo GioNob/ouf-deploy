@@ -657,26 +657,17 @@ def revoke(out, role):
 
 @contextmanager
 def reader(root, out, role):
-    from tools.site_profile import ontopia_check
     batch = load(out/"d213.json")
     peer = batch["instanceReceipt"]
     require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"])),
             "PG receipt")
     cid = peer["postgresCid"]
     require(instance.system_id(peer, cid) == peer["system"], "PG identity")
-    target = "onboarding" if role == "csv" else role
-    receipt = batch["receipts"][target]
-    db = receipt["database"]
-    if role in ("udp", "ingestion", "csv"):
-        import prova_percorso as pilot
-        schema = "ouf_"+target
-        query = dict(udp=ontopia_check.UDP+pilot.GENERATION, ingestion=ontopia_check.INGESTION,
-                     csv=pilot.EXECUTION)[role]
-        tables = sorted(set(re.findall(schema+r"\.([a-z0-9_]+)", query)))
-        require(tables, "Tabelle osservatore")
-    else:
-        from scripts.a5.lettura import projection
-        schema, tables = projection(role)
+    from scripts.a5.lettura import projection
+    require(role in ("semantic","onboarding"), "Lettore di installazione")
+    target = role
+    db = batch["receipts"][target]["database"]
+    schema, tables = projection(role)
     user = "read_"+role
     password = key(root/user).decode()
     require(db == "new_"+target and target in ("semantic","onboarding","udp","ingestion"), "Banca osservatore")
@@ -1229,7 +1220,7 @@ def main():
             from tools.collaudo.rotation import rotation
             from tools.collaudo.wire import Patience
             with rotation(Installed(root, bench=True), Lab(root, site), Patience()):
-                audit.human(report, prova_percorso.run(root, site, reader, refresh, phase))
+                audit.human(report, prova_percorso.run(root, site, refresh, phase))
             doc = report.result()
             display(doc)
             require(doc["codice"] == 0, "Verificare il percorso umano")
@@ -1259,7 +1250,22 @@ def position(exc):
         reason("Verifica sentinelle non superata")
         return
     if sys.argv[1:2] in (["percorso"], ["estensioni"]):
-        reason(("Attesa servizio " if isinstance(exc, (OSError,subprocess.TimeoutExpired)) else "Verifica percorso ")+stage)
+        if isinstance(exc,(OSError,subprocess.TimeoutExpired)):
+            reason("Attesa servizio in "+stage+". Ripetere lo stesso passo sul laboratorio conservato.")
+        else:
+            action = {
+                "term_action":"Verificare il gruppo dei sei termini nella scheda THS.",
+                "term_values":"Verificare quantita e concetti nell'esportazione.",
+                "follow":"Verificare il motivo in chat e la ricevuta della pratica.",
+                "chat_counts":"Confrontare righe e valori dubbi in chat con la scheda THS.",
+                "check_quarantine":"Confrontare righe e collegamenti della scheda THS con la ricevuta UDP.",
+                "denied_reader":"Verificare i permessi di lettura delle celle nella scheda THS.",
+                "check_fields":"Verificare unita e celle non riconosciute nel catalogo pubblico.",
+                "visible_progress":"Verificare revisione e conteggi della ricevuta THS.",
+                "private":"Verificare i permessi della colonna e i registri.",
+                "resume":"Verificare la distinta originale e lo stato privato.",
+            }.get(stage,"Verificare la scheda THS e i dati pubblicati prima di riprendere.")
+            reason("Controllo percorso fallito in "+stage+". "+action)
         return
     reason(message)
 

@@ -438,7 +438,7 @@ A02,Via Inventata 2,Borgo Esempio,nota due
 
 1. Dal chatbot chiedi di caricare e analizzare il file. Apri il selettore HTTPS di `source.file.upload`, controlla l'anteprima e conferma una volta. Se perdi la risposta chiedi lo stato con `source.file.upload.status`. Conserva gli identificativi della pratica.
 2. Segui i passi proposti. Scegli una riga per indirizzo, la chiave e i significati. Escludi la nota. La persona autorizzata controlla accessi e dati nella scheda di `/trusted-human/onboarding/` e conferma la revisione corrente. Chiedi l'esecuzione e riprendi la stessa pratica se c'è attesa.
-3. Chiedi di cercare gli oggetti della sorgente con `urban.object.search`. Verifica `VISIBLE`, due righe accettate, assenza della nota e corrispondenza dei valori. Registra `sourceId`, `publicationRef`, `lotId`, `sequenceNo`, `visibleHash` e `count`. Riapri la stessa ricerca e confronta la ricevuta. Se il conteggio cambia verifica gli scarti. Non caricare nuovamente il file.
+3. Chiedi di cercare gli oggetti della sorgente con `urban.object.search`. Verifica `VISIBLE`, due righe accettate, assenza della nota e corrispondenza dei valori. Registra `sourceId`, `publicationRef`, `lotId`, `sequenceNo`, `visibleHash` e `count`. Controlla anche `heldRows`. Se la chat richiede `RECHECK`, verifica le anomalie nella scheda THS e prosegui sulla stessa revisione e ricevuta. Riapri la stessa ricerca e confronta la ricevuta. Se il conteggio cambia verifica gli scarti. Non caricare nuovamente il file.
 4. Mantieni privata la prova. Un'eventuale pubblicazione su Internet richiede una decisione distinta del titolare su `/trusted-human/published-data/`.
 
 Per verificare anche la consegna del catalogo, sul server imposta `SOURCE` e `BUNDLE` a `sourceId` e `publicationRef` della ricevuta.
@@ -448,6 +448,23 @@ python3 -I -B "$CODICE/scripts/a5/ingresso.py" "$SERVIZI" grafo --source "$SOURC
 ```
 
 Il comando prepara insieme i lettori di Semantic, UDP e Ingestion. Cerca `Doppia lettura confermata` dopo il ritiro. Con 75 ripeti lo stesso comando. Dopo un arresto forzato ripetilo appena possibile per ritirare eventuali privilegi residui prima della nuova lettura. I login scadono entro 30 minuti. Con 2 esamina input e generazione. [Controllo della ricevuta applicativa](../tests/integration/prova_percorso.py).
+
+### Prova generale nel laboratorio isolato
+
+Nel [workflow di prova](../.github/workflows/prova-generale.yml), dopo `controlla`, i lavori `funzionale` ed `estensioni` hanno laboratori separati. I comandi usati dal runner Actions sono
+
+```sh
+# Lavoro funzionale
+PROVA=funzionale bash tests/integration/prova_step.sh percorso
+PROVA=funzionale bash tests/integration/prova_step.sh sentinelle
+
+# Lavoro estensioni
+PROVA=estensioni bash tests/integration/prova_step.sh estensioni
+```
+
+Usali solo nel laboratorio predisposto dal workflow. Pubblicano esempi sintetici e riavviano servizi. Il pilota confronta chat, scheda THS, ricevuta UDP e file pubblici. La prova estesa controlla due fogli per formato Excel, sei termini, il riuso e una voce sconosciuta. Una voce senza corrispondenza lascia vuota la cella. Le chiavi mancanti o oltre misura tengono fuori la riga. Il CSV corretto apre una nuova pratica perché il primo profilo disabilita il versionamento. Con il selettore attivo la prova del descrittore di allegato lungo verifica il rifiuto dell’upload diretto.
+
+Con uscita 75 ripeti il passo sullo stesso laboratorio ancora disponibile. Conserva la directory privata e la distinta. Un nuovo runner non ha lo stato precedente. Con uscita 2 verifica fase e controllo indicati da `Motivo` prima di riprendere. Per `estensioni` confronta i tempi `Percorso` con i 48 minuti interni e i 50 minuti del passo.
 
 ## Esercizio
 
