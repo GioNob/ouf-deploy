@@ -8,7 +8,7 @@ FILE_MEDIA_TYPES = "text/csv,application/vnd.openxmlformats-officedocument.sprea
 FEATURES = {
     "openData": (True, "D-204", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
                  "semantic udp gateway mcp onboarding"),
-    "references": (False, "D-245", "Lettore Onboarding discordante dal contratto §5.2. Consegna sospesa.",
+    "references": (False, "D-245", "Collegamenti decisi. Da completare: rotte del Gateway e pagine dei dubbi.",
                    "ouf.udp.references.enabled"),
     "csvVersion": (True, "D-245", "Prima acquisizione o aggiornamento su scelta della persona.",
                    "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "
@@ -16,7 +16,7 @@ FEATURES = {
     "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
                  "authorization.row-control.periodic-enabled onboarding.row-control.periodic-enabled "
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
-    "external": (False, "D-245", "Termini esterni sospesi: batchId non conforme al §3.2.", "schema_gov R3 providers.live.gateway-auth.enabled"),
+    "external": (False, "D-245", "Termini esterni decisi. Da completare: catalogo dal vivo, porta e chiave della verifica.", "schema_gov R3 providers.live.gateway-auth.enabled"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
     "csvPublicLinks": (True, "D-245", "Indirizzi pubblici stabili per le sole righe approvate.",
                        "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"),
@@ -123,7 +123,7 @@ def review_paths():
 def gateway_options(options=()):
     if enabled("csvPublicLinks") and not enabled("openData"):
         raise ValueError("Gli indirizzi pubblici richiedono open data")
-    # §3.2: batchId UUID. Do not select verified terms from liveCatalog alone.
+    # Verified terms need the live catalogue and the private check together. Do not select them from liveCatalog alone.
     flags = {"--certificate-settings": "certificates", "--csv-version": "csvVersion",
              "--open-data-object-url": "csvPublicLinks", "--references": "references",
              "--verified-meaning-terms": "external", "--table-review": "tableReview"}
