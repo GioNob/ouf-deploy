@@ -64,6 +64,22 @@ class Services(unittest.TestCase):
                     self.assertEqual(s.converge(h, True), [])
                     self.assertEqual(h.changes, list(s.STEPS))
 
+    def test_started_service_is_awaited_in_place(self):
+        clock = [0]
+        time = SimpleNamespace(monotonic=lambda:clock[0], sleep=lambda s:clock.__setitem__(0, clock[0]+s))
+        with patch.object(endpoints, "time", time):
+            late = Mock(side_effect=[TimeoutError, TimeoutError, "pronto"])
+            self.assertEqual(endpoints.ready(late), "pronto")
+            self.assertEqual(clock[0], 2)
+            with self.assertRaises(TimeoutError):
+                endpoints.ready(Mock(side_effect=TimeoutError))
+            self.assertEqual(clock[0], 2+endpoints.READY_SECONDS)
+            # Un errore di identità non si aspetta.
+            wrong = Mock(side_effect=ValueError)
+            with self.assertRaises(ValueError):
+                endpoints.ready(wrong)
+            wrong.assert_called_once_with()
+
     def test_wait_and_drift(self):
         h = Fake()
         with patch.object(h, "reconcile", side_effect=TimeoutError), self.assertRaises(TimeoutError):

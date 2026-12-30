@@ -17,6 +17,21 @@ from tools.site_profile import access, foundation as base
 from tools.platform_restart import profile
 
 
+READY_SECONDS = 60
+
+
+def ready(action):
+    """Wait here for a service just started. Leaving the step costs its whole replay."""
+    deadline = time.monotonic() + READY_SECONDS
+    while True:
+        try:
+            return action()
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
 def request(address, port, path, context=None, hostname=None, method="GET"):
     try:
         with socket.create_connection((address, port), timeout=5) as raw:
@@ -155,7 +170,7 @@ class Services:
             proof = self.start("iam",args,self.images["keycloak"],expected)
             if "tls" not in self.h.cfg:
                 self.expose("iam",ip,port)
-        issuer_key(self.s, ip)
+        ready(lambda: issuer_key(self.s, ip))
         if self.h.c["iamKind"] == "keycloak-ouf":
             keycloak.verify(self.s, peer)
         return proof
@@ -228,19 +243,23 @@ class Services:
         if private:
             table = load(self.root/"tls.json")
             require(runtime.inspect(table, "gateway")[0] == cid, "Identità Gateway cambiata")
-            try:
-                runtime.publish_listener(table)
-            except (ConnectionError, http.client.RemoteDisconnected, runtime.flow.Pending):
-                raise TimeoutError from None
+            def publish():
+                try:
+                    runtime.publish_listener(table)
+                except (ConnectionError, http.client.RemoteDisconnected, runtime.flow.Pending):
+                    raise TimeoutError from None
+            ready(publish)
             ctx.load_cert_chain(folder/"gateway.pem",folder/"gateway.key")
         port = a["privatePort"] if private else self.s["gatewayPort"]
-        try:
-            request(ip,port,"/",ctx,names[0])
-        except ssl.SSLCertVerificationError:
-            # The etcd watch may still be loading the first listener. Never accept its default certificate.
-            if expected:
-                raise
-            raise TimeoutError from None
+        def reached():
+            try:
+                request(ip,port,"/",ctx,names[0])
+            except ssl.SSLCertVerificationError:
+                # The etcd watch may still be loading the first listener. Never accept its default certificate.
+                if expected:
+                    raise
+                raise TimeoutError from None
+        ready(reached)
         if not private and "tls" not in host.cfg:
             self.expose(role,ip,port)
         return cid
@@ -257,15 +276,17 @@ class Services:
             enabled(name)
         # Il timer può essere attivo anche se l'ultima sonda è fallita.
         unit_status(next(name for name in units if name.endswith("-etcd.service")), probe=True)
-        control.observed(self.root, time.time())
+        ready(lambda: control.observed(self.root, time.time()))
         cid = self.start("control", control.args(self.s), c["image"], expected and expected["cid"])
         ctx = ssl.create_default_context(cafile=self.root/"ca.pem")
         ctx.load_cert_chain(self.root/"gateway/gateway.pem", self.root/"gateway/gateway.key")
         def probe(path, method="GET"):
             return request(c["ip"], c["port"], path, ctx, c["container"], method)
-        status, body = probe("/actuator/health/readiness")
-        if status != 200 or json.loads(body)["status"] != "UP":
-            raise TimeoutError
+        def healthy():
+            status, body = probe("/actuator/health/readiness")
+            if status != 200 or json.loads(body)["status"] != "UP":
+                raise TimeoutError
+        ready(healthy)
         for op in ("summary", "incidents"):
             require(probe("/api/internal/v1/gateway/operations/"+op, "POST")[0] == 403,
                     "Richiesta senza ricevuta non rifiutata")
