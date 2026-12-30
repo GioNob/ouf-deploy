@@ -430,6 +430,13 @@ class Delivery(unittest.TestCase):
         self.assertTrue(any("dst=/store,readonly" in x for x in args))
         self.assertNotIn(site["dockerSocket"], " ".join(args))
         units = control.units(site, "a"*64, "b"*64)
+        # Un GID senza voce in /etc/group fa uscire systemd con 216/GROUP.
+        for name, body in units.items():
+            text = body.decode()
+            self.assertNotRegex(text, r"(?m)^(Supplementary)?Groups?=\d", name)
+            if "ExecStart=" in text:
+                uid = site["access"]["control"]["uid"]
+                self.assertIn(f"ExecStart=/usr/bin/setpriv --regid={uid} --clear-groups -- /usr/bin/python3 ", text)
         self.assertEqual(len(units), 3)
         plan = dict(tenant=site["tenant"], roles=site["authorization"]["roles"], issuer=access.origins(site)["issuer"],
                     clients=a["clients"], registrations=[])

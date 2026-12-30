@@ -71,12 +71,13 @@ def units(site, gateway, etcd=None):
     root, a = site["root"], site["access"]
     prefix = "ouf-"+a["installationId"]+"-collector"
     common = ("[Unit]\nAfter=docker.service\nRequires=docker.service\nStartLimitIntervalSec=0\n"
-              "[Service]\nUser=root\nGroup="+str(a["control"]["uid"])+"\nUMask=0027\n"
+              "[Service]\nUser=root\nUMask=0027\n"
               "PrivateTmp=yes\nProtectSystem=strict\nNoNewPrivileges=yes\n"
               f"Environment=DOCKER_HOST=unix://{site['dockerSocket']}\nWorkingDirectory={root}/collector\n"
               f"ReadWritePaths={root}/control-store\n")
     def command(mode, target):
-        return (f"ExecStart=/usr/bin/python3 -E -s -B -m tools.gateway_operational_collector {mode} "
+        # Group= numerico vuole una voce in /etc/group, setpriv no.
+        return (f"ExecStart=/usr/bin/setpriv --regid={a['control']['uid']} --clear-groups -- /usr/bin/python3 -E -s -B -m tools.gateway_operational_collector {mode} "
                 f"--container {target} --store {root}/control-store/{STORE}\n")
     files = {prefix+".service": common+"Restart=always\nRestartSec=5\n"+command("apisix", gateway)
              +"[Install]\nWantedBy=multi-user.target\n"}
