@@ -445,6 +445,9 @@ class Lab(unittest.TestCase):
         self.assertEqual([x for x in bench.diagnosis(json.dumps(guest.diagnostics(held)))["giornale"] if x.startswith("Codice")],
                          ["Codice GATEWAY_ROUTE_MISSING", "Codice HELD/KeyError@store.py:41",
                           "Codice GATEWAY_DRIFT"])
+        where = "Contesto stage=write-get resource=routes/execute-ouf.system.status http=400 fields=plugins.limit-count,uris[0]"
+        held = [where, where+" "+marker+"=x", "Contesto "+marker, "Contesto stage=write resource=routes/x fields=/etc/"+marker]
+        self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(held)))["giornale"], [where])
         with patch.object(guest.sp, "run", return_value=SimpleNamespace(stdout=b"ERROR PRIVATE\nPSQLException: PRIVATE")):
             causes = guest.stopped("fixture")
         self.assertEqual(causes, ["PSQLException", "ERROR"])
