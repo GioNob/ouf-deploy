@@ -462,7 +462,7 @@ class Automatic(unittest.TestCase):
             self.assertIn("07:30",task.findtext(".//{*}StartBoundary"))
             self.assertEqual("InteractiveToken",task.findtext(".//{*}LogonType"))
             args = task.findtext(".//{*}Arguments")
-            self.assertIn("preleva example /opt/demo-deploy/scripts/a5/ripristina.py",args)
+            self.assertIn("preleva example demo --ultima",args)
             self.assertIn("copie locali",args)
             self.assertNotIn("programma-prelievo",args)
         with tempfile.TemporaryDirectory() as tmp, patch.object(backup.sys,"platform","win32"), \

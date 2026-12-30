@@ -9,8 +9,9 @@ from tools.release_kit import collect, replay, store
 
 
 def selection(source, pin):
-    require(not source.is_symlink() and store.sha(source/kit.SUMS) == pin,
-            "SHA256SUMS — confrontare l'impronta con quella della versione verificata")
+    if source.is_symlink() or store.sha(source/kit.SUMS) != pin:
+        raise kit.DeliveryError("A5_VERSION_PIN", kit.SUMS,
+                                "confrontare l’impronta con quella della versione verificata")
     try:
         version = store.read(source, replay.complete)
         plan = version["plan"]
@@ -30,7 +31,7 @@ def selection(source, pin):
                 "raccolta.json — ripristinare tutti i prodotti del server")
         return raw, files
     except store.Invalid:
-        raise kit.Stop("integrità o completezza della versione — ripristinare il kit verificato") from None
+        raise kit.DeliveryError("A5_VERSION", "manifest.json", "ripristinare il kit verificato") from None
 
 
 def project(p, raw):

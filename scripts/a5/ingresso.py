@@ -24,13 +24,20 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE.parents[1]))
 
-from scripts.a5 import endpoints, iam_read, lettura, services
+from scripts.a5 import diagnostics, endpoints, iam_read, lettura, services
 from scripts.a5.machine import Stop, checked_file, seed
 from tools.collaudo.people import Session
 from tools.collaudo.prove_access import Access
 from tools.module_release.contract import digest
 from tools.row_model_profiles import uuid
 from tools.site_profile import access, authorization_step as step, foundation, ontopia_check, window
+
+
+REVIEW_REQUIRED = "esaminare revisione-*.json prima di usare --sostituisce"
+
+
+class ReviewRequired(Stop):
+    pass
 
 
 class Check(Stop):
@@ -568,7 +575,7 @@ def authorize(host, batch, plan, session, args, final):
                 raise TimeoutError
             elif op in ("NEW_PREPARATION_REQUIRED","CHANGES_REQUESTED"):
                 save(host.work/("revisione-"+digest(action)+".json"),action)
-                raise Stop("Scheda scaduta o respinta, esaminare la revisione prima di usare --sostituisce")
+                raise ReviewRequired(REVIEW_REQUIRED)
             else:
                 raise Stop("Stato incompatibile, verificare la fase di pubblicazione")
         raise TimeoutError
@@ -815,8 +822,12 @@ def main(argv=None):
             os.close(fd)
         return 0
     except (TimeoutError,ConnectionError,BlockingIOError,socket.gaierror,subprocess.TimeoutExpired,KeyboardInterrupt):
-        print(args.phase,"in attesa. Verificare disponibilità, tunnel e richiesta pendente, poi ripetere",file=sys.stderr)
+        print(diagnostics.notice("A5_WAIT",args.phase,"ingresso.py",
+              "verificare disponibilità, tunnel e richiesta pendente, poi ripetere"),file=sys.stderr)
         return 75
+    except ReviewRequired:
+        print(diagnostics.notice("A5_THS_REVIEW",args.phase,"revisione-*.json",REVIEW_REQUIRED),file=sys.stderr)
+        return 2
     except Exception as exc:
         # Never echo HTTP, libpq, JSON or OAuth exceptions.
         tip = {"verifica":"controllare la password temporanea in IAM",
@@ -828,7 +839,7 @@ def main(argv=None):
                "grafo":"controllare ricevute del lotto, lettori e accesso TLS"}
         if isinstance(exc, Check):
             print(args.phase, exc, file=sys.stderr)
-        print(args.phase,"controllo fallito,",tip[args.phase],file=sys.stderr)
+        print(diagnostics.notice("A5_ACCESS",args.phase,"ingresso.py",tip[args.phase]),file=sys.stderr)
         return 2
 
 

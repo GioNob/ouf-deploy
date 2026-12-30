@@ -224,19 +224,23 @@ def tool_scopes(tools, descriptors):
     return sorted(required)
 
 
+def validate_roles(roles, operator, first):
+    if first:
+        require(roles["operatore"] == operator and roles["recuperoFile"] == roles["titolare"],
+                "Operatore dei recuperi o proprietario del file discordante")
+    require(all(re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", role) and not role.startswith("default-roles-")
+                and role not in ("offline_access", "uma_authorization")
+                for role in roles.values()) and len(set(roles.values())) == (6 if first else 5)
+            and roles["openData"] == roles["titolare"] and (first or operator not in roles.values()),
+            "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
+
+
 def prepare(site, onboarding, mcp, gateway):
     fields(site["authorization"], "roles")
     roles = site["authorization"]["roles"]
     first = "nativeMode" in site["access"]["control"]
     fields(roles, " ".join(ROLES) + (" operatore recuperoFile" if first else ""))
-    if first:
-        require(roles["operatore"] == site["access"]["operatorRole"] and roles["recuperoFile"] == roles["titolare"],
-                "Operatore dei recuperi o proprietario del file discordante")
-    require(all(re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", role) and not role.startswith("default-roles-")
-                and role not in ("offline_access", "uma_authorization")
-                for role in roles.values()) and len(set(roles.values())) == (6 if first else 5)
-            and roles["openData"] == roles["titolare"] and (first or site["access"]["operatorRole"] not in roles.values()),
-            "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
+    validate_roles(roles, site["access"]["operatorRole"], first)
     certificates = "certificateSettings" in site["access"]
     entries = catalogue(onboarding, mcp, gateway, certificates, roles)
     humans = human_ids(roles)

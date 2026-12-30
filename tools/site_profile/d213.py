@@ -134,6 +134,15 @@ def inputs(site, folder, inbox=None):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 132, "135"),
+        "udp": ("UDP", "ouf_udp", 95, "96"),
+        "ingestion": ("ING", "ouf_ingestion", 39, "41"),
+        "semantic": ("SEM", "ouf_sem", 61, "61")}
+
+
+MCP_REQUIRED = "042_iam_probe.sql"
+
+
 def required_migrations(module, scripts):
     required = {"udp": {"V94__lot_row_quarantine.sql", "V96__lake_shadow_verification.sql"},
                 "semantic": {"V61__tls_probe_schedule.sql"}}
@@ -207,7 +216,7 @@ def evidence_sql(row, facts, folder, staging):
     rows = [dict(version=i, checksum=sha(file.read_bytes()))
             for i, file in enumerate(sorted(sql.glob("*.sql")), 1)]
     bootstrap.mcp_scripts(dict(sqlDirectory=str(sql.resolve()), migrations=rows))
-    require((sql / "042_iam_probe.sql").is_file(), "Migrazione MCP 042 assente")
+    require((sql / MCP_REQUIRED).is_file(), "Migrazione MCP 042 assente")
     return rows
 
 def private_bytes(path, raw):

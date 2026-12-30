@@ -1,5 +1,7 @@
 """Collect immutable publisher inputs in an isolated Linux workspace."""
 from functools import cache
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -225,6 +227,8 @@ def request(url, target=None, *, public=False, page=False):
                 print("HTTP", status, flush=True)
                 if github_retry.retry(status, response.headers, lambda: response.text[:4096]):
                     raise TimeoutError
+                if status == 404 and re.search(r"/git/(trees|blobs)/[0-9a-f]{40}",url):
+                    return None
                 if page and status == 404:
                     raise TimeoutError
                 raise SystemExit(http_exit(status))
@@ -514,15 +518,77 @@ def control_image(cfg):
     require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")
 
 
-def preflight():
+def selected_sql(role, commit, get):
+    """Read the selected Git tree, including both UDP locations, before checkout."""
+    from tools.module_release import bootstrap, flyway
+    roots = sql_directories(dict(sources=dict.fromkeys(MODULES, "")))[role]
+    paths = {p.lstrip("/") for p in ([roots] if isinstance(roots,str) else roots)}
+    if not contract.matches("[0-9a-f]{40}",commit):
+        return False
+    tree = get("/git/trees/"+commit+"?recursive=1")
+    if not isinstance(tree,dict):
+        return False
+    if tree.get("truncated") is not False:
+        # A recursive response may hit the provider's size limit.
+        entries = []
+        for directory in sorted(paths):
+            subtree = commit
+            for part in directory.split("/"):
+                node = get("/git/trees/"+subtree)
+                if not node or node.get("truncated") is not False:
+                    raise TimeoutError
+                subtree = next((r["sha"] for r in node["tree"]
+                                if r["type"] == "tree" and r["path"] == part), None)
+                if not subtree:
+                    return False
+            node = get("/git/trees/"+subtree)
+            if not node or node.get("truncated") is not False:
+                raise TimeoutError
+            entries.extend(dict(row,path=directory+"/"+row["path"]) for row in node["tree"])
+        tree = dict(tree=entries)
+    files = sorted((Path(row["path"]).name, row["sha"]) for row in tree["tree"]
+                   if row["type"] == "blob" and row["path"].endswith(".sql")
+                   and row["path"].rsplit("/",1)[0] in paths)
+    names = [name for name, _ in files]
+    if role == "mcp":
+        if len(files) not in bootstrap.MCP_INVENTORIES or d213.MCP_REQUIRED not in names:
+            return False
+        inventory = []
+        for index,(name,sha) in enumerate(files,1):
+            if not name.startswith(f"{index:03d}_") or not contract.matches("[0-9a-f]{40}",sha):
+                return False
+            blob = get("/git/blobs/"+sha)
+            if blob["encoding"] != "base64" or blob["sha"] != sha:
+                return False
+            inventory.append(hashlib.sha256(base64.b64decode(blob["content"])).digest())
+        return bootstrap.mcp_inventory(inventory)
+    d213.required_migrations(role, names)
+    versions = [flyway.migration_version(name) for name in names]
+    count, last = d213.JAVA[role][2:]
+    return (len(versions) == len(set(map(flyway.version_key, versions))) == count
+            and max(versions,key=flyway.version_key) == last)
+
+
+def preflight(*, hosted=True):
     """Check all selected Actions ZIPs before the first checkout or download."""
-    missing = []
-    for role, (repo, _, run_id, prefix, *extra) in LOCK["runs"].items():
+    missing = [role+" SQL" for role in MODULES if role not in LOCK["runs"]]
+    for role, (repo, commit, run_id, prefix, *extra) in LOCK["runs"].items():
         get = repository_reader(first_site_owner()+"/"+repo)
+        if role in MODULES:
+            try:
+                valid = selected_sql(role, commit, get)
+            except (ValueError, contract.Held, KeyError, TypeError, AttributeError):
+                valid = False
+            if not valid:
+                expected = ("inventario MCP qualificato con "+d213.MCP_REQUIRED if role == "mcp"
+                            else "%d migrazioni fino a V%s" % d213.JAVA[role][2:])
+                missing.append(f"{role} SQL ({expected})")
         rows = get(f"/actions/runs/{run_id}/artifacts")
         wanted = [(role, prefix)]
         if role == "gateway":
-            wanted = [("m8",prefix), ("gateway","gateway-release-bundle")]
+            wanted = [("m8",prefix)]
+            if hosted:
+                wanted.append(("gateway","gateway-release-bundle"))
         wanted.extend(("evidence", label) for label in extra)
         for key,label in wanted:
             found = [r for r in rows if r.get("name") == f"{label}-{run_id}"]
@@ -560,8 +626,7 @@ def fetch_publishers(cfg, token, *, hosted=False):
     TOKEN = token
     CI.mkdir(parents=True, exist_ok=True)
     try:
-        if hosted:
-            preflight()
+        preflight(hosted=hosted)
         for role, coords in LOCK["runs"].items():
             publisher(cfg, role, *coords)
         if hosted:

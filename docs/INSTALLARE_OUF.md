@@ -23,8 +23,8 @@ I blocchi sono comandi di shell Linux, salvo indicazione diversa. Esegui una rig
 | Nome completo della macchina, IPv4 stabile con prefisso e tre sottoreti private libere | Il nome di sistema deve coincidere con `dnsName`. Riserva almeno una /24 per ciascuna rete di moduli, deposito ed etcd. Evita sovrapposizioni fra loro e con reti e rotte esistenti. |
 | DNS per `nodo.ouf.example`, `api.ouf.example` e `iam.ouf.example` | Per l'installazione con Keycloak locale il DNS visto dal server deve restituire per ciascuno il solo IPv4 dichiarato. Il controllo interroga il DNS. Le voci locali di `hosts` da sole non bastano. |
 | Memoria e disco | Con i valori iniziali e Keycloak locale servono 15.744 MiB visibili al processo, 15.936 con Caddy. Sono inclusi 2.048 MiB di riserva e il minimo di 1.024 per PostgreSQL. Lascia margine per il carico. Il calcolo considera anche i limiti della macchina virtuale o del gruppo di processi. |
-| Postazione Linux con clone completo pulito, Git, Python 3.12 o successivo, JDK 21, `gh` autenticato e SSH | Il workflow raccoglie i materiali con accesso ai repository e ai lavori di compilazione. Importazione e controllo locale usano il kit estratto senza Docker né accesso ai produttori. Per registrare il runner serve un alias SSH amministrativo verificato, senza richieste interattive. |
-| Custode delle copie con postazione indipendente, Python, age, SSH e SCP | La chiave privata resta separata dalla consegna. Il custode verifica che la copia si apra fuori macchina. Prevedi un disco cifrato. |
+| Postazione Linux con clone completo pulito, Git, Python 3.12 o successivo, JDK 21, `gh` autenticato e SSH | Il workflow raccoglie i materiali con accesso ai repository e ai lavori di compilazione. Importazione e controllo locale usano il kit estratto senza Docker né accesso ai produttori. Per registrare il runner serve un alias SSH verificato con sudo senza richieste interattive, come al passo 6. |
+| Custode delle copie con postazione indipendente, Python, age e SSH con sudo | La chiave privata resta separata dalla consegna. Il custode verifica che la copia si apra fuori macchina. Prevedi un disco cifrato. |
 
 Non c'è una capacità disco universale. Misura su una macchina di prova lo spazio della consegna, della seconda copia locale dei materiali, delle immagini estratte, dei dati e dei giornali. Aggiungi crescita, copie conservate e spazio per un'altra copia completa più 2 GiB liberi. Per ricostruire serve spazio anche per l'estrazione. [Calcolo della memoria](../tools/site_profile/postgres.py) · [Limiti dei servizi](OUF_SERVICE_SELF_RECOVERY.md) · [Controlli della macchina](../scripts/a5/machine.py).
 
@@ -73,7 +73,7 @@ Confronta il primo risultato con il commit approvato. Il secondo deve essere vuo
 gh workflow run kit-versione.yml --ref "$RIF"
 ```
 
-Il controllo preliminare cerca i cinque moduli, le prove MCP, M8, il bundle Gateway pubblicato e SeaweedFS. Se un prodotto manca, è scaduto o ha impronta diversa, fai correggere la selezione prima della raccolta. In Actions attendi il successo di `registra` e `verifica`. Conserva l'artefatto `kit-<commit>` fuori da Actions e l'impronta di `SHA256SUMS` in custodia separata. Il workflow imposta sette giorni di conservazione. Il secondo lavoro ricompila senza rete. Se si interrompe segui [raccolta, verifica e ripresa del kit](OUF_KIT_VERSIONE.md). Il suo `--prepara` crea un banco di laboratorio.
+Prima di scaricare i prodotti, il preliminare legge gli alberi Git ai commit della distinta. Elenca insieme i moduli incompatibili con la dicitura `SQL`. Verifica numero e ultima versione delle migrazioni Java, i nomi obbligatori di UDP e Semantic e l’inventario MCP per numero, ordine e impronta. Le prove sul pacchetto e sulla banca restano necessarie. Il controllo cerca anche i cinque moduli, le prove MCP, M8, il bundle Gateway pubblicato e SeaweedFS. Se un prodotto manca, è scaduto o ha impronta diversa, fai correggere la selezione prima della raccolta. In Actions attendi il successo di `registra` e `verifica`. Conserva l'artefatto `kit-<commit>` fuori da Actions e l'impronta di `SHA256SUMS` in custodia separata. Il workflow imposta sette giorni di conservazione. Il secondo lavoro ricompila senza rete. Se si interrompe segui [raccolta, verifica e ripresa del kit](OUF_KIT_VERSIONE.md). Il suo `--prepara` crea un banco di laboratorio.
 
 Per ripetere la verifica, usa la cartella estratta su una macchina di prova Linux amd64 isolata con Python da 3.12 in poi. Serve un motore Docker nuovo, vuoto e senza rete esterna. Usa l'impronta custodita in `IMPRONTA_VERSIONE`. La directory di arrivo deve essere assente.
 
@@ -112,7 +112,7 @@ fi
 | `ambiente`, `runner`, `generation`, `custode`, `runnerAccount` | Per il sito usa `produzione`, il booleano `true`, un nome nuovo e i due account concordati. Il custode locale `laboratorio` senza runner vale solo per una prova isolata. `windowHours` è un numero intero positivo. Regola solo la finestra locale. |
 | `zone`, `dnsName`, `address`, `subnet`, `storageSubnet`, `etcdSubnet`, `tls` | Piano di rete e certificati. Con `zone` uguale a `ouf.example` i nomi predefiniti sono `api.ouf.example` e `iam.ouf.example`. |
 | `deploy` | Dall'amministratore GitHub ottieni repository, ramo, ID numerici del repository, dell'ambiente e dei revisori. Sostituisci tutti gli ID di prova. |
-| `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. |
+| `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. Scegli due ruoli distinti, diversi da quelli riservati e da `csv`, `esperto`, `lettore` e `scadenza`. |
 | Uffici, editore, contatti, catalogo, `decisionRef`, `ontopia`, `rawRetentionDays` | Il responsabile dell'ente indica dati, durata di conservazione di almeno 90 giorni, decisione sulla copia del catalogo e fonte degli aggiornamenti. |
 | `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico usa `{}`. Il programma crea il lettore temporaneo del catalogo. |
 | `backupRecipient` | Aggiungi la chiave **pubblica** age del custode. Senza questo campo le copie restano spente. |
@@ -140,7 +140,7 @@ Il primo controllo può terminare con 2 finché mancano i valori. Riporta gli ID
 python3 -I -B scripts/a5/consegna.py parametri "$PARAMETRI"
 ```
 
-Correggi insieme i campi segnalati e ripeti fino a `Parametri verificati`. Il controllo locale non prova DNS o risorse della macchina.
+Il controllo applica gli stessi valori predefiniti di composizione e importazione. Omettendo `iamKind` e `iamExternal` scegli IAM locale. Correggi insieme i campi segnalati e ripeti fino a `Parametri verificati`. Il controllo locale non prova DNS o risorse della macchina.
 
 ### 2. Importa e controlla
 
@@ -151,7 +151,7 @@ python3 -I -B scripts/a5/consegna.py importa "$PARAMETRI" "$VERSIONE" "$KIT" --s
 python3 -I -B scripts/a5/consegna.py controlla "$KIT"
 ```
 
-Confronta le impronte della consegna stampate dai due comandi. L'importazione verifica tutti gli oggetti prima di copiarli e compone `installa.sh`, `macchina.json`, `servizi.json`, la guida e `ingressi/`. Per riprendere conserva la cartella nascosta accanto alla destinazione e ripeti lo stesso comando con gli stessi parametri. Con 75 attendi. Con 2 correggi la causa. Se devi cambiare i parametri, scegli una destinazione nuova e ripeti l'importazione dalla stessa versione. Non occorre eseguire `raccogli`. Conserva solo l'impronta della consegna definitiva.
+Confronta le impronte della consegna stampate dai due comandi. L'importazione verifica tutti gli oggetti prima di copiarli e compone `installa.sh`, `macchina.json`, `servizi.json`, la guida e `ingressi/`. Per riprendere conserva la cartella nascosta accanto alla destinazione e ripeti lo stesso comando con gli stessi parametri. Con 75 attendi. Con 2 leggi codice, fase, file e azione. Per `A5_PARAMETERS` correggi i campi elencati. Per `A5_IAM` verifica `iamExternal` in `parametri.json`. Per `A5_TOOLS` verifica catalogo e permessi degli strumenti ACTIVE. Per `A5_ARTIFACT` confronta `raccolta.json` e i prodotti del kit. Per `A5_VERSION_PIN` confronta l’impronta di `SHA256SUMS` con quella della versione verificata. Per `A5_VERSION` ripristina il kit verificato. Per `A5_IMPORT` controlla parametri, revisione e distinta del kit. Se devi cambiare i parametri, scegli una destinazione nuova e ripeti l'importazione dalla stessa versione. Non occorre eseguire `raccogli`. Conserva solo l'impronta della consegna definitiva.
 
 Sul PC del custode, dalla stessa revisione, `KIT` indica la copia della consegna e `IDENTITA` il file privato age esterno alla cartella.
 
@@ -204,7 +204,7 @@ STATO=/opt/ouf-a2/state
 journalctl -u ouf-salvataggio-ripresa.service -b --no-pager
 ```
 
-* **75** indica attesa. Leggi anche le righe precedenti a `In attesa del servizio o della ricevuta`. Distingui una decisione, un runner e un servizio ancora in avvio.
+* **75** indica attesa. Con `A5_WAIT` segui l’indicazione `attendere la dipendenza e riprendere con gli stessi input`. Leggi anche le righe precedenti. Distingui una decisione, un runner e un servizio ancora in avvio.
 * **2** richiede una correzione. Conserva la prima causa, la fase e il giornale `$SITO/journal/servizi.json` quando presente. Se il controllo iniziale è fallito prima dell'installazione, correggi e ripeti quel controllo.
 * Dopo l'attivazione della ripresa, systemd ritenta ogni minuto in caso di errore e riprende anche al riavvio. Lascia la consegna allo stesso percorso. Evita un secondo lancio in parallelo. Conserva le directory, i volumi e i giornali. Non ripetere la preparazione della macchina.
 * **0** per l'installazione completa viene dopo `Avvio e guardiano abilitati`. Verifica anche salute, accesso e copie.
@@ -239,14 +239,27 @@ Sulla postazione GitHub, nel clone di distribuzione, usa il ramo predefinito pro
 gh workflow run d213-databases.yml -f until="${END:?}"
 ```
 
-**Registrazione assistita.** Sulla postazione GitHub usa `ALIAS` per la connessione SSH root al server. Serve un account GitHub autorizzato a registrare runner del repository. Leggi l'ID in Actions o con `gh run list`, verifica il run appena inviato e imposta `RUN` a quell'ID.
+**Registrazione assistita.** Sulla postazione GitHub usa `ALIAS` per un account amministrativo con chiave host già verificata, autenticazione non interattiva e `sudo -n`. Non occorre il login SSH di root. Per il runner e per il custode autorizza separatamente con `visudo` solo i comandi necessari, come root con `NOPASSWD` e `NOSETENV`, senza terminale obbligatorio né registrazione degli ingressi. I percorsi e il codice devono essere di root e non modificabili dall’account. Sostituisci letteralmente `GEN` e `DIGEST` con la generazione e l’`Impronta A2 per sudo` stampata al passo 3. Ogni riga indica il comando completo da autorizzare, senza caratteri jolly.
+
+```text
+/usr/bin/python3 -I -B /opt/GEN-deploy/scripts/a5/services.py runner /opt/GEN-media/servizi.json DIGEST
+/usr/bin/python3 -I -B /opt/GEN-deploy/scripts/a5/ripristina.py ultima
+/usr/bin/python3 -I -B /opt/GEN-deploy/scripts/a5/ripristina.py esporta
+/usr/bin/python3 -I -B /opt/GEN-deploy/scripts/a5/ripristina.py conferma
+```
+
+La prima riga serve alla registrazione. Le altre tre servono al custode. Verifica le autorizzazioni con `sudo -n -l`. Per la registrazione serve un account GitHub autorizzato a registrare runner del repository. Leggi l'ID in Actions o con `gh run list`, verifica il run appena inviato e imposta `RUN` a quell'ID.
 
 ```sh
 gh run list --json databaseId,workflowName,headSha,status
 python3 -I -B scripts/a5/consegna.py runner "$KIT" --run "${RUN:?}" --ssh "${ALIAS:?}"
 ```
 
-Controlla run, tentativo, workflow, ID e fase del lavoro stampati. Il comando cerca un solo lavoro compatibile, riconosce un runner già attivo e passa il token di registrazione direttamente al server per SSH. Il runner è effimero e serve la coda dell'etichetta. GitHub decide l'assegnazione effettiva. Con 75 verifica coda, approvazioni e connessione, quindi ripeti con lo stesso run. Con 2 verifica configurazione, archivio e stato A2. Non inviare un altro workflow per riprovare la registrazione.
+Controlla run, tentativo, workflow, ID e fase del lavoro stampati. Il comando cerca un solo lavoro compatibile, riconosce un runner già attivo e passa il token di registrazione direttamente al server per SSH. Il runner è effimero e serve la coda dell'etichetta. GitHub decide l'assegnazione effettiva. Con 75 verifica coda, approvazioni e connessione, quindi ripeti con lo stesso run. Con 2 verifica configurazione, archivio e stato A2. Non inviare un altro workflow per riprovare la registrazione. Dopo il tentativo il server ritira il token e conserva `servizi/registrazione.json`. Il token è escluso dalle copie.
+
+* Con `RUNNER_BUSY` attendi la fine del lavoro. Controlla le pagine del run e le ricevute prima di riprovare.
+* Con `RUNNER_OFFLINE` annota l’ID. Confronta repository, nome, etichetta e macchina con l’inventario. Se la macchina esiste controlla rete, orologio e `systemctl status "$GEN-runner.service"`. Attendi la riconnessione o la fine del servizio effimero. Se la registrazione resta inattiva verifica che il servizio sia fermo e che nessun lavoro sia in corso prima di farla rimuovere.
+* **Macchina perduta o sostituita.** Il solo stato offline non dimostra la perdita. Fai isolare la vecchia macchina e revocare i suoi accessi. Riconcilia i lavori interrotti con le ricevute A2. Solo dopo conferma del responsabile fai rimuovere all’amministratore in Settings → Actions → Runners la registrazione inattiva dell’ID verificato. Verifica il ripristino, la chiave host e le regole sudo sul nuovo server. Ripeti la registrazione per il lavoro ancora in coda. Se il run è concluso esamina le ricevute prima di decidere il passo successivo.
 
 Confronta il riepilogo di `plan` con la distinta, il trasporto, il Gateway e la scadenza. Approva `apply` sulla stessa impronta. Attendi `READY` e poi `CREATED` per le cinque banche. Imposta `WINDOW_RUN` all'ID numerico di questa esecuzione. Mantieni lo stesso account per i lavori che ne dipendono.
 
@@ -370,7 +383,7 @@ python3 -I -B "$INGRESSO" "$SERVIZI" attiva
 
 Entra nel browser quando richiesto. Il comando verifica la politica attiva tramite API e banca, prepara la proposta con chiave stabile e rilegge la scheda. Apri nel browser l'indirizzo THS indicato. Confronta revisione, impronta e undici voci. La conferma spetta alla persona nella pagina THS. Ripeti lo stesso comando dopo la decisione. L'installazione prosegue dopo `PUBLISHED`, versione 2 e `ALIGNED`. Le evidenze restano in `$SITO/servizi`. Prima dell'apertura l'installatore richiede la decisione, la versione pubblicata e il ritiro dell'accesso di bootstrap. Chiudi il tunnel SSH quando hai finito.
 
-Con 75 conserva gli stessi file e ripeti dopo l'attesa, anche se hai perso una risposta. Per una scheda scaduta o respinta esamina `revisione-*.json` come dato non fidato. Se il responsabile richiede una nuova preparazione dello stesso contenuto usa `attiva --sostituisce "$ID_PRECEDENTE"`. Una modifica della politica richiede una nuova revisione. [Scheda dei permessi](OUF_FINESTRA_TECNICA.md#scheda-unica-al-passo-15).
+Con 75 conserva gli stessi file e ripeti dopo l'attesa, anche se hai perso una risposta. Con `A5_THS_REVIEW` segui l’indicazione `esaminare revisione-*.json prima di usare --sostituisce`. Per una scheda scaduta o respinta esamina `revisione-*.json` come dato non fidato. Se il responsabile richiede una nuova preparazione dello stesso contenuto usa `attiva --sostituisce "$ID_PRECEDENTE"`. Una modifica della politica richiede una nuova revisione. [Scheda dei permessi](OUF_FINESTRA_TECNICA.md#scheda-unica-al-passo-15).
 
 ## Apertura
 
@@ -549,9 +562,38 @@ Verifica nella casella la ricezione, poi apertura e rientro di un avviso concord
 
 Esempio per **Onboarding a schema invariato**. Pianifica il fermo, verifica prima una [copia fuori macchina](#copia) e conserva il predecessore. Evita altri rilasci durante il cambio. Per modifiche allo schema, nuove banche e altri tipi di prodotto consulta [rilascio di modulo](OUF_MODULE_RELEASE.md) e [verifica delle modifiche](OUF_MODULE_RELEASE_DOSSIER.md).
 
+### Riallinea il distributore quando avanza il ramo protetto
+
+Prima di aggiornare o ritirare un modulo confronta la revisione installata con quella qualificata sul ramo protetto. Se coincidono passa al pacchetto. Altrimenti completa le operazioni pendenti, sospendi nuovi lavori e concorda una finestra senza copie o rinnovi. Conserva clone, consegna, profilo e ricevute. Prepara una nuova consegna qualificata con i parametri originali ai passi 1 e 2. Usa una cartella separata anche sul server. Non eseguire `installa.sh`.
+
+Sul server imposta `KIT_NUOVO` al percorso assoluto della nuova consegna privata, `IMPRONTA` alla sua impronta ottenuta separatamente, `REV` allo SHA completo approvato e `CAMBIO` a una directory nuova esterna al clone. Verifica che il clone installato sia pulito e che il bundle corrisponda alla consegna prima di eseguirne il codice.
+
+```sh
+umask 077
+cd "$KIT_NUOVO"
+printf '%s  SHA256SUMS\n' "${IMPRONTA:?}" | sha256sum -c - &&
+  sha256sum -c SHA256SUMS || exit 2
+cd "$CODICE"
+test -z "$(git status --porcelain)" || exit 2
+git fetch --no-tags "$KIT_NUOVO/codice.bundle" HEAD &&
+  test "$(git rev-parse FETCH_HEAD)" = "${REV:?}" &&
+  git switch --detach "$REV" || exit 2
+python3 -B -m tools.module_release.aggiorna riallinea "$KIT_NUOVO" "$CAMBIO" --sha256 "$IMPRONTA" &&
+  python3 -I -B scripts/install-ouf-a2.py plan "$CAMBIO/distributore.json"
+```
+
+Controlla che il profilo conservi moduli, firme e rilasci e cambi solo `commit`. Confronta `$CAMBIO/routes.json` con `$KIT_NUOVO/ingressi/routes.json`. Dopo approvazione usa il `planSha256` in `PIANO`.
+
+```sh
+python3 -I -B scripts/install-ouf-a2.py apply "$CAMBIO/distributore.json" --plan-sha256 "${PIANO:?}" &&
+  python3 -I -B scripts/install-ouf-a2.py plan "$CAMBIO/distributore.json"
+```
+
+Attendi `unchanged`. Sulla postazione usa il nuovo clone e la nuova consegna come `KIT`. Ripeti il passo 3, aggiorna anche il segreto delle rotte e sostituisci il digest autorizzato al passo 6. Il runner usa la revisione installata in A2. I media e il giornale iniziali restano invariati. Con 75 ripeti il comando interrotto con gli stessi input. Se il cambio si interrompe controlla checkout e piano prima di riprendere. Mantieni sospesi i lavori fino alla concordanza.
+
 ### Prepara il pacchetto
 
-Sulla postazione di rilascio usa `GH_TOKEN` di sola lettura fornito dal gestore e la consegna dell'installazione in `KIT`. Dalla pubblicazione approvata prendi gli ID numerici del run riuscito, dell'artefatto e della pull request in `RUN_CI`, `ID_ZIP` e `PR`. Imposta `COMMIT` allo SHA completo del sorgente revisionato e `DEPOSITO` a una nuova directory assoluta privata.
+Sulla postazione di rilascio usa `GH_TOKEN` di sola lettura fornito dal gestore e la consegna allineata al distributore in `KIT`. Dalla pubblicazione approvata prendi gli ID numerici del run riuscito, dell'artefatto e della pull request in `RUN_CI`, `ID_ZIP` e `PR`. Imposta `COMMIT` allo SHA completo del sorgente revisionato e `DEPOSITO` a una nuova directory assoluta privata.
 
 ```sh
 umask 077
@@ -573,7 +615,7 @@ python3 -B -m tools.module_release.aggiorna prepara /opt/ouf-a2/profile.json "$R
 python3 -I -B scripts/install-ouf-a2.py plan "$USCITA/aggiornamento.json"
 ```
 
-Il generatore ricontrolla lo ZIP, mantiene i profili installati e genera `candidato.json`, `aggiornamento.json` e `richiesta-firma.json`. Alla prima esecuzione crea la coppia Ed25519 `firma` e `firma.der`. Conserva la privata anche in custodia separata e riusa la directory nei rilasci successivi. La richiesta descrive la firma della futura ricevuta `READY` da parte di A2. Per riprendere usa gli stessi input. Se i file discordano riconcilia la versione prima di proseguire.
+Il generatore ricontrolla lo ZIP, mantiene i profili installati e genera `candidato.json`, `aggiornamento.json` e `richiesta-firma.json`. Alla prima esecuzione crea la coppia Ed25519 `firma` e `firma.der`. Con `SIGNATURE_BACKUP_ROOT` scegli una directory privata esterna alle radici della copia. Non includere le private nelle copie. Per un modulo già aggiornato il profilo mantiene l’ancora pubblica originale. Dopo la ricostruzione il generatore usa il giornale A5 come A2 e verifica la nuova coppia locale. Confronta la pubblica attiva in `richiesta-firma.json`. Non reimportare la vecchia privata. Per un primo rilascio usa una directory di firma nuova. La richiesta descrive la firma della futura ricevuta `READY` da parte di A2. Per riprendere usa gli stessi input. Se i file discordano riconcilia la versione prima di proseguire.
 
 Esamina i cambiamenti del piano. Solo dopo l'approvazione imposta `PIANO` al suo `planSha256`.
 
@@ -622,15 +664,15 @@ journalctl -u ouf-salvataggio.service -u ouf-salvataggio-ripresa.service --no-pa
 
 Il servizio di copia riprova dopo 15 minuti per gli esiti 75 e 76. Con 76 controlla se la copia locale di OntoPiA è in fase di cambio o è cambiata durante i controlli. Conserva i parziali e lascia lavorare la ripresa. Per un errore persistente verifica spazio e operazioni concorrenti prima di programmare un altro fermo.
 
-**Fuori macchina**, sul PC del custode nel clone fidato, usa un alias SSH amministrativo già verificato per SSH e SCP senza richieste interattive. `COPIE` è una cartella dedicata esistente. `IDENTITA` è il percorso della chiave privata esterna. Imposta `GEN` anche qui.
+**Fuori macchina**, sul PC del custode nel clone fidato, usa l’alias SSH del custode con le tre autorizzazioni sudo del passo 6. Imposta `CARTELLA` e `PIN` ai valori `folder` e `pin` annotati sul server. `COPIE` è una cartella dedicata esistente. `IDENTITA` è il percorso della chiave privata esterna. Imposta `GEN` anche qui.
 
 ```sh
 GEN=enteuno
 python3 -I -B scripts/a5/ripristina.py controlla-postazione "$ALIAS" "$GEN" "$COPIE" "$IDENTITA"
-python3 -I -B scripts/a5/ripristina.py preleva "$ALIAS" "/opt/$GEN-deploy/scripts/a5/ripristina.py" "$COPIE" "$IDENTITA"
+python3 -I -B scripts/a5/ripristina.py preleva "$ALIAS" "$GEN" "$COPIE" "$IDENTITA" --attesa "${CARTELLA:?}" "${PIN:?}"
 ```
 
-Per il primo controllo serve una copia pubblicata. Su Linux usa 0700 per la cartella e 0600 per la chiave esterna. Il controllo verifica SSH, SCP, spazio e apertura dell’inventario cifrato senza confermare il prelievo. Confronta il risultato del prelievo con i valori del server. Il prelievo verifica le impronte, apre gli archivi e conferma al server la lettura riuscita. In caso di interruzione ripeti il prelievo. Con `CARTELLA` uguale a `folder` e `PIN` uguale a `pin` custodito separatamente, verifica anche la copia locale.
+Per il primo controllo serve una copia pubblicata. Su Linux usa 0700 per la cartella e 0600 per la chiave esterna. Il controllo verifica SSH, esportazione, spazio e apertura dell’inventario cifrato senza confermare il prelievo. Il prelievo manuale confronta cartella e PIN prima del trasferimento. Se cambia la copia, verifica di nuovo i riferimenti sul server. Il programma verifica le impronte, apre gli archivi e controlla la generazione prima della conferma. La prova di apertura passa solo su ingresso standard. Il prelievo programmato usa `--ultima` e segue l’ultima copia della generazione. In caso di interruzione ripeti il prelievo. Con `CARTELLA` uguale a `folder` e `PIN` uguale a `pin` custodito separatamente, verifica anche la copia locale.
 
 ```sh
 python3 -I -B scripts/a5/ripristina.py verifica "$COPIE/$CARTELLA" "$IDENTITA" "$PIN"
@@ -644,6 +686,8 @@ ouf-salute leggi
 ```
 
 `OFFHOST_OVERDUE` richiede di verificare la prima conferma o l'età di copia e conferma. La soglia è 48 ore. Ripetere la verifica locale non ringiovanisce una copia.
+
+Se era già programmato il vecchio comando con il percorso remoto, conserva la configurazione precedente e sostituiscila con quella della nuova revisione. Su Linux disattiva il timer utente e archivia fuori dalla directory delle unità i due file `ouf-prelievo-$GEN.service` e `ouf-prelievo-$GEN.timer` dopo averne verificato la proprietà. Su Windows esporta e ritira la precedente attività `OUF-prelievo-$Generazione`.
 
 Su Windows il custode può programmare il prelievo delle 07:30 dalla propria sessione PowerShell. Definisci le variabili con gli stessi valori del prelievo singolo. L'attività richiede la sessione dell'utente. Se il PC era spento, controlla il recupero del prelievo all'accesso successivo.
 

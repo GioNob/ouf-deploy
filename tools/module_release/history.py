@@ -54,6 +54,11 @@ def receipt_transitions(restore, machine, read):
     return transitions
 
 
+def local_binding(binding, read, stamp=None):
+    transitions = receipt_transitions(RESTORE, MACHINE, read)
+    return receipt_binding(binding, transitions, RESTORE.parent/"ouf-receipt-keys", stamp)
+
+
 def receipt_binding(binding, transitions, folder, stamp=None):
     """A plan stays with the first cut that archived it. Never try successive keys."""
     anchor = binding["publicKey"]["sha256"]

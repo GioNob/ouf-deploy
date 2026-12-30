@@ -430,24 +430,55 @@ def verify_recipient(folder, identity, keygen):
     return "Destinatario del kit verificato"
 
 
-def workstation(peer, generation, folder, identity, age):
+def channel(peer, generation, action, *refs, opening=None, output=None):
     host.generation(generation)
     remote = dict(host=peer)
-    name = transfer.peer(remote)
-    require(all(shutil.which(x) for x in (age, "ssh", "scp")), "PC_TOOLS")
+    command = ["sudo", "-n", "--", "/usr/bin/python3", "-I", "-B",
+               f"/opt/{generation}-deploy/scripts/a5/ripristina.py", action]
+    if action == "ultima":
+        return json.loads(transfer.ssh(remote, *command))
+    require(action in ("esporta","conferma"), "REMOTE_COPY")
+    payload = json.dumps([*refs, opening] if opening is not None else refs).encode()
+    transfer.execute(["ssh","-T",*transfer.OPTIONS,transfer.peer(remote),*command],
+                     data=payload, output=output)
+
+
+def remote_file(peer, generation, run, pin, path, name):
+    require(name in FILES, "REMOTE_COPY")
+    with path.open("xb") as stream:
+        channel(peer, generation, "esporta", run, pin, name, output=stream)
+
+
+def serve(action):
+    request = sys.stdin.buffer.read(257)
+    require(len(request) <= 256, "REMOTE_COPY")
+    run, pin, value = json.loads(request)
+    require(re.fullmatch(RUN, run) and re.fullmatch("[0-9a-f]{64}", pin), "REMOTE_COPY")
+    if action == "conferma":
+        return acknowledge(run, pin, value)
+    require(action == "esporta" and value in FILES and run in list_runs(), "REMOTE_COPY")
+    folder = ROOT/run
+    cold.manifest(folder, pin)
+    path = folder/value
+    custody(path)
+    with path.open("rb") as stream:
+        shutil.copyfileobj(stream, sys.stdout.buffer, MIB)
+
+
+def workstation(peer, generation, folder, identity, age):
+    host.generation(generation)
+    require(all(shutil.which(x) for x in (age, "ssh")), "PC_TOOLS")
     require(folder.is_dir() and not folder.is_symlink() and folder.resolve() != folder.resolve().parent
             and identity.is_file() and not identity.is_symlink()
             and not identity.resolve().is_relative_to(folder.resolve()), "DEDICATED_DESTINATION")
     if os.name == "posix":
         require(not identity.stat().st_mode & 0o077 and not folder.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
-    script = transfer.safe(f"/opt/{generation}-deploy/scripts/a5/ripristina.py")
-    info = json.loads(transfer.ssh(remote, "/usr/bin/python3", "-I", "-B", script, "ultima"))
+    info = channel(peer, generation, "ultima")
     run, pin = info["folder"], info["pin"]
     require(re.fullmatch(RUN, run) and re.fullmatch("[0-9a-f]{64}", pin), "REMOTE_COPY")
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         path = Path(temp)
-        transfer.execute(["scp", *transfer.OPTIONS, name+":/var/backups/ouf-a5/"+run+"/manifest.json",
-                          str(path/"manifest.json")])
+        remote_file(peer, generation, run, pin, path/"manifest.json", "manifest.json")
         doc = cold.manifest(path, pin)
         require("rescue" in doc and doc["rescue"]["revision"] == doc["revision"], "RESCUE_INVENTORY")
         require(shutil.disk_usage(path).free > sum(r["cipherBytes"] for r in doc["archives"].values()),
@@ -457,8 +488,7 @@ def workstation(peer, generation, folder, identity, age):
         archive = path/(item+".age")
         row = doc["archives"][item]
         require(0 < row["plainBytes"] <= 16*MIB, "INVENTORY_SIZE")
-        transfer.execute(["scp", *transfer.OPTIONS, name+":/var/backups/ouf-a5/"+run+"/"+archive.name,
-                          str(archive)])
+        remote_file(peer, generation, run, pin, archive, archive.name)
         data = cold.open_inventory(path, doc, identity, age, off_host=True)
         require(data["generation"] == generation, "RESCUE_INVENTORY")
         host.inventory(data)
@@ -504,12 +534,12 @@ def schedule_pc(peer, generation, folder, identity, age):
     host.generation(generation)
     transfer.peer(dict(host=peer))
     binary = shutil.which(age)
-    require(binary and shutil.which("ssh") and shutil.which("scp") and identity.is_file(), "PC_TOOLS")
+    require(binary and shutil.which("ssh") and identity.is_file(), "PC_TOOLS")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     destination = folder.resolve(strict=True)
     require(destination.parent != destination and not identity.resolve().is_relative_to(destination),
             "DEDICATED_DESTINATION")
-    args = ["-I", "-B", str(SCRIPT), "preleva", peer, f"/opt/{generation}-deploy/scripts/a5/ripristina.py",
+    args = ["-I", "-B", str(SCRIPT), "preleva", peer, generation, "--ultima",
             str(destination), str(identity.resolve()), "--age", str(Path(binary).resolve())]
     if sys.platform == "linux":
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")
@@ -526,13 +556,11 @@ def schedule_pc(peer, generation, folder, identity, age):
     return "Prelievo programmato alle 07:30"
 
 
-def fetch(peer, script, folder, identity, age):
-    remote = dict(host=peer)
-    def call(*args):
-        return transfer.ssh(remote, "/usr/bin/python3", "-I", "-B", transfer.safe(script), *args)
-    info = json.loads(call("ultima"))
+def fetch(peer, generation, folder, identity, age, *, expected):
+    info = channel(peer, generation, "ultima")
     run, pin = info["folder"], info["pin"]
     require(re.fullmatch(RUN,run) and re.fullmatch("[0-9a-f]{64}",pin), "REMOTE_COPY")
+    require(expected is None or expected == (run,pin), "MANIFEST_PIN")
     published = folder/run
     dest = published if os.path.lexists(published) else folder/(".prelievo-"+run)
     require(folder.is_dir() and not dest.is_symlink() and not getattr(dest,"is_junction",lambda:False)(),
@@ -544,13 +572,12 @@ def fetch(peer, script, folder, identity, age):
         require(not path.is_symlink() and not part.is_symlink(), "DESTINATION")
         if not path.exists():
             part.unlink(missing_ok=True)
-            transfer.execute(["scp",*transfer.OPTIONS,transfer.peer(remote)+":/var/backups/ouf-a5/"+run+"/"+name,
-                              str(part)])
-            require(digest_file(part) == digest, "SCP_MISMATCH")
+            remote_file(peer, generation, run, pin, part, name)
+            require(digest_file(part) == digest, "TRANSFER_MISMATCH")
             with part.open("r+b") as out:
                 os.fsync(out.fileno())
             durable_move(part,path)
-        require(digest_file(path) == digest, "SCP_MISMATCH")
+        require(digest_file(path) == digest, "TRANSFER_MISMATCH")
     get("manifest.json",pin)
     doc = cold.manifest(dest,pin)
     need = sum(r["cipherBytes"] for k,r in doc["archives"].items() if not (dest/(k+".age")).exists())
@@ -558,13 +585,14 @@ def fetch(peer, script, folder, identity, age):
     for name, row in doc["archives"].items():
         get(name+".age",row["cipherSha256"])
     with cold.opened(dest,pin,identity,age,off_host=True) as (data, _):
+        require(data["generation"] == generation, "RESCUE_INVENTORY")
         host.inventory(data)
     if dest != published:
         sync_dir(dest)
         durable_move(dest,published)
     pc_archive(folder,published,pin)
     require(re.fullmatch("[0-9a-f]{64}",data["opening"]), "OPENING_REQUIRED")
-    call("conferma",run,pin,data["opening"])
+    channel(peer, generation, "conferma", run, pin, opening=data["opening"])
     return info
 
 
@@ -596,16 +624,18 @@ def run(argv):
     check.add_argument("identity", type=Path)
     check.add_argument("--age-keygen", default="age-keygen")
     subs.add_parser("programma").add_argument("profilo", type=Path)
-    ack = subs.add_parser("conferma")
-    ack.add_argument("folder")
-    ack.add_argument("pin")
-    ack.add_argument("opening")
+    subs.add_parser("conferma")
+    subs.add_parser("esporta")
     pc = ("preleva", "programma-prelievo", "controlla-postazione")
     for name in ("ripristina", "verifica", "controlla-destinazione", *pc):
         sub = subs.add_parser(name)
         if name in pc:
             sub.add_argument("peer")
-            sub.add_argument("script" if name == "preleva" else "generation")
+            sub.add_argument("generation")
+        if name == "preleva":
+            mode = sub.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--attesa", nargs=2, metavar=("CARTELLA","PIN"))
+            mode.add_argument("--ultima", action="store_true")
         sub.add_argument("folder", type=Path)
         sub.add_argument("identity", type=Path)
         if name not in pc:
@@ -619,7 +649,7 @@ def run(argv):
     if a.action == "programma-prelievo":
         return schedule_pc(a.peer,a.generation,a.folder,a.identity,a.age)
     if a.action == "preleva":
-        return fetch(a.peer,a.script,a.folder,a.identity,a.age)
+        return fetch(a.peer,a.generation,a.folder,a.identity,a.age,expected=tuple(a.attesa) if a.attesa else None)
     if a.action == "verifica":
         with cold.opened(a.folder,a.pin,a.identity,a.age) as (data, _):
             host.inventory(data)
@@ -680,13 +710,14 @@ def run(argv):
             return save_site()
         if a.action == "ultima":
             return status()
-        acknowledge(a.folder,a.pin,a.opening)
+        return serve(a.action)
 
 
 def main(argv):
     try:
         result = run(argv)
-        print(json.dumps(result or "OK"))
+        if argv[0] != "esporta":
+            print(json.dumps(result or "OK"))
         return 0
     except host.MirrorBusy:
         print("Fase copia · controllo aggiornamento OntoPiA · azione attendere il prossimo ciclo.", file=sys.stderr)
@@ -696,7 +727,7 @@ def main(argv):
         phase = argv[0] if argv and argv[0] in (
             "salva", "preleva", "programma-prelievo", "verifica", "ripristina", "controlla",
             "controlla-postazione", "controlla-destinazione", "verifica-prelievo", "riaccendi",
-            "conferma", "programma", "ultima", "scarta") else "soccorso"
+            "esporta", "conferma", "programma", "ultima", "scarta") else "soccorso"
         print("ATTESA" if wait else "STOP", diagnostics.stop(phase, exc, wait=wait,
               check=reason_code(exc) if isinstance(exc, (Held, SiteHeld, ModuleHeld)) else None), file=sys.stderr)
         return 75 if wait else 2

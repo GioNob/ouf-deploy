@@ -58,7 +58,17 @@ class PostgresProof(unittest.TestCase):
             version = str(int(last) + 1)
             (Path(folder) / f"V{version}__future.sql").write_bytes(b"SELECT 1;")
             future = rows + [dict(rows[-1], version=version, script=f"V{version}__future.sql")]
-            self.assertEqual(pg.java_sql("onboarding", [folder], future)[1], future)
+            with self.assertRaisesRegex(ValueError, "JAVA_INVENTORY_CHANGED"):
+                pg.java_sql("onboarding", [folder], future)
+
+    def test_equal_but_obsolete(self):
+        import test_postgres_generation as pg
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/"V1__old.sql").write_bytes(b"SELECT 1;")
+            old = [dict(version="1", script="V1__old.sql", type="SQL",
+                        checksum=pg.flyway.flyway_checksum(b"SELECT 1;"), success=True)]
+            with self.assertRaisesRegex(ValueError, "JAVA_INVENTORY_CHANGED"):
+                pg.java_sql("onboarding", [folder], old)
 
     def check_failure(self, stderr, expected):
         result = subprocess.CompletedProcess([], 1, b"PRIVATE", stderr)

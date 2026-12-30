@@ -184,28 +184,37 @@ class Site(unittest.TestCase):
             (remote/k).write_bytes(k.encode())
         run = "0"*20
         info = dict(folder=run,pin=digest_file(remote/"manifest.json"))
-        def copy(args):
-            name = args[-2].split("/")[-1]
-            Path(args[-1]).write_bytes((remote/name).read_bytes())
+        confirmations = []
+        def copy(args, *, data, output):
+            self.assertIn("sudo", args)
+            self.assertNotIn(self.pin, str(args))
+            if args[-1] == "conferma":
+                confirmations.append(json.loads(data))
+            else:
+                self.assertEqual(args[-1], "esporta")
+                output.write((remote/json.loads(data)[2]).read_bytes())
         def manifest(folder,pin):
             return dict(archives={p.stem:dict(cipherBytes=p.stat().st_size,cipherSha256=digest_file(p))
                                   for p in remote.glob("*.age")})
         ssh = self.use(patch.object(cli.transfer,"ssh",return_value=json.dumps(info)))
         self.use(patch.object(cli.transfer,"execute",copy))
         self.use(patch.object(cli.cold,"manifest",manifest))
-        args = ("laboratorio","/private/tool",self.tmp,self.tmp/"key","age")
+        args = ("laboratorio","demo",self.tmp,self.tmp/"key","age")
         with patch.object(cli.cold,"opened",side_effect=Held("CORRUPT")), self.assertRaises(Held):
-            cli.fetch(*args)
+            cli.fetch(*args,expected=(run,info["pin"]))
         self.assertEqual(ssh.call_count,1)
         with patch.object(cli.cold,"opened") as opened:
-            opened.return_value.__enter__.return_value = (dict(opening=self.pin),None)
+            opened.return_value.__enter__.return_value = (dict(opening=self.pin,generation="demo"),None)
             with patch.object(host,"inventory",side_effect=Held("A5_DATABASES")), self.assertRaises(Held):
-                cli.fetch(*args)
+                cli.fetch(*args,expected=(run,info["pin"]))
             self.assertEqual(ssh.call_count,2)
+            with self.assertRaisesRegex(Held,"RESCUE_INVENTORY"):
+                cli.fetch("other","different",*args[2:],expected=(run,info["pin"]))
+            self.assertEqual(confirmations,[])
             with patch.object(host,"inventory"):
-                self.assertEqual(cli.fetch(*args),info)
+                self.assertEqual(cli.fetch(*args,expected=(run,info["pin"])),info)
         self.assertTrue(opened.call_args.kwargs["off_host"])
-        self.assertEqual(ssh.call_args.args[-4:],("conferma",run,info["pin"],self.pin))
+        self.assertEqual(confirmations, [[run,info["pin"],self.pin]])
 
     def test_pc_preserves_daily_and_previous_months(self):
         day = 86400*1000000

@@ -33,6 +33,12 @@ def flyway_checksum(raw):
     return value if value < 2**31 else value-2**32
 
 
+def migration_version(name):
+    match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql', name)
+    require(match is not None, 'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
+    return match[1].replace('_','.')
+
+
 def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", source=None):
     """Reconcile the executable and its manifest class path as one inventory."""
     rows = []
@@ -42,13 +48,11 @@ def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", so
         require(inventory.found == inventory.paths, 'BOUNDED_PACKAGED_MIGRATIONS_REQUIRED')
         for member, payload in inventory.members:
             name = member.filename.split('/')[-1]
-            match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql',name)
-            require(match is not None,
-                    'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
+            version = migration_version(name)
             raw = archive.read(member) if payload is None else payload
             if scripts is not None:
                 scripts[name] = raw
-            rows.append({'version':match[1].replace('_','.'),'script':name,'type':'SQL',
+            rows.append({'version':version,'script':name,'type':'SQL',
                          'checksum':flyway_checksum(raw),'success':True})
     rows.sort(key=lambda r:tuple(int(v) for v in r['version'].split('.')))
     require(len({version_key(r['version']) for r in rows}) == len(rows), 'DUPLICATE_MIGRATION_VERSION_DENIED')

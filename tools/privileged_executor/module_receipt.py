@@ -22,8 +22,7 @@ def public_key(binding):
 
 def local_binding(binding, stamp=None):
     require(binding, "MODULE_RECEIPT_SIGNER_REQUIRED")
-    transitions = history.receipt_transitions(history.RESTORE, history.MACHINE, read)
-    return history.receipt_binding(binding, transitions, history.RESTORE.parent/"ouf-receipt-keys", stamp)
+    return history.local_binding(binding, read, stamp)
 
 
 def signing_key(binding):
