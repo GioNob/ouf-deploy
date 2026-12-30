@@ -175,4 +175,6 @@ def stop(phase, exc, *, wait=False, check=None):
         detail = f"{detail} · {subject} · {reason_text}"
     if isinstance(exc, ValueError) and detail.startswith("Dati non validi in "):
         detail = "dati non validi"
-    return f"{identifier} · Fase {phase} · file {control(exc)} · controllo {detail} · azione {action}."
+    # A check of the kit already knows the innermost point. Names and lines only.
+    point = getattr(exc, "refused", None) or position(exc)
+    return f"{identifier} · Fase {phase} · file {control(exc)} · punto {point} · controllo {detail} · azione {action}."

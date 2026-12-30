@@ -597,11 +597,22 @@ def apply(cfg):
         os.close(fd)
 
 
+def stopped():
+    """Started and already gone: waiting alone will not help, its log says why."""
+    try:
+        return docker("inspect", "--type", "container", "--format", "{{.State.Status}}",
+                      site.SERVER["name"]) == "exited"
+    except (OSError, common.Held):
+        return False
+
+
 def run(cfg):
     try:
         return apply(cfg)
     except ssl.SSLCertVerificationError:
         return {"status": "REFUSED", "reason": "TLS_VERIFICATION"}
+    except ConnectionError as exc:
+        return {"status": "RETRY", "reason": "STORAGE_STOPPED" if stopped() else type(exc).__name__}
     except (OSError, http.client.HTTPException, Wait) as exc:
         return {"status": "RETRY", "reason": str(exc) if isinstance(exc, Wait) else type(exc).__name__}
     except common.Held as exc:

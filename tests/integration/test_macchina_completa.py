@@ -291,6 +291,18 @@ class Lab(unittest.TestCase):
         self.assertNotIn(marker,json.dumps(failed))
         where = ["Posizione services.py 565 KeyError", "Posizione /etc/"+marker+" 1 KeyError", "Posizione a.py 1 "+marker+"=x"]
         self.assertEqual(bench.diagnosis(json.dumps(guest.diagnostics(where)))["giornale"], where[:1])
+        # The last word of the installer must leave the machine: where, never what.
+        for exc, point in ((ValueError(marker), "test_macchina_completa.py:"), (consegna.Stop(marker), "a.py:3 b.py:41")):
+            if isinstance(exc, consegna.Stop):
+                exc.refused = point
+            try:
+                raise exc
+            except Exception as caught:
+                line = consegna.diagnostics.stop("consegna", caught)
+            shown = bench.diagnosis(json.dumps(guest.diagnostics(["Piano PostgreSQL {", line, line+marker+"\n"])))
+            self.assertTrue(any(row.startswith("Punto "+point) for row in shown["giornale"]), shown)
+            self.assertNotIn(marker, json.dumps(shown))
+        self.assertEqual(bench.diagnosis(json.dumps(dict(guest.diagnostics([]), log=["Punto /etc/"+marker])))["giornale"], [])
         rejected = guest.diagnostics([*where, "Motivo POSTGRES_MEMORY_BUDGET", "Motivo "+marker+"=x"])
         self.assertEqual(bench.diagnosis(json.dumps(rejected))["motivo"], "POSTGRES_MEMORY_BUDGET")
         self.assertNotIn(marker, json.dumps(rejected))

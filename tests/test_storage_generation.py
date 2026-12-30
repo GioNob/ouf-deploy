@@ -85,6 +85,14 @@ class Generation(unittest.TestCase):
             with patch.object(g, "apply", side_effect=error):
                 self.assertEqual(g.run({})["status"], "RETRY")
 
+    def test_a_dead_server_is_not_a_plain_wait(self):
+        with patch.object(g, "apply", side_effect=ConnectionRefusedError()), \
+                patch.object(g.site, "SERVER", {"name": "storage"}, create=True):
+            for state, reason in (("exited", "STORAGE_STOPPED"), ("running", "ConnectionRefusedError"),
+                                  (g.common.Held("STORAGE_ENGINE_INSPECT_EXIT_1"), "ConnectionRefusedError")):
+                with patch.object(g, "docker", side_effect=[state]):
+                    self.assertEqual(g.run({}), {"status": "RETRY", "reason": reason})
+
     def test_generation_contract(self):
         cfg = example()
         with patch.object(g.site, "path", PurePosixPath):

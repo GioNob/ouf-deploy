@@ -103,6 +103,7 @@ jobs:
             sudo update-alternatives --set "$tool" "$jdk/bin/$tool"
           done
           /usr/lib/postgresql/17/bin/psql --version | grep ' 17\.'
+          bash tests/integration/proxy_statico.sh
           sudo unshare --mount --propagation private true
           sudo install -d -m 700 /lab
           sudo python3 - <<'PY'

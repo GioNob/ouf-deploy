@@ -1278,6 +1278,9 @@ if __name__ == "__main__":
         main()
     except (OSError,subprocess.TimeoutExpired,generation.Retry,contract.Held) as exc:
         position(exc)
+        # Exact codes and exception names only: say which wait this is.
+        if len(exc.args) == 1 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,79}", str(exc.args[0])):
+            print("Motivo Attesa",exc.args[0],flush=True)
         if isinstance(exc,contract.Held) and not generation.transient(exc):
             sys.exit(2)
         print("Attesa, ripetere lo stesso passo",type(exc).__name__)

@@ -423,6 +423,10 @@ def check(small, restart, root, nonce, updating=False):
 POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
 CODE = "Codice [A-Z][A-Z0-9_]{2,59}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
+# From diagnostics.stop: names and lines of the distributed code, never values.
+STOP = (r"([A-Z][A-Z0-9_]{1,59}) · Fase ([a-z]+) · file .{1,200}? · punto "
+        r"((?:[A-Za-z]{1,40} )?(?:[a-z0-9_]{1,40}[.]py(?::[0-9]{1,5})? ?){1,6}|-) · .*")
+POINT = "Punto (?:[A-Za-z]{1,40} )?[a-z0-9_]{1,40}[.]py(?::[0-9]{1,5})?(?: [a-z0-9_]{1,40}[.]py:[0-9]{1,5}){0,5}"
 STOP_CAUSES = ("OutOfMemoryError", "Permission denied", "Connection refused", "SSLHandshakeException",
                "FlywayException", "PSQLException", "BeanCreationException", "FATAL", "ERROR", "corrupt")
 
@@ -451,6 +455,11 @@ def diagnostics(lines):
             result["phase"] = line.split()[1]
             result["reason"] = "fase"
             result["log"].append("fase:"+result["phase"])
+        stop = re.fullmatch(STOP, line)
+        if stop:
+            result["code"] = stop[1]
+            result["reason"] = "input"
+            result["log"].append("Punto "+stop[3])
         if re.fullmatch(POSITION, line):
             result["log"].append(line)
         if re.fullmatch(r"Motivo [A-Z][A-Z0-9_]{1,59}", line):
