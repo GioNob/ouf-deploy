@@ -716,7 +716,7 @@ class Host:
         # Do not let a calendar tick renew absent pairs before their clients exist.
         return files["tls.json"]
 
-    def register(self):
+    def register(self, registration=None):
         unit = self.r["unit"]
         def prop(key):
             return run("systemctl","show",unit,"-p",key,"--value")
@@ -727,6 +727,9 @@ class Host:
         record = self.work/"registrazione.json"
         if state != "active":
             require(state in ("inactive", "failed"), "Stato runner sconosciuto")
+            if registration is not None:
+                from scripts.a5.github import deposit
+                deposit(Path(self.r["tokenFile"]),record,registration)
             if not Path(self.r["tokenFile"]).exists():
                 print("Depositare un nuovo token privato per il runner effimero")
                 raise TimeoutError
@@ -1014,7 +1017,8 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         print(json.dumps(model(), indent=2))
         return 0
     try:
-        require(len(argv) == 2 and argv[0] in ("controlla","prepara","runner"), "Consultare --help")
+        assisted = len(argv)==3 and argv[0]=="runner"
+        require(assisted or len(argv) == 2 and argv[0] in ("controlla","prepara","runner"), "Consultare --help")
         require(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == 0,
                 "Usare root e Python isolato (-I) su Debian 13")
         import fcntl
@@ -1034,7 +1038,17 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
                         "Verificare il piano A2 del runner")
                 host.routing()
                 host.archive()
-                print("Runner attivo", host.register())
+                if assisted:
+                    require(not sys.stdin.isatty() and contract.digest(host.a2)==argv[2],
+                            "Registrazione — verificare il profilo A2 e il canale privato")
+                label = host.register(sys.stdin.buffer if assisted else None)
+                state = journal_state(host)
+                if assisted and state["pending"] == "runner":
+                    # The first queued job can finish before the next automatic resume.
+                    state["done"]["runner"] = label
+                    state["pending"] = None
+                    host.save(state)
+                print("Runner attivo", label)
                 return 0
             remaining = converge(host, argv[0] == "prepara")
         if remaining:

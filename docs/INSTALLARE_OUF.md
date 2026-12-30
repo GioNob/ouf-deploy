@@ -23,7 +23,7 @@ I blocchi sono comandi di shell Linux, salvo indicazione diversa. Esegui una rig
 | Nome completo della macchina, IPv4 stabile con prefisso e tre sottoreti private libere | Il nome di sistema deve coincidere con `dnsName`. Riserva almeno una /24 per ciascuna rete di moduli, deposito ed etcd. Evita sovrapposizioni fra loro e con reti e rotte esistenti. |
 | DNS per `nodo.ouf.example`, `api.ouf.example` e `iam.ouf.example` | Per l'installazione con Keycloak locale il DNS visto dal server deve restituire per ciascuno il solo IPv4 dichiarato. Il controllo interroga il DNS. Le voci locali di `hosts` da sole non bastano. |
 | Memoria e disco | Con i valori iniziali e Keycloak locale servono 15.744 MiB visibili al processo, 15.936 con Caddy. Sono inclusi 2.048 MiB di riserva e il minimo di 1.024 per PostgreSQL. Lascia margine per il carico. Il calcolo considera anche i limiti della macchina virtuale o del gruppo di processi. |
-| Postazione di preparazione Linux con Git, Python, `gh` autenticato e Docker capace di eseguire il raccoglitore Linux amd64 dedicato | La raccolta usa un clone completo pulito e scarica pacchetti, immagini, sorgenti e artefatti. Occorre accesso di lettura ai repository e ai relativi lavori di compilazione. |
+| Postazione Linux con clone completo pulito, Git, Python 3.12 o successivo, JDK 21, `gh` autenticato e SSH | Il workflow raccoglie i materiali con accesso ai repository e ai lavori di compilazione. Importazione e controllo locale usano il kit estratto senza Docker né accesso ai produttori. Per registrare il runner serve un alias SSH amministrativo verificato, senza richieste interattive. |
 | Custode delle copie con postazione indipendente, Python, age, SSH e SCP | La chiave privata resta separata dalla consegna. Il custode verifica che la copia si apra fuori macchina. Prevedi un disco cifrato. |
 
 Non c'è una capacità disco universale. Misura su una macchina di prova lo spazio della consegna, della seconda copia locale dei materiali, delle immagini estratte, dei dati e dei giornali. Aggiungi crescita, copie conservate e spazio per un'altra copia completa più 2 GiB liberi. Per ricostruire serve spazio anche per l'estrazione. [Calcolo della memoria](../tools/site_profile/postgres.py) · [Limiti dei servizi](OUF_SERVICE_SELF_RECOVERY.md) · [Controlli della macchina](../scripts/a5/machine.py).
@@ -84,13 +84,13 @@ git rev-parse --is-shallow-repository
 
 Confronta il primo risultato con il commit approvato. Il secondo deve essere vuoto, il terzo `false`. Le righe `runs` di [prova-generale.json](../tests/integration/prova-generale.json) identificano i prodotti. Se manca un artefatto o compare `SCADUTO`, serve una nuova pubblicazione qualificata e una revisione aggiornata della selezione.
 
-**Kit di versione.** Per conservare e provare la ricompilazione, usa il riferimento Git approvato in `RIF`. Prima controlla se esiste già il kit di quel commit.
+**Kit di versione.** Per conservare anche la consegna server, usa il riferimento Git approvato in `RIF`. Prima controlla se esiste già il kit di quel commit.
 
 ```sh
 gh workflow run kit-versione.yml --ref "$RIF"
 ```
 
-In Actions attendi il successo di `registra` e `verifica`. Conserva l'artefatto `kit-<commit>` fuori da Actions e l'impronta di `SHA256SUMS` in custodia separata. Il workflow imposta sette giorni di conservazione. Il secondo lavoro ricompila senza rete. Se si interrompe segui [raccolta, verifica e ripresa del kit](OUF_KIT_VERSIONE.md). Il suo `--prepara` crea un banco di laboratorio.
+Il controllo preliminare cerca i cinque moduli, le prove MCP, M8, il bundle Gateway pubblicato e SeaweedFS. Se un prodotto manca, è scaduto o ha impronta diversa, fai correggere la selezione prima della raccolta. In Actions attendi il successo di `registra` e `verifica`. Conserva l'artefatto `kit-<commit>` fuori da Actions e l'impronta di `SHA256SUMS` in custodia separata. Il workflow imposta sette giorni di conservazione. Il secondo lavoro ricompila senza rete. Se si interrompe segui [raccolta, verifica e ripresa del kit](OUF_KIT_VERSIONE.md). Il suo `--prepara` crea un banco di laboratorio.
 
 Per ripetere la verifica, usa la cartella estratta su una macchina di prova Linux amd64 isolata con Python da 3.12 in poi. Serve un motore Docker nuovo, vuoto e senza rete esterna. Usa l'impronta custodita in `IMPRONTA_VERSIONE`. La directory di arrivo deve essere assente.
 
@@ -102,7 +102,7 @@ python3 -I -B ouf-kit.pyz verifica --kit . --prepara /var/lib/ouf-lab-kit
 
 Attendi `Verificato` per ogni prodotto e uscita 0. Le immagini restano nel motore di prova. Dopo un'interruzione riparti con un motore vuoto.
 
-**Per il server** usa la stessa revisione per la raccolta seguente. Il programma non importa il kit di versione. Accede di nuovo alle fonti. Un kit già verificato da solo non consente questa installazione offline.
+**Per il server** usa la versione `ouf.release-kit.v2` con `INSTALLARE_OUF.md` in radice. Il kit contiene anche la distinta A5, il bundle Git completo, gli indici e pacchetti Debian, il runner, le immagini compresa Caddy, la prova dello schema e lo ZIP pubblicato del Gateway. Trattalo come materiale privato. Una versione v1 resta utilizzabile per il laboratorio. Per ottenere i materiali mancanti occorre produrre una v2. La verifica del kit conserva i prodotti disponibili alla creazione. Al rilascio il workflow GitHub del Gateway ricontrolla la pubblicazione e riscarica lo ZIP. Esegui quel passo prima della scadenza.
 
 ## Consegna
 
@@ -116,11 +116,13 @@ LAVORO=/dati/privati/enteuno
 PARAMETRI="$LAVORO/parametri.json"
 KIT="$LAVORO/consegna"
 python3 -I -B scripts/a5/consegna.py funzioni
-python3 -I -B scripts/a5/consegna.py modello
-cp -n scripts/a5/laboratorio.json "$PARAMETRI"
+if [ ! -e "$PARAMETRI" ]; then
+  python3 -I -B scripts/a5/consegna.py modello produzione > "$PARAMETRI.part" 2> "$LAVORO/origini.txt" &&
+    mv -n "$PARAMETRI.part" "$PARAMETRI"
+fi
 ```
 
-`funzioni` stampa le scelte `ON` e `OFF`. `modello` mostra solo i campi principali. Per il server modifica **la copia completa** di [laboratorio.json](../scripts/a5/laboratorio.json). Se il file esiste, riprendi quello in corso. Controlla ogni valore di laboratorio.
+`funzioni` stampa le scelte `ON` e `OFF`. Leggi `origini.txt` per la provenienza di ogni campo, compresi quelli annidati. Il modello di produzione ha i campi specifici del sito da completare e gli ID da sostituire. Per una prova isolata usa `modello laboratorio`. Se il file esiste, riprendi quello in corso.
 
 | Campi | Da chi prenderli |
 |---|---|
@@ -129,7 +131,7 @@ cp -n scripts/a5/laboratorio.json "$PARAMETRI"
 | `deploy` | Dall'amministratore GitHub ottieni repository, ramo, ID numerici del repository, dell'ambiente e dei revisori. Sostituisci tutti gli ID di prova. |
 | `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. |
 | Uffici, editore, contatti, catalogo, `decisionRef`, `ontopia`, `rawRetentionDays` | Il responsabile dell'ente indica dati, durata di conservazione di almeno 90 giorni, decisione sulla copia del catalogo e fonte degli aggiornamenti. |
-| `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico lascia `postgres` assente o usa `{}`. Il programma crea il lettore temporaneo del catalogo. |
+| `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico usa `{}`. Il programma crea il lettore temporaneo del catalogo. |
 | `backupRecipient` | Aggiungi la chiave **pubblica** age del custode. Senza questo campo le copie restano spente. |
 
 Per il solo percorso file conserva `nativeMode` a `disabled`, `nativeSources` vuoto e il ritrattamento disabilitato. Non mettere password o token in questi campi.
@@ -142,19 +144,31 @@ age-keygen -y "$IDENTITA"
 
 Passa solo la riga pubblica a chi compila i parametri. Se non hai previsto le copie, salta il controllo del destinatario al passo 2.
 
-### 2. Raccogli, componi e controlla
-
-Sulla stessa postazione, con `KIT` assente o vuota, esegui
+Dopo aver compilato `generation` e `deploy.repository`, l'amministratore può leggere gli ID e il ramo con il comando seguente dalla revisione del kit. Richiede `gh` con lettura di repository, ramo, ambienti, variabili e metadati dei segreti Actions. Per ricavare l'ID di un nuovo revisore imposta il suo login in `LOGIN`.
 
 ```sh
-python3 -I -B scripts/a5/consegna.py raccogli "$PARAMETRI" "$KIT"
-python3 -I -B scripts/a5/consegna.py componi "$PARAMETRI" "$KIT"
+gh api "users/$LOGIN" --jq .id
+python3 -I -B scripts/a5/consegna.py github "$PARAMETRI"
+```
+
+Il primo controllo può terminare con 2 finché mancano i valori. Riporta gli ID e il ramo in `deploy`. Se l'ambiente manca, compila prima `reviewerIds` con le persone autorizzate e ripeti il controllo. Esamina i comandi proposti con l'amministratore prima di applicarli. Conserva le eventuali altre protezioni già presenti sull'ambiente. Imposta le rotte solo dopo il passo 2. Con runner locale salta il controllo GitHub.
+
+```sh
+python3 -I -B scripts/a5/consegna.py parametri "$PARAMETRI"
+```
+
+Correggi insieme i campi segnalati e ripeti fino a `Parametri verificati`. Il controllo locale non prova DNS o risorse della macchina.
+
+### 2. Importa e controlla
+
+Torna alla radice del clone pulito della stessa revisione. Imposta `VERSIONE` alla directory estratta del kit verificato, `IMPRONTA_VERSIONE` alla somma di `SHA256SUMS` custodita separatamente. Scegli per `KIT` una directory nuova, esterna a `VERSIONE`.
+
+```sh
+python3 -I -B scripts/a5/consegna.py importa "$PARAMETRI" "$VERSIONE" "$KIT" --sha256 "${IMPRONTA_VERSIONE:?}"
 python3 -I -B scripts/a5/consegna.py controlla "$KIT"
 ```
 
-La raccolta prepara `raccolta.json`, pacchetti, immagini, codice, archivio dei moduli e copia del catalogo. Con runner serve anche il pacchetto Gateway pubblicato dalla compilazione scelta. La composizione aggiunge `installa.sh`, `macchina.json`, `servizi.json` e `ingressi/`. Gli ultimi due comandi devono stampare la stessa impronta dopo `SHA256SUMS`.
-
-Con uscita 75 riprendi la raccolta dopo l'attesa, conservando la directory padre. Se la cartella è già popolata verifica prima se la raccolta è conclusa. Per una raccolta nuova usa una destinazione vuota. Se è fallita la composizione correggi i parametri e ripeti `componi` e `controlla`. Conserva solo l'impronta della consegna definitiva.
+Confronta le impronte della consegna stampate dai due comandi. L'importazione verifica tutti gli oggetti prima di copiarli e compone `installa.sh`, `macchina.json`, `servizi.json`, la guida e `ingressi/`. Per riprendere conserva la cartella nascosta accanto alla destinazione e ripeti lo stesso comando con gli stessi parametri. Con 75 attendi. Con 2 correggi la causa. Se devi cambiare i parametri, scegli una destinazione nuova e ripeti l'importazione dalla stessa versione. Non occorre eseguire `raccogli`. Conserva solo l'impronta della consegna definitiva.
 
 Sul PC del custode, dalla stessa revisione, `KIT` indica la copia della consegna e `IDENTITA` il file privato age esterno alla cartella.
 
@@ -168,13 +182,13 @@ Trasferisci la cartella intera al server per il canale amministrativo dell'ente.
 
 ### 3. Collega il repository al server
 
-L'amministratore di GitHub imposta la variabile `OUF_RUNNER_LABEL` al valore di `runner.label` in `servizi.json`. Usa il contenuto esatto di `ingressi/routes.json` come segreto `OUF_INSTALL_ROUTES` e la sua impronta come variabile `OUF_INSTALL_ROUTES_SHA256`. Sulla postazione di preparazione calcolala con
+Per il runner GitHub, dalla postazione di preparazione esegui
 
 ```sh
-sha256sum "$KIT/ingressi/routes.json"
+python3 -I -B scripts/a5/consegna.py github "$PARAMETRI" --consegna "$KIT"
 ```
 
-Conserva anche l'eventuale a capo finale. Il [workflow](../.github/workflows/module-install.yml) confronta i byte, il repository e il commit. Se cambia la revisione verifica nuovamente tutti gli abbinamenti prima di inviare lavori.
+Il comando fa solo letture. Controlla commit sul ramo predefinito protetto, ID, ambiente, revisori, `OUF_RUNNER_LABEL`, `OUF_INSTALL_ROUTES_SHA256` e presenza di `OUF_INSTALL_ROUTES`. Fai eseguire dall'amministratore i comandi correttivi mostrati, poi ripeti fino a `configurazione leggibile coerente`. Per una consegna nuova riallinea anche il segreto già presente usando il comando indicato. Il file `ingressi/routes.json` va passato integralmente su ingresso standard. GitHub nasconde il contenuto del segreto. Solo il lavoro [intent](../.github/workflows/module-install.yml) confronta i byte.
 
 ## Installazione
 
@@ -234,13 +248,22 @@ La stessa modalità vale per le richieste successive di deposito di un'impronta.
 
 ### 6. Crea le banche e l'accesso riservato
 
-Per un runner registrato, quando il server chiede un nuovo token, il gestore GitHub procura un token di **registrazione del runner del repository**. Lo deposita tramite il canale riservato in `$SITO/runner.token`, root, modo 0600. Ogni runner esegue un solo lavoro. Per il successivo serve un nuovo file allo stesso percorso. Durante l'installazione la ripresa gestisce la registrazione.
+Per il primo lavoro attendi la fase `runner` dopo l'approvazione A2. Controlla `next` come al passo 5. Avvia il workflow indicato una sola volta e, appena il lavoro è in coda, registra il runner come descritto qui sotto. Per ogni fase successiva dello stesso run ripeti **solo la registrazione** dopo l'eventuale approvazione. La macchina riprende l'installazione in automatico.
 
-Sulla postazione GitHub, nel clone di distribuzione, esegui solo il comando indicato da `Prossimo passo` e `Comando per il responsabile autorizzato`. Usa il ramo predefinito protetto alla revisione della consegna. Per il primo lavoro imposta `END` alla fine approvata in UTC, formato `AAAA-MM-GGThh:mm:ssZ`.
+Sulla postazione GitHub, nel clone di distribuzione, usa il ramo predefinito protetto alla revisione della consegna. Se `next` indica `d213-databases.yml` e non c'è già un run da riprendere, imposta `END` alla fine approvata in UTC, formato `AAAA-MM-GGThh:mm:ssZ`. Per gli invii successivi segui `Prossimo passo` e `Comando per il responsabile autorizzato`.
 
 ```sh
 gh workflow run d213-databases.yml -f until="${END:?}"
 ```
+
+**Registrazione assistita.** Sulla postazione GitHub usa `ALIAS` per la connessione SSH root al server. Serve un account GitHub autorizzato a registrare runner del repository. Leggi l'ID in Actions o con `gh run list`, verifica il run appena inviato e imposta `RUN` a quell'ID.
+
+```sh
+gh run list --json databaseId,workflowName,headSha,status
+python3 -I -B scripts/a5/consegna.py runner "$KIT" --run "${RUN:?}" --ssh "${ALIAS:?}"
+```
+
+Controlla run, tentativo, workflow, ID e fase del lavoro stampati. Il comando cerca un solo lavoro compatibile, riconosce un runner già attivo e passa il token di registrazione direttamente al server per SSH. Il runner è effimero e serve la coda dell'etichetta. GitHub decide l'assegnazione effettiva. Con 75 verifica coda, approvazioni e connessione, quindi ripeti con lo stesso run. Con 2 verifica configurazione, archivio e stato A2. Non inviare un altro workflow per riprovare la registrazione.
 
 Confronta il riepilogo di `plan` con la distinta, il trasporto, il Gateway e la scadenza. Approva `apply` sulla stessa impronta. Attendi `READY` e poi `CREATED` per le cinque banche. Imposta `WINDOW_RUN` all'ID numerico di questa esecuzione. Mantieni lo stesso account per i lavori che ne dipendono.
 
@@ -439,56 +462,44 @@ Esempio per **Onboarding a schema invariato**. Pianifica il fermo, verifica prim
 
 ### Prepara il pacchetto
 
-Sulla postazione di rilascio usa un ambiente con `GH_TOKEN` di lettura fornito dal gestore. `CANDIDATO` è un file JSON privato con `module` uguale a `onboarding` e un oggetto `ci` per la compilazione approvata. Per il formato parti da `modules.onboarding.ci` del profilo installato. Aggiorna i riferimenti con quelli pubblicati dal produttore. `RUN_CI` e `ID_ZIP` sono gli ID del lavoro riuscito e del suo artefatto. `DEPOSITO` è una directory assoluta già esistente.
-
-```sh
-python3 -B -m tools.module_release.transport "$CANDIDATO" "$RUN_CI" "$ID_ZIP" "$DEPOSITO"
-```
-
-Confronta la ricevuta con origine, tentativo, commit, albero, immagine e impronta ZIP. Con 75 riprendi con gli stessi riferimenti. Il custode trasferisce lo ZIP integro con nome `<zipSha256>.zip` nella directory `inbox` del modulo sul server. Controlla la somma con `sha256sum "$SITO/inbox/$ZIP_SHA.zip"`, usando il valore `zipSha256` in `ZIP_SHA`. Non sostituire un file discordante.
-
-### Prepara il profilo e approva il cambio
-
-**Passo manuale.** Sul server il custode prepara una nuova copia privata di `/opt/ouf-a2/profile.json`, per esempio `/root/aggiornamento.json`. Conserva i profili originali in `modules`. Compila `moduleReleases.onboarding` con i cinque campi previsti da [ordinary_release](../tools/module_release/contract.py).
-
-* `ci` contiene le coordinate verificate del candidato. Mantieni produttore, workflow, formato e prefisso dell'installazione.
-* `retainedName` e `failedName` sono due nomi liberi e distinti per conservare la versione precedente o quella ritirata.
-* `rollbackCompatible` deve essere vero. Procedi solo con compatibilità già verificata a schema invariato.
-* `receiptSigning` indica il percorso assoluto `privateKey` e l'oggetto `publicKey` con `path` assoluto e `sha256` della chiave pubblica DER. Serve la coppia di firma Ed25519 del custode. Conserva la stessa chiave pubblica per i rilasci successivi.
-
-Se il custode deve creare la **prima** coppia sul server, usa una nuova directory privata di root fuori dal clone. Imposta `FIRMA` a quella directory. Usa i [comandi di generazione](../tests/integration/aggiornamenti_macchina.py) solo su percorsi ancora liberi.
+Sulla postazione di rilascio usa `GH_TOKEN` di sola lettura fornito dal gestore e la consegna dell'installazione in `KIT`. Dalla pubblicazione approvata prendi gli ID numerici del run riuscito, dell'artefatto e della pull request in `RUN_CI`, `ID_ZIP` e `PR`. Imposta `COMMIT` allo SHA completo del sorgente revisionato e `DEPOSITO` a una nuova directory assoluta privata.
 
 ```sh
 umask 077
-test ! -e "${FIRMA:?}/firma" && test ! -e "$FIRMA/firma.der" && /usr/bin/openssl genpkey -algorithm ED25519 -out "$FIRMA/firma"
-/usr/bin/openssl pkey -in "$FIRMA/firma" -pubout -outform DER -out "$FIRMA/firma.der"
-sha256sum "$FIRMA/firma.der"
+python3 -B -m tools.module_release.aggiorna acquisisci "$KIT/ingressi/sito.json" onboarding "$DEPOSITO" \
+  --run "$RUN_CI" --artefatto "$ID_ZIP" --pr "$PR" --commit "$COMMIT"
 ```
 
-Conserva la chiave privata anche in custodia separata. In caso di interruzione verifica i file prima di proseguire. Per i rilasci successivi riusa i riferimenti già verificati.
+Controlla origine, tentativo, commit, albero e immagine in `verificato.json`. Trasferisci la ricevuta e lo ZIP verificato con i nomi indicati. Lo ZIP va in `$SITO/inbox` sul server, senza sostituire file discordanti. Metti la ricevuta in una cartella privata del custode e comunica separatamente l'impronta stampata della ricevuta. Con 75 ripeti il comando con gli stessi riferimenti.
 
-Se manca il profilo verificato o la coppia di firma fermati prima dell'applicazione. Da root nel clone installato, leggi il piano. Verifica i file interessati. Solo dopo l'approvazione imposta `PIANO` al suo `planSha256` e applicalo.
+### Prepara il profilo e approva il cambio
+
+Da root sul server imposta `RICEVUTA` al file trasferito, `PIN_CI` all'impronta custodita, `USCITA` a una directory nuova per il rilascio e `FIRMA` alla directory privata delle chiavi del custode. Usa percorsi assoluti esterni al clone e modo 0700. Conferma `--schema-invariato` solo dopo aver verificato compatibilità e possibilità di ritorno.
 
 ```sh
 cd "$CODICE"
-python3 -I -B scripts/install-ouf-a2.py plan /root/aggiornamento.json
-python3 -I -B scripts/install-ouf-a2.py apply /root/aggiornamento.json --plan-sha256 "${PIANO:?}"
-python3 -I -B scripts/install-ouf-a2.py plan /root/aggiornamento.json
+umask 077
+python3 -B -m tools.module_release.aggiorna prepara /opt/ouf-a2/profile.json "$RICEVUTA" "$USCITA" \
+  --sha256 "${PIN_CI:?}" --firma "$FIRMA" --schema-invariato
+python3 -I -B scripts/install-ouf-a2.py plan "$USCITA/aggiornamento.json"
 ```
 
-Attendi `unchanged` per tutti i file. Per ogni lavoro che richiede il runner del server deposita un nuovo token come al passo 6 e usa
+Il generatore ricontrolla lo ZIP, mantiene i profili installati e genera `candidato.json`, `aggiornamento.json` e `richiesta-firma.json`. Alla prima esecuzione crea la coppia Ed25519 `firma` e `firma.der`. Conserva la privata anche in custodia separata e riusa la directory nei rilasci successivi. La richiesta descrive la firma della futura ricevuta `READY` da parte di A2. Per riprendere usa gli stessi input. Se i file discordano riconcilia la versione prima di proseguire.
+
+Esamina i cambiamenti del piano. Solo dopo l'approvazione imposta `PIANO` al suo `planSha256`.
 
 ```sh
-python3 -I -B scripts/a5/services.py runner "$SERVIZI"
+python3 -I -B scripts/install-ouf-a2.py apply "$USCITA/aggiornamento.json" --plan-sha256 "${PIANO:?}"
+python3 -I -B scripts/install-ouf-a2.py plan "$USCITA/aggiornamento.json"
 ```
 
-Controlla `Runner attivo`. Con 75 verifica la registrazione e la coda. Sulla postazione GitHub avvia una volta
+Attendi `unchanged` per tutti i file. Sulla postazione GitHub avvia una volta
 
 ```sh
 gh workflow run onboarding-module-release.yml
 ```
 
-Confronta immagine attuale, candidata e impronta del piano prima di approvare `apply`. Conserva il **digest del piano del modulo** mostrato per `apply`. È diverso da `PIANO`, usato per il profilo. Se compare `GATED` il servizio attende la fase `migrate`. Verifica che il piano rispetti lo schema previsto e approva solo la fase attesa. Attendi `READY`. Controlla `ouf-stato`, `ouf-salute moduli` e una lettura applicativa. L'avviatore ricava la versione attiva dalle ricevute firmate. Se il lavoro si interrompe, controlla il run e lo stato del modulo prima di decidere il ritorno. Il lavoro `intent` di questo workflow richiede il primo tentativo sul ramo predefinito protetto.
+Ripeti la registrazione assistita del passo 6 per ciascun lavoro in coda, compreso `intent` se usa il runner del server. Confronta immagine attuale, candidata e impronta del piano prima di approvare `apply`. Conserva il **digest del piano del modulo** mostrato per `apply`. È diverso da `PIANO`, usato per il profilo. Se compare `GATED` il servizio attende la fase `migrate`. Verifica che il piano rispetti lo schema previsto e approva solo la fase attesa. Attendi `READY`. Controlla `ouf-stato`, `ouf-salute moduli` e una lettura applicativa. L'avviatore ricava la versione attiva dalle ricevute firmate. Se il lavoro si interrompe, controlla il run e lo stato del modulo prima di decidere il ritorno. Il lavoro `intent` di questo workflow richiede il primo tentativo sul ramo predefinito protetto.
 
 ### Torna alla versione precedente
 

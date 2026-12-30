@@ -172,11 +172,27 @@ def collect(commit, use_runner, pin="-"):
     else:
         raise TimeoutError
     cfg = ci.publisher_inputs()
-    modules, gateway = cfg["modules"], cfg["gateway"]
     ci.fetch_publishers(cfg,token, hosted=use_runner)
     del token
     work = Path("/lab/proof")
     ci.collect(work,ci.CI,cfg)
+    export_server(export, data, cfg, work, pin)
+
+
+def export_images(images, cfg, roles, saved):
+    from scripts.a5 import artifacts as ci
+    for role in roles:
+        require(machine.matches(contract.IMAGE,cfg[role]), "Verificare ID "+role)
+        target = images/(role+".tar")
+        if saved and role in saved:
+            os.link(saved[role],target)
+        else:
+            ci.docker("image","save","--output",target,cfg[role],timeout=600)
+
+
+def export_server(export, data, cfg, work, pin, *, saved=None):
+    from scripts.a5 import artifacts as ci
+    modules, gateway = cfg["modules"], cfg["gateway"]
     print("Prova schema PostgreSQL e inventari JDK", flush=True)
     proof = ci.schema_proof(work,cfg)
     inbox = export/"inbox"
@@ -206,13 +222,12 @@ def collect(commit, use_runner, pin="-"):
         require(version.split()[0] == "v2.11.4", "Verificare la versione di Caddy")
         data["caddyDigest"] = pin
         roles = (*roles, "caddy")
-    for role in roles:
-        require(machine.matches(contract.IMAGE,cfg[role]), "Verificare ID "+role)
-        ci.docker("image","save","--output",images/(role+".tar"),cfg[role],timeout=600)
+    export_images(images, cfg, roles, saved)
     sources = export/"sorgenti"
     sources.mkdir()
-    ci.run("git","archive","-o",sources/"avvio.tar",commit,"scripts/a5","scripts/bootstrap-runner.sh",
-           "tools","config/site-profile","config/iam-profile","profiles/row-model","tests/integration/prova-generale.json")
+    ci.run("git","-c","safe.directory="+str(kit.REPO),"-C",kit.REPO,"archive","-o",sources/"avvio.tar",data["commit"],"scripts/a5","scripts/bootstrap-runner.sh",
+           "tools","config/site-profile","config/iam-profile","profiles/row-model","tests/integration/prova-generale.json",
+           "docs/INSTALLARE_OUF.md")
     for role, parts in kit.SOURCES.items():
         for part in parts:
             src = Path(cfg["sources"][role])/part
@@ -236,6 +251,15 @@ def collect(commit, use_runner, pin="-"):
     (export/kit.RAW).write_bytes(kit.encode(data))
 
 
+def debian():
+    """Only Debian inputs depend on the collector OS. Keep the CI workspace outside."""
+    output = Path("/export")
+    target = output/"pacchetti"
+    target.mkdir()
+    data = dict(python=sys.version.split()[0], packages=packages(target), **archives(target,True))
+    kit.save(output/"debian.json",kit.encode(data))
+
+
 def report(exc):
     """Same public vocabulary as the general rehearsal, including STOP and RETRY."""
     sys.path.insert(0, str(kit.REPO/"tests/integration"))
@@ -245,7 +269,10 @@ def report(exc):
 
 if __name__ == "__main__":
     try:
-        collect(sys.argv[1], sys.argv[2] == "runner", sys.argv[3])
+        if sys.argv[1:] == ["debian"]:
+            debian()
+        else:
+            collect(sys.argv[1], sys.argv[2] == "runner", sys.argv[3])
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
         report(exc)
         sys.exit(75)

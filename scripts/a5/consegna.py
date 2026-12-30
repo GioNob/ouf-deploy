@@ -1,4 +1,4 @@
-"""Consegna A5. Solo raccogli accede ai publisher e a Docker."""
+"""Consegna A5. Importazione e composizione offline, GitHub solo su richiesta."""
 import argparse
 import hashlib
 import ipaddress
@@ -38,40 +38,13 @@ SOURCES = {
             "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
             "internal/kernel/profile_analysis.go", "internal/kernel/kernel.go", "internal/kernel/wait.go"],
 }
-README = """# Prima installazione A5 senza R3
+README = """# Consegna OUF per il server
 
-Usare Debian 13 amd64 dedicata con Python 3.13, systemd, ip, nome completo,
-indirizzo e orologio sincronizzato. La transazione locale verifica anche la
-versione puntuale di Python richiesta da macchina.json. Usare ingressi/hosts
-come riferimento locale. Il DNS della rete deve risolvere macchina, API e IAM.
-Il comando **python3 scripts/a5/consegna.py funzioni** elenca le decisioni.
-In parametri.json backupRecipient è la chiave pubblica age per il sito dedicato
-con Keycloak, anche con runner registrato. Senza chiave ouf-salute segnala le copie spente.
-Prima della consegna, sul PC del custode eseguire dalla revisione del kit
-**python -I -B scripts/a5/ripristina.py verifica-prelievo CARTELLA_KIT IDENTITA**.
-Conservare la chiave privata fuori dal kit. In caso di discordanza correggere il destinatario
-e ricomporre il kit prima di trasferirlo o programmare il prelievo.
-In parametri.json postgres accetta memoryMiB, sharedBuffersMiB e maxConnections.
-Il sito nel pacchetto contiene i minimi per la verifica offline. La destinazione
-calcola il piano effettivo prima di preparare la macchina. Predisporre DNS e
-fiducia TLS dei client. Trasferire la cartella intera in un percorso privato root.
-Verificare l'impronta di SHA256SUMS con quella ricevuta dal custode separatamente.
-Dalla cartella eseguire come root **sh installa.sh --piano-postgres** per
-vedere le risorse e i valori senza installare. Per installare, **sh installa.sh**. Conservare cartella e giornali.
-75 indica attesa. La ripresa è automatica anche al riavvio. Lasciare la cartella
-disponibile allo stesso percorso fino al completamento.
-2 richiede una correzione. Non ripetere manualmente machine.py dopo i servizi.
-
-Per ogni decisione esaminare il piano indicato. Solo dopo l'approvazione umana,
-da root con umask 077, depositare la sola impronta mostrata nel file indicato
-con **printf '%s\\n' IMPRONTA > PERCORSO**. Il custode laboratorio opera solo nel
-laboratorio. Il token del runner facoltativo si deposita sulla macchina, mai qui.
-Per i permessi HUMAN, il servizio libpq di sola lettura con verifica TLS completa,
-la pubblicazione e gli ACK, seguire docs/OUF_A5_SERVIZI.md nel clone. L'apertura
-richiede un voto separato. In laboratorio tenere la VM isolata. Per i profili
-pubblici verificare i due nomi, le porte TCP 80/443 in ingressi/firewall.json
-e lo stato in ROOT/journal/tls-pubblico.json. La sola accensione dei servizi
-non conferma che il certificato sia già disponibile.
+Segui [Installare OUF e mantenerlo in esercizio](INSTALLARE_OUF.md).
+Se hai ricevuto la consegna già preparata, parti dal passo 4.
+Prima di avviare qualsiasi script confronta l'impronta di SHA256SUMS
+con quella della consegna ricevuta separatamente dal custode.
+Conserva questa cartella privata nello stesso percorso anche durante la ripresa.
 """
 
 
@@ -106,52 +79,14 @@ def weekly(p):
 
 
 def validate(p):
-    defaults = model()
-    require(isinstance(p, dict) and p.keys() == defaults.keys(), "parametri.json — usare i campi di modello")
+    from scripts.a5.parametri import errors
+    # Keep the native registry contract (also used directly by the lab).
+    if isinstance(p,dict) and "nativeMode" in p and "nativeSources" in p:
+        access.native_registry(p["nativeMode"],p["nativeSources"])
+    problems = errors(p, model())
+    require(not problems, "\n".join(problems))
     weekly(p)
-    from scripts.a5.ripristina import RECIPIENT
-    key = p["backupRecipient"]
-    require(isinstance(key, str) and (not key or re.fullmatch(RECIPIENT, key)),
-            "backupRecipient richiede una chiave pubblica")
-    require(p["ambiente"] in ("laboratorio", "produzione") and type(p["runner"]) is bool,
-            "parametri.json — correggere ambiente o runner")
-    require(p["ambiente"] == "laboratorio" or (p["custode"] != "laboratorio" and p["runner"]),
-            "parametri.json — custode laboratorio ed esecuzione locale solo in ambiente laboratorio")
-    require(p["runner"] or p["custode"] == "laboratorio", "parametri.json — dichiarare custode laboratorio")
-    require(type(p["windowHours"]) is int and p["windowHours"] > 0,
-            "parametri.json — indicare la durata della finestra in ore")
-    for k in ("generation", "zone", "dnsName", "custode", "runnerAccount", "tenant", "realm", "admin",
-              "observer", "semanticService", "adminRole", "reviewOffice", "owner", "operatorRole"):
-        require(m.matches(contract.NAME, p[k]), "parametri.json — correggere "+k)
-    require(m.matches("[a-z][a-z0-9-]{0,40}", p["generation"]) and
-            m.matches(r"https://[A-Za-z0-9./:_-]+", p["callback"]) and
-            m.matches(r"[A-Za-z0-9:._/-]{1,200}", p["decisionRef"]), "parametri.json — verificare sito e callback")
-    require(m.matches("[a-z_][a-z0-9_]{0,62}",p["observer"]) and p["observer"] != "postgres"
-            and not p["observer"].startswith("pg_") and m.matches("[a-zA-Z0-9_-]{1,63}",p["semanticService"]),
-            "parametri.json ? verificare osservatore e servizio libpq")
-    for key in ("publisher","ipaCode","officeName","officeEmail","catalogTitle","catalogDescription"):
-        require(isinstance(p[key],str) and p[key].strip(), "parametri.json ? completare "+key)
-    a = p["deploy"]
-    require(isinstance(a, dict) and a.keys() == defaults["deploy"].keys()
-            and contract.valid_repository(a["repository"]) and m.matches(r"[\w./-]+", a["branch"])
-            and isinstance(a["reviewerIds"], list) and a["reviewerIds"]
-            and all(type(i) is int and i > 0 for i in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]]),
-            "parametri.json — completare deploy")
-    from tools.site_profile import csv_config
-    csv_config.retention(p)
     tls.options(p)
-    try:
-        csv_config.term_settings(p["tls"].get("api") or "api."+p["zone"], p["csvTerms"])
-    except ValueError as exc:
-        raise Stop(str(exc)) from None
-    access.native_registry(p["nativeMode"], p["nativeSources"])
-    try:
-        postgres.preview(p.get("postgres", {}))
-    except ValueError as exc:
-        raise Stop(str(exc)) from None
-    if p["runner"]:
-        require(1 not in [a["repositoryId"], a["environmentId"], *a["reviewerIds"]],
-                "parametri.json — sostituire gli ID di esempio per il runner GitHub")
 
 
 def read(path):
@@ -162,10 +97,12 @@ def encode(obj):
     return (json.dumps(obj, indent=2, sort_keys=True, allow_nan=False)+"\n").encode()
 
 
-def save(path, raw):
+def save(path, raw, *, temporary=None):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+    with tempfile.NamedTemporaryFile(dir=temporary or path.parent, delete=False) as out:
         out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
     os.replace(out.name, path)
 
 
@@ -328,9 +265,8 @@ def render(p, folder, data):
     label, unit = "label-"+gen, gen+"-runner.service"
     runner.binding(dict(c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
                         runnerLabel=label, runnerUnit=unit))
-    routes = dict(contract="ouf.install-routes.v1", repository=a2["repository"], deployCommit=a2["commit"],
-                  hosts=[dict(label=label, runnerSha256=m.seed.digest(a2["runnerName"].encode()),
-                              instances={role:role for role in d213.MODULES})])
+    from scripts.a5.github import routes as install_routes, route_bytes
+    routes = install_routes(p,data["commit"])
     ip = ipaddress.IPv4Network(p["subnet"])
     s = services.model(edge="caddy" in site["recovery"])
     s.update(machine=media+"/macchina.json", site=root+"/inbox/sito.json", policy=media+"/ingressi/policy.json",
@@ -352,15 +288,17 @@ def render(p, folder, data):
     errors = services.parameters(s)
     require(not errors, "\n".join(errors))
     docs = {PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
-            "ingressi/policy.json":policy, "ingressi/routes.json":routes, "ingressi/a2Base.json":a2}
+            "ingressi/policy.json":policy, "ingressi/a2Base.json":a2}
     if "caddy" in site.get("recovery", {}):
         docs["ingressi/firewall.json"] = tls.firewall(p["address"])
     return {k:encode(v) for k,v in docs.items()} | {"LEGGIMI.md":README.encode(),
+            "ingressi/routes.json":route_bytes(routes),
+            "INSTALLARE_OUF.md":(REPO/"docs/INSTALLARE_OUF.md").read_bytes(),
             "ingressi/hosts":local_hosts(c, site, s),
             "installa.sh":(HERE/"installa.sh").read_text(encoding="utf-8").encode()}
 
 
-def build(folder, param=None):
+def build(folder, param=None, *, temporary=None):
     files = hashes(folder)
     errors = []
     check = param is None
@@ -394,6 +332,8 @@ def build(folder, param=None):
         if check:
             for name in (data["files"].keys() | {RAW}) - expected.keys():
                 errors.append(name+" — ripristinare la voce in "+SUMS)
+    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError):
+        raise
     except Stop as exc:
         errors.extend(str(exc).splitlines())
     except FileNotFoundError as exc:
@@ -405,9 +345,11 @@ def build(folder, param=None):
     require(not errors, "\n".join(dict.fromkeys(errors)))
     if not check:
         for name, raw in generated.items():
-            save(folder/name, raw)
-            files[name] = hashlib.sha256(raw).hexdigest()
-        save(folder/SUMS, manifest(files))
+            pin = hashlib.sha256(raw).hexdigest()
+            if files.get(name) != pin:
+                save(folder/name, raw, temporary=temporary)
+                files[name] = pin
+        save(folder/SUMS, manifest(files), temporary=temporary)
         if os.name == "posix":
             (folder/"installa.sh").chmod(0o700)
     print("SHA256SUMS", ontopia.file_hash(folder/SUMS))
@@ -416,7 +358,21 @@ def build(folder, param=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("modello")
+    commands.add_parser("modello").add_argument("ambiente", nargs="?", default="laboratorio",
+                                                choices=("produzione","laboratorio"))
+    commands.add_parser("parametri").add_argument("parametri",type=Path)
+    sub = commands.add_parser("importa")
+    sub.add_argument("parametri",type=Path)
+    sub.add_argument("kit",type=Path)
+    sub.add_argument("cartella",type=Path)
+    sub.add_argument("--sha256",required=True)
+    sub = commands.add_parser("github")
+    sub.add_argument("parametri",type=Path)
+    sub.add_argument("--consegna",type=Path)
+    sub = commands.add_parser("runner")
+    sub.add_argument("cartella",type=Path)
+    sub.add_argument("--run",type=int,required=True)
+    sub.add_argument("--ssh",required=True)
     commands.add_parser("funzioni")
     for action in ("raccogli","componi","controlla"):
         sub = commands.add_parser(action)
@@ -428,8 +384,20 @@ def main(argv=None):
         if args.action == "funzioni":
             print(*first_features.lines(), sep="\n")
         elif args.action == "modello":
-            defaults = model()
-            print(encode({k:defaults[k] for k in (*SITE, "tls", "postgres", "backupRecipient")}).decode(), end="")
+            from scripts.a5.parametri import template
+            print(encode(template(model(),args.ambiente)).decode(), end="")
+        elif args.action == "parametri":
+            from scripts.a5.parametri import errors
+            problems = errors(read(args.parametri), model())
+            require(not problems, "\n".join(problems))
+            parameters(args.parametri)
+            print("Parametri verificati")
+        elif args.action == "importa":
+            from scripts.a5.versione import importa
+            importa(args.parametri,args.kit,args.cartella,args.sha256)
+        elif args.action in ("github","runner"):
+            from scripts.a5 import github
+            return github.execute(args)
         elif args.action == "raccogli":
             from scripts.a5.raccolta import gather
             p = parameters(args.parametri)
@@ -437,17 +405,22 @@ def main(argv=None):
         else:
             build(args.cartella.resolve(), getattr(args, "parametri", None))
         return 0
-    except (TimeoutError, subprocess.TimeoutExpired):
-        print("In attesa — ripetere la raccolta", file=sys.stderr)
+    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError, BlockingIOError):
+        print(args.action, "— in attesa di disponibilità o lavoro in coda, ripetere lo stesso comando", file=sys.stderr)
         return 75
-    except (Stop, OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, contract.Held,
+            subprocess.CalledProcessError) as exc:
         if not isinstance(exc, Stop):
             # Where it stopped, never the message: it may carry a value of the site.
             for frame in traceback.extract_tb(exc.__traceback__)[-4:]:
                 if Path(frame.filename).is_relative_to(REPO):
                     print("Posizione", Path(frame.filename).name, frame.lineno, type(exc).__name__, file=sys.stderr)
-        print(exc if isinstance(exc, Stop) else str(getattr(exc,"filename",None) or args.action)
-              +" — verificare file e prerequisiti", file=sys.stderr)
+        message = str(exc) if isinstance(exc, Stop) else "verificare formato, file e prerequisiti"
+        if args.action in ("importa","github","runner") and isinstance(exc, Stop) and not message.startswith(
+                ("GitHub","runner","deploy.","SHA256SUMS","integrità","versione","ripresa","destinazione",
+                 "copia","consegna","composizione","parametri —","Registrazione","generation")):
+            message = "controllo degli ingressi fallito — verificare parametri, revisione e distinta"
+        print(args.action, "—", message, file=sys.stderr)
         return 2
 
 

@@ -17,9 +17,24 @@ def specs(plan):
             **{name: (rev, repo) for name, (repo, rev, *_) in plan["lock"]["runs"].items()}}
 
 
+def server_files(plan, rows):
+    index = {r["name"]:r for r in rows}
+    publication = index.get("server/raccolta.json",{}).get("gateway",{})
+    digest = publication.get("zipSha256","")
+    require(re.fullmatch("[a-f0-9]{64}",digest)
+            and type(publication.get("artifactId")) is int and publication["artifactId"]>0
+            and publication.get("runId")==plan["lock"]["runs"]["gateway"][2]
+            and all(index.get(prefix+digest+".zip",{}).get("sha256")==digest
+                    for prefix in ("server/inbox/","installation/d213/new/inbox/")),
+            "Gateway — ripristinare il bundle pubblicato della versione")
+    require(all(r["module"] == "installation" and r["commit"] == plan["deploy"]
+                for r in rows if r["name"].startswith("server/")), "Versione server diversa")
+
+
 def complete(manifest):
     plan = manifest["plan"]
-    require(plan["schema"] == "ouf.release-kit.v1" and plan["differences"] == [], "Formato o deroghe sconosciuti")
+    require(plan["schema"] in ("ouf.release-kit.v1","ouf.release-kit.v2") and plan["differences"] == [],
+            "Formato o deroghe sconosciuti")
     lock = plan["lock"]
     require(lock["runs"].keys() == build.RECIPES.keys(), "Servono i sei moduli")
     rows = manifest["files"]
@@ -31,10 +46,21 @@ def complete(manifest):
                 "installation/seaweed.zip", deploy + "scripts/a5/machine.py",
                 deploy + "tools/site_profile/d213.py", deploy + lock["seaweed"],
                 "images/postgres.tar", "images/apisix.tar", "images/keycloak.tar"}
+    if plan["schema"] == "ouf.release-kit.v2":
+        required.add("INSTALLARE_OUF.md")
+        required.update("server/"+item for item in (
+            "raccolta.json","codice.bundle","sorgenti/avvio.tar","pacchetti/runner.tgz",
+            "pacchetti/docker.tgz","pacchetti/containerd.tgz","ontopia/manifest.json",
+            *("immagini/"+role+".tar" for role in ("postgres","apisix","keycloak","m8","weed","etcd","control","caddy"))))
+        server_files(plan,rows)
     require(required <= names, "Installazione incompleta")
     delivery = {r["name"]: r for r in rows if r["module"] == "installation"}
     for path, (repo, rev, pin) in proof.deliveries(plan):
         require(path in delivery, "Pacchetto mancante " + path)
+        if plan["schema"]=="ouf.release-kit.v2" and path!="installation/seaweed.zip":
+            name = "server/inbox/"+pin+".zip"
+            require(name in delivery, "Pacchetto mancante " + name)
+            identity(delivery[name]["sha256"] == pin, delivery[name])
         row = delivery[path]
         identity((row["origin"], row["commit"], row["sha256"]) == (repo, rev, pin), row)
         if pin != lock["sha256"]["evidence"]:

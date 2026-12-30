@@ -13,7 +13,7 @@ def public_images(lock):
 
 
 def deliveries(plan):
-    """Only original CI ZIPs. The Gateway configuration bundle is built locally."""
+    """ZIPs pinned by the lock. The v2 Gateway publication is checked by replay.server_files."""
     lock = plan.get("lock", {})
     for module, (repo, rev, *_) in lock.get("runs", {}).items():
         keys = ["m8"] if module == "gateway" else [module]
@@ -56,7 +56,7 @@ def public_files(rows, path, plan, check):
                 continue
             if name.startswith(prefix):
                 rel = name[len(prefix):]
-            elif deploy and name == "OUF_KIT_VERSIONE.md":
+            elif deploy and name in ("OUF_KIT_VERSIONE.md", "INSTALLARE_OUF.md"):
                 rel = "docs/" + name
             else:
                 continue
@@ -97,4 +97,17 @@ def public_files(rows, path, plan, check):
                 continue
             check(expected == binding(row, row["sha256"]), row)
             public.add(name)
+    # Only byte-identical copies at the corresponding A5 paths.
+    for name in list(public):
+        if name.startswith("installation/d213/new/inbox/"):
+            alias = "server/inbox/" + name.rsplit("/", 1)[1]
+        elif name == "installation/m8.zip":
+            alias = "server/inbox/" + by_name[name]["sha256"] + ".zip"
+        elif name.startswith("images/"):
+            alias = "server/immagini/" + name.split("/",1)[1]
+        else:
+            continue
+        if alias in by_name and by_name[alias]["module"] == "installation" and (
+                by_name[alias]["sha256"] == by_name[name]["sha256"]):
+            public.add(alias)
     return public

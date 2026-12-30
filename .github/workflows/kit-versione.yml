@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Prepara la raccolta sul runner dedicato
         run: |
           set -eu
@@ -50,7 +51,7 @@ jobs:
         run: |
           touch "$RUNNER_TEMP/github.deadline"
           sudo --preserve-env=GH_TOKEN /usr/bin/python3 -I -B tools/release_kit/github_retry.py \
-            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -B tests/integration/prova_ci.py collect
+            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -B tests/integration/prova_ci.py collect --server
       - name: Registra dai commit della prova generale
         run: |
           sudo /usr/bin/python3 -I -B tools/release_kit/github_retry.py \

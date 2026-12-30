@@ -361,7 +361,7 @@ def image(ci, name, dest, get):
 
 
 def publisher(cfg, role, repo, commit, run, prefix, *extra):
-    repo = "GioNob/"+repo
+    repo = first_site_owner()+"/"+repo
     print(role, commit, run, flush=True)
     src = Path(cfg["sources"][role])
     tree = checkout(repo, commit, src)
@@ -421,7 +421,7 @@ def media_types(cfg):
 def storage(cfg):
     lock = load(REPO/LOCK["seaweed"])
     build = lock["qualification"]["runId"]
-    repo = "GioNob/ouf-deploy"
+    repo = deploy_repository()
     producer = lock["producerArtifact"]
     print("SeaweedFS scadenza registrata", producer["expiresAt"], flush=True)
     art = request(f"https://api.github.com/repos/{repo}/actions/artifacts/{producer['id']}")
@@ -485,6 +485,7 @@ def hosted_bundle(cfg):
     path = download(repo, run_id, item, "gateway", LOCK["sha256"]["gateway"])
     require(selected["zipSha256"] == path.stem, "Provenienza Gateway")
     ci.update(selected)
+    cfg["gatewayPublication"] = {key:ci[key] for key in ("runId","artifactId","zipSha256")}
 
 
 def java_env():
@@ -513,12 +514,54 @@ def control_image(cfg):
     require(contract.matches(contract.IMAGE, cfg["control"]), "Immagine controllo Gateway")
 
 
+def preflight():
+    """Check all selected Actions ZIPs before the first checkout or download."""
+    missing = []
+    for role, (repo, _, run_id, prefix, *extra) in LOCK["runs"].items():
+        get = repository_reader(first_site_owner()+"/"+repo)
+        rows = get(f"/actions/runs/{run_id}/artifacts")
+        wanted = [(role, prefix)]
+        if role == "gateway":
+            wanted = [("m8",prefix), ("gateway","gateway-release-bundle")]
+        wanted.extend(("evidence", label) for label in extra)
+        for key,label in wanted:
+            found = [r for r in rows if r.get("name") == f"{label}-{run_id}"]
+            if len(found) != 1 or not available(found[0], LOCK["sha256"][key]):
+                missing.append(key)
+    sea = load(REPO/LOCK["seaweed"])
+    producer = sea["producerArtifact"]
+    art = request(f"https://api.github.com/repos/{deploy_repository()}/actions/artifacts/{producer['id']}")
+    if (not available(art, producer["digest"][7:]) or art.get("id") != producer["id"]
+            or art.get("workflow_run",{}).get("id") != sea["qualification"]["runId"]):
+        missing.append("seaweed")
+    if missing:
+        print("Pubblicazioni assenti, scadute o discordanti:", *missing,
+              "— qualificare nuove run e aggiornare la selezione", flush=True)
+        raise ValueError("Pubblicazioni: "+", ".join(missing))
+
+
+def available(item, expected):
+    digest = item.get("digest")
+    return (item.get("expired") is False and contract.matches("sha256:"+contract.SHA, digest)
+            and expected in (None, digest[7:]))
+
+
+def deploy_repository():
+    return load(REPO/"scripts/a5/laboratorio.json")["deploy"]["repository"]
+
+
+def first_site_owner():
+    return publisher_inputs()["gateway"]["ci"]["repository"].split("/")[0]
+
+
 def fetch_publishers(cfg, token, *, hosted=False):
     global TOKEN
     github_retry.wait()
     TOKEN = token
     CI.mkdir(parents=True, exist_ok=True)
     try:
+        if hosted:
+            preflight()
         for role, coords in LOCK["runs"].items():
             publisher(cfg, role, *coords)
         if hosted:

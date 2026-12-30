@@ -14,6 +14,13 @@ MEMORY = 192  # MiB
 # Registry index of caddy:2.11.4. OUF_CADDY_DIGEST selects another approved copy.
 CADDY = "sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52"
 PORTS = (80, 443)
+RESERVED = (".test", ".example", ".invalid", ".localhost", ".local", ".internal")
+
+
+def valid_path(value):
+    path = PurePosixPath(value)
+    return (re.fullmatch(r"/[a-zA-Z0-9_./-]+", value) and str(path) == value
+            and ".." not in path.parts and not value.startswith("//"))
 
 
 def names(p):
@@ -29,7 +36,7 @@ def options(p):
     require(hosts[0] != hosts[1] and all(len(h) <= 253 and re.fullmatch(DNS, h) for h in hosts),
             "tls — indicare due nomi DNS distinti")
     lab = p["ambiente"] == "laboratorio"
-    reserved = (".test", ".example", ".invalid", ".localhost", ".local", ".internal")
+    reserved = RESERVED
     profile = t["profilo"] or ("interno" if lab and all(h.endswith(reserved) for h in hosts) else "acme")
     require(profile in ("interno", "catena-fornita", "acme") and (lab or profile != "interno"),
             "tls.profilo — interno è riservato al laboratorio")
@@ -49,9 +56,7 @@ def options(p):
         require(not t["directory"] and not t["contatto"], "Directory e contatto solo per ACME")
     if profile == "catena-fornita":
         for key in ("catena", "chiave"):
-            path = PurePosixPath(t[key])
-            require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", t[key]) and str(path) == t[key]
-                    and ".." not in path.parts and not t[key].startswith("//"), "tls."+key+" — percorso assoluto")
+            require(valid_path(t[key]), "tls."+key+" — percorso assoluto")
         require(t["catena"] != t["chiave"], "Separare catena e chiave")
     else:
         require(not t["catena"] and not t["chiave"], "File ammessi solo con catena-fornita")

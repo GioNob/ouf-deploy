@@ -199,8 +199,20 @@ class Offline(unittest.TestCase):
         self.assertIn(b"verifica", result.stdout)
 
     def test_six_recipes_from_a_sealed_kit_and_installation_tree(self):
+        self.six_recipes("ouf.release-kit.v1")
+
+    def test_sealed_server_kit(self):
+        self.six_recipes("ouf.release-kit.v2")
+        manifest = store.read(self.kit, replay.complete)
+        self.assertTrue((self.kit/"INSTALLARE_OUF.md").is_file())
+        m8 = manifest["plan"]["lock"]["sha256"]["m8"]
+        manifest["files"] = [row for row in manifest["files"] if row["name"]!="server/inbox/"+m8+".zip"]
+        with self.assertRaisesRegex(store.Invalid, "server/inbox"):
+            replay.complete(manifest)
+
+    def six_recipes(self, schema):
         lock = json.loads((collect.ROOT / collect.LOCK).read_bytes())
-        plan = dict(schema="ouf.release-kit.v1", deploy="d"*40, lock=lock, differences=[])
+        plan = dict(schema=schema, deploy="d"*40, lock=lock, differences=[])
         ident = "sha256:" + "1"*64
         image = dict(imageId=ident, pinned="local@" + ident, users=list(build.RECIPES))
         tar = io.BytesIO()
@@ -244,6 +256,23 @@ class Offline(unittest.TestCase):
                 for path, (repo, rev, pin) in proof.deliveries(plan):
                     meta = {} if pin == lock["sha256"]["evidence"] else dict(imageId=ident)
                     put(path, by_digest[pin], origin=repo, commit=rev, **meta)
+                    if schema.endswith(".v2") and path!="installation/seaweed.zip":
+                        put("server/inbox/"+pin+".zip", by_digest[pin])
+                if schema.endswith(".v2"):
+                    put("INSTALLARE_OUF.md")
+                    put("server/codice.bundle")
+                    put("server/ontopia/manifest.json")
+                    put("server/sorgenti/avvio.tar",tar.getvalue())
+                    for role in ("runner","docker","containerd"):
+                        put("server/pacchetti/"+role+".tgz",gzip.compress(tar.getvalue()))
+                    for role in ("postgres","apisix","keycloak","m8","weed","etcd","control","caddy"):
+                        put("server/immagini/"+role+".tar",tar.getvalue())
+                    gateway = jar(1, {"bundle.json": b"{}"})
+                    pin = hashlib.sha256(gateway).hexdigest()
+                    for prefix in ("server/inbox/","installation/d213/new/inbox/"):
+                        put(prefix+pin+".zip",gateway)
+                    put("server/raccolta.json",b"{}",gateway=dict(
+                        runId=lock["runs"]["gateway"][2],artifactId=10,zipSha256=pin))
                 return
             if name == "images":
                 for n, ref in zip(("postgres", "apisix", "keycloak"), ("local", build.MAVEN, "node:22-bookworm-slim")):
