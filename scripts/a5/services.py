@@ -133,7 +133,7 @@ def converge(host, apply):
     done = state["done"]
     errors = host.preflight()
     if errors:
-        raise Stop("\n".join(errors))
+        raise diagnostics.ServiceChecks(errors)
     if apply:
         host.state = state
         for step in steps(host):
@@ -308,16 +308,16 @@ class Host:
         self.waits = []
         self.inputs = {}
         for k in ("machine", "site", "policy", "a2Base", "routes"):
-            self.check("Leggere "+k+" da un JSON root 0600", lambda: self.inputs.update({k:private(cfg[k])}))
+            self.check(k, "Leggere "+k+" da un JSON root 0600", lambda: self.inputs.update({k:private(cfg[k])}))
         self.c = self.inputs.get("machine") if isinstance(self.inputs.get("machine"),dict) else {}
         self.site = self.inputs.get("site") if isinstance(self.inputs.get("site"),dict) else {}
         self.a2 = self.inputs.get("a2Base", {})
         self.r = cfg["runner"]
         self.local = self.r.get("mode") == "locale"
-        self.check("Controllare la consegna di machine.py", self.machine)
+        self.check("macchina", "Controllare la consegna di machine.py", self.machine)
         if self.c.get("iamKind") == "existing-iam":
             for key in ("profile","snapshot","receipt"):
-                self.check("Controllare IAM "+key,
+                self.check("IAM "+key, "Controllare IAM "+key,
                     lambda: self.inputs.update({"iam-"+key:private(cfg["iam"][key])}))
         self.state = None
         self.plan = None
@@ -331,13 +331,13 @@ class Host:
                 self.state = seed.private_record(self.journal)
             self.plan = contract.digest([self.owner, cfg, self.inputs])
 
-    def check(self, message, fn):
+    def check(self, component, message, fn):
         try:
             fn()
-        except (TimeoutError, subprocess.TimeoutExpired):
-            self.waits.append(message)
         except Exception as exc:
-            self.errors.append(message + (" — "+str(exc) if isinstance(exc, Stop) else ""))
+            wait = diagnostics.transient(exc)
+            target = self.waits if wait else self.errors
+            target.append(diagnostics.service_check(component, message, exc, wait))
 
     def machine(self):
         m.validate(self.c)
@@ -471,64 +471,63 @@ class Host:
 
     def preflight(self):
         c, s = self.c, self.site
-        self.check("Riconciliare sito, A2 e macchina", self.bindings)
-        self.check("Verificare motore e binari A5", self.engine)
-        self.check("Verificare certificati e porte", self.listeners)
-        self.check("Verificare il profilo del deposito", self.storage)
-        self.check("Verificare i permessi del proxy di sistema",
+        self.check("sito e A2", "Riconciliare sito, A2 e macchina", self.bindings)
+        self.check("motore A5", "Verificare motore e binari A5", self.engine)
+        self.check("certificati e porte", "Verificare certificati e porte", self.listeners)
+        self.check("deposito", "Verificare il profilo del deposito", self.storage)
+        self.check("proxy", "Verificare i permessi del proxy di sistema",
                    lambda: trusted("/usr/lib/systemd/systemd-socket-proxyd"))
-        self.check("Verificare reti A5 e indirizzi", self.networks)
-        self.check("Verificare le identità locali", lambda: require(
+        self.check("reti", "Verificare reti A5 e indirizzi", self.networks)
+        self.check("utenti", "Verificare le identità locali", lambda: require(
             m.accounts(c, True) == self.machine_done["utenti"], "Ripristinare UID e GID"))
-        self.check("Verificare CA e truststore", lambda: require(
+        self.check("CA", "Verificare CA e truststore", lambda: require(
             m.verify_authority(c, self.ca) == self.machine_done["autorita"], "Autorità cambiata"))
-        self.check("Verificare i materiali della generazione", lambda: require(
+        self.check("materiali", "Verificare i materiali della generazione", lambda: require(
             m.verify_root(c, self.ca, self.root, self.owner) == self.machine_done["materiali"], "Materiali cambiati"))
-        self.check("Verificare sincronizzazione e nome macchina", lambda: require(
+        self.check("orologio e DNS", "Verificare sincronizzazione e nome macchina", lambda: require(
             m.clock(c) is None and
             os.uname().nodename == c["dnsName"], "Correggere orologio o DNS"))
-        self.check("Verificare runner e checkout", self.routing)
-        self.check("Controllare IAM", self.check_iam)
+        self.check("runner", "Verificare runner e checkout", self.routing)
+        self.check("IAM", "Controllare IAM", self.check_iam)
         if c.get("iamKind") == "existing-iam" and not self.errors and (
                 not self.state or "moduli" not in self.state["done"]):
-            self.check("Verificare la sessione di lettura IAM",
+            self.check("sessione IAM", "Verificare la sessione di lettura IAM",
                        lambda: bootstrap_state(self, dict(issuer=access.origins(s)["issuer"],
                                                          clients=s["access"]["clients"])))
-        self.check("Correggere access.codeRoot", lambda: self.code_root())
+        self.check("codice", "Correggere access.codeRoot", lambda: self.code_root())
         if not self.local:
-            self.check("Installare l'archivio runner fissato", self.archive)
+            self.check("archivio runner", "Installare l'archivio runner fissato", self.archive)
             if os.path.lexists(self.r["tokenFile"]):
-                self.check("Preparare il file privato del token runner", self.token)
+                self.check("token runner", "Preparare il file privato del token runner", self.token)
         for k, v in self.cfg["sources"].items():
-            self.check("Verificare il percorso sorgente "+k, lambda: trusted(v))
-        self.check("Correggere l'inventario locale OntoPiA", self.snapshot)
-        self.check("Completare i materiali D-213", lambda: self.artifacts())
+            self.check("sorgenti "+k, "Verificare il percorso sorgente "+k, lambda: trusted(v))
+        self.check("OntoPiA", "Correggere l'inventario locale OntoPiA", self.snapshot)
+        self.check("D-213", "Completare i materiali D-213", lambda: self.artifacts())
         images = dict(self.cfg["images"])
         if c.get("iamKind") == "existing-iam":
             images.pop("keycloak")
-        self.check("Indicare l'immagine PostgreSQL", lambda: images.update(postgres=s["origin"]["image"]))
-        self.check("Indicare l'immagine SeaweedFS", lambda: images.update(
+        self.check("PostgreSQL", "Indicare l'immagine PostgreSQL", lambda: images.update(postgres=s["origin"]["image"]))
+        self.check("SeaweedFS", "Indicare l'immagine SeaweedFS", lambda: images.update(
             storage=s["access"]["storage"]["renewal"]["server"]["image"]))
         for role, image in images.items():
-            self.check("Caricare e verificare l'immagine locale "+role, lambda: require(
+            self.check("immagine "+role, "Caricare e verificare l'immagine locale "+role, lambda: require(
                 m.matches(contract.IMAGE, image) and self.docker("image","inspect","-f","{{.Id}}",image) == image,
                 "ID immagine diverso"))
         if self.state is None:
-            self.check("Controllare l'assenza di generazioni precedenti", self.empty)
+            self.check("generazione", "Controllare l'assenza di generazioni precedenti", self.empty)
         if self.state is not None:
-            self.check("Controllare la directory dei servizi", lambda: m.private_directory(self.work))
+            self.check("directory servizi", "Controllare la directory dei servizi", lambda: m.private_directory(self.work))
         modules = s.get("modules")
         for name, row in (modules.items() if isinstance(modules,dict) else ()):
             if name in d213.MODULES:
-                self.check("Verificare archivio CI e SHA-256 di "+name,
+                self.check("archivio "+name, "Verificare archivio CI e SHA-256 di "+name,
                            lambda: self.archive_pin(row["ci"]["zipSha256"]))
-        self.check("Verificare archivio CI e SHA-256 del Gateway",
+        self.check("archivio Gateway", "Verificare archivio CI e SHA-256 del Gateway",
                    lambda: self.archive_pin(s["access"]["gateway"]["ci"]["zipSha256"]))
-        self.check("Verificare archivio SQL di MCP",
+        self.check("SQL MCP", "Verificare archivio SQL di MCP",
                    lambda: self.archive_pin(s["modules"]["mcp"]["evidenceSha256"]))
         if self.waits and not self.errors:
-            print("\n".join(self.waits))
-            raise TimeoutError
+            raise diagnostics.ServiceWait(self.waits)
         return self.errors + self.waits
 
     def engine(self):
@@ -1087,7 +1086,8 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         cfg = private(argv[1])
         errors = parameters(cfg)
         if errors:
-            print("Fase servizi · controllo parametri · azione", " / ".join(errors), file=sys.stderr)
+            for error in errors:
+                print("A5_PARAMETERS · Fase servizi · componente parametri · azione", error, file=sys.stderr)
             return 2
         with contextlib.ExitStack() as stack:
             fd = os.open(m.STATE.parent, os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -1096,8 +1096,10 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
             host = Host(cfg)
             if argv[0] == "runner":
                 if host.waits and not host.errors:
-                    raise TimeoutError
-                require(not host.errors and not host.local and "a2" in journal_state(host)["done"],
+                    raise diagnostics.ServiceWait(host.waits)
+                if host.errors:
+                    raise diagnostics.ServiceChecks(host.errors + host.waits)
+                require(not host.local and "a2" in journal_state(host)["done"],
                         "Verificare il piano A2 del runner")
                 host.installed_routes()
                 host.routing()
@@ -1120,11 +1122,8 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         else:
             print("Avvio e guardiano abilitati")
         return 0
-    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError) as exc:
-        print(diagnostics.stop(getattr(exc, "a5_phase", "servizi"), exc, wait=True), file=sys.stderr)
-        return 75
     except Exception as exc:
-        wait = isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75
+        wait = diagnostics.transient(exc)
         print(diagnostics.stop(getattr(exc, "a5_phase", "servizi"), exc, wait=wait), file=sys.stderr)
         return 75 if wait else 2
 

@@ -17,6 +17,7 @@ if __name__ == "__main__":
 
 from scripts.a5 import diagnostics, machine as m, services, tls_pubblico as tls
 from scripts.a5.machine import require, Stop
+from scripts.a5.diagnostics import DeliveryError
 from tools.module_release import contract
 from tools.release_kit.store import Wait
 from tools.privileged_executor.gateway_policy import valid_profile
@@ -54,12 +55,6 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 def model():
     return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={},
                 quarantineChannel=False, mandateOwnerPath="", backupRecipient="")
-
-
-class DeliveryError(Stop):
-    def __init__(self, code, file, action):
-        self.code, self.file, self.action = code, file, action
-        super().__init__(action)
 
 
 def parameters(path):

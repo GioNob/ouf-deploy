@@ -4,13 +4,14 @@ from pathlib import Path
 import shutil
 
 from scripts.a5 import consegna as kit
+from scripts.a5.diagnostics import DeliveryError
 from scripts.a5.machine import require
 from tools.release_kit import collect, replay, store
 
 
 def selection(source, pin):
     if source.is_symlink() or store.sha(source/kit.SUMS) != pin:
-        raise kit.DeliveryError("A5_VERSION_PIN", kit.SUMS,
+        raise DeliveryError("A5_VERSION_PIN", kit.SUMS,
                                 "confrontare l’impronta con quella della versione verificata")
     try:
         version = store.read(source, replay.complete)
@@ -31,7 +32,7 @@ def selection(source, pin):
                 "raccolta.json — ripristinare tutti i prodotti del server")
         return raw, files
     except store.Invalid:
-        raise kit.DeliveryError("A5_VERSION", "manifest.json", "ripristinare il kit verificato") from None
+        raise DeliveryError("A5_VERSION", "manifest.json", "ripristinare il kit verificato") from None
 
 
 def project(p, raw):

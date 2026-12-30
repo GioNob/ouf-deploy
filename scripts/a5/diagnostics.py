@@ -3,7 +3,14 @@ from pathlib import Path
 import re
 import subprocess
 
+from scripts.a5.machine import Stop
 from tools.module_release.messages import CATALOG
+
+
+class DeliveryError(Stop):
+    def __init__(self, code, file, action):
+        self.code, self.file, self.action = code, file, action
+        super().__init__(action)
 
 
 CODES = set(CATALOG) | set("""
@@ -16,7 +23,7 @@ JAVA_INVENTORY_CHANGED POSTGRES_PROOF_TIMEOUT POSTGRES_PROOF_UNAVAILABLE
 TLS_INITIAL_PENDING TLS_BLOCKED MCP_SCHEMA_PROOF_MISSING
 MAVEN_BUILD_FAILED MAVEN_DEPENDENCY_UNAVAILABLE LOCAL_TOOL_FAILED
 GATEWAY_ROUTE_MISSING GATEWAY_DRIFT WINDOW_GATEWAY_DRIFT
-CODE_UNKNOWN READY RETRY HELD CREATED PLANNED
+RESUME_CUSTODY CODE_UNKNOWN READY RETRY HELD CREATED PLANNED
 """.split())
 
 # Only exact, value-free checks. A suffix such as a file name must not pass.
@@ -117,7 +124,35 @@ def notice(code, phase, file, action):
     return f"{code} · Fase {phase} · file {file} · azione {action}"
 
 
+def transient(exc):
+    return (isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError))
+            or isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75)
+
+
+class ServiceChecks(Stop):
+    """Solo componenti e azioni del programma, mai testo delle eccezioni."""
+    def __init__(self, checks):
+        self.checks = checks
+        super().__init__("\n".join(checks))
+
+
+class ServiceWait(ServiceChecks, TimeoutError):
+    pass
+
+
+def service_check(component, action, exc, wait):
+    value = exc.args[0] if len(exc.args) == 1 else None
+    known = code(value) or (value if isinstance(value, str) and value in MESSAGES else "")
+    if wait:
+        action += ", attendere la dipendenza e riprendere con gli stessi input"
+    status = "A5_WAIT" if wait else "A5_CHECK"
+    detail = " · " + known if known else ""
+    return f"{status}{detail} · componente {component} · azione {action}"
+
+
 def stop(phase, exc, *, wait=False, check=None):
+    if isinstance(exc, ServiceChecks):
+        return "\n".join(f"Fase {phase} · {row}" for row in exc.checks)
     action = ("attendere la dipendenza e riprendere con gli stessi input" if wait else
               "verificare input e permessi del controllo indicato, poi riprendere la stessa fase")
     detail = check or reason(exc)
@@ -125,7 +160,10 @@ def stop(phase, exc, *, wait=False, check=None):
         safe = exc.args[0]
         if safe in MESSAGES or code(safe):
             detail = code(safe) or safe
-    if not wait:
+    if detail == "RESUME_CUSTODY":
+        from scripts.a5.ripresa import CUSTODY_ACTION
+        action = CUSTODY_ACTION
+    elif not wait:
         action = {
             "DEPLOY_REVISION": "usare il clone pulito alla revisione della distinta di soccorso",
             "SITE_EXISTS": "scegliere una destinazione vuota, conservare i dati esistenti",

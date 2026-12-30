@@ -67,10 +67,10 @@ git rev-parse --is-shallow-repository
 
 Confronta il primo risultato con il commit approvato. Il secondo deve essere vuoto, il terzo `false`. Le righe `runs` di [prova-generale.json](../tests/integration/prova-generale.json) identificano i prodotti. Se manca un artefatto o compare `SCADUTO`, serve una nuova pubblicazione qualificata e una revisione aggiornata della selezione.
 
-**Kit di versione.** Per conservare anche la consegna server, usa il riferimento Git approvato in `RIF`. Prima controlla se esiste già il kit di quel commit.
+**Kit di versione.** Per conservare anche la consegna server, usa il riferimento Git approvato in `RIF`. Imposta `REPO` al nome completo del repository approvato (`proprietario/repository`) e controlla se esiste già il kit di quel commit.
 
 ```sh
-gh workflow run kit-versione.yml --ref "$RIF"
+gh workflow run kit-versione.yml -R "${REPO:?}" --ref "$RIF"
 ```
 
 Prima di scaricare i prodotti, il preliminare legge gli alberi Git ai commit della distinta. Elenca insieme i moduli incompatibili con la dicitura `SQL`. Verifica numero e ultima versione delle migrazioni Java, i nomi obbligatori di UDP e Semantic e l’inventario MCP per numero, ordine e impronta. Le prove sul pacchetto e sulla banca restano necessarie. Il controllo cerca anche i cinque moduli, le prove MCP, M8, il bundle Gateway pubblicato e SeaweedFS. Se un prodotto manca, è scaduto o ha impronta diversa, fai correggere la selezione prima della raccolta. In Actions attendi il successo di `registra` e `verifica`. Conserva l'artefatto `kit-<commit>` fuori da Actions e l'impronta di `SHA256SUMS` in custodia separata. Il workflow imposta sette giorni di conservazione. Il secondo lavoro ricompila senza rete. Se si interrompe segui [raccolta, verifica e ripresa del kit](OUF_KIT_VERSIONE.md). Il suo `--prepara` crea un banco di laboratorio.
@@ -114,7 +114,7 @@ fi
 | `deploy` | Dall'amministratore GitHub ottieni repository, ramo, ID numerici del repository, dell'ambiente e dei revisori. Sostituisci tutti gli ID di prova. |
 | `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. Scegli due ruoli distinti, diversi da quelli riservati e da `csv`, `esperto`, `lettore` e `scadenza`. |
 | Uffici, editore, contatti, catalogo, `decisionRef`, `ontopia`, `rawRetentionDays` | Il responsabile dell'ente indica dati, durata di conservazione di almeno 90 giorni, decisione sulla copia del catalogo e fonte degli aggiornamenti. |
-| `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico usa `{}`. Il programma crea il lettore temporaneo del catalogo. |
+| `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico usa `{}`. Per `observer` scegli un ruolo distinto da `postgres`, dai ruoli con prefisso `pg_`, dai ruoli applicativi e dei lettori di evidenze e, con Keycloak locale, da `ouf_keycloak`. |
 | `backupRecipient` | Aggiungi la chiave **pubblica** age del custode. Senza questo campo le copie restano spente. |
 
 Per il solo percorso file conserva `nativeMode` a `disabled`, `nativeSources` vuoto e il ritrattamento disabilitato. Non mettere password o token in questi campi.
@@ -161,26 +161,33 @@ python3 -I -B scripts/a5/ripristina.py verifica-prelievo "$KIT" "$IDENTITA"
 
 Attendi `Destinatario del kit verificato`. Se il confronto fallisce correggi il destinatario prima di ricomporre.
 
-Trasferisci la cartella intera al server per il canale amministrativo dell'ente. Comunica separatamente l'impronta al sistemista.
+Trasferisci la cartella intera al server per il canale amministrativo dell'ente. Comunica separatamente l'impronta al sistemista. Prima di eseguire il kit, da root nella cartella ricevuta, copia in una destinazione nuova e privata. Usa una sorgente senza collegamenti simbolici.
+
+```sh
+umask 077 && CONSEGNA=$(mktemp -d /root/consegna.XXXXXXXX) && cp -R --no-preserve=mode,ownership -- . "$CONSEGNA" && cd "$CONSEGNA" && pwd
+```
+
+La cartella, `SHA256SUMS`, `installa.sh` e tutti i percorsi superiori devono appartenere a root, senza collegamenti simbolici né scrittura per gruppo o altri. Se la cartella è appena arrivata sotto una directory privata di root, prima di attivare la ripresa il programma può correggere proprietà e permessi della cartella e dei due file. Con `RESUME_CUSTODY` verifica il percorso e ripeti la copia in una destinazione nuova prima del primo avvio. Durante una ripresa conserva il percorso registrato.
 
 ### 3. Collega il repository al server
 
 Per il runner GitHub, dalla postazione di preparazione esegui
 
 ```sh
+REPO=$(python3 -I -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["deploy"]["repository"])' "$PARAMETRI")
 python3 -I -B scripts/a5/consegna.py github "$PARAMETRI" --consegna "$KIT"
 ```
 
-Il comando fa solo letture. Controlla commit sul ramo predefinito protetto, ID, ambiente, revisori, `OUF_RUNNER_LABEL`, `OUF_INSTALL_ROUTES_SHA256` e presenza di `OUF_INSTALL_ROUTES`. Fai eseguire dall'amministratore i comandi correttivi mostrati, poi ripeti fino a `configurazione leggibile coerente`. Per una consegna nuova riallinea anche il segreto già presente usando il comando indicato. Il file `ingressi/routes.json` va passato integralmente su ingresso standard. GitHub nasconde il contenuto del segreto. Solo il lavoro [intent](../.github/workflows/module-install.yml) confronta i byte.
+Mantieni `REPO` in questa sessione per tutti gli invii e le letture di Actions. In una nuova sessione ricavalo di nuovo dai parametri verificati. Il comando fa solo letture. Controlla commit sul ramo predefinito protetto, ID, ambiente, revisori, `OUF_RUNNER_LABEL`, `OUF_INSTALL_ROUTES_SHA256` e presenza di `OUF_INSTALL_ROUTES`. Fai eseguire dall'amministratore i comandi correttivi mostrati, poi ripeti fino a `configurazione leggibile coerente`. Per una consegna nuova riallinea anche il segreto già presente usando il comando indicato. Il file `ingressi/routes.json` va passato integralmente su ingresso standard. GitHub nasconde il contenuto del segreto. Solo il lavoro [intent](../.github/workflows/module-install.yml) confronta i byte.
 
 ## Installazione
 
 ### 4. Controlla la macchina e avvia
 
-Sul server, da root, nella cartella privata ricevuta, imposta `IMPRONTA` al valore custodito della **consegna**. L'impronta del kit di versione è diversa.
+Sul server, da root, imposta `CONSEGNA` al percorso privato della consegna. Se devi ancora metterla sotto custodia, usa il comando di copia del passo 2. Imposta `IMPRONTA` al valore custodito della **consegna**. L'impronta del kit di versione è diversa.
 
 ```sh
-cd /root/consegna
+cd "${CONSEGNA:?}"
 printf '%s  SHA256SUMS\n' "${IMPRONTA:?}" | sha256sum --check
 sha256sum --strict --quiet -c SHA256SUMS
 sh installa.sh --piano-postgres
@@ -205,7 +212,7 @@ journalctl -u ouf-salvataggio-ripresa.service -b --no-pager
 ```
 
 * **75** indica attesa. Con `A5_WAIT` segui l’indicazione `attendere la dipendenza e riprendere con gli stessi input`. Leggi anche le righe precedenti. Distingui una decisione, un runner e un servizio ancora in avvio.
-* **2** richiede una correzione. Conserva la prima causa, la fase e il giornale `$SITO/journal/servizi.json` quando presente. Se il controllo iniziale è fallito prima dell'installazione, correggi e ripeti quel controllo.
+* **2** richiede una correzione. Per ogni controllo preliminare dei servizi leggi codice, componente e azione. Le righe `A5_WAIT` segnalano dipendenze in attesa anche quando un altro controllo richiede una correzione. Conserva la prima causa, la fase e il giornale `$SITO/journal/servizi.json` quando presente. Se il controllo iniziale è fallito prima dell'installazione, correggi e ripeti quel controllo.
 * Dopo l'attivazione della ripresa, systemd ritenta ogni minuto in caso di errore e riprende anche al riavvio. Lascia la consegna allo stesso percorso. Evita un secondo lancio in parallelo. Conserva le directory, i volumi e i giornali. Non ripetere la preparazione della macchina.
 * **0** per l'installazione completa viene dopo `Avvio e guardiano abilitati`. Verifica anche salute, accesso e copie.
 
@@ -236,7 +243,7 @@ Per il primo lavoro attendi la fase `runner` dopo l'approvazione A2. Controlla `
 Sulla postazione GitHub, nel clone di distribuzione, usa il ramo predefinito protetto alla revisione della consegna. Se `next` indica `d213-databases.yml` e non c'è già un run da riprendere, imposta `END` alla fine approvata in UTC, formato `AAAA-MM-GGThh:mm:ssZ`. Per gli invii successivi segui `Prossimo passo` e `Comando per il responsabile autorizzato`.
 
 ```sh
-gh workflow run d213-databases.yml -f until="${END:?}"
+gh workflow run d213-databases.yml -R "${REPO:?}" -f until="${END:?}"
 ```
 
 **Registrazione assistita.** Sulla postazione GitHub usa `ALIAS` per un account amministrativo con chiave host già verificata, autenticazione non interattiva e `sudo -n`. Non occorre il login SSH di root. Per il runner e per il custode autorizza separatamente con `visudo` solo i comandi necessari, come root con `NOPASSWD` e `NOSETENV`, senza terminale obbligatorio né registrazione degli ingressi. I percorsi e il codice devono essere di root e non modificabili dall’account. Sostituisci letteralmente `GEN` e `DIGEST` con la generazione e l’`Impronta A2 per sudo` stampata al passo 3. Ogni riga indica il comando completo da autorizzare, senza caratteri jolly.
@@ -251,7 +258,7 @@ gh workflow run d213-databases.yml -f until="${END:?}"
 La prima riga serve alla registrazione. Le altre tre servono al custode. Verifica le autorizzazioni con `sudo -n -l`. Per la registrazione serve un account GitHub autorizzato a registrare runner del repository. Leggi l'ID in Actions o con `gh run list`, verifica il run appena inviato e imposta `RUN` a quell'ID.
 
 ```sh
-gh run list --json databaseId,workflowName,headSha,status
+gh run list -R "${REPO:?}" --json databaseId,workflowName,headSha,status
 python3 -I -B scripts/a5/consegna.py runner "$KIT" --run "${RUN:?}" --ssh "${ALIAS:?}"
 ```
 
@@ -268,8 +275,8 @@ Sul server il programma prepara `created`. Esamina il nuovo piano come al passo 
 Sulla postazione GitHub installa Onboarding. Attendi `READY`. Poi attiva il Gateway in `AVVIO`. Per il secondo comando copia i valori di `sourceRun`, `sourcePr`, `sourceCommit` e `artifact` da `next.inputs` nelle rispettive variabili. Sono quelli del pacchetto Gateway.
 
 ```sh
-gh workflow run module-install.yml -f module=onboarding -f window_run="${WINDOW_RUN:?}"
-gh workflow run gateway-release.yml -f action=release -f window_run="${WINDOW_RUN:?}" \
+gh workflow run module-install.yml -R "${REPO:?}" -f module=onboarding -f window_run="${WINDOW_RUN:?}"
+gh workflow run gateway-release.yml -R "${REPO:?}" -f action=release -f window_run="${WINDOW_RUN:?}" \
   -f sourceRun="${SOURCE_RUN:?}" -f sourcePr="${SOURCE_PR:?}" \
   -f sourceCommit="${SOURCE_COMMIT:?}" -f artifact="${ARTIFACT:?}"
 ```
@@ -279,8 +286,8 @@ In `AVVIO` si amministrano i permessi. Chatbot e pagine complete restano chiusi.
 **In caso di interruzione, per tutti i lavori GitHub** leggi prima il run in Actions. Se esiste già usa il suo ID in `RUN`. La seconda riga vale solo per un esito `RETRY` dello stesso piano ancora valido.
 
 ```sh
-gh run view "${RUN:?}"
-gh run rerun "${RUN:?}" --failed
+gh run view -R "${REPO:?}" "${RUN:?}"
+gh run rerun -R "${REPO:?}" "${RUN:?}" --failed
 ```
 
 Se il lavoro è in coda, controlla il runner. Con stato incerto, rifiuto o finestra scaduta conserva ricevute e giornali e fai verificare gli effetti. Non inviare un duplicato. [Decisioni della finestra](OUF_FINESTRA.md).
@@ -368,9 +375,9 @@ La richiesta conserva `If-Match`. Il comando verifica la versione 1, ritira lo s
 Sulla postazione GitHub esegui in ordine i tre lavori seguenti. Attendi ogni volta la richiesta dell'installatore e la ricevuta `READY` prima di passare al successivo.
 
 ```sh
-gh workflow run module-install.yml -f module=semantic -f window_run="${WINDOW_RUN:?}"
-gh workflow run module-install.yml -f module=udp -f window_run="${WINDOW_RUN:?}"
-gh workflow run module-install.yml -f module=ingestion -f window_run="${WINDOW_RUN:?}"
+gh workflow run module-install.yml -R "${REPO:?}" -f module=semantic -f window_run="${WINDOW_RUN:?}"
+gh workflow run module-install.yml -R "${REPO:?}" -f module=udp -f window_run="${WINDOW_RUN:?}"
+gh workflow run module-install.yml -R "${REPO:?}" -f module=ingestion -f window_run="${WINDOW_RUN:?}"
 ```
 
 ### 9. Conferma la scheda CSV
@@ -392,8 +399,8 @@ Con 75 conserva gli stessi file e ripeti dopo l'attesa, anche se hai perso una r
 Il server prepara i lettori e verifica il catalogo locale. Attendi `ACKED` e approva il piano `live` come al passo 5. Sulla postazione GitHub installa MCP. Verifica `READY`, HTTP 204 e la prova di manutenzione `SUCCEEDED`. Quando richiesto rileggi le coordinate Gateway e invia l'apertura.
 
 ```sh
-gh workflow run module-install.yml -f module=mcp -f window_run="${WINDOW_RUN:?}"
-gh workflow run gateway-release.yml -f action=open-chatbot \
+gh workflow run module-install.yml -R "${REPO:?}" -f module=mcp -f window_run="${WINDOW_RUN:?}"
+gh workflow run gateway-release.yml -R "${REPO:?}" -f action=open-chatbot \
   -f sourceRun="${SOURCE_RUN:?}" -f sourcePr="${SOURCE_PR:?}" \
   -f sourceCommit="${SOURCE_COMMIT:?}" -f artifact="${ARTIFACT:?}"
 ```
@@ -627,7 +634,7 @@ python3 -I -B scripts/install-ouf-a2.py plan "$USCITA/aggiornamento.json"
 Attendi `unchanged` per tutti i file. Sulla postazione GitHub avvia una volta
 
 ```sh
-gh workflow run onboarding-module-release.yml
+gh workflow run onboarding-module-release.yml -R "${REPO:?}"
 ```
 
 Ripeti la registrazione assistita del passo 6 per ciascun lavoro in coda, compreso `intent` se usa il runner del server. Confronta immagine attuale, candidata e impronta del piano prima di approvare `apply`. Conserva il **digest del piano del modulo** mostrato per `apply`. È diverso da `PIANO`, usato per il profilo. Se compare `GATED` il servizio attende la fase `migrate`. Verifica che il piano rispetti lo schema previsto e approva solo la fase attesa. Attendi `READY`. Controlla `ouf-stato`, `ouf-salute moduli` e una lettura applicativa. L'avviatore ricava la versione attiva dalle ricevute firmate. Se il lavoro si interrompe, controlla il run e lo stato del modulo prima di decidere il ritorno. Il lavoro `intent` di questo workflow richiede il primo tentativo sul ramo predefinito protetto.
@@ -637,7 +644,7 @@ Ripeti la registrazione assistita del passo 6 per ciascun lavoro in coda, compre
 Dopo un errore verifica prima se la ricevuta indica già `ROLLED_BACK`. Se lo stato è incerto o `HELD`, conserva giornale e versioni e riconcilia l'esecuzione. Per ritirare un rilascio concluso in `READY`, dalla postazione GitHub usa il digest originale del piano del modulo in `PIANO_MODULO`.
 
 ```sh
-gh workflow run onboarding-module-release.yml -f return_plan="${PIANO_MODULO:?}"
+gh workflow run onboarding-module-release.yml -R "${REPO:?}" -f return_plan="${PIANO_MODULO:?}"
 ```
 
 Approva `rollback` sul piano corretto. Verifica `ROLLED_BACK`, `restoredCid` e `predecessorReadiness` uguale a `UP`. Ripeti la lettura applicativa. Il ritorno cambia il programma in esecuzione. Le scritture già avvenute restano nella banca. Per gli altri quattro moduli esistono i workflow `semantic-module-release.yml`, `udp-module-release.yml`, `ingestion-module-release.yml` e `mcp-module-release.yml`. Usa il rispettivo profilo e la stessa opzione `return_plan`.
