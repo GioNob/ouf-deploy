@@ -263,7 +263,8 @@ def distributor(folder, pin, dest):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action",required=True)
-    cmd = actions.add_parser("riallinea")
+    cmd = actions.add_parser("riallinea", allow_abbrev=False)
+    cmd.add_argument("--con-copia", action="store_true")
     cmd.add_argument("kit",type=Path)
     cmd.add_argument("cartella",type=Path)
     cmd.add_argument("--sha256",required=True)
@@ -274,7 +275,8 @@ def main(argv=None):
         cmd.add_argument("--"+key,type=int,required=True)
     cmd.add_argument("--commit",required=True)
     cmd.add_argument("cartella",type=Path)
-    cmd = actions.add_parser("prepara")
+    cmd = actions.add_parser("prepara", allow_abbrev=False)
+    cmd.add_argument("--con-copia", action="store_true")
     cmd.add_argument("profilo",type=Path)
     cmd.add_argument("ricevuta",type=Path)
     cmd.add_argument("cartella",type=Path)
@@ -284,6 +286,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         private_dir(args.cartella)
+        if args.action in ("riallinea", "prepara"):
+            from scripts.a5 import ripristina
+            try:
+                ripristina.before_event(args.con_copia)
+            except Exception as exc:
+                print("Copia non completata. Verificare profilo, riaccensione e ultima copia.", file=sys.stderr)
+                return 75 if ripristina.waiting(exc) else 2
         if args.action=="riallinea":
             distributor(args.kit,args.sha256,args.cartella)
         elif args.action=="acquisisci":

@@ -52,7 +52,9 @@ ORIGIN = {
     "reprocessing":"responsabile dati, solo con permesso separato aggiungere decisionRef e sha256 del permesso",
     "reprocessing.enabled":"responsabile dati, false per il primo percorso file",
     "windowHours":"responsabile fermo, durata intera positiva della finestra locale",
-    "backupRecipient":"custode delle copie, chiave pubblica da age-keygen -y, vuoto disabilita le copie",
+    "smtp":"{} disattiva gli avvisi. Indicare host, From, To, port, encryption (tls o starttls), eventuale substitute e insieme user e passwordFile assoluto",
+    "backupNightly":"true solo con backupRecipient per programmare copia e controllo, false per copie su richiesta",
+    "backupRecipient":"chiave pubblica del custode da age-keygen -y per le copie su richiesta",
     "tls":"gestore certificati, lasciare vuoti i campi non applicabili",
     "tls.profilo":"gestore certificati, acme o catena-fornita, interno solo per laboratorio",
     "tls.api":"DNS pubblico API, vuoto usa api.<zone>",
@@ -165,6 +167,14 @@ def errors(p, defaults):
         reserved.add(keycloak.ROLE)
     if value("observer") in reserved or value("observer").startswith("pg_"):
         fail("observer", "scegliere un ruolo di lettura distinto dai ruoli riservati e senza prefisso pg_")
+    if p.get("smtp"):
+        from tools.site_health import monitor
+        try:
+            monitor.validate_mail(p["smtp"])
+        except ValueError as exc:
+            fail("smtp", str(exc))
+    if p.get("backupNightly") and not value("backupRecipient"):
+        fail("backupNightly")
     if value("backupRecipient") and not re.fullmatch(RECIPIENT, value("backupRecipient")):
         fail("backupRecipient")
     for key in ("custode","runnerAccount"):

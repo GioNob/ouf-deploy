@@ -1,4 +1,4 @@
-"""Copia notturna, prelievo dal PC e ripristino a freddo del sito A5."""
+"""Copia su richiesta o notturna, prelievo dal PC e ripristino a freddo del sito A5."""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -60,7 +60,8 @@ def config(path):
     custody(path)
     require(not path.stat().st_mode & 0o077, "PRIVATE_PROFILE")
     cfg = read_json(path)
-    require(set(cfg) == {"generation","recipients","keep","minFreeMiB","sample"}
+    require(type(cfg.get("nightly", False)) is bool
+            and set(cfg) - {"nightly"} == {"generation","recipients","keep","minFreeMiB","sample"}
             and isinstance(cfg["recipients"],list) and len(cfg["recipients"]) == 1
             and re.fullmatch(RECIPIENT, cfg["recipients"][0])
             and type(cfg["minFreeMiB"]) is int and cfg["minFreeMiB"] >= 1024, "A5_PROFILE")
@@ -100,7 +101,33 @@ def units(script=None):
     return {host.UNITS/k:v.encode() for k,v in files.items()} | {host.UNITS/ripresa.UNIT:ripresa.unit()}
 
 
+def install_profile(generation, key, nightly):
+    cfg = automatic(generation, key)
+    if nightly is True:
+        schedule(cfg)
+    else:
+        prepare(cfg)
+
+
 def schedule(cfg):
+    from scripts.a5 import services
+    prepare(dict(cfg, nightly=True))
+    for name in (NAME, NAME+"-controllo"):
+        services.enabled(name+".timer")
+
+
+def restore_profile(cfg):
+    if cfg.get("nightly") is True:
+        schedule(cfg)
+    else:
+        prepare(cfg)
+
+
+def launcher(script):
+    return f'#!/bin/sh\nexec /usr/bin/python3 -I -B "{script.as_posix()}" evento "$@"\n'.encode()
+
+
+def prepare(cfg):
     from scripts.a5 import services
     host.generation(cfg["generation"])
     script = Path("/opt")/(cfg["generation"]+"-deploy")/"scripts/a5/ripristina.py"
@@ -111,13 +138,19 @@ def schedule(cfg):
     cipher(cfg)
     if not CONFIG.exists():
         save(CONFIG, cfg)
-    require(config(CONFIG) == cfg, "PROFILE_CHANGED")
-    services.install_units(units(script) | ripresa.files(host.UNITS))
+    installed = config(CONFIG)
+    if installed != cfg and cfg.get("nightly") is True and dict(installed, nightly=True) == cfg:
+        # L'attivazione esplicita può cambiare solo la frequenza.
+        save(CONFIG, cfg)
+        installed = config(CONFIG)
+    require(installed == cfg, "PROFILE_CHANGED")
+    services.install_units(units(script) | ripresa.files(host.UNITS) |
+                           {Path("/usr/local/sbin/ouf-copia"): launcher(script)})
     services.run("systemctl", "enable", ripresa.UNIT)
     require(services.run("systemctl", "is-enabled", ripresa.UNIT) == "enabled", "BOOT_CLEANUP")
+    if cfg.get("nightly") is not True:
+        services.run("systemctl", "disable", "--now", NAME+".timer", NAME+"-controllo.timer")
     services.enabled(NAME+"-riaccendi.path")
-    for name in (NAME, NAME+"-controllo"):
-        services.enabled(name+".timer")
 
 
 def cipher(cfg):
@@ -245,7 +278,7 @@ def resume_copy():
     # lasciamo il rilancio al servizio per non scavalcare il suo ritardo.
     retry = row.get("state") == "INTERRUPTED" or (
         row.get("state") == "DEFERRED" and row.get("boot") != host.current_boot())
-    if retry and 0 <= time.time()-row["since"] < NIGHT:
+    if retry and 0 <= time.time()-row["since"] < NIGHT and config(CONFIG).get("nightly") is True:
         host.command("systemctl","--no-block","start",NAME+".service")
 
 
@@ -622,9 +655,31 @@ def restore_inputs(a):
     return binary
 
 
+def before_event(requested):
+    if requested:
+        result = run(["salva"])
+        require(isinstance(result, dict) and {"pin", "folder", "revision"} <= result.keys(), "NO_BACKUP")
+        print(json.dumps(result), flush=True)
+        return
+    try:
+        from tools.site_health import site
+        now = time.time()
+        row = site.copies(dict(directory=str(ROOT), nightly=False), now)
+        if not row.level and not late(int(site.runs(ROOT)[-1])/1000000, now):
+            print(row.cause, file=sys.stderr)
+        else:
+            raise ValueError
+    except (OSError, ValueError, IndexError, KeyError, TypeError, OverflowError, AttributeError):
+        print("Nessuna copia recente verificabile nelle ultime 48 ore.", file=sys.stderr)
+    print("Per fare prima una copia aggiungere --con-copia.", file=sys.stderr)
+
+
 def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action",required=True)
+    event = subs.add_parser("evento", allow_abbrev=False)
+    event.add_argument("azione", choices=("salva", "prima", "riavvia", "spegni", "programma"), nargs="?", default="salva")
+    event.add_argument("--con-copia", action="store_true")
     subs.add_parser("controlla").add_argument("--attesa", nargs=2, metavar=("CARTELLA","PIN"))
     for name in ("salva","ultima","riaccendi","scarta"):
         subs.add_parser(name)
@@ -651,6 +706,23 @@ def run(argv):
             sub.add_argument("pin")
         sub.add_argument("--age", default="age")
     a = parser.parse_args(argv)
+    if a.action == "evento":
+        requested = a.con_copia or a.azione == "salva"
+        if (requested or a.azione == "programma") and not CONFIG.is_file():
+            print("Configurare prima backupRecipient nella consegna.", file=sys.stderr)
+            raise Held("PUBLIC_RECIPIENT")
+        if a.azione == "programma":
+            if a.con_copia:
+                event.error("usare programma senza --con-copia")
+            with locked():
+                schedule(config(CONFIG))
+            print("Copia notturna e controllo orario programmati.")
+            return
+        before_event(requested)
+        if a.azione in ("riavvia", "spegni"):
+            subprocess.run(["/usr/bin/systemctl", "--no-ask-password",
+                            "reboot" if a.azione == "riavvia" else "poweroff"], check=True)
+        return
     if a.action == "verifica-prelievo":
         return verify_recipient(a.folder,a.identity,a.age_keygen)
     if a.action == "controlla-postazione":
@@ -691,7 +763,7 @@ def run(argv):
                 def arm():
                     ripresa.arm("RESTORE", a.folder, a.pin, data["revision"], code=str(REPO),
                                 identity=str(a.identity.resolve()), age=str(binary))
-                host.restore(data,tar,a.pin,schedule,arm=arm)
+                host.restore(data,tar,a.pin,restore_profile,arm=arm)
             ripresa.transition(host.RESUME, "IDLE")
             return "OK"
         if a.action == "riaccendi":
@@ -717,7 +789,7 @@ def run(argv):
 def main(argv):
     try:
         result = run(argv)
-        if argv[0] != "esporta":
+        if argv[0] not in ("esporta", "evento"):
             print(json.dumps(result or "OK"))
         return 0
     except host.IncompleteCoverage as exc:
@@ -735,7 +807,7 @@ def main(argv):
                   file=sys.stderr)
         wait = waiting(exc)
         phase = argv[0] if argv and argv[0] in (
-            "salva", "preleva", "programma-prelievo", "verifica", "ripristina", "controlla",
+            "evento", "salva", "preleva", "programma-prelievo", "verifica", "ripristina", "controlla",
             "controlla-postazione", "controlla-destinazione", "verifica-prelievo", "riaccendi",
             "esporta", "conferma", "programma", "ultima", "scarta") else "soccorso"
         print("ATTESA" if wait else "STOP", diagnostics.stop(phase, exc, wait=wait,

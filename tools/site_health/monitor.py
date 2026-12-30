@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
+from pathlib import Path, PurePosixPath
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import smtplib
 import ssl
 import stat
 
-from tools.platform_restart.profile import save
+from tools.platform_restart.profile import Held, custody, save
 from .checks import fresh
 
 LABELS = ("sano", "da guardare", "fermo")
@@ -80,13 +81,44 @@ class Uncertain(Exception):
     """La connessione è caduta e il server potrebbe aver accettato il messaggio."""
 
 
+def recipients(config):
+    value = config["To"]
+    return value if isinstance(value, list) else [value]
+
+
 def validate_mail(config):
-    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", config["host"])
+    fields = {"host", "port", "From", "To", "substitute", "encryption", "user", "passwordFile"}
+    if (not isinstance(config, dict) or config.keys() - fields or not {"host","From","To"} <= config.keys()
+            or any(not isinstance(v, str) for k,v in config.items() if k not in ("port", "To"))
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", config["host"])
+            or config.get("encryption", "tls") not in ("tls", "starttls")
             or type(config.get("port", 465)) is not int or not 1 <= config.get("port", 465) <= 65535):
-        raise ValueError
-    for field in ("From", "To"):
-        if not re.fullmatch(r"[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+", config[field]):
-            raise ValueError
+        raise ValueError("Verificare host, porta, cifratura TLS, mittente e destinatari SMTP")
+    user, path = config.get("user", ""), config.get("passwordFile", "")
+    if bool(user) != bool(path) or user and (not user.isprintable() or not user.strip()
+            or not PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts):
+        raise ValueError("Indicare insieme utente e file assoluto della password SMTP")
+    to = recipients(config)
+    addresses = [config["From"], *to]
+    if config.get("substitute"):
+        addresses.append(config["substitute"])
+    if not to or any(not isinstance(a,str) or not re.fullmatch(r"[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+", a)
+                     for a in addresses):
+        raise ValueError("Verificare mittente, destinatari e sostituto SMTP")
+
+
+def password(path):
+    source = Path(path)
+    try:
+        custody(source)
+    except Held as exc:
+        raise ValueError("Verificare custodia del file SMTP") from exc
+    if source.stat().st_mode & 0o077:
+        raise PermissionError
+    value = source.read_text(encoding="utf-8").removesuffix("\n")
+    if not value or "\n" in value or "\r" in value:
+        raise ValueError("Il file SMTP deve contenere una sola riga non vuota")
+    return value
 
 
 def deliver(config, text, *, message_id):
@@ -94,13 +126,21 @@ def deliver(config, text, *, message_id):
     msg = EmailMessage()
     msg["Message-ID"] = message_id
     msg["Subject"] = "OUF · variazione dello stato del sito"
-    for field in ("From", "To"):
-        msg[field] = config[field]
+    msg["From"] = config["From"]
+    msg["To"] = ", ".join(recipients(config))
+    if config.get("substitute"):
+        msg["Cc"] = config["substitute"]
     msg.set_content(text)
-    # Relay SMTP TLS implicito con certificato verificato, senza password locali.
-    server = smtplib.SMTP_SSL(config["host"], config.get("port", 465),
-                              timeout=8, context=ssl.create_default_context())
+    context = ssl.create_default_context()
+    upgrade = config.get("encryption") == "starttls"
+    endpoint = (config["host"], config.get("port", 587 if upgrade else 465))
+    server = (smtplib.SMTP(*endpoint, timeout=8) if upgrade else
+              smtplib.SMTP_SSL(*endpoint, timeout=8, context=context))
     try:
+        if upgrade:
+            server.starttls(context=context)
+        if config.get("user"):
+            server.login(config["user"], password(config["passwordFile"]))
         try:
             if server.send_message(msg):
                 raise smtplib.SMTPException("Destinatario rifiutato")

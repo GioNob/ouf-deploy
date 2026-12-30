@@ -255,6 +255,14 @@ def launchers(meta):
             else:
                 script += 'exec ' + command.replace("MODE", "status")
         else:
+            if mode == "stop":
+                script += """case "$#:$*" in
+    1:--con-copia) /usr/local/sbin/ouf-copia prima --con-copia >&2; shift ;;
+    0:) if test "${OUF_COLD_COPY:-}" != 1 && test -x /usr/local/sbin/ouf-copia; then
+            /usr/local/sbin/ouf-copia prima >&2 || echo "Copia non verificabile" >&2
+        fi ;;
+esac
+"""
             script += ('case "$#:$*" in 0:) m=auto;; 1:--prova) m=plan;; *) exit 2;; esac\nexec '
                        + command.replace("MODE", '"$m" --action ' + mode))
         files[COMMANDS / name] = (script + "\n").encode()

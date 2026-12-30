@@ -123,9 +123,12 @@ class Guasti(unittest.TestCase):
     def test_registered_runner(self):
         from scripts.a5 import destinazione
         key = "age1"+"x"*58
-        with patch.object(cli, "schedule") as schedule, patch.object(cli.subprocess, "run"):
+        with patch.object(cli, "prepare") as prepare, patch.object(cli, "schedule") as schedule, patch.object(cli.subprocess, "run"):
             destinazione.install_backup(dict(generation="test",iamKind="keycloak-ouf"),
                                         dict(runner=dict(archive="runner.tgz"),backupRecipient=key))
+            schedule.assert_not_called()
+            prepare.assert_called_once()
+            destinazione.install_backup(dict(generation="test"), dict(backupRecipient=key, backupNightly=True))
             schedule.assert_called_once_with(cli.automatic("test",key))
         with patch.object(cold.subprocess, "Popen") as process:
             process.return_value.__enter__.return_value.stdout.read.return_value = b""
@@ -202,9 +205,15 @@ class Guasti(unittest.TestCase):
         self.use(patch.object(cli,"config",side_effect=cli.read_json))
         self.use(patch.object(cli.subprocess,"run"))
         units = self.use(patch.object(services,"install_units"))
-        self.use(patch.object(services,"run",return_value="enabled"))
+        system = self.use(patch.object(services,"run",return_value="enabled"))
         enabled = self.use(patch.object(services,"enabled"))
         cfg = dict(runner=dict(archive="runner.tgz"),backupRecipient="age1"+"x"*58)
+        destinazione.install_backup(dict(generation="test"),cfg)
+        enabled.assert_called_once_with(cli.NAME+"-riaccendi.path")
+        system.assert_any_call("systemctl", "disable", "--now", cli.NAME+".timer", cli.NAME+"-controllo.timer")
+        self.assertIn(Path("/usr/local/sbin/ouf-copia"), units.call_args.args[0])
+        enabled.reset_mock()
+        cfg["backupNightly"] = True
         destinazione.install_backup(dict(generation="test"),cfg)
         self.assertIn(host.UNITS/(cli.NAME+"-riaccendi.path"),units.call_args.args[0])
         self.assertEqual([x.args[0] for x in enabled.call_args_list],
