@@ -67,18 +67,22 @@ def generation(value):
     return Path("/srv")/value
 
 
-def selected(gen, units):
+def backup_paths(gen, *, health, units=()):
     root = generation(gen)
-    require(BOOT in units and all(re.fullmatch(r"ouf-[a-zA-Z0-9@_.-]+\.(service|timer|socket)", u)
-                                  and not u.startswith((BACKUP, "ouf-r3-")) for u in units), "A5_UNITS")
     return [f"/opt/{gen}-media", f"/opt/{gen}-deploy", root.as_posix(), f"/etc/ouf/{gen}",
             "/opt/ouf-a2", "/opt/ouf-platform", "/var/lib/ouf-platform", m.STATE.as_posix(),
             f"/var/lib/ouf-{gen}-tls", "/usr/libexec/ouf", "/etc/sudoers.d/ouf-a2",
             *("/usr/local/sbin/ouf-"+cmd for cmd in ("a2","accendi","spegni","stato","certificati")),
             *((UNITS/u).as_posix() for u in units),
             *(["/etc/ouf/salute", "/usr/local/sbin/ouf-salute", "/var/lib/ouf-salute"]
-              if "ouf-salute.service" in units else []),
+              if health else []),
             *ENGINE]
+
+
+def selected(gen, units):
+    require(BOOT in units and all(re.fullmatch(r"ouf-[a-zA-Z0-9@_.-]+\.(service|timer|socket)", u)
+                                  and not u.startswith((BACKUP, "ouf-r3-")) for u in units), "A5_UNITS")
+    return backup_paths(gen, health="ouf-salute.service" in units, units=units)
 
 
 def roots(gen):
@@ -529,7 +533,11 @@ def backup(cfg, folder):
     media = Path(info["paths"][0])
     machine = read_json(media/"macchina.json")
     revision_id = revision()
-    require(revision_id == read_json(media/"ingressi/a2Base.json")["commit"], "DEPLOY_REVISION")
+    base = read_json(media/"ingressi/a2Base.json")
+    if revision_id != base["commit"]:
+        from tools.module_release.aggiorna import realign
+        installed = identity.read(identity.EXECUTOR/"profile.json")
+        require(installed == realign(installed, base, dict(base,commit=revision_id)), "DEPLOY_REVISION")
     require(not Path("/etc/ouf/r3-cert-renewal").exists(), "R3_EXCLUDED")
     m.validate(machine)
     require(machine["generation"] == gen, "A5_PROFILE")
@@ -601,6 +609,7 @@ def capture_locked(cfg, folder, info, locks):
         info["receiptKeys"], excluded = receipt_material(policy)
         require(identity.digest(info["receiptKeys"]) == measured["receiptKeysSha256"], "SIGNATURE_INVENTORY")
         if "revision" in info:
+            require(policy["commit"] == info["revision"], "DEPLOY_REVISION")
             info["rescue"] = materials(info)
         module_mounts(policy,info["paths"])
         excluded = [*excluded, *measured["waitSources"].values()]

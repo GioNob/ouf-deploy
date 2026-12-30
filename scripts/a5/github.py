@@ -101,6 +101,29 @@ def inspect(p, doc):
     return errors
 
 
+def pages(repo, path, key):
+    rows = []
+    total = None
+    page = 1
+    while True:
+        response = api(repo, path+"?per_page=100&page="+str(page))
+        if not isinstance(response,dict) or not isinstance(response.get(key),list):
+            raise TimeoutError
+        if total is None:
+            total = response.get("total_count")
+        batch = response[key]
+        if (type(total) is not int or response.get("total_count") != total
+                or len(batch) != min(100, total-len(rows))):
+            raise TimeoutError
+        rows.extend(batch)
+        if len(rows) == total:
+            if page > 1 and (any(type(row.get("id")) is not int for row in rows)
+                             or len({row["id"] for row in rows}) != total):
+                raise TimeoutError
+            return rows
+        page += 1
+
+
 def waiting(cfg, label, run_id):
     require(type(run_id) is int and run_id>0,"runner — indicare l'ID del run")
     base = "/actions/runs/"+str(run_id)
@@ -113,10 +136,8 @@ def waiting(cfg, label, run_id):
             and run["path"] in {".github/workflows/"+f+".yml" for f in flows},
             "runner — verificare repository, ramo, commit e workflow del run richiesto")
     attempt = int(run["run_attempt"])
-    page = api(repo,base+f"/attempts/{attempt}/jobs?per_page=100")
-    if not page or page["total_count"]!=len(page["jobs"]):
-        raise TimeoutError
-    jobs = [job for job in page["jobs"] if job["status"] in ("queued","in_progress")
+    rows = pages(repo,base+f"/attempts/{attempt}/jobs","jobs")
+    jobs = [job for job in rows if job["status"] in ("queued","in_progress")
             and label in job["labels"] and "self-hosted" in job["labels"]]
     if not jobs and run.get("status")=="completed":
         raise kit.Stop("runner — run concluso, verificare le ricevute prima del passo successivo")
@@ -138,8 +159,7 @@ def deposit(path, record, stream):
     require(re.fullmatch(rb"[A-Za-z0-9_.-]{1,1023}\n?",raw), "Registrazione — richiedere un token nuovo")
     if os.path.lexists(path):
         kit.m.checked_file(path,mode=0o600)
-        info = path.stat()
-        attempt = [str(n) for n in (info.st_dev,info.st_ino,info.st_mtime_ns)]
+        attempt = kit.services.token_identity(path)
         if not record.exists() or kit.read(record)!=attempt:
             return
     kit.save(path,raw)
@@ -152,25 +172,31 @@ def register(cfg, label, run_id, alias):
         require(job.get("runner_name")==cfg["runnerName"],"runner — verificare chi sta eseguendo il lavoro")
         return 0
     repo = cfg["repository"]
-    page = api(repo,"/actions/runners?per_page=100")
-    if not page or len(page["runners"])!=page["total_count"]:
-        raise TimeoutError
-    for runner in page["runners"]:
+    found = []
+    for runner in pages(repo,"/actions/runners","runners"):
         labels = {item["name"] for item in runner["labels"]}
         if label in labels or runner["name"]==cfg["runnerName"]:
             require(label in labels and runner["name"]==cfg["runnerName"],
                     "runner — riconciliare etichetta e nome già registrati")
-            if runner["status"]!="online" or runner["busy"]:
-                raise TimeoutError
-            print("Runner già attivo")
-            return 0
+            found.append(runner)
+    require(len(found) <= 1, "runner — riconciliare le registrazioni duplicate")
+    if found:
+        runner = found[0]
+        if runner["status"] != "online":
+            print("RUNNER_OFFLINE — verificare la macchina prima di riconciliare la registrazione", int(runner["id"]))
+            raise TimeoutError("RUNNER_OFFLINE")
+        if runner["busy"]:
+            print("RUNNER_BUSY — attendere la fine del lavoro")
+            raise TimeoutError("RUNNER_BUSY")
+        print("Runner già attivo")
+        return 0
     gen = label.removeprefix("label-")
     require(re.fullmatch("[a-z][a-z0-9-]{0,40}",gen), "runner — controllare la generazione")
     token = api(repo,"/actions/runners/registration-token",register=True)["token"]
     require(kit.m.matches("[A-Za-z0-9_.-]{1,1023}",token),"runner — ripetere la richiesta del token")
-    remote = ["python3","-I","-B",f"/opt/{gen}-deploy/scripts/a5/services.py","runner",
+    remote = ["sudo","-n","--","/usr/bin/python3","-I","-B",f"/opt/{gen}-deploy/scripts/a5/services.py","runner",
               f"/opt/{gen}-media/servizi.json",kit.contract.digest(cfg)]
-    proc = subprocess.run(["ssh","-T","-oBatchMode=yes","-oStrictHostKeyChecking=yes",alias,*remote],
+    proc = subprocess.run(["ssh","-T","-oForwardAgent=no","-oBatchMode=yes","-oStrictHostKeyChecking=yes",alias,*remote],
                           input=token.encode()+b"\n",capture_output=True,timeout=420)
     if proc.returncode in (75,255):
         raise TimeoutError
@@ -196,8 +222,11 @@ def execute(args):
         p = kit.read(args.parametri)
         doc = routes(p,git(ROOT,"rev-parse","HEAD"))
     errors = inspect(p,doc)
-    require(not errors,"\n".join(errors))
+    if errors:
+        raise kit.DeliveryError("A5_GITHUB", "routes.json", "\n".join(errors))
     if args.action=="runner":
         return register(a2,doc["hosts"][0]["label"],args.run,args.ssh)
+    if folder:
+        print("Impronta A2 per sudo",kit.contract.digest(a2))
     print("GitHub — configurazione leggibile coerente")
     return 0

@@ -187,6 +187,8 @@ class Versione(unittest.TestCase):
             self.assertEqual(github.register(cfg,"label-demo",12,"server"),0)
             self.assertNotIn(secret,str(ssh.call_args.args)+out.getvalue())
             self.assertTrue(api.call_args.kwargs["register"])
+            self.assertIn("sudo", ssh.call_args.args[0])
+            self.assertIn("-n", ssh.call_args.args[0])
             self.assertEqual(ssh.call_args.kwargs["input"],secret.encode()+b"\n")
             active = dict(labels=[dict(name="label-demo")],name="demo-a2",status="online",busy=False)
             api.side_effect = [dict(total_count=1,runners=[active])]

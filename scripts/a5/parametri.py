@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from scripts.a5 import machine, tls_pubblico as tls
 from tools.module_release import contract, reprocessing
-from tools.site_profile import access, csv_config, ontopia, postgres, schema
+from tools.site_profile import access, authorization, csv_config, first_site, ontopia, postgres, schema
 
 ORIGIN = {
     "ambiente":"responsabile installazione, laboratorio isolato o produzione",
@@ -124,6 +124,12 @@ def errors(p, defaults):
     for key in ("admin","tenant","realm","adminRole","operatorRole","reviewOffice","owner","semanticService"):
         if not machine.matches(contract.NAME,value(key)):
             fail(key)
+    if not {"adminRole","operatorRole"}.intersection(bad):
+        try:
+            authorization.validate_roles(first_site.first_roles(p), p["operatorRole"], True)
+        except ValueError:
+            for key in ("adminRole","operatorRole"):
+                fail(key, "scegliere ruoli distinti, non riservati e diversi dai ruoli già assegnati")
     rules = schema.SCHEMA["$defs"]["open-data"]["properties"]
     office = rules["offices"]["additionalProperties"]["properties"]
     for key,rule in (("publisher",rules["publisher"]),("ipaCode",rules["ipaCode"]),("officeName",office["name"]),

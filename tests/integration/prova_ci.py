@@ -16,24 +16,7 @@ def download(*args):
     return artifacts.download(*args, directory=CI, fetch=request)
 
 
-def incompatible(runs):
-    # Diagnose the known pins together, even if a run has already expired.
-    # A different SHA still has to pass the JAR and bundle checks in artifacts.collect.
-    from tools.site_profile.evidence import PROFILES
-    old = {"ingestion":"2c10c1fe", "udp":"7e84d418", "gateway":"4ab925b"}
-    for role, prefix in old.items():
-        if runs[role][1].startswith(prefix):
-            missing = ("ouf-exposure public/internal" if role == "gateway"
-                       else PROFILES[role+"-acquisition-reader"].main)
-            yield f"{role} {prefix} troppo vecchio, manca {missing}"
-
-
 def collect():
-    errors = list(incompatible(artifacts.LOCK["runs"]))
-    for message in errors:
-        print("Motivo", message, flush=True)
-    if errors:
-        raise SystemExit(2)
     artifacts.fetch_publishers(lab.template(), os.environ.pop("GH_TOKEN", ""), hosted="--server" in sys.argv)
 
 

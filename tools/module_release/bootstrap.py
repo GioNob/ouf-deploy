@@ -156,6 +156,10 @@ MCP_INVENTORIES = {
 }
 
 
+def mcp_inventory(checksums):
+    return hashlib.sha256(b"".join(checksums)).hexdigest() == MCP_INVENTORIES.get(len(checksums))
+
+
 def mcp_scripts(migration):
     directory = Path(migration.get("sqlDirectory", ""))
     require(directory.is_absolute(), "MCP_SQL_DIRECTORY_REQUIRED")
@@ -163,15 +167,15 @@ def mcp_scripts(migration):
     rows = migration["migrations"]
     require(len(files) == len(rows) and len(rows) in MCP_INVENTORIES, "MCP_INVENTORY_CHANGED")
     scripts = []
-    inventory = hashlib.sha256()
+    inventory = []
     for version, (path, row) in enumerate(zip(files, rows), 1):
         body = path.read_bytes()  # Go migrationFiles.ReadFile hashes the embedded bytes.
         checksum = hashlib.sha256(body)
         require(path.name.startswith(f"{version:03d}_")
                 and row == {"version": version, "checksum": checksum.hexdigest()}, "MCP_INVENTORY_CHANGED")
-        inventory.update(checksum.digest())
+        inventory.append(checksum.digest())
         scripts.append(body.decode("utf-8"))
-    require(inventory.hexdigest() == MCP_INVENTORIES[len(rows)], "MCP_INVENTORY_CHANGED")
+    require(mcp_inventory(inventory), "MCP_INVENTORY_CHANGED")
     return scripts
 
 

@@ -46,8 +46,11 @@ def peer(dest):
     return name
 
 
-def execute(args):
-    return subprocess.check_output(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def execute(args, *, data=None, output=None):
+    if data is None and output is None:
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.run(args, input=data, stdout=output or subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True).stdout
 
 
 def ssh(dest, *args):

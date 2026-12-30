@@ -11,7 +11,9 @@ import sys
 import tempfile
 import zipfile
 
-from . import contract, provenance, transport
+from . import contract, history, provenance, transport
+from tools.platform_restart import identity, profile as restart
+from tools.release_kit.store import Wait
 from .contract import require
 
 MODULES = ("udp","ingestion","semantic","onboarding","mcp")
@@ -139,14 +141,22 @@ def private_dir(folder):
                 "verificare titolare e modo 0700 della cartella")
 
 
-def signing(folder, previous):
+def check_signing_folder(folder, generation):
+    # Before A2 accepts a first release the new key is absent from its exclusion list.
+    from scripts.a5.ripristina import host
+    roots = host.backup_paths(generation, health=True)
+    require(not any(folder.is_relative_to(root) for root in roots), "SIGNATURE_BACKUP_ROOT")
+
+
+def signing(folder, generation):
+    check_signing_folder(folder, generation)
     private_dir(folder)
     key, public = folder/"firma",folder/"firma.der"
     def openssl(*args):
         return subprocess.run(["/usr/bin/openssl",*args],check=True,capture_output=True,
                               stdin=subprocess.DEVNULL,timeout=15).stdout
     if not os.path.lexists(key):
-        require(not previous and not os.path.lexists(public),"ripristinare la chiave privata del custode")
+        require(not os.path.lexists(public),"usare una cartella di firma nuova")
         publish(key,openssl("genpkey","-algorithm","ED25519"))
     require(not key.is_symlink() and key.is_file() and key.stat().st_nlink==1 and
             stat.S_IMODE(key.stat().st_mode)==0o600 and key.stat().st_uid==os.geteuid(),
@@ -158,6 +168,32 @@ def signing(folder, previous):
     return dict(privateKey=str(key),publicKey=dict(path=str(public),sha256=hashlib.sha256(der).hexdigest()))
 
 
+def active_signer(anchor):
+    current = history.local_binding(anchor, identity.read)
+    for public in (anchor["publicKey"], current["publicKey"]):
+        path = Path(public["path"])
+        identity.custody(path)
+        der = history.read_public(path.read_bytes)
+        require(der.startswith(identity.SPKI) and len(der) == len(identity.SPKI)+32
+                and hashlib.sha256(der).hexdigest() == public["sha256"], "MODULE_RECEIPT_PUBLIC_KEY")
+    private = Path(current["privateKey"])
+    identity.custody(private)
+    require(not private.stat().st_mode & 0o077, "SIGNATURE_PRIVATE_MODE")
+    result = subprocess.run(["/usr/bin/openssl","pkey","-in",private,"-passin","pass:",
+                             "-pubout","-outform","DER"], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=15)
+    require(result.returncode == 0 and result.stdout == der, "MODULE_RECEIPT_KEY_MISMATCH")
+    return current
+
+
+def release_signer(folder, previous, generation=None):
+    if previous:
+        anchor = previous["receiptSigning"]
+        return anchor, active_signer(anchor)
+    anchor = signing(folder, generation)
+    return anchor, anchor
+
+
 def generate(policy,verified,folder,dest):
     module, ci = verified["module"],verified["ci"]
     require(module in MODULES,"verificare modulo")
@@ -167,18 +203,70 @@ def generate(policy,verified,folder,dest):
             contract.package(dict(ci=ci,inbox=profile["inbox"]))==verified["facts"],
             "verificare coordinate e ricevuta di trasporto")
     previous = policy.get("moduleReleases",{}).get(module)
-    signer = signing(folder,previous)
+    signer, active = release_signer(folder,previous,Path(profile["inbox"]).parent.name)
     result = prepare(policy,module,ci,signer)
     request = dict(module=module,algorithm="Ed25519",document="receipt.json",status="READY",
-                   publicKey=signer["publicKey"],profileSha256=contract.digest(result),
+                   publicKey=active["publicKey"],profileSha256=contract.digest(result),
                    ciSha256=contract.digest(ci))
     for name,obj in (("candidato",dict(module=module,ci=ci)),("richiesta-firma",request),("aggiornamento",result)):
         publish(dest/(name+".json"),encode(obj))
 
 
+def realign(policy, base, candidate):
+    """Only the distributor changes. A2 retains the entire installed history."""
+    commit = candidate["commit"]
+    require(contract.matches("[0-9a-f]{40}", commit) and candidate == dict(base,commit=commit),
+            "DISTRIBUTOR_BASE_CHANGED")
+    require(all(policy.get(k) == v for k,v in base.items() if k not in ("modules","gateway","commit"))
+            and all(policy["gateway"].get(k) == v for k,v in base.get("gateway",{}).items() if k != "values"),
+            "DISTRIBUTOR_SITE_CHANGED")
+    return dict(policy,commit=commit)
+
+
+def _distributor(folder, pin, dest):
+    from scripts.a5 import consegna as kit, services
+    from tools.release_kit import collect
+    require(hashlib.sha256((folder/kit.SUMS).read_bytes()).hexdigest() == pin, "DISTRIBUTOR_PIN")
+    kit.build(folder)
+    params = kit.parameters(folder/kit.PARAM)
+    candidate = read(folder/"ingressi/a2Base.json")
+    gen = params["generation"]
+    require(params["runner"] and collect.ROOT.resolve() == Path("/opt")/(gen+"-deploy")
+            and collect.plan()["deploy"] == candidate["commit"], "DISTRIBUTOR_CHECKOUT")
+    media = Path("/opt")/(gen+"-media")
+    host = services.Host(services.private(str(media/"servizi.json")))
+    if host.waits:
+        raise TimeoutError
+    require(not host.errors and not host.local and host.c["generation"] == gen
+            and services.journal_state(host)["done"].keys() == set(services.steps(host)),
+            "DISTRIBUTOR_INSTALLATION")
+    host.archive()
+    policy = identity.read(identity.EXECUTOR/"profile.json")
+    require("d213Gateway" in policy and set(policy["modules"]) == set(MODULES), "DISTRIBUTOR_INSTALLATION")
+    result = realign(policy,host.a2,candidate)
+    routes = (folder/"ingressi/routes.json").read_bytes()
+    require(json.loads(routes) == dict(host.inputs["routes"],deployCommit=result["commit"]),
+            "DISTRIBUTOR_ROUTES")
+    publish(dest/"routes.json",routes)
+    publish(dest/"distributore.json",encode(result))
+    print("Profilo A2 e rotte preparati. Esaminare il piano A2.")
+
+
+def distributor(folder, pin, dest):
+    from scripts.a5.machine import Stop
+    try:
+        _distributor(folder, pin, dest)
+    except Stop:
+        raise contract.Held("DISTRIBUTOR_DELIVERY") from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action",required=True)
+    cmd = actions.add_parser("riallinea")
+    cmd.add_argument("kit",type=Path)
+    cmd.add_argument("cartella",type=Path)
+    cmd.add_argument("--sha256",required=True)
     cmd = actions.add_parser("acquisisci")
     cmd.add_argument("sito",type=Path)
     cmd.add_argument("modulo",choices=MODULES)
@@ -196,7 +284,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         private_dir(args.cartella)
-        if args.action=="acquisisci":
+        if args.action=="riallinea":
+            distributor(args.kit,args.sha256,args.cartella)
+        elif args.action=="acquisisci":
             path = acquire(read(args.sito),args.modulo,args.run,args.artefatto,args.pr,args.commit,args.cartella)
             print("verificato.json SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
             print("ZIP",read(path)["ci"]["zipSha256"]+".zip")
@@ -207,13 +297,22 @@ def main(argv=None):
             generate(read(args.profilo),verified,args.firma,args.cartella)
             print("Profilo e richiesta di firma preparati. Esaminare il piano A2.")
         return 0
-    except (TimeoutError,ConnectionError,subprocess.TimeoutExpired,http.client.IncompleteRead,BlockingIOError):
-        print(args.action,"— servizio in attesa, ripetere lo stesso comando",file=sys.stderr)
+    except (TimeoutError,ConnectionError,subprocess.TimeoutExpired,http.client.IncompleteRead,BlockingIOError,Wait):
+        print("A5_WAIT · Fase",args.action,"· file aggiorna.py · azione ripetere lo stesso comando",file=sys.stderr)
         return 75
     except contract.Held as exc:
-        print(args.action,"—",str(exc),"— verificare candidato, profilo e firma",file=sys.stderr)
-    except (OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,subprocess.CalledProcessError):
-        print(args.action,"— verificare file privati, ZIP, coordinate CI e coppia Ed25519",file=sys.stderr)
+        from scripts.a5 import diagnostics
+        if str(exc) == "SIGNATURE_BACKUP_ROOT":
+            print(diagnostics.notice("SIGNATURE_BACKUP_ROOT",args.action,"firma",
+                  "scegliere una directory privata esterna alle radici della copia"),file=sys.stderr)
+        elif args.action == "riallinea":
+            print(diagnostics.notice("A5_DISTRIBUTOR",args.action,"a2Base.json",
+                  "verificare consegna, checkout, profilo installato e rotte"),file=sys.stderr)
+        else:
+            print(diagnostics.notice("A5_RELEASE",args.action,"aggiorna.py",
+                  "verificare candidato, profilo e firma"),file=sys.stderr)
+    except (restart.Held,OSError,ValueError,TypeError,KeyError,AttributeError,zipfile.BadZipFile,subprocess.CalledProcessError):
+        print("A5_INPUT · Fase",args.action,"· file aggiorna.py · azione verificare ingressi e permessi",file=sys.stderr)
     return 2
 
 

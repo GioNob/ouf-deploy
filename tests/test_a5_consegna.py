@@ -210,6 +210,11 @@ class Delivery(unittest.TestCase):
                 kit.build(self.folder, self.param)
             check.assert_called_once()
             self.assertFalse((self.folder/kit.SUMS).exists())
+            check.side_effect = ValueError("Strumenti ACTIVE incompleti\nriservato")
+            with self.assertRaises(kit.DeliveryError) as error:
+                kit.build(self.folder, self.param)
+            self.assertEqual(error.exception.code, "A5_TOOLS")
+            self.assertNotIn("riservato", str(error.exception))
 
     @patch.object(d213, "check_delivery")
     def test_isolated_lab_delivery(self, check):

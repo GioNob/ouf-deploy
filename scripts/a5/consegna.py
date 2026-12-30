@@ -9,16 +9,16 @@ import re
 import subprocess
 import sys
 import tempfile
-import traceback
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO))
 
-from scripts.a5 import machine as m, services, tls_pubblico as tls
+from scripts.a5 import diagnostics, machine as m, services, tls_pubblico as tls
 from scripts.a5.machine import require, Stop
 from tools.module_release import contract
+from tools.release_kit.store import Wait
 from tools.privileged_executor.gateway_policy import valid_profile
 from tools.site_profile import access, authorization, d213, first_features, first_site, ontopia, postgres, recovery, runner
 
@@ -55,18 +55,29 @@ def model():
     return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={}, backupRecipient="")
 
 
+class DeliveryError(Stop):
+    def __init__(self, code, file, action):
+        self.code, self.file, self.action = code, file, action
+        super().__init__(action)
+
+
 def parameters(path):
-    supplied = read(path)
-    require(isinstance(supplied, dict) and set(SITE) <= supplied.keys(), "parametri.json - completare modello")
+    return normalized(read(path))
+
+
+def normalized(supplied):
+    if not isinstance(supplied, dict):
+        raise DeliveryError("A5_PARAMETERS", "parametri.json", "fornire un oggetto JSON come da modello")
     defaults = model()
-    if supplied["runner"] or supplied["ambiente"] != "laboratorio":
-        require(supplied.keys() | {"iamKind", "iamExternal", "tls", "postgres", "csvTerms", "backupRecipient"} == defaults.keys(), "parametri.json - completare i campi di scripts/a5/laboratorio.json")
+    mandatory = set(SITE)
+    if supplied.get("runner") or supplied.get("ambiente") != "laboratorio":
+        mandatory = defaults.keys() - {"iamKind","iamExternal","tls","postgres","csvTerms","backupRecipient"}
     if isinstance(supplied.get("tls"), dict):
-        supplied["tls"] = tls.MODEL | supplied["tls"]
-    if isinstance(supplied["zone"], str):
+        supplied = dict(supplied, tls=tls.MODEL | supplied["tls"])
+    if isinstance(supplied.get("zone"), str):
         for key in ("callback", "officeEmail"):
             defaults[key] = defaults[key].replace(defaults["zone"], supplied["zone"])
-    result = defaults | supplied
+    result = {k:v for k,v in defaults.items() if k not in mandatory} | supplied
     validate(result)
     return result
 
@@ -84,9 +95,8 @@ def validate(p):
     if isinstance(p,dict) and "nativeMode" in p and "nativeSources" in p:
         access.native_registry(p["nativeMode"],p["nativeSources"])
     problems = errors(p, model())
-    require(not problems, "\n".join(problems))
-    from scripts.a5 import iam_esterno
-    iam_esterno.validate(p)
+    if problems:
+        raise DeliveryError("A5_PARAMETERS", "parametri.json", "\n".join(problems))
     weekly(p)
     tls.options(p)
 
@@ -294,7 +304,11 @@ def render(p, folder, data):
     iam_docs = {}
     if c["iamKind"] == "existing-iam":
         from scripts.a5 import iam_esterno
-        iam_docs.update(iam_esterno.bind(p, site, s, media))
+        try:
+            iam_docs.update(iam_esterno.bind(p, site, s, media))
+        except (Stop, ValueError, KeyError, TypeError, contract.Held):
+            raise DeliveryError("A5_IAM", "parametri.json",
+                                "verificare iamExternal, emittente, client, ruoli e callback") from None
     errors = services.parameters(s)
     require(not errors, "\n".join(errors))
     docs = {**iam_docs, PARAM:p, "macchina.json":c, "servizi.json":s, "ingressi/sito.json":site,
@@ -342,17 +356,26 @@ def build(folder, param=None, *, temporary=None):
         if check:
             for name in (data["files"].keys() | {RAW}) - expected.keys():
                 errors.append(name+" — ripristinare la voce in "+SUMS)
-    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError):
+    except (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError, Wait):
+        raise
+    except DeliveryError:
         raise
     except Stop as exc:
         errors.extend(str(exc).splitlines())
-    except FileNotFoundError as exc:
-        errors.append(str(exc.filename)+" — ripristinare con raccogli o componi")
+    except FileNotFoundError:
+        errors.append(RAW+" — ripristinare con raccogli o componi")
     except (ValueError, KeyError) as exc:
-        errors.append(RAW+" ? correggere gli ingressi ("+str(exc)+")")
+        # Continuity may append site-specific failures after the public heading.
+        if isinstance(exc, ValueError) and str(exc).partition("\n")[0] in diagnostics.TOOL_FAILURES:
+            raise DeliveryError("A5_TOOLS", "ingressi/sito.json",
+                                "Strumenti ACTIVE incompleti, verificare catalogo e permessi") from None
+        errors.append(RAW+" — correggere gli ingressi e verificare gli artefatti")
     except Exception as exc:
         errors.append(RAW+" — verificare parametri e artefatti ("+type(exc).__name__+")")
-    require(not errors, "\n".join(dict.fromkeys(errors)))
+    if errors:
+        if temporary is not None:
+            raise DeliveryError("A5_ARTIFACT", RAW, "verificare impronte, inventari e prodotti del kit")
+        raise Stop("\n".join(dict.fromkeys(errors)))
     if not check:
         for name, raw in generated.items():
             pin = hashlib.sha256(raw).hexdigest()
@@ -395,11 +418,8 @@ def main(argv=None):
             print(*first_features.lines(), sep="\n")
         elif args.action == "modello":
             from scripts.a5.parametri import template
-            print(encode(template(model(),args.ambiente)).decode(), end="")
+            print(encode(template(normalized(model()),args.ambiente)).decode(), end="")
         elif args.action == "parametri":
-            from scripts.a5.parametri import errors
-            problems = errors(read(args.parametri), model())
-            require(not problems, "\n".join(problems))
             parameters(args.parametri)
             print("Parametri verificati")
         elif args.action == "importa":
@@ -415,22 +435,36 @@ def main(argv=None):
         else:
             build(args.cartella.resolve(), getattr(args, "parametri", None))
         return 0
-    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError, BlockingIOError):
-        print(args.action, "— in attesa di disponibilità o lavoro in coda, ripetere lo stesso comando", file=sys.stderr)
+    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError, BlockingIOError, Wait):
+        print(diagnostics.notice("A5_WAIT",args.action,"consegna.py",
+              "attendere la dipendenza e riprendere con gli stessi input"), file=sys.stderr)
         return 75
+    except DeliveryError as exc:
+        print(diagnostics.notice(exc.code,args.action,exc.file,exc.action), file=sys.stderr)
+        return 2
     except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, contract.Held,
             subprocess.CalledProcessError) as exc:
-        if not isinstance(exc, Stop):
-            # Where it stopped, never the message: it may carry a value of the site.
-            for frame in traceback.extract_tb(exc.__traceback__)[-4:]:
-                if Path(frame.filename).is_relative_to(REPO):
-                    print("Posizione", Path(frame.filename).name, frame.lineno, type(exc).__name__, file=sys.stderr)
-        message = str(exc) if isinstance(exc, Stop) else "verificare formato, file e prerequisiti"
-        if args.action in ("importa","github","runner") and isinstance(exc, Stop) and not message.startswith(
-                ("GitHub","runner","deploy.","SHA256SUMS","integrità","versione","ripresa","destinazione",
-                 "copia","consegna","composizione","parametri —","Registrazione","generation")):
-            message = "controllo degli ingressi fallito — verificare parametri, revisione e distinta"
-        print(args.action, "—", message, file=sys.stderr)
+        code, file = "A5_DELIVERY", "consegna.py"
+        message = "verificare formato, file e prerequisiti"
+        if args.action == "importa":
+            code, file = "A5_IMPORT", "parametri.json e SHA256SUMS"
+            message = "verificare parametri, revisione e distinta del kit"
+        elif args.action in ("github","runner"):
+            code, file = "A5_RUNNER" if args.action == "runner" else "A5_GITHUB", "routes.json"
+            message = "verificare repository, ramo, run, rotte e accesso amministrativo"
+        elif args.action in ("componi","controlla"):
+            code, file = "A5_ARTIFACT", RAW
+            message = "verificare impronte, inventari e prodotti del kit"
+            if args.action == "controlla" and isinstance(exc, Stop):
+                known = {PARAM,RAW,SUMS,"macchina.json","ingressi/policy.json","servizi.json",
+                         "ingressi/sito.json","ingressi/routes.json","ingressi/hosts","LEGGIMI.md",
+                         "INSTALLARE_OUF.md","installa.sh","codice.bundle","sorgenti/avvio.tar",
+                         "ontopia/LICENSE","ontopia/manifest.json","ontopia/resources.json","ontopia/closure.json",
+                         *("pacchetti/"+name+".deb" for name in m.PACKAGES),
+                         *("immagini/"+name+".tar" for name in IMAGES)}
+                names = {line.partition(" — ")[0] for line in str(exc).splitlines()}
+                file = ", ".join(sorted(known & names)) or RAW
+        print(diagnostics.notice(code,args.action,file,message),file=sys.stderr)
         return 2
 
 

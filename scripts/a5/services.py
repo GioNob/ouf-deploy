@@ -180,6 +180,26 @@ def run(*args, timeout=180, wait=False, env=None):
     return p.stdout.decode().strip()
 
 
+def token_identity(path):
+    info = path.stat()
+    return [str(n) for n in (info.st_dev, info.st_ino, info.st_mtime_ns)]
+
+
+def retire(path, record):
+    if path.exists() and record.exists() and token_identity(path) == load(record):
+        path.unlink()
+        profile.sync_dir(path.parent)
+
+
+@contextlib.contextmanager
+def consumption(path, record):
+    profile.save(record, token_identity(path))
+    try:
+        yield
+    finally:
+        retire(path, record)
+
+
 def runner_command(c, a2, r, uid, body):
     home = c["paths"]["runner"]
     return ["systemd-run", "--quiet", "--collect", "--expand-environment=no", "--unit="+r["unit"],
@@ -393,6 +413,20 @@ class Host:
             subnet = ipaddress.ip_network(c["networks"][network])
             require(ipaddress.ip_address(ip) in subnet and ip not in (str(subnet[0]),str(subnet[1]),str(subnet[-1])),
                     "Scegliere indirizzi liberi nelle reti preparate")
+
+    def installed_routes(self):
+        # Keep the original A5 plan immutable. Only a completed installation
+        # can follow a distributor revision already approved and installed by A2.
+        if journal_state(self)["done"].keys() != set(steps(self)):
+            return
+        policy = private(str(A2/"profile.json"))
+        from tools.module_release.aggiorna import realign
+        base = dict(self.a2, commit=policy["commit"])
+        realign(policy, self.a2, base)
+        require(self.inputs["routes"]["deployCommit"] == self.a2["commit"],
+                "Verificare le rotte della consegna iniziale")
+        self.a2 = base
+        self.inputs = dict(self.inputs, routes=dict(self.inputs["routes"],deployCommit=base["commit"]))
 
     def routing(self):
         a2, r = self.a2, self.r
@@ -728,24 +762,21 @@ class Host:
             raise TimeoutError
         uid = self.machine_done["utenti"]["runner"][0]
         record = self.work/"registrazione.json"
+        token = Path(self.r["tokenFile"])
+        retire(token, record)
         if state != "active":
             require(state in ("inactive", "failed"), "Stato runner sconosciuto")
             if registration is not None:
                 from scripts.a5.github import deposit
-                deposit(Path(self.r["tokenFile"]),record,registration)
-            if not Path(self.r["tokenFile"]).exists():
+                deposit(token,record,registration)
+            if not token.exists():
                 print("Depositare un nuovo token privato per il runner effimero")
                 raise TimeoutError
             self.token()
-            info = Path(self.r["tokenFile"]).stat()
-            attempt = [str(n) for n in (info.st_dev, info.st_ino, info.st_mtime_ns)]
-            if record.exists() and load(record) == attempt:
-                print("Runner effimero terminato. Verificare la registrazione e sostituire il file del token")
-                raise TimeoutError
             require(not prop("FragmentPath") and not prop("DropInPaths"), "Unità runner occupata")
             body = (HERE.parent/"bootstrap-runner.sh").read_text()
-            profile.save(record,attempt)
-            run(*runner_command(self.c,self.a2,self.r,uid,body), timeout=330, wait=True)
+            with consumption(token, record):
+                run(*runner_command(self.c,self.a2,self.r,uid,body), timeout=330, wait=True)
         if prop("ActiveState") != "active":
             raise TimeoutError
         require(record.exists() and prop("User") == self.c["runnerAccount"] and prop("Type") == "notify"
@@ -1062,6 +1093,7 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
                     raise TimeoutError
                 require(not host.errors and not host.local and "a2" in journal_state(host)["done"],
                         "Verificare il piano A2 del runner")
+                host.installed_routes()
                 host.routing()
                 host.archive()
                 if assisted:

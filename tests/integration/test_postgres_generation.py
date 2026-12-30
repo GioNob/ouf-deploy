@@ -22,6 +22,7 @@ from test_module_release import Engine, OLD, NEW, PROFILE, artifact
 from tools.module_release import bootstrap, flyway, generation, instance, operation, pg_capacity, postgres, recovery, return_operation
 from tools.module_release.contract import Held, digest, validate_generation
 from tools.module_release.docker import Docker
+from tools.site_profile.d213 import JAVA
 
 SOCKET = "/var/run/docker.sock"
 CLI = ["/usr/bin/docker", "--host", "unix://" + SOCKET]
@@ -30,12 +31,6 @@ CREATE TABLE public.flyway_schema_history
 (installed_rank int primary key, version varchar, script varchar, type varchar, checksum int, success boolean);
 INSERT INTO public.flyway_schema_history VALUES (1,'1','V1__example.sql','SQL',17,true);
 """
-
-
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 132, "135"),
-        "udp": ("UDP", "ouf_udp", 95, "96"),
-        "ingestion": ("ING", "ouf_ingestion", 39, "41"),
-        "semantic": ("SEM", "ouf_sem", 61, "61")}
 
 
 def mcp_checksums():
@@ -86,12 +81,8 @@ def java_sql(module, directories, packaged=None):
     scripts = {}
     locations = ",".join("classpath:" + root for root in roots)
     rows = flyway.java_migrations(archive, scripts=scripts, locations=locations)
-    # The rehearsal has the verified JAR from collect(). Standalone SQL tests
-    # without release artifacts retain their independent inventory guard.
-    if packaged is None:
-        matches = rows and (len(rows), rows[-1]["version"]) == JAVA[module][2:]
-    else:
-        matches = rows and rows == packaged
+    matches = (rows and (len(rows), rows[-1]["version"]) == JAVA[module][2:]
+               and (packaged is None or rows == packaged))
     if not matches:
         error = ValueError("JAVA_INVENTORY_CHANGED")
         if packaged is not None and rows != packaged:

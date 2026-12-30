@@ -53,6 +53,12 @@ def publisher_template():
     return modules, gateway
 
 
+def first_roles(settings):
+    return dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv",
+                openData="csv", vocabolari="esperto", amministratore=settings["adminRole"],
+                lettore="lettore", scadenza="scadenza")
+
+
 def sql_directories(cfg):
     sources = cfg["sources"]
     result = {}
@@ -190,8 +196,7 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     if first_features.enabled("certificates"):
         clients["certificates"] = "ouf-certificati"
         a["certificateSettings"] = dict(enabled=True, client=clients["certificates"], gid=19001)
-    site["authorization"] = dict(roles=dict(recuperoFile="csv", operatore=settings["operatorRole"], titolare="csv", openData="csv", vocabolari="esperto",
-                                amministratore=settings["adminRole"], lettore="lettore", scadenza="scadenza"))
+    site["authorization"] = dict(roles=first_roles(settings))
     urls = access.origins(site)
     a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
     foundation.certificate_inputs(site, pg_uid)
