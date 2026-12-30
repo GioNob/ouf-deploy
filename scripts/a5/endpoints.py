@@ -302,13 +302,17 @@ class Services:
         if self.docker("inspect","-f","{{.State.Health.Status}}",cid) != "healthy":
             raise TimeoutError
 
-    def m8(self, expected):
+    def m8(self, expected, *, operational=False):
+        """M8 declares itself ready only once it reaches MCP, which is installed after it.
+
+        Until then its own listener and certificates are the whole proof."""
         cid = self.start("m8",base.m8_args(self.s,self.images["m8"],self.h.created),self.images["m8"],expected)
         folder = self.root/("m8-"+self.gen)/"config"
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
         storage = self.a["storage"]
         peer = Path(storage["root"])/storage["spaces"]["mcp.config"]["name"]
         ctx.load_cert_chain(peer/"mcp.pem", peer/"mcp.key")
-        if request(self.a["m8Ip"],self.a["m8Port"],"/health/ready",ctx,self.a["m8Host"])[0] != 204:
+        path = "/health/ready" if operational else "/health/live"
+        if request(self.a["m8Ip"],self.a["m8Port"],path,ctx,self.a["m8Host"])[0] != 204:
             raise TimeoutError
         return cid

@@ -209,6 +209,8 @@ def run(*args, timeout=180, wait=False, env=None):
         diagnostics.check_child(p, a2=True)
     if p.returncode and args[0] == "systemctl" and args[1] in ("start", "enable", "is-enabled", "is-active"):
         unit_status(args[-1], refused=True)
+    if p.returncode and wait and args[0] == "docker" and args[3:4] == ("create",):
+        diagnostics.container_refused(p.stderr)
     if p.returncode == 75 or (p.returncode and wait):
         raise TimeoutError
     require(not p.returncode, "Comando non riuscito. Controllare "+Path(args[0]).name+" e il profilo della fase")
@@ -1075,6 +1077,7 @@ class Host:
             if expected or (A2/"state/module-mcp.installed").exists():
                 recovery.resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
+            endpoints.ready(lambda: service.m8(done["moduli"], operational=True))
             return contract.digest(batch)
         if step == "caddy":
             from scripts.a5 import caddy

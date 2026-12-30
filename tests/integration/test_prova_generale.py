@@ -84,6 +84,30 @@ class SystemUnits(unittest.TestCase):
             with self.assertRaisesRegex(lab.machine.Stop, "ripetizione"):
                 lab.services.enabled("ouf-csv732-collector.service")
 
+    def test_a_refused_container_says_why(self):
+        import macchina_guest, prova_macchina
+        command = ("docker", "--host", "unix:///run/docker.sock", "create", "privato")
+        for stderr, reason, wait in (
+                ("invalid mount config for type \"bind\": bind source path does not exist: /srv/privato/truststore",
+                 "Percorso da montare assente truststore", False),
+                ("No such image: sha256:privato", "Immagine del contenitore assente nel motore Docker", False),
+                ("Conflict. The container name \"/privato\" is already in use by container \"1\".",
+                 "Nome del contenitore già occupato", False),
+                ("unknown flag: --privato", "Opzione del contenitore rifiutata da Docker", False),
+                ("", "Creazione del contenitore rifiutata da Docker", True),
+                ("range of CPUs is from 0.01 to 2.00 for \"privato\" in /srv/privato",
+                 "Creazione del contenitore rifiutata da Docker: range of CPUs is from . to . for . in .", True)):
+            result = subprocess.CompletedProcess(command, 125, b"", ("Error response from daemon: "+stderr+"\n").encode())
+            with patch.object(subprocess, "run", return_value=result), self.assertRaises(Exception) as caught:
+                lab.services.run(*command, wait=True)
+            error = caught.exception
+            self.assertEqual(lab.diagnostics.transient(error), wait)
+            stop = lab.diagnostics.stop("control", error, wait=wait)
+            shown = prova_macchina.diagnosis(json.dumps(macchina_guest.diagnostics([stop])))
+            self.assertIn(reason, stop)
+            self.assertEqual(shown["motivo"], reason)
+            self.assertNotIn("privato", stop+json.dumps(shown))
+
     def test_later_children_keep_their_own_location(self):
         for command, detail, point in (([lab.services.INSTALL], "INSTALL_PLAN_DRIFT", "install-ouf-a2.py:184"),
                                        ([lab.services.CERT], "TLS_BLOCKED", "manager.py:39")):
@@ -552,6 +576,12 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
                          dict(path=True, pkcs12=True, password=True))
         self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+        raw = ("FATAL:  too many connections for role \"PRIVATE\"\nFATAL:  PRIVATE\nFATAL:  password authentication failed for user PRIVATE\n"
+               "WARN STARTUP_CHECK name=DATABASE state=WAITING cause=PSQLException\nSTARTUP_CHECK name=IAM state=READY")
+        logs = ci.safe_logs(raw)
+        self.assertEqual(logs["refusals"], dict(ROLE_LIMIT=1, OTHER=1, PASSWORD=1))
+        self.assertEqual(logs["checks"], ["DATABASE WAITING PSQLException", "IAM READY"])
+        self.assertNotIn("PRIVATE", json.dumps(logs))
         storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
         self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
         self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])
