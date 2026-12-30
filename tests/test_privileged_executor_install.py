@@ -1314,7 +1314,8 @@ class Bootstrap(unittest.TestCase):
 
             self.enterContext(patch.object(inst, "os", InstallerOS()))
             self.enterContext(patch.object(inst, "sys", types.SimpleNamespace(
-                flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules)))
+                flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules,
+                stderr=sys.stderr)))
         if os.name == "nt":
             self.enterContext(patch.object(inst, "installation_lock", nullcontext))
 

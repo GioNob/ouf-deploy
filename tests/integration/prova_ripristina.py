@@ -104,7 +104,13 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(cli,"private_dir"))
         self.use(patch.object(cli,"locked"))
         command = self.use(patch.object(host,"command"))
+        profile = self.use(patch.object(cli,"config",return_value=dict(nightly=False)))
         attempt = self.root/"tentativo.json"
+        # Copie a richiesta: un riavvio non ne avvia una che nessuno ha chiesto.
+        cli.save(attempt,dict(state="DEFERRED",since=time.time(),reason="MAINTENANCE",boot="old"))
+        cli.run(["scarta"])
+        command.assert_not_called()
+        profile.return_value = dict(nightly=True)
         cli.save(attempt,dict(state="DEFERRED",since=time.time(),reason="MAINTENANCE",boot="old"))
         cli.run(["scarta"])
         command.assert_called_once_with("systemctl","--no-block","start","ouf-salvataggio.service")
@@ -587,7 +593,7 @@ class Interruzioni(unittest.TestCase):
             pass
         self.use(patch.object(cli,"locked"))
         self.use(patch.object(cli,"private_dir"))
-        self.use(patch.object(cli,"config",return_value={}))
+        self.use(patch.object(cli,"config",return_value=dict(nightly=True)))
         self.use(patch.object(cli,"cipher",return_value=dict(minFreeMiB=0,keep=3)))
         self.use(patch.object(cli,"status"))
         self.use(patch.object(cold,"verify_archives"))
@@ -780,6 +786,7 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(cli,"locked"))
         self.use(patch.object(cli,"custody"))
         self.use(patch.object(cli,"schedule"))
+        self.use(patch.object(cli,"prepare"))
         self.use(patch.object(cli.shutil,"which",return_value=str(binary)))
         self.use(patch.object(cli,"private_identity"))
         opening = self.use(patch.object(cold,"opened"))

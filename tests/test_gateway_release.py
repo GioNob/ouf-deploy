@@ -20,6 +20,7 @@ import gateway_admin
 import gateway_bundle as bundle
 from gateway_admin import Admin, AdminRequestError
 import gateway_operation as operation
+from gateway_policy import CSV_GRANTS
 import mandate
 import store
 
@@ -1011,7 +1012,7 @@ class Phases(unittest.TestCase):
                 projected = json.loads(path.read_bytes())
                 ci, verified = deepcopy(case.package.return_value)
                 for data in (projected, verified):
-                    data["resources"] = [r for r in data["resources"] if r["id"].startswith(
+                    data["resources"] = [r for r in data["resources"] if r["id"] in CSV_GRANTS or r["id"].startswith(
                         ("authorization-ths-", "trusted-human-authorization-", "mcp-authorization-policy-bundle-read"))]
                     data.pop("retired", None)
                 case.package.return_value = ci, verified
