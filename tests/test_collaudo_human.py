@@ -30,6 +30,27 @@ class Certificates:
 
 
 class Human(unittest.TestCase):
+    def test_a_refused_request_names_the_address_without_identifiers(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from scripts.a5 import diagnostics
+        from tools.collaudo.people import Session
+        session = Session.__new__(Session)
+        session.public, session.internal, session.iam = "https://site.test", "https://inside.test", "https://iam.test"
+        session.http = Mock()
+        session.http.request.return_value = SimpleNamespace(status_code=404, headers={})
+        base = "/api/trusted-human/v1/authorization/"
+        for path, shown in ((base+"capabilities", base+"capabilities"),
+                            (base+"policies/17947d2c-2545-420b-adaa-cc14bdf2dc3b?token=x", base+"policies/*"),
+                            ("/utenti/Mario.Rossi@x", "/utenti/*")):
+            with self.assertRaises(ValueError) as caught:
+                session.send(session.internal+path, "POST")
+            self.assertEqual(str(caught.exception), "HTTP 404 "+shown)
+            self.assertTrue(diagnostics.public(str(caught.exception)))
+        self.assertFalse(diagnostics.public("HTTP 404 /utenti/Mario.Rossi@x"))
+        with self.assertRaisesRegex(ValueError, "estranea"):
+            session.send("https://elsewhere.test/x")
+
     def test_table_page_requires_session_assets_and_mcp_response(self):
         from tools.collaudo import pages
         from tools.site_profile import human

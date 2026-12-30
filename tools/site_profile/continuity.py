@@ -209,7 +209,7 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
                     token(site, staging, plan, role, "csv/"+scope, scope, mounts["/tokens"])
                 props = (staging/"onboarding.properties").read_text().splitlines()
                 require("ouf.onboarding.udp-identity.token-file=/tokens/onboarding/udp-identity" in props
-                        and "ouf.onboarding.udp-identity.gateway-url="+access.origins(site)["public"] in props,
+                        and "ouf.onboarding.udp-identity.gateway-url="+access.origins(site)["services"] in props,
                         "Consumatore identità UDP")
             else:
                 token(site, staging, plan, role, "policy", access.POLICY, mounts["/tokens"])

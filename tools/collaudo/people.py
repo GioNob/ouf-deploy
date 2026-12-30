@@ -9,6 +9,7 @@ import time
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 from tools.row_model_profiles import require, uuid
+from scripts.a5.diagnostics import address
 from tools.site_profile import access, authorization_step as step
 from .readers import read
 from .report import BAD, Drift, expect
@@ -21,6 +22,7 @@ class Session:
         self.username, self.callback = admin, callback
         urls = access.origins(site)
         self.public, self.issuer = urls["public"], urls["issuer"]
+        self.internal = urls["services"]  # Administrative and workload routes never cross the public entrance.
         self.iam = self.issuer.split("/realms/")[0]
         self.http = requests.Session()
         self.http.trust_env = False
@@ -29,7 +31,8 @@ class Session:
         self.expiry = 0
 
     def guard(self, url):
-        require(any(url.startswith(origin+"/") for origin in (self.iam, self.public)), "Destinazione estranea")
+        require(any(url.startswith(origin+"/") for origin in (self.iam, self.public, self.internal)),
+                "Destinazione estranea")
 
     observe = None  # A test may look at every response, refusals included.
 
@@ -47,11 +50,11 @@ class Session:
         if r.status_code in expected:
             return r
         step.http_result(r.status_code, r.headers.get("Retry-After"))
-        if r.status_code in accept or r.status_code == 409 and url.startswith(self.public+step.CARDS):
+        if r.status_code in accept or r.status_code == 409 and url.startswith(self.internal+step.CARDS):
             return r
         if r.status_code in (409, 412) or (url.startswith(self.iam+"/") and r.status_code in (401, 404)):
             raise TimeoutError
-        require(r.status_code < 400, f"HTTP {r.status_code} {urlsplit(url).path}")
+        require(r.status_code < 400, f"HTTP {r.status_code} {address(urlsplit(url).path)}")
         return r
 
     def read(self, role):

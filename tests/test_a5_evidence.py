@@ -348,7 +348,7 @@ class Readers(unittest.TestCase):
         self.assertIn("ouf.summary.receipt-key-file=/config/summary", props)
         props = (self.stage/"onboarding.properties").read_text()
         self.assertIn("ouf.onboarding.udp-identity.token-file=/tokens/onboarding/udp-identity", props)
-        self.assertIn("ouf.onboarding.udp-identity.gateway-url="+self.ctx["urls"]["public"], props)
+        self.assertIn("ouf.onboarding.udp-identity.gateway-url="+self.ctx["urls"]["services"], props)
         self.assertNotIn("registry-token-file", props)
 
     def test_manifest(self):

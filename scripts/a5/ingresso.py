@@ -557,10 +557,10 @@ def authorize(host, batch, plan, session, args, final):
         return {"Authorization":"Bearer "+tokens[key]}
 
     def post(path, body, headers):
-        session.send(session.public+path,"POST",json=body,headers=bearer([step.BOOT,step.ADMIN]) | headers)
+        session.send(session.internal+path,"POST",json=body,headers=bearer([step.BOOT,step.ADMIN]) | headers)
 
     def request(action):
-        return step.administrative(action, session.public, bearer, session.send)
+        return step.administrative(action, session.internal, bearer, session.send)
 
     def snapshot():
         return ontopia_check.query("onboarding",batch["receipts"]["onboarding"],

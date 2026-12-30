@@ -95,7 +95,7 @@ def applications(site, profiles, readers, directory, gateway, instance):
             and udp["ouf.ths.origin"] == urls["public"]
             and all(env(role).get("AWS_EC2_METADATA_DISABLED") == "true" for role in ("udp", "onboarding")),
             "RAW, origine THS o client S3")
-    require(onboarding["ouf.onboarding.udp-identity.gateway-url"] == urls["public"]
+    require(onboarding["ouf.onboarding.udp-identity.gateway-url"] == urls["services"]
             and onboarding["ouf.onboarding.udp-identity.token-file"] == "/tokens/onboarding/udp-identity"
             and all(props(role)["ouf.iam.actor-type-claim"] == "ouf_actor_type"
                     for role in ("semantic", "onboarding")), "Identità IAM o UDP")

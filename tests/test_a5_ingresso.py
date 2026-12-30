@@ -622,6 +622,7 @@ class Ingresso(unittest.TestCase):
         args=SimpleNamespace(conferma=None,porta=8080,sostituisce=None)
         events=[]
         def send(url,method,headers,json):
+            self.assertTrue(url.startswith("https://interno.test/api/trusted-human/"),url)
             if url.endswith("/policies"):
                 case.db["drafts"]=[dict(tenant=plan["tenant"],base="NONE",policy=json,id=str(uuid4()),revision=0)]
             elif url.endswith(":publish"):
@@ -631,7 +632,7 @@ class Ingresso(unittest.TestCase):
             else:
                 self.fail(url)
             events.append(url)
-        session.public=plan["publicOrigin"]
+        session.public,session.internal=plan["publicOrigin"],"https://interno.test"
         session.send.side_effect=send
         def retire(session,op,person):
             if op=="REMOVE_TEMPORARY_SCOPE":

@@ -425,7 +425,7 @@ def site_checks(root, targets=None):
             point = 34
             plan = read(work/"created/authorization.json")
             active = authorization_step.administrative(
-                dict(method="GET", path=authorization_step.API+"/policies/active"), user.public, user.bearer, user.send)
+                dict(method="GET", path=authorization_step.API+"/policies/active"), user.internal, user.bearer, user.send)
             authorization_step.check_policy(plan, active["policy"], 2)
             from tools.collaudo import checks as audit
             from tools.collaudo.report import Report

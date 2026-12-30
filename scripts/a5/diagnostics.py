@@ -105,8 +105,19 @@ UNIT = (rf"Unità {UNIT_NAME} (?:sta partendo|fallisce a ripetizione|fallita|non
         rf"Result=(?:{'|'.join(RESULTS)}|-) ExecMainStatus=(?:[0-9]{{1,3}}|-) NRestarts=(?:[0-9]{{1,10}}|-)")
 
 
+# Which request was refused. Identifiers in the address are masked by the sender, query strings never enter.
+HTTP = r"HTTP [1-5][0-9]{2} (?:/(?:[a-z][a-z0-9.:_-]{0,60}|\*)){1,12}/?"
+
+
+def address(path):
+    """The public shape of an address: a segment that is not a plain fixed word becomes *."""
+    parts = [p if re.fullmatch(r"[a-z][a-z.:_-]{0,60}|v[0-9]{1,2}", p) else "*" for p in path.split("/")[1:13] if p]
+    return "/"+"/".join(parts or ["*"])
+
+
 def public(detail):
-    return isinstance(detail, str) and bool(detail in MESSAGES or code(detail) or re.fullmatch(UNIT, detail))
+    return isinstance(detail, str) and bool(detail in MESSAGES or code(detail) or re.fullmatch(UNIT, detail)
+                                            or re.fullmatch(HTTP, detail))
 
 
 class ChildStop(Stop):

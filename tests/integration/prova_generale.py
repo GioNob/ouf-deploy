@@ -732,7 +732,7 @@ def align(root, lab, plan, snapshot, initial=False, check=False, prepare_after=N
     from tools.site_profile import authorization_step as step
 
     def request(action):
-        return step.administrative(action, lab.public, lab.bearer, lab.send)
+        return step.administrative(action, lab.internal, lab.bearer, lab.send)
 
     with step.wait_budget(root/"authorization.wait"):
         for _ in range(2*plan["confirmations"]+9):

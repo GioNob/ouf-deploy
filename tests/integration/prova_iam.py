@@ -17,7 +17,7 @@ class Lab(Session):
 
     def guard(self, url):
         require(any(url.startswith(origin+"/") and urlsplit(origin).hostname.endswith(".test")
-                    for origin in (self.iam, self.public)), "Destinazione fuori laboratorio")
+                    for origin in (self.iam, self.public, self.internal)), "Destinazione fuori laboratorio")
 
     def iam_state(self, plan):
         def get(path, fields, query=None):
@@ -67,4 +67,4 @@ class Lab(Session):
             require(op in ("REGISTER","CREATE_DRAFT","HUMAN_PUBLISH"), "Azione sconosciuta")
             headers = self.bearer([step.BOOT, step.ADMIN]) | action.get("headers", {})
             for body in action.get("bodies", [action.get("body")]):
-                self.send(self.public+action["path"], "POST", headers=headers, json=body)
+                self.send(self.internal+action["path"], "POST", headers=headers, json=body)

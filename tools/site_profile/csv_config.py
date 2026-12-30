@@ -141,7 +141,7 @@ def properties(site, ctx, role):
         root["ouf.onboarding.files.csv"] = dict(max_bytes=csv.BYTES, max_rows=csv.ROWS,
                                                 max_cells=csv.CELLS, max_columns=csv.COLUMNS)
         if "control" in c:
-            root["ouf.onboarding.udp-identity"] = dict(gateway_url=public, token_file=tokens+"udp-identity")
+            root["ouf.onboarding.udp-identity"] = dict(gateway_url=urls["services"], token_file=tokens+"udp-identity")
         root["spring.ssl.bundle.pem.authorization.reload-on-update"] = True
         readers = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
         model.update(enabled=True, v2_enabled=True, csv_column_access_v1=True, csv_local_key_enabled=True,
