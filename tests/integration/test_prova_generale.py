@@ -730,7 +730,7 @@ class Rehearsal(unittest.TestCase):
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
         (source/"csv_binding.go").write_text("const maxColumns = 1024")
         (source/"RowModelRemoteConfiguration.java").write_text("int maxColumns = 1024;")
-        def inventory(module, content, mains):
+        def inventory(module, content, mains, *, quarantine=False):
             # Synthetic migration jars have no Java bytecode. The bytecode parser is tested in test_a5_evidence.
             found = set()
             for p in evidence.PROFILES.values():
