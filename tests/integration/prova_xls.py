@@ -1,8 +1,8 @@
-"""Piccolo XLS BIFF8 riproducibile, solo stringhe ASCII, senza formule o macro."""
+"""Piccolo XLS BIFF8 riproducibile, testo ASCII e numeri formattati, senza formule o macro."""
 from struct import pack
 
 
-def xls(tables):
+def xls(tables, formats=()):
     def record(code, body=b""):
         if len(body) > 8224:
             raise ValueError("Record BIFF troppo grande")
@@ -20,6 +20,10 @@ def xls(tables):
         cells = bytearray()
         for r, row in enumerate(rows):
             for c, value in enumerate(row):
+                if isinstance(value, tuple):
+                    number, style = value
+                    cells.extend(record(0x203, pack("<HHHd", r, c, style, number)))
+                    continue
                 index = strings.setdefault(value, len(strings))
                 cells.extend(record(0xFD, pack("<HHHI", r, c, 0, index)))
                 count += 1
@@ -35,7 +39,11 @@ def xls(tables):
 
     shared = b"".join(pack("<HB", len(s), 0) + s.encode("ascii") for s in strings)
     tail = record(0xFC, pack("<II", count, len(strings)) + shared) + eof
-    start = bof(5) + record(0x42, pack("<H", 1200)) + record(0xE0, bytes(20))
+    start = bof(5) + record(0x42, pack("<H", 1200))
+    for code, mask in enumerate(formats, 164):
+        start += record(0x41E, pack("<HHB", code, len(mask), 1) + mask.encode("utf-16le"))
+    for code in (0, *range(164, 164+len(formats))):
+        start += record(0xE0, pack("<HH", 0, code) + bytes(16))
     stream = start + bounds(len(start)+len(bounds(0))+len(tail)) + tail + b"".join(sheets)
     return compound(stream)
 

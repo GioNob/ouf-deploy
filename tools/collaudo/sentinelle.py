@@ -10,7 +10,7 @@ import re
 import unicodedata
 import urllib.parse
 import zipfile
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 from xml.sax.saxutils import escape
 
 
@@ -20,14 +20,19 @@ def marker():
 
 class Fixture:
     """Una chiave mancante o una coppia in conflitto, oltre a una data illeggibile."""
-    def __init__(self, fmt, *, single=False):
+    def __init__(self, fmt, *, single=False, seed=None):
         if fmt not in ("csv", "xlsx"):
             raise ValueError("Formato sconosciuto")
-        self.markers = m = {k: marker() for k in sorted(ALL - {"foglio"})}
-        self.name = "prova-" + uuid4().hex  # slug pubblico indipendente dal file
+        # Reconstruct probes on resume without recording private cell contents.
+        counter = iter(range(1000))
+        def probe():
+            return marker() if seed is None else "Ouf"+uuid5(UUID(seed),str(next(counter))).hex[:24]
+
+        self.markers = m = {k: probe() for k in sorted(ALL - {"foglio"})}
+        self.name = "prova-" + (uuid4().hex if seed is None else uuid5(UUID(seed),"slug").hex)  # slug pubblico indipendente dal file
         self.filename = m["file"] + "." + fmt
         self.header = ["codice_lotto", "indirizzo", "comune", "data_inizio", "cap", m["intestazione"]]
-        self.rows = [[marker(), marker(), city, f"{i+1:02}/03/2025", marker(), marker()]
+        self.rows = [[probe(), probe(), city, f"{i+1:02}/03/2025", probe(), probe()]
                      for i, city in enumerate(["001272", "015146", "032006", "058091", "037006", "048017"]*4
                                               + ["001272", "015146"])]
         self.rows[0] = [m["chiave"], m["aperto"], "001272", m["cella"], m["colonna"], m["esclusa"]]
@@ -39,7 +44,7 @@ class Fixture:
             self.raw = stream.getvalue().encode()
             self.mime = "text/csv"
         else:
-            m["foglio"] = marker()
+            m["foglio"] = probe()
             self.raw = workbook(self.header, self.rows, m["foglio"])
             self.mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         self.digest = "sha256:"+hashlib.sha256(self.raw).hexdigest()
@@ -51,8 +56,8 @@ def workbook(header, rows, sheet):
     return xlsx([(sheet, [header, *rows])])
 
 
-def xlsx(tables):
-    """Stringhe esplicite anche per date e codici. Metadati ZIP riproducibili."""
+def xlsx(tables, formats=()):
+    """Testo o coppie (numero, indice di stile). Metadati ZIP riproducibili."""
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     package = "http://schemas.openxmlformats.org/package/2006"
@@ -70,19 +75,36 @@ def xlsx(tables):
         files = [f"worksheets/sheet{i+1}.xml" for i in range(len(tables))]
         overrides = "".join(f'<Override PartName="/xl/{name}" ContentType="{mime}.worksheet+xml"/>'
                             for name in files)
+        relations = links("worksheet", files)
+        if formats:
+            overrides += f'<Override PartName="/xl/styles.xml" ContentType="{mime}.styles+xml"/>'
+            relations = relations.replace("</Relationships>",
+                f'<Relationship Id="rIdStyles" Type="{rel}/styles" Target="styles.xml"/></Relationships>')
+            masks = "".join(f'<numFmt numFmtId="{i}" formatCode="{html.escape(mask)}"/>'
+                            for i, mask in enumerate(formats,164))
+            styles = "".join(f'<xf numFmtId="{i}" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>'
+                             for i in (0,*range(164,164+len(formats))))
+            put("xl/styles.xml", f'<styleSheet xmlns="{main}"><numFmts count="{len(formats)}">{masks}</numFmts>'
+                '<fonts count="1"><font/></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+                '<borders count="1"><border/></borders>'
+                '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+                f'<cellXfs count="{len(formats)+1}">{styles}</cellXfs>'
+                '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
         put("[Content_Types].xml", f'<Types xmlns="{package}/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
             '<Default Extension="xml" ContentType="application/xml"/>'
             f'<Override PartName="/xl/workbook.xml" ContentType="{mime}.sheet.main+xml"/>{overrides}</Types>')
         put("_rels/.rels", links("officeDocument", ["xl/workbook.xml"]))
-        put("xl/_rels/workbook.xml.rels", links("worksheet", files))
+        put("xl/_rels/workbook.xml.rels", relations)
         sheets = "".join(f'<sheet name="{html.escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
                          for i,(name,_) in enumerate(tables,1))
         put("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>{sheets}</sheets></workbook>')
         for file, (_, rows) in zip(files, tables, strict=True):
             lines = []
             for n, row in enumerate(rows, 1):
-                cells = "".join(f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{escape(s)}</t></is></c>'
+                cells = "".join(f'<c r="{chr(65+i)}{n}" t="n" s="{s[1]}"><v>{s[0]}</v></c>'
+                                if isinstance(s,tuple) else
+                                f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{escape(s)}</t></is></c>'
                                 for i, s in enumerate(row))
                 lines.append(f'<row r="{n}">{cells}</row>')
             put("xl/"+file, f'<worksheet xmlns="{main}"><sheetData>' + "".join(lines) + "</sheetData></worksheet>")
@@ -265,7 +287,7 @@ class Audit:
             self.issue("originale_riservato", absent, "ASSENTE")
         for stage in STAGES:
             self.stage = stage
-            for where in SURFACES:
+            for where in ({"mcp","http","log","etichette"} if self.restricted else SURFACES):
                 if (self.stage, where) not in self.seen:
                     self.issue(where)
         positives = (("caricamento", "ths_selettore", "intestazione"),

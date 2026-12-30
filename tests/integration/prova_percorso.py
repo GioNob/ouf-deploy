@@ -1,4 +1,4 @@
-"""D-213 synthetic owner. Only public Gateway routes, plus read-only receipt checks."""
+"""D-213 synthetic owner. Public Gateway routes and synthetic, private lab state."""
 import csv
 import hashlib
 import html
@@ -7,18 +7,17 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import time
-from contextlib import ExitStack
 from datetime import datetime
-from types import SimpleNamespace
 from urllib.parse import unquote
-from uuid import uuid4, UUID
+from uuid import uuid4, UUID, uuid5, NAMESPACE_URL
 from xml.etree import ElementTree
 
 from prova_iam import Lab
+from tools.collaudo.sentinelle import Finder
 from tools.row_model_profiles import load, require
-from tools.site_profile import first_features, ontopia, ontopia_check
+from tools.platform_restart.profile import save as save_private
+from tools.site_profile import first_features, ontopia
 
 PICKER = "/trusted-human/managed-files/"
 REVIEW = "/trusted-human/onboarding/"
@@ -44,11 +43,15 @@ PLAN = dict(fields={KEY:dict(target=dict(node="record", role="LOCAL_KEY", direct
 LIMIT = 1800
 TERM_PLAN = "ouf.csv.term-plan.v1"
 INTEGER = "http://www.w3.org/2001/XMLSchema#integer"
-QUANTITY, ENUM = NEW = ("ampiezza_lunaria", "fascia_lunaria")
+QUANTITY, DURATION, ENUM = NEW = ("ampiezza_lunaria", "durata_lunaria", "fascia_lunaria")
 LABELS = {field:field.replace("_"," ") for field in NEW}
 CONCEPT = "http://www.w3.org/2001/XMLSchema#anyURI"
 ENTRIES = ("Alba", "Vespro")
-UNIT = "metri"
+UNITS = {QUANTITY:"metri", DURATION:"ore"}
+UNKNOWN = "FasciaIgnota"
+COMMENT = "http://www.w3.org/2000/01/rdf-schema#comment"
+CELL_LIMIT = 1_000_000
+FORMATS = ("000000", "dd/mm/yyyy", '"€"0.00', "0.00%")
 
 
 def digest(data):
@@ -71,24 +74,26 @@ class Sample:
     terms = restricted = False
     public_fields = PUBLIC
     held = 2
+    date_reader = "DATE_DMY_V1"
+    faults = False
 
     @property
     def accepted(self):
-        return self.rows[:-self.held]
+        return self.rows[:len(self.rows)-self.held]
 
     @property
     def reason(self):
-        return "KEY_MISSING" if self.held == 1 else "KEY_REPEATED"
+        return "KEY_MISSING" if self.held == 1 or self.terms else "KEY_REPEATED"
 
     @property
     def table_hash(self):
         return digest(csv_bytes(self, derived=True)) if self.sheet else self.digest
 
-    def __init__(self, *, tag=None, terms=False, single=False):
+    def __init__(self, *, tag=None, terms=False, single=False, faults=False):
         # ISTAT codes only. No person, street or municipality names.
         self.name = "prova-"+(tag or uuid4().hex)
         self.filename = self.name+".csv"
-        self.terms = terms
+        self.terms, self.faults = terms, faults
         if terms:
             self.header = [*HEADER[:-1], *NEW, OMIT]
             self.public_fields = [*PUBLIC, *NEW]
@@ -101,15 +106,44 @@ class Sample:
             self.rows.append(["k"+self.name+str(min(i,24)), "via"+tag, cities[i%6],
                               INVALID if not i else f"{i:02}/03/2025", "cap"+tag, "extra"+tag])
             if terms:
-                self.rows[-1][5:5] = [str(140+i), ENTRIES[i%2]]
+                self.rows[-1][5:5] = [str(140+i), str(72-i), ENTRIES[i%2]]
         if self.held == 1:
             self.rows[-1][0] = ""
+        if faults:
+            require(terms, "Campione di riuso")
+            # An unknown concept leaves just that cell empty. An oversized
+            # identity is absent to the classifier, unlike the literal marker.
+            self.rows[0][self.header.index(ENUM)] = UNKNOWN
+            self.rows[-2][0] = "x" * (CELL_LIMIT+1)
+            self.held = 2
+        self.freeze()
+
+    def corrected(self, tag=None):
+        require(self.faults, "Correzione senza anomalie")
+        result = Sample(terms=True,tag=tag)
+        result.rows = [row.copy() for row in self.rows]
+        result.rows[0][self.header.index(ENUM)] = ENTRIES[0]
+        for i in (-2,-1):
+            result.rows[i][0] = "k"+self.name+"nuova"+str(-i)
+        result.held = 0
+        result.freeze()
+        return result
+
+    def freeze(self):
         self.raw = csv_bytes(self)
         self.digest = digest(self.raw)
-        self.hidden = [OMIT, INVALID, "2025-02-31", *[r[1] for r in self.rows[-self.held:]],
-                       *(r[i] for r in self.rows for i in (0,4,-1) if r[i])]
+        self.hidden = [OMIT, INVALID, "2025-02-31", *[r[1] for r in self.rows[len(self.rows)-self.held:]],
+                       *(r[i][:128] for r in self.rows for i in (0,4,-1) if r[i])]
+        if self.faults:
+            self.hidden.append(UNKNOWN)
+
+    def private(self, data):
+        if not hasattr(self,"finder"):
+            self.finder = Finder({str(i):row[4] for i,row in enumerate(self.rows)})
+        require(not self.finder.find(data), "Valore riservato. Verificare i permessi della colonna")
 
     def clean(self, text):
+        self.private(text)
         decoded = html.unescape(unquote(text)).casefold()
         require(not re.search(r"\b"+PRIVATE+r"\b",decoded)
                 and not any(value.casefold() in decoded for value in self.hidden if value),
@@ -139,9 +173,26 @@ def sheets(fmt):
         sample.sheet_name = name
         sample.filename = "tabelle."+fmt
         sample.mime = mime
-        tables.append((name, [*prefix, sample.header, *sample.rows]))
+        sample.date_reader = "DATE_ISO_V1"
+        numeric = []
+        for j, row in enumerate(sample.rows):
+            # The independent expected table is exactly what THS must hash.
+            cells = row.copy()
+            cells[2] = (int(row[2]), 1)
+            if j:
+                row[3] = f"2025-03-{j:02}"
+                cells[3] = ((datetime(2025,3,j)-datetime(1899,12,30)).days, 2)
+            else:
+                cells[3] = row[3] = "2025-02-31"
+            # Exercise unscaled decimals in the service column before exclusion.
+            if j < 2:
+                cells[-1] = ((12.75,3), (0.125,4))[j]
+                row[-1] = ("12.75","0.125")[j]
+            numeric.append(cells)
+        sample.freeze()
+        tables.append((name, [*prefix, sample.header, *numeric]))
         samples.append(sample)
-    raw = encode(tables)
+    raw = encode(tables, FORMATS)
     for sample in samples:
         sample.raw, sample.digest = raw, digest(raw)
     return samples
@@ -168,8 +219,10 @@ def proposals(sample, col):
     expected = [[name, sum(row[n] == name for row in sample.rows)] for name in ENTRIES]
     require(col["ordinal"] == n and col["distinct"] == len(expected) and not col["empty"]
             and col["values"] == expected, "Elenco incompleto o diverso")
-    return [dict(ordinal=sample.header.index(QUANTITY), kind="QUANTITY", label=LABELS[QUANTITY],
-                 description="Ampiezza intera della fascia sintetica", datatype=INTEGER, unit=dict(label=UNIT)),
+    quantities = [dict(ordinal=sample.header.index(field), kind="QUANTITY", label=LABELS[field],
+                       description=LABELS[field]+" della fascia sintetica", datatype=INTEGER, unit=dict(label=unit))
+                  for field,unit in UNITS.items()]
+    return [*quantities,
             dict(ordinal=n, kind="ENUM", label=LABELS[ENUM], vocabularyLabel="Fasce lunarie sintetiche",
                  entries=[dict(sourceIndex=i,label=name,notation=name) for i,name in enumerate(ENTRIES)])]
 
@@ -179,7 +232,7 @@ def term_action(plan, decided):
     state = plan["state"]
     require(plan["contract"] == TERM_PLAN and not any(plan.get(k) for k in
             ("correction","detached","targetStop","reconfirm","pendingDuplicate","publishedDuplicates"))
-            and plan.get("reason") in (None,"WAITING") and plan["itemCount"] == 3+len(ENTRIES),
+            and plan.get("reason") in (None,"WAITING") and plan["itemCount"] == len(NEW)+1+len(ENTRIES),
             "Piano dei significati non utilizzabile")
     require(state in (("PUBLISHING","REFRESHING","DONE") if decided else ("EDITING","PREPARING","READY")),
             "Transizione o seconda decisione")
@@ -221,15 +274,15 @@ def verified_terms(card, leaves):
                 and term["semanticVersion"] == "1.0.0", "Riferimento pubblicato diverso")
         metadata = dict(revisionId=str(UUID(term["revisionId"])), semanticVersion=term["semanticVersion"],
                         label=term["labelIt"], publicationSetId=term["publicationSetId"])
-        if field == QUANTITY:
-            require(term["datatype"] == INTEGER and term["unit"]["label"] == UNIT, "Unita di misura")
+        if field in UNITS:
+            require(term["datatype"] == INTEGER and term["unit"]["label"] == UNITS[field], "Unita di misura")
             metadata.update(datatype=INTEGER,unit=term["unit"])
         else:
             require(term["vocabularyRef"] and term["vocabularyRef"] == leaf["codelist"]["rule"]["target"]["schemeIri"],
                     "Vocabolario diverso")
             metadata.update(datatype=CONCEPT,vocabularyRef=term["vocabularyRef"])
         result[field] = dict(iri=iri,node="record",header=field,term=metadata)
-    require(len({t["iri"] for t in result.values()}) == len({t["term"]["revisionId"] for t in result.values()}) == 2,
+    require(len({t["iri"] for t in result.values()}) == len({t["term"]["revisionId"] for t in result.values()}) == len(NEW),
             "Proprieta non distinte")
     return result
 
@@ -238,6 +291,28 @@ def check_rule(rule, terms):
     for field in NEW:
         require([column for column in rule["columns"] if column["header"] == field] == [terms[field]],
                 "Metadati del significato diversi nella bozza")
+
+
+def term_values(sample, preview):
+    header = preview[0]
+    expected = {r[1]:r for r in sample.accepted}
+    concepts = {}
+    require(len(header) == len(set(header)), "Intestazione duplicata")
+    for row in preview[1:]:
+        require(len(row) == len(header), "Larghezza CSV")
+        values = dict(zip(header,row))
+        source = expected.pop(values[LABEL],None)
+        require(source and all(values[k] == source[sample.header.index(k)] for k in UNITS),
+                "Quantita scambiate o riga duplicata")
+        code = source[sample.header.index(ENUM)]
+        iri = values[ENUM+"_uri"]
+        if code == UNKNOWN:
+            require(not values[ENUM] and not iri, "Voce sconosciuta trasformata in concetto")
+        else:
+            require(values[ENUM] == code and iri and concepts.setdefault(code,iri) == iri, "Voce di elenco diversa")
+    require(not expected and set(concepts) == set(ENTRIES) and len(set(concepts.values())) == len(ENTRIES),
+            "Concetti o righe mancanti")
+    return concepts
 
 
 def feedback(obs, omitted=OMIT):
@@ -303,7 +378,7 @@ def choose(step, previous):
     return one(calls)
 
 
-def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None):
+def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None, date_reader="DATE_DMY_V1"):
     columns = card["meaningReview"]["columns"]
     require([c["title"] for c in columns] == header, "Intestazioni scheda")
     result = []
@@ -322,7 +397,7 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None):
             # Follow the catalog's first compatible proposal. Check the effective leaf before approval.
             options = [opt for opt in col["options"] if (not opened or opt["openable"])
                        and (field != CITY or opt.get("vocabulary") == ontopia.CITIES)
-                       and (field != DATE or opt["reader"] == "DATE_DMY_V1")
+                       and (field != DATE or opt["reader"] == date_reader)
                        and (field != LABEL or opt["describesRecord"])]
             if field in NEW:
                 options = [opt for opt in options if opt["describesRecord"] and opt["label"] == LABELS[field]
@@ -334,14 +409,55 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None):
     return result
 
 
+def sample_tag(root,kind):
+    return digest((load(root/"owner")+":"+kind).encode())[7:39]
+
+
 class Pilot:
-    def __init__(self, root, site, refresh, *, sample=None, reuse=None):
+    # Private lab directory under the existing exclusive lock. No HTTP session,
+    # credentials, original rows or THS views in the checkpoint.
+    fields = ("asset practice analysis unit plan saved first noted approved upload_started "
+              "selector challenge receipt next_step pending handoff chat_rows row_sheet told_rows told_pending "
+              "continuation catalog published_terms concepts lost_decision restarts "
+              "meaning term_job publication preview finished").split()
+    progress_file = next_step = handoff = pending = meaning = term_job = publication = None
+    finished = lost_decision = told_rows = told_pending = False
+
+    def resume(self,root,kind):
+        self.progress_file = root/("percorso-"+kind+".json")
+        self.binding = [ontopia.hash_json(self.batch),self.sample.digest,self.sample.table_hash,self.sample.name]
+        if self.progress_file.exists():
+            state = load(self.progress_file)
+            require(state["binding"] == self.binding and set(state["pilot"]) <= set(self.fields),
+                    "Ripresa di altro campione o installazione")
+            for field,value in state["pilot"].items():
+                if field in ("practice","receipt","pending") and value:
+                    value = tuple(value)
+                setattr(self,field,value)
+
+    def remember(self):
+        if self.progress_file:
+            state = {k:vars(self)[k] for k in self.fields if k in vars(self)}
+            self.sample.private(json.dumps(state,ensure_ascii=False))
+            save_private(self.progress_file,dict(binding=self.binding,pilot=state))
+
+    def command_id(self,operation):
+        return str(uuid5(NAMESPACE_URL,self.sample.digest+"/"+self.sample.name+"/"+operation))
+
+    def attachment(self):
+        # The picker manifest forbids file descriptors. Never send a download
+        # capability in this mode. This probes only the public input boundary.
+        descriptor = dict(file_id="file_"+hashlib.shake_256(self.sample.raw).hexdigest(62)[:123],
+                          download_url=self.base+"/opendata/"+self.sample.name+"/dati.csv",mime_type="text/csv")
+        self.rpc("tools/call",name=UPLOAD,arguments=dict(file=descriptor),expect_error=True)
+
+    def __init__(self, root, site, refresh, *, sample=None, reuse=None, deadline=None):
         self.started = self.last = time.monotonic()
-        self.end = self.started + LIMIT
+        self.end = deadline if deadline is not None else self.started + LIMIT
         self.refresh = lambda: refresh(root/"live")
         self.renew = 0
         self.keys = {}
-        self.sample = sample or Sample(single=True)
+        self.sample = sample or Sample(single=True,tag=sample_tag(root,"base"))
         self.reuse = reuse
 
         self.chat, self.ths, self.anonymous = (Lab(root, site) for _ in range(3))
@@ -352,7 +468,7 @@ class Pilot:
         require(ontopia.file_hash(path) == self.batch["access"]["files"]["authorization.json"], "Piano")
         plan = load(path)
         from tools.site_profile import access
-        metadata = self.chat.send(self.base+"/.well-known/oauth-protected-resource").json()
+        metadata = self.retry(lambda: self.chat.send(self.base+"/.well-known/oauth-protected-resource").json())
         expected = access.oauth(self.chat.issuer, self.base, access.published(load(root/"live/gateway.json")["resources"]))
         require(metadata == json.loads(expected[access.META]), "Metadati MCP")
         self.scopes = metadata["scopes_supported"]
@@ -403,7 +519,7 @@ class Pilot:
                                          self.base+"/login/oauth2/code/ouf-ths", "titolare"))
             self.renew = time.monotonic()+600
 
-    def rpc(self, method, *, expect_error=False, **params):
+    def rpc(self, method, *, expect_error=False, reader=None, **params):
         version = "2026-07-28"
         meta = {"io.modelcontextprotocol/"+k:v for k,v in dict(protocolVersion=version, clientCapabilities={},
                 clientInfo=dict(name="lab",version="1")).items()}
@@ -413,12 +529,26 @@ class Pilot:
             headers["Mcp-Name"] = params["name"]
 
         def send():
-            self.login()
-            r = self.chat.send(self.base+"/mcp", "POST", json=body, headers=self.auth | headers)
+            if reader is None:
+                self.login()
+                r = self.chat.send(self.base+"/mcp", "POST", json=body, headers=self.auth | headers)
+            else:
+                auth = reader.bearer(self.scopes, "lettore")
+                r = reader.send(self.base+"/mcp", "POST", json=body, headers=auth | headers, expected=(403,404))
+                self.sample.private(r.text)
+                if r.status_code in (403,404):
+                    return
             raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
             result = json.loads(raw)
+            # Even errors and the unstructured half of an MCP reply are chat.
+            self.sample.private(raw)
             if not first_features.enabled("tableReview"):
                 require("/trusted-human/table-review/" not in json.dumps(result), "Rinvio MCP a table-review")
+            if reader is not None:
+                require(result.get("id") == body["id"] and result.get("result",{}).get("isError") is True
+                        and not result["result"].get("structuredContent",{}).get("analysisId"),
+                        "Il lettore ha aperto l'analisi del titolare")
+                return
             if expect_error:
                 require(result.get("id") == body["id"] and
                         (result.get("error", {}).get("code") == -32602 or
@@ -472,6 +602,12 @@ class Pilot:
         def send():
             r = self.ths.send(self.base+path, "POST", headers=headers, **args)
             require(r.status_code in ((201,) if upload else (200,202)), "Risposta THS")
+            if path.endswith("/term-plan/decision") and self.sample.terms:
+                # The server accepted the request. Lose its answer before decoding
+                # any body and take the same recovery branch as a transport loss.
+                self.lost_decision = True
+                self.remember()
+                raise TimeoutError
             return r.json()
         # The picker is single use. Recover an uncertain upload via its offered status.
         if upload:
@@ -487,6 +623,19 @@ class Pilot:
                 return send()
             except TimeoutError:
                 return self.get(path.rsplit("/",1)[0])
+        if path.endswith("/continue-visible"):
+            try:
+                return send()
+            except TimeoutError:
+                url = path.rsplit("/",1)[0]
+                card = self.get(url)["card"]
+                progress = card["progress"]
+                require(card["challenge_id"] == url.rsplit("/",1)[1] and
+                        all(progress[k] == v for k,v in self.continuation.items() if k != "anomalyReviewPending"),
+                        "Ricevuta delle anomalie cambiata")
+                if progress["anomalyReviewPending"]:
+                    raise
+                return {k:progress[k] for k in self.continuation}
         if path.endswith(("/changes", "/confirm")):
             # These decisions have no commandKey. Read the challenge after a lost response.
             def decide():
@@ -505,15 +654,32 @@ class Pilot:
 
     def human(self, human):
         picker = human["decisionKind"] == "CHOOSE_FILE"
-        require(picker or human["decisionKind"] == "APPROVE_OR_REJECT", "Azione THS")
+        require(picker or human["decisionKind"] in ("APPROVE_OR_REJECT","RECHECK"), "Azione THS")
         prefix = PICKER+"?handoff=" if picker else REVIEW+"?challenge="
         url = human["reviewUrl"]
         require(url.startswith(self.base+prefix), "Origine THS")
         ref = str(UUID(url[len(self.base+prefix):]))
         self.get(prefix+ref, page=True)
+        if human["decisionKind"] == "RECHECK":
+            require(self.approved and ref == self.challenge, "Riesame di altra pratica")
+            path = REVIEW+"api/"+ref
+            view = self.get(path)
+            progress = visible_progress(self,view)
+            if getattr(self,"continuation",None) and progress.get("anomalyReviewPending") is False:
+                require(all(progress[k] == v for k,v in self.continuation.items()), "Ripresa anomalie diversa")
+                return
+            require(progress.get("anomalyReviewPending") is True, "Nessuna anomalia da riesaminare")
+            self.continuation = dict(practiceRef=self.practice[1],revision=progress["revision"],
+                                     outcomeReceiptRef=str(UUID(progress["outcomeReceiptRef"])),
+                                     anomalyReviewPending=False)
+            self.remember()
+            reply = self.post(path+"/continue-visible",view,dict(expectedVersion=progress["lockVersion"],
+                              revision=progress["revision"],outcomeReceiptRef=progress["outcomeReceiptRef"]))
+            require(reply == self.continuation, "Ricevuta riesame anomalie")
+            self.mark("anomalie")
+            return
         if picker:
             require(not self.upload_started, "Secondo upload")
-            self.upload_started = True
             self.mark("selettore")
             path = PICKER+"upload?handoff="+ref
             session = self.get(PICKER+"session")
@@ -524,11 +690,15 @@ class Pilot:
                 self.choice = excel_choice(self.sample, preview)
             else:
                 require(preview["columns"] == self.sample.header, "Intestazioni anteprima CSV")
+            self.upload_started = True
+            self.handoff = None
+            self.remember()  # after an interruption read the offered status, never reuse the picker
             answer = self.post(path, session, self.sample.raw, upload=True)
             if answer:
                 require(answer["status"] == "STAGED" and answer["mediaType"] == "text/csv", "Staging CSV")
                 self.asset = str(UUID(answer["assetId"]))
             self.mark("upload")
+            self.remember()
         else:
             self.review(ref)
 
@@ -551,8 +721,7 @@ class Pilot:
                 and source["observed"]["rowCount"] == len(self.sample.rows)
                 and source["projection"]["header"] == self.sample.header, "Profilo CSV")
         if new_catalog:
-            # Follow only the replacement offered on the page. A separate
-            # read-only Semantic receipt will corroborate this public pin.
+            # Follow only the replacement offered on the page.
             pin = model["catalog"]
             require(pin["publicationSetId"] != self.catalog["publicationSetId"]
                     and pin["hash"].removeprefix("sha256:") != self.catalog["catalogHash"].removeprefix("sha256:"),
@@ -567,33 +736,68 @@ class Pilot:
         return view
 
     def review(self, ref):
-        view = self.card(ref)
-        card = view["card"]
-        if self.sample.terms:
-            require(not self.approved and self.saved is None, "Seconda revisione dei termini")
-            ref, view = self.terms(ref, view)
+        if not self.meaning:
+            if self.term_job:
+                ref, view = self.terms(ref,None)
+            else:
+                view = self.card(ref)
+                if self.sample.terms:
+                    require(not self.approved and self.saved is None, "Seconda revisione dei termini")
+                    ref, view = self.terms(ref, view)
             card = view["card"]
-        first = self.saved is None and not self.sample.terms
-        require(first or self.sample.terms or self.noted and ref != self.first and not self.approved, "Riesame senza nota")
-        columns = selections(card, self.saved, self.sample.header, self.sample.public_fields, self.reuse)
-        if first:
-            self.first = ref
-            self.mark("analisi")
-            # Save the other decisions before asking about the service annotation.
-            columns = columns[:-1]
-        command = dict(contract="ouf.csv-meaning-selection.v1", configurationHash=card["configuration_hash"],
-                       expectedVersion=card["lockVersion"], commandKey=str(uuid4()), complete=not first, columns=columns)
-        while True:
+            first = self.saved is None and not self.sample.terms
+            require(first or self.sample.terms or self.noted and ref != self.first and not self.approved,
+                    "Riesame senza nota")
+            columns = selections(card,self.saved,self.sample.header,self.sample.public_fields,
+                                 self.reuse,self.sample.date_reader)
+            if first:
+                self.first = ref
+                self.mark("analisi")
+                columns = columns[:-1]
+            command = dict(contract="ouf.csv-meaning-selection.v1", configurationHash=card["configuration_hash"],
+                           expectedVersion=card["lockVersion"], commandKey=self.command_id(ref+"/meanings"),
+                           complete=not first, columns=columns)
+            self.meaning = dict(ref=ref,command=command)
+            self.remember()
+        else:
+            ref, command = self.meaning["ref"], self.meaning["command"]
+            first,columns = not command["complete"],command["columns"]
+            view = self.get(REVIEW+"api/"+ref)
+        reply = self.meaning.get("reply")
+        while reply is None:
             reply = self.post(REVIEW+"api/"+ref+"/meanings", view, command)
             if reply["state"] != "VERIFYING":
                 break
             self.pause(max(5, reply.get("retryAfter",0)))
+            reply = None
+        self.meaning["reply"] = reply
+        self.remember()
         if first:
             require(reply["state"] == "SAVED" and reply["confirmed"] == len(columns), "Scelte parziali")
             self.saved = [{k:v for k,v in c.items() if k != "ordinal"} for c in columns]
         else:
             require(reply["state"] == "IN_REVIEW", "Verifica significati")
             ref = str(UUID(reply["challengeId"]))
+        # A previous process may have sent the one human decision.
+        if "decision" in self.meaning:
+            view = self.get(REVIEW+"api/"+ref)
+            card = view["card"]
+            progress = card["progress"]
+            if progress["state"] != "IN_REVIEW":
+                proof = self.meaning["decision"]
+                require(card["challenge_id"] == ref and card["configuration_hash"] == proof["configurationHash"]
+                        and progress["revision"] == self.meaning["revision"]
+                        and (progress["sourceId"],progress["onboardingVersionId"]) == self.practice
+                        and progress["lockVersion"] >= proof["expectedVersion"]+1, "Ripresa di altra decisione")
+                if first:
+                    require(progress["state"] == "CHANGES_REQUESTED" and feedback(progress,self.sample.header[-1]),
+                            "Nota non recuperata")
+                else:
+                    require(progress["challengeStatus"] == "CONFIRMED", "Conferma non recuperata")
+                    self.challenge, self.approved = ref,True
+                    self.mark("conferma")
+                self.meaning = None
+                return
         view = self.card(ref)
         card = view["card"]
         require(card["lockVersion"] == reply["version"], "Versione scheda")
@@ -601,10 +805,13 @@ class Pilot:
         if first:
             selections(card, self.saved, self.sample.header, self.sample.public_fields)
             note = dict(section="FIELD", target=self.sample.header[-1], comment=NOTE)
+            self.meaning.update(decision=proof,revision=card["progress"]["revision"])
+            self.remember()
             result = self.post(REVIEW+"api/"+ref+"/changes", view, dict(proof, reviewFeedback=[note]))
             require(result["state"] == "CHANGES_REQUESTED" and result["onboardingVersionId"] == self.practice[1]
                     and result["lockVersion"] == card["lockVersion"]+1 and feedback(result, self.sample.header[-1]),
                     "Modifica non registrata")
+            self.meaning = None
             self.mark("modifiche")
             return
         model = card["rowModel"]
@@ -619,7 +826,7 @@ class Pilot:
                 and leaves[LABEL]["target"]["propertyIri"] == ontopia.ONTO+"CLV/fullAddress"
                 and leaves[PRIVATE]["target"]["propertyIri"] == ontopia.ONTO+"CLV/postCode"
                 and leaves[CITY]["target"]["propertyIri"] == ontopia.ONTO+"CLV/hasCity"
-                and leaves[DATE]["reader"] == "DATE_DMY_V1" and leaves[CITY]["codelist"], "Piano finale")
+                and leaves[DATE]["reader"] == self.sample.date_reader and leaves[CITY]["codelist"], "Piano finale")
         if self.sample.restricted:
             require(all(v["dataAccessLabel"] == "RESTRICTED" for v in leaves.values()
                         if v["action"] != "EXCLUDE"), "Accesso non riservato")
@@ -629,8 +836,20 @@ class Pilot:
                 require(self.published_terms == self.reuse, "Revisione non riutilizzata")
                 empty_plan(self.get(REVIEW+"api/"+ref+"/term-plan"))
         outcome = card["progress"]["rowOutcome"]
-        require(outcome["entered"] == len(self.sample.accepted) and outcome["held"] == self.sample.held and
-                dict(code=self.sample.reason, count=self.sample.held) in outcome["reasons"], "Quarantena")
+        reasons = [dict(code=self.sample.reason,count=self.sample.held)] if self.sample.held else []
+        require(outcome["rows"] == len(self.sample.rows) and outcome["entered"] == len(self.sample.accepted)
+                and outcome["held"] == self.sample.held and outcome["reasons"] == reasons, "Quarantena")
+        if self.sample.terms:
+            sheet = self.get(REVIEW+"api/"+ref+"/rows")
+            self.row_sheet = {k:sheet[k] for k in ("rows","held","entered","relations") if k in sheet}
+            if self.sample.faults:
+                cells = {item["row"]:item["cells"][0] for group in sheet["groups"] if group["held"]
+                         for item in group["shown"]}
+                require(cells[len(self.sample.rows)-1] == "" and cells[len(self.sample.rows)-2].endswith("…"),
+                        "Chiave vuota o cella oltre misura non riconosciuta")
+            actual = {item["row"] for group in sheet["groups"] if group["held"]
+                      for item in group["shown"]}
+            require(actual == set(range(len(self.sample.accepted),len(self.sample.rows))), "Righe in quarantena diverse")
         ready = {f for c in card.get("linksChoice",[]) if not c["local"] and not c["missing"] for f in c["fields"]}
         if ready:
             proof["shownLinkOrdinals"] = [i for i,f in enumerate(self.sample.header) if f in ready]
@@ -638,20 +857,41 @@ class Pilot:
                 and re.fullmatch("sha256:[0-9a-f]{64}",card.get("termReviewFingerprint","")), "Termini")
         proof["termReviewFingerprint"] = card["termReviewFingerprint"]
         self.mark("riesame")
+        self.meaning.update(decision=proof,revision=card["progress"]["revision"])
+        self.remember()
         result = self.post(REVIEW+"api/"+ref+"/confirm", view, dict(proof, consentExpiresAt=None))
-        require(result["state"] == "APPROVED" and result["lockVersion"] == card["lockVersion"]+1
+        require((result["state"] == "APPROVED" and result["lockVersion"] == card["lockVersion"]+1
+                 or result.get("challengeStatus") == "CONFIRMED" and result["lockVersion"] >= card["lockVersion"]+1)
                 and all(result[k] == card["progress"][k] for k in
                         ("sourceId","onboardingVersionId","basisHash","configurationHash","receiptRef","revision","profileHash")),
                 "Ricevuta conferma")
+        self.meaning = None
         self.challenge = ref
         self.approved = True
         self.mark("conferma")
 
 
+    def chat_counts(self, message):
+        # MCP can shorten the message. Keep evidence of the counts only.
+        for entered,held in re.findall(r"Righe(?: del file)?: (\d+) caricat[ae], (\d+) ferm[ae]\.",message):
+            require((int(entered),int(held)) == (len(self.sample.accepted),self.sample.held),
+                    "Conteggio delle righe in chat diverso dal campione")
+            self.told_rows = True
+        for long,short in re.findall(r"Valori dubbi al caricamento: (\d+)\.|\b(\d+) valor[ei] dubb(?:io|i)\.",message):
+            require(int(long or short) == int(self.sample.faults), "Conteggio dei valori dubbi in chat")
+            self.told_pending = True
+
     def follow(self, reopen=False):
         step = (dict(tool=READ, arguments=dict(analysisId=self.analysis, view="ROW_MODEL")) if reopen
                 else dict(tool=UPLOAD, arguments={}))
         selector = pending = None
+        if not reopen and self.next_step:
+            step, pending = self.next_step, self.pending
+            selector = getattr(self,"selector",None)
+            if self.handoff:
+                self.human(self.handoff)
+                self.handoff = None
+                self.remember()
         while True:
             name, args = step["tool"], step["arguments"]
             require(name in self.tools & TOOLS, "Strumento fuori manifesto")
@@ -686,6 +926,9 @@ class Pilot:
             body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
             obs = (body.get("observation") or {}) if name == WAIT else body
             data = obs.get("data") or {}
+            for part in (obs,data):
+                if "rowOutcome" in part:
+                    self.chat_rows = part["rowOutcome"]
             if data.get("practiceRef") and data.get("sourceId"):
                 pair = data["sourceId"], data["practiceRef"]
                 require(self.practice in (None,pair) and self.analysis in (None,obs["analysisId"]),
@@ -696,6 +939,26 @@ class Pilot:
                 self.noted = True
                 self.mark("nota")
             nxt = body["next"]
+            if self.sample.terms and self.approved:
+                self.chat_counts(nxt.get("userMessage") or "")
+            if nxt["action"] == "BLOCKED" and nxt.get("reasonCode") in (
+                    "CSV_RUN_HELD","CSV_INVALID","CSV_BLOCKED","CSV_LOT_STOPPED",
+                    "EXECUTION_BLOCKED","HELD","REJECTED","REVOKED","CANCELLED"):
+                # B134. Do not follow a stale tool alternative or echo untrusted text.
+                message = nxt.get("userMessage")
+                require(isinstance(message,str) and len(message.split()) >= 5 and message != message.upper(),
+                        "Fermo definitivo senza motivo leggibile. Verificare la scheda THS")
+                invalid = "contenuto non" in message.casefold() and "valid" in message.casefold()
+                if nxt["reasonCode"] in ("CSV_INVALID","CSV_RUN_HELD"):
+                    require(invalid, "Contenuto non valido senza motivo leggibile. Verificare la scheda THS")
+                if nxt["reasonCode"] == "EXECUTION_BLOCKED":
+                    require(invalid or any(cause in message.casefold() for cause in (
+                        "conflitto","rifiutato","cambiato","diverso","scaduto","revocata",
+                        "non sono coerenti","sostituito","non è più")),
+                        "Fermo definitivo senza motivo leggibile. Verificare la scheda THS")
+                if invalid:
+                    raise ValueError("Caricamento fermo. Il contenuto non e valido. Verificare il file")
+                raise ValueError("Caricamento fermo. Consultare il motivo in chat e verificare la scheda THS")
             if nxt["action"] == "DONE":
                 require(not result.get("isError") and selector and nxt["outcome"] == "SUCCEEDED", "Fine prematura")
                 if name == WAIT and "lotId" not in obs:
@@ -703,13 +966,21 @@ class Pilot:
                     step = dict(tool=SEARCH, arguments=selector)
                     continue
                 require(obs["publicationRef"] == selector["publicationRef"] and obs["state"] == "VISIBLE"
-                        and obs["count"] == len(self.sample.accepted) and obs["sequenceNo"] > 0
+                        and type(obs["count"]) is int and obs["count"] == len(self.sample.accepted)
+                        and type(obs.get("heldRows")) is int and obs["heldRows"] == self.sample.held
+                        and type(obs["sequenceNo"]) is int and obs["sequenceNo"] == 1
                         and re.fullmatch("sha256:[0-9a-f]{64}", obs["visibleHash"]), "Ricevuta UDP")
                 receipt = (selector["sourceId"], obs["publicationRef"], str(UUID(obs["lotId"])),
                            obs["sequenceNo"], obs["visibleHash"], obs["count"])
                 require(self.receipt in (None,receipt), "Lotto cambiato alla riapertura")
+                if self.sample.terms:
+                    check_quarantine(self.sample,self.chat_rows,self.row_sheet,obs)
+                    require(not self.sample.held or self.told_rows, "Righe caricate e ferme non dette in chat")
+                    require(not self.sample.faults or self.told_pending, "Valori dubbi non detti in chat")
                 self.receipt = receipt
+                self.next_step = None
                 self.mark("riapertura" if reopen else "visibile")
+                self.remember()
                 return
             step = choose(nxt, self.plan)
             if result.get("isError") and step["tool"] == DECIDE:
@@ -725,11 +996,33 @@ class Pilot:
                     require(name == WAIT and (step["tool"],step["arguments"]) == pending, "Comando cambiato")
                     pending = None
             humans = [o["human"] for o in [nxt, *nxt.get("alternatives",[])] if o.get("human")]
+            if not reopen:
+                self.next_step = dict(tool=step["tool"],arguments=step["arguments"])
+                self.pending = pending
             if humans:
                 require(len(humans) == 1 and not reopen and step["tool"] in (WAIT,READ,UPLOAD+".status",
                         "source.onboarding.read"), "Continuazione THS")
-                self.human(humans[0])
+                self.handoff = humans[0]
+                self.remember()
+                self.human(self.handoff)
+                self.handoff = None
+            if not reopen:
+                self.remember()
             self.pause(step.get("pollAfterSeconds",nxt.get("pollAfterSeconds",0)))
+
+    def denied_chat(self):
+        self.rpc("tools/call",reader=Lab(self.ths.root,self.ths.site),name=READ,
+                 arguments=dict(analysisId=self.analysis,view="ROW_MODEL"))
+
+    def denied_reader(self):
+        reader = Lab(self.ths.root,self.ths.site)
+        reader.send(reader.login(self.base+"/oauth2/authorization/ouf-ths",
+                                 self.base+"/login/oauth2/code/ouf-ths","lettore"))
+        response = reader.send(self.base+REVIEW+"api/"+self.challenge+"/values?from=0",
+                               headers={"Accept":"application/json"},expected=(403,404))
+        self.sample.private(response.content)
+        self.sample.private(json.dumps(dict(response.headers)))
+        require(response.status_code in (403,404), "Il lettore ha aperto le celle del titolare")
 
     def protected(self):
         query = "?practice="+str(UUID(self.practice[1]))
@@ -743,6 +1036,7 @@ class Pilot:
             rows = list(zip(rows,page["groups"]))
         if not self.sample.restricted:
             self.sample.contents(rows)
+        self.sample.private(json.dumps(page))
         self.sample.clean(json.dumps(rows))
         self.mark("protetta")
 
@@ -760,8 +1054,13 @@ class Pilot:
         practice = self.practice[1]
         page = self.state(lambda p: True)
         form, state = page["form"], page["state"]
-        require(not state.get("published") and not page.get("cardHash") and not form["person"]
-                and not form["organization"], "Pubblicazione inattesa")
+        if self.publication and self.publication.get("approvedHash"):
+            if not state.get("published"):
+                require(page.get("cardHash") == self.publication["approvedHash"], "Bozza cambiata alla ripresa")
+                self.approve_open(page)
+            return self.verify_live()
+        require(not state.get("published") and (self.publication or not page.get("cardHash"))
+                and not form["person"] and not form["organization"], "Pubblicazione inattesa")
         columns, accepted = [], []
         for c in form["columns"]:
             if c["field"] not in self.sample.public_fields:
@@ -781,17 +1080,20 @@ class Pilot:
                        office=next(iter(form["offices"])), frequency="IRREG", theme="REGI",
                        territorial="YES", hvd="NO", category="", answer="THINGS",
                        reason="Solo indirizzi sintetici senza persone", rows=[], columns=columns, accepted=accepted)
-        command = str(uuid4())
-        prepared = self.post(OPEN+"/prepare", page, dict(practice=practice, commandId=command, input=answers,
-                  removed=[], draftVersion=page["draftVersion"], baseHash=state["stateHash"],
-                  baseNumber=state["number"], visibilityHash=page["visibilityHash"]))
-        require(prepared["commandId"] == command, "Ricevuta bozza")
+        if not self.publication:
+            self.publication = dict(practice=practice, commandId=self.command_id("prepare"), input=answers,
+                                    removed=[],draftVersion=page["draftVersion"],baseHash=state["stateHash"],
+                                    baseNumber=state["number"],visibilityHash=page["visibilityHash"])
+            self.remember()
+        if not page.get("cardHash"):
+            prepared = self.post(OPEN+"/prepare",page,self.publication)
+            require(prepared["commandId"] == self.publication["commandId"], "Ricevuta bozza")
         page = self.state(lambda p: p.get("cardHash"))
         if self.sample.terms:
             check_rule(page["rule"],self.published_terms)
         draft = page["state"]["draft"]
         require(page["ready"] and page["input"] == answers and draft["rows"] == self.receipt[-1]
-                and not draft["toDecide"], "Bozza internet")
+                and draft["notIncluded"] == self.sample.held and draft["toDecide"] == 0, "Bozza internet")
         preview = self.post(OPEN+"/preview", page, dict(practice=practice, cardHash=page["cardHash"],
                             draftHash=draft["draftHash"], part="FILE", cursor=None))
         require(not preview["nextCursor"] and preview["draftHash"] == draft["draftHash"], "Anteprima")
@@ -803,26 +1105,53 @@ class Pilot:
             if row[preview["header"].index(LABEL)] == self.sample.rows[0][1]:
                 require(not row[preview["header"].index(DATE)], "Data non valida")
         if self.sample.terms:
-            header = preview["header"]
-            expected = {r[1]: r[5:7] for r in self.sample.accepted}
-            concepts = {}
-            for row in self.preview[1:]:
-                number, code = expected[row[header.index(LABEL)]]
-                iri = row[header.index(ENUM+"_uri")]
-                require(row[header.index(QUANTITY)] == number and iri and concepts.setdefault(code,iri) == iri,
-                        "Numero o concetto non materializzato")
-            require(len(set(concepts.values())) == len(ENTRIES), "Concetti distinti attesi")
+            self.concepts = term_values(self.sample,self.preview)
+            if self.reuse:
+                require(self.concepts == self.previous_concepts, "Concetti diversi al riuso")
         self.sample.contents(self.preview[1:])
         self.sample.clean(json.dumps(self.preview))
         self.mark("anteprima")
-        command = str(uuid4())
+        self.publication["approvedHash"] = page["cardHash"]
+        self.remember()
+        self.approve_open(page)
+        self.verify_live()
+
+    def approve_open(self,page):
+        command = self.command_id("decide")
+        practice = self.practice[1]
         approved = self.post(OPEN+"/decide", page, dict(practice=practice, commandId=command,
                                            cardHash=page["cardHash"], decision="APPROVE"))
         require(approved["commandId"] == command, "Ricevuta pubblicazione")
+
+    def verify_live(self):
         live = self.state(lambda p: p["state"].get("published"))["state"]
         require(live["status"] == "ACTIVE" and live["published"]["rows"] == self.receipt[-1]
+                and live["published"]["notIncluded"] == self.sample.held
                 and live["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Stato internet")
         self.mark("pubblicazione")
+
+    def rdf(self, graph):
+        by_id = {node["@id"]:node for node in graph}
+        require(len(by_id) == len(graph), "Oggetto RDF duplicato")
+        for field,unit in UNITS.items():
+            prop = by_id[self.published_terms[field]["iri"]]
+            require([v["@value"] for v in prop[COMMENT]] == ["Unità di misura in "+unit],
+                    "Unita RDF scambiata")
+        expected = {r[1]:r for r in self.sample.accepted}
+        for node in graph:
+            addresses = node.get(ontopia.ONTO+"CLV/fullAddress")
+            if not addresses:
+                continue
+            row = expected.pop(addresses[0]["@value"],None)
+            require(row and len(addresses) == 1, "Indirizzo RDF inatteso")
+            for field in UNITS:
+                values = node[self.published_terms[field]["iri"]]
+                require(values == [{"@type":INTEGER,"@value":row[self.sample.header.index(field)]}],
+                        "Quantita RDF diversa")
+            concept = self.concepts.get(row[self.sample.header.index(ENUM)])
+            require(node.get(self.published_terms[ENUM]["iri"],[]) == ([{"@id":concept}] if concept else []),
+                    "Concetto RDF diverso")
+        require(not expected, "Righe RDF mancanti")
 
     def public(self):
         name = self.sample.name
@@ -843,7 +1172,10 @@ class Pilot:
             text = self.retry(read)
             self.sample.clean(text)
             if kind == "jsonld":
-                self.sample.clean(json.dumps(json.loads(text), ensure_ascii=False))
+                graph = json.loads(text)
+                self.sample.clean(json.dumps(graph,ensure_ascii=False))
+                if self.sample.terms and "/dati." in path:
+                    self.rdf(graph)
             if kind == "rdf":
                 ElementTree.fromstring(text)
             if "/dati." in path:
@@ -856,7 +1188,12 @@ class Pilot:
                 if path == name or path.startswith("catalogo."):
                     require(all(name+"/dati."+ext in text for ext in ("csv","jsonld","ttl")), "Distribuzioni")
                 if path == name:
-                    require(DATE+" (1 cella non riconosciuta)" in text, "Conteggio data")
+                    require(f"{len(self.sample.accepted)} righe, {self.sample.held} righe non incluse" in text,
+                            "Conteggio esportazione")
+                    if self.sample.terms:
+                        check_fields(text,self.sample,self.published_terms)
+                    else:
+                        require(DATE+" (1 cella non riconosciuta)" in text, "Conteggio data")
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 
@@ -870,54 +1207,81 @@ def restart_service(pilot, root, lab, name, containers):
     require(cid in containers and doc["State"]["Running"] and doc["Image"] == plan["ci"]["imageId"]
             and doc["Config"]["Labels"]["ouf.install.plan"] == load(root/(name+".approval"))["stamp"],
             "Servizio estraneo")
-    lab.docker("restart", "--time", "15", cid, timeout=30)
+    if not hasattr(pilot,"restarts"):
+        pilot.restarts = {}
+    before = pilot.restarts.setdefault(name,[cid,doc["State"]["StartedAt"]])
+    require(before[0] == cid, "Container cambiato durante la ripresa")
+    pilot.remember()
+    if doc["State"]["StartedAt"] == before[1]:
+        lab.docker("restart", "--time", "15", cid, timeout=30)
     pilot.retry(lambda: lab.health(installed, name))
     current = rt.inspect(plan["container"])
-    require(current["Id"] == cid and current["State"]["StartedAt"] != doc["State"]["StartedAt"], "Riavvio")
+    require(current["Id"] == cid and current["State"]["StartedAt"] != before[1], "Riavvio")
 
 
 class TermPilot(Pilot):
-    def __init__(self, root, site, lab, previous=None):
-        super().__init__(root, site, lab.refresh, sample=Sample(terms=True),
-                         reuse=previous.published_terms if previous else None)
+    def __init__(self, root, site, lab, previous=None, *, sample=None, deadline=None):
+        super().__init__(root, site, lab.refresh, sample=sample or Sample(terms=True,faults=bool(previous)),
+                         reuse=previous.published_terms if previous else None, deadline=deadline)
         self.root, self.lab = root, lab
         if previous:
             self.catalog = previous.catalog
+            self.previous_concepts = previous.concepts
 
     def terms(self, ref, view):
         url = REVIEW+"api/"+ref+"/term-plan"
         plan = self.get(url)
-        empty_plan(plan)
+        if self.term_job:
+            require(self.term_job["ref"] == ref, "Sfida dei significati diversa")
+            if plan["state"] != "DONE":
+                view = self.card(ref)
+        else:
+            empty_plan(plan)
         if self.reuse:
             return ref, view
-        offered = view["card"]["meaningReview"]["columns"]
-        require([c["title"] for c in offered] == self.sample.header
-                and all(not c["options"] for c in offered if c["title"] in NEW)
-                and any(c["options"] for c in offered if c["title"] in PUBLIC),
-                "Servono due colonne senza proposta e una scheda esistente")
-        require(plan["canPropose"] and plan["canSearch"] and plan["canReview"] and plan["canPublish"],
-                "Permessi proposta")
-
         def command(path, payload):
-            return self.post(url+path, view, dict(contract=TERM_PLAN, requestId=str(uuid4()),
+            key = url+path+"/"+str(plan["version"])+"/"+json.dumps(payload,sort_keys=True)
+            return self.post(url+path, view, dict(contract=TERM_PLAN, requestId=self.command_id(key),
                              expectedVersion=plan["version"], **payload))
 
-        for label in LABELS.values():
-            result = command("",dict(query=label))
-            empty_plan(result)
-            require(not any(item["label"].casefold() == label for item in result["results"]),
-                    "Significato gia pubblicato")
-        values = self.get(REVIEW+"api/"+ref+"/values?from="+str(self.sample.header.index(ENUM)))
-        columns = proposals(self.sample,values["columns"][0])
-        plan = command("",dict(columns=columns))
-        identity = str(UUID(plan["planId"]))
-        decided = False
+        if not self.term_job:
+            offered = view["card"]["meaningReview"]["columns"]
+            require([c["title"] for c in offered] == self.sample.header
+                    and all(not c["options"] for c in offered if c["title"] in NEW)
+                    and any(c["options"] for c in offered if c["title"] in PUBLIC),
+                    "Servono tre colonne senza proposta e una scheda esistente")
+            require(plan["canPropose"] and plan["canSearch"] and plan["canReview"] and plan["canPublish"],
+                    "Permessi proposta")
+            for label in LABELS.values():
+                result = command("",dict(query=label))
+                empty_plan(result)
+                require(not any(item["label"].casefold() == label for item in result["results"]),
+                        "Significato gia pubblicato")
+            values = self.get(REVIEW+"api/"+ref+"/values?from="+str(self.sample.header.index(ENUM)))
+            self.term_job = dict(ref=ref,columns=proposals(self.sample,values["columns"][0]))
+            self.remember()
+        columns = self.term_job["columns"]
+        if not plan["version"]:
+            empty_plan(plan)
+            plan = command("",dict(columns=columns))
+        identity = self.term_job.setdefault("id",str(UUID(plan["planId"])))
+        decided = plan["state"] in ("PUBLISHING","REFRESHING","DONE")
+        if decided:
+            require(plan.get("choice") == "APPROVED" and plan["hash"] == self.term_job["hash"],
+                    "Decisione ripresa diversa")
+            if not self.term_job.get("restarted"):
+                self.interrupt()
+                self.term_job["restarted"] = True
+                self.remember()
+                view = self.card(ref)
+                plan = self.get(url)
         while True:
             require(plan["planId"] == identity and plan["originalChallenge"] == ref
                     and (plan["state"] == "DONE" or plan["columns"] == columns), "Gruppo cambiato")
             action, payload = term_action(plan, decided)
             if action == "done":
                 replacement = str(UUID(plan["replacementChallengeId"]))
+                self.term_job = None
                 self.mark("significati")
                 return replacement, self.card(replacement,new_catalog=True)
             if action == "get":
@@ -927,9 +1291,16 @@ class TermPilot(Pilot):
             if plan.get("reason") == "WAITING":
                 self.pause(max(1,datetime.fromisoformat(plan["retryAt"]).timestamp()-time.time()))
             previous = plan["version"]
-            plan = command(action,payload)
-            require(plan["version"] > previous or plan.get("reason") == "WAITING", "Piano fermo")
             if action == "/decision":
+                self.term_job["hash"] = payload["expectedContentHash"]
+            self.remember()
+            plan = command(action,payload)
+            require(plan["version"] > previous or plan.get("reason") == "WAITING"
+                    or action == "/decision" and plan["state"] == "READY", "Piano fermo")
+            if action == "/decision":
+                if plan["state"] == "READY" and plan["version"] == previous:
+                    # No effect on the page. A new process can reconcile the same request ID.
+                    raise TimeoutError("Attesa decisione del gruppo")
                 require(plan["state"] == "PUBLISHING" and plan["choice"] == "APPROVED"
                         and plan["hash"] == payload["expectedContentHash"], "Decisione non acquisita")
                 decided = True
@@ -937,9 +1308,25 @@ class TermPilot(Pilot):
                 # Login and CSRF are fresh. Only the server knows the next operation.
                 view = self.card(ref)
                 restored = self.get(url)
-                require(restored == plan, "Decisione persa al riavvio")
+                require(restored["planId"] == identity and restored["hash"] == plan["hash"]
+                        and restored["choice"] == "APPROVED" and restored["version"] >= plan["version"],
+                        "Decisione persa al riavvio")
+                self.term_job["restarted"] = True
+                self.remember()
                 plan = restored
                 self.mark("ripresa")
+
+    def human(self,human):
+        publication = self.sample.faults and human["decisionKind"] == "APPROVE_OR_REJECT"
+        if not (publication and self.approved):
+            super().human(human)
+        if publication and self.approved:
+            # Restart between confirmation and visibility.
+            # The next operation is the already offered wait, with no new approval.
+            containers = set(self.lab.docker("ps","-q","--no-trunc").splitlines())
+            restart_service(self,self.root,self.lab,"onboarding",containers)
+            self.ths = Lab(self.root,self.ths.site)
+            self.renew = 0
 
     def interrupt(self):
         containers = set(self.lab.docker("ps","-q","--no-trunc").splitlines())
@@ -951,48 +1338,82 @@ class TermPilot(Pilot):
         self.discover()
 
 
-def check_catalog(batch, catalog, terms):
-    """The new group supersedes the D-180 head. Check the live ACK and active revisions."""
-    original = batch["ontopia"]
-    row = ontopia_check.query("lab_semantic",batch["receipts"]["semantic"],TERM_CATALOG,
-                              tenant=original["tenant"],iris=json.dumps([v["iri"] for v in terms.values()]))
-    require(row and row["state"] == "ACKED" and row["destination"] == original["destinationSha256"]
-            and row["epoch"] > original["epoch"] and row["publicationSetId"] != original["publicationSetId"]
-            and row["catalogHash"] != original["catalogHash"], "Nuovo catalogo non consegnato")
-    require(row["active"] == {v["iri"]:v["term"]["revisionId"] for v in terms.values()}
-            and row["publicationSetId"] == catalog["publicationSetId"]
-            and row["catalogHash"].removeprefix("sha256:") == catalog["catalogHash"].removeprefix("sha256:"),
-            "Revisioni o catalogo Semantic diversi dalla scheda")
+def check_fields(text,sample,terms):
+    for field in (DATE,*NEW):
+        rows = re.findall(r'<th scope="row">'+re.escape(field)+r'</th>(.*?)</tr>',text,re.S)
+        require(len(rows) == 1, "Campo assente dal catalogo")
+        row = html.unescape(rows[0])
+        unread = field == DATE or field == ENUM and sample.faults
+        counts = re.findall(r"\(([0-9]+) cell[ae] non riconosciut[ae]\)",row)
+        require(counts == (["1"] if unread else []), "Conteggio celle non riconosciute")
+        if field in UNITS:
+            require(terms[field]["iri"] in row and "<td>"+UNITS[field]+"</td>" in row, "Unita nel catalogo")
 
 
-TERM_CATALOG = """
-with head as (
- select publication_set_id from ouf_sem.semantic_publication_set
- where status='PUBLISHED' order by publication_no desc limit 1
-)
-select json_build_object('publicationSetId',l.publication_set_id,'catalogHash',o.catalog_hash,
-    'state',o.state,'epoch',l.epoch,'destination',o.destination_hash,
-    'active',(select json_object_agg(m.semantic_id,m.revision_id) from head
-       join ouf_sem.semantic_publication_member m using(publication_set_id)
-       join ouf_sem.artifact_revision v using(revision_id)
-       join ouf_sem.artifact_active_revision a using(artifact_id,revision_id)
-       where v.lifecycle_status='ACTIVE' and m.semantic_id in (select json_array_elements_text(:'iris'::json))))
-from head join ouf_sem.row_model_live_catalog l using(publication_set_id)
-join ouf_sem.row_model_catalog_outbox o using(tenant_id,epoch,publication_set_id)
-where l.tenant_id=:'tenant' order by l.epoch desc limit 1
-"""
+def check_quarantine(sample,summary,rows,receipt,*,udp=0,links=0):
+    # The THS count precedes delivery. A rejected row reduces visibility,
+    # a missing relation does not. A count alone cannot identify the cause.
+    total = len(sample.rows)
+    require(rows["rows"] == total and rows["entered"] == total-sample.held and rows["held"] == sample.held
+            and summary["status"] == ("PARTIAL" if sample.held else "NONE")
+            and summary["reasons"] == ([sample.reason] if sample.held else []), "Quarantena chat e THS")
+    relations = rows.get("relations",{})
+    require(summary.get("heldRelations",0) == relations.get("held",0) == links and
+            (not links or [(g["code"],g["count"]) for g in relations["groups"]] == [("NO_MATCH",links)]),
+            "Collegamenti mancanti")
+    require(receipt["count"] == rows["entered"]-udp and receipt["heldRows"] == rows["held"]+udp,
+            "Conteggi UDP diversi dalla scheda")
+
+
+def visible_progress(pilot,view):
+    card = view["card"]
+    progress = card["progress"]
+    require(card["challenge_id"] == pilot.challenge and progress["challengeStatus"] == "CONFIRMED"
+            and (progress["sourceId"],progress["practiceRef"]) == pilot.practice
+            and progress["state"] == "VISIBLE", "Identita della ricevuta THS")
+    sample = pilot.sample
+    outcome = progress["rowOutcome"]
+    require(progress["rowCount"] == outcome["rows"] == len(sample.rows)
+            and outcome["entered"] == progress["represented"] == len(sample.accepted)
+            and outcome["held"] == progress["heldRows"] == progress["excluded"] == sample.held
+            and outcome["reasons"] == ([dict(code=sample.reason,count=sample.held)] if sample.held else []),
+            "Conteggi della ricevuta THS")
+    if sample.faults:
+        require(progress["pendingSummary"] == dict(codes=1,occurrences=1)
+                and sample.header.index(ENUM) in progress["loadOutcome"]["pendingOrdinals"],
+                "Dubbio sul vocabolario assente o diverso")
+    return progress
+
+
+def receipts(pilot):
+    progress = visible_progress(pilot,pilot.get(REVIEW+"api/"+pilot.challenge))
+    require(progress["publicationRef"] == pilot.receipt[1] and progress["represented"] == pilot.receipt[-1]
+            and progress["terminal"] is True and not progress.get("anomalyReviewPending"), "Ricevuta finale THS")
+    if pilot.sample.faults:
+        require(getattr(pilot,"continuation",None), "Manca la ripresa delle anomalie in chat")
+    if getattr(pilot,"continuation",None):
+        require(all(progress[k] == v for k,v in pilot.continuation.items()), "Revisione o ricevuta cambiata")
+    return progress
 
 
 def extended(root, site, lab):
     import prova_sentinelle
     start = time.monotonic()
     end = start + 48*60
-    prova_sentinelle.run(root, site, lab, restricted=True, deadline=end)
+    private = root/"percorso-riservato.json"
+    stamp = digest((root/"live/d213.json").read_bytes())
+    if private.exists():
+        require(load(private) == stamp,"Pratica riservata di altra installazione")
+    else:
+        prova_sentinelle.run(root, site, lab, restricted=True, deadline=end)
+        save_private(private,stamp)
     seen = set()
 
-    def exercise(pilot):
-        pilot.end = end
-        exercise_public(root, site, lab.reader, lab.phase, pilot)
+    def exercise(pilot,kind):
+        pilot.resume(root,kind)
+        started = time.monotonic()
+        exercise_public(site, lab.phase, pilot)
+        print("Percorso",kind.lower(),round(time.monotonic()-started,2),"s",flush=True)
         for key in enumerate((pilot.asset, pilot.practice[0], pilot.practice[1], pilot.receipt[2], pilot.receipt[1])):
             require(key not in seen, "Tabella, pratica o lotto riutilizzato")
             seen.add(key)
@@ -1000,121 +1421,49 @@ def extended(root, site, lab):
 
     for fmt in ("xlsx","xls"):
         for sample in sheets(fmt):
-            exercise(Pilot(root,site,lab.refresh,sample=sample))
-    first = TermPilot(root,site,lab)
-    exercise(first)
-    exercise(TermPilot(root,site,lab,first))
+            exercise(Pilot(root,site,lab.refresh,deadline=end,sample=sample),fmt+sample.sheet_name)
+    first = TermPilot(root,site,lab,deadline=end,sample=Sample(terms=True,tag=sample_tag(root,"termini")))
+    exercise(first,"termini")
+    require(first.lost_decision, "Perdita della risposta non esercitata")
+    second = TermPilot(root,site,lab,first,deadline=end,sample=Sample(terms=True,faults=True,tag=sample_tag(root,"riuso")))
+    exercise(second,"riuso")
+    # First installation disables CSV versioning. Check the corrected file
+    # as a new practice with the same records, never claim a replacement.
+    corrected = second.sample.corrected(sample_tag(root,"correzione"))
+    exercise(TermPilot(root,site,lab,first,deadline=end,sample=corrected),"correzione")
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
 
 
-def receipts(root, reader, pilot, observe=None):
-    receipt = pilot.receipt
-    # For D-219 the baseline OntoPiA head has been superseded by the new group.
-    out = root/"live"
-    roles = ("semantic","udp","ingestion","csv")
-    with ExitStack() as stack:
-        for role in roles:
-            stack.enter_context(reader(root,out,role))
-        with tempfile.NamedTemporaryFile(dir=root) as config:
-            for role in roles:
-                config.write((root/(role+".conf")).read_bytes())
-            config.flush()
-            os.environ["PGSERVICEFILE"] = config.name
-            args = SimpleNamespace(batch=out/"d213.json", source=receipt[0], bundle=receipt[1],
-                                   **{role:"lab_"+role for role in roles})
-            if pilot.sample.terms:
-                check_catalog(pilot.batch,pilot.catalog,pilot.published_terms)
-            else:
-                require(ontopia_check.verify(args, observe=observe) > 0, "Ricevute vocabolari")
-            pins = pilot.batch["receipts"]
-            params = dict(tenant=pilot.batch["ontopia"]["tenant"], source=args.source, bundle=args.bundle)
-            execution = ontopia_check.query(args.csv, pins["onboarding"], EXECUTION, observe=observe,
-                                           practice=pilot.practice[1], challenge=pilot.challenge, lot=receipt[2],
-                                           seq=receipt[3], **params)
-            generations = ontopia_check.query(args.udp, pins["udp"], GENERATION, observe=observe, **params)
-            reconcile(receipt, execution, generations, pilot.sample.held)
+def run(root, site, refresh, phase):
+    pilot = Pilot(root, site, refresh)
+    pilot.resume(root,"base")
+    return exercise_public(site,phase,pilot)
 
 
-def run(root, site, reader, refresh, phase):
-    return exercise_public(root, site, reader, phase, Pilot(root, site, refresh))
-
-
-def exercise_public(root, site, reader, phase, pilot):
+def exercise_public(site, phase, pilot):
+    if pilot.finished:
+        return pilot.receipt
     with phase(18) as pilot.waits:
         pilot.discover()
-        pilot.follow()
+        if not pilot.receipt:
+            pilot.follow()
     with phase(17) as pilot.waits:
-        pilot.retry(lambda: receipts(root,reader,pilot))
-        pilot.mark("vocabolari")
+        receipts(pilot)
+        pilot.mark("ricevuta")
     with phase(18) as pilot.waits:
         pilot.protected()
+        if pilot.sample.faults:
+            pilot.retry(pilot.denied_reader)
+            pilot.denied_chat()
     with phase(19) as pilot.waits:
         pilot.publish()
         pilot.public()
+        if pilot.sample.faults:
+            pilot.attachment()
         from scripts.a5 import campione
         require(pilot.retry(lambda: campione.public(site, pilot.sample.name)) == pilot.public_digest,
                 "CSV diverso nella lettura di ripristino")
         pilot.follow(reopen=True)
+        pilot.finished = True
+        pilot.remember()
     return pilot.receipt
-
-
-# Return only aggregates and hashes. The execution cannot reach CHECK without
-# PREFLIGHT_ACK. Link both compatible CHECKs to the frozen candidate and scope.
-EXECUTION = """
-select json_build_object(
- 'install',exists(select from ouf_onboarding.row_lot_command j
-    join ouf_onboarding.row_lot_delivery d using(event_id)
-    join ouf_onboarding.csv_delivery_receipt r using(event_id,recipient)
-    where j.operation='INSTALL' and j.bundle_ref=:'bundle' and j.source_id=:'source'
-      and j.tenant_id=:'tenant' and d.state='ACK' and d.receipt_ref=r.receipt_ref and d.recipient='UDP'
-      and not exists(select from ouf_onboarding.row_lot_command n where n.replaces=j.event_id)),
- 'publish',exists(select from ouf_onboarding.row_control_event e
-    join ouf_onboarding.row_control_delivery d using(event_id)
-    join ouf_onboarding.csv_delivery_receipt r using(event_id,recipient)
-    where e.operation='PUBLISH' and e.allowed and e.version_id=:'practice' and e.bundle_ref=:'bundle' and e.source_id=:'source'
-      and e.tenant_id=:'tenant' and d.state='ACK' and d.receipt_ref=r.receipt_ref group by e.event_id having count(distinct d.recipient)=2),
- 'outcome',(select o.outcome_hash from ouf_onboarding.csv_execution x
-    join ouf_onboarding.row_lot_outcome o using(receipt_id)
-    where x.practice_id=:'practice' and x.challenge_id=:'challenge' and x.phase='VISIBLE'
-      and x.incident is null and o.bundle_ref=:'bundle' and o.lot_id=:'lot'
-      and x.visible_head::jsonb->>'outcomeHash'=o.outcome_hash
-      and x.visible_head::jsonb->>'lotId'=:'lot'
-      and x.visible_head::jsonb->>'sequenceNo'=:'seq'
-      and x.facts::jsonb->'scope'=x.candidate::jsonb#>'{mapping,scope}'
-      and x.facts::jsonb->'bundleHash'=x.candidate::jsonb#>'{mapping,bundleHash}'
-      and x.facts::jsonb->'generation'=x.candidate::jsonb#>'{mapping,generation}'
-      and x.facts::jsonb#>>'{scope,bundleRef}'=:'bundle'
-      and (select count(*)=2 and count(distinct p->>'consumer')=2
-           from jsonb_array_elements(x.proofs::jsonb->'items') p
-           where (p->>'consumer'<>'INGESTION_RUNTIME' or
-                  p->>'attestationRef'='ingestion:'||substr(x.facts::jsonb->>'candidateHash',8))
-             and p->>'consumer' in ('INGESTION_RUNTIME','UDP') and p->>'compatible'='true'
-             and p->>'bundleHash'=x.candidate::jsonb#>>'{mapping,bundleHash}'
-             and p->>'configurationHash'=x.candidate::jsonb#>>'{mapping,configurationHash}'
-             and p->>'configRevision'=x.candidate::jsonb#>>'{mapping,configRevision}')))
-"""
-
-GENERATION = """
-select json_agg(json_build_object('hash',g.visible_hash,'seq',g.seq,'held',g.held_rows,
-    'lot',c.lot->>'lotId','outcome',c.outcome->>'outcomeHash','rows',c.outcome->'rows',
-    'represented',c.outcome->'represented','excluded',c.outcome->'excluded'))
- from ouf_udp.lot_candidate c join ouf_udp.lot_generation g on c.id=g.candidate_id
- where c.bundle_ref=:'bundle' and c.state='PROMOTED' and c.receipt is not null
-   and c.lot=c.outcome->'lot' and c.outcome->>'status'='COMPLETE'
-   and c.lot#>>'{scope,sourceId}'=:'source' and c.lot#>>'{scope,tenant}'=:'tenant'
-"""
-
-
-def reconcile(receipt, execution, generations, held=2):
-    _, _, lot, seq, visible, count = receipt
-    require(execution["install"] and execution["publish"] and execution["outcome"], "Ricevute esecuzione")
-    # ouf.csv-version.v1 ?6. The pilot creates a new source and checks its
-    # first promotion before any visibility edits (readNumber 1, implicit state).
-    head = ontopia.hash_json(["visible", execution["outcome"]])
-    read_hash = "sha256:" + hashlib.sha256(f"ouf.read.v1|{head}|1|".encode()).hexdigest()
-    require(seq == 1 and visible == read_hash, "Impronta della prima lettura UDP diversa")
-    reason = {1:"!KEY_MISSING",2:"!KEY_REPEATED"}[held]
-    require(generations == [dict(hash=head, seq=seq, held=held, lot=lot, outcome=execution["outcome"],
-                                 rows=count+held, represented=count, excluded=[dict(reason=reason,count=held)])],
-            "Esito UDP discordante o duplicato")
-

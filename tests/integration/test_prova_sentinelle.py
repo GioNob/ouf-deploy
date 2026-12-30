@@ -166,6 +166,19 @@ class IntegrationTests(unittest.TestCase):
             if fmt=="xlsx":
                 self.assertNotEqual(sample.table_hash,sample.digest)
 
+    def test_private_stage_uses_public_observations_and_logs(self):
+        p = self.pilot()
+        p.sample = check.Sample("csv",restricted=True,seed="a"*32)
+        again = check.Sample("csv",restricted=True,seed="a"*32)
+        self.assertEqual(p.sample.digest,again.digest)
+        p.audit = Audit("csv",p.sample.markers,restricted=True)
+        p.audit.seen.add((p.audit.stage,"mcp"))
+        p.pause,p.logs,p.public_check,p.tables,p.objects,p.metrics = [Mock() for _ in range(6)]
+        p.checkpoint()
+        p.tables.assert_not_called()
+        p.logs.assert_called_once()
+        p.public_check.assert_called_once()
+
     def test_restricted_even_on_human_counts(self):
         p = self.pilot()
         p.sample = check.Sample("csv",restricted=True)
@@ -288,8 +301,10 @@ class IntegrationTests(unittest.TestCase):
         p.public = p.withdraw = p.after_withdrawal = Mock()
         p.root, p.lab, p.batch = None, Mock(), {}
         p.reader_routes = Mock()
-        with patch.object(check.path, "receipts", side_effect=lambda *a, **k: k["observe"](b'{"count":24}')):
+        p.lab.verify_readers.side_effect = lambda *a, **k: k["observe"](b'{"count":24}')
+        with patch.object(check.path, "receipts") as receipts:
             p.exercise()
+        receipts.assert_called_once_with(p)
         self.assertEqual(p.audit.finish(), [])
         self.assertTrue(p.rpc.call_args.kwargs["expect_error"])
 

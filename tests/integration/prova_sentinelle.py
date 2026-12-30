@@ -52,8 +52,8 @@ ROLLBACK;
 
 
 class Sample(Fixture, path.Sample):
-    def __init__(self, fmt, *, restricted=False, single=False):
-        super().__init__(fmt, single=single or restricted)
+    def __init__(self, fmt, *, restricted=False, single=False, seed=None):
+        super().__init__(fmt, single=single or restricted, seed=seed)
         self.restricted = restricted
         if fmt == "xlsx":
             self.sheet = (0,1)
@@ -72,13 +72,31 @@ class Sample(Fixture, path.Sample):
 
 class Pilot(path.Pilot):
     def __init__(self, root, site, lab, sample, audit, end):
-        super().__init__(root, site, lab.refresh, sample=sample)
-        self.root, self.lab, self.end = root, lab, end
+        super().__init__(root, site, lab.refresh, sample=sample, deadline=end)
+        self.root, self.lab = root, lab
         self.audit = audit
         self.chat.observe = self.ths.observe = self.anonymous.observe = self.observe
         self.since = int(time.time()) - 1
         self.containers = set()
         self.distributions = set()
+
+    fields = path.Pilot.fields + ["audit_state","since","withdrawal"]
+
+    def remember(self):
+        if self.progress_file:
+            self.audit_state = dict(stage=self.audit.stage,seen=sorted(self.audit.seen),
+                                    issues=sorted(self.audit.issues),positive=sorted(self.audit.positive))
+            super().remember()
+
+    def resume(self,root,kind):
+        super().resume(root,kind)
+        if hasattr(self,"audit_state"):
+            self.audit.stage = self.audit_state["stage"]
+            for field in ("seen","issues","positive"):
+                setattr(self.audit,field,set(map(tuple,self.audit_state[field])))
+
+            if self.upload_started and not self.asset and self.audit.stage == "caricamento":
+                self.mark("upload")
 
     def observe(self, url, response):
         if not url.startswith(self.base+"/"):
@@ -194,6 +212,8 @@ class Pilot(path.Pilot):
                 self.audit.issue("mcp")
         for where, operation in (("http", self.public_check), ("log", self.logs),
                                  ("metriche", self.metrics), ("tabelle", self.tables), ("deposito", self.objects)):
+            if self.sample.restricted and where not in ("http","log"):
+                continue
             try:
                 operation()
             except Exception:
@@ -376,9 +396,13 @@ class Pilot(path.Pilot):
             self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=str(uuid4()),
                       baseHash=state["stateHash"], baseNumber=state["number"]))
             self.state(lambda p: not p["state"].get("published"))
-        view = self.get(path.DATA+"api/rows?practice="+practice)
-        self.post(path.DATA+"api/withdraw", view, dict(practice=practice, commandId=str(uuid4()),
-                  identity=view["identity"]))
+        if getattr(self,"withdrawal",None):
+            view = self.get(path.PICKER+"session")
+        else:
+            view = self.get(path.DATA+"api/rows?practice="+practice)
+            self.withdrawal = dict(practice=practice,commandId=self.command_id("withdraw"),identity=view["identity"])
+            self.remember()
+        self.post(path.DATA+"api/withdraw",view,self.withdrawal)
 
     def after_withdrawal(self):
         for tool, args in ((path.SEARCH, self.selector), (path.READ, dict(analysisId=self.analysis, view="ROW_MODEL"))):
@@ -392,8 +416,14 @@ class Pilot(path.Pilot):
 
     def exercise(self):
         self.discover()
-        self.follow()
-        self.restart()
+        if not getattr(self,"receipt",None):
+            self.follow()
+        if self.sample.restricted and self.audit.stage == "ritiro":
+            return self.finish_withdrawal()
+        if not self.sample.restricted or self.audit.stage == "ripresa":
+            if self.sample.restricted and not self.containers:
+                self.logs()
+            self.restart()
         self.audit.stage = "opendata"
         if self.sample.restricted:
             self.counts()
@@ -410,15 +440,22 @@ class Pilot(path.Pilot):
         except Exception:
             self.audit.issue("etichette")
         try:
-            self.lab.verify_readers(self.root, self.batch, observe=lambda raw: self.audit.inspect("lettori", raw))
+            if not self.sample.restricted:
+                self.lab.verify_readers(self.root, self.batch, observe=lambda raw: self.audit.inspect("lettori", raw))
         except Exception:
             self.audit.issue("lettori")
         try:
-            path.receipts(self.root, self.lab.reader, self, observe=lambda raw: self.audit.inspect("lettori", raw))
+            progress = path.receipts(self)
+            if self.sample.restricted:
+                self.audit.inspect("lettori",json.dumps(progress))
         except Exception:
             self.audit.issue("lettori")
         self.checkpoint()
         self.audit.stage = "ritiro"
+        self.remember()
+        self.finish_withdrawal()
+
+    def finish_withdrawal(self):
         try:
             self.withdraw()
         except Exception:
@@ -433,12 +470,19 @@ def run(root, site, lab, *, restricted=False, deadline=None):
     end = deadline if deadline is not None else time.monotonic()+260
     formats = ("csv",) if restricted else ("csv","xlsx")
     for fmt in formats:
-        sample = Sample(fmt, restricted=restricted, single=True)
+        seed = path.sample_tag(root,"privato") if restricted else None
+        sample = Sample(fmt, restricted=restricted, single=True, seed=seed)
         audit = Audit(fmt, sample.markers, restricted=restricted)
         pilot = None
         try:
             pilot = Pilot(root, site, lab, sample, audit, (end+time.monotonic())/2 if fmt == "csv" and not restricted else end)
+            if restricted:
+                pilot.resume(root,"privato")
             pilot.exercise()
+        except TimeoutError:
+            if restricted:
+                raise
+            audit.issue("percorso","stato")
         except Exception:
             audit.issue("percorso", "stato")
             if pilot and audit.stage != "ritiro":

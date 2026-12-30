@@ -24,13 +24,23 @@ class PathTest(unittest.TestCase):
                 with zipfile.ZipFile(pilot.io.BytesIO(a.raw)) as f:
                     for i, sample in enumerate((a,b),1):
                         xml = pilot.ElementTree.fromstring(f.read(f"xl/worksheets/sheet{i}.xml"))
-                        rows = [[c.text or "" for c in r.iterfind(".//{*}t")] for r in xml.iterfind(".//{*}row")]
-                        self.assertEqual(rows[sample.sheet[1]-1:], [sample.header,*sample.rows])
+                        cols = list(xml.iterfind(".//{*}row"))[sample.sheet[1]+1]
+                        self.assertEqual(cols[1].find(".//{*}t").text, sample.rows[1][1])
+                        self.assertEqual(cols[2].find("{*}v").text, "15146")
+                        self.assertEqual(cols[3].find("{*}v").text, "45717")
+                        self.assertEqual(cols[-1].find("{*}v").text, "0.125")
+                        styles = f.read("xl/styles.xml").decode()
+                        for mask in ("000000", "dd/mm/yyyy", "0.00%", "€"):
+                            self.assertIn(mask, styles)
             else:
                 self.assertTrue(a.raw.startswith(bytes.fromhex("d0cf11e0a1b11ae1")))
                 self.assertIn(b.rows[1][1].encode(), a.raw)
-                # Read back with POI 5.4.1 and compared to both RFC4180 tables.
-                self.assertEqual(a.digest, "sha256:c14aa48802c1ecb20c3ebbf06c4a32d1f52a0324818c0cde3fe2284cc86d841f")
+                from struct import pack
+                for value in (15146, 45717, 12.75, 0.125):
+                    self.assertTrue(pack("<d", value) in a.raw)
+                self.assertIn("€".encode("utf-16le"), a.raw)
+            self.assertEqual(a.rows[1][2:4], ["015146","2025-03-01"])
+            self.assertEqual([r[-1] for r in a.rows[:2]], ["12.75","0.125"])
 
     def test_sheet_confirmation_is_bound_to_preview(self):
         p = self.pilot()
@@ -57,7 +67,7 @@ class PathTest(unittest.TestCase):
 
     def test_term_decision_and_wait_are_distinct(self):
         plan = dict(contract="ouf.csv.term-plan.v1",state="READY",version=9,canPublish=True,
-                    canDecide=True,hash="a"*64,itemCount=5,completedCount=5)
+                    canDecide=True,hash="a"*64,itemCount=6,completedCount=6)
         self.assertEqual(pilot.term_action(plan, False), ("/decision",dict(
             decision="APPROVED",expectedContentHash="a"*64,refresh=True)))
         for wrong in (dict(canPublish=False),dict(hash=""),dict(completedCount=4),
@@ -72,8 +82,10 @@ class PathTest(unittest.TestCase):
     def test_proposal_uses_complete_values_in_source_order(self):
         sample = pilot.Sample(terms=True)
         values = [[s,13] for s in pilot.ENTRIES]
-        col = dict(ordinal=6,distinct=2,values=values,empty=0)
-        number, codes = pilot.proposals(sample,col)
+        col = dict(ordinal=7,distinct=2,values=values,empty=0)
+        number, duration, codes = pilot.proposals(sample,col)
+        self.assertEqual([number["unit"]["label"],duration["unit"]["label"]],["metri","ore"])
+        self.assertEqual([number["ordinal"],duration["ordinal"]],[5,6])
         self.assertEqual(number["datatype"],pilot.INTEGER)
         self.assertEqual([e["label"] for e in codes["entries"]],list(pilot.ENTRIES))
         for wrong in (dict(ordinal=5),dict(distinct=3),dict(values=values[:1]),
@@ -88,16 +100,16 @@ class PathTest(unittest.TestCase):
         ref, new = str(pilot.uuid4()),str(pilot.uuid4())
         empty = dict(contract=pilot.TERM_PLAN,state="EDITING",version=0,itemCount=0,
                      canPropose=True,canReview=True,canSearch=True,canPublish=True)
-        values = dict(ordinal=6,distinct=2,empty=0,values=[[s,13] for s in pilot.ENTRIES])
+        values = dict(ordinal=7,distinct=2,empty=0,values=[[s,13] for s in pilot.ENTRIES])
         saved = dict(empty,version=1,planId=str(pilot.uuid4()),originalChallenge=ref,
-                     columns=pilot.proposals(p.sample,values),itemCount=5)
-        ready = dict(saved,version=7,state="READY",hash="b"*64,completedCount=5,canDecide=True)
+                     columns=pilot.proposals(p.sample,values),itemCount=6)
+        ready = dict(saved,version=7,state="READY",hash="b"*64,completedCount=6,canDecide=True)
         publishing = dict(ready,version=8,state="PUBLISHING",choice="APPROVED")
         refresh = dict(publishing,version=10,state="REFRESHING",published=True)
         done = dict(refresh,version=13,state="DONE",replacementChallengeId=new)
         del done["columns"]
         p.get = Mock(side_effect=[empty,dict(columns=[values]),publishing,done,empty])
-        p.post = Mock(side_effect=[dict(empty,results=[]),dict(empty,results=[]),saved,
+        p.post = Mock(side_effect=[dict(empty,results=[]),dict(empty,results=[]),dict(empty,results=[]),saved,
                       dict(saved,state="PREPARING",version=2),ready,publishing,refresh,
                       dict(refresh,version=12,awaitingCsv=True)])
         p.pause, p.mark = Mock(),Mock()
@@ -108,10 +120,10 @@ class PathTest(unittest.TestCase):
         self.assertEqual(p.terms(ref,original),(new,"replacement"))
         p.interrupt.assert_called_once_with()
         calls = [c.args for c in p.post.call_args_list]
-        self.assertEqual([b["expectedVersion"] for _,_,b in calls],[0,0,0,1,2,7,8,10])
+        self.assertEqual([b["expectedVersion"] for _,_,b in calls],[0,0,0,0,1,2,7,8,10])
         self.assertEqual(len({b["requestId"] for _,_,b in calls}),len(calls))
         self.assertEqual([b["decision"] for url,_,b in calls if url.endswith("/decision")],["APPROVED"])
-        self.assertEqual([v for _,v,_ in calls[6:]],["fresh","fresh"])
+        self.assertEqual([v for _,v,_ in calls[7:]],["fresh","fresh"])
         p.reuse = {"already":"published"}
         p.post.reset_mock()
         self.assertEqual(p.terms(new,"second"),(new,"second"))
@@ -166,19 +178,56 @@ class PathTest(unittest.TestCase):
             p.terms("first",dict(card=dict(meaningReview=dict(columns=cols))))
         p.post.assert_not_called()
 
-    def test_term_ack_must_match_exact_active_revisions(self):
-        batch = dict(ontopia=dict(tenant="test",destinationSha256="dest",epoch=2,
-                                   publicationSetId="initial",catalogHash="old"),receipts=dict(semantic={}))
-        catalog = dict(publicationSetId="new",catalogHash="hash")
-        terms = {f:dict(iri="urn:example:"+f,term=dict(revisionId=str(pilot.uuid4()))) for f in pilot.NEW}
-        row = dict(catalog,state="ACKED",destination="dest",epoch=3,
-                   active={v["iri"]:v["term"]["revisionId"] for v in terms.values()})
-        with patch.object(pilot.ontopia_check,"query",return_value=row) as query:
-            pilot.check_catalog(batch,catalog,terms)
-            for wrong in (dict(epoch=2),dict(active={}),dict(state="BLOCKED"),dict(catalogHash="other")):
-                query.return_value = row | wrong
-                with self.assertRaises(ValueError):
-                    pilot.check_catalog(batch,catalog,terms)
+    def test_anomalies_continue_once_on_confirmed_challenge(self):
+        p = self.pilot()
+        p.challenge = str(pilot.uuid4())
+        receipt = str(pilot.uuid4())
+        view = dict(card=dict(challenge_id=p.challenge, progress=dict(
+            state="VISIBLE", sourceId=p.practice[0],practiceRef=p.practice[1],publicationRef="b",
+            challengeStatus="CONFIRMED",anomalyReviewPending=True,revision=3,lockVersion=8,
+            outcomeReceiptRef=receipt,represented=24,excluded=2,heldRows=2,rowCount=26,
+            rowOutcome=dict(rows=26,held=2,entered=24,reasons=[dict(code="KEY_REPEATED",count=2)]))))
+        p.get = Mock(return_value=view)
+        reply = dict(practiceRef=p.practice[1],revision=3,outcomeReceiptRef=receipt,anomalyReviewPending=False)
+        p.post = Mock(return_value=reply)
+        action = dict(decisionKind="RECHECK",reviewUrl=p.base+pilot.REVIEW+"?challenge="+p.challenge)
+        p.human(action)
+        self.assertEqual(p.post.call_args.args[2],dict(expectedVersion=8,revision=3,outcomeReceiptRef=receipt))
+        p.receipt = (p.practice[0],"b","lot",1,"hash",24)
+        progress = view["card"]["progress"]
+        progress.update(reply,terminal=True)
+        pilot.receipts(p)
+        for key in ("outcomeReceiptRef","revision","publicationRef","represented","heldRows","practiceRef"):
+            old = progress[key]
+            progress[key] = "changed"
+            with self.assertRaises(ValueError):
+                pilot.receipts(p)
+            progress[key] = old
+
+    def test_lost_continuation_does_not_repeat_the_acknowledgement(self):
+        p = self.pilot()
+        p.ths = Mock()
+        p.ths.send.side_effect = [TimeoutError, AssertionError("Seconda conferma")]
+        ref = str(pilot.uuid4())
+        p.continuation = dict(practiceRef=p.practice[1],revision=3,outcomeReceiptRef=str(pilot.uuid4()),
+                              anomalyReviewPending=False)
+        p.get = Mock(return_value=dict(card=dict(challenge_id=ref,progress=p.continuation)))
+        url = pilot.REVIEW+"api/"+ref
+        result = p.post(url+"/continue-visible",dict(csrfHeader="X-CSRF",csrfToken="test"),{})
+        self.assertEqual(result,p.continuation)
+        p.get.assert_called_once_with(url)
+        p.ths.send.assert_called_once()
+
+    def test_lost_decision_is_actually_injected(self):
+        p = self.pilot()
+        p.sample = pilot.Sample(terms=True)
+        p.ths = Mock()
+        p.ths.send.return_value = Mock(status_code=200)
+        p.get = Mock(return_value=dict(state="PUBLISHING"))
+        p.post("/term-plan/decision",dict(csrfHeader="X-CSRF",csrfToken="test"),{})
+        p.ths.send.return_value.json.assert_not_called()
+        p.get.assert_called_once_with("/term-plan")
+        p.ths.send.assert_called_once()
 
     def test_open_rule_preserves_both_verified_revisions(self):
         pub = str(pilot.uuid4())
@@ -189,8 +238,8 @@ class PathTest(unittest.TestCase):
             term = dict(artifactType="PROPERTY",revisionId=str(pilot.uuid4()),semanticVersion="1.0.0",
                         publicationSetId=pub,labelIt=field.replace("_"," "))
             leaf = dict(target=dict(node="record",propertyIri=iri))
-            if field == pilot.QUANTITY:
-                term.update(datatype=pilot.INTEGER,unit=dict(label=pilot.UNIT))
+            if field != pilot.ENUM:
+                term.update(datatype=pilot.INTEGER,unit=dict(label=pilot.UNITS[field]))
             else:
                 term.update(vocabularyRef="urn:example:list")
                 leaf.update(codelist=dict(rule=dict(target=dict(schemeIri=term["vocabularyRef"]))))
@@ -220,10 +269,255 @@ class PathTest(unittest.TestCase):
             columns.append(dict(title=field,ordinal=i,use="VALUE" if i else "KEY",options=options))
         card = dict(meaningReview=dict(columns=columns))
         picked = pilot.selections(card,None,sample.header,sample.public_fields,terms)
-        self.assertEqual([c["optionId"] for c in picked[5:7]],["5","6"])
+        self.assertEqual([c["optionId"] for c in picked[5:8]],["5","6","7"])
         columns[5]["options"].pop()
         with self.assertRaises(ValueError):
             pilot.selections(card,None,sample.header,sample.public_fields,terms)
+
+    def test_reuse_unknown_oversized_and_corrected(self):
+        bad = pilot.Sample(terms=True, faults=True)
+        self.assertEqual(len(bad.rows[-2][0]), 1_000_001)
+        self.assertEqual(bad.rows[-1][0], "")
+        self.assertEqual(len(bad.accepted),24)
+        good = bad.corrected()
+        self.assertEqual(len(good.accepted),26)
+        self.assertEqual([r[1] for r in good.rows],[r[1] for r in bad.rows])
+        self.assertEqual(len({r[0] for r in good.rows if r[0]}),26)
+        self.assertNotIn(pilot.UNKNOWN, str(good.rows))
+        self.assertNotEqual(bad.digest,good.digest)
+        self.assertEqual(sum(r[7]==pilot.UNKNOWN for r in bad.accepted),1)
+        for sample in (bad, good):
+            preview = [[pilot.LABEL,*pilot.NEW,pilot.ENUM+"_uri"]]
+            for r in sample.accepted:
+                code = r[7] if r[7] in pilot.ENTRIES else ""
+                preview.append([r[1],r[5],r[6],code,"urn:"+code if code else ""])
+            concepts = pilot.term_values(sample,preview)
+            self.assertEqual(set(concepts),set(pilot.ENTRIES))
+            for col in (1,2,3,4):
+                value = preview[1][col]
+                preview[1][col] = "wrong"
+                with self.assertRaises(ValueError):
+                    pilot.term_values(sample,preview)
+                preview[1][col] = value
+            preview[2][1:3] = preview[2][2:0:-1]
+            with self.assertRaises(ValueError):
+                pilot.term_values(sample,preview)
+
+    def test_b134_stops_even_with_offered_retry(self):
+        p = self.pilot()
+        for code in ("EXECUTION_BLOCKED","CSV_RUN_HELD","CSV_INVALID"):
+            for reason in ("Il contenuto non e valido. Verificare il file.", "INVALID", ""):
+                step = dict(action="BLOCKED", reasonCode=code,userMessage=reason,
+                            alternatives=[dict(tool=pilot.READ,arguments={})])
+                p.rpc = Mock(side_effect=[dict(structuredContent=dict(next=step))])
+                with self.assertRaisesRegex(ValueError,"contenuto" if "file" in reason else "motivo"):
+                    p.follow()
+                p.rpc.assert_called_once()
+
+    def test_no_private_cell_in_chat_including_error(self):
+        p = self.pilot()
+        p.login, p.auth, p.chat = Mock(), {}, Mock()
+        private = p.sample.rows[1][4]
+        def leak(url, method, **kwargs):
+            return Mock(text=pilot.json.dumps(dict(id=kwargs["json"]["id"],
+                result=dict(isError=True,content=[dict(text=private)]))))
+        p.chat.send.side_effect = leak
+        with self.assertRaises(ValueError) as error:
+            p.rpc("tools/call",name=pilot.READ,expect_error=True)
+        self.assertNotIn(private,str(error.exception))
+
+    def test_receipt_requires_held_count(self):
+        for count in (None,1,True,3):
+            p = self.pilot()
+            selector = dict(sourceId=p.practice[0],practiceRef=p.practice[1],publicationRef="b",canonicalType="A")
+            p.rpc = Mock(side_effect=[dict(structuredContent=dict(next=dict(action='CALL_TOOL',tool=pilot.SEARCH,arguments=selector))),
+                dict(structuredContent=dict(next=dict(action="DONE",outcome="SUCCEEDED"),state="VISIBLE",
+                    count=24,heldRows=count,publicationRef="b",lotId=str(pilot.uuid4()),sequenceNo=1,
+                    visibleHash="sha256:"+"a"*64))])
+            with self.assertRaises(ValueError):
+                p.follow()
+
+    def test_resume_after_picker_without_uploading_again(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            p = self.pilot()
+            p.batch = {"id":"generation"}
+            p.resume(Path(folder),"test")
+            step = dict(tool=pilot.UPLOAD+".status",arguments=dict(handoffId=str(pilot.uuid4())))
+            p.next_step = step
+            p.upload_started = True
+            p.asset = str(pilot.uuid4())
+            p.remember()
+            q = self.pilot()
+            q.sample, q.batch = p.sample,p.batch
+            q.resume(Path(folder),"test")
+            self.assertEqual(q.asset,p.asset)
+            q.rpc = Mock(side_effect=TimeoutError)
+            with self.assertRaises(TimeoutError):
+                q.follow()
+            q.rpc.assert_called_once_with("tools/call",name=step["tool"],arguments=step["arguments"])
+            q.batch = {"id":"other"}
+            with self.assertRaises(ValueError):
+                q.resume(Path(folder),"test")
+            for f in Path(folder).iterdir():
+                self.assertNotIn(p.sample.rows[1][4],f.read_text())
+
+    def test_denied_reader_cannot_open_owner_values(self):
+        p = self.pilot()
+        p.challenge = str(pilot.uuid4())
+        p.ths = Mock()
+        reader = Mock()
+        with patch.object(pilot,"Lab",return_value=reader):
+            for code,content in ((403,b"denied"),(403,p.sample.rows[2][4].encode()),(200,b"unexpected")):
+                reader.send.side_effect = [Mock(),Mock(status_code=code,content=content,headers={})]
+                if code == 403 and content == b"denied":
+                    p.denied_reader()
+                else:
+                    with self.assertRaises(ValueError):
+                        p.denied_reader()
+        self.assertEqual(reader.login.call_args.args[-1],"lettore")
+
+    def test_denied_chat_cannot_read_analysis(self):
+        p = self.pilot()
+        p.ths,p.scopes = Mock(),[]
+        reader = Mock()
+        reader.bearer.return_value = {}
+        def reply(url,method,**kwargs):
+            payload = kwargs["json"]
+            self.assertEqual(payload["params"]["arguments"]["analysisId"],p.analysis)
+            return Mock(status_code=200,text=pilot.json.dumps(dict(id=payload["id"],
+                        result=dict(isError=True,content=[dict(text=content)]))))
+        reader.send.side_effect = reply
+        with patch.object(pilot,"Lab",return_value=reader):
+            content = "denied"
+            p.denied_chat()
+            content = p.sample.rows[2][4]
+            with self.assertRaises(ValueError):
+                p.denied_chat()
+        self.assertEqual(reader.bearer.call_args.args[-1],"lettore")
+
+    def test_catalog_fields(self):
+        p = self.pilot()
+        p.sample = pilot.Sample(terms=True,faults=True)
+        terms = {k:dict(iri="urn:"+k) for k in pilot.NEW}
+        rows = []
+        for field in (pilot.DATE,*pilot.NEW):
+            unit = pilot.UNITS.get(field,"")
+            missing = " (1 cella non riconosciuta)" if not unit else ""
+            rows.append(f'<tr><th scope="row">{field}</th><td>urn:{field}{missing}</td><td>{unit}</td></tr>')
+        text = "".join(rows)
+        pilot.check_fields(text,p.sample,terms)
+        for changed in (text.replace("metri","ore"),text.replace("1 cella","2 celle"),text+rows[1]):
+            with self.assertRaises(ValueError):
+                pilot.check_fields(changed,p.sample,terms)
+
+
+    def test_recover_open_approval_never_reposts(self):
+        p = self.pilot()
+        p.receipt = ("synthetic","bundle","lot",1,"hash",24)
+        p.publication = dict(approvedHash="approved")
+        state = dict(status="ACTIVE",bundleRef="bundle",published=dict(rows=24,notIncluded=2,
+                     url=p.base+"/opendata/"+p.sample.name))
+        p.get = Mock(return_value=dict(form={"present":True},state=state))
+        p.post = Mock()
+        p.publish()
+        p.post.assert_not_called()
+        state["published"]["notIncluded"] = 1
+        with self.assertRaises(ValueError):
+            p.publish()
+
+    def test_rdf_units_and_numbers_are_bound_to_the_record(self):
+        p = self.pilot()
+        p.sample = pilot.Sample(terms=True)
+        p.published_terms = {k:dict(iri="urn:"+k) for k in pilot.NEW}
+        p.concepts = {k:"urn:"+k for k in pilot.ENTRIES}
+        graph = [{"@id":"urn:"+k,pilot.COMMENT:[{"@value":"Unità di misura in "+v}]} for k,v in pilot.UNITS.items()]
+        for r in p.sample.accepted:
+            graph.append({"@id":"urn:"+r[1],pilot.ontopia.ONTO+"CLV/fullAddress":[{"@value":r[1]}],
+                          "urn:"+pilot.ENUM:[{"@id":p.concepts[r[7]]}],
+                          **{"urn:"+k:[{"@type":pilot.INTEGER,"@value":r[p.sample.header.index(k)]}]
+                             for k in pilot.UNITS}})
+        p.rdf(graph)
+        graph[0][pilot.COMMENT],graph[1][pilot.COMMENT] = graph[1][pilot.COMMENT],graph[0][pilot.COMMENT]
+        with self.assertRaises(ValueError):
+            p.rdf(graph)
+
+    def test_stop_diagnostic_is_fixed_and_actionable(self):
+        import prova_generale as lab
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(lab.sys,"argv",["lab","estensioni"]):
+            try:
+                pilot.term_action(dict(state="READY",contract="not-a-contract",itemCount=0),False)
+            except ValueError as exc:
+                lab.position(exc)
+        self.assertIn("term_action",out.getvalue())
+        self.assertIn("Verificare",out.getvalue())
+        self.assertNotIn("not-a-contract",out.getvalue())
+
+    def test_chat_numbers_must_match_the_public_file(self):
+        p = self.pilot()
+        p.sample = pilot.Sample(terms=True,faults=True)
+        for text in ("Righe del file: 24 caricate, 2 ferme. Valori dubbi al caricamento: 1.",
+                     "Righe: 24 caricate, 2 ferme. 1 valore dubbio."):
+            p.chat_counts(text)
+            self.assertTrue(p.told_rows and p.told_pending)
+            for before,after in (("24","25"),("2 ferme","1 ferma"),("1","2")):
+                with self.assertRaises(ValueError):
+                    p.chat_counts(text.replace(before,after))
+
+    def test_terminal_generic_message_is_not_a_reason(self):
+        p = self.pilot()
+        step = dict(action="BLOCKED",reasonCode="CSV_INVALID",actor="OPERATOR",
+                    userMessage="Controlla la pratica prima di proseguire.")
+        for code in ("CSV_INVALID","EXECUTION_BLOCKED"):
+            step.update(reasonCode=code)
+            p.rpc = Mock(return_value=dict(structuredContent=dict(next=step)))
+            with self.assertRaisesRegex(ValueError,"motivo leggibile"):
+                p.follow()
+            p.rpc.assert_called_once()
+
+    def test_dropped_approval_recovers_from_the_bound_visible_lot(self):
+        p = self.pilot()
+        ref = str(pilot.uuid4())
+        p.approved = False
+        p.meaning = dict(ref=ref,command=dict(columns=[],complete=True),reply=dict(state="IN_REVIEW",
+                         challengeId=ref,version=5),decision=dict(configurationHash="hash",expectedVersion=5),revision=3)
+        p.post = Mock()
+        p.get = Mock(return_value=dict(card=dict(challenge_id=ref,configuration_hash="hash",
+                     progress=dict(state="VISIBLE",lockVersion=8,revision=3,sourceId=p.practice[0],
+                                   onboardingVersionId=p.practice[1],challengeStatus="CONFIRMED"))))
+        p.review(ref)
+        self.assertTrue(p.approved)
+        p.post.assert_not_called()
+
+    def test_public_quarantine_correction_preserves_unrelated_records(self):
+        sample = pilot.Sample(terms=True,faults=True)
+        changed = sample.corrected()
+        self.assertEqual([(i,j) for i,(before,after) in enumerate(zip(sample.rows,changed.rows))
+                          for j,(a,b) in enumerate(zip(before,after)) if a!=b],[(0,7),(24,0),(25,0)])
+        def card():
+            return dict(challengeStatus="CONFIRMED",state="VISIBLE",sourceId=p.practice[0],practiceRef=p.practice[1],
+                        rowCount=26,represented=24,excluded=2,heldRows=2,
+                        rowOutcome=dict(rows=26,entered=24,held=2,reasons=[dict(code="KEY_MISSING",count=2)]),
+                        pendingSummary=dict(codes=1,occurrences=1),loadOutcome=dict(pendingOrdinals=[7]))
+        p = self.pilot()
+        p.sample,p.challenge = sample,"current"
+        body = dict(card=dict(challenge_id=p.challenge,progress=card()))
+        pilot.visible_progress(p,body)
+        body["card"]["progress"]["pendingSummary"]["occurrences"] = 0
+        with self.assertRaises(ValueError):
+            pilot.visible_progress(p,body)
+
+    def test_attachment_128(self):
+        p = self.pilot()
+        p.rpc = Mock(return_value=dict(error=dict(code=-32602)))
+        p.attachment()
+        args = p.rpc.call_args.kwargs
+        self.assertEqual(args["name"],pilot.UPLOAD)
+        self.assertTrue(args["expect_error"])
+        self.assertEqual(len(args["arguments"]["file"]["file_id"]),128)
 
     def test_single_held_row_for_csv(self):
         sample = pilot.Sample(single=True)
@@ -317,7 +611,7 @@ class PathTest(unittest.TestCase):
         wait = dict(action="POLL", tool=pilot.WAIT, arguments=dict(resumeArguments=selector), pollAfterSeconds=4)
         search = dict(action="CALL_TOOL", tool=pilot.SEARCH, arguments=selector)
         done = dict(action="DONE", outcome="SUCCEEDED")
-        receipt = dict(state="VISIBLE", count=24, publicationRef="bundle", lotId=str(pilot.uuid4()),
+        receipt = dict(state="VISIBLE", count=24, heldRows=2, publicationRef="bundle", lotId=str(pilot.uuid4()),
                        sequenceNo=1, visibleHash="sha256:"+"a"*64)
         p.rpc = Mock(side_effect=[dict(structuredContent=body) for body in (
             dict(next=search), dict(next=wait), dict(next=search), dict(next=done,**receipt),
@@ -365,7 +659,7 @@ class PathTest(unittest.TestCase):
             data = {"csv":stream.getvalue(), "jsonld":json.dumps(rows if "dati." in url else [catalog]),
                     "ttl":json.dumps(rows) if "dati." in url else catalog, "rdf":"<r>"+catalog+"</r>"}
             return Mock(status_code=200, headers={"Content-Type":headers["Accept"]},
-                        content=data.get(url.split(".")[-1],catalog+" "+pilot.DATE+" (1 cella non riconosciuta)").encode())
+                        content=data.get(url.split(".")[-1],catalog+" 24 righe, 2 righe non incluse "+pilot.DATE+" (1 cella non riconosciuta)").encode())
         p.anonymous = Mock()
         p.anonymous.send.side_effect = get
         p.public()
@@ -375,28 +669,29 @@ class PathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.public()
 
-    def test_outcome_promotion_and_duplicate(self):
-        # Onboarding a55c7f25 contracts/ouf.csv-version.v1: 01-new.json
-        # outcome and receipt, then the same generation as base in 02-corrected.json.
-        outcome = "sha256:15a6f8f0c2b0c21eb7ad7f8e74ef66e82f199c5310f2e45ac701ebb9f6654fb0"
-        head = "sha256:537624e8ce88e05dccfab4d361e4e29dfd048792ccdac46fe63f9ecbd3c96669"
-        visible = "sha256:5ce26a60fe6b54521c483ac5173ab5f79d32bc67637422d6d10f781f7faebb41"
-        execution = dict(install=True, publish=True, outcome=outcome)
-        receipt = ("source","bundle","lot",1,visible,24)
-        row = dict(hash=head,seq=1,held=2,lot="lot",outcome=execution["outcome"],rows=26,
-                   represented=24,excluded=[dict(reason="!KEY_REPEATED",count=2)])
-        pilot.reconcile(receipt,execution,[row])
-        single = dict(row,held=1,represented=25,excluded=[dict(reason="!KEY_MISSING",count=1)])
-        pilot.reconcile((*receipt[:-1],25),execution,[single],1)
-        with self.assertRaises(ValueError):
-            pilot.reconcile((*receipt[:-1],25),execution,[dict(single,excluded=[])],1)
-        with self.assertRaises(ValueError):
-            pilot.reconcile(("source","bundle","lot",1,head,24), execution, [row])
-        for bad in ([row,row],[dict(row,held=1)],[dict(row,outcome="other")],[dict(row,hash=visible)]):
+    def test_udp_hold_and_missing_link_are_not_the_same(self):
+        s = pilot.Sample(single=True)
+        summary = dict(heldRelations=1,status="PARTIAL",reasons=["KEY_MISSING"])
+        rows = dict(rows=26,entered=25,held=1,relations=dict(total=25,held=1,
+                    groups=[dict(code="NO_MATCH",count=1)]))
+        pilot.check_quarantine(s,summary,rows,dict(count=24,heldRows=2),udp=1,links=1)
+        for wrong in (dict(count=25,heldRows=1),dict(count=23,heldRows=3)):
             with self.assertRaises(ValueError):
-                pilot.reconcile(receipt,execution,bad)
+                pilot.check_quarantine(s,summary,rows,wrong,udp=1,links=1)
         with self.assertRaises(ValueError):
-            pilot.reconcile(receipt,dict(execution,publish=False),[row])
+            pilot.check_quarantine(s,dict(summary,heldRelations=0),rows,dict(count=24,heldRows=2),udp=1,links=1)
+
+    def test_restart_after_confirmation_does_not_confirm_twice(self):
+        p = pilot.TermPilot.__new__(pilot.TermPilot)
+        p.sample = pilot.Sample(terms=True,faults=True)
+        p.root,p.lab,p.ths = Mock(),Mock(),Mock()
+        p.lab.docker.return_value = "service"
+        p.approved = False
+        with patch.object(pilot.Pilot,"human",side_effect=lambda _:setattr(p,"approved",True)) as decision, \
+                patch.object(pilot,"restart_service") as restart, patch.object(pilot,"Lab"):
+            p.human(dict(decisionKind="APPROVE_OR_REJECT"))
+            decision.assert_called_once()
+            restart.assert_called_once_with(p,p.root,p.lab,"onboarding",{"service"})
 
     def test_retry_same_rpc_and_no_second_upload(self):
         import json
@@ -422,6 +717,7 @@ class PathTest(unittest.TestCase):
 
 
     def test_local_publication_with_old_indices(self):
+        from tools.site_profile import ontopia_check
         pin = "a"*64
         delivery = dict(frame="frame",destinationSha256="callback",
                         policy=dict(manifestSha256=pin,commit="commit",namespaces=[pilot.ontopia.ONTO]))
@@ -429,12 +725,12 @@ class PathTest(unittest.TestCase):
                    live=dict(state="ACKED",publication_set_id="local",destination_hash="callback"),
                    release=[pin,"commit",0,"D-180","old",[pilot.ontopia.ONTO],"D-187/v1"])
         with self.assertRaisesRegex(ValueError,"Revisioni"):
-            pilot.ontopia_check.reconcile(row,"tenant",delivery)
+            ontopia_check.reconcile(row,"tenant",delivery)
         # A person may publish before the installer is run again: the kept revisions are enough to go on.
         base = (dict(valueMaps=[]),dict(catalogHash="base"))
-        with patch.object(pilot.ontopia_check,"base",return_value=base), \
+        with patch.object(ontopia_check,"base",return_value=base), \
                 self.assertRaisesRegex(ValueError,"Catalogo vivo incoerente"):
-            pilot.ontopia_check.reconcile(dict(row,preserved=True,maps=[],
+            ontopia_check.reconcile(dict(row,preserved=True,maps=[],
                 live=dict(row["live"],base_hash="other")),"tenant",dict(delivery,initialManifest=pin))
 
     def test_lost_confirmation_reads_the_card_first(self):
@@ -489,7 +785,7 @@ class PathTest(unittest.TestCase):
         refs = [str(pilot.uuid4()) for _ in range(3)]
         def view(n,version):
             ref = refs[n]
-            outcome = dict(entered=24,held=2,reasons=[dict(code="KEY_REPEATED",count=2)])
+            outcome = dict(rows=26,entered=24,held=2,reasons=[dict(code="KEY_REPEATED",count=2)])
             progress = dict(challengeId=ref,challengeExpired=False,lockVersion=version,state="IN_REVIEW",
                             configurationHash="hash",sourceId=p.practice[0],onboardingVersionId=p.practice[1],
                             basisHash="basis",profileHash="file",revision=2,receiptRef="ref",rowOutcome=outcome)
@@ -528,8 +824,8 @@ class PathTest(unittest.TestCase):
             for f in pilot.PUBLIC])
         state = dict(bundleRef="bundle", number=0,stateHash="hash")
         page = dict(state=state,form=form,draftVersion="v",visibilityHash="vh")
-        draft = dict(rows=24,toDecide=0,draftHash="dh")
-        live = dict(status="ACTIVE",published=dict(rows=24,url=p.base+"/opendata/"+p.sample.name))
+        draft = dict(rows=24,notIncluded=2,toDecide=0,draftHash="dh")
+        live = dict(status="ACTIVE",published=dict(rows=24,notIncluded=2,url=p.base+"/opendata/"+p.sample.name))
         def get(path):
             if p.post.call_count == 0:
                 return page
