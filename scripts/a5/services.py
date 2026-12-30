@@ -1052,6 +1052,7 @@ class Host:
             if expected or (A2/"state/module-mcp.installed").exists():
                 recovery.resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
+            endpoints.ready(lambda: service.m8(done["moduli"], operational=True))
             return contract.digest(batch)
         if step == "caddy":
             from scripts.a5 import caddy

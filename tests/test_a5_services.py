@@ -168,9 +168,32 @@ class Services(unittest.TestCase):
                 self.assertEqual(host.reconcile("moduli","cid"),"cid")
                 resume.assert_called_once_with({},s.A2/"state",roles=set(s.profile.GATED)-{"mcp"})
                 if last == "apertura":
-                    with patch.object(host,"local_steps"):
+                    peer.return_value.m8.reset_mock()
+                    with patch.object(host,"local_steps") as opened:
+                        peer.return_value.m8.side_effect = lambda *a, **k: self.assertTrue(opened.called)
                         host.reconcile("apertura","pin")
+                    # Only now can M8 reach MCP and call itself ready.
+                    peer.return_value.m8.assert_called_once_with("pin",operational=True)
                     resume.assert_called_with({},s.A2/"state",roles={"mcp"})
+
+    def test_m8_is_not_asked_to_reach_mcp_before_it_exists(self):
+        service = endpoints.Services.__new__(endpoints.Services)
+        service.a = dict(m8Ip="192.0.2.9",m8Port=9443,m8Host="m8.example.test",
+                         storage=dict(root="/s",spaces={"mcp.config":dict(name="mcp")}))
+        service.s, service.images, service.gen, service.root = {}, dict(m8="image"), "g", Path("/r")
+        service.h = SimpleNamespace(created=Path("/c"))
+        answers = {"/health/live":204,"/health/ready":503}
+        with patch.object(endpoints.base,"m8_args",return_value=[]), patch.object(service,"start",return_value="cid"), \
+                patch.object(endpoints.ssl,"create_default_context"), \
+                patch.object(endpoints,"request",side_effect=lambda ip,port,path,*a: (answers[path],b"")):
+            self.assertEqual(service.m8(None),"cid")
+            with self.assertRaises(TimeoutError):
+                service.m8("cid",operational=True)
+            answers["/health/ready"] = 204
+            self.assertEqual(service.m8("cid",operational=True),"cid")
+            answers["/health/live"] = 503
+            with self.assertRaises(TimeoutError):
+                service.m8("cid")
 
     def test_model_and_help_offline(self):
         def cli(arg):

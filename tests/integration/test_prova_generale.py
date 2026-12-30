@@ -571,6 +571,12 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(ci.safe_logs(prefix + lab.access.java_truststore("/trust/cacerts"))["labTruststore"],
                          dict(path=True, pkcs12=True, password=True))
         self.assertIsNone(ci.safe_logs("WARN")["labTruststore"])
+        raw = ("FATAL:  too many connections for role \"PRIVATE\"\nFATAL:  PRIVATE\nFATAL:  password authentication failed for user PRIVATE\n"
+               "WARN STARTUP_CHECK name=DATABASE state=WAITING cause=PSQLException\nSTARTUP_CHECK name=IAM state=READY")
+        logs = ci.safe_logs(raw)
+        self.assertEqual(logs["refusals"], dict(ROLE_LIMIT=1, OTHER=1, PASSWORD=1))
+        self.assertEqual(logs["checks"], ["DATABASE WAITING PSQLException", "IAM READY"])
+        self.assertNotIn("PRIVATE", json.dumps(logs))
         storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
         self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
         self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])

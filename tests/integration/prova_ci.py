@@ -71,6 +71,25 @@ MCP_STARTUP = {
 }
 
 
+# Fixed server sentences only: names of roles, databases and addresses never leave.
+REFUSALS = (("too many connections for role", "ROLE_LIMIT"), ("remaining connection slots", "SERVER_LIMIT"),
+            ("too many clients", "SERVER_LIMIT"), ("password authentication failed", "PASSWORD"),
+            ("no pg_hba.conf entry", "HBA"), ("pg_hba.conf rejects", "HBA"), ("not permitted to log in", "NOLOGIN"),
+            ("not currently accepting connections", "DATABASE_CLOSED"), ("permission denied for database", "DATABASE_DENIED"),
+            ("terminating connection due to administrator", "ADMIN_STOP"), ("terminating connection due to", "TIMEOUT"),
+            ("is starting up", "STARTING"), ("is shutting down", "STOPPING"), ("does not exist", "MISSING"))
+CHECK = re.compile(r"STARTUP_CHECK name=([A-Z]{1,20}) state=(WAITING|READY|INVALID)(?: cause=([A-Za-z]{1,60}))?")
+
+
+def refusals(lines):
+    found = Counter()
+    for line in lines.splitlines():
+        _, fatal, text = line.partition("FATAL:")
+        if fatal:
+            found[next((code for sentence, code in REFUSALS if sentence in text), "OTHER")] += 1
+    return dict(found)
+
+
 def startup_failure(trace, beans, causes):
     names = [name for name in BEAN.findall(trace) if name in SAFE_BEANS]
     chain = CAUSE.findall(trace)
@@ -133,7 +152,8 @@ def safe_logs(lines, role=None):
             events.append(dict(time=stamp[0] if stamp else None, codes=codes[:8]))
     return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:], labTruststore=trust,
                 causes=sorted(causes)[:20], beans=sorted(beans)[:20], startupFailure=failure,
-                functions=sorted(set(FUNCTION.findall(lines))))
+                functions=sorted(set(FUNCTION.findall(lines))), refusals=refusals(lines),
+                checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:])
 
 
 def container_logs(cid, *, since=None):

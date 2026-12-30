@@ -1193,6 +1193,7 @@ def main():
             with phase(16):
                 refresh(final)
                 install(root,final,"mcp")
+                endpoints.ready(lambda: service.m8(None, operational=True))
                 publish(root, site, final, "APERTO")
             # All client namespaces now exist. Run the same control as the boot timer.
             control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600, capture_output=True)
