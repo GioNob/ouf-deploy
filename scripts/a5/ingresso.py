@@ -671,7 +671,7 @@ def chat(host, plan, session, args):
         print(json.dumps(receipt["summary"],sort_keys=True))
 
 
-def verify_csv(state, preview, bundle, url, count, excluded, raw):
+def verify_csv(state, preview, bundle, url, count, excluded, raw, *, objects=False):
     if state.get("waiting") or state.get("pending"):
         raise TimeoutError
     published = state.get("published") or {}
@@ -682,7 +682,14 @@ def verify_csv(state, preview, bundle, url, count, excluded, raw):
             "Controllare stato ACTIVE, pubblicazione, URL, righe e scarti nella scheda THS")
     require(preview["draftHash"] and not preview["nextCursor"] and len(preview["items"]) == count,
             "Usare l’anteprima FILE completa della bozza approvata")
-    expected = [preview["header"], *[[item["id"],*item["values"]] for item in preview["items"]]]
+    if objects:
+        from tools.site_profile import public_objects
+        try:
+            expected = public_objects.preview(url, preview)
+        except ValueError:
+            raise Check("Verificare origine, identità pubbliche e anteprima FILE") from None
+    else:
+        expected = [preview["header"], *[[item["id"],*item["values"]] for item in preview["items"]]]
     rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"),newline=""), strict=True)
     require(list(rows) == expected, "CSV diverso dall’anteprima, controllare la versione pubblicata in THS")
 
@@ -701,7 +708,9 @@ def internet(host, args):
     raw = path.read_bytes()
     preview = services.private(args.anteprima)
     require(preview.get("draftHash") == args.bozza, "Usare l’anteprima della bozza approvata in THS")
-    verify_csv(page["state"],preview,args.bundle,url,args.righe,args.escluse,raw)
+    from tools.site_profile import first_features
+    verify_csv(page["state"],preview,args.bundle,url,args.righe,args.escluse,raw,
+               objects=first_features.enabled("csvPublicLinks"))
     print("ACTIVE","righe",args.righe,"escluse",args.escluse,"CSV conforme, SHA256",hashlib.sha256(raw).hexdigest())
 
 

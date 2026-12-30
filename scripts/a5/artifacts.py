@@ -116,12 +116,17 @@ def reader_inventory(module, content):
 
 
 def gateway_inventory(bundle):
-    from tools.privileged_executor.gateway_policy import ROUTES
+    from tools.privileged_executor.gateway_policy import ROUTES, PUBLIC, INTERNAL, object_routes_valid, reference_routes_valid
     routes = {r["id"]:r["body"] for r in bundle["resources"] if r["kind"] == "routes"}
     require(routes and all((body.get("labels") or {}).get("ouf-exposure") in ("public", "internal")
                            for body in routes.values()), "Gateway - manca ouf-exposure public/internal sulle rotte")
     from tools.site_profile import access
-    access.check_version_routes(bundle["resources"], {"$installation": "gateway.sourceApi.internalHost"})
+    require(object_routes_valid(bundle["resources"], {"$installation": PUBLIC}, first_features.enabled("csvPublicLinks")),
+            "Gateway - grammatica degli indirizzi pubblici discordante")
+    private = {"$installation": INTERNAL}
+    require(reference_routes_valid(bundle["resources"], private, {"$installation":"iam.thsClientId"},
+                                   first_features.enabled("references")), "Gateway - riferimenti discordanti")
+    access.check_version_routes(bundle["resources"], private)
     names = {p["name"] for p in bundle["placeholders"]}
     for name, route in ROUTES.items():
         if route.service in evidence.PROFILES:

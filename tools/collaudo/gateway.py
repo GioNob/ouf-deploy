@@ -11,7 +11,10 @@ VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 class Route:
     def __init__(self, key, body, site):
-        self.id, self.methods = key, body["methods"]
+        from tools.privileged_executor.gateway_policy import REFUSAL, terminal_refusal
+        self.id = key
+        self.refusal = key == REFUSAL and terminal_refusal(body)
+        self.methods = [] if self.refusal else body["methods"]
         self.uris = body.get("uris") or [body["uri"]]
         labels = body.get("labels", {})
         plugins = body.get("plugins", {})
@@ -36,6 +39,8 @@ class Route:
 
     def path(self):
         """A well-formed address. Random identifiers cannot name an existing object."""
+        if self.refusal:
+            return self.uris[0][:-1] + str(samples.uuid4()) + "/oggetti/"
         if self.pattern:
             return samples.example(self.pattern)
         uri = self.uris[0]

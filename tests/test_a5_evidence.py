@@ -104,10 +104,25 @@ class Readers(unittest.TestCase):
         from tools.site_profile import csv_config
         props = csv_config.properties(self.site, self.ctx, "udp")
         self.assertEqual(props["ouf.udp.references.enabled"], "false")
+        self.assertEqual(props["ouf.udp.open-data.object-url-enabled"], "true")
         self.assertEqual(props["ouf.udp.deferred-visibility.enabled"], "true")
         self.assertEqual(props["ouf.udp.deferred-visibility.csv-local-key-enabled"], "true")
         self.assertEqual(props["ouf.udp.links-choice"], "true")
         self.assertEqual(props["ouf.udp.csv-version.enabled"], "true")
+
+    def test_feature_mismatch(self):
+        from tools.site_profile import first_features, csv_config, surfaces
+        props = {k:csv_config.properties(self.site, self.ctx, k) for k in ("udp","onboarding","ingestion")}
+        self.assertEqual(props["onboarding"]["ouf.onboarding.open-data.object-url-enabled"], "true")
+        self.ctx["data"]["bindings"]["MCP_OPEN_DATA_PUBLIC_BASE_URL"] += "/"
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            csv_config.mcp(self.site, self.ctx)
+        props["udp"]["ouf.udp.references.enabled"] = "true"
+        with self.assertRaisesRegex(ValueError, "produttore"):
+            surfaces.check_features(self.site, props, csv_config.mcp_features())
+        with patch.dict(first_features.FEATURES, references=(True, *first_features.FEATURES["references"][1:])):
+            with self.assertRaisesRegex(ValueError, "produttore"):
+                surfaces.check_features(self.site, props, csv_config.mcp_features())
 
     def test_target(self):
         from tools.site_profile import postgres

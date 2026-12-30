@@ -8,7 +8,7 @@ FILE_MEDIA_TYPES = "text/csv,application/vnd.openxmlformats-officedocument.sprea
 FEATURES = {
     "openData": (True, "D-204", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
                  "semantic udp gateway mcp onboarding"),
-    "references": (False, "D-227", "Riferimenti fra elenchi rinviati al binario 2.",
+    "references": (False, "D-245", "Lettore Onboarding discordante dal contratto §5.2. Consegna sospesa.",
                    "ouf.udp.references.enabled"),
     "csvVersion": (True, "D-245", "Prima acquisizione o aggiornamento su scelta della persona.",
                    "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "
@@ -16,9 +16,9 @@ FEATURES = {
     "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
                  "authorization.row-control.periodic-enabled onboarding.row-control.periodic-enabled "
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
-    "external": (False, "D-233", "Il catalogo proviene dal mirror locale.", "schema_gov R3 providers.live.gateway-auth.enabled"),
+    "external": (False, "D-245", "Termini esterni sospesi: batchId non conforme al §3.2.", "schema_gov R3 providers.live.gateway-auth.enabled"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
-    "csvPublicLinks": (False, "D-245", "In attesa degli indirizzi pubblici stabili degli oggetti.",
+    "csvPublicLinks": (True, "D-245", "Indirizzi pubblici stabili per le sole righe approvate.",
                        "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"),
     "sourceApi": (False, "A5", "Nessuna acquisizione da gestionali nel percorso file.",
                   "onboarding.source-api.conversation-enabled onboarding.source-api.provenance-publication-enabled "
@@ -98,8 +98,14 @@ def switches(name):
     return dict.fromkeys(members.split(), state)
 
 
+REFERENCE_PRODUCER = "ouf.onboarding.row-model.references-enabled"
+REFERENCE_INPUT = "ouf.udp.references.onboarding-enabled"
+REFERENCE_DEFINITIONS = "ouf.semantic.reference-definitions.enabled"
+
+
 def mcp_switches():
-    return {**switches("run"), **switches("tableReview"), **switches("csvPublicLinks"),
+    refs = {"OUF_ANALYSIS_REFERENCES_ENABLED": True} if enabled("references") else {}
+    return {**refs, **switches("run"), **switches("tableReview"), **switches("csvPublicLinks"),
             "OUF_ANALYSIS_CSV_VERSION_ENABLED": enabled("csvVersion")}
 
 
@@ -115,7 +121,12 @@ def review_paths():
 
 
 def gateway_options(options=()):
-    flags = {"--certificate-settings": "certificates", "--csv-version": "csvVersion", "--table-review": "tableReview"}
+    if enabled("csvPublicLinks") and not enabled("openData"):
+        raise ValueError("Gli indirizzi pubblici richiedono open data")
+    # §3.2: batchId UUID. Do not select verified terms from liveCatalog alone.
+    flags = {"--certificate-settings": "certificates", "--csv-version": "csvVersion",
+             "--open-data-object-url": "csvPublicLinks", "--references": "references",
+             "--verified-meaning-terms": "external", "--table-review": "tableReview"}
     return [arg for arg, key in flags.items() if enabled(key)] + [arg for arg in options if arg not in flags]
 
 
@@ -134,8 +145,12 @@ def csv_decisions():
             require("ouf."+name not in values, "Decisione CSV duplicata")
             values["ouf."+name] = state
     values.update(switches("references"))
+    if enabled("references"):
+        values.update({REFERENCE_PRODUCER: True, REFERENCE_INPUT: True})
     values["ouf.udp.open-data.catalog-territorial"] = enabled("territory")
     for role in ("udp", "onboarding"):
+        if enabled("csvPublicLinks"):
+            values["ouf."+role+".open-data.object-url-enabled"] = True
         values["ouf."+role+".open-data.enabled"] = switches("openData")[role]
     return values
 
@@ -153,7 +168,7 @@ def check_reference_condition(annotations, guarded=False):
     conjuncts = re.split(r"\s*(?:&&|\band\b)\s*", expression.strip(), flags=re.I)
     positive = r"\$\{([a-z0-9.-]+)(?::true|:false)?\}"
     tests = [re.fullmatch(positive, term) for term in conjuncts]
-    matches = all(tests) and key in {test[1] for test in tests}
-    require(not enabled("references") and
-            (guarded or matches or key in names and prop.get("havingValue", "true") == "true"),
+    required = {key, "ouf.udp.deferred-visibility.enabled"}
+    matches = all(tests) and required <= {test[1] for test in tests}
+    require(guarded or matches or required <= names and prop.get("havingValue") == "true",
             "Distinta UDP: verificare la condizione LotReferenceFeed e "+key)

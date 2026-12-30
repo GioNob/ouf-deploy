@@ -289,6 +289,9 @@ def transport(site, bundle):
             challenge = body["plugins"].get("response-rewrite", {}).get("headers", {}).get("set", {})
             require(challenge.get("WWW-Authenticate") == expected[CHALLENGE], "Gateway OAuth challenge")
         if "upstream" not in body:
+            from tools.privileged_executor.gateway_policy import REFUSAL, terminal_refusal
+            if r["id"] == REFUSAL and first_features.enabled("csvPublicLinks") and terminal_refusal(body):
+                continue
             require(r["id"] == "public-mcp-oauth-protected-resource"
                     and body.get("uri") == "/.well-known/oauth-protected-resource"
                     and body.get("host", site["domain"]) == site["domain"]
@@ -336,7 +339,6 @@ def transport(site, bundle):
         # Project every module, including both MCP service names, from the signed bundle.
         module_upstream(upstream)
     if managed:
-        from . import first_features
         page, = [r["body"] for r in projected["resources"] if r["id"] == "trusted-human-onboarding-review"]
         require(page.get("uris", [page.get("uri")]) == first_features.review_paths(),
                 "Gateway table-review discordante")
@@ -429,6 +431,11 @@ def check_version_routes(resources, private):
 def route_index(resources, site, data):
     a = site["access"]
     check_version_routes(resources, a["privateHost"])
+    from tools.privileged_executor.gateway_policy import object_routes_valid, reference_routes_valid, REFUSAL
+    require(object_routes_valid(resources, site["domain"], first_features.enabled("csvPublicLinks")),
+            "Gateway - indirizzi pubblici o rifiuti discordanti")
+    require(reference_routes_valid(resources, a["privateHost"], a["clients"]["ths"], first_features.enabled("references")),
+            "Gateway - operazioni o chiamanti dei riferimenti discordanti")
     check_quarantines((r["body"] for r in resources if r["kind"] == "routes"), a["privateHost"])
     by_path = defaultdict(set)
     public = set()
@@ -442,7 +449,7 @@ def route_index(resources, site, data):
         if path == "/mcp":
             functions = body["plugins"].get("serverless-post-function", {}).get("functions", [])
             proof = any("ouf-analysis-batch-start-v2." in f and "tableMandate" in f for f in functions)
-        if path == data["path"] + "/*":
+        if path == data["path"] + "/*" and r["id"] != REFUSAL:
             require(labels.get("ouf-file-stem") == data["fileStem"] and body["host"] == site["domain"],
                     "Open data route")
         if labels.get("ouf-exposure") == "public" and body.get("status", 1) == 1:
@@ -461,6 +468,8 @@ def route_index(resources, site, data):
 
 
 def control_enabled(operation):
+    if operation in ("REFERENCES", "REFERENCE_PREVIEW", "REFERENCE_DEFINITION"):
+        return first_features.enabled("references")
     return operation != "CUSTODY" and (operation != "CSV_VERSION" or first_features.enabled("csvVersion"))
 
 
@@ -472,6 +481,12 @@ def control_file(rule):
 def controls(site, urls):
     a = site["access"]
     rows = channels.catalogue("$CSV")
+    if first_features.enabled("references"):
+        from tools.privileged_executor.gateway_policy import REFERENCE_BASE, REFERENCE_READ, REFERENCE_ROUTES
+        required = {REFERENCE_BASE:"REFERENCES", REFERENCE_BASE+"/preview":"REFERENCE_PREVIEW",
+                    REFERENCE_ROUTES[REFERENCE_READ].paths[0]:"REFERENCE_DEFINITION"}
+        require(all(rows.get(path, {}).get("operation") == op for path, op in required.items()),
+                "Riferimenti: operazioni del produttore assenti dal contratto rotte")
     routes = []
     for path, rule in rows.items():
         if not control_enabled(rule["operation"]):

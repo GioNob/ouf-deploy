@@ -354,7 +354,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(job["needs"], "contratti")
         self.assertTrue(any("artifacts.check_contracts(" in step.get("run", "")
                             for step in doc["jobs"]["contratti"]["steps"]))
-        self.assertEqual(job["timeout-minutes"], 195)
+        self.assertEqual(job["timeout-minutes"], 200)
         self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
         for branch in ("tls", "funzionale", "estensioni"):
             steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or
@@ -441,7 +441,7 @@ class Rehearsal(unittest.TestCase):
         self.assertIs(mini.supervised_gate.ENTRY, supervised_gate.ENTRY)
         request = mini.module_request(data["inventory"], "a"*64)
         self.assertEqual(request["Entrypoint"], supervised_gate.ENTRY)
-        self.assertEqual(request["Cmd"], mini.command("mcp"))
+        self.assertEqual(request["Cmd"], [*mini.command("mcp"), "8080", "8081"])
         mini.minima.compare("mcp", request["HostConfig"])
         self.assertTrue(all(m["ReadOnly"] for m in request["HostConfig"]["Mounts"]))
         self.assertEqual(request["User"], "10005:10005")
@@ -1027,6 +1027,7 @@ class Rehearsal(unittest.TestCase):
                 self.assertEqual(public, {k for k, body in active.items()
                                           if body["labels"]["ouf-exposure"] == "public" and body["status"]})
                 self.assertEqual("public-open-data" in public, stage == "APERTO")
+                self.assertEqual("public-open-data-object-refusal" in public, stage == "APERTO")
                 self.assertEqual(active["public-open-data"]["status"], int(stage == "APERTO"))
                 self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
                 self.assertNotIn("row-model-destinations", public)

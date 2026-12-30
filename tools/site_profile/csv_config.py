@@ -38,7 +38,23 @@ def flatten(values, prefix=""):
     return result
 
 
+def public_objects(site, ctx):
+    if not first_features.enabled("csvPublicLinks"):
+        return {}
+    data = ctx["data"]
+    base = "https://" + site["domain"] + "/opendata"
+    bindings = data["bindings"]
+    require(first_features.enabled("openData") and data["stableRowIds"] is True
+            and all(data["switches"].values()) and len(base)+126 <= 2048
+            and data["publicOrigin"] == ctx["urls"]["public"] == "https://" + site["domain"]
+            and data["path"] == "/opendata"
+            and bindings["MCP_OPEN_DATA_PUBLIC_BASE_URL"] == bindings["ouf.udp.open-data"]["public-base-url"] == base,
+            "Indirizzi degli oggetti senza identità stabili o origine HTTPS coerente")
+    return {"object-url-enabled": True}
+
+
 def mcp(site, ctx):
+    public_objects(site, ctx)
     urls = ctx["urls"]
     # CSVTable, the picker and published-data links also validate this origin.
     env = dict(MCP_CSV_GATEWAY_AUDIENCE=site["audience"],
@@ -132,11 +148,15 @@ def properties(site, ctx, role):
         for group in ("sourceApi", "optional"):
             root.update({"ouf."+key:value for key, value in first_features.switches(group).items()
                          if key.startswith(role+".") or role == "onboarding" and key.startswith("managed-file-picker.")})
+    if first_features.enabled("references") and role in ("onboarding", "udp"):
+        root[first_features.REFERENCE_PRODUCER if role == "onboarding" else first_features.REFERENCE_INPUT] = True
     version = first_features.enabled("csvVersion")
     periodic = first_features.enabled("periodic")
     model = dict(codelist_v1_enabled=True, codelist_v2_enabled=True, codelist_v3_enabled=True, links_choice=True)
     if role == "onboarding":
         root.update(ctx.get("bootstrap", {}))
+        if version or first_features.enabled("references"):
+            root["ouf.authorization.onboarding-delegation"] = dict(key_file="/config/owner", audience=aud)
         root["spring.servlet.multipart"] = dict(max_file_size=str(csv.BYTES)+"B", max_request_size=str(csv.BYTES)+"B")
         root["ouf.onboarding.files.csv"] = dict(max_bytes=csv.BYTES, max_rows=csv.ROWS,
                                                 max_cells=csv.CELLS, max_columns=csv.COLUMNS)
@@ -183,6 +203,7 @@ def properties(site, ctx, role):
                      "ouf.managed-file-picker.gateway-upload-url": public + "/api/managed-sources/v1/files"})
         udp = data["bindings"]["ouf.udp.open-data"]
         opened = {k: udp[k] for k in ("enabled", "public-base-url", "themes", "frequencies", "hvd-categories")}
+        opened.update(public_objects(site, ctx))
         opened.update(license=data["license"]["name"], review_office=a["reviewOffice"],
                       offices={k: v["name"] for k, v in udp["offices"].items()})
         for key, roots in data["roots"].items():
@@ -216,7 +237,7 @@ def properties(site, ctx, role):
             execution=dict(enabled=True, gateway_url=private, token_file=tokens+"base",
                            csv_token_directory=tokens+"csv", gateway_certificate_sha256=gw),
             deferred_visibility=dict(enabled=True, csv_local_key_enabled=True, csv_max_rows=csv.ROWS, periodic_enabled=periodic),
-            open_data=data["bindings"]["ouf.udp.open-data"], csv_version=dict(enabled=version))
+            open_data=data["bindings"]["ouf.udp.open-data"] | public_objects(site, ctx), csv_version=dict(enabled=version))
         for key in ("lot-bulk", "visibility", "published-data", "materialization-recovery", "csv-row-number", "codelist-doubts"):
             root["ouf.udp"][key] = dict(enabled=first_features.enabled("udp"))
     else:

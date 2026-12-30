@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import prova_percorso as pilot
+from tools.site_profile import first_features
 
 
 class PathTest(unittest.TestCase):
@@ -476,6 +477,24 @@ class PathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.publish()
 
+    def test_replace_waits_for_new_page_without_repeating_approval(self):
+        p = self.pilot()
+        p.predecessor = self.pilot()
+        p.predecessor.sample = p.sample
+        p.receipt = ("synthetic","bundle","lot",2,"hash",24)
+        p.publication = dict(approvedHash="approved")
+        def page(name):
+            state = dict(status="ACTIVE", bundleRef="bundle", published=dict(rows=24, notIncluded=2,
+                         url=p.base+"/opendata/"+name))
+            return dict(form={"present":True},state=state)
+        old = page(p.sample.name)
+        p.get = Mock(side_effect=[old, old, page(p.sample.name+"-bis")])
+        p.pause = Mock()
+        p.post = Mock()
+        p.publish()
+        p.post.assert_not_called()
+        p.pause.assert_called_once()
+
     def test_rdf_units_and_numbers_are_bound_to_the_record(self):
         p = self.pilot()
         p.sample = pilot.Sample(terms=True)
@@ -691,6 +710,7 @@ class PathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.selections(card,saved)
 
+    @patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:]))
     def test_public_downloads_and_catalog_leak(self):
         import csv
         import io
@@ -865,6 +885,7 @@ class PathTest(unittest.TestCase):
         self.assertTrue(p.approved)
         self.assertEqual(p.post.call_args.args[0],pilot.REVIEW+"api/"+refs[2]+"/confirm")
 
+    @patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:]))
     def test_approval_is_bound_to_preview(self):
         p = self.pilot()
         p.receipt = ("synthetic","bundle","lot",1,"hash",24)

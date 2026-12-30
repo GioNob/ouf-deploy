@@ -166,7 +166,7 @@ class Readers(unittest.TestCase):
         ref = "${ouf.udp.references.enabled:true}"
         local = "${ouf.udp.deferred-visibility.enabled:false}"
         check_reference_condition({annotation: {"value": local+" && "+ref}})
-        for expr in (local, local+" || "+ref, "!"+ref, "${other.enabled:true}"):
+        for expr in (ref, local, local+" || "+ref, "!"+ref, "${other.enabled:true}"):
             with self.assertRaises(ValueError):
                 check_reference_condition({annotation: {"value": expr}})
 
@@ -204,7 +204,7 @@ class Readers(unittest.TestCase):
         def u(n, size=2):
             return n.to_bytes(size, "big")
 
-        def package(key="ouf.udp.references.enabled", read="getProperty", branch="9a", gate="99"):
+        def package(key="ouf.udp.references.enabled", read="getProperty", branch="9a", gate="99", first="99", deferred="ouf.udp.deferred-visibility.enabled"):
             pool = ["Code", "<init>", "()V", "tick", key, b"\x08"+u(5),
                     "org/springframework/core/env/Environment", b"\x07"+u(7), read,
                     "(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;",
@@ -213,7 +213,8 @@ class Readers(unittest.TestCase):
                     b"\x0c"+u(15)+u(16), b"\x0a"+u(14)+u(17),
                     "sample/LotReferenceFeed", b"\x07"+u(19), "enabled", "Z",
                     b"\x0c"+u(21)+u(22), b"\x09"+u(20)+u(23), "valueOf",
-                    "(Z)Ljava/lang/Boolean;", b"\x0c"+u(25)+u(26), b"\x0a"+u(14)+u(27)]
+                    "(Z)Ljava/lang/Boolean;", b"\x0c"+u(25)+u(26), b"\x0a"+u(14)+u(27),
+                    deferred, b"\x08"+u(29)]
             def method(name, ops):
                 code = bytes.fromhex(ops)
                 payload = u(5)+u(4)+u(len(code),4)+code+bytes(4)
@@ -221,7 +222,7 @@ class Readers(unittest.TestCase):
             raw = (bytes.fromhex("cafebabe00000041")+u(len(pool)+1)
                    + b"".join(b"\x01"+u(len(s))+s.encode() if isinstance(s,str) else s for s in pool)
                    + u(0)+u(20)+bytes(6)+u(2)
-                   + method(2, "2a2d1206120e04b8001cb9000c0400c0000eb60012"+gate+"000704a7000403b50018b1")
+                   + method(2, "2a2d121e120e03b8001cb9000c0400c0000eb60012"+first+"001e2d1206120e04b8001cb9000c0400c0000eb60012"+gate+"000704a7000403b50018b1")
                    + method(4, "2ab40018"+branch+"0004b1b1")+u(0))
             buf = BytesIO()
             with ZipFile(buf, "w") as jar:
@@ -232,9 +233,20 @@ class Readers(unittest.TestCase):
                 jar.writestr("BOOT-INF/classes/sample/LotReferenceFeed.class", raw)
             return buf.getvalue()
         endpoints.inventory("udp", package(), {})
-        for kw in [dict(key="other"), dict(read="log"), dict(branch="99"), dict(gate="9a")]:
+        for kw in [dict(key="other"), dict(read="log"), dict(branch="99"), dict(gate="9a"), dict(first="9a"), dict(deferred="other")]:
             with self.assertRaisesRegex(ValueError, "LotReferenceFeed"):
                 endpoints.inventory("udp", package(**kw), {})
+
+    def test_no_producer(self):
+        from tools.site_profile import first_features
+        from unittest.mock import patch
+        buf = BytesIO()
+        with ZipFile(buf, "w") as jar:
+            jar.writestr("BOOT-INF/classes/sample/ReferenceDelivery.class", b"enabled")
+        with patch.dict(first_features.FEATURES, references=(True, *first_features.FEATURES["references"][1:])):
+            self.assertIn("--references", first_features.gateway_options())
+            with self.assertRaisesRegex(ValueError, "produttore"):
+                endpoints.inventory("onboarding", buf.getvalue(), {})
 
     def test_missing_lot_reader(self):
         buf = BytesIO()

@@ -261,16 +261,35 @@ class IntegrationTests(unittest.TestCase):
         p.pause = Mock()
         p.anonymous = Mock()
         events = []
-        def resume(url, expected):
+        key = "00000000-0000-4000-8000-000000000010"
+        address = p.base+"/opendata/"+p.sample.name+"/oggetti/"+key
+        p.preview = [["id","object_url",check.path.LABEL], [key, address, p.sample.rows[1][1]]]
+        def resume(url, method="GET", *, expected):
             if len(events) == 1:
                 events.append("wait")
                 raise TimeoutError
+            if url == address:
+                events.append(method)
+                return SimpleNamespace(status_code=404, content=b"Pagina o file non trovato." if method=="GET" else b"",
+                                       headers={"Cache-Control":"no-store", "Access-Control-Allow-Origin":"*",
+                                                "X-Content-Type-Options":"nosniff"})
             events.append("check")
             return SimpleNamespace(status_code=expected[0], content=b"catalog", text="catalog")
         p.anonymous.send.side_effect = resume
         p.post = lambda route, *_: events.append(route)
         p.withdraw()
-        self.assertEqual(events, [check.path.OPEN+"/stop", "wait", *(["check"]*8), check.path.DATA+"api/withdraw"])
+        self.assertEqual(events, [check.path.OPEN+"/stop", "wait", "GET", "HEAD", *(["check"]*8),
+                                  check.path.DATA+"api/withdraw", "GET", "HEAD"])
+        self.assertFalse(p.audit.issues)
+
+    def test_wait_during_withdrawal_preserves_stage(self):
+        p = self.pilot()
+        p.audit.stage = "ritiro"
+        p.withdraw = Mock(side_effect=TimeoutError)
+        p.after_withdrawal = p.checkpoint = Mock()
+        with self.assertRaises(TimeoutError):
+            p.finish_withdrawal()
+        p.after_withdrawal.assert_not_called()
         self.assertFalse(p.audit.issues)
 
     def test_withdrawal_checks_old_selector_and_old_urls(self):

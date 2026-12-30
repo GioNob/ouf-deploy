@@ -655,6 +655,12 @@ def publish(root, site, out, stage):
     chatbot_routes(bundle, profile["values"], stage, uninstalled_services(root) if stage == "AVVIO" else ())
     relay = foundation.ingress_rows(site, resources, stage=stage)
     require(relay, "Nessun ingresso pubblico")
+    from tools.site_profile import first_features
+    if first_features.enabled("csvPublicLinks"):
+        public = {row["id"] for row in relay}
+        require(("public-open-data-object-refusal" in public) == (stage == "APERTO")
+                and not any(rid.startswith(("row-model-udp-onboarding-references", "row-model-reference-definitions",
+                                               "ths-reference-doubts-")) for rid in public), "Esposizione pubblica discordante")
     with connect(profile) as (admin, identity):
         require(identity["cid"] == load(root/"gateway.cid"), "Gateway sostituito")
         for item in resources:

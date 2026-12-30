@@ -99,6 +99,10 @@ def routes(src, report, patience):
             if path is None:
                 report.add(2, point, UNKNOWN, "il percorso dichiarato non si ricostruisce dal modello")
                 continue
+            if route.refusal:  # Terminal object refusal, no upstream or permitted verb.
+                report.compare(2, point, ask("GET", path) == 404 and ask("HEAD", path) == 404,
+                               "Verificare il rifiuto uniforme degli indirizzi non validi")
+                continue
             allowed = {m for r in exposed if r.covers(path) for m in r.methods}
             positive = ADMITTED if any(present(ask(route.methods[0], p)) == ADMITTED
                                        for p in route.addresses()) else UNCLEAR

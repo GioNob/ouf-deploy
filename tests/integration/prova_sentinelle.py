@@ -123,7 +123,9 @@ class Pilot(path.Pilot):
         else:
             where = "http"
             public = route in {"/opendata/"+self.sample.name+"/dati."+ext for ext in ("csv","ttl","jsonld")}
-            if public and self.audit.stage in ("opendata", "lettori") and response.status_code == 200:
+            if route.startswith("/opendata/"+self.sample.name+"/oggetti/"):
+                public = True
+            elif public and self.audit.stage in ("opendata", "lettori") and response.status_code == 200:
                 positive = ("aperto",)
                 self.distributions.add(route)
         if self.sample.restricted:
@@ -388,15 +390,22 @@ class Pilot(path.Pilot):
         self.protected()
         self.checkpoint()
 
+    def check_withdrawn_object(self):
+        if not self.sample.restricted and path.first_features.enabled("csvPublicLinks"):
+            dataset = self.base+"/opendata/"+self.sample.name
+            row = path.public_objects.sample_row(self.preview, path.LABEL, self.sample.rows[1][1])
+            self.retry(lambda: path.public_objects.check(self.anonymous, dataset, self.preview[0], row, withdrawn=True))
+
     def withdraw(self):
         practice = self.practice[1]
         if not self.sample.restricted:
             page = self.state(lambda p: p["state"].get("published"))
             state = page["state"]
             require(state["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Identita internet")
-            self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=str(uuid4()),
+            self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=self.command_id("stop"),
                       baseHash=state["stateHash"], baseNumber=state["number"]))
             self.state(lambda p: not p["state"].get("published"))
+            self.check_withdrawn_object()
             # Check anonymous access before withdrawal could hide a failed stop.
             self.public_check()
         if getattr(self,"withdrawal",None):
@@ -406,6 +415,7 @@ class Pilot(path.Pilot):
             self.withdrawal = dict(practice=practice,commandId=self.command_id("withdraw"),identity=view["identity"])
             self.remember()
         self.post(path.DATA+"api/withdraw",view,self.withdrawal)
+        self.check_withdrawn_object()
 
     def after_withdrawal(self):
         for tool, args in ((path.SEARCH, self.selector), (path.READ, dict(analysisId=self.analysis, view="ROW_MODEL"))):
@@ -461,11 +471,12 @@ class Pilot(path.Pilot):
     def finish_withdrawal(self):
         try:
             self.withdraw()
+        except TimeoutError:
+            raise
         except Exception:
             self.audit.issue("ths_righe", "stato")
-        finally:
-            self.after_withdrawal()
-            self.checkpoint()
+        self.after_withdrawal()
+        self.checkpoint()
 
 
 def run(root, site, lab, *, restricted=False, deadline=None):
@@ -483,9 +494,7 @@ def run(root, site, lab, *, restricted=False, deadline=None):
                 pilot.resume(root,"privato")
             pilot.exercise()
         except TimeoutError:
-            if restricted:
-                raise
-            audit.issue("percorso","stato")
+            raise
         except Exception:
             audit.issue("percorso", "stato")
             if pilot and audit.stage != "ritiro":

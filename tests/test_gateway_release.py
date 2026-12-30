@@ -738,6 +738,27 @@ class PublishedGateway(unittest.TestCase):
                     with self.assertRaises(mandate.Held):
                         operation.chatbot_routes(deepcopy(self.resources), self.values, "APERTO")
 
+    def test_reference_delivery(self):
+        from tools.privileged_executor import gateway_policy as policy
+        from tools.site_profile import first_features
+        from unittest.mock import patch
+        # Run the real publisher separately, without changing the first-site selection.
+        with patch.dict(first_features.FEATURES, references=(True, *first_features.FEATURES["references"][1:])):
+            doc, _ = publisher_zip.__wrapped__()
+        rows = doc["resources"]
+        private = {"$installation": policy.INTERNAL}
+        ths = {"$installation": "iam.thsClientId"}
+        self.assertTrue(policy.reference_routes_valid(rows, private, ths, True))
+        self.assertFalse(policy.reference_routes_valid(rows, private, ths, False))
+        for rid in policy.REFERENCE_ROUTES:
+            self.assertFalse(policy.reference_routes_valid([r for r in rows if r["id"] != rid], private, ths, True))
+        for name in policy.REFERENCE_SCOPES:
+            body = next(r["body"] for r in rows if r["id"] == name)
+            with patch.dict(body["labels"], {"ouf-caller":"mcp"}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+            with patch.dict(body["plugins"]["openid-connect"], required_scopes=["lineage.raw.read"]):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+
     def test_selectors(self):
         for state in ("AVVIO", "APERTO"):
             projected = deepcopy(self.resources)
@@ -751,6 +772,7 @@ class PublishedGateway(unittest.TestCase):
                           "trusted-human-onboarding-review", "mcp-semantic-discovery-request"):
                 self.assertEqual(ident in live, state != "AVVIO", ident)
             self.assertEqual("public-open-data" in live, state == "APERTO")
+            self.assertEqual("public-open-data-object-refusal" in live, state == "APERTO")
             self.assertEqual("mcp-managed-file-upload" in live, state == "APERTO")
             if state != "AVVIO":
                 for item in projected["resources"]:

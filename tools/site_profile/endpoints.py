@@ -7,6 +7,7 @@ from io import BytesIO
 from zipfile import ZipFile
 from tools.row_model_profiles import require
 from .evidence import PROFILES
+from . import first_features
 from .first_features import check_reference_condition, switches
 
 MVC = "Lorg/springframework/web/bind/annotation/"
@@ -42,6 +43,7 @@ def reference_guard(pool, refs, owner, code):
         box = operand(10, (boolean, "valueOf", "(Z)Ljava/lang/Boolean;"))
         unbox = operand(10, (boolean, "booleanValue", "()Z"))
         args = ldc(8, key)+ldc(7, boolean)
+        deferred = ldc(8, "ouf.udp.deferred-visibility.enabled")+ldc(7, boolean)
         # Boolean.valueOf(default), Environment.getProperty, checkcast, booleanValue.
         read = b"\xb8"+box+b"\xb9"+get+b"\x04\x00\xc0"+operand(7, boolean)+b"\xb6"+unbox
     except (KeyError, ValueError):
@@ -50,14 +52,18 @@ def reference_guard(pool, refs, owner, code):
     # ifeq false; iconst_1; goto store; false: iconst_0; store: putfield enabled
     store = bytes.fromhex("99000704a7000403b5")+field
     # aload_0; getfield enabled; ifne body; return
-    return (any(args+default+read+store in code["<init>"] for default in (b"\x03", b"\x04"))
+    # Environment is argument 3. Both ifeq must jump to the same iconst_0.
+    second = b"\x2d"+args+b"\x04"+read
+    first = b"\x2a\x2d"+deferred+b"\x03"+read+b"\x99"+(len(second)+10).to_bytes(2, "big")
+    return (first+second+store in code["<init>"]
+            and code["<init>"].count(b"\xb5"+field) == 1
             and code["tick"].startswith(b"\x2a\xb4"+field+bytes.fromhex("9a0004b1")))
 
 
 CHANNEL_INTERFACE = "it/comune/trieste/ouf/onboarding/application/QuarantineChannel"
 
 
-def annotations(raw, *, feed=False, adapters=None):
+def annotations(raw, *, feed=False, adapters=None, producer=None):
     stream = BytesIO(raw)
 
     def number(n=2):
@@ -94,10 +100,10 @@ def annotations(raw, *, feed=False, adapters=None):
             if name == "RuntimeVisibleAnnotations":
                 result.update(annotation() for _ in range(number()))
                 require(stream.tell() == end, "Annotazioni JVM discordanti")
-            elif feed and name == "Code" and method in ("<init>", "tick"):
+            elif name == "Code" and (producer or feed and method in ("<init>", "tick")):
                 number(4)
                 size = number(4)
-                require(stream.tell()+size <= end and method not in code, "LotReferenceFeed: metodo ambiguo")
+                require(stream.tell()+size <= end and method not in code, "LotReferenceFeed o produttore: metodo ambiguo")
                 code[method] = stream.read(size)
             stream.seek(end)
         return result
@@ -113,7 +119,7 @@ def annotations(raw, *, feed=False, adapters=None):
         if tag == 1:
             pool[n] = stream.read(number()).decode("utf-8", "replace")
         else:
-            if (feed and tag in (7, 8, 9, 10, 11, 12)) or (adapters is not None and tag == 7):
+            if ((feed or producer) and tag in (7, 8, 9, 10, 11, 12)) or (adapters is not None and tag == 7):
                 refs[n] = (tag, *(number() for _ in range(widths[tag]//2)))
             else:
                 stream.seek(widths[tag], 1)
@@ -139,6 +145,24 @@ def annotations(raw, *, feed=False, adapters=None):
                 and condition == {"name": [CHANNEL], "havingValue": "true"},
                 "QuarantineChannel: verificare componente e condizione di attivazione")
         adapters.append(pool[refs[owner][1]])
+    if producer:
+        condition = cls.get("Lorg/springframework/boot/autoconfigure/condition/ConditionalOnProperty;", {})
+        expected = {first_features.REFERENCE_PRODUCER, "ouf.onboarding.row-model.enabled",
+                    "ouf.onboarding.row-model.v2-enabled"}
+        require("Lorg/springframework/stereotype/Component;" in cls and condition.get("havingValue") == "true"
+                and set(condition.get("name", [])) == expected, "Riferimenti: produttore senza condizione conforme")
+        # Require the actual invokevirtual instruction, not a string or an unused class.
+        calls = set()
+        for i, row in refs.items():
+            if row[0] == 10 and any(b"\xb6"+i.to_bytes(2, "big") in body for body in code.values()):
+                calls.add((pool[refs[row[1]][1]].rsplit("/", 1)[-1], pool[refs[row[2]][1]]))
+        if producer == "ReferenceScheduler":
+            require(("ReferenceDelivery", "drain") in calls and "tick" in code
+                    and any("Lorg/springframework/scheduling/annotation/Scheduled;" in m for m in methods),
+                    "Riferimenti: produttore senza esecuzione periodica")
+        else:
+            require("drain" in code and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls,
+                    "Riferimenti: produttore senza consegna firmata")
     if feed:
         check_reference_condition(cls, reference_guard(pool, refs, owner, code))
     return cls, methods
@@ -154,6 +178,11 @@ def inventory(module, content, mains, *, quarantine=False):
     reader = next((p for p in PROFILES.values() if p.module == module), None)
     root = "BOOT-INF/classes/"
     with ZipFile(BytesIO(content)) as jar:
+        if module == "onboarding" and first_features.enabled("references"):
+            for component in ("ReferenceScheduler", "ReferenceDelivery"):
+                files = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/"+component+".class")]
+                require(len(files) == 1, "Riferimenti: produttore assente o ambiguo "+component)
+                annotations(jar.read(files[0]), producer=component)
         if reader:
             entries = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/"+reader.main+".class")]
             require(len(entries) == 1, "Distinta incompleta: "+reader.main)
@@ -180,13 +209,17 @@ def inventory(module, content, mains, *, quarantine=False):
             raw = jar.read(name)
             if quarantine and CHANNEL_INTERFACE.encode() in raw:
                 annotations(raw, adapters=adapters)
-            if b"PostMapping;" not in raw and b"GetMapping;" not in raw:
+            if b"PostMapping;" not in raw and b"GetMapping;" not in raw and not name.endswith("/OpenDataPublic.class"):
                 continue
             cls, methods = annotations(raw)
             if MVC+"RestController;" not in cls and "Lorg/springframework/stereotype/Controller;" not in cls:
                 continue
             service = reader.role if reader and name.endswith("/AcquisitionEvidenceApi.class") else module
             for method in methods:
+                if module == "udp" and name.endswith("/OpenDataPublic.class") and MVC+"RequestMapping;" in method:
+                    for base in paths(cls.get(MVC+"RequestMapping;", {})):
+                        for suffix in paths(method[MVC+"RequestMapping;"]):
+                            found.add((module, "REQUEST", base.rstrip("/")+"/"+suffix.lstrip("/")))
                 for verb in ("Post", "Get"):
                     spec = method.get(MVC+verb+"Mapping;")
                     if spec is not None:

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
-from test_site_access import package, synthetic, versioned
+from test_site_access import package, synthetic, versioned, public_objects
 from tools.privileged_executor.gateway_policy import ROUTES
 from tools.site_profile import control, human, surfaces
 
@@ -62,8 +62,12 @@ def publisher(folder, site):
             body["plugins"]["response-rewrite"] = dict(headers=dict(set={
                 "WWW-Authenticate": ref("gateway.publicMcpChallenge")}))
             body["plugins"]["serverless-post-function"] = dict(functions=["ouf-analysis-batch-start-v2. tableMandate"])
-        if name == "public-open-data":
-            body["labels"] |= {"ouf-file-stem":kit.access.open_data_settings(a["openData"])["fileStem"]}
+        if name.startswith("public-open-data"):
+            pair = public_objects(body["host"], kit.access.open_data_settings(a["openData"])["fileStem"])
+            if name == "public-open-data":
+                body.update(pair[0]["body"])
+            else:
+                body = pair[1]["body"]
         if spec.host == "gateway.sourceApi.internalHost" and body.get("uri") in controls:
             row = controls[body["uri"]]
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
