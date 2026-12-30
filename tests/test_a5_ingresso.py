@@ -15,6 +15,7 @@ from tools.module_release.contract import digest
 class Ingresso(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(os, "fchown", create=True))
         self.host = SimpleNamespace(work=self.work, plan="a"*64, root=self.work)
         self.plan = dict(tenant="ente",bundle=dict(grants=[]),proposals=[], roles={"amministratore": "custode", "lettore": "lettura"})
         self.person = dict(username="nuova", firstName="Nome", lastName="Cognome",

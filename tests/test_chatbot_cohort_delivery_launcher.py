@@ -60,7 +60,9 @@ class DeliveryLauncherTest(unittest.TestCase):
         historical = {'tools/chatbot_file_cohort/authorization.py':
             ROOT/'tests/fixtures/historical-cohort/authorization-8987585e7cf4.py.txt',
             'tools/chatbot_file_cohort/human_session.py':
-            ROOT/'tests/fixtures/historical-cohort/human-session-11dc195dfa0f.py.txt'}
+            ROOT/'tests/fixtures/historical-cohort/human-session-11dc195dfa0f.py.txt',
+            'tools/semantic_application_cutover/gated_creation_plan.py':
+            ROOT/'tests/fixtures/historical-cohort/gated-creation-plan-a4e13489d526.py.txt'}
         for name, expected in manifest['files'].items():
             with self.subTest(member=name):
                 self.assertEqual(sha(historical.get(name,ROOT/name).read_bytes()), expected)
