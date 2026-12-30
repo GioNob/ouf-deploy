@@ -78,6 +78,16 @@ class Objects(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             objects.check(self.client, self.dataset, self.header, self.row)
 
+    def test_refusal_indistinguishable_and_no_cache(self):
+        for header in ("ETag", "Last-Modified", "Content-Range"):
+            get = self.response(b"Pagina o file non trovato.",404)
+            get.headers[header] = "marker"
+            self.client.send.side_effect = [get,self.response(b"",404)]
+            with self.assertRaises(ValueError):
+                objects.check(self.client,self.dataset,self.header,self.row,withdrawn=True)
+        self.client.send.side_effect = [self.response(b"Pagina o file non trovato.",404),self.response(b"",404)]
+        self.assertIsNotNone(objects.check(self.client,self.dataset,self.header,self.row,withdrawn=True))
+
     def test_identity_across_versions(self):
         self.assertEqual(objects.changed([self.header,self.row], [self.header,[*self.row[:2],"Beta"]],
                                          "etichetta", "Alfa","Beta"), [*self.row[:2],"Beta"])

@@ -95,10 +95,11 @@ def copy_pin(source, dest, pin):
         target.rename(dest)
 
 
-def publisher_inputs():
+def publisher_inputs(*, functional=False):
     from tools.site_profile.first_site import publisher_template
     modules, gateway = publisher_template()
-    return dict(modules=modules, gateway=gateway, snapshot="/lab/snapshot",
+    live = {"meaningVerification":True} if functional and first_features.enabled("external") else {}
+    return dict(modules=modules, gateway=gateway, snapshot="/lab/snapshot", **live,
                 sources={k:"/lab/"+k for k in LOCK["runs"]})
 
 
@@ -216,7 +217,7 @@ def schema_proof(root, cfg):
 
 
 def http_exit(status):
-    return 75 if status in (408, 429) or 500 <= status < 600 else 2
+    return 75 if status in (408, 425, 429) or 500 <= status < 600 else 2
 
 
 def pin(name, observed, expected):

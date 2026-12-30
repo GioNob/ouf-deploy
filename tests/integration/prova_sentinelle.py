@@ -3,14 +3,49 @@ import json
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
 import prova_ci
 import prova_percorso as path
-from tools.collaudo.sentinelle import Audit, Fixture, STAGES
+from tools.collaudo.sentinelle import Audit, Finder, Fixture, STAGES
 from tools.row_model_profiles import load, require
+
+
+def observe_versions(pilot):
+    # The source card and file picker may show originals to their owner.
+    # No private cell is permitted in a destination, a difference, a public
+    # representation, an error, a response header or the chatbot.
+    markers = {str(n):value for n,value in enumerate(dict.fromkeys(
+        row[i] for row in pilot.sample.rows for i in (0,4,-1) if row[i]))}
+    private = Finder(markers)
+
+    def observe(url, response):
+        if not url.startswith(pilot.base+"/"):
+            return
+        page = urlsplit(url)
+        route = page.path
+        selection = route == path.REVIEW and any(
+            action in ("destinations","rename") for action in parse_qs(page.query).get("view",()))
+        require(not private.find(json.dumps(dict(response.headers))), "Intestazione riservata")
+        if (selection or response.status_code >= 400 or route == "/mcp" or route.startswith("/opendata/")
+                or "/csv-version/" in route or "/destinations/" in route or "/references" in route
+                or "/reference-doubts/" in route or route == path.OPEN+"/preview"):
+            require(not private.find(response.content), "Cella riservata")
+    pilot.chat.observe = pilot.ths.observe = pilot.anonymous.observe = observe
+    return private
+
+
+def version_logs(lab, pilot, private, since):
+    ids = lab.docker("ps","-aq","--no-trunc").splitlines()
+    require(ids, "Log assenti")
+    for cid in ids:
+        if cid == pilot.batch["instanceReceipt"]["postgresCid"]:
+            require(lab.docker("inspect","-f","{{.HostConfig.LogConfig.Type}}",cid) == "none", "Log PostgreSQL")
+            continue
+        result = prova_ci.container_logs(cid,since=since)
+        require(not result.returncode and not private.find(result.stdout), "Log riservato")
 
 
 def table_query(finder):
@@ -481,10 +516,11 @@ class Pilot(path.Pilot):
 
 def run(root, site, lab, *, restricted=False, deadline=None):
     failed = False
-    end = deadline if deadline is not None else time.monotonic()+260
+    end = deadline if deadline is not None else time.monotonic()+(350 if site and path.first_features.live_catalog(site) else 260)
     formats = ("csv",) if restricted else ("csv","xlsx")
     for fmt in formats:
-        seed = path.sample_tag(root,"privato") if restricted else None
+        seed = path.sample_tag(root,"privato") if restricted else (
+            path.sample_tag(root,"sentinelle-"+fmt) if root and (root/"seme.json").exists() else None)
         sample = Sample(fmt, restricted=restricted, single=True, seed=seed)
         audit = Audit(fmt, sample.markers, restricted=restricted)
         pilot = None

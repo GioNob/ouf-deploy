@@ -33,7 +33,7 @@ from tools.site_profile.evidence import PROFILES as READERS
 import seaweed_generation as sea
 import site_access
 import prova_postgres
-from tools.site_profile import first_site
+from tools.site_profile import first_site, first_features
 from scripts.a5 import artifacts, diagnostics
 from tools.site_profile.first_site import gateway_defaults
 from scripts.a5.artifacts import run, docker, weed_image, copy_pin, schema_proof, WEED
@@ -55,9 +55,9 @@ def phase(number):
         elapsed = time.monotonic_ns() - started
         print("Misura", number, (elapsed-waits[0])//1_000_000, waits[0]//1_000_000, flush=True)
 
-def template():
+def template(*, functional=False):
     # Dedicated runner, including both readers and the isolated etcd. Keep check_memory mandatory.
-    return dict(artifacts.publisher_inputs(),
+    return dict(artifacts.publisher_inputs(functional=functional),
                 recovery=dict(iam=1024, reserveMiB=1024),
                 postgres=None,apisix=None,control=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
 
@@ -138,6 +138,17 @@ def collect(root, source, cfg):
 def certificates(root, site, pg_uid):
     base = root/"new"
     pki = root/"pki"
+    if first_features.live_catalog(site):
+        from tools.cert_autorenew.table import issuer_path
+        pki = Path(issuer_path(root.name)).parent
+        pki.parent.mkdir(mode=0o700,exist_ok=True)
+        machine.seed.trusted(pki.parent)
+        # Never adopt an existing site authority on a disposable runner.
+        marker = root/"autorita.json"
+        if not marker.exists():
+            require(not os.path.lexists(pki), "Autorita estranea")
+            save(marker,load(root/"owner"))
+        require(load(marker) == load(root/"owner"), "Autorita cambiata")
     certificate_inputs(site, pg_uid)
     cfg = dict(paths=dict(root=str(base)), generation=root.name)
     if not pki.exists():
@@ -149,7 +160,8 @@ def certificates(root, site, pg_uid):
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
     (base/"clients").mkdir(exist_ok=True)
-    for name, (raw, gid) in machine.materials(site["access"]["iamKind"], existing=base).items():
+    for name, (raw, gid) in machine.materials(site["access"]["iamKind"], existing=base,
+                                                meaning=first_features.live_catalog(site)).items():
         put(base/name, raw, gid, 0o440 if gid else 0o400)
 
 
@@ -200,10 +212,18 @@ def prepare(root, cfg, label):
             jdk[name] = sea.jdk_profile(row["ci"]["imageId"], "/opt/java/openjdk", Path(work))
     pg_uid = docker("run", "--pull=never", "--rm", "--network=none",
                     "--entrypoint", "id", pg, "-u", "postgres")
+    settings = dict(zone=prefix+".test", nativeMode="disabled", nativeSources={}, tenant="lab", realm="lab",
+                    observer="lab_reader", adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator")
+    if cfg.get("meaningVerification"):
+        settings["liveCatalog"] = catalog_parameters()
     site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
-                           code_root(root).as_posix(), base/"inbox",
-                           dict(zone=prefix+".test", nativeMode="disabled", nativeSources={}, tenant="lab", realm="lab", observer="lab_reader",
-                                adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator"))
+                           code_root(root).as_posix(), base/"inbox", settings)
+    if first_features.live_catalog(settings):
+        from scripts.a5.consegna import bind_catalog
+        policy = load(root/"policy.json")
+        bind_catalog(site,policy,settings["liveCatalog"],cfg,[],dict(main=str(subnet),etcd=ETCD_SUBNET,storage=deposit))
+        ontopia.initial(site,policy)
+        save(root/"policy.json",policy)
     site["access"]["storage"]["networkId"] = storage_id
     certificates(root, site, int(pg_uid))
     mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
@@ -217,6 +237,15 @@ def prepare(root, cfg, label):
     return site
 
 
+def catalog_parameters():
+    # Only the synthetic inventory, never the default national destinations.
+    from tools.ontopia_egress import live
+    config = live.read(REPO/"ops/live-catalog.example.json")
+    params = {k:config["fence"][k] for k in ("resolver","uplink","exclude_cidrs","catalogs")}
+    return dict(params, bridge=config["bridge"], semantic=config["semantic"], settings=config["settings"],
+                scope=config["gateway"]["scope"],quota=config["gateway"]["quota"])
+
+
 def catalog_binding(root):
     """Use the same JAR and local snapshot, without starting a service or acquiring tokens."""
     from tools.ontopia_egress import live, projection
@@ -224,6 +253,19 @@ def catalog_binding(root):
     draft = root/"draft"
     batch = load(draft/"d213.json")
     delivery = batch["ontopia"]
+    if "liveFiles" in delivery:
+        from tools.site_profile import catalogues
+        site = load(root/"new/inbox/sito.json")
+        config = catalogues.configuration(site)
+        files = projection.files(config)
+        providers = projection.providers(config)
+        require(providers["source-policy"] == "MIRROR_THEN_LIVE" and providers["ontopia-mirror"]["enabled"]
+                and not providers["schema-gov"]["enabled"] and not first_features.enabled("publication")
+                and delivery["liveFiles"] == {k:d213.sha(v) for k,v in files.items()}
+                and all((draft/k).read_bytes() == v for k,v in files.items())
+                and delivery["policy"]["liveCatalogues"] == config["fence"]["catalogs"],
+                "LIVE_CATALOG_CONFIGURATION_INVALID")
+        return
     source = (batch["modules"]["semantic"]["ci"], delivery["jarSha256"])
     jar = builder(root/"new", batch, source)
     config = live.read(REPO/"ops/live-catalog.example.json")
@@ -264,7 +306,8 @@ def generate(root, cfg, phase, **extra):
         raise TimeoutError
     require(result == 0, "Generazione "+phase)
     memory = limits(load(out/"d213.json")["recovery"])
-    print("Limiti contenitori MiB", sum(memory["memoryBytes"].values()) >> 20)
+    from tools.site_profile.minima import catalog_mib
+    print("Limiti contenitori MiB", (sum(memory["memoryBytes"].values()) >> 20) + catalog_mib(load(path)))
     check_memory(memory)
     return out
 
@@ -308,10 +351,12 @@ runpy.run_path(str(program), run_name="__main__")
     for name in units:
         require(not any((Path(p)/name).exists() for p in ("/etc/systemd/system", "/usr/lib/systemd/system")),
                 "Unità già installata")
-        data = approved(name).replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/issuer.key"))
-        data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
-                            b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
-        data = data.replace(f"-/etc/ouf/{root.name} ".encode(), b"-"+os.fsencode(root/"pki")+b" ")
+        data = approved(name)
+        if not (root/"autorita.json").exists():
+            data = data.replace(f"/etc/ouf/{root.name}/issuer.key".encode(), os.fsencode(root/"pki/issuer.key"))
+            data = data.replace(f"ReadWritePaths=/etc/ouf/{root.name} ".encode(),
+                                b"ReadWritePaths="+os.fsencode(root/"pki")+b" ")
+            data = data.replace(f"-/etc/ouf/{root.name} ".encode(), b"-"+os.fsencode(root/"pki")+b" ")
         if name in producers and name.endswith(".service"):
             # systemd starts outside the rehearsal's mount namespace.
             data += b"BindReadOnlyPaths="+os.fsencode(root/"hosts")+b":/etc/hosts\n"
@@ -1004,6 +1049,13 @@ def separation(root, site, label):
             expected.add(private)
         if who == "gateway":
             expected.add(site["recovery"]["etcd"]["network"])
+        if first_features.live_catalog(site):
+            from tools.ontopia_egress import private_bridge as net_catalog
+            if peer["Name"] == net_catalog.GW:
+                from tools.site_profile.catalogues import configuration
+                if not net_catalog.inspect(configuration(site),net_catalog.GW):
+                    raise TimeoutError
+                expected.add(net_catalog.f.NETWORK)
         if set(networks) != expected:
             found.add("Altra rete "+who)
         for m in mounts:
@@ -1104,7 +1156,60 @@ def check(root, site, label, ca):
         raise TimeoutError
 
 
+def catalog_command(root, config, action="verify"):
+    from tools.ontopia_egress import live
+    require(live.read(live.REQUEST) == config and config["gateway"]["installation"] == root.name,
+            "LIVE_CATALOG_CONFIGURATION_INVALID")
+    env = dict(os.environ,PYTHONPATH=load(root/"lock.json")["sources"]["gateway"])
+    # The ordinary CLI locks against the timer and validates both peers.
+    return json.loads(run(sys.executable,"-B","-m","tools.ontopia_egress.live",action,env=env,timeout=100))
+
+
+@contextmanager
+def port_off(root, config):
+    from tools.ontopia_egress import live, private_bridge as net
+    def ready():
+        until = time.monotonic()+120
+        while True:
+            try:
+                require(catalog_command(root,config).get("verified") is True,"LIVE_CATALOG_UNAVAILABLE")
+                return
+            except TimeoutError:
+                if time.monotonic()+5 >= until:
+                    raise
+                time.sleep(5)
+
+    restored = False
+    def resume():
+        nonlocal restored
+        if not restored:
+            require(not net.inspect(config,net.f.APP),"LIVE_CATALOG_CONFIGURATION_INVALID")
+            run("systemctl","start",live.TIMER)
+            restored = True
+            ready()
+
+    ready()
+    try:
+        run("systemctl","stop",live.TIMER)
+        # Wait for the ongoing oneshot to finish before interrupting the port.
+        run("systemctl","start",live.UNIT+".service")
+        net.stop_port(config)
+        require(not net.inspect(config,net.f.APP),"LIVE_CATALOG_CONFIGURATION_INVALID")
+        yield resume
+    finally:
+        if not restored:
+            run("systemctl","start",live.TIMER)
+            ready()
+
+
 def stop(root, label):
+    if (root/"porta.json").exists():
+        from tools.ontopia_egress import live
+        from tools.site_profile.catalogues import configuration
+        site = load(root/"new/inbox/sito.json")
+        require(load(root/"porta.json") == contract.digest(site), "Porta estranea")
+        if live.REQUEST.exists():
+            catalog_command(root,configuration(site),"remove")
     draft = root/"draft/d213.json"
     if draft.exists():
         producers = foundation.token_units(load(draft)["access"]["files"])
@@ -1128,6 +1233,52 @@ def stop(root, label):
         stop_label(sea.g.LABEL+"="+load(owner)["nonce"])
     if (root/"instance.approval").exists():
         stop_label("ouf.postgres.plan="+load(root/"instance.approval")["stamp"])
+
+
+def memory_read(folder, assigned):
+    # cgroup v2 reports bytes. A reservation, a sample and a high-water mark differ.
+    values = {k:int((folder/("memory."+k)).read_text()) for k in ("max","current","peak")}
+    require(values["max"] == assigned and 0 < values["current"] <= values["peak"], "Misura memoria")
+    return dict(assigned=assigned,current=values["current"],peak=values["peak"])
+
+
+def measured_memory(root, batch):
+    records = {}
+    services_to_read = dict(batch["recovery"]["services"])
+    if "liveFiles" in batch["ontopia"]:
+        from tools.ontopia_egress import private_bridge as net
+        services_to_read["catalog-gateway"] = dict(name=net.GW,memoryBytes=net.f.GATEWAY_MIB << 20)
+        services_to_read["catalog-egress"] = dict(name=net.f.APP,memoryBytes=net.f.RELAY_MIB << 20)
+    for role, spec in services_to_read.items():
+        pid = int(docker("inspect","-f","{{.State.Pid}}",spec["name"]))
+        if pid <= 0:
+            raise TimeoutError
+        group, = [line[3:] for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+                  if line.startswith("0::/")]
+        base = Path("/sys/fs/cgroup")
+        folder = (base/group.lstrip("/")).resolve()
+        require(folder != base and folder.is_relative_to(base), "Gruppo memoria")
+        records[role] = record = memory_read(folder,spec["memoryBytes"])
+        require(str(pid) == docker("inspect","-f","{{.State.Pid}}",spec["name"]), "Processo cambiato")
+        print("Memoria",role,record["assigned"],record["current"],record["peak"],flush=True)
+    require(records, "Misure assenti")
+    save(root/"memoria.json",dict(binding=ontopia.hash_json(batch),services=records))
+
+
+def qualify(observed):
+    required = {
+        "THS": "nuovo aggiorna rinomina differenze pubblicazione ripubblicazione proposta anteprima_regola conferma_regola riuso_regola dubbio",
+        "GATEWAY": "indirizzo continuita inesistente escluso ritirato",
+        "MCP": "locale porta_spenta riavvio_porta esterna attesa ripresa_catalogo andata ritorno rottura ricomposizione riapertura",
+        "A5": "memoria memoria_porta ritiro sentinelle revoche",
+    }
+    missing = False
+    for where, checks in required.items():
+        for check in checks.split():
+            present = check in observed
+            missing |= not present
+            print("D245",check,where,"OK" if present else "NON_VERIFICATO",flush=True)
+    require(not missing,"Prova funzionale incompleta")
 
 
 def main():
@@ -1233,6 +1384,16 @@ def main():
                     tls_reason(transaction(root, name))
             diagnostics.check_child(control, pending=True)
             check_health(root)
+            if first_features.live_catalog(site):
+                from tools.ontopia_egress import live as catalog_owner
+                if not (root/"porta.json").exists():
+                    require(not any(os.path.lexists(path) for path in
+                                    (catalog_owner.ROOT,catalog_owner.REQUEST.parent,
+                                     *catalog_owner.units(Path(cfg["sources"]["gateway"])))),
+                            "Porta estranea")
+                    save(root/"porta.json",contract.digest(site))
+                require(load(root/"porta.json") == contract.digest(site),"Porta cambiata")
+                services.catalog_timer(service.h)
 
         elif args.step == "rinnova":
             if not (root/"authority-start.json").exists():
@@ -1253,6 +1414,13 @@ def main():
             import prova_sentinelle
             verified_authority(root, site, initial=args.initial_ca)
             prova_sentinelle.run(root, site, sys.modules[__name__])
+            if first_features.live_catalog(site):
+                batch = load(root/"live/d213.json")
+                require("liveFiles" in batch["ontopia"],"LIVE_CATALOG_CONFIGURATION_INVALID")
+                measured_memory(root,batch)
+                proof = load(root/"funzioni.json")
+                require(proof["binding"] == ontopia.hash_json(batch), "Distinta cambiata")
+                qualify(set(proof["checks"]) | {"memoria","memoria_porta","sentinelle","ritiro"})
         elif args.step == "percorso":
             import prova_percorso
             verified_authority(root, site, initial=args.initial_ca)
@@ -1263,8 +1431,15 @@ def main():
             from tools.collaudo.readers import Installed
             from tools.collaudo.rotation import rotation
             from tools.collaudo.wire import Patience
+            if first_features.live_catalog(site):
+                if not (root/"seme.json").exists():
+                    save(root/"seme.json",secrets.token_hex(16))
+                seed = load(root/"seme.json")
+                require(re.fullmatch("[0-9a-f]{32}",seed), "Seme non valido")
+                print("Seme",seed,flush=True)
             with rotation(Installed(root, bench=True), Lab(root, site), Patience()):
-                audit.human(report, prova_percorso.run(root, site, refresh, phase))
+                audit.human(report, prova_percorso.run(root, site, refresh, phase,
+                            lab=sys.modules[__name__] if first_features.live_catalog(site) else None))
             doc = report.result()
             display(doc)
             require(doc["codice"] == 0, "Verificare il percorso umano")
@@ -1283,12 +1458,25 @@ def position(exc):
             print("Motivo", line, flush=True)
         return
     import traceback
-    stage = "avvio"
-    for frame in traceback.extract_tb(exc.__traceback__):
+    frames = traceback.extract_tb(exc.__traceback__)
+    if sys.argv[1:2] in (["percorso"], ["sentinelle"], ["estensioni"]):
+        for frame in reversed(frames):
+            name = Path(frame.filename).name
+            if name in ("prova_generale.py","prova_percorso.py","prova_sentinelle.py","public_objects.py"):
+                if frame.name == "qualify":
+                    return
+                code = "SERVICE_UNAVAILABLE" if isinstance(exc,(OSError,subprocess.TimeoutExpired)) else "NON_VERIFICATO"
+                if isinstance(exc,ValueError) and str(exc) in {
+                    "CSV_REF","CSV_RENAME","CSV_BASE_CHANGED","CSV_DRIFT","CSV_EXPIRED","CSV_AUTHORITY",
+                    "THS_REVIEW_STALE_CARD","OPEN_DATA_DRAFT_CHANGED","REFERENCE_PREVIEW_CHANGED","REFERENCE_AUTHORITY",
+                    "REFERENCE_PREVIEW_EXPIRED","REFERENCE_COMPONENT_INVALID"}:
+                    code = str(exc)
+                print("Motivo","Attesa" if code == "SERVICE_UNAVAILABLE" else "Verificare",
+                      sys.argv[1],frame.name,name,frame.lineno,code,flush=True)
+                return
+    for frame in frames:
         path = Path(frame.filename)
         if path.is_relative_to(Path(__file__).resolve().parents[2]):
-            if path.name == "prova_percorso.py" and frame.name.isidentifier():
-                stage = frame.name
             print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
     if isinstance(exc, diagnostics.ChildStop) and hasattr(exc, "refused"):
         print("Motivo Punto", exc.refused, flush=True)
@@ -1296,26 +1484,8 @@ def position(exc):
     if prova_postgres.valid(message) or diagnostics.public(message):
         print("Motivo", message, flush=True)
         return
-    if sys.argv[1:2] == ["sentinelle"]:
-        reason("Verifica sentinelle non superata")
-        return
-    if sys.argv[1:2] in (["percorso"], ["estensioni"]):
-        if isinstance(exc,(OSError,subprocess.TimeoutExpired)):
-            reason("Attesa servizio in "+stage+". Ripetere lo stesso passo sul laboratorio conservato.")
-        else:
-            action = {
-                "term_action":"Verificare il gruppo dei sei termini nella scheda THS.",
-                "term_values":"Verificare quantita e concetti nell'esportazione.",
-                "follow":"Verificare il motivo in chat e la ricevuta della pratica.",
-                "chat_counts":"Confrontare righe e valori dubbi in chat con la scheda THS.",
-                "check_quarantine":"Confrontare righe e collegamenti della scheda THS con la ricevuta UDP.",
-                "denied_reader":"Verificare i permessi di lettura delle celle nella scheda THS.",
-                "check_fields":"Verificare unita e celle non riconosciute nel catalogo pubblico.",
-                "visible_progress":"Verificare revisione e conteggi della ricevuta THS.",
-                "private":"Verificare i permessi della colonna e i registri.",
-                "resume":"Verificare la distinta originale e lo stato privato.",
-            }.get(stage,"Verificare la scheda THS e i dati pubblicati prima di riprendere.")
-            reason("Controllo percorso fallito in "+stage+". "+action)
+    if sys.argv[1:2] in (["percorso"],["sentinelle"],["estensioni"]):
+        reason("Verificare il percorso funzionale")
         return
     reason(message)
 

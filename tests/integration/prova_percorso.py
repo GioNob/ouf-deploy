@@ -15,7 +15,8 @@ from xml.etree import ElementTree
 
 from prova_iam import Lab
 from tools.collaudo.sentinelle import Finder
-from tools.row_model_profiles import load, require
+from tools.row_model_profiles import load, require, fields, uuid, digest as hash_ref
+from tools.site_profile.generate import _json
 from tools.platform_restart.profile import save as save_private
 from tools.site_profile import first_features, ontopia, public_objects
 
@@ -52,6 +53,18 @@ UNKNOWN = "FasciaIgnota"
 COMMENT = "http://www.w3.org/2000/01/rdf-schema#comment"
 CELL_LIMIT = 1_000_000
 FORMATS = ("000000", "dd/mm/yyyy", '"€"0.00', "0.00%")
+
+
+MAX_COUNT = 9_007_199_254_740_991
+
+
+def positive(n):
+    return type(n) is int and 1 <= n <= MAX_COUNT
+
+
+def fresh(instant):
+    return bool(isinstance(instant,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z",instant)
+                and datetime.fromisoformat(instant[:-1]+"+00:00").timestamp() > time.time())
 
 
 def digest(data):
@@ -118,6 +131,18 @@ class Sample:
             self.held = 2
         self.freeze()
 
+    def successor(self):
+        # Omit the missing key as well. Otherwise a disappeared row could be
+        # retained as uncertain. Keep a distinct, recognized row for exclusion.
+        result = Sample(single=True, tag=self.name[6:])
+        result.header = [*self.header[:-1], "nota_interna"]
+        result.rows = [row.copy() for row in self.accepted[:-1]]
+        result.rows[1][1] += "bis"
+        result.held = 0
+        result.freeze()
+        result.hidden.append(result.header[-1])
+        return result
+
     def corrected(self, tag=None):
         require(self.faults, "Correzione senza anomalie")
         result = Sample(terms=True,tag=tag)
@@ -132,7 +157,7 @@ class Sample:
     def freeze(self):
         self.raw = csv_bytes(self)
         self.digest = digest(self.raw)
-        self.hidden = [OMIT, INVALID, "2025-02-31", *[r[1] for r in self.rows[len(self.rows)-self.held:]],
+        self.hidden = [self.header[-1], INVALID, "2025-02-31", *[r[1] for r in self.rows[len(self.rows)-self.held:]],
                        *(r[i][:128] for r in self.rows for i in (0,4,-1) if r[i])]
         if self.faults:
             self.hidden.append(UNKNOWN)
@@ -149,10 +174,11 @@ class Sample:
                 and not any(value.casefold() in decoded for value in self.hidden if value),
                 "Valore riservato o scartato")
 
-    def contents(self, rows):
-        require(len(rows) == len(self.accepted), "Conteggio righe")
+    def contents(self, rows, *, excluded=False):
+        accepted = self.accepted[:-1] if excluded else self.accepted
+        require(len(rows) == len(accepted), "Conteggio righe")
         lines = [json.dumps(row, ensure_ascii=False) for row in rows]
-        for i, row in enumerate(self.accepted):
+        for i, row in enumerate(accepted):
             found = [line for line in lines if row[1] in line]
             iso = "-".join(reversed(row[3].split("/")))
             require(len(found) == 1 and (not i or iso in found[0] or row[3] in found[0]),
@@ -339,7 +365,10 @@ def choose(step, previous, *, replace=False):
     if reason == "DESTINATION_REQUIRED":
         choices = [o for o in calls if o["tool"] == "source.analysis.plan" and o["arguments"].get("csvChoice")
                    and "destination" not in o["arguments"]]
-        # Only the isolated second acquisition has exactly one predecessor.
+        page = [o for o in choices if o.get("userMessage") == "Mostra gli elenchi nella pagina riservata"]
+        if page:
+            return one(page)
+        # Legacy offers. The D-245 run also requires a THS receipt before approval.
         new = one([o for o in choices if o.get("userMessage") == "Crea un elenco distinto"])
         if replace:
             require(len(choices) == 2, "Destinazione di aggiornamento assente o ambigua")
@@ -419,7 +448,8 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None, date_
 
 
 def sample_tag(root,kind):
-    return digest((load(root/"owner")+":"+kind).encode())[7:39]
+    seed = root/"seme.json"
+    return digest((load(seed if seed.exists() else root/"owner")+":"+kind).encode())[7:39]
 
 
 class Pilot:
@@ -430,6 +460,10 @@ class Pilot:
               "continuation catalog published_terms concepts lost_decision restarts "
               "meaning term_job publication preview finished").split()
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
+    fields += ["selection","rename_command","renamed"]
+    fields += ["exclusion","file_preview","observed","rule_command","rule_receipt"]
+    rule_command = rule_receipt = None
+    selection = rename_command = renamed = exclusion = file_preview = None
     predecessor = None
     finished = lost_decision = told_rows = told_pending = False
 
@@ -469,6 +503,7 @@ class Pilot:
         self.refresh = lambda: refresh(root/"live")
         self.renew = 0
         self.keys = {}
+        self.tenant = site.get("tenant")
         self.sample = sample or Sample(single=True,tag=sample_tag(root,"base"))
         self.reuse = reuse
 
@@ -490,6 +525,10 @@ class Pilot:
         self.noted = self.approved = False
 
     def mark(self, stage):
+        if not hasattr(self,"observed"):
+            self.observed = []
+        if stage not in self.observed:
+            self.observed.append(stage)
         now = time.monotonic()
         print("Percorso", stage, round(now-self.last, 2), "s", flush=True)
         self.last = now
@@ -506,7 +545,8 @@ class Pilot:
                 self.waits[0] += time.monotonic_ns() - started
 
     def retry(self, operation):
-        delay = 2
+        from tools.site_profile import authorization_step
+        delay = 5
         while True:
             self.pause(0)
             try:
@@ -525,7 +565,7 @@ class Pilot:
                 print("Posizione", os.path.basename(frame.tb_frame.f_code.co_filename), frame.tb_lineno,
                       "TimeoutError", flush=True)
                 print("Motivo Attesa servizio", operation.__name__ if hasattr(operation,"__name__") else "richiesta", flush=True)
-                self.pause(delay)
+                self.pause(max(delay, authorization_step.delay(getattr(exc, "retry_after", None), time.time())))
                 delay = min(30, 2*delay)
 
     def login(self):
@@ -596,11 +636,15 @@ class Pilot:
     def get(self, path, page=False):
         def read():
             self.login()
-            r = self.ths.send(self.base+path, headers={"Accept":"text/html" if page else "application/json"})
+            reserved = path.startswith(REVIEW+"api/destinations/") or path.endswith("/references")
+            options = dict(expected=(409,412)) if reserved else {}
+            r = self.ths.send(self.base+path, headers={"Accept":"text/html" if page else "application/json"}, **options)
             require(r.status_code == 200, "Pagina THS")
             if page:
                 require("text/html" in r.headers["Content-Type"] and r.content, "HTML THS")
-                return
+                return r.text
+            if reserved:
+                return _json(r.content,"destinations")
             return r.json()
         return self.retry(read)
 
@@ -616,9 +660,20 @@ class Pilot:
                 headers["X-Excel-Choice"] = self.choice
             args = dict(data=body)
 
+        reserved = any(part in path for part in ("/csv-version/","/destinations/","/references/"))
+        if reserved:
+            # A stale THS decision requires review, not a replay with an obsolete version.
+            args["expected"] = (409,412)
+
         def send():
             r = self.ths.send(self.base+path, "POST", headers=headers, **args)
             require(r.status_code in ((201,) if upload else (200,202)), "Risposta THS")
+            if reserved:
+                if r.status_code == 202:
+                    pending = TimeoutError()
+                    pending.retry_after = r.headers.get("Retry-After")
+                    raise pending
+                return _json(r.content,"THS")
             if path.endswith("/term-plan/decision") and self.sample.terms:
                 # The server accepted the request. Lose its answer before decoding
                 # any body and take the same recovery branch as a transport loss.
@@ -668,6 +723,229 @@ class Pilot:
                     return progress
             return self.retry(decide)
         return self.retry(send)
+
+    def csv_context(self, query):
+        raw = self.get(REVIEW+"?view="+query, page=True)
+        meta = re.findall(r'<meta name="csv-review" content="([^"]+)">',raw)
+        require(len(meta) == 1, "CSV_REF")
+        view = _json(html.unescape(meta[0]).encode(), "csv-review")
+        require(view["csrfHeader"] and view["csrfToken"], "CSV_AUTHORITY")
+        return view
+
+    def destination(self, nxt, args):
+        # The URL is offered as the final word of the protected MCP question.
+        url = nxt["userMessage"].split()[-1]
+        prefix = self.base+REVIEW+"?view=destinations&selectionRef="
+        require(url.startswith(prefix), "CSV_REF")
+        ref = uuid(url[len(prefix):])
+        step, = nxt["alternatives"]
+        original = {k:v for k,v in args.items() if k != "csvChoice"}
+        require(step["tool"] == "source.analysis.plan" and step["arguments"] == original
+                and "destination" not in original, "CSV_DRIFT")
+        view = self.csv_context("destinations&selectionRef="+ref)
+        path = REVIEW+"api/destinations/"+ref
+        mode = "REPLACE" if self.predecessor else "NEW"
+        if not self.selection:
+            offset, version, matches = 0, None, []
+            seen = set()
+            while True:
+                page = self.get(path+"?offset="+str(offset)+"&limit=25")
+                fields(page,"selectionRef version items nextOffset")
+                require(page["selectionRef"] == ref and positive(page["version"]) and
+                        version in (None,page["version"]) and isinstance(page["items"],list)
+                        and len(page["items"]) <= 25, "CSV_DRIFT")
+                version = page["version"]
+                for row in page["items"]:
+                    fields(row,"optionId name visibleSince visibleRows reasonCode")
+                    require(isinstance(row["name"],str) and 0 < len(row["name"]) <= 512
+                            and uuid(row["optionId"]) not in seen, "CSV_REF")
+                    seen.add(row["optionId"])
+                    if row["reasonCode"] == "CSV_BEFORE_VERSIONS":
+                        continue
+                    require(row["reasonCode"] is None and type(row["visibleRows"]) is int
+                            and 0 <= row["visibleRows"] <= MAX_COUNT, "CSV_REF")
+                    datetime.strptime(row["visibleSince"],"%Y-%m-%dT%H:%M:%SZ")
+                    if self.predecessor and row["name"] == self.predecessor.sample.filename:
+                        require(row["visibleRows"] == self.predecessor.receipt[-1], "CSV_BASE_CHANGED")
+                        matches.append(row["optionId"])
+                if page["nextOffset"] is None:
+                    break
+                after = page["nextOffset"]
+                require(positive(after) and offset < after == offset+len(page["items"]) <= 1_000_000, "CSV_REF")
+                if not self.predecessor:
+                    break
+                offset = after
+            require(len(matches) == int(bool(self.predecessor)), "CSV_BASE_CHANGED")
+            self.selection = dict(expectedVersion=version,commandKey=self.command_id("destination/"+ref),
+                                  mode=mode,optionId=matches[0] if matches else None)
+            self.remember()
+        require(self.selection["commandKey"] == self.command_id("destination/"+ref)
+                and self.selection["mode"] == mode, "CSV_REF")
+        reply = self.post(path+"/choose",view,self.selection)
+        fields(reply,"selectionRef state destination expiresAt")
+        expected = dict(mode=mode)
+        if self.predecessor:
+            expected.update(sourceId=self.predecessor.receipt[0],basePracticeRef=self.predecessor.practice[1],
+                            basePublicationRef=self.predecessor.receipt[1])
+        require(reply["selectionRef"] == ref and reply["state"] == "SELECTED"
+                and reply["destination"] == expected and fresh(reply["expiresAt"]), "CSV_BASE_CHANGED")
+        self.mark("aggiorna" if self.predecessor else "nuovo")
+        return step
+
+    def rename(self, card):
+        practice = uuid(self.practice[1])
+        if not self.rename_command:
+            revision = card["rowModel"]["revision"]
+            require(positive(revision) and revision < 2**31-1 and card["listVersion"]["mode"] == "REPLACE",
+                    "CSV_RENAME")
+            view = self.csv_context("rename&practice="+practice+"&revision="+str(revision))
+            info = view["rename"]
+            before, after = self.predecessor.sample.header, self.sample.header
+            require(info["previous"] == before and info["current"] == after and before[:-1] == after[:-1]
+                    and before[-1] != after[-1] and 1 <= len(after) <= 512
+                    and hash_ref(info["configurationHash"]) == card["configuration_hash"], "CSV_RENAME")
+            self.rename_command = dict(revision=revision, configurationHash=info["configurationHash"],
+                                       commandKey=self.command_id("rename/"+practice),
+                                       pairs=[dict(fromOrdinal=len(before)-1,toOrdinal=len(after)-1)])
+            self.remember()
+        else:
+            # A committed rename already invalidated the old challenge.
+            view = self.get(PICKER+"session")
+        result = self.post(REVIEW+"api/"+practice+"/csv-version/rename",view,self.rename_command)
+        fields(result,"decisionRef revision")
+        require(UUID(uuid(result["decisionRef"])).int and positive(result["revision"])
+                and result["revision"] == self.rename_command["revision"]+1, "CSV_RENAME")
+        self.renamed = result["revision"]
+        self.handoff = None
+        self.mark("rinomina")
+        self.remember()
+
+    def validate_preview(self, page, binding, version):
+        fields(page,"binding examples snapshotHash previewHash expectedVersion expiresAt")
+        doc = {k:page[k] for k in ("binding","examples","snapshotHash")}
+        require(binding["tenant"] == self.tenant and
+                (binding["sourceId"],binding["practiceRef"]) == self.practice, "REFERENCE_AUTHORITY")
+        require(positive(page["expectedVersion"]) and page["expectedVersion"] == version
+                and ontopia.hash_json(binding) == ontopia.hash_json(page["binding"])
+                and hash_ref(page["snapshotHash"]) and ontopia.hash_json(doc) == page["previewHash"],
+                "REFERENCE_PREVIEW_CHANGED")
+        require(fresh(page["expiresAt"]), "REFERENCE_PREVIEW_EXPIRED")
+        examples = page["examples"]
+        require(isinstance(examples,list) and 1 <= len(examples) <= 20, "REFERENCE_COMPONENT_INVALID")
+        previous = -1
+        for item in examples:
+            fields(item,"row values effects")
+            n = item["row"]
+            require(type(n) is int and previous < n < len(self.sample.accepted)
+                    and item["values"] == [self.sample.rows[n][1]]
+                    and isinstance(item["effects"],list) and item["effects"]
+                    and set(item["effects"]) <= {"OPEN","MATCH","TYPE","CONTRADICTED","MULTIPLE","IGNORED"},
+                    "REFERENCE_PREVIEW_CHANGED")
+            previous = n
+
+    def reference(self, view):
+        card = view["card"]
+        version, revision = card["lockVersion"], card["rowModel"]["revision"]
+        path = REVIEW+"api/"+uuid(self.practice[1])+"/references"
+        proposals = self.get(path)
+        fields(proposals,"practiceRef revision expectedVersion configurationHash items")
+        require(proposals["practiceRef"] == self.practice[1] and positive(proposals["revision"])
+                and proposals["revision"] == revision and positive(proposals["expectedVersion"])
+                and proposals["expectedVersion"] == version and len(proposals["items"]) <= 512
+                and proposals["configurationHash"] == hash_ref(card["configuration_hash"]),
+                "REFERENCE_PREVIEW_CHANGED")
+        if not proposals["items"]:
+            # Nothing to approve. Continue the independent CSV checks and
+            # leave reference evidence missing for the final qualification.
+            print("D245 proposta THS NON_VERIFICATO",flush=True)
+            return
+        item, = [i for i in proposals["items"] if i["ordinal"] == 1]
+        fields(item,"ruleId ordinal state question")
+        rule = uuid(item["ruleId"])
+        require(type(item["ordinal"]) is int and 0 < len(item["question"]) <= 512,
+                "REFERENCE_COMPONENT_INVALID")
+        if self.predecessor:
+            require(self.predecessor.rule_receipt and rule == self.predecessor.rule_receipt["ruleId"]
+                    and item["state"] == "DELIVERED", "REFERENCE_PREVIEW_CHANGED")
+            self.mark("riuso_regola")
+            return
+        if not self.rule_command:
+            require(item["state"] in ("PROPOSED","PREVIEWED"), "REFERENCE_PREVIEW_CHANGED")
+            b, = [v for v in card["referenceBindings"] if v["ruleId"] == rule]
+            fields(b,"contract tenant sourceId practiceRef revision configurationHash ruleId expectedVersion spec")
+            spec = b["spec"]
+            fields(spec,"definitionId definitionVersion definitionHash direction target profileId components separator placeholders visibility precisionConfirmed")
+            iri = ontopia.ONTO+"CLV/fullAddress"
+            require(b["contract"] == "ReferenceBindingV1" and b["tenant"] == self.tenant
+                    and (b["sourceId"],b["practiceRef"]) == self.practice and positive(b["revision"])
+                    and b["revision"] == revision and b["configurationHash"] == card["configuration_hash"]
+                    and type(b["expectedVersion"]) is int and b["expectedVersion"] == 0
+                    and uuid(spec["definitionId"]) and positive(spec["definitionVersion"])
+                    and hash_ref(spec["definitionHash"]) and spec["direction"] == "OUTBOUND"
+                    and spec["target"] == dict(sourceId=None,type=ADDRESS)
+                    and spec["components"] == [{"ordinal":1,"from":iri,"to":iri}]
+                    and type(spec["components"][0]["ordinal"]) is int, "REFERENCE_COMPONENT_INVALID")
+            self.mark("proposta")
+            edited = dict(b,spec=dict(spec,separator=None,visibility="RESTRICTED",precisionConfirmed=True))
+            page = self.post(path+"/preview",view,edited)
+            self.validate_preview(page,edited,version)
+            require(all(row["effects"] == ["OPEN"] for row in page["examples"]), "REFERENCE_PREVIEW_CHANGED")
+            self.mark("anteprima_regola")
+            self.rule_command = dict(commandKey=self.command_id("rule/"+rule),expectedVersion=version,
+                                     revision=revision,ruleId=rule,previewHash=page["previewHash"],decision="CONFIRM")
+            self.remember()
+        require(self.rule_command["ruleId"] == rule and self.rule_command["expectedVersion"] == version
+                and self.rule_command["revision"] == revision, "REFERENCE_PREVIEW_CHANGED")
+        receipt = self.post(path+"/decide",view,self.rule_command)
+        fields(receipt,"ruleId version decisionRef state")
+        require(receipt["ruleId"] == rule and receipt["state"] == "APPROVED"
+                and positive(receipt["version"]) and UUID(uuid(receipt["decisionRef"])).int,
+                "REFERENCE_PREVIEW_CHANGED")
+        self.rule_receipt = receipt
+        self.mark("conferma_regola")
+        self.remember()
+
+    def differences(self, view, revision, version):
+        practice = uuid(self.practice[1])
+        path = REVIEW+"api/"+practice+"/csv-version/"
+        state = self.post(path+"lookup",view,dict(revision=revision))
+        fields(state,"practiceRef revision version state comparisonRef comparisonHash expiresAt renewable retryAt code")
+        require(positive(revision) and revision < 2**31 and positive(state["revision"])
+                and state["revision"] == revision and state["practiceRef"] == practice
+                and state["state"] == "READY" and uuid(state["comparisonRef"]) and fresh(state["expiresAt"]),
+                "CSV_REF")
+        pin = hash_ref(state["comparisonHash"])
+        n = len(self.sample.accepted)
+        counts = dict(represented=n,recognized=n,returned=0,new=0,kept=0,ceased=1)
+        require(type(version["uncertain"]) is int and version["uncertain"] == 0 and
+                all(type(version["counts"][k]) is int and version["counts"][k] == v for k,v in counts.items()),
+                "CSV_REF")
+        # No group is inferred from its position in the response.
+        remaining = set(range(n+1))
+        offset = 0
+        while remaining:
+            request = dict(revision=revision,comparisonHash=pin,offset=offset,limit=25)
+            page = self.post(path+"differences",view,request)
+            fields(page,"revision comparisonHash offset items nextOffset")
+            require(positive(page["revision"]) and page["revision"] == revision and page["comparisonHash"] == pin
+                    and type(page["offset"]) is int and page["offset"] == offset and isinstance(page["items"],list)
+                    and 1 <= len(page["items"]) <= 25, "CSV_DRIFT")
+            for item in page["items"]:
+                fields(item,"action ordinal previousOrdinal previousSequenceNo uncertain")
+                old = item["previousOrdinal"]
+                require(type(old) is int and old in remaining and item["uncertain"] is False
+                        and positive(item["previousSequenceNo"])
+                        and item["previousSequenceNo"] == self.predecessor.receipt[3], "CSV_DRIFT")
+                remaining.remove(old)
+                if old == n:
+                    require(item["action"] == "CEASED" and item["ordinal"] is None, "CSV_REF")
+                else:
+                    require(item["action"] == "RECOGNIZED" and type(item["ordinal"]) is int
+                            and item["ordinal"] == old, "CSV_REF")
+            offset += len(page["items"])
+            require((positive(page["nextOffset"]) and page["nextOffset"] == offset) if remaining
+                    else page["nextOffset"] is None, "CSV_REF")
+        self.mark("differenze")
 
     def human(self, human):
         picker = human["decisionKind"] == "CHOOSE_FILE"
@@ -748,16 +1026,20 @@ class Pilot:
                 and model["plan"]["roots"]["record"] == ADDRESS
                 and model["catalog"]["hash"].removeprefix("sha256:") ==
                 self.catalog["catalogHash"].removeprefix("sha256:"), "Pratica o catalogo")
-        if self.sample.terms:
+        if self.sample.terms or self.catalog.get("liveFiles"):
             require(model["catalog"]["publicationSetId"] == self.catalog["publicationSetId"], "Pubblicazione catalogo")
         return view
 
     def review(self, ref):
+        if self.predecessor and not self.renamed and self.rename_command:
+            return self.rename(None)
         if not self.meaning:
             if self.term_job:
                 ref, view = self.terms(ref,None)
             else:
                 view = self.card(ref)
+                if self.predecessor and not self.renamed:
+                    return self.rename(view["card"])
                 if self.sample.terms:
                     require(not self.approved and self.saved is None, "Seconda revisione dei termini")
                     ref, view = self.terms(ref, view)
@@ -881,6 +1163,12 @@ class Pilot:
             if self.predecessor:
                 require(self.practice[0] == self.predecessor.practice[0]
                         and self.practice[1] != self.predecessor.practice[1], "Pratica di aggiornamento discordante")
+                require(self.renamed and card["rowModel"]["revision"] >= self.renamed, "CSV_RENAME")
+                self.differences(view,card["rowModel"]["revision"],version)
+        if getattr(self,"exercise_references",False):
+            self.reference(view)
+        if self.catalog.get("liveFiles") and not self.predecessor:
+            self.mark("locale")
         self.mark("riesame")
         self.meaning.update(decision=proof,revision=card["progress"]["revision"])
         self.remember()
@@ -905,6 +1193,22 @@ class Pilot:
         for long,short in re.findall(r"Valori dubbi al caricamento: (\d+)\.|\b(\d+) valor[ei] dubb(?:io|i)\.",message):
             require(int(long or short) == int(self.sample.faults), "Conteggio dei valori dubbi in chat")
             self.told_pending = True
+
+    def catalog_progress(self, nxt):
+        # Only the pending TABLE_DRAFT can release the simulated outage.
+        # A local-only result or a successful process restart is not a live answer.
+        message = nxt.get("userMessage") or ""
+        if nxt.get("reasonCode") != "CSV_MEANING_LOOKUP" or "catalogo" not in message or "in attesa" not in message:
+            return
+        args = nxt["arguments"]
+        require(nxt["tool"] == READ and args["view"] == "TABLE_DRAFT" and args["analysisId"]
+                and self.analysis in (None,args["analysisId"]) and "proposte locali" in message
+                and "riprendo" in message, "CSV_DRIFT")
+        if "attesa" not in getattr(self,"observed",[]):
+            self.analysis = args["analysisId"]
+            self.mark("attesa")
+            self.mark("porta_spenta")
+            self.resume_catalog()
 
     def follow(self, reopen=False):
         step = (dict(tool=READ, arguments=dict(analysisId=self.analysis, view="ROW_MODEL")) if reopen
@@ -966,6 +1270,8 @@ class Pilot:
                 self.noted = True
                 self.mark("nota")
             nxt = body["next"]
+            if getattr(self,"resume_catalog",None):
+                self.catalog_progress(nxt)
             if self.sample.terms and self.approved:
                 self.chat_counts(nxt.get("userMessage") or "")
             if nxt["action"] == "BLOCKED" and nxt.get("reasonCode") in (
@@ -1010,7 +1316,12 @@ class Pilot:
                 self.mark("riapertura" if reopen else "visibile")
                 self.remember()
                 return
-            step = choose(nxt, self.plan, replace=bool(self.predecessor))
+            if (nxt.get("reasonCode") == "DESTINATION_REQUIRED"
+                    and "?view=destinations" in nxt.get("userMessage","")):
+                require(name == "source.analysis.plan" and not reopen, "CSV_REF")
+                step = self.destination(nxt,args)
+            else:
+                step = choose(nxt, self.plan, replace=bool(self.predecessor))
             if "csvChoice" in step["arguments"] and step["arguments"] != args and not pending:
                 answer = step["arguments"]
                 require(nxt.get("reasonCode") == "DESTINATION_REQUIRED" and name == "source.analysis.plan"
@@ -1087,6 +1398,40 @@ class Pilot:
     def public_name(self):
         return self.sample.name + ("-bis" if self.predecessor and first_features.enabled("csvPublicLinks") else "")
 
+    @property
+    def included(self):
+        return self.sample.accepted[:-1] if self.exclusion else self.sample.accepted
+
+    @property
+    def outside(self):
+        return self.sample.held + int(bool(self.exclusion))
+
+    def continuity(self, rows):
+        old = self.predecessor
+        require(len(rows)-1 == len(self.included), "CSV_REF")
+        before = {r[0]:r[1] for r in old.sample.accepted}
+        for key,label,*_ in self.included:
+            first = public_objects.sample_row(old.preview,LABEL,before[key])
+            current = public_objects.sample_row(rows,LABEL,label)
+            require(first[:2] == current[:2], "CSV_DRIFT")
+
+    def unavailable(self):
+        old = self.predecessor
+        dataset = self.base+"/opendata/"+old.public_name
+        ceased = public_objects.sample_row(old.preview,LABEL,old.sample.accepted[-1][1])
+        excluded = public_objects.sample_row(old.preview,LABEL,self.sample.accepted[-1][1])
+        require(excluded[0] == self.exclusion["id"], "CSV_DRIFT")
+        key = self.command_id("absent")
+        require(all(r[0] != key for r in old.preview[1:]), "CSV_DRIFT")
+        missing = [key,ceased[1].rsplit("/",1)[0]+"/"+key,*ceased[2:]]
+        baseline = None
+        for row,stage in ((missing,"inesistente"),(excluded,"escluso"),(ceased,"ritirato")):
+            reply = self.retry(lambda: public_objects.check(self.anonymous,dataset,old.preview[0],row,withdrawn=True))
+            if baseline is None:
+                baseline = reply
+            require(reply == baseline, "OPEN_DATA_DRAFT_CHANGED")
+            self.mark(stage)
+
     def publish(self):
         practice = self.practice[1]
         page = self.state(lambda p: True)
@@ -1124,15 +1469,20 @@ class Pilot:
                                     removed=[],draftVersion=page["draftVersion"],baseHash=state["stateHash"],
                                     baseNumber=state["number"],visibilityHash=page["visibilityHash"])
             self.remember()
-        if not page.get("cardHash"):
+        if self.exclusion:
+            answers["rows"] = [self.exclusion]
+        # A lost response to the second preparation may leave either draft visible.
+        if not page.get("cardHash") or (self.exclusion and page["input"] != answers):
+            require(self.publication["input"] == answers and page["draftVersion"] == self.publication["draftVersion"],
+                    "CSV_DRIFT")
             prepared = self.post(OPEN+"/prepare",page,self.publication)
             require(prepared["commandId"] == self.publication["commandId"], "Ricevuta bozza")
-        page = self.state(lambda p: p.get("cardHash"))
+        page = self.state(lambda p: p.get("cardHash") and (not self.exclusion or p["input"] == answers))
         if self.sample.terms:
             check_rule(page["rule"],self.published_terms)
         draft = page["state"]["draft"]
-        require(page["ready"] and page["input"] == answers and draft["rows"] == self.receipt[-1]
-                and draft["notIncluded"] == self.sample.held and draft["toDecide"] == 0, "Bozza internet")
+        require(page["ready"] and page["input"] == answers and draft["rows"] == len(self.included)
+                and draft["notIncluded"] == self.outside and draft["toDecide"] == 0, "Bozza internet")
         preview = self.post(OPEN+"/preview", page, dict(practice=practice, cardHash=page["cardHash"],
                             draftHash=draft["draftHash"], part="FILE", cursor=None))
         require(not preview["nextCursor"] and preview["draftHash"] == draft["draftHash"], "Anteprima")
@@ -1150,8 +1500,23 @@ class Pilot:
             self.concepts = term_values(self.sample,self.preview)
             if self.reuse:
                 require(self.concepts == self.previous_concepts, "Concetti diversi al riuso")
-        self.sample.contents(self.preview[1:])
+        self.sample.contents(self.preview[1:], excluded=bool(self.exclusion))
         self.sample.clean(json.dumps(self.preview))
+        if first_features.enabled("csvPublicLinks"):
+            if self.predecessor:
+                self.continuity(self.preview)
+                if not self.exclusion:
+                    # Use the actual FILE preview proof, just like "Lascia fuori".
+                    row = public_objects.sample_row(self.preview,LABEL,self.sample.accepted[-1][1])
+                    item, = [i for i in preview["items"] if i["id"] == row[0]]
+                    self.exclusion = dict(id=row[0],valueHash=item["valueHash"],publish=False)
+                    self.publication = dict(practice=practice, commandId=self.command_id("exclude"),
+                                            input=dict(answers,rows=[self.exclusion]),removed=[],
+                                            draftVersion=page["draftVersion"],baseHash=page["state"]["stateHash"],
+                                            baseNumber=page["state"]["number"],visibilityHash=page["visibilityHash"])
+                    self.remember()
+                    return self.publish()
+            self.file_preview = preview
         self.mark("anteprima")
         self.publication["approvedHash"] = page["cardHash"]
         self.remember()
@@ -1169,9 +1534,10 @@ class Pilot:
         previous = self.predecessor and self.base+"/opendata/"+self.predecessor.public_name
         live = self.state(lambda p: p["state"].get("published")
                           and p["state"]["published"]["url"] != previous)["state"]
-        require(live["status"] == "ACTIVE" and live["published"]["rows"] == self.receipt[-1]
-                and live["published"]["notIncluded"] == self.sample.held
+        require(live["status"] == "ACTIVE" and live["published"]["rows"] == len(self.included)
+                and live["published"]["notIncluded"] == self.outside
                 and live["published"]["url"] == self.base+"/opendata/"+self.public_name, "Stato internet")
+        self.live = live
         self.mark("pubblicazione")
 
     def rdf(self, graph):
@@ -1212,6 +1578,10 @@ class Pilot:
                         "Formato pubblico")
                 if kind == "csv":
                     self.public_digest = hashlib.sha256(response.content).hexdigest()
+                    if self.file_preview:
+                        from scripts.a5 import ingresso
+                        ingresso.verify_csv(self.live,self.file_preview,self.receipt[1],self.base+"/opendata/"+name,
+                                            len(self.included),self.outside,response.content,objects=True)
                 return response.content.decode("utf-8-sig")
             text = self.retry(read)
             self.sample.clean(text)
@@ -1223,7 +1593,10 @@ class Pilot:
             if kind == "rdf":
                 ElementTree.fromstring(text)
             if "/dati." in path:
-                require(all(row[1] in text for row in self.sample.accepted), "Contenuto pubblico incompleto")
+                require(all(row[1] in text for row in self.included), "Contenuto pubblico incompleto")
+                if self.exclusion:
+                    require(self.sample.accepted[-1][1] not in text and
+                            self.predecessor.sample.accepted[-1][1] not in text, "OPEN_DATA_DRAFT_CHANGED")
                 if kind == "csv":
                     rows = list(csv.reader(io.StringIO(text)))
                     require(rows == self.preview and len(rows) > 1, "CSV diverso dalla bozza")
@@ -1231,18 +1604,21 @@ class Pilot:
                         dataset = self.base+"/opendata/"+name
                         public_objects.distribution(dataset, rows[0], rows[1:])
                         if self.predecessor:
+                            self.continuity(rows)
+                            self.unavailable()
                             previous = self.predecessor
                             row = public_objects.changed(previous.preview, rows, LABEL,
                                                          previous.sample.rows[1][1], self.sample.rows[1][1])
                         else:
                             row = public_objects.sample_row(rows, LABEL, self.sample.rows[1][1])
                         self.retry(lambda: public_objects.check(self.anonymous, dataset, rows[0], row))
+                        self.mark("indirizzo")
             else:
                 require(name in text, "Voce pubblica assente")
                 if path == name or path.startswith("catalogo."):
                     require(all(name+"/dati."+ext in text for ext in ("csv","jsonld","ttl")), "Distribuzioni")
                 if path == name:
-                    require(f"{len(self.sample.accepted)} righe, {self.sample.held} righe non incluse" in text,
+                    require(f"{len(self.included)} righe, {self.outside} righe non incluse" in text,
                             "Conteggio esportazione")
                     if self.sample.terms:
                         check_fields(text,self.sample,self.published_terms)
@@ -1487,24 +1863,41 @@ def extended(root, site, lab):
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
 
 
-def run(root, site, refresh, phase):
-    pilot = Pilot(root, site, refresh)
+def run(root, site, refresh, phase, *, lab=None):
+    from prova_sentinelle import observe_versions, version_logs
+    since = int(time.time())-1
+    pilot = Pilot(root, site, refresh,deadline=time.monotonic()+2280 if lab else None)
+    if lab:
+        pilot.exercise_references = first_features.enabled("references")
+        private = observe_versions(pilot)
     pilot.resume(root,"base")
-    first = exercise_public(site,phase,pilot,initial=True)
+    if lab and not pilot.finished:
+        from tools.site_profile.catalogues import configuration
+        with lab.port_off(root,configuration(site)) as resume:
+            pilot.resume_catalog = resume
+            first = exercise_public(site,phase,pilot,initial=True)
+            if "porta_spenta" not in pilot.observed:
+                resume()
+                pilot.mark("porta_spenta")
+        pilot.mark("riavvio_porta")
+        pilot.remember()
+    else:
+        first = exercise_public(site,phase,pilot,initial=True)
     if not first_features.enabled("csvVersion"):
         return first
-    # Change one synthetic address. Keys, columns and privacy choices remain the same.
-    sample = Sample(single=True, tag=sample_tag(root,"base"))
-    sample.rows[1][1] += "bis"
-    sample.freeze()
+    sample = pilot.sample.successor()
     update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
     update.predecessor = pilot
+    if lab:
+        update.exercise_references = pilot.exercise_references
+        observe_versions(update)
     update.resume(root, "aggiornamento")
     if not update.finished:
         with phase(18) as update.waits:
             update.discover()
             if not update.receipt:
                 update.follow()
+            require(pilot.selection and update.selection and update.renamed, "CSV_RENAME")
             receipts(update)
             update.protected()
             if first_features.enabled("csvPublicLinks"):
@@ -1515,6 +1908,17 @@ def run(root, site, refresh, phase):
                     and all(update.receipt[i] != first[i] for i in (1, 2, 4)), "Ricevuta aggiornamento discordante")
             update.finished = True
             update.remember()
+    if lab:
+        version_logs(lab,pilot,private,since)
+        checked = set(pilot.observed) & {"nuovo","locale","pubblicazione","indirizzo",
+                                          "proposta","anteprima_regola","conferma_regola","porta_spenta","riavvio_porta","attesa"}
+        checked.update(set(update.observed) & {"aggiorna","rinomina","differenze","inesistente",
+                                             "escluso","ritirato","riapertura","riuso_regola"})
+        if "indirizzo" in update.observed and update.exclusion:
+            checked.add("continuita")
+        if "pubblicazione" in update.observed:
+            checked.add("ripubblicazione")
+        lab.save(root/"funzioni.json",dict(binding=ontopia.hash_json(pilot.batch),checks=sorted(checked)))
     # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
     return first
 

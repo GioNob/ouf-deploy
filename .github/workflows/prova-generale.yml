@@ -17,6 +17,7 @@ on:
       - tests/test_collaudo*.py
       - tests/integration/test_macchina_completa.py
       - tests/integration/prova*
+      - tests/integration/prova-campioni/**
       - tests/integration/TypedColumns.java
       - tests/integration/test_prova*.py
       - tests/integration/test_postgres_generation.py
@@ -131,7 +132,7 @@ jobs:
             sudo apt-get -o Acquire::Retries=4 update -qq
           fi
           jdk=${JAVA_HOME_21_X64:-/usr/lib/jvm/java-21-openjdk-amd64}
-          packages=(busybox-static postgresql-client-17 python3-yaml python3-requests python3-jsonschema)
+          packages=(busybox-static nftables postgresql-client-17 python3-yaml python3-requests python3-jsonschema)
           test -x "$jdk/bin/javac" || packages+=(openjdk-21-jdk-headless)
           command -v mvn >/dev/null || packages+=(maven)
           sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends "${packages[@]}"
@@ -178,11 +179,11 @@ jobs:
         run: bash "$STEP" controlla
       - name: percorso
         if: matrix.prova == 'funzionale'
-        timeout-minutes: 33
+        timeout-minutes: 41
         run: bash "$STEP" percorso
       - name: sentinelle
         if: matrix.prova == 'funzionale'
-        timeout-minutes: 5
+        timeout-minutes: 7
         run: bash "$STEP" sentinelle
       - name: estensioni
         if: matrix.prova == 'estensioni'

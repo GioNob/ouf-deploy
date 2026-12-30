@@ -11,6 +11,54 @@ from unittest.mock import Mock, patch
 import prova_generale as lab
 
 
+class FirstInstall(unittest.TestCase):
+    def test_functional_profile_uses_live_bundle_only_when_enabled(self):
+        from tools.site_profile import first_features
+        self.assertTrue(lab.template(functional=True)["meaningVerification"])
+        self.assertNotIn("meaningVerification",lab.template())
+        with patch.dict(first_features.FEATURES, external=(False,*first_features.FEATURES["external"][1:])):
+            self.assertEqual(lab.template(functional=True),lab.template())
+
+    def test_incomplete_profile_cannot_close_on_readiness(self):
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), self.assertRaises(ValueError):
+            lab.qualify({"readiness","ritiro","riavvio_porta"})
+        self.assertIn("D245 revoche A5 NON_VERIFICATO",log.getvalue())
+        self.assertIn("D245 ripresa_catalogo MCP NON_VERIFICATO",log.getvalue())
+
+    def test_catalog_interruption_recovers_after_csv_error(self):
+        from tools.ontopia_egress import private_bridge as net
+        with patch.object(lab,"catalog_command",return_value=dict(verified=True)) as verify, \
+                patch.object(lab,"run") as run, patch.object(net,"stop_port") as stop, \
+                patch.object(net,"inspect",return_value=False), self.assertRaisesRegex(ValueError,"csv"):
+            with lab.port_off(self,{}):
+                raise ValueError("csv")
+        stop.assert_called_once()
+        self.assertEqual(run.call_args.args[1],"start")
+        self.assertEqual(verify.call_count,2)
+
+    def test_no_values_in_destination_failure(self):
+        import prova_percorso
+        out = io.StringIO()
+        with patch.object(lab.sys, "argv", ["prova_generale.py","percorso"]), contextlib.redirect_stdout(out):
+            try:
+                prova_percorso.Pilot.destination(Mock(base="https://lab.invalid"),dict(userMessage="private"),{})
+            except ValueError as exc:
+                lab.position(exc)
+        self.assertRegex(out.getvalue(),r"^Motivo Verificare percorso destination prova_percorso.py [0-9]+ CSV_REF\n$")
+        self.assertNotIn("private",out.getvalue())
+
+    def test_memory_requires_observations(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder/"memory.max").write_text("1048576")
+            (folder/"memory.current").write_text("4100")
+            (folder/"memory.peak").write_text("8200")
+            self.assertEqual(lab.memory_read(folder,1048576),dict(assigned=1048576,current=4100,peak=8200))
+            with self.assertRaises(ValueError):
+                lab.memory_read(folder,2097152)
+
+
 class SystemUnits(unittest.TestCase):
     def failure(self, state, sub, result, status, restarts=0, unit="ouf-csv732-collector.service"):
         from scripts.a5 import services
@@ -716,6 +764,7 @@ class Rehearsal(unittest.TestCase):
 
     def test_download_and_public_logs(self):
         import prova_ci as ci
+        self.assertEqual(ci.http_exit(425), 75)
         self.assertEqual(ci.http_exit(429), 75)
         self.assertEqual(ci.http_exit(502), 75)
         self.assertEqual(ci.http_exit(410), 2)

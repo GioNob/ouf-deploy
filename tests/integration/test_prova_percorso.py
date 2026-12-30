@@ -7,6 +7,214 @@ from tools.site_profile import first_features
 
 
 class PathTest(unittest.TestCase):
+    def test_destination_handoff_resumes_original_plan(self):
+        import html, json
+        p = self.pilot()
+        ref = str(pilot.uuid4())
+        plan = dict(commandKey="k",assetId=str(pilot.uuid4()),unitProfileRef=dict(unitRef="table:0"))
+        message = p.base+pilot.REVIEW+"?view=destinations&selectionRef="+ref
+        step = dict(reasonCode="DESTINATION_REQUIRED",action="WAIT_FOR_HUMAN",userMessage=message,
+                    alternatives=[dict(tool="source.analysis.plan",arguments=plan)])
+        context = html.escape(json.dumps(dict(csrfHeader="X-CSRF",csrfToken="private")))
+        p.get = Mock(side_effect=['<meta name="csv-review" content="'+context+'">',
+                                  dict(selectionRef=ref,version=1,items=[],nextOffset=None)])
+        p.post = Mock(return_value=dict(selectionRef=ref,state="SELECTED",destination=dict(mode="NEW"),
+                                        expiresAt="2099-01-01T00:00:00Z"))
+        self.assertEqual(p.destination(step,plan)["arguments"],plan)
+        self.assertEqual(p.post.call_args.args[2],dict(expectedVersion=1,mode="NEW",optionId=None,
+                         commandKey=p.command_id("destination/"+ref)))
+        with self.assertRaises(ValueError):
+            p.destination(dict(step,userMessage="https://other.invalid/"+ref),plan)
+        p.post.assert_called_once()
+
+    def test_replace_pages_are_one_authorized_selection(self):
+        p = self.pilot()
+        old = p.predecessor = self.pilot()
+        old.receipt = (old.practice[0],str(pilot.uuid4()),"lot",1,"hash",25)
+        plan = dict(commandKey="k",assetId=str(pilot.uuid4()))
+        ref, option = str(pilot.uuid4()),str(pilot.uuid4())
+        step = dict(userMessage=p.base+pilot.REVIEW+"?view=destinations&selectionRef="+ref,
+                    alternatives=[dict(tool="source.analysis.plan",arguments=plan)])
+        p.csv_context = Mock(return_value={})
+        row = dict(optionId=option,name=old.sample.filename,visibleRows=25,
+                   visibleSince="2026-01-01T00:00:00Z",reasonCode=None)
+        legacy = dict(row,optionId=str(pilot.uuid4()),reasonCode="CSV_BEFORE_VERSIONS",visibleRows=None,visibleSince=None)
+        first = dict(selectionRef=ref,version=1,items=[legacy],nextOffset=1)
+        last = dict(first,items=[row],nextOffset=None)
+        p.post = Mock()
+        for other in (dict(last,version=2),dict(last,selectionRef=str(pilot.uuid4())),
+                      dict(last,items=[dict(row,optionId=legacy["optionId"])]),
+                      dict(last,items=[dict(row,visibleRows=True)]),ValueError("revoked")):
+            p.get = Mock(side_effect=[first,other])
+            with self.assertRaises(ValueError):
+                p.destination(step,plan)
+            self.assertIsNone(p.selection)
+        p.post.assert_not_called()
+        p.get = Mock(side_effect=[first,last])
+        selected = dict(mode="REPLACE",sourceId=old.receipt[0],basePracticeRef=old.practice[1],
+                        basePublicationRef=old.receipt[1])
+        reply = dict(selectionRef=ref,state="SELECTED",destination=selected,expiresAt="2099-01-01T00:00:00Z")
+        p.post.side_effect = [TimeoutError(),reply]
+        with self.assertRaises(TimeoutError):
+            p.destination(step,plan)
+        p.destination(step,plan)
+        self.assertEqual(p.post.call_args_list[0],p.post.call_args_list[1])
+        self.assertEqual(p.selection["optionId"],option)
+        self.assertEqual(p.get.call_count,2)
+
+    def test_version_conflict_does_not_restart_the_same_obsolete_decision(self):
+        p = self.pilot()
+        p.ths = Mock()
+        p.ths.send.return_value.status_code = 409
+        with self.assertRaises(ValueError):
+            p.post(pilot.REVIEW+"api/id/csv-version/rename",dict(csrfHeader="X-CSRF",csrfToken="private"),{})
+        self.assertIn(409,p.ths.send.call_args.kwargs["expected"])
+
+    def test_differences_bound_to_the_same_revision(self):
+        p = self.pilot()
+        previous = self.pilot()
+        previous.sample = pilot.Sample(single=True, tag="a"*32)
+        previous.receipt = ("source","bundle","lot",1,"hash",25)
+        p.predecessor,p.sample = previous,previous.sample.successor()
+        h = p.sample.digest
+        items = [dict(action="RECOGNIZED", ordinal=i,previousOrdinal=i,previousSequenceNo=1,
+                      uncertain=False) for i in range(24)]
+        items.append(dict(action="CEASED",ordinal=None,previousOrdinal=24,previousSequenceNo=1,uncertain=False))
+        page = dict(revision=2,comparisonHash=h,offset=0,items=items,nextOffset=None)
+        lookup = dict(practiceRef=p.practice[1],revision=2,comparisonHash=h,comparisonRef=str(pilot.uuid4()),
+                      version=1,state="READY",expiresAt="2099-01-01T00:00:00Z",retryAt=None,renewable=False,code=None)
+        version = dict(uncertain=0,counts=dict(recognized=24,represented=24,ceased=1,kept=0,new=0,returned=0))
+        for change in ({},dict(revision=True),dict(offset=False),dict(items=items[:-1]),dict(nextOffset=0),
+                       dict(comparisonHash="sha256:"+"f"*64),dict(extra=None),
+                       dict(items=items[:-1]+[dict(items[-1],action="KEPT")])):
+            p.post = Mock(side_effect=[lookup,page|change])
+            if change:
+                with self.assertRaises(ValueError):
+                    p.differences({},2,version)
+            else:
+                p.differences({},2,version)
+
+    def test_rule_uses_bound_preview_only(self):
+        from pathlib import Path
+        from copy import deepcopy
+        directory = Path(__file__).parent/"prova-campioni"
+        doc = pilot.load(directory/"e-preview.json")
+        b = doc["binding"]
+        view = dict(doc,previewHash=pilot.ontopia.hash_json(doc),expectedVersion=8,expiresAt="2099-01-01T00:00:00Z")
+        p = self.pilot()
+        p.sample.rows[0][1] = doc["examples"][0]["values"][0]
+        p.practice = b["sourceId"],b["practiceRef"]
+        p.tenant = b["tenant"]
+        p.validate_preview(view,b,8)
+        for key,value in (("revision",True),("tenant","other"),("practiceRef",str(pilot.uuid4())),
+                          ("ruleId",None),("configurationHash","x"),("extra",0)):
+            changed = deepcopy(view)
+            changed["binding"][key] = value
+            with self.assertRaises(ValueError):
+                p.validate_preview(changed,b,8)
+        for change in (dict(examples=[]),dict(expectedVersion=7),dict(snapshotHash=p.sample.digest),
+                       dict(previewHash=p.sample.digest),dict(expiresAt="2000-01-01T00:00:00Z")):
+            with self.assertRaises(ValueError):
+                p.validate_preview(view|change,b,8)
+
+    def test_reserved_destination_offered_by_chat(self):
+        labels = ["Crea un elenco distinto", "Aggiorna elenco 1, aggiornato il ...",
+                  "Mostra gli elenchi nella pagina riservata"]
+        options = [dict(tool="source.analysis.plan", userMessage=label,
+                        arguments=dict(commandKey="k", csvChoice=str(i))) for i,label in enumerate(labels)]
+        step = dict(reasonCode="DESTINATION_REQUIRED", alternatives=options)
+        for replace in (False, True):
+            self.assertEqual(pilot.choose(step, None, replace=replace), options[-1])
+
+    def test_all_public_identities_and_uniform_denial(self):
+        p = self.pilot()
+        old = p.predecessor = self.pilot()
+        old.sample = pilot.Sample(single=True, tag="a"*32)
+        p.sample = old.sample.successor()
+        base = p.base+"/opendata/"+old.sample.name+"/oggetti/"
+        old.preview = [["id","object_url",pilot.LABEL]]
+        for r in old.sample.accepted:
+            key = str(pilot.uuid4())
+            old.preview.append([key,base+key,r[1]])
+        rows = [r[:] for r in old.preview[:-1]]
+        rows[2][2] = p.sample.rows[1][1]
+        p.continuity(rows)
+        rows[3][:2],rows[4][:2] = rows[4][:2],rows[3][:2]
+        with self.assertRaises(ValueError):
+            p.continuity(rows)
+        p.anonymous = Mock()
+        p.exclusion = dict(id=old.preview[-2][0])
+        with patch.object(pilot.public_objects,"check",side_effect=[1,1,1]) as check:
+            p.unavailable()
+            self.assertEqual(check.call_count,3)
+            self.assertEqual(len({c.args[-1][1] for c in check.call_args_list}),3)
+        with patch.object(pilot.public_objects,"check",side_effect=[1,1,2]), self.assertRaises(ValueError):
+            p.unavailable()
+
+    def test_wait_is_bound_to_the_same_analysis(self):
+        p = self.pilot()
+        p.resume_catalog = Mock()
+        p.mark = Mock(side_effect=lambda stage:p.observed.append(stage))
+        p.observed = []
+        message = dict(reasonCode="CSV_MEANING_LOOKUP",tool=pilot.READ,
+                       userMessage="Un catalogo in attesa. Conservo le proposte locali e riprendo la ricerca.",
+                       arguments=dict(analysisId="analysis",view="TABLE_DRAFT"))
+        p.catalog_progress(message)
+        p.resume_catalog.assert_called_once()
+        p.catalog_progress(message)
+        p.resume_catalog.assert_called_once()
+        with self.assertRaises(ValueError):
+            p.catalog_progress(dict(message,arguments=dict(analysisId="other",view="TABLE_DRAFT")))
+
+    def test_rename_replay_keeps_one_body(self):
+        p = self.pilot()
+        p.predecessor = self.pilot()
+        p.predecessor.sample = pilot.Sample(tag="c"*32)
+        p.sample = p.predecessor.sample.successor()
+        h = p.sample.digest
+        card = dict(rowModel=dict(revision=1),configuration_hash=h,listVersion=dict(mode="REPLACE"))
+        p.csv_context = Mock(return_value=dict(rename=dict(configurationHash=h,previous=pilot.HEADER,current=p.sample.header)))
+        p.post = Mock(side_effect=[TimeoutError(),dict(decisionRef=str(pilot.uuid4()),revision=2)])
+        with self.assertRaises(TimeoutError):
+            p.rename(card)
+        p.get = Mock()
+        p.rename(None)
+        self.assertEqual(p.post.call_args_list[0].args[2],p.post.call_args_list[1].args[2])
+        self.assertEqual(p.renamed,2)
+        self.assertEqual(p.rename_command["pairs"],[dict(fromOrdinal=5,toOrdinal=5)])
+
+    def test_version_response_duplicates_and_retry_after(self):
+        p = self.pilot()
+        p.ths = Mock()
+        p.pause = Mock()
+        view = dict(csrfHeader="X-CSRF",csrfToken="private")
+        pending = Mock(status_code=202,headers={"Retry-After":"45"},content=b'{"code":"CSV_PAGE_PENDING"}')
+        wrong = Mock(status_code=200,content=b'{"offset":0,"offset":1}')
+        p.ths.send.side_effect = [pending,wrong]
+        with self.assertRaises(ValueError):
+            p.post(pilot.REVIEW+"api/id/csv-version/differences",view,dict(revision=1))
+        p.pause.assert_any_call(45)
+        self.assertEqual(*p.ths.send.call_args_list)
+
+    def test_selection_bounds_and_expiry_at_the_exact_instant(self):
+        for number in (False,0,-1,2**53,1.0,"1"):
+            self.assertFalse(pilot.positive(number))
+        self.assertTrue(pilot.positive(2**53-1))
+        with patch.object(pilot.time,"time",return_value=0):
+            self.assertFalse(pilot.fresh("1970-01-01T00:00:00Z"))
+            self.assertTrue(pilot.fresh("1970-01-01T00:00:01Z"))
+
+    def test_succession_fixture(self):
+        original = pilot.Sample(single=True, tag="a"*32)
+        second = original.successor()
+        self.assertEqual(second.digest, original.successor().digest)
+        self.assertNotEqual(second.digest, pilot.Sample(single=True,tag="b"*32).successor().digest)
+        self.assertNotEqual(original.header[-1], second.header[-1])
+        self.assertEqual(original.header, pilot.HEADER)
+        self.assertEqual([r[0] for r in original.accepted[:-1]], [r[0] for r in second.accepted])
+        self.assertNotEqual(original.rows[1][1],second.rows[1][1])
+        self.assertEqual(second.held,0)
+
     def test_visible_lot_cannot_populate_catalogue_before_human_approval(self):
         from contextlib import nullcontext
         p = self.pilot()

@@ -18,6 +18,24 @@ from tools.collaudo.sentinelle import Audit, Finder, Fixture, STAGES, SURFACES, 
 
 
 class FinderTests(unittest.TestCase):
+    def test_version_pages_do_not_share_private_values(self):
+        p = SimpleNamespace(base="https://lab.invalid",sample=check.path.Sample(tag="c"*32),
+                            chat=Mock(),ths=Mock(),anonymous=Mock())
+        check.observe_versions(p)
+        marker = p.sample.rows[1][4]
+        for route,status in (("/mcp",200),("/opendata/x",200),
+                             (check.path.REVIEW+"?view=destinations&selectionRef=ref",200),
+                             (check.path.REVIEW+"?view=rename&practice=ref",200),
+                             (check.path.REVIEW+"api/destinations/ref",200),
+                             (check.path.REVIEW+"api/ref/csv-version/differences",200),
+                             (check.path.REVIEW+"api/ref/references/preview",403)):
+            reply = SimpleNamespace(status_code=status,headers={},content=base64.b64encode(marker.encode()))
+            with self.assertRaises(ValueError):
+                p.ths.observe(p.base+route,reply)
+        reply = SimpleNamespace(status_code=200,headers={"X":marker},content=b"")
+        with self.assertRaises(ValueError):
+            p.anonymous.observe(p.base+"/opendata/x",reply)
+
     def test_transformations(self):
         value = marker()+"È ?/\"\\"
         finder = Finder({"cella": value})
