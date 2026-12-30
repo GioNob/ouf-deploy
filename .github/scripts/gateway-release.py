@@ -197,13 +197,15 @@ def main():
                         or type(result["logout"]) is not bool):
                     raise ValueError
                 facts.extend([
-                    f"{stage} · Solo ambiente privato, con accesso personale per gli operatori autorizzati.",
+                    (f"{stage} · Solo ambiente privato, con accesso personale per gli operatori autorizzati."
+                     if stage == "AVVIO" else f"{stage} · Gli operatori mantengono l'accesso personale."),
                     "Amministratore HUMAN con token personale per pubblicare la politica. "
                     "Login, callback e pagina THS dei permessi con sessione personale.",
                     "Logout THS disponibile." if result["logout"] else "Logout THS assente nel bundle.",
                     "Servizi autorizzati con identità propria per politica attiva e scambi tra moduli installati.",
                     f"Destinazioni da verificare prima di attivare le relative rotte spente: {result['deferredCount']}.",
-                    "Le pagine pubbliche dei dati e Internet restano chiusi."])
+                    "Le pagine pubbliche dei dati e Internet restano chiusi." if stage == "AVVIO" else
+                    "Il dominio pubblico espone in lettura il catalogo e i soli dati approvati da una persona."])
                 if stage == "AVVIO":
                     facts.append("Restano chiusi chatbot MCP, metadati OAuth, altre pagine THS, proposte MCP e discovery.")
                 else:

@@ -63,6 +63,11 @@ def get(host, path, method='GET', fake=False):
     return r.status, r.read().decode().strip(), key
 code, body, first = get(api,'/trusted-human/a',fake=True)
 assert (code,body) == (200,client+' /trusted-human/a'), (code,body)
+assert get(api,'/opendata/')[0] == 200
+assert get(api,'/opendata/', 'HEAD')[:2] == (200, '')
+assert get(api,'/opendata/', 'POST')[0] == 404
+assert get(iam,'/opendata/')[0] == 404
+assert get(api,'/api/internal/v1/udp/csv-version/start','POST')[0] == 404
 assert get(api,'/mcp','POST',True)[:2] == (200,client+' /mcp')
 for path in ('/internal/capabilities/x','/trusted-human/../internal/capabilities/x','/spenta'):
     assert get(api,path)[0] == 404
@@ -111,6 +116,9 @@ def main(apisix, python, caddy, pebble):
 
         rows = [lab.route("page","/trusted-human/*","public"), lab.route("mcp","/mcp","public",("POST",)),
                 lab.route("internal","/internal/capabilities/*","internal"), lab.route("off","/spenta","public",status=0)]
+        from tools.privileged_executor.gateway_policy import ROUTES
+        spec = ROUTES["public-open-data"]
+        rows.append(lab.route("public-open-data", spec.paths[0], "public", spec.methods.split(), host=API))
         keep("gateway")
         lab.start(folder, "gateway", [dict(r["body"], id=r["id"]) for r in rows], apisix)
         keep("public")

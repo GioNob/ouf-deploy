@@ -51,6 +51,24 @@ class Boundaries(unittest.TestCase):
         rows.append(route("future", "/future"))
         self.assertIn("future", {r["id"] for r in foundation.ingress_rows(SITE, rows)})
 
+    def test_open_data_requires_explicit_public_host_and_stage(self):
+        item = route("public-open-data", "/opendata/*", host=SITE["domain"])
+        item["body"]["methods"].append("HEAD")
+        for stage, status in (("AVVIO", 0), ("APERTO", 1)):
+            item["body"]["status"] = status
+            rows = foundation.ingress_rows(SITE, [item], stage=stage)
+            self.assertEqual(len(rows), status)
+            item["body"]["status"] = 1-status
+            with self.assertRaises(ValueError):
+                foundation.ingress_rows(SITE, [item], stage=stage)
+        item["body"]["status"] = 1
+        for bad in (dict(host=SITE["access"]["privateHost"]), dict(methods=["GET","POST"]), dict(uri="/api/*")):
+            with self.assertRaises(ValueError):
+                foundation.ingress_rows(SITE, [dict(item,body=item["body"] | bad)], stage="APERTO")
+        del item["body"]["host"]
+        with self.assertRaises(ValueError):
+            foundation.ingress_rows(SITE, [item], stage="APERTO")
+
     def test_service_clients_use_a_separate_private_listener(self):
         site = dict(SITE, gatewayPort=443, modules=dict(udp=dict(ip="192.0.2.3")),
                     access=dict(SITE["access"], control=dict(ip="192.0.2.4")))

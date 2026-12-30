@@ -88,6 +88,10 @@ def check_claims(token, profile, scope, now, *, at_issue=True):
         raise ValueError("Unexpected IAM claims")
 
 
+CHECK_SCOPE = "ouf.udp.mapping.check"
+VERSION_FILE = "csv/" + CHECK_SCOPE + ".csv-version"
+
+
 def token_directories(files, declared):
     """Only direct children of the role's protected mount. A file cannot shadow a directory."""
     def safe_name(name):
@@ -99,7 +103,10 @@ def token_directories(files, declared):
     for member, scope in files.items():
         if safe_name(member):
             continue
-        if member != "csv/" + scope or not safe_name(scope):
+        if member == VERSION_FILE:
+            if scope != CHECK_SCOPE or files.get("csv/" + CHECK_SCOPE) != CHECK_SCOPE:
+                raise ValueError("Credenziali CHECK e CSV_VERSION discordanti")
+        elif member != "csv/" + scope or not safe_name(scope):
             raise ValueError("Unexpected token path")
         names.add("csv")
     if names.intersection(files):

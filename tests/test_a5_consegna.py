@@ -11,7 +11,7 @@ from unittest.mock import patch
 from scripts.a5 import consegna as kit, destinazione, local_a2
 from tools.module_release.contract import digest
 from tools.site_profile import d213, ontopia
-from test_site_access import package, synthetic
+from test_site_access import package, synthetic, versioned
 from tools.privileged_executor.gateway_policy import ROUTES
 from tools.site_profile import control, human, surfaces
 
@@ -68,6 +68,7 @@ def publisher(folder, site):
             row = controls[body["uri"]]
             body["labels"] |= {"ouf-caller":row["producer"].lower()}
             body["plugins"]["openid-connect"] = dict(required_scopes=[row["scope"]])
+        versioned(name, body)
         if name == "trusted-human-onboarding-review":
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]

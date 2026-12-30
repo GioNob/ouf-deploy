@@ -692,14 +692,17 @@ def internet(host, args):
     if page.get("pending") or page.get("waiting"):
         print("Pubblicazione in corso, aggiornare la scheda THS e ripetere la verifica")
         raise TimeoutError
-    url = access.origins(host.site)["public"]+"/opendata/"+quote(args.nome,safe="")
+    data = access.open_data_settings(host.site["access"]["openData"])
+    origin = access.origins(host.site)["public"]
+    require(data["publicOrigin"] == origin, "Dominio pubblico discordante")
+    url = origin+data["path"]+"/"+quote(args.nome,safe="")
     path = services.trusted(args.csv)
     checked_file(path,mode=0o600)
     raw = path.read_bytes()
     preview = services.private(args.anteprima)
     require(preview.get("draftHash") == args.bozza, "Usare l’anteprima della bozza approvata in THS")
     verify_csv(page["state"],preview,args.bundle,url,args.righe,args.escluse,raw)
-    print("ACTIVE",url,"righe",args.righe,"escluse",args.escluse,"CSV conforme, SHA256",hashlib.sha256(raw).hexdigest())
+    print("ACTIVE","righe",args.righe,"escluse",args.escluse,"CSV conforme, SHA256",hashlib.sha256(raw).hexdigest())
 
 
 def graph(host, args):

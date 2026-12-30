@@ -9,6 +9,41 @@ from tools.site_profile.permission import UNTIL_REVOKED
 
 
 class FeatureProfile(unittest.TestCase):
+    def test_csv_new_then_replace(self):
+        from tools.privileged_executor import gateway_policy as policy
+        from tools.site_profile import csv_config
+        self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_VERSION_ENABLED"], "true")
+        self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"], "false")
+        self.assertTrue(first_features.enabled("csvVersion"))
+        self.assertFalse(first_features.enabled("publication"))
+        self.assertEqual(first_features.gateway_options(["--csv-version"]).count("--csv-version"), 1)
+        for name in ("create", "destinations", *("csv-version-"+op for op in
+                     ("start", "group", "resume", "finish", "lookup", "differences", "lists"))):
+            route = policy.ROUTES["row-model-"+name]
+            self.assertEqual((route.host, route.methods), (policy.INTERNAL, "POST"))
+        self.assertEqual(policy.ROUTES["row-model-destinations"].minimum,
+                         policy.ROUTES["row-model-create"].minimum)
+
+    def test_csv_version_off(self):
+        from unittest.mock import patch
+        from tools.privileged_executor import gateway_policy as policy
+        from tools.site_profile import csv_config
+        with patch.dict(first_features.FEATURES, csvVersion=(False, *first_features.FEATURES["csvVersion"][1:])):
+            self.assertEqual(csv_config.mcp_features()["OUF_ANALYSIS_CSV_VERSION_ENABLED"], "false")
+            self.assertFalse(any(first_features.switches("csvVersion").values()))
+            self.assertEqual(first_features.gateway_options(["--csv-version"]), ["--certificate-settings"])
+            routes, _ = policy.route_inventory(first_features)
+            self.assertFalse(routes.keys() & policy.CSV_ROUTES.keys())
+            self.assertFalse(access.control_enabled("CSV_VERSION"))
+            self.assertFalse(access.control_enabled("CUSTODY"))
+            self.assertTrue(access.control_enabled("CHECK"))
+
+    def test_open_data_stage(self):
+        from tools.privileged_executor import gateway_policy as policy
+        route = policy.ROUTES["public-open-data"]
+        self.assertEqual((route.minimum, route.host, route.methods, route.paths),
+                         (policy.APERTO, policy.PUBLIC, "GET HEAD", ("/opendata/*",)))
+
     def test_gateway_options(self):
         from scripts.a5 import artifacts
         options = delivery.kit.read(delivery.kit.LOCK)["gatewayOptions"]

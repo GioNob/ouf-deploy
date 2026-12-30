@@ -42,6 +42,23 @@ def package(folder, routes, revision, pins=(), types=None):
     return dict(ci=ci, values={})
 
 
+def versioned(name, body):
+    from tools.privileged_executor.gateway_policy import CSV_GRANTS
+    from tools.site_profile import first_features
+    if not first_features.enabled("csvVersion") or name not in CSV_GRANTS:
+        return
+    body["labels"].update({"ouf-csv-version": "ouf.csv-version.v1",
+        "ouf-csv-version-sha256": "d232845b217e5afad83bc7afc5de598354497610cb449bf9d7f940660c9e23ca"})
+    caller, scope = CSV_GRANTS[name]
+    oidc = body["plugins"].setdefault("openid-connect", {})
+    oidc.update(ssl_verify=True, bearer_only=True, required_scopes=[scope])
+    body["plugins"]["serverless-post-function"] = dict(functions=["guard"])
+    if caller:
+        body["labels"]["ouf-caller"] = caller
+    else:
+        body["labels"]["ouf-protocol"] = "MCP"
+
+
 def synthetic(folder, matrix=None, directories=None, *, certificates=False):
     site = example(folder, directories, certificates=certificates)
     site["secrets"] = list(d213.ACCESS_SECRETS)
@@ -100,12 +117,26 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
         route(site["domain"], "/trusted-human/onboarding/*")
         rows[-1]["body"].update(methods=["GET", "POST"], plugins={"serverless-pre-function": {"functions": ["ths"]}})
     route(site["domain"], data["path"]+"/*", {"ouf-file-stem": access.open_data_settings(data)["fileStem"]})
+    from tools.privileged_executor.gateway_policy import CSV_GRANTS, ROUTES
+    from tools.site_profile import first_features
+    version_ids = {ROUTES[k].paths[0]: k for k in CSV_GRANTS} if first_features.enabled("csvVersion") else {}
     for entry in access.controls(site, urls)["routes"]:
+        if entry["operation"] == "CSV_VERSION":
+            continue
         for key in ("url", "lookupUrl"):
             if key in entry:
                 route(a["privateHost"], entry[key].removeprefix(urls["private"]),
                       {"ouf-caller": entry["producer"].lower()}, [entry["scope"]])
                 rows[-1]["body"]["methods"] = ["POST"]
+                name = version_ids.pop(rows[-1]["body"]["uri"], None)
+                if name:
+                    rows[-1]["id"] = name
+                    versioned(name, rows[-1]["body"])
+    for path, name in sorted(version_ids.items()):
+        route(a["privateHost"], path)
+        rows[-1]["id"] = name
+        rows[-1]["body"]["methods"] = ["POST"]
+        versioned(name, rows[-1]["body"])
     if not matrix:
         names = "CATALOG VERIFY FIRST_LOT MANDATE READ SNAPSHOT PROBE_MANDATE PROBE_READ PROBE_SNAPSHOT MANIFEST_I ARTIFACT_I_receipt RECHECK"
         matrix = dict(routes={k: dict(method="POST", path="/api/"+k, scope="scope."+k,
@@ -115,7 +146,7 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
         route(a["exchangeHost"], r["path"])
     a["exchangeSha256"] = digest(matrix)
     (folder / (digest(matrix)+".json")).write_text(json.dumps(matrix))
-    a["gateway"] = package(folder, rows, "a")
+    a["gateway"] = package(folder, sorted(rows, key=lambda r:r["id"]), "a")
     a["previousGateway"] = package(folder, rows[:1], "b")
     return site
 
@@ -436,7 +467,7 @@ class Access(unittest.TestCase):
     def test_batch(self):
         batch = self.build()
         routes = load(self.stage/"rotte.json")["routes"]
-        self.assertEqual(len(routes), 18)
+        self.assertEqual(len(routes), 19)
         self.assertEqual({(r["producer"], r["recipient"], r["scope"]) for r in routes
                           if r["operation"] == "QUARANTINE"}, {
             ("ONBOARDING", "UDP", "ouf.udp.lot.onboarding.quarantine.read"),
@@ -580,8 +611,35 @@ class Access(unittest.TestCase):
             job = load(self.stage / ("tokens-" + role + ".json"))
             for k, scope in job["files"].items():
                 if k.startswith("csv/"):
-                    self.assertEqual(k, "csv/" + scope)
+                    if k.endswith(".csv-version"):
+                        self.assertEqual((role, scope, k), ("onboarding", "ouf.udp.mapping.check",
+                                                         "csv/ouf.udp.mapping.check.csv-version"))
+                    else:
+                        self.assertEqual(k, "csv/" + scope)
                     self.assertNotIn(" ", scope)
+
+    def test_shared_scope_has_independent_renewals(self):
+        from tools.site_profile import renew, renewal, renewal_state
+        self.build()
+        profile = load(self.stage/"tokens-onboarding.json")
+        scope = "ouf.udp.mapping.check"
+        pair = {k:v for k,v in profile["files"].items() if v == scope}
+        paths = {r["tokenFile"] for r in load(self.stage/"rotte.json")["routes"] if r["scope"] == scope}
+        self.assertEqual(paths, {"/tokens/onboarding/"+k for k in pair})
+        self.assertEqual(len({renewal_state.record(profile, k) for k in pair}), 2)
+        self.assertEqual(renew.token_directories(pair, []), ["csv"])
+        for bad in ({renew.VERSION_FILE: scope}, {**pair, renew.VERSION_FILE:"other"},
+                    {**pair, "csv/unexpected":scope}):
+            with self.assertRaises(ValueError):
+                renew.token_directories(bad, [])
+        # One transient grant failure leaves both members eligible for the next cycle.
+        profile["files"] = pair
+        profile["credential"] = str(self.root/"clients/onboarding")
+        with patch.object(renewal, "attempt", side_effect=[False, True, True, True]) as attempt:
+            self.assertEqual(renewal.run_members(profile, None, None, None), 75)
+            self.assertEqual(renewal.run_members(profile, None, None, None), 0)
+            for member in pair:
+                self.assertEqual(sum(call.args[1:3] == (member,scope) for call in attempt.call_args_list), 2)
 
     def test_token_directories_follow_properties_before_grants(self):
         from tools.site_profile import csv_config, renew
@@ -784,4 +842,4 @@ class SiteInventories(unittest.TestCase):
             self.assertEqual(d213.main(["--require-access", str(source), str(dest)]), 0)
             batch = load(dest / "d213.json")
             self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 370)
-            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 18)
+            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 19)

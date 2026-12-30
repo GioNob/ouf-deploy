@@ -6,6 +6,55 @@ import prova_percorso as pilot
 
 
 class PathTest(unittest.TestCase):
+    def test_visible_lot_cannot_populate_catalogue_before_human_approval(self):
+        from contextlib import nullcontext
+        p = self.pilot()
+        p.publish = Mock()
+        p.discover, p.protected = Mock(), Mock()
+        p.receipt = ("source", "lot")
+        p.anonymous = Mock()
+        p.anonymous.send.return_value.content = (
+            b'<root xmlns:d="http://www.w3.org/ns/dcat#"><d:Catalog><d:dataset/></d:Catalog></root>')
+        with patch.object(pilot,"receipts"), self.assertRaisesRegex(ValueError, "Catalogo"):
+            pilot.exercise_public(dict(access=dict(openData=dict(path="/opendata"))), nullcontext, p, initial=True)
+        p.protected.assert_called_once()
+        p.publish.assert_not_called()
+
+    def test_new_then_replace_bound_choice(self):
+        options = [dict(tool="source.analysis.plan", userMessage=label,
+                        arguments=dict(commandKey="k", csvChoice=str(i)))
+                   for i, label in enumerate(("Aggiorna elenco 1, aggiornato il ...", "Crea un elenco distinto"))]
+        step = dict(reasonCode="DESTINATION_REQUIRED", alternatives=options)
+        self.assertEqual(pilot.choose(step, None), options[1])
+        self.assertEqual(pilot.choose(step, None, replace=True), options[0])
+        with self.assertRaises(ValueError):
+            pilot.choose(dict(step, alternatives=options[1:]), None, replace=True)
+        with self.assertRaises(ValueError):
+            pilot.choose(dict(step, alternatives=options+options[:1]), None, replace=True)
+
+    def test_version_choice_keeps_command_and_receipt_order(self):
+        first = None
+        for seq in (1, 2):
+            p = self.pilot()
+            p.asset = None
+            p.predecessor = first
+            args = dict(commandKey="k", assetId=str(pilot.uuid4()), unitProfileRef=dict(unitRef="table:0"))
+            plan = dict(tool="source.analysis.plan", arguments=args, action="CALL_TOOL")
+            labels = ("Crea un elenco distinto", "Aggiorna elenco 1, aggiornato il ...")
+            choices = [dict(plan, arguments=dict(args, csvChoice=str(i)), userMessage=label)
+                       for i, label in enumerate(labels[:seq])]
+            question = dict(action="WAIT_FOR_HUMAN", reasonCode="DESTINATION_REQUIRED", alternatives=choices)
+            selector = dict(sourceId=p.practice[0], practiceRef=p.practice[1], publicationRef=str(seq), canonicalType="A")
+            search = dict(action="CALL_TOOL", tool=pilot.SEARCH, arguments=selector)
+            done = dict(next=dict(action="DONE",outcome="SUCCEEDED"), state="VISIBLE", count=24, heldRows=2,
+                        publicationRef=str(seq), lotId=str(pilot.uuid4()), sequenceNo=seq, visibleHash="sha256:"+str(seq)*64)
+            p.rpc = Mock(side_effect=[dict(structuredContent=body)
+                                      for body in (dict(next=plan), dict(next=question), dict(next=search), done)])
+            p.follow()
+            self.assertEqual(p.rpc.call_args_list[2].kwargs["arguments"], choices[seq-1]["arguments"])
+            self.assertEqual(p.receipt[3],seq)
+            first = p
+
     def test_two_sheets_one_original_distinct_csv(self):
         import zipfile
         for fmt in ("xls", "xlsx"):
@@ -801,6 +850,7 @@ class PathTest(unittest.TestCase):
         partial, second = view(0,2),view(1,4)
         columns[-1]["choice"] = dict(action="EXCLUDE",open=False,checked=False)
         final = view(2,5)
+        final["card"]["listVersion"] = dict(mode="NEW", confirmReplacement=False)
         p.get = Mock(side_effect=[first,partial,second,final])
         p.post = Mock(side_effect=[dict(state="SAVED",version=2,confirmed=5),
                       dict(state="CHANGES_REQUESTED",onboardingVersionId=p.practice[1],lockVersion=3,

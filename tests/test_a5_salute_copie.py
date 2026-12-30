@@ -528,7 +528,11 @@ class Automatic(unittest.TestCase):
             response.headers.get_content_type.return_value = "text/csv"
             response.__iter__.return_value = [b"field\n", b"value\n"]
             campione.public(cfg, "demo")
-            self.assertEqual(https.return_value.request.call_args.args[1], "/opendata/demo/dati.csv")
+            self.assertEqual([call.args[:2] for call in https.return_value.request.call_args_list],
+                             [(verb, "/opendata/demo/dati.csv") for verb in ("HEAD", "GET")])
+            response.status = 503
+            with self.assertRaises(TimeoutError):
+                campione.public(cfg, "demo")
 
     def test_bootstrap_template_with_missing_or_changed_table(self):
         with patch.object(owners,"database",side_effect=subprocess.CalledProcessError(

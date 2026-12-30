@@ -107,7 +107,7 @@ class Readers(unittest.TestCase):
         self.assertEqual(props["ouf.udp.deferred-visibility.enabled"], "true")
         self.assertEqual(props["ouf.udp.deferred-visibility.csv-local-key-enabled"], "true")
         self.assertEqual(props["ouf.udp.links-choice"], "true")
-        self.assertEqual(props["ouf.udp.csv-version.enabled"], "false")
+        self.assertEqual(props["ouf.udp.csv-version.enabled"], "true")
 
     def test_target(self):
         from tools.site_profile import postgres
@@ -196,14 +196,13 @@ class Readers(unittest.TestCase):
             props = csv_config.properties(self.site, self.ctx, role)
             actual.update({k:v == "true" for k,v in props.items()
                            if k.startswith("ouf.") and v in ("true", "false")})
-            self.assertIn("false", [v for k, v in props.items() if "csv-version" in k])
+            self.assertEqual([v for k, v in props.items() if "csv-version" in k], ["true"])
             self.assertIn("true", [v for k, v in props.items() if "codelist-v3" in k])
             self.assertEqual({v for k, v in props.items() if "periodic-enabled" in k}, {"false"})
 
         self.assertEqual(actual, first_features.csv_decisions())
 
     def test_feature_inventory_matches_first_install(self):
-        from tools.privileged_executor.gateway_policy import ROUTES
         from tools.site_profile import csv_config, first_features as features, human, ontopia
         ctx = self.ctx
         ctx["exchange"]["PIN_CSV"] = {"from":"S", "to":"O", "method":"GET",
@@ -229,10 +228,11 @@ class Readers(unittest.TestCase):
             "certificates": props.get("ouf.onboarding.certificate-settings.enabled") == "true",
             "tableReview": env["OUF_MCP_TABLE_REVIEW_ENABLED"] == "true",
             "readers": set(extra["readers"]) == set(READERS),
-            "publication": ROUTES["public-open-data"].minimum is not None,
+            "publication": any(g["capabilityId"] == "ouf.udp.onboarding.open-data.write"
+                               for g in self.plan["bundle"]["grants"]),
             "reprocessing": any(k.startswith("MCP_REPROCESSING_") for k in env),
             "run": env["OUF_ANALYSIS_RUN_ENABLED"] == "true",
-            "laterAnalysis": any(env[key] == "true" for key in features.switches("laterAnalysis")),
+            "csvPublicLinks": env["OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"] == "true",
         }
         self.assertEqual(sem["ouf.semantic.providers.live.gateway-auth.enabled"], "false")
         for flag, value in features.switches("semantic").items():
@@ -246,6 +246,7 @@ class Readers(unittest.TestCase):
             flags = {values[key if key.startswith("ouf.") else "ouf."+key] for key in features.switches(group)}
             self.assertEqual(len(flags), 1, group)
             observed[group] = flags == {"true"}
+        self.assertEqual(env["OUF_ANALYSIS_CSV_VERSION_ENABLED"] == "true", observed["csvVersion"])
         self.assertEqual(observed, decisions)
         grants = self.plan["bundle"]["grants"]+self.plan["proposals"][0]["members"]
         caps = {g["capabilityId"] for g in grants}

@@ -4,6 +4,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import time
@@ -166,12 +167,20 @@ def public(site, slug):
     context = ssl.create_default_context(cafile=str(Path(site["root"])/"ca.pem"))
     conn = http.client.HTTPSConnection(site["domain"], site["gatewayPort"], context=context, timeout=20)
     try:
-        conn.request("GET", data["path"].rstrip("/")+"/"+slug+"/"+data["fileStem"]+".csv",
-                     headers={"Accept":"text/csv"})
-        with conn.getresponse() as response:
+        path = data["path"].rstrip("/")+"/"+slug+"/"+data["fileStem"]+".csv"
+
+        def check(response):
             if response.status >= 500 or response.status in (408, 425, 429):
                 raise TimeoutError
             require(response.status == 200 and response.headers.get_content_type() == "text/csv", "OPEN_DATA")
+
+        conn.request("HEAD", path, headers={"Accept":"text/csv"})
+        with conn.getresponse() as response:
+            check(response)
+            response.read()
+        conn.request("GET", path, headers={"Accept":"text/csv"})
+        with conn.getresponse() as response:
+            check(response)
             digest = hashlib.sha256()
             count = 0
             for line in response:
@@ -181,7 +190,7 @@ def public(site, slug):
             if response.length:
                 raise TimeoutError
             return digest.hexdigest()
-    except (ConnectionError, http.client.IncompleteRead):
+    except (ConnectionError, socket.gaierror, http.client.HTTPException, ssl.SSLEOFError):
         raise TimeoutError from None
     finally:
         conn.close()

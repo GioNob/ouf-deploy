@@ -43,6 +43,10 @@ jobs:
         run: |
           set -eu
           python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema
+          OUF_GATEWAY_SOURCE="$PWD/.pairwise/gateway" PYTHONPATH=tests:tools:. python3 -B -m unittest \
+            test_gateway_release.PublishedGateway.test_real_bundle_through_first_install \
+            test_gateway_release.PublishedGateway.test_version_cannot_change_existing_grants \
+            test_gateway_release.PublishedGateway.test_open_data_and_private_versions_fail_closed
           for image in "$APISIX" "$ETCD"; do
             docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
           done

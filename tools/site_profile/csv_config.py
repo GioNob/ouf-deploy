@@ -61,8 +61,7 @@ def mcp(site, ctx):
 
 
 def mcp_features():
-    env = {k:str(v).lower() for group in ("run", "tableReview", "laterAnalysis")
-           for k, v in first_features.switches(group).items()}
+    env = {k:str(v).lower() for k, v in first_features.mcp_switches().items()}
     for family in ("analysis", "mcp"):
         for option, enabled in first_features.switches(family).items():
             env[f"OUF_{family.upper()}_{option}_ENABLED"] = str(enabled).lower()

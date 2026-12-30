@@ -120,6 +120,8 @@ def gateway_inventory(bundle):
     routes = {r["id"]:r["body"] for r in bundle["resources"] if r["kind"] == "routes"}
     require(routes and all((body.get("labels") or {}).get("ouf-exposure") in ("public", "internal")
                            for body in routes.values()), "Gateway - manca ouf-exposure public/internal sulle rotte")
+    from tools.site_profile import access
+    access.check_version_routes(bundle["resources"], {"$installation": "gateway.sourceApi.internalHost"})
     names = {p["name"] for p in bundle["placeholders"]}
     for name, route in ROUTES.items():
         if route.service in evidence.PROFILES:
@@ -129,7 +131,7 @@ def gateway_inventory(bundle):
                     "Gateway - manca destinazione "+route.service)
 
 
-def collect(root, source, cfg, run=run):
+def collect(root, source, cfg, run=run, *, inspect_onboarding=None):
     inbox = root/"new/inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     rows = cfg["modules"]
@@ -161,7 +163,7 @@ def collect(root, source, cfg, run=run):
             jar = MODULES[name][-1]
             if jar:
                 loc = "classpath:db/migration" + (",classpath:db/lot" if name == "udp" else "")
-                inspect = None
+                inspect = inspect_onboarding if name == "onboarding" else None
                 if name+"-acquisition-reader" in evidence.PROFILES:
                     inspect = lambda content: reader_inventory(name, content)
                 history = d213.java_rows(archive, jar, loc, facts.get("migrations"), inspect, module=name)

@@ -768,6 +768,15 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ouf-exposure"):
             lab.artifacts.gateway_inventory(dict(resources=[dict(kind="routes", id="route", body={})]))
 
+    def test_catalogue_before_human_approval(self):
+        from site_access import empty_catalogue
+        empty_catalogue(b'<root xmlns:d="http://www.w3.org/ns/dcat#"><d:Catalog/></root>')
+        for tag in ("dataset", "Dataset", "Distribution"):
+            with self.assertRaises(ValueError):
+                empty_catalogue(f'<root xmlns:d="http://www.w3.org/ns/dcat#"><d:Catalog/><d:{tag}/></root>'.encode())
+        with self.assertRaises(ValueError):
+            empty_catalogue(b"<html/>")
+
     def test_bad_zip_never_published(self):
         source = self.root / "artifact"
         source.write_bytes(b"bad")
@@ -863,7 +872,9 @@ class Rehearsal(unittest.TestCase):
                     found.add((p.role, "POST", p.endpoint))
             return found
         self.enterContext(patch.object(endpoints, "inventory", side_effect=inventory))
-        lab.collect(root,source,cfg)
+        with patch.object(lab, "typed_columns") as width:
+            lab.collect(root,source,cfg)
+            width.assert_called_once()
         inbox = root/"new/inbox"
         proof = mcp["schemaProofSha256"]+".json"
         shutil.copyfile(source/proof,inbox/proof)
@@ -1012,6 +1023,9 @@ class Rehearsal(unittest.TestCase):
                 self.assertEqual(public, {k for k, body in active.items()
                                           if body["labels"]["ouf-exposure"] == "public" and body["status"]})
                 self.assertEqual("public-open-data" in public, stage == "APERTO")
+                self.assertEqual(active["public-open-data"]["status"], int(stage == "APERTO"))
+                self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
+                self.assertNotIn("row-model-destinations", public)
                 for role in lab.READERS:
                     rows = [r for r in active.values() if r.get("upstream", {}).get("nodes", [{}])[0].get("host")
                             == site["access"]["installationId"]+"-"+role]
@@ -1019,6 +1033,15 @@ class Rehearsal(unittest.TestCase):
                     for row in rows:
                         self.assertEqual(row["labels"]["ouf-exposure"], "internal")
                         self.assertEqual(row["status"], int(stage == "APERTO"))
+
+            def closed(bundle, *_):
+                for row in bundle["resources"]:
+                    if row["id"] == "public-open-data":
+                        row["body"]["status"] = 0
+
+            with patch("gateway_operation.chatbot_routes", side_effect=closed), self.assertRaisesRegex(
+                    ValueError, "Esposizione open data"):
+                lab.publish(root, site, out, "APERTO")
 
     @unittest.skipIf(lab.os.name == "nt", "Permessi Linux")
     def test_code_readable_by_issuer(self):

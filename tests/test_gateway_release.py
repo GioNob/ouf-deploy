@@ -652,6 +652,8 @@ class PublishedGateway(unittest.TestCase):
 
     def test_real_bundle_through_first_install(self):
         from tools.site_profile import access, human, surfaces
+        from scripts.a5 import artifacts
+        artifacts.gateway_inventory(publisher_zip()[0])
         fixture, site, original = first_install(self)
         a = site["access"]
         _, raw = publisher_zip()
@@ -737,13 +739,34 @@ class PublishedGateway(unittest.TestCase):
             for ident in ("public-mcp-endpoint", "public-mcp-oauth-protected-resource", "mcp-permissions-propose",
                           "trusted-human-onboarding-review", "mcp-semantic-discovery-request"):
                 self.assertEqual(ident in live, state != "AVVIO", ident)
-            self.assertNotIn("public-open-data", live)
+            self.assertEqual("public-open-data" in live, state == "APERTO")
             self.assertEqual("mcp-managed-file-upload" in live, state == "APERTO")
             if state != "AVVIO":
                 for item in projected["resources"]:
                     surface = item["body"].get("labels", {}).get("ouf-surface", "")
                     if surface.startswith("TRUSTED_HUMAN"):
                         self.assertIn(item["id"], live)
+
+    def test_open_data_and_private_versions_fail_closed(self):
+        for name, changes in (
+                ("public-open-data", [dict(status=0), dict(host=self.values[operation.INTERNAL]),
+                                      dict(methods=["GET","POST"]), dict(uri="/*"), dict(labels={})]),
+                ("row-model-destinations", [dict(status=0), dict(host=self.values[operation.PUBLIC])]),
+                ("row-model-csv-version-lists", [dict(plugins={}), dict(methods=["GET"])])):
+            for change in changes:
+                with self.subTest(name=name, key=next(iter(change))), self.assertRaises(mandate.Held):
+                    projection = deepcopy(self.resources)
+                    next(r["body"] for r in projection["resources"] if r["id"] == name).update(change)
+                    operation.chatbot_routes(projection, self.values, "APERTO")
+
+    def test_version_cannot_change_existing_grants(self):
+        for name in ("row-model-create", "row-model-udp-mapping-compatibility",
+                     "row-model-ingestion-mapping-compatibility", "row-model-udp-onboarding-install"):
+            with self.subTest(name=name), self.assertRaises(mandate.Held):
+                projected = deepcopy(self.resources)
+                body = next(r["body"] for r in projected["resources"] if r["id"] == name)
+                body["plugins"]["openid-connect"]["required_scopes"] = ["udp.candidate.write"]
+                operation.chatbot_routes(projected, self.values, "APERTO")
 
     def test_unknown(self):
         for change in ({"id": "unknown"}, {"body": {"uris": ["/unknown"]}},
@@ -1665,7 +1688,7 @@ class Phases(unittest.TestCase):
                 applied = self.phase(opening)
                 semantic.assert_called_with(self.root, self.cfg, dict(receipt, run="70"))
                 self.assertEqual(self.admin.data["routes", "public-mcp-endpoint"]["status"], 1)
-                self.assertEqual(self.admin.data["routes", "public-open-data"]["status"], 0)
+                self.assertEqual(self.admin.data["routes", "public-open-data"]["status"], 1)
                 returning = dict(self.return_req(applied), run="73", releaseRun="72")
                 self.admin.on_write = Mock(side_effect=KeyboardInterrupt())
                 with self.assertRaises(KeyboardInterrupt):
