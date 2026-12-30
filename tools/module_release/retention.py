@@ -189,7 +189,7 @@ def run(p, rt, source, phase, ready):
             and not (root.parent / "mcp.lock").exists(), "RETENTION_PLAN_DRIFT")
     doc = rt.inspect(p["container"])
     require(doc["Id"] == ready["successorCid"] and doc["Image"] == plan["ci"]["imageId"]
-            and op.prior_snapshot(p, doc, ready) == ready["successorFrameSha256"] and op.ready(rt, doc, p["readiness"]),
+            and op.matches_predecessor(p, doc, ready) and op.ready(rt, doc, p["readiness"]),
             "RETENTION_CANDIDATE_DRIFT")
     spec = p["migration"]["retentionAdmin032"]
     expected = {"planSha256": source, **plan[ADMIN], "status": "VERIFIED"}

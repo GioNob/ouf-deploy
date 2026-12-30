@@ -1148,7 +1148,6 @@ def main():
                 from prova_iam import Lab
                 service.iam(None)
                 Lab(root, site).iam_state(load(out/"authorization.json"))
-                foundation.install_issuer(load(out/"storage.json"), service.work/"issuer.pem")
                 refresh(out)
                 for timer in timers:
                     run("systemctl", "start", timer)

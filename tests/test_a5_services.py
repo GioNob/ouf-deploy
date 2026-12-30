@@ -366,7 +366,7 @@ class Services(unittest.TestCase):
             active = False
             job.update(run="12", workflow="gateway-release.yml", step="gateway")
             resume()  # File already consumed.
-            token.unlink()
+            token.unlink(missing_ok=True)
             resume()  # Runner absent.
             self.assertEqual(served, [("11", "label-test")])
             self.assertEqual(job["run"], "12")

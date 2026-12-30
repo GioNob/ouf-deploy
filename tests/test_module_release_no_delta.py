@@ -676,9 +676,10 @@ class NoDeltaParity(ReleaseReferences):
         profile = json.loads(fixture.PROFILE.with_name("mcp.example.json").read_bytes())
         self.assertNotIn("configDelta", profile)
         reference = executor_with_busy_lock(self.reference_root, self.reference_mandate, profile)
-        actual = self.check_operator_line(executor_with_busy_lock(fixture.ROOT, mandate, profile))
+        actual = executor_with_busy_lock(fixture.ROOT, mandate, profile)
         self.assertEqual(reference, ((1, "", "A2_EVIDENCE_UNPROVEN/BlockingIOError@ouf-a2-executor:54\n"), 1, 1))
-        self.assertEqual(parity(actual), parity(reference))
+        # D-155: a busy lock is a wait that resumes by itself, no longer a failed release.
+        self.assertEqual(actual, ((75, "A2_LOCK_BUSY\n", ""), 1, 1))
 
     def test_DEP_58LL_03_apply_without_review_request_matches_release(self):
         case = mcp.Release()

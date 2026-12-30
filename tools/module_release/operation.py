@@ -132,7 +132,8 @@ def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
         return {"status": "PLANNED", "planSha256": digest(body), "plan": body}
     except Exception as exc:
         from .generation import transient
-        if profile.get("sameSchema") and (transient(exc) or reason(exc) == "PREDECESSOR_NOT_READY"):
+        if isinstance(profile, dict) and profile.get("sameSchema") and (
+                transient(exc) or reason(exc) == "PREDECESSOR_NOT_READY"):
             return dict(status="RETRY", reason=reason(exc))
         return {"status": "HELD", "reason": reason(exc), "rollback":
                 "BLOCKED" if reason(exc) == "MIGRATION_ROLLBACK_BLOCKED" else "UNVERIFIED"}
