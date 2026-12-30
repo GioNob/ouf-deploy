@@ -23,6 +23,9 @@ def vote(work, name, pin, plan):
 
 
 REFUSAL = r"([A-Z][A-Z0-9_]{2,59})(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}(?:[.]py)?:[0-9]{1,5})?"
+# Which Gateway resource, HTTP status and field names. The executor builds it without values.
+CONTEXT = (r"stage=[a-z-]{1,40} resource=[a-z_]{1,30}/[A-Za-z0-9._-]{1,120}(?: http=[0-9]{3})?"
+           r"(?: fields=[A-Za-z0-9_.$,\[\]-]{1,340})?")
 
 
 def refused(state, reason, context=None):
@@ -31,6 +34,8 @@ def refused(state, reason, context=None):
     error = m.Stop("A2 locale — controllare il giornale "+str(state)+(". Contesto: "+context if context else ""))
     if found:
         print("Codice "+found[0], flush=True)
+        if isinstance(context, str) and re.fullmatch(CONTEXT, context):
+            print("Contesto "+context, flush=True)
         error.code = found[1]
     return error
 

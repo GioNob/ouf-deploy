@@ -636,3 +636,9 @@ class LocalExecutor(unittest.TestCase):
             self.assertEqual(output.getvalue(),"Codice READINESS_NOT_UP\n")
             self.assertEqual(kit.diagnostics.reason(stopped.exception),"READINESS_NOT_UP")
         self.assertEqual(apply.call_count,3)
+        where = "stage=write-get resource=routes/execute-ouf.system.status fields=plugins.limit-count"
+        for context, shown in ((where, "Contesto "+where+"\n"), (where+" value=secret", ""), (None, "")):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                local_a2.refused("state", "GATEWAY_WRITE_FAILED_RESTORED", context)
+            self.assertEqual(output.getvalue(), "Codice GATEWAY_WRITE_FAILED_RESTORED\n"+shown)

@@ -68,7 +68,7 @@ def diagnosis(value):
     for item in row["log"][-12:]:
         if item in REASONS:
             lines.append(REASONS[item])
-        elif re.fullmatch(guest.POSITION, item) or re.fullmatch(guest.POINT, item):
+        elif any(re.fullmatch(p, item) for p in (guest.POSITION, guest.POINT, guest.CONTEXT)):
             lines.append(item)
         elif re.fullmatch(guest.CODE, item) and diagnostics.code(item.removeprefix("Codice ")):
             lines.append(item)
