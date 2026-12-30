@@ -151,6 +151,17 @@ def caddyfile(t, ips, realm, *, active=True):
             lines += [f"    @privato not path /realms/{realm}/* /resources/* /.well-known/*",
                       "    respond @privato 404"]
         else:
+            lines += """    log ouf_api_latency {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request delete
+                resp_headers delete
+                user_id delete
+            }
+        }
+    }""".splitlines()
             # Solo raggiungibilità del bordo HTTPS. Nessun accesso al riepilogo privato.
             lines += ["    header /salute Cache-Control no-store", "    respond /salute 204"]
         lines += [f"    reverse_proxy https://{ipaddress.IPv4Address(ips[role])}:443 {{",

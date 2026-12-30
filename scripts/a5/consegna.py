@@ -54,7 +54,7 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 def model():
     return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={},
-                quarantineChannel=False, mandateOwnerPath="", backupRecipient="")
+                quarantineChannel=False, mandateOwnerPath="", backupRecipient="", backupNightly=False, smtp={})
 
 
 def parameters(path):
@@ -68,7 +68,7 @@ def normalized(supplied):
     mandatory = set(SITE)
     if supplied.get("runner") or supplied.get("ambiente") != "laboratorio":
         mandatory = defaults.keys() - {"iamKind", "iamExternal", "tls", "postgres", "csvTerms",
-                                       "backupRecipient", "quarantineChannel", "mandateOwnerPath"}
+                                       "backupRecipient", "backupNightly", "smtp", "quarantineChannel", "mandateOwnerPath"}
     if isinstance(supplied.get("tls"), dict):
         supplied = dict(supplied, tls=tls.MODEL | supplied["tls"])
     if isinstance(supplied.get("zone"), str):
@@ -286,8 +286,11 @@ def render(p, folder, data):
              images={k:data["images"][k] for k in s["images"]},
              addresses=first_site.addresses(p["subnet"], p["etcdSubnet"]))
     s["iam"].update(callback=p["callback"], admin=p["admin"])
+    if p.get("smtp"):
+        s["smtp"] = p["smtp"]
     if p.get("backupRecipient"):
         s["backupRecipient"] = p["backupRecipient"]
+        s["backupNightly"] = p.get("backupNightly", False)
     if "caddy" in site.get("recovery", {}):
         s["tls"] = settings | dict(ambiente=p["ambiente"])
         s["addresses"]["caddy"] = str(ip[14])

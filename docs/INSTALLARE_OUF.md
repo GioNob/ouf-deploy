@@ -123,7 +123,10 @@ fi
 | `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. Scegli due ruoli distinti, diversi da quelli riservati e da `csv`, `esperto`, `lettore` e `scadenza`. |
 | Uffici, editore, contatti, catalogo, `decisionRef`, `ontopia`, `rawRetentionDays` | Il responsabile dell'ente indica dati, durata di conservazione di almeno 90 giorni, decisione sulla copia del catalogo e fonte degli aggiornamenti. |
 | `observer`, `semanticService`, `postgres` | Nomi tecnici concordati con il gestore della banca. Per il dimensionamento automatico usa `{}`. Per `observer` scegli un ruolo distinto da `postgres`, dai ruoli con prefisso `pg_`, dai ruoli applicativi e dei lettori di evidenze e, con Keycloak locale, da `ouf_keycloak`. |
-| `backupRecipient` | Aggiungi la chiave **pubblica** age del custode. Senza questo campo le copie restano spente. |
+| `backupRecipient`, `backupNightly` | La chiave **pubblica** age del custode permette le [copie su richiesta](#copia). Lascia `backupNightly` a `false`. |
+| `smtp` | Lascia `{}` per tenere spenti gli avvisi di salute. Puoi attivarli dopo la consegna. |
+
+I nomi pubblici si impostano con `tls.api` e `tls.iam`. Se vuoti si ricavano da `zone`. Con ACME puoi indicare l’indirizzo per l’autorità in `tls.contatto` oppure lasciarlo vuoto. Sul solo sito HTTPS dell’API, Caddy scrive su stdout il registro `ouf_api_latency`. Il filtro elimina richiesta, intestazioni di risposta e identificativo utente. Docker ruota il registro del contenitore su cinque file da 10 MB.
 
 Per il solo percorso file conserva `nativeMode` a `disabled`, `nativeSources` vuoto e il ritrattamento disabilitato. Non mettere password o token in questi campi.
 
@@ -345,7 +348,7 @@ Ogni attesa del browser dura **5 minuti**. Se termina con 75, chiudi la vecchia 
 
 #### Con la posta
 
-Se il realm locale non ha ancora un relay, prepara `SMTP` con l'oggetto Keycloak `smtpServer`, mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Tieni le credenziali tecniche nel file privato e aggiungi `--smtp "$SMTP"` ai comandi. Con IAM esterno il gestore configura il relay. Esempio del file `SMTP` locale con le proprietà direttamente alla radice dell’oggetto.
+Se il realm locale non ha ancora un relay, prepara `SMTP` con l'oggetto Keycloak `smtpServer`, mittente `from`, `host`, porta e `ssl` o `starttls` impostato alla stringa `true`. Per un relay autenticato indica `"auth":"true"`, `user` e il percorso assoluto `passwordFile` nel file privato. Conserva la password su una sola riga in un file root 0600 sul server. Aggiungi `--smtp "$SMTP"` ai comandi. Con IAM esterno il gestore configura il relay. Esempio del file `SMTP` locale con le proprietà direttamente alla radice dell’oggetto.
 
 ```json
 {"host":"inviti.example.invalid","from":"accesso@example.invalid","port":"587","starttls":"true"}
@@ -568,7 +571,9 @@ Deve risultare `ouf-platform-start.service`. Il [vecchio avviatore](OUF_ACCENDI_
 | Spegnere OUF lasciando acceso il server | `ouf-spegni --prova` poi `ouf-spegni` | Attendi `PLAN_READY` e poi `SUCCEEDED`. Il fermo esplicito persiste anche al riavvio del server. |
 | Accendere OUF | `ouf-accendi --prova` poi `ouf-accendi` | Attendi `PLAN_READY`. Solo l'accensione esplicita rimuove il fermo completato. Verifica `SUCCEEDED`, poi `ouf-stato`. |
 | Riavviare OUF | `ouf-spegni` poi, solo a fermo riuscito, `ouf-accendi` | Controlla salute e accesso. Se compare `FERMO` o `HELD` leggi il motivo e il giornale. Conserva le ricevute. |
-| Riavviare il server | `systemctl reboot` nella finestra concordata | Dopo il ritorno verifica i comandi sopra. Se il fermo era completato, accendi OUF esplicitamente. |
+| Riavviare il server | `ouf-copia riavvia --con-copia` nella finestra concordata | Dopo il ritorno verifica i comandi sopra. Se il fermo era completato, accendi OUF esplicitamente. |
+
+Per spegnere il server usa `ouf-copia spegni --con-copia`. Per fermare solo OUF puoi usare `ouf-spegni --con-copia`. Con l’opzione esplicita il comando prosegue solo se ha pubblicato una nuova copia. Senza l’opzione mostra la data della copia locale recente oppure avvisa che manca una copia verificabile delle ultime 48 ore e procede. In urgenza puoi sempre usare direttamente `systemctl poweroff` o `systemctl reboot`, senza passare dalla copia.
 
 Lo spegnimento passa da **richiesto** durante l'attesa e il piano a **in corso** durante l'esecuzione, poi a **fermo** solo dopo il successo. Un errore porta ad **annullato**. Se il processo muore, al successivo avvio il sistema riconosce le richieste rimaste senza proprietario e le annulla. Un altro spegnimento ancora attivo conserva la precedenza. Dopo un errore verifica il motivo e usa `ouf-accendi` anche se lo spegnimento è rimasto a metà. Con 75 attendi e riprova. Non modificare i marcatori.
 
@@ -581,7 +586,22 @@ ouf-salute prova
 
 `leggi` mostra l'ultimo riepilogo. `prova` esegue una lettura senza salvataggio o invio. `sano`, `da guardare`, `fermo` corrispondono a 0, 1, 2. Durante una manutenzione verifica la causa. 3 indica controllo incompleto. Il timer si ripete due minuti dopo il controllo precedente. Oltre sei minuti il riepilogo è scaduto.
 
-**Avvisi.** La posta di salute parte spenta. Usa `/etc/ouf/salute/sito.json` e un relay senza autenticazione locale. La prova non verifica gli inviti IAM. Da root, dopo la scelta del destinatario, imposta `RELAY`, `MITTENTE` e `DESTINATARIO` sostituendo i valori di esempio `avvisi.example.invalid`, `salute@example.invalid` e `presidio@example.invalid` con quelli concordati. Il relay deve accettare il sito con TLS implicito e certificato verificabile. La porta predefinita è 465, modificabile con `--porta`. Il primo comando abilita anche il timer all’invio. Il secondo invia una prova separata.
+**Avvisi.** La posta di salute parte spenta. Per attivarla nella consegna sostituisci `smtp: {}` con un oggetto come questo, usando i valori del gestore.
+
+```json
+{
+  "host": "relay.example.invalid",
+  "port": 587,
+  "encryption": "starttls",
+  "From": "salute@example.invalid",
+  "To": ["presidio@example.invalid"],
+  "substitute": "sostituto@example.invalid"
+}
+```
+
+`substitute` è facoltativo e riceve gli stessi avvisi in copia. Con autenticazione aggiungi insieme `user` e `passwordFile`. Indica solo il percorso assoluto del file sul server, privato di root, 0600, una riga. Rendilo disponibile anche al ripristino. La connessione verifica il certificato del relay. `tls` usa TLS implicito e porta predefinita 465, `starttls` richiede il passaggio a TLS e usa di norma 587. Il parametro `port` cambia la porta.
+
+Per attivare o modificare la posta in seguito, da root imposta `RELAY`, `MITTENTE` e `DESTINATARIO`. Il primo comando aggiorna `/etc/ouf/salute/sito.json` e abilita l’invio dal timer. Ripeti `--destinatario` per più persone. Sono disponibili `--sostituto`, `--porta`, `--cifratura tls` o `--cifratura starttls` e la coppia `--utente` e `--file-password`. Il secondo comando prova solo la posta di salute.
 
 ```sh
 ouf-salute configura-posta --host "$RELAY" --mittente "$MITTENTE" --destinatario "$DESTINATARIO"
@@ -599,6 +619,8 @@ Verifica nella casella la ricezione, poi apertura e rientro di un avviso concord
 **Scadenze.** Per `ouf-certificati stato` il codice 1 indica un avviso, 75 una verifica pendente. Usa per esempio `ouf-certificati spiega postgres` per identificare la riga. `ouf-certificati controlla` può rinnovare. Consulta [certificati](OUF_CERTIFICATI.md) e [rinnovo del catalogo locale](OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia). Per il catalogo verifica anche `journalctl -u ouf-ontopia.service`.
 
 ## Aggiornamento
+
+Chiedi una [copia](#copia) **prima di cambiare revisione** e prima di reinstallare. Se devi sostituire la macchina, preleva e verifica l’archivio fuori macchina prima di procedere. Su un sito esistente puoi aggiungere `--con-copia` a `installa.sh`, a `aggiorna riallinea`, a `aggiorna prepara` o a `install-ouf-a2.py apply` del profilo completo. Scegli un solo punto per evitare fermi ripetuti. Il piano resta in sola lettura. La copia non autorizza la sovrascrittura di un sito esistente.
 
 Esempio per **Onboarding a schema invariato**. Pianifica il fermo, verifica prima una [copia fuori macchina](#copia) e conserva il predecessore. Evita altri rilasci durante il cambio. Per modifiche allo schema, nuove banche e altri tipi di prodotto consulta [rilascio di modulo](OUF_MODULE_RELEASE.md) e [verifica delle modifiche](OUF_MODULE_RELEASE_DOSSIER.md).
 
@@ -687,19 +709,16 @@ Approva `rollback` sul piano corretto. Verifica `ROLLED_BACK`, `restoredCid` e `
 
 ## Copia
 
-Con `backupRecipient` impostato, la consegna automatica programma una copia fisica cifrata alle 02:30 locali e un controllo ogni ora. **La copia richiede un fermo.** Concordane la durata. Il server riaccende i servizi e verifica i campioni prima di pubblicare la copia. La destinazione è `/var/backups/ouf-a5`. Prima della prima conferma esterna le copie si accumulano. In seguito il server conserva le ultime tre e l'ultima confermata se è più vecchia.
+Di norma le copie sono **su richiesta**. Imposta `backupRecipient` nella consegna e lascia `backupNightly` a `false`. Senza chiave il sito funziona, ma non può cifrare una nuova copia. Chiedila quando serve e prima di riavviare il server, reinstallare o aggiornare. **La copia richiede un fermo.** Concordane la durata. Il server riaccende i servizi e verifica i campioni prima di pubblicare la copia. La destinazione è `/var/backups/ouf-a5`. Prima della prima conferma esterna le copie si accumulano. In seguito il server conserva le ultime tre e l'ultima confermata se è più vecchia.
 
 Sul server da root, per la prima prova concordata, esegui
 
 ```sh
 cd "$CODICE"
-systemctl is-active ouf-salvataggio.timer ouf-salvataggio-controllo.timer ouf-salvataggio-riaccendi.path
-systemctl start ouf-salvataggio.service
-python3 -I -B scripts/a5/ripristina.py ultima
-ouf-stato
+ouf-copia salva
 ```
 
-Verifica tutte e tre le righe `active`. Annota `folder`, `pin` e `revision`. Controlla che la copia sia nuova. In caso di rinvio o interruzione verifica prima la riaccensione.
+Il comando usa il profilo installato e non chiede conferme. `ouf-salute leggi` indica «copie su richiesta» e la data UTC dell’ultima copia locale oppure la sua assenza. Annota `folder`, `pin` e `revision`. Controlla che la copia sia nuova. In caso di rinvio o interruzione verifica prima la riaccensione.
 
 ```sh
 journalctl -u ouf-salvataggio.service -u ouf-salvataggio-ripresa.service --no-pager
@@ -707,7 +726,9 @@ journalctl -u ouf-salvataggio.service -u ouf-salvataggio-ripresa.service --no-pa
 
 Con `ATTESA copertura incompleta` il giornale elenca le unità mancanti. La ripresa automatica riprova quelle unità e verifica che siano attive. Controlla `journalctl -u ouf-salvataggio-ripresa.service` e lo stato delle unità indicate. Attendi la conferma prima di usare la copia.
 
-Il servizio di copia riprova dopo 15 minuti per gli esiti 75 e 76. Con 76 controlla se la copia locale di OntoPiA è in fase di cambio o è cambiata durante i controlli. Conserva i parziali e lascia lavorare la ripresa. Per un errore persistente verifica spazio e operazioni concorrenti prima di programmare un altro fermo.
+**Solo per attivare in futuro la copia notturna**, usa `backupNightly: true` con `backupRecipient` in una nuova consegna oppure esegui `ouf-copia programma` da root sul sito già predisposto con la chiave. Controlla che `systemctl is-active ouf-salvataggio.timer ouf-salvataggio-controllo.timer ouf-salvataggio-riaccendi.path` dia tre righe `active`. Il server programma la copia alle 02:30 locali e il controllo ogni ora. Il prelievo sul PC richiede un’attivazione separata. I timer già abilitati su vecchie installazioni restano da verificare separatamente.
+
+Solo il servizio programmato riprova dopo 15 minuti per gli esiti 75 e 76. Con 76 controlla se la copia locale di OntoPiA è in fase di cambio o è cambiata durante i controlli. Conserva i parziali e lascia lavorare la ripresa. Per un errore persistente verifica spazio e operazioni concorrenti prima di programmare un altro fermo.
 
 **Fuori macchina**, sul PC del custode nel clone fidato, usa l’alias SSH del custode con le tre autorizzazioni sudo del passo 6. Imposta `CARTELLA` e `PIN` ai valori `folder` e `pin` annotati sul server. `COPIE` è una cartella dedicata esistente. `IDENTITA` è il percorso della chiave privata esterna. Imposta `GEN` anche qui.
 
@@ -732,7 +753,7 @@ python3 -I -B scripts/a5/ripristina.py controlla --attesa "${CARTELLA:?}" "${PIN
 
 Confronta `folder` e `pin` restituiti con quelli annotati. Il codice 75 rinvia il controllo. Attendi e ripeti con gli stessi riferimenti. Senza `--attesa` il controllo orario verifica la conferma più recente. `OFFHOST_OVERDUE` richiede di verificare la prima conferma o l'età di copia e conferma. La soglia è 48 ore. Ripetere la verifica locale non ringiovanisce una copia.
 
-Se era già programmato il vecchio comando con il percorso remoto, conserva la configurazione precedente e sostituiscila con quella della nuova revisione. Su Linux disattiva il timer utente e archivia fuori dalla directory delle unità i due file `ouf-prelievo-$GEN.service` e `ouf-prelievo-$GEN.timer` dopo averne verificato la proprietà. Su Windows esporta e ritira la precedente attività `OUF-prelievo-$Generazione`.
+**Prelievo automatico facoltativo.** Per le sole copie su richiesta fermati alla verifica precedente. Se era già programmato il vecchio comando con il percorso remoto, conserva la configurazione precedente e sostituiscila con quella della nuova revisione. Su Linux disattiva il timer utente e archivia fuori dalla directory delle unità i due file `ouf-prelievo-$GEN.service` e `ouf-prelievo-$GEN.timer` dopo averne verificato la proprietà. Su Windows esporta e ritira la precedente attività `OUF-prelievo-$Generazione`.
 
 Su Windows il custode può programmare il prelievo delle 07:30 dalla propria sessione PowerShell. Definisci le variabili con gli stessi valori del prelievo singolo. L'attività richiede la sessione dell'utente. Se il PC era spento, controlla il recupero del prelievo all'accesso successivo.
 

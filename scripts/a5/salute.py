@@ -9,7 +9,7 @@ from scripts.a5 import lettura, services
 from scripts.a5.machine import require, checked_file
 from tools.module_release import contract, instance
 from tools.platform_restart import profile
-from tools.site_health import cli, owners, site
+from tools.site_health import cli, monitor, owners, site
 from tools.site_profile import foundation as base, renewal_state
 
 
@@ -127,7 +127,7 @@ def receipt(cfg):
     return contract.digest(governed(cfg))
 
 
-def configure(root, code, backup):
+def configure(root, code, backup, *, smtp=None):
     cfg = dict(cli.template(root), backup=backup)
     candidates = [p for p in ("/var/lib/docker", "/var/lib/containerd", backup.get("directory")) if p]
     # Keep monitoring a volume even when it is missing during a later install.
@@ -147,7 +147,11 @@ def configure(root, code, backup):
     profile.private_dir(folder)
     readers(root, batch, folder)
     if not os.path.lexists(cli.CONFIG):
-        base.put(cli.CONFIG, profile.canonical(cfg))
+        if smtp:
+            monitor.validate_mail(smtp)
+            if smtp.get("user"):
+                monitor.password(smtp["passwordFile"])
+        base.put(cli.CONFIG, profile.canonical(dict(cfg, smtp=smtp) if smtp else cfg))
     require(governed(site.load(cli.CONFIG)) == cfg, "Configurazione salute diversa")
     checked_file(cli.CONFIG, mode=0o600)
     command = services.recovery.COMMANDS/"ouf-salute"
@@ -165,16 +169,17 @@ def install(host):
     key = host.cfg.get("backupRecipient", "")
     if not key:
         spec = dict(disabled="chiave pubblica assente")
+        services.install_units({Path("/usr/local/sbin/ouf-copia"): backup.launcher(backup.SCRIPT)})
     else:
-        # Con runner registrato programma destinazione.install_backup dopo prepara.
-        # Il monitor verifica i timer a ogni lettura, anche dopo la consegna.
+        # Con runner registrato il profilo viene installato da destinazione dopo prepara.
         if host.local:
-            cfg = backup.automatic(host.c["generation"], key)
             subprocess.run(["/usr/bin/age", "-r", key], input=b"", check=True,
                            capture_output=True, timeout=10)
-            backup.schedule(cfg)
+            backup.install_profile(host.c["generation"], key, host.cfg.get("backupNightly", False))
         spec = dict(directory=str(backup.ROOT))
-    configure(host.root, services.REPO, spec)
+        if not host.cfg.get("backupNightly"):
+            spec["nightly"] = False
+    configure(host.root, services.REPO, spec, smtp=host.cfg.get("smtp"))
     files = ("ouf-salute.service", "ouf-salute.timer")
     services.install_units({services.UNITS/name:(services.REPO/"ops/systemd"/name).read_bytes()
                             for name in files})

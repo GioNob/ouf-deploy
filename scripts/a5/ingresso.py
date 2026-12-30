@@ -305,6 +305,26 @@ def temporary(host, session, path, config):
     raise TimeoutError
 
 
+def iam_mail(raw):
+    from tools.site_health import monitor
+    try:
+        cfg = raw.copy()
+        path = cfg.pop("passwordFile", "")
+        user = cfg.get("user", "")
+        if ((cfg.get("ssl") == "true") == (cfg.get("starttls") == "true")
+                or (cfg.get("auth") == "true") != bool(user)
+                or bool(user) != bool(path or cfg.get("password"))
+                or path and cfg.get("password")):
+            raise ValueError
+        monitor.validate_mail(dict(host=cfg["host"], port=int(cfg["port"]), From=cfg["from"], To=cfg["from"],
+                                   user=user if path else "", passwordFile=path))
+        if path:
+            cfg["password"] = monitor.password(path)
+        return cfg
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        raise Check("SMTP IAM · verificare host, porta, mittente, un solo TLS e, con auth, utente e file password") from None
+
+
 def invite(host, session, path, actual, smtp, *, email_only=False, reissue=None):
     if actual["emailVerified"] and not actual.get("requiredActions") and passwords(session,path):
         return
@@ -324,10 +344,7 @@ def invite(host, session, path, actual, smtp, *, email_only=False, reissue=None)
         realm = session.admin("").json()
         if not realm.get("smtpServer"):
             require(smtp and host.c["iamKind"] == "keycloak-ouf", "Configurare SMTP in IAM o fornire --smtp")
-            config = services.private(smtp)
-            require(config.get("host") and config.get("from") and
-                    (config.get("ssl") == "true" or config.get("starttls") == "true"),
-                    "Verificare mittente e TLS del relay SMTP")
+            config = iam_mail(services.private(smtp))
             session.admin("", "PUT", json=dict(smtpServer=config))
             if not session.admin("").json().get("smtpServer"):
                 raise TimeoutError

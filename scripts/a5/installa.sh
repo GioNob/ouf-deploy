@@ -8,11 +8,21 @@ test "$(id -u)" = 0 || { echo "Eseguire da root" >&2; exit 2; }
 # The operator verifies the SHA256SUMS digest out of band before executing this script.
 sha256sum --strict --quiet -c SHA256SUMS || exit 2
 # Git itself is part of machine.py's offline transaction.
+test "$#" -le 1 || exit 2
 case "${1-}" in
-    ""|--piano-postgres) ;;
+    --piano-postgres) ;;
+    --con-copia)
+        test -x /usr/local/sbin/ouf-copia || { echo "Copia non disponibile. Verificare il sito installato." >&2; exit 2; }
+        /usr/local/sbin/ouf-copia prima --con-copia
+        shift ;;
+    "")
+        if test -x /usr/local/sbin/ouf-copia; then
+            /usr/local/sbin/ouf-copia prima
+        elif test -f /opt/ouf-a2/profile.json; then
+            echo "Nessuna copia recente verificabile. Preparare ouf-copia per usare --con-copia." >&2
+        fi ;;
     *) exit 2 ;;
 esac
-test "$#" -le 1 || exit 2
 python3 -I -B - "$@" <<'PY'
 from pathlib import Path
 import os, subprocess, sys, tarfile, tempfile

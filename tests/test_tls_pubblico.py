@@ -60,9 +60,15 @@ class Public(unittest.TestCase):
                       "request_header -X-Forwarded-*", "tls_trust_pool file", "header Strict-Transport-Security",
                       "tls_server_name", " 308"):
             self.assertEqual(text.count(value), 2)
+        self.assertEqual(text.count("log ouf_api_latency"), 1)
+        api, iam = text.split("https://"+self.t["iam"]+" {")
+        self.assertIn("log ouf_api_latency { output stdout format filter { wrap json fields { request delete resp_headers delete user_id delete } } }", " ".join(api.split()))
+        self.assertNotIn("log ouf_api_latency", iam)
         self.assertNotIn(self.ips["gateway"], text)
         self.assertNotIn("insecure", text)
         args = tls.arguments("edge", self.base, self.base, "image", "192.0.2.10/24")
+        self.assertIn("max-file=5", args)
+        self.assertIn("max-size=10m", args)
         self.assertEqual(args.count("--publish"), 2)
         self.assertIn("192.0.2.10:443:443/tcp", args)
         self.assertIn("192.0.2.10:80:80/tcp", args)

@@ -143,13 +143,12 @@ def postgres_plan(site, path, pins):
 
 
 def install_backup(c, cfg):
-    # Il lanciatore non deve dichiarare riuscita una consegna con copie spente.
     from scripts.a5 import ripristina
     key = cfg.get("backupRecipient")
     if key:
         subprocess.run(["/usr/bin/age", "-r", key], input=b"", check=True,
                        capture_output=True, timeout=10)
-        ripristina.schedule(ripristina.automatic(c["generation"], key))
+        ripristina.install_profile(c["generation"], key, cfg.get("backupNightly", False))
 
 
 def install(folder, *, plan_only=False):

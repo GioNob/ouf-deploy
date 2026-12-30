@@ -105,6 +105,19 @@ class Ingresso(unittest.TestCase):
         self.assertEqual(view["roles"],["a","b"])
         self.assertEqual(view["grants"],grants[:2])
 
+    def test_posta_iam(self):
+        from scripts.a5 import ingresso
+        from tools.site_health import monitor
+        cfg = {"host":"relay.test","from":"accesso@example.test","port":"587","starttls":"true"}
+        self.assertEqual(ingresso.iam_mail(cfg), cfg)
+        for extra in (dict(port=""), dict(ssl="true"), dict(user="a"), dict(auth="true")):
+            with self.assertRaisesRegex(ingresso.Check, "SMTP"):
+                ingresso.iam_mail(dict(cfg, **extra))
+        with patch.object(monitor, "password") as read:
+            result = ingresso.iam_mail(dict(cfg, auth="true", user="a", passwordFile="/etc/ouf/posta"))
+            self.assertNotIn("passwordFile", result)
+            self.assertIs(result["password"], read.return_value)
+
     def test_mail_states(self):
         from scripts.a5 import ingresso
         session=Mock()

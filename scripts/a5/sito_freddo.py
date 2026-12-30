@@ -599,6 +599,8 @@ def backup(cfg, folder):
     private_dir(root)
     info = roots(gen)
     info["backup"] = {k:cfg[k] for k in ("generation","sample","recipients","keep","minFreeMiB")}
+    if cfg.get("nightly") is True:
+        info["backup"]["nightly"] = True
     media = Path(info["paths"][0])
     machine = read_json(media/"macchina.json")
     revision_id = revision()

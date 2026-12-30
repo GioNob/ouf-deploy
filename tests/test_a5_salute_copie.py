@@ -13,6 +13,101 @@ from tools.module_release import contract, instance
 from tools.site_health import owners, checks, site, cli, monitor
 
 
+class Richiesta(unittest.TestCase):
+    def test_modello(self):
+        p = consegna.model()
+        self.assertIs(p["backupNightly"], False)
+        with self.assertRaisesRegex(consegna.Stop, "backupRecipient"):
+            consegna.validate(dict(p, backupNightly=True))
+
+    def test_posta_facoltativa(self):
+        p = consegna.model()
+        self.assertEqual(p["smtp"], {})
+        with self.assertRaisesRegex(consegna.Stop, "smtp"):
+            consegna.validate(dict(p, smtp=dict(host="relay.test")))
+        for bad in (dict(encryption="plain"), dict(password=""), dict(To=[]), dict(user="a")):
+            with self.assertRaises(ValueError):
+                monitor.validate_mail(dict({"host":"relay.test","From":"a@example.test","To":"b@example.test"}, **bad))
+
+    def test_riavvio(self):
+        with patch.object(backup, "before_event") as before, patch.object(backup.subprocess, "run") as system, patch.object(backup, "CONFIG"):
+            before.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                backup.run(["evento", "riavvia", "--con-copia"])
+            before.assert_called_once_with(True)
+            system.assert_not_called()
+            before.side_effect = None
+            backup.run(["evento", "spegni"])
+            before.assert_called_with(False)
+            self.assertEqual(system.call_args.args[0][-1], "poweroff")
+
+    def test_attivazione_esplicita(self):
+        with patch.object(backup, "locked"), patch.object(backup, "config", return_value={}), \
+                patch.object(backup, "schedule") as schedule, patch.object(backup, "CONFIG"):
+            backup.run(["evento", "programma"])
+            schedule.assert_called_once_with({})
+
+    def test_ripristino(self):
+        with patch.object(backup, "prepare") as prepare, patch.object(backup, "schedule") as schedule:
+            backup.restore_profile({})
+            prepare.assert_called_once()
+            schedule.assert_not_called()
+            backup.restore_profile(dict(nightly=True))
+            schedule.assert_called_once()
+
+    def test_senza_archivio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            spec = dict(directory=str(Path(folder)/"in-attesa"), nightly=False)
+            self.assertEqual(site.copies(spec, 1000).level, 0)
+
+    def test_copia_pubblicata(self):
+        from contextlib import nullcontext
+        result = dict(pin="a"*64, folder="0"*20, revision="b"*40)
+        with patch.object(backup, "CONFIG"), patch.object(backup, "locked", return_value=nullcontext()), \
+                patch.object(backup, "private_dir"), patch.object(host, "RESUME") as marker, \
+                patch.object(backup,"save_site",return_value=result) as save, patch("builtins.print") as output:
+            marker.exists.return_value = False
+            backup.run(["evento", "salva"])
+            save.assert_called_once_with()
+            self.assertEqual(json.loads(output.call_args.args[0]), result)
+
+    def test_posta(self):
+        cfg = dict(host="relay.test", From="uno@example.test", To=["due@example.test"],
+                   substitute="tre@example.test", encryption="starttls", user="utente")
+        with self.assertRaises(ValueError):
+            monitor.validate_mail(cfg)
+        cfg["passwordFile"] = "/etc/ouf/posta"
+        with patch.object(monitor, "password", return_value=""), patch.object(monitor.smtplib, "SMTP") as smtp:
+            server = smtp.return_value
+            server.send_message.return_value = {}
+            monitor.deliver(cfg, "prova", message_id="<test@example.test>")
+            server.starttls.assert_called_once()
+            server.login.assert_called_once()
+            msg = server.send_message.call_args.args[0]
+            self.assertIn("tre@example.test", str(msg["Cc"]))
+
+    def test_aggiornamento(self):
+        import runpy
+        installer = runpy.run_path("scripts/install-ouf-a2.py")
+        with patch.object(backup.subprocess, "run") as call, patch.object(Path, "is_file", return_value=True):
+            installer["before_change"](True)
+            call.assert_called_once_with(["/usr/local/sbin/ouf-copia", "prima", "--con-copia"], check=True)
+
+    def test_fermo(self):
+        from tools.site_profile import recovery
+        files = recovery.launchers(dict(python="python", receipts="/a", incidents="/b",
+                                        checksum="sha256sum", profileSha256="b"*64))
+        stop = files[recovery.COMMANDS/"ouf-spegni"]
+        self.assertIn(b"ouf-copia prima --con-copia", stop)
+        self.assertIn(b"OUF_COLD_COPY", stop)
+        self.assertIn("--con-copia", Path("scripts/a5/installa.sh").read_text(encoding="utf-8"))
+
+    def test_evento(self):
+        with patch.object(backup, "run", return_value="Ripresa completata") as save, self.assertRaises(backup.Held):
+            backup.before_event(True)
+        save.assert_called_once_with(["salva"])
+
+
 class Night(unittest.TestCase):
     def setUp(self):
         self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -65,6 +160,23 @@ class Night(unittest.TestCase):
         self.assertEqual(code, level, text)
         self.assertIn(phrase, text)
         return monitor.previous(self.state)["sent"]
+
+    def test_avviso_recente(self):
+        with patch.object(backup.time, "time", return_value=self.now), patch("builtins.print") as output:
+            backup.before_event(False)
+            self.assertIn("ultima", output.call_args_list[0].args[0])
+            self.assertIn("--con-copia", output.call_args_list[1].args[0])
+        with patch.object(backup.time, "time", return_value=self.now+48*3600), patch("builtins.print") as output:
+            backup.before_event(False)
+            self.assertIn("Nessuna copia recente", output.call_args_list[0].args[0])
+
+    def test_richiesta(self):
+        self.spec["nightly"] = False
+        self.now += 3*86400
+        self.sample(0, "copie su richiesta")
+        self.sample(0, monitor.date(self.ack["captured"]))
+        self.spec = dict(disabled="chiave pubblica assente")
+        self.sample(0, "copie su richiesta")
 
     def test_whole_night(self):
         self.sample(0, "OUF — sano")
@@ -206,9 +318,14 @@ class Night(unittest.TestCase):
 
     def test_installed_schedule_supersedes_old_runner_assumption(self):
         self.spec = dict(disabled="la copia fisica richiede runner e Keycloak locali")
-        (self.root/"profilo.json").touch()
+        backup.save(self.root/"profilo.json", dict(nightly=True))
         self.sample(0, "copia notturna e controllo orario programmati")
         self.assertEqual(self.timer.call_count, 2)
+
+    def test_programma_dopo_consegna(self):
+        self.spec["nightly"] = False
+        backup.save(self.root/"profilo.json", dict(nightly=True))
+        self.sample(0, "copia notturna e controllo orario programmati")
 
     def test_manifest_drift_and_missing_check(self):
         path = self.root/self.ack["folder"]/"manifest.json"
@@ -351,7 +468,7 @@ class Automatic(unittest.TestCase):
         with patch.object(site,"load",return_value=batch), patch.object(services,"load",return_value=batch), \
                 patch.object(salute,"configure") as configure, \
                 patch.object(services,"install_units") as units, patch.object(services,"run") as run, \
-                patch.object(services,"enabled") as enabled, patch.object(backup,"schedule") as schedule, \
+                patch.object(services,"enabled") as enabled, patch.object(backup,"schedule") as schedule, patch.object(backup,"prepare") as prepare, \
                 patch.object(salute.subprocess,"run"):
             salute.install(cfg)
             schedule.assert_not_called()
@@ -360,6 +477,11 @@ class Automatic(unittest.TestCase):
             enabled.assert_called_with("ouf-salute.timer")
             run.assert_called_with("systemctl","start","ouf-salute.service",wait=True)
             cfg.cfg["backupRecipient"] = "age1"+"x"*58
+            salute.install(cfg)
+            schedule.assert_not_called()
+            prepare.assert_called_once()
+            self.assertFalse(configure.call_args.args[-1]["nightly"])
+            cfg.cfg["backupNightly"] = True
             salute.install(cfg)
             self.assertIsNone(schedule.call_args.args[0]["sample"])
             self.assertEqual(configure.call_args.args[-1], dict(directory=str(backup.ROOT)))

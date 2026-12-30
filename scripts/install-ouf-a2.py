@@ -701,6 +701,15 @@ def finish_recovery(profile):
     print("OUF_RECOVERY_ENABLED")
 
 
+def before_change(requested):
+    command = "/usr/local/sbin/ouf-copia"
+    if Path(command).is_file():
+        subprocess.run([command, "prima", *(["--con-copia"] if requested else [])], check=True)
+    elif requested or (ROOT / "profile.json").is_file():
+        print("Nessuna copia recente verificabile. Installare ouf-copia per usare --con-copia.", file=sys.stderr)
+        check(not requested, "BACKUP_UNAVAILABLE")
+
+
 def main(argv=None) -> None:
     class Arguments(argparse.ArgumentParser):
         def error(self, message): raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
@@ -716,7 +725,10 @@ def main(argv=None) -> None:
     cli.add_argument("--operation")
     cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
+    cli.add_argument("--con-copia", action="store_true")
     args = cli.parse_args(argv)
+    check(not args.con_copia or args.mode == "apply" and args.profile_kind == "complete",
+          "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode in ("plan", "finish") or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
@@ -748,6 +760,8 @@ def main(argv=None) -> None:
     print(json.dumps({"files": spec, "planSha256": digest}, indent=2))
     if args.mode == "plan": return
     check(args.plan_sha256 == digest, "INSTALL_PLAN_DRIFT")
+    if args.mode == "apply":
+        before_change(args.con_copia)
     with installation_lock():
         files = inspect(args.profile)
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")

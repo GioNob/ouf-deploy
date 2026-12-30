@@ -13,6 +13,7 @@ from tools.module_release.contract import digest
 from tools.module_release.profile_options import validate_readiness
 from tools.site_profile import expiry, renewal_state
 from . import checks, owners
+from .monitor import date
 from .checks import Result, fresh
 
 PLATFORM = Path("/opt/ouf-platform")
@@ -132,14 +133,16 @@ def night(folder, now):
         return Result(int(now-start >= 3600), "riaccensione in corso dopo la copia", since=start)
     if not legacy and not recovery.COPY_PAUSE.exists():
         return Result(int(now-start >= 6*3600), "copia in attesa di arresto o ripresa", since=start)
-    cause = "copia notturna · moduli fermi per il salvataggio"
+    profile = folder/"profilo.json"
+    nightly = not profile.is_file() or load(profile).get("nightly") is True
+    cause = ("copia notturna" if nightly else "copia su richiesta")+" · moduli fermi per il salvataggio"
     if now-start >= 6*3600:  # TimeoutStartSec di ouf-salvataggio.service
         return Result(1, cause+" · oltre il tempo previsto di 6 ore", maintenance=True,
                       human="controllare i servizi di salvataggio e riaccensione", since=start)
     return Result(0, cause, since=start, maintenance=True)
 
 
-def attempt(folder, now):
+def attempt(folder, now, nightly=True):
     path = folder/"tentativo.json"
     if not path.exists():
         return None
@@ -152,6 +155,8 @@ def attempt(folder, now):
         return Result(1, "processo di copia interrotto · esito in verifica", since=since)
     if row["state"] == "INTERRUPTED":
         retry = "ripetizione automatica prevista" if now-since < 6*3600 else "prossima copia notturna"
+        if not nightly:
+            retry = "verificare la riaccensione e richiedere nuovamente la copia"
         return Result(1, "salvataggio interrotto · "+retry, since=since)
     if row.get("failure"):
         if not re.fullmatch("[A-Za-z0-9_]+", row["failure"]):
@@ -242,7 +247,7 @@ def integrity(folder, now):
 
 def copies(spec, now):
     if spec.get("disabled"):
-        return Result(1, "copie spente · "+spec["disabled"], human="verificare il profilo di salvataggio")
+        return Result(0, "copie su richiesta · nessuna copia · "+spec["disabled"])
     folder = Path(spec["directory"])
 
     def receipt(run):
@@ -260,8 +265,10 @@ def copies(spec, now):
                 raise ValueError
         return dict(folder=run, pin=hashlib.sha256(raw).hexdigest())
 
-    names = runs(folder)
+    names = [] if spec.get("nightly") is False and not folder.exists() else runs(folder)
     if not names:
+        if spec.get("nightly") is False:
+            return Result(0, "copie su richiesta · nessuna copia completa")
         return Result(1, "nessuna copia completa prodotta", human="verificare il timer notturno")
     latest = names[-1]
     ack = folder/"prelevata.json"
@@ -274,6 +281,10 @@ def copies(spec, now):
                 return altered()
     except (ValueError, KeyError, TypeError, FileNotFoundError):
         return altered()
+    if spec.get("nightly") is False:
+        stamp = int(latest)//1000000
+        fresh(stamp, now, now)
+        return Result(0, "copie su richiesta · ultima "+date(stamp))
     return checks.copies(produced, record, now)
 
 
@@ -437,15 +448,24 @@ class Site:
         spec = self.config.get("backup", {})
         # Le installazioni precedenti potevano escludere il runner registrato
         # prima che il lanciatore installasse profilo e timer.
-        if "directory" not in spec and "path" not in spec and (COPY_ROOT/"profilo.json").is_file():
-            return dict(directory=str(COPY_ROOT))
+        if "path" not in spec:
+            folder = Path(spec.get("directory", COPY_ROOT))
+            profile = folder/"profilo.json"
+            if profile.is_file():
+                try:
+                    nightly = load(profile).get("nightly") is True
+                except (OSError, ValueError, AttributeError):
+                    self.rows["Profilo copie"] = Result(1, "profilo delle copie illeggibile")
+                else:
+                    return dict(directory=str(folder), nightly=nightly)
         return spec
 
     def paused(self, spec):
         if "directory" not in spec:
             return False
-        self.check("Copia notturna", night, Path(spec["directory"]), self.now)
-        return self.rows["Copia notturna"].maintenance
+        label = "Copia su richiesta" if spec.get("nightly") is False else "Copia notturna"
+        self.check(label, night, Path(spec["directory"]), self.now)
+        return self.rows[label].maintenance
 
     def modules(self):
         """Stesse fonti del riepilogo, utilizzabili anche prima del boot systemd."""
@@ -507,9 +527,10 @@ class Site:
             # L'assenza delle sonde sospese non chiude gli episodi già aperti.
             return self.rows
         if "directory" in spec:
-            self.check("Tentativo di copia", attempt, Path(spec["directory"]), self.now)
-            self.check("Programmazione copie", schedule)
-            self.check("Integrità copie", integrity, Path(spec["directory"]), self.now)
+            self.check("Tentativo di copia", attempt, Path(spec["directory"]), self.now, spec.get("nightly", True))
+            if spec.get("nightly", True):
+                self.check("Programmazione copie", schedule)
+                self.check("Integrità copie", integrity, Path(spec["directory"]), self.now)
         self.check("Generazione", self.generation)
         self.check("Manutenzione MCP", maintenance)
         self.check("Rilasci", releases)
@@ -518,7 +539,7 @@ class Site:
         elif spec:
             self.check("Salvataggi", copies, spec, self.now)
         else:
-            self.rows["Salvataggi"] = Result(1, "copie spente · chiave pubblica assente")
+            self.rows["Salvataggi"] = Result(0, "copie su richiesta · nessuna copia · chiave pubblica assente")
         return self.incidents()
 
     def incidents(self):

@@ -323,6 +323,7 @@ class Delivery(unittest.TestCase):
         import json
         p = dict(self.p, ambiente="produzione", custode="custode", runner=True, zone="ente.example",
                  backupRecipient="age1"+"x"*58,
+                 smtp=dict(host="relay.test", From="uno@example.test", To=["due@example.test"]),
                  dnsName="host.ente.example", callback="https://chat.ente.example/callback",
                  nativeMode="configured", nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
                  deploy=dict(self.p["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
@@ -338,6 +339,10 @@ class Delivery(unittest.TestCase):
         self.assertEqual(services["runner"]["label"], json.loads(docs["ingressi/routes.json"])["hosts"][0]["label"])
         self.assertIn("archive", services["runner"])
         self.assertEqual(services["backupRecipient"],p["backupRecipient"])
+        self.assertFalse(services["backupNightly"])
+        self.assertEqual(services["smtp"], p["smtp"])
+        from scripts.a5 import services as service_config
+        self.assertEqual(service_config.parameters(services), [])
         self.assertEqual(services["images"]["control"], site["access"]["control"]["image"])
         bundle = self.published(site)
         routes = kit.access.transport(site, bundle)["resources"]

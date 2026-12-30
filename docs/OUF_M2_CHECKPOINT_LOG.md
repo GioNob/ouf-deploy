@@ -1835,3 +1835,9 @@ distingue la consegna locale dalla pubblicazione confermata.
 ## 30 dicembre 2026 · Dalla macchina vuota alla ricostruzione
 
 [Installare OUF](INSTALLARE_OUF.md) riunisce i comandi e distingue la verifica del kit dalla consegna al server. Indica dove servono interventi del gestore delle identità, del custode e di chi approva i permessi. Revisione documentale sul codice locale. Nessuna installazione o prova sul sito.
+
+## 30 dicembre 2026 · D-245, installatore A5
+
+[Guida](INSTALLARE_OUF.md#copia) aggiornata per la copia cifrata su richiesta,
+la scelta esplicita dei timer, gli avvisi SMTP e i tempi dell’API.
+Prove locali con servizi simulati. Nessun intervento sul sito o sulla postazione del custode.

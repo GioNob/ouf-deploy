@@ -90,6 +90,18 @@ def parameters(cfg):
         if obj.keys() - spec.keys():
             errors.append("Eliminare i campi non previsti in "+(prefix or "parametri"))
     spec = model(edge=isinstance(cfg, dict) and "tls" in cfg)
+    if isinstance(cfg, dict) and "smtp" in cfg:
+        from tools.site_health import monitor
+        if cfg["smtp"] != {}:
+            try:
+                monitor.validate_mail(cfg["smtp"])
+            except ValueError as exc:
+                errors.append(str(exc))
+        cfg = {k:v for k,v in cfg.items() if k != "smtp"}
+    if isinstance(cfg, dict) and "backupNightly" in cfg:
+        if type(cfg["backupNightly"]) is not bool or cfg["backupNightly"] and not cfg.get("backupRecipient"):
+            errors.append("backupNightly richiede un booleano e, se attivo, backupRecipient")
+        cfg = {k:v for k,v in cfg.items() if k != "backupNightly"}
     if isinstance(cfg, dict) and "backupRecipient" in cfg:
         from scripts.a5.ripristina import RECIPIENT
         key = cfg["backupRecipient"]

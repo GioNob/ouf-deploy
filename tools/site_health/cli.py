@@ -27,9 +27,12 @@ def template(root):
                 reserveMiB=batch["recovery"]["reserveMiB"], modules=deepcopy(owners.SOURCES))
 
 
-def configure_mail(host, port, sender, recipient):
-    smtp = dict(host=host, port=port, From=sender, To=recipient)
+def configure_mail(host, port, sender, recipient, *, encryption="tls", user="", password_file="", substitute=""):
+    smtp = dict(host=host, port=port, From=sender, To=recipient, encryption=encryption,
+                user=user, passwordFile=password_file, substitute=substitute)
     monitor.validate_mail(smtp)
+    if user:
+        monitor.password(password_file)
     cfg = site.load(CONFIG)
     if os.name == "posix" and CONFIG.stat().st_mode & 0o077:
         raise PermissionError
@@ -100,7 +103,9 @@ def execute(mode, args=None):
     with (STATE.parent/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if mode == "configura-posta":
-            configure_mail(args.host, args.porta, args.mittente, args.destinatario)
+            port = args.porta if args.porta is not None else (587 if args.cifratura == "starttls" else 465)
+            configure_mail(args.host, port, args.mittente, args.destinatario, encryption=args.cifratura,
+                           user=args.utente, password_file=args.file_password, substitute=args.sostituto)
             print("Posta configurata. Verificare con ouf-salute prova-posta.")
             return 0
         if mode == "prova-posta":
@@ -140,11 +145,17 @@ def main():
     sub.add_parser("leggi", help="mostra il riepilogo")
     mail = sub.add_parser("configura-posta", allow_abbrev=False)
     mail.add_argument("--host", required=True)
-    mail.add_argument("--porta", type=int, default=465)
+    mail.add_argument("--porta", type=int)
+    mail.add_argument("--cifratura", choices=("tls","starttls"), default="tls")
+    mail.add_argument("--utente", default="")
+    mail.add_argument("--file-password", default="")
+    mail.add_argument("--sostituto", default="")
     mail.add_argument("--mittente", required=True)
-    mail.add_argument("--destinatario", required=True)
+    mail.add_argument("--destinatario", required=True, action="append")
     sub.add_parser("prova-posta")
     args = parser.parse_args()
+    if args.mode == "configura-posta" and bool(args.utente) != bool(args.file_password):
+        mail.error("indicare insieme --utente e --file-password")
     try:
         if args.mode == "prepara":
             print(json.dumps(template(args.root), indent=2))

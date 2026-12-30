@@ -2,6 +2,12 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
+La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.
+Posta facoltativa e registro filtrato dei tempi dell’API verificati con prove locali.
+Restano da provare su macchina isolata la copia completa, il ripristino, i timer,
+il registro effettivo e la consegna SMTP.
+
 29 dicembre 2026 · [Rinnovo OntoPiA A5](OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia).
 D-229 riconcilia la copia con il frame D-141 prima di avviare Semantic.
 Il ritorno governato richiede Semantic con V58. Restano da verificare sul
