@@ -425,7 +425,7 @@ class Lab(unittest.TestCase):
         table = dict(test=1)
         with patch.object(endpoints,"request",return_value=(200,b'{"health":true}')), \
              patch.object(endpoints.base,"gateway_env",return_value=[]), patch.object(endpoints.base,"key",return_value=b"synthetic"), \
-             patch.object(endpoints.base,"put"), patch.object(endpoints.base,"apisix",return_value=(dict(apisix={}),{})), \
+             patch.object(endpoints.base,"put"), patch.object(endpoints.base,"wait_directory"), patch.object(endpoints.base,"apisix",return_value=(dict(apisix={}),{})), \
              patch.object(endpoints,"load",side_effect=lambda p: {"m8-init.json":dict(root=str(self.work)),
                  "gateway.json":dict(resources=[]),"tls.json":table}[p.name]), \
              patch.object(endpoints.ssl,"create_default_context",return_value=Mock()), \

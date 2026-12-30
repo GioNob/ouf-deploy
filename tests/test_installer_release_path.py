@@ -13,7 +13,7 @@ HOSTED = ("ubuntu-latest", "ubuntu-24.04", "windows-2022")
 RELEASE = """
 d213-databases gateway-release mcp-release-artifact-transport java-module-artifact-transport
 onboarding-release-artifact-transport semantic-release-artifact-transport semantic-a2-cutover
-semantic-database-migration mcp-module-release ingestion-module-release udp-module-release
+semantic-database-migration mcp-module-release ingestion-module-release udp-module-release semantic-module-release
 onboarding-module-release gateway-analysis-batch-module-release gateway-iam-adapter-module-release
 gateway-authority-module-release gateway-source-api-module-release source-api-quota apisix-runtime-key
 seaweedfs-cert-renewal

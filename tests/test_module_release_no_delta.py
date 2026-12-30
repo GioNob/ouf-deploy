@@ -1694,7 +1694,15 @@ class ReadFaults(ReleaseReferences):
                                         continue
                                     reached, actual = replay(i)
                                     self.assertEqual(reached[:i], trace[:i])
-                                    self.assertEqual(reached[i:], expected_events[n+1:])
+                                    tail = list(expected_events[n+1:])
+                                    if "signed" in mode:
+                                        # A caught read fault signs later: the same single move applies.
+                                        block = [(signing, "os.open", parent.name)] + [key_read] * 5
+                                        for at in range(len(tail) - 6):
+                                            if tail[at:at+6] == block and tail[at+6][:2] == (signing, "os.open"):
+                                                tail[at:at+7] = [*tail[at+1:at+7], tail[at]]
+                                                break
+                                    self.assertEqual(reached[i:], tail)
                                     if mode.startswith("executor-") and n == 3:
                                         # POSIX plan.review sync moved from store.save to
                                         # operation.confirm. Only this diagnostic changes owner.
