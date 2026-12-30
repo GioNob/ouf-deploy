@@ -180,7 +180,7 @@ class Delivery(unittest.TestCase):
         if os.getenv("OUF_AUTHORIZATION_SOURCES"):
             from test_site_authorization import ROLES
             sources = list(map(Path, os.environ["OUF_AUTHORIZATION_SOURCES"].split(os.pathsep)))
-            site = synthetic(self.root, load(sources[2]/"contracts/ouf.codelist-exchange.v1/routes.json"))
+            site = synthetic(self.root, load(sources[2]/"contracts/ouf.codelist-exchange.v1/routes.json"), live=mixed)
             site["authorization"] = dict(roles=ROLES)
             # The legacy installation has no control service. Keep the real
             # exchange matrix, but require rejection of an A5-only IAM catalogue.
@@ -194,7 +194,7 @@ class Delivery(unittest.TestCase):
                 del site["authorization"]
                 sources = None
         else:
-            site = synthetic(self.root)
+            site = synthetic(self.root, live=mixed)
         with self.assertRaises(ValueError):
             ontopia.initial(site, self.policy)
         del site["access"]["catalogHash"]
@@ -229,6 +229,14 @@ class Delivery(unittest.TestCase):
             batch = d213.build(site, self.root, out, sources, ontopia_policy=self.policy, semantic_service=service,
                                baseline=batches[0]["ontopia"] if i else None)
             properties = (out / "semantic.properties").read_text()
+            from tools.site_profile import first_features as f, continuity
+            self.assertEqual(f.MEANING_METADATA+"=true" in (out/"onboarding.properties").read_text(), mixed)
+            env = {r["name"]:r["value"] for r in batch["modules"]["mcp"]["install"]["env"]}
+            self.assertEqual(env.get(f.MEANING_ENV), "true" if mixed else None)
+            self.assertEqual((out/"tokens-meaning.json").exists(), mixed)
+            if mixed:
+                plan = dict(clients=site["access"]["clients"], scopes={"meaning":[f.MEANING_SCOPE]})
+                continuity.token(site, out, plan, "meaning", "verify", f.MEANING_SCOPE, site["root"]+"/meaning-tokens")
             frame_id = "ouf.semantic.discovery-worker.frame-id="+site["access"]["installationId"]+"\n"
             self.assertEqual(properties.count(frame_id), 1)
             self.assertIn("server.ssl.bundle=ingresso\n", properties)

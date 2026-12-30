@@ -141,14 +141,14 @@ class Versione(unittest.TestCase):
         for live in (False, True):
             steps = []
             cfg = dict(sources={role:str(self.root) for role in lock["runs"]}, gateway=dict(ci={}),
-                       modules={role:dict(ci={}) for role in ("udp","semantic")})
+                       modules={role:dict(ci={}) for role in ("udp","semantic")}, meaningVerification=live)
             with self.subTest(live=live), patch.object(artifacts.shared_contracts, "check"), patch.multiple(
                     artifacts, LOCK=lock, CI=self.root/"ci", TOKEN="", docker=docker,
                     first_site_owner=lambda: "owner", repository_reader=lambda repo: get,
                     download=lambda *a: self.root/"a.zip", control_image=lambda cfg: steps.append("control"),
                     image=lambda ci, key, *a: (steps.append("load "+key), ci.update(imageId="i")),
                     **{name: lambda *a, **k: None for name in names}), contextlib.redirect_stdout(io.StringIO()):
-                artifacts.fetch_publishers(cfg, "token", live=live)
+                artifacts.fetch_publishers(cfg, "token")
             self.assertEqual(steps[:4+live], ["control", *(["build"] if live else []),
                                               "load m8", "load udp", "load semantic"])
 

@@ -60,7 +60,7 @@ def publisher_template():
 AUDIENCE = "ouf-api"
 
 
-def first_clients():
+def first_clients(site=None):
     from .evidence import PROFILES
     clients = {k:"ouf-"+k for k in (*access.CSV, "semantic")}
     clients.update(control="ouf-control", mcp="ouf-mcp-server", human="ouf-chatbot",
@@ -68,6 +68,8 @@ def first_clients():
     clients.update({role: "ouf-"+role for role in PROFILES})
     if first_features.enabled("certificates"):
         clients["certificates"] = "ouf-certificati"
+    if first_features.live_catalog(site):
+        clients["meaning"] = "ouf-meaning"
     return clients
 
 
@@ -161,7 +163,7 @@ def gateway_admin(site):
 
 
 def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, settings):
-    clients = first_clients()
+    clients = first_clients(settings)
     subnet = ipaddress.IPv4Network(cfg["subnet"])
     ip = lambda i: str(subnet[i])
     zone = settings["zone"]
@@ -221,10 +223,18 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     urls = access.origins(site)
     a["observation"] = dict(issuer=urls["issuer"], facts={"client/"+clients["human"]+"/flow":"authorization_code"})
     foundation.certificate_inputs(site, pg_uid)
-    computed = access.gateway_values(site, urls, access._open_data_projection(access.open_data_settings(data)))
+    # The validated port configuration is sealed by render after the site addresses are known.
+    live = first_features.live_catalog(settings)
+    draft = dict(site, liveCatalog=settings["liveCatalog"]) if live else site
+    computed = access.gateway_values(draft, urls, access._open_data_projection(access.open_data_settings(data)))
     with zipfile.ZipFile(inbox/(a["gateway"]["ci"]["zipSha256"]+".zip")) as archive:
-        placeholders = {r["name"] for r in json.loads(archive.read("bundle.json"))["placeholders"]}
+        declarations = json.loads(archive.read("bundle.json"))["placeholders"]
+        access.check_placeholders(declarations, live)
+        placeholders = {r["name"] for r in declarations}
     values = gateway_defaults(placeholders) | a["gateway"]["values"]
+    if first_features.enabled("references"):
+        require(values.get(access.REFERENCE_KEY) == "UDP_OWNER_KEY" and
+                values.get("gateway.rowModel.onboardingDelegationKeyEnv") == "ONBOARDING_OWNER_KEY", access.REFERENCE_ERROR)
     if "gateway.managedUploadMediaTypes" in placeholders:
         require(values["gateway.managedUploadMediaTypes"] == first_features.FILE_MEDIA_TYPES,
                 "Gateway, formati di caricamento diversi dal primo sito")

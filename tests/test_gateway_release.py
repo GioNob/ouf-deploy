@@ -20,7 +20,7 @@ import gateway_admin
 import gateway_bundle as bundle
 from gateway_admin import Admin, AdminRequestError
 import gateway_operation as operation
-from gateway_policy import CSV_GRANTS, OPEN, REFUSAL
+from gateway_policy import CSV_GRANTS, OPEN, REFERENCE_ROUTES, REFUSAL
 import mandate
 import store
 
@@ -524,7 +524,7 @@ def gateway_source():
 
 
 @cache
-def publisher_zip():
+def publisher_zip(live=False):
     """Run the Gateway publisher in its own checkout. Only synthetic bindings enter the test."""
     import subprocess
     gateway = gateway_source()
@@ -539,7 +539,7 @@ from tools.gateway_release_bundle import main
 with patch("subprocess.check_output", return_value="a"*40):
     main()
 """, "--output", directory, "--workflow-path", ".github/workflows/ci.yml", "--run-id", "11",
-                        *first_features.gateway_options(options)], cwd=gateway, check=True)
+                        *first_features.gateway_options(options, live=live)], cwd=gateway, check=True)
         raw = io.BytesIO()
         with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
             for file in Path(directory).iterdir():
@@ -742,14 +742,34 @@ class PublishedGateway(unittest.TestCase):
         from tools.privileged_executor import gateway_policy as policy
         from tools.site_profile import first_features
         from unittest.mock import patch
-        # Run the real publisher separately, without changing the first-site selection.
-        with patch.dict(first_features.FEATURES, references=(True, *first_features.FEATURES["references"][1:])):
-            doc, _ = publisher_zip.__wrapped__()
+        from scripts.a5 import artifacts
+        schema = "row-control-routes.schema.json"
+        self.assertEqual(json.loads((gateway_source()/"contracts"/schema).read_bytes()),
+                         json.loads((ROOT/"profiles/row-model"/schema).read_bytes()))
+        for live in (False, True):
+            doc, _ = publisher_zip(live)
+            artifacts.gateway_inventory(doc, live=live)
+            with self.assertRaisesRegex(ValueError, "liveCatalog"):
+                artifacts.gateway_inventory(doc, live=not live)
+        with patch.dict(first_features.FEATURES, references=(False, *first_features.FEATURES["references"][1:])):
+            off, _ = publisher_zip.__wrapped__()
+            self.assertTrue(policy.reference_routes_valid(off["resources"], None, None, False))
+            self.assertFalse(any(p["name"].endswith("referenceReceiptKeyEnv") for p in off["placeholders"]))
         rows = doc["resources"]
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in rows if r["kind"] == "routes"}
+        page = routes[human.REVIEW]
+        for verb, suffix in (("GET", ""), ("POST", "/preview"), ("POST", "/decide")):
+            base = "/trusted-human/onboarding/api/{}/references"+suffix
+            self.assertTrue(surfaces.covers(page, verb, base.format("00000000-0000-4000-8000-000000000002")))
+            self.assertFalse(surfaces.covers(page, verb, base.format("x")))
         private = {"$installation": policy.INTERNAL}
         ths = {"$installation": "iam.thsClientId"}
         self.assertTrue(policy.reference_routes_valid(rows, private, ths, True))
         self.assertFalse(policy.reference_routes_valid(rows, private, ths, False))
+        for name in (policy.REFERENCE_ROUTE, policy.REFERENCE_ROUTE+"-preview"):
+            with patch.dict(routes[name]["labels"], {"ouf-owner-key-env":{"$installation":"gateway.semanticReadOwnerKeyEnv"}}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
         for rid in policy.REFERENCE_ROUTES:
             self.assertFalse(policy.reference_routes_valid([r for r in rows if r["id"] != rid], private, ths, True))
         for name in policy.REFERENCE_SCOPES:
@@ -1044,7 +1064,7 @@ class Phases(unittest.TestCase):
                 projected = json.loads(path.read_bytes())
                 ci, verified = deepcopy(case.package.return_value)
                 for data in (projected, verified):
-                    data["resources"] = [r for r in data["resources"] if r["id"] in {*CSV_GRANTS, OPEN, REFUSAL} or r["id"].startswith(
+                    data["resources"] = [r for r in data["resources"] if r["id"] in {*CSV_GRANTS, *REFERENCE_ROUTES, OPEN, REFUSAL} or r["id"].startswith(
                         ("authorization-ths-", "trusted-human-authorization-", "mcp-authorization-policy-bundle-read"))]
                     data.pop("retired", None)
                 case.package.return_value = ci, verified

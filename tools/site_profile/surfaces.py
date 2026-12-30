@@ -147,6 +147,8 @@ def page_routes(name, routes, handlers):
     reads, writes = ACTIONS[name]
     for verb, actions in (("GET", ["", *reads.split()]), ("POST", writes.split())):
         for action in actions:
+            if name == "onboarding" and action.startswith("api/x/references"):
+                action = action.replace("/x/", "/00000000-0000-4000-8000-000000000002/")
             if name == "onboarding/recoveries":
                 action = action.replace("/x", "/00000000-0000-4000-8000-000000000001")
             path = prefix+action
@@ -162,6 +164,10 @@ if "table-review" not in h.PAGES:
 
 
 def check_features(site, props, env):
+    live = first_features.live_catalog(site)
+    expected = str(live).lower()
+    require(props["onboarding"].get(first_features.MEANING_METADATA, "false") == expected
+            and env.get(first_features.MEANING_ENV, "false") == expected, access.MEANING_ERROR)
     refs = first_features.enabled("references")
     udp, onb = props["udp"], props["onboarding"]
     expected = str(refs).lower()
@@ -219,7 +225,10 @@ def check(site, staging, plan, routes, handlers, service, result, env):
             require(endpoint(handlers, access.SERVICES[spec.service], "POST", spec.paths[0]),
                     "Riferimenti: endpoint mancante "+rid)
         # §4.11. A general THS token must never stand in for a group-bound override.
-        require("authority.override" not in plan["scopes"]["ths"], "Override generale non ammesso")
+        require("authority.override" in plan["scopes"]["ths"], "Dubbi sui riferimenti, manca lo scope di trasporto THS")
+        require(not any(g["capabilityId"] == "authority.override" for g in
+                        plan["bundle"]["grants"] + plan["proposals"][0]["members"]),
+                "Override generale non ammesso")
         page_routes("reference-doubts", routes, handlers)
     if first_features.enabled("tableReview"):
         service("mcp")

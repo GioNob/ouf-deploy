@@ -15,7 +15,7 @@ def expected(p):
     rows = dict(installationId=p["generation"], issuer="https://"+iam+"/realms/"+p["realm"],
                 gatewayOrigin="https://"+api, gatewayAudience=first_site.AUDIENCE,
                 tenant=p["tenant"], callback=p["callback"], **{"human.pkce":"S256", "ths.optional":authorization.BOOT})
-    for role, client in first_site.first_clients().items():
+    for role, client in first_site.first_clients(p).items():
         rows["client."+role] = client
         rows["flow."+role] = flow(role)
     rows.update({"role."+k:v for k,v in first_site.first_roles(p).items()})

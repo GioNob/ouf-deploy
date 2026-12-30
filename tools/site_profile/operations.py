@@ -91,7 +91,7 @@ def plan(batch, state, routes=None, folder=None):
             auth = load(folder/"authorization.json")
             card, = auth["proposals"]
             require(auth["confirmations"] == 1 and card["arguments"]["operation"] == "INSTALL_CSV_POLICY"
-                    and len(card["arguments"]["entries"]) == 11, "Conteggio THS")
+                    and len(card["arguments"]["entries"]) == authorization_step.POLICY_ENTRIES, "Conteggio THS")
         if "iam-additions.json" in files:
             iam = load(folder/"iam-additions.json")
     again = "Rileggere le stesse fonti e confrontare le impronte."
@@ -165,7 +165,7 @@ def plan(batch, state, routes=None, folder=None):
         [AUTH+' --active "$ACTIVE"', AUTH+' --active "$ACTIVE" --status "$PROPOSAL_STATUS"'],
         "PUBLISHED e ACTIVE versione 2 verificata, ALIGNED", "policyRef, revision, proposedHash",
         "Chiudere le pratiche nuove", "GET della scheda. Senza ID conservare Idempotency-Key e proponente.",
-        dict(where="THS, undici voci, proposedHash e revisione", changes=[card["sha256"]] if auth else None))
+        dict(where=f"THS, {authorization_step.POLICY_COUNT_TEXT} voci, proposedHash e revisione", changes=[card["sha256"]] if auth else None))
     add("gestore moduli", "Preparare M8, rileggere il catalogo, reinstallare A2 e avviare MCP",
         ['python3 -B -m tools.analysis_mandate_deploy.fresh "$BATCH/m8-init.json" "$GATEWAY"',
          BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],

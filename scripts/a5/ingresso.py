@@ -595,7 +595,7 @@ def authorize(host, batch, plan, session, args, final):
                 return
             elif op == "HUMAN_THS":
                 save(host.work/("scheda-"+digest(action)+".json"),action)
-                print("Aprire",action["approvalPath"],"e verificare le undici voci, revisione",
+                print("Aprire",action["approvalPath"],"e verificare le",step.POLICY_COUNT_TEXT,"voci, revisione",
                       action["revision"],"impronta",action["proposedHash"],"prima di confermare in THS")
                 raise TimeoutError
             elif op in ("NEW_PREPARATION_REQUIRED","CHANGES_REQUESTED"):

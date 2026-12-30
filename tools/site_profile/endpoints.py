@@ -149,7 +149,11 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
         condition = cls.get("Lorg/springframework/boot/autoconfigure/condition/ConditionalOnProperty;", {})
         expected = {first_features.REFERENCE_PRODUCER, "ouf.onboarding.row-model.enabled",
                     "ouf.onboarding.row-model.v2-enabled"}
-        require("Lorg/springframework/stereotype/Component;" in cls and condition.get("havingValue") == "true"
+        kind = "Component"
+        if producer == "ReferenceReview":
+            kind = "Service"
+            expected.add("ouf.authorization.ths.enabled")
+        require("Lorg/springframework/stereotype/"+kind+";" in cls and condition.get("havingValue") == "true"
                 and set(condition.get("name", [])) == expected, "Riferimenti: produttore senza condizione conforme")
         # Require the actual invokevirtual instruction, not a string or an unused class.
         calls = set()
@@ -160,6 +164,11 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
             require(("ReferenceDelivery", "drain") in calls and "tick" in code
                     and any("Lorg/springframework/scheduling/annotation/Scheduled;" in m for m in methods),
                     "Riferimenti: produttore senza esecuzione periodica")
+        elif producer == "ReferenceReview":
+            require({"list", "preview", "decide"} <= code.keys()
+                    and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls
+                    and any("insert into ouf_onboarding.csv_reference_delivery(" in text for text in pool.values()),
+                    "Riferimenti: produttore senza anteprima o registrazione della regola")
         else:
             require("drain" in code and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls,
                     "Riferimenti: produttore senza consegna firmata")
@@ -172,14 +181,23 @@ def paths(mapping):
     return mapping.get("value", mapping.get("path", [""]))
 
 
-def inventory(module, content, mains, *, quarantine=False):
+def inventory(module, content, mains, *, quarantine=False, live=False):
     adapters = []
     found = set()
     reader = next((p for p in PROFILES.values() if p.module == module), None)
     root = "BOOT-INF/classes/"
     with ZipFile(BytesIO(content)) as jar:
+        if module == "onboarding" and live:
+            files = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/MeaningMetadata.class")]
+            require(len(files) == 1, "liveCatalog richiede MeaningMetadata in Onboarding")
+            cls, _ = annotations(jar.read(files[0]))
+            condition = cls.get("Lorg/springframework/boot/autoconfigure/condition/ConditionalOnProperty;", {})
+            require("Lorg/springframework/stereotype/Service;" in cls and condition.get("havingValue") == "true"
+                    and set(condition.get("name", [])) == {first_features.MEANING_METADATA,
+                        "ouf.onboarding.row-model.enabled", "ouf.onboarding.row-model.v2-enabled"},
+                    "liveCatalog richiede il produttore di metadati di Onboarding")
         if module == "onboarding" and first_features.enabled("references"):
-            for component in ("ReferenceScheduler", "ReferenceDelivery"):
+            for component in ("ReferenceScheduler", "ReferenceDelivery", "ReferenceReview"):
                 files = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/"+component+".class")]
                 require(len(files) == 1, "Riferimenti: produttore assente o ambiguo "+component)
                 annotations(jar.read(files[0]), producer=component)

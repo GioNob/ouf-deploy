@@ -616,7 +616,7 @@ def backup(cfg, folder):
                 transfer=transfer(machine,m.Host(machine).machine))
     site = read_json(root/"inbox/sito.json")
     require(machine["iamKind"] == site["access"]["iamKind"], "A5_PROFILE")
-    for name in (*m.material_groups(machine["iamKind"]), "ca.pem", "truststore",
+    for name in (*m.material_groups(machine["iamKind"], meaning=machine.get("meaningVerification", False)), "ca.pem", "truststore",
                  "servizi/etcd-data/member/snap/db", "servizi/live/d213.json"):
         require((root/name).is_file() and not (root/name).is_symlink(), "MISSING_MATERIAL")
     if machine["iamKind"] == "existing-iam":
