@@ -13,7 +13,7 @@ from tools.site_health import cli, owners, site
 from tools.site_profile import foundation as base, renewal_state
 
 
-def grants(batch, module, password):
+def grants(batch, module, password, *, strict=False):
     specs = owners.SOURCES[module]
     db, sql = lettura.binding(batch, module, password)
     user = "ouf_salute_"+module
@@ -47,24 +47,32 @@ GRANT SELECT ({columns}) ON {table} TO {user};
 \endif
 \endif
 """
-    # La vista opera come proprietario del modulo, mai come amministratore.
-    # Il lettore non ottiene accesso ai checkpoint JSON. Se manca una migrazione
-    # la vista espone un codice non ammesso, mai un falso rientro.
+    # Il modulo possiede la vista e legge solo con i propri privilegi.
+    # Lo schema e il sigillo restano sotto un ruolo separato senza accesso.
     view = owners.projection(module)
-    sql += rf"""SELECT format('SET LOCAL ROLE %I',rolname) FROM pg_roles
- WHERE oid={batch["receipts"][module]["roleOid"]} \gexec
-DO $health$ BEGIN
- IF to_regnamespace('{view.split(".")[0]}') IS NULL THEN RETURN; END IF;
- BEGIN
-  {owners.view_sql(module)};
- EXCEPTION WHEN undefined_table OR undefined_column OR datatype_mismatch THEN
-  CREATE OR REPLACE VIEW {view} WITH (security_barrier=true) AS
-    SELECT 'INCOMPATIBLE'::text AS code,0::bigint AS affected,now() AS oldest;
- END;
- REVOKE ALL ON {view} FROM PUBLIC;
- GRANT SELECT (code,affected,oldest) ON {view} TO {user};
-END $health$;
+    role = batch["receipts"][module]["roleOid"]
+    sql += rf"""SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname='{user}_owner') AS new_owner \gset
+\if :new_owner
+CREATE ROLE {user}_owner NOLOGIN NOINHERIT;
+COMMENT ON ROLE {user}_owner IS '{marker}';
+CREATE SCHEMA ouf_health AUTHORIZATION {user}_owner;
+\endif
+SELECT 1 / count(*) FROM pg_namespace n JOIN pg_roles o ON o.oid=n.nspowner
+ WHERE n.nspname='ouf_health' AND o.rolname='{user}_owner'
+ AND shobj_description(o.oid,'pg_authid')='{marker}';
+REVOKE ALL ON SCHEMA ouf_health FROM PUBLIC;
+GRANT USAGE ON SCHEMA ouf_health TO {user};
+SELECT format('GRANT USAGE,CREATE ON SCHEMA ouf_health TO %I',rolname)
+ FROM pg_roles WHERE oid={role} \gexec
+SELECT format('SET LOCAL ROLE %I',rolname) FROM pg_roles WHERE oid={role} \gexec
+{owners.view_sql(module, strict=strict)}
+REVOKE ALL ON {view} FROM PUBLIC;
+GRANT SELECT (code,affected,oldest) ON {view} TO {user};
 RESET ROLE;
+SELECT format('REVOKE ALL ON SCHEMA ouf_health FROM %I',rolname)
+ FROM pg_roles WHERE oid={role} \gexec
+SELECT format('COMMENT ON SCHEMA ouf_health IS %L',{owners.seal(module)}) \gexec
+SELECT 1 / ({owners.verified(module, role)})::int;
 """
     return db, user, sql+"COMMIT;"
 

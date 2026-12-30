@@ -55,6 +55,11 @@ def test_mail():
     path.unlink()
 
 
+def outcome(rows):
+    states = {row.status or (2 if row.level else 0) for row in rows.values()}
+    return next((code for code in (2, 75, 3) if code in states), 0 if rows else 3)
+
+
 def execute(mode, args=None):
     if mode == "leggi":
         now = time.time()
@@ -108,7 +113,19 @@ def execute(mode, args=None):
         rows = site.Site(cfg, samples, now).collect()
         mail = partial(monitor.deliver, cfg["smtp"]) if cfg.get("smtp") else None
         monitor.update(STATE, rows, samples, time.time(), mail)
-    return 0
+        code = outcome(rows)
+        if monitor.previous(STATE).get("retry") and code != 2:
+            code = 75
+        print("Configurazione letta, riepilogo aggiornato.")
+        for module in owners.MODULES:
+            names = owners.signals(module)
+            reader = rows.get("Lettore attese "+module)
+            print(module, len(names), *names, "·", reader.cause if reader else "lettura sospesa")
+            if reader is None and code == 0:
+                code = 3
+        print("Esito", code, {0:"regolare", 2:"anomalie", 3:"copertura incompleta", 75:"attesa"}[code])
+        # systemd attesta la configurazione solo dopo il salvataggio.
+        return 0 if getattr(args, "timer", False) else code
 
 
 def main():
@@ -118,7 +135,8 @@ def main():
     sub.add_parser("prova", help="lettura senza invio e senza scrittura")
     sub.add_parser("moduli", help="disponibilità, incidenti e coda dei cinque moduli")
     sub.add_parser("colonne", help="elenca i nomi candidati già leggibili nei cinque moduli")
-    sub.add_parser("controlla", help="aggiorna il riepilogo ed eventualmente avvisa")
+    check = sub.add_parser("controlla", help="aggiorna il riepilogo ed eventualmente avvisa")
+    check.add_argument("--timer", action="store_true", help="conferma il salvataggio e registra l’esito nel journal")
     sub.add_parser("leggi", help="mostra il riepilogo")
     mail = sub.add_parser("configura-posta", allow_abbrev=False)
     mail.add_argument("--host", required=True)
@@ -133,6 +151,9 @@ def main():
             return 0
         return execute(args.mode or "leggi", args)
     except (monitor.Uncertain, OSError) as exc:
+        if isinstance(exc, (BlockingIOError, TimeoutError, ConnectionError)):
+            print("Salute · risorsa in attesa, ripetere il comando.", file=sys.stderr)
+            return 75
         if args.mode in ("configura-posta", "prova-posta") and not isinstance(exc, (PermissionError, FileNotFoundError)):
             print("Posta · attesa del blocco o del relay TLS · ripetere lo stesso comando.", file=sys.stderr)
             return 75

@@ -54,7 +54,7 @@ def probe(module, network, name=None):
     elapsed = round(1000*(time.monotonic()-start))
     if not ok:
         return Result(2, "sonda di disponibilità fallita", "OUF ripete la sonda senza riavviare",
-                      "verificare dipendenze, TLS e giornale del modulo")
+                      "verificare dipendenze, TLS e giornale del modulo", status=75)
     return Result(0, f"risposta valida in {elapsed} ms"), elapsed
 
 
@@ -377,10 +377,10 @@ class Site:
                 return item
             if item.since is not None:
                 fresh(item.since, self.now, self.now)
-        except Exception:
+        except Exception as error:
             # Una sorgente non leggibile non impedisce la verifica delle altre.
             item = Result(1, "dato assente, incoerente o scaduto",
-                          human="verificare la fonte e l'ultimo aggiornamento")
+                          human="verificare la fonte e l'ultimo aggiornamento", status=owners.sql_status(error))
         self.rows[key] = item
 
     def disk(self, path):
@@ -529,16 +529,19 @@ class Site:
                 key = "Lettore attese "+module
                 try:
                     rows = owners.attention(module, self.receipts.get(module), self.now, self.hostaddr)
-                except Exception:
+                except Exception as error:
                     self.rows[key] = Result(1, "proiezione operativa non leggibile",
-                                            human="verificare migrazione, vista e permessi salute")
+                                            human="verificare migrazione, vista e permessi salute",
+                                            status=owners.sql_status(error))
                 else:
-                    self.rows[key] = Result(0, "proiezione operativa verificata")
+                    missing = [name for name, row in rows.items() if row.status]
+                    self.rows[key] = (Result(1, "copertura mancante · "+", ".join(missing), status=3)
+                                      if missing else Result(0, "proiezione operativa verificata"))
                     for code, row in rows.items():
                         if code == "MCP_RECEIPT_WAIT" and specs.get("queue") == owners.SOURCES["mcp"]["queue"]:
                             # Conservare l’identità dell’avviso già inviato dal lettore UNKNOWN.
                             self.rows["Lavori fermi mcp"] = Result(
-                                row.level, code+" · "+row.cause, row.automatic, row.human, row.since)
+                                row.level, code+" · "+row.cause, row.automatic, row.human, row.since, status=row.status)
                         else:
                             self.rows[module+" "+code] = row
             for field, kind in (("incidents", "incidenti"), ("queue", "lavori fermi")):
@@ -552,5 +555,5 @@ class Site:
                                self.now, self.hostaddr)
                 else:
                     self.rows[key] = Result(1, "lettura non configurata",
-                                            human="associare la proiezione autorizzata del modulo")
+                                            human="associare la proiezione autorizzata del modulo", status=3)
         return self.rows

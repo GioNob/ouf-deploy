@@ -71,16 +71,102 @@ class Operazioni(unittest.TestCase):
         r.add(1, "test", report.BAD)
         self.assertEqual(r.result()["codice"], 2)
 
+    def test_projection_boundary(self):
+        for module in owners.MODULES:
+            self.assertEqual(owners.projection(module), "ouf_health.ouf_health_attention")
+            self.assertEqual(set(owners.probes(module)), set(owners.signals(module)))
+            check = owners.verified(module, 123)
+            for item in ("pg_get_viewdef", "relowner", "nspowner", "aclexplode", "attacl"):
+                self.assertIn(item, check)
+
+    def test_timer_and_interactive_status(self):
+        import sys
+        from types import SimpleNamespace
+        monitor.save(self.path, {"modules": {}})
+        rows = {"Lettore attese "+m: checks.Result(0, "verificato") for m in owners.MODULES}
+        with patch.dict(sys.modules, fcntl=Mock(LOCK_EX=2, LOCK_NB=4)), patch.object(cli, "CONFIG", self.path), \
+                patch.object(cli, "STATE", self.root/"monitor"), patch.object(site, "Site") as reader, \
+                patch("builtins.print"), patch.object(cli.os, "umask"):
+            reader.return_value.collect.return_value = rows
+            for status in (0, 3, 75, 2):
+                rows["lettura"] = checks.Result(int(bool(status)), "lettura", status=status if status != 2 else 0)
+                self.assertEqual(cli.execute("controlla"), status)
+                self.assertEqual(cli.execute("controlla", SimpleNamespace(timer=True)), 0)
+                self.assertEqual(monitor.previous(cli.STATE)["rows"]["lettura"]["level"], int(bool(status)))
+
+    def test_sql_wait(self):
+        import subprocess
+        src = readers.Installed.__new__(readers.Installed)
+        src.bench = True
+        src.site = {"modules": {"udp": {"database": "db", "role": "app"}}}
+        src.batch = dict(instanceReceipt=dict(postgresCid="a"*64, system="1", planSha256="b"*64),
+                         receipts=dict(udp=dict(status="CREATED", module="udp", postgresCid="a"*64,
+                                                instanceSha256="b"*64, system="1", role="app",
+                                                database="db", databaseOid=1)))
+        with patch.object(readers.instance, "local", return_value=[]), \
+                patch.object(subprocess, "run", return_value=Mock(returncode=3, stderr=b"ERROR:  57014: timeout")):
+            with self.assertRaises(TimeoutError):
+                src.sql("udp", "SELECT 1")
+
+    def test_partial_coverage(self):
+        with patch.object(owners, "database", return_value={"ONTOPIA": [-1, None], "CATALOG": [2, 100]}):
+            rows = owners.attention("semantic", {}, 200)
+        self.assertEqual(cli.outcome(rows), 2)
+        del rows["CATALOG"]
+        self.assertEqual(cli.outcome(rows), 3)
+        del rows["ONTOPIA"]
+        self.assertEqual(cli.outcome(rows), 0)
+        rows["sql"] = checks.Result(1, "attesa", status=75)
+        self.assertEqual(cli.outcome(rows), 75)
+
     def test_receipt(self):
         r = report.Report("prova")
         r.pins["distinta"] = "a"*64
         self.path.write_text("Fine "+"a"*64+" "+"b"*64+"\n")
         main.application(r, self.path)
-        self.assertEqual(r.result()["codice"], 0)
-        self.assertEqual(r.pins["lotto"], "b"*64)
-        self.path.write_text("Fine "+"c"*64+" "+"b"*64+"\n")
-        main.application(r, self.path)
-        self.assertEqual(r.result()["codice"], 2)
+        self.assertEqual(r.result()["codice"], 3)
+        self.assertNotIn("lotto", r.pins)
+        proof = dict(distinta="a"*64, practiceRef="1"*8+"-1111-1111-1111-"+"1"*12,
+                     publicationRef="bundle", lotId="2"*8+"-2222-2222-2222-"+"2"*12,
+                     sequenceNo=1, visibleHash="sha256:"+"b"*64)
+        self.path.write_text(json.dumps(proof))
+        for value, code in ((proof, 0), (dict(proof, publicationRef="other"), 2),
+                            (dict(proof, lotId="other"), 2), (TimeoutError(), 75)):
+            r = report.Report("prova")
+            r.pins["distinta"] = proof["distinta"]
+            src = Mock()
+            src.application.side_effect = [value]
+            main.application(r, self.path, src)
+            self.assertEqual(r.result()["codice"], code)
+            self.assertEqual("lotto" in r.pins, code == 0)
+
+    def test_site_receipt_observation(self):
+        src = readers.Installed.__new__(readers.Installed)
+        src.batch = {"receipts": {"onboarding": {"databaseOid": 1}, "udp": {"databaseOid": 2}}}
+        practice = "12345678-1234-1234-1234-123456789abc"
+        lot = "23456789-1234-1234-1234-123456789abc"
+        visible = [lot, "outcome", "publication", "7"]
+        head = ["outcome", "publication", "7", "sha256:"+"a"*64]
+        src.sql = Mock(side_effect=[[visible], [head], [visible]])
+        self.assertEqual(src.application(practice)["lotId"], lot)
+        for call, token in zip(src.sql.call_args_list, [practice, lot, practice]):
+            self.assertIn(token, call.args[1])
+            self.assertIn("READ ONLY", call.args[1])
+        src.sql = Mock(side_effect=[[visible], [["other", *head[1:]]], [visible]])
+        with self.assertRaises(report.Drift):
+            src.application(practice)
+        src.sql = Mock(side_effect=[[visible], []])
+        with self.assertRaises(TimeoutError):
+            src.application(practice)
+        src.sql = Mock(side_effect=[[visible], [head], [[*visible[:3], "8"]]])
+        with self.assertRaises(TimeoutError):
+            src.application(practice)
+
+    def test_first_use(self):
+        guide = Path("docs/INSTALLARE_OUF.md").read_text(encoding="utf-8")
+        for text in ('source.values.doubts.read', '{"view":"SUMMARY"}', "CLV/hasCity", "001272",
+                     'mktemp /root/', 'DOUBTS_NONE', 'codelist.doubt.count'):
+            self.assertIn(text, guide[:guide.index("### Prova generale")])
 
     def test_secret(self):
         try:

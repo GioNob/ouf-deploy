@@ -16,6 +16,7 @@ class Result:
     human: str = "nessun intervento"
     since: float | None = None
     maintenance: bool = False
+    status: int = 0  # 3 copertura incompleta, 75 attesa ripetibile
 
 
 def fresh(at, now, limit):

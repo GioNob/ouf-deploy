@@ -1,11 +1,25 @@
 """R-033 read-only PostgreSQL checks for release and batch return."""
 from contextlib import contextmanager
 import json
+import re
 import select
 import subprocess
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .contract import SHA, digest, matches, require
+
+
+def reading_denied(result):
+    return re.search(rb"(?i)password authentication failed|no password supplied|certificate verify failed|"
+                     rb"definition of service|service file|no pg_hba|does not match host", result.stderr or b"")
+
+
+def reading_wait(result):
+    """psql con VERBOSITY=verbose. Non riportare mai il testo diagnostico."""
+    error = result.stderr or b""
+    if reading_denied(result):
+        return False
+    return result.returncode == 2 or bool(re.search(rb"\b(08...|40...|53...|55P03|57014|57P0[123])\b", error))
 
 
 SQL = """SET LOCAL statement_timeout='5s';

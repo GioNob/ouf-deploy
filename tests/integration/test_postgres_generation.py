@@ -245,6 +245,40 @@ class SeparatePostgres(unittest.TestCase):
                                        networks=settings["Networks"])
         return p, rt, candidate, dict(generation=pair)
 
+    def health_projection(self, target, expected_schema=None):
+        from scripts.a5 import salute
+        from tools.site_health import owners
+
+        module = target["module"]
+        peer = dict(postgresCid=target["postgresCid"], system=target["system"],
+                    planSha256=target["instanceSha256"])
+        batch = dict(instanceReceipt=peer, receipts={module: target})
+        db, reader, sql = salute.grants(batch, module, os.urandom(32).hex(), strict=True)
+        # Stesse migrazioni e stesso proprietario del prodotto. Qualifica senza ripieghi.
+        self.assertTrue(sql.endswith("COMMIT;"))
+        sql = sql.removesuffix("COMMIT;")
+        guard = owners.verified(module, target["roleOid"])
+        sql += f"""
+SET LOCAL ROLE {reader};
+SELECT 1 / ({guard})::int;
+SELECT code,affected,oldest FROM {owners.projection(module)};
+"""
+        for spec in owners.SOURCES[module].values():
+            sql += f"SELECT 1 / ({owners.compatible(spec)})::int;\n"+owners.query(spec, 900)+";\n"
+        sql += f"""RESET ROLE;
+SAVEPOINT acl;
+REVOKE SELECT (oldest) ON {owners.projection(module)} FROM {reader};
+SELECT 1 / (NOT ({guard}))::int;
+ROLLBACK TO acl;
+"""
+        if expected_schema:
+            sql += postgres.SQL+");\n"
+        output = docker("exec", "-i", "-u", "postgres", peer["postgresCid"], "psql", "-XwqAt",
+                        "-d", db, "-v", "ON_ERROR_STOP=1", "-f", "-", data=(sql+"ROLLBACK;").encode())
+        if expected_schema:
+            observed = postgres.observed_state(json.loads(output[output.index('{"databaseOid"'):]))
+            self.assertEqual(digest(observed["schema"]), expected_schema)
+
     def java_round_trip(self, db, module, inventory, client, host):
         prefix, schema, _, _ = JAVA[module]
         locations, rows, scripts = inventory
@@ -290,6 +324,7 @@ class SeparatePostgres(unittest.TestCase):
                 with patch.object(flyway, "inventory", return_value=rows), self.assertRaises(generation.Retry):
                     generation.verify_final(p, rt, None, candidate, plan, proof)
         generation.verify_final(p, rt, None, candidate, plan, proof)
+        self.health_projection(target)
         expected = {"udp": "pgcrypto", "semantic": "pg_trgm,pgcrypto"}.get(module, "")
         self.assertEqual(execute("""SELECT string_agg(e.extname,',' ORDER BY e.extname COLLATE "C")
             FROM pg_extension e JOIN pg_available_extension_versions v
@@ -372,6 +407,7 @@ class SeparatePostgres(unittest.TestCase):
         self.assertFalse(bootstrap.migrate_empty(p, target))
         self.assertEqual(query("SELECT marker FROM public.saved"), "712")
         self.assertEqual(query("SELECT count(*) FROM ouf_mcp.schema_migration"), str(len(rows)))
+        self.health_projection(target, migration["targetSchemaSha256"])
         return rows, migration["targetSchemaSha256"]
 
     def semantic_round_trip(self, db, old, target, client, cert, jar):

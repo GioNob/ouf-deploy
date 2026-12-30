@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from tools.module_release import contract
+from tools.module_release import contract, postgres
 from tools.row_model_profiles import load, require
 from .ontopia import CITIES, ONTO, base, file_hash, hash_json, received, snapshot
 
@@ -132,10 +132,9 @@ def query(service, receipt, sql, *, observe=None, **values):
     if observe:
         observe(result.stdout + b"\n" + result.stderr)
     if result.returncode:
-        if re.search(rb"(?i)password authentication failed|no password supplied|certificate verify failed|"
-                     rb"definition of service|service file|no pg_hba|does not match host", result.stderr):
+        if postgres.reading_denied(result):
             raise ValueError("Configurazione libpq, TLS o accesso rifiutato")
-        if result.returncode == 2 or re.search(rb"\b(08...|40...|53...|55P03|57014|57P0[123])\b", result.stderr):
+        if postgres.reading_wait(result):
             raise TimeoutError
         raise ValueError("Lettura SQL rifiutata, verificare V55, schema e privilegi SELECT")
     require(result.stdout.strip() != b"WRONG_DATABASE", "Banca, marcatore o ruolo osservatore discordante")

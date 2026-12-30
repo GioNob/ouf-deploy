@@ -107,8 +107,9 @@ def health_grants(statement, module, receipt):
         schema = spec["table"].split(".")[0]
         columns = ",".join("'"+k+"'" for k in owners.shape(spec))
         allowed = f"""/* reader grants */
-         AND NOT (g.grantee IS NOT DISTINCT FROM {reader} AND NOT g.is_grantable AND g.nspname='{schema}'
-          AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE')
+         AND NOT (g.grantee IS NOT DISTINCT FROM {reader} AND NOT g.is_grantable
+          AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE'
+                AND g.nspname IN ('{schema}','ouf_health'))
            OR (g.class='pg_class'::regclass AND g.privilege='SELECT' AND g.sub>0
             AND EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=g.oid AND a.attnum=g.sub
              AND NOT a.attisdropped AND (
@@ -181,12 +182,12 @@ class Installed:
                        AND g.oid IN (SELECT oid FROM pg_class WHERE relname IN {tables}))))"""
                     statement = statement.replace("/* reader grants */", allowed)
         reader = "read_"+module if self.bench else reader_name(module, rec)
-        args = [*instance.local(peer, cid), "-d", db, "-v", "role="+role,
+        args = [*instance.local(peer, cid), "-d", db, "-v", "VERBOSITY=verbose", "-v", "role="+role,
                 "-v", "reader="+reader, "-v", "oid="+str(rec["databaseOid"])]
         if statement == flyway.SQL:
             args += ["-v", "schema="+batch["modules"][module]["migration"]["flyway"]["schema"]]
         result = subprocess.run(args, input=statement.encode(), capture_output=True, timeout=15)
-        if result.returncode == 2 or b"starting up" in result.stderr:
+        if result.returncode and (postgres.reading_wait(result) or b"starting up" in result.stderr):
             raise TimeoutError
         if result.returncode or len(result.stdout) > 4 << 20:
             raise ValueError
@@ -214,6 +215,12 @@ class Installed:
         return facts, acl
 
     def schema_matches(self, module):
+        if not self.bench and module in owners.MODULES:
+            role = self.batch["receipts"][module]["roleOid"]
+            guard = owners.verified(module, role)
+            expect(self.sql(module, "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+                            f"SELECT to_json({guard}); ROLLBACK;") is True,
+                   "vista salute, proprietari o privilegi diversi, verificare A5")
         migration = self.batch["modules"][module]["migration"]
         oid = str(self.batch["receipts"][module]["databaseOid"])
         if "flyway" in migration:
@@ -230,6 +237,38 @@ class Installed:
             return False
         return (observed["databaseOid"] == oid and digest(observed["schema"]) == migration["targetSchemaSha256"]
                 and [dict(version=v, checksum=c) for v, c, _ in observed["history"]] == migration["migrations"])
+
+    def application(self, practice):
+        from uuid import UUID
+        from scripts.a5 import campione
+
+        def observe(module, statement, identifier):
+            # Solo UUID canonici. La distinta vincola anche l'istanza e la banca.
+            oid = int(self.batch["receipts"][module]["databaseOid"])
+            selector = "'"+str(UUID(identifier))+"'"
+            sql = statement.replace(":sample", selector)
+            rows = self.sql(module, f"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT coalesce(json_agg(t.item),'[]'::json) FROM ({sql}) t(item)
+ WHERE EXISTS (SELECT FROM pg_database WHERE datname=current_database() AND oid={oid});
+ROLLBACK;""")
+            if not rows:
+                raise TimeoutError
+            expect(len(rows) == 1, "ricevuta ambigua, verificare la pratica e il lotto")
+            return rows[0]
+
+        visible = observe("onboarding", campione.PRACTICE, practice)
+        lot, outcome, publication, sequence = visible
+        expect(all(visible), "pratica visibile incompleta")
+        generation = observe("udp", campione.PROMOTED, lot)
+        if observe("onboarding", campione.PRACTICE, practice) != visible:
+            raise TimeoutError
+        expect(generation[:3] == [outcome, publication, sequence] and generation[3],
+               "esito, pubblicazione o sequenza UDP diversi dalla pratica")
+        return dict(distinta=digest(self.batch), practiceRef=str(UUID(practice)),
+                    publicationRef=publication, lotId=str(UUID(lot)),
+                    sequenceNo=int(sequence), visibleHash=generation[3])
 
     def policy(self):
         return self.sql("onboarding", ACTIVE)

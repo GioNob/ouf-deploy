@@ -8,8 +8,8 @@ from pathlib import Path
 
 from tools.module_release.contract import digest
 from . import checks
-from .readers import Installed
-from .report import AREAS, OK, UNKNOWN, Report, display
+from .readers import Installed, read
+from .report import AREAS, OK, UNKNOWN, Report, display, expect
 from .wire import Patience
 
 
@@ -22,7 +22,7 @@ LIMITS = {
     5: "rifiuto dei token non validi, revoca e uscita, provati solo con prova",
     6: "isolamento degli spazi del deposito e porte in ascolto, provati solo con prova",
     7: "registri, righe di comando e variabili, letti solo con prova",
-    8: "la prova con effetti persistenti è separata nel passo percorso del banco",
+    8: "serve la ricevuta della pratica visibile e del lotto UDP",
 }
 
 
@@ -83,18 +83,31 @@ def prove(src, report, patience):
                                 access.people.known() if access else ())
 
 
-def application(report, path):
-    # Riga finale prodotta dal passo percorso di prova_generale, custodita
-    # separatamente. Non accettare log, valori applicativi o esiti parziali.
+def application(report, path, src=None):
+    from uuid import UUID
     with report.reading(8, "ricevuta applicativa"):
-        with path.open("rb") as stream:
-            raw = stream.read(256)
-        match = re.fullmatch(rb"Fine ([0-9a-f]{64}) ([0-9a-f]{64})(?:\r?\n)?", raw)
-        valid = bool(match and match[1].decode() == report.pins.get("distinta"))
-        report.compare(8, "chatbot, THS e pubblicazione", valid,
-                       "ricevuta non valida o distinta diversa, verificare la prova applicativa")
-        if valid:
-            report.pins["lotto"] = match[2].decode()
+        raw = read(path.absolute(), 8192)
+        legacy = re.fullmatch(rb"Fine ([0-9a-f]{64}) [0-9a-f]{64}(?:\r?\n)?", raw)
+        if legacy:
+            expect(legacy[1].decode() == report.pins["distinta"], "distinta diversa")
+            report.add(8, "documento del banco", UNKNOWN, "mancano gli identificativi della pratica e del lotto")
+            return
+        try:
+            proof = json.loads(raw)
+            valid = (isinstance(proof, dict) and set(proof) == {
+                "distinta", "practiceRef", "publicationRef", "lotId", "sequenceNo", "visibleHash"}
+                and proof["distinta"] == report.pins["distinta"]
+                and all(str(UUID(proof[k])) == proof[k] for k in ("practiceRef", "lotId"))
+                and type(proof["sequenceNo"]) is int and proof["sequenceNo"] > 0
+                and isinstance(proof["publicationRef"], str) and proof["publicationRef"]
+                and re.fullmatch("sha256:[0-9a-f]{64}", proof["visibleHash"]))
+        except (ValueError, TypeError, AttributeError):
+            valid = False
+        expect(valid, "ricevuta non valida o distinta diversa")
+        observed = src.application(proof["practiceRef"])
+        expect(proof == observed, "ricevuta diversa dalla pratica o dal lotto UDP")
+        report.pins["lotto"] = digest(observed)
+        report.add(8, "pratica visibile e pubblicazione del lotto UDP", OK)
 
 
 def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=None):
@@ -133,7 +146,7 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=No
         if receipt is None or src is None:
             report.add(8, "percorso completo", UNKNOWN, LIMITS[8])
         else:
-            application(report, receipt)
+            application(report, receipt, src)
     return dict(report.result(), limiti={AREAS[k]: v for k, v in LIMITS.items()
                                          if k != 8 or "lotto" not in report.pins})
 
@@ -144,7 +157,7 @@ def main(argv=None):
     cli.add_argument("radice", type=Path, help="radice del sito oppure del banco con --banco")
     cli.add_argument("--banco", action="store_true", help="struttura della prova generale")
     cli.add_argument("--json", action="store_true", help="sola ricevuta su stdout")
-    cli.add_argument("--ricevuta-percorso", type=Path, help="riga Fine della prova applicativa")
+    cli.add_argument("--ricevuta-percorso", type=Path, help="JSON della pratica e del lotto")
     args = cli.parse_args(argv)
     if args.ricevuta_percorso and args.modo != "prova":
         cli.error("--ricevuta-percorso richiede prova")

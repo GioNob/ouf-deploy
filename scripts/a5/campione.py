@@ -97,22 +97,26 @@ def choose(batch):
     return sample
 
 
+PRACTICE = """
+        SELECT json_build_array(visible_head::jsonb->>'lotId', visible_head::jsonb->>'outcomeHash',
+                                facts::jsonb#>>'{scope,bundleRef}', visible_head::jsonb->>'sequenceNo')
+        FROM ouf_onboarding.csv_execution
+        WHERE practice_id::text=:sample AND phase='VISIBLE' AND incident IS NULL"""
+PROMOTED = """
+        SELECT json_build_array(c.outcome->>'outcomeHash', c.bundle_ref, g.seq::text, g.visible_hash)
+        FROM ouf_udp.lot_candidate c JOIN ouf_udp.lot_generation g ON c.id=g.candidate_id
+        WHERE c.state='PROMOTED' AND c.receipt IS NOT NULL AND c.outcome->>'status'='COMPLETE'
+        AND c.lot->>'lotId'=:sample"""
+
+
 def practice_head(batch, sample):
     peer = batch["instanceReceipt"]
     dbs = batch["receipts"]
     practice = str(UUID(sample["practice"]))
-    visible = sql(peer, dbs["onboarding"]["database"], """
-        SELECT json_build_array(visible_head::jsonb->>'lotId', visible_head::jsonb->>'outcomeHash',
-                                facts::jsonb#>>'{scope,bundleRef}', visible_head::jsonb->>'sequenceNo')
-        FROM ouf_onboarding.csv_execution
-        WHERE practice_id::text=:sample AND phase='VISIBLE' AND incident IS NULL""", practice)
+    visible = sql(peer, dbs["onboarding"]["database"], PRACTICE, practice)
     lot, outcome, bundle, sequence = json.loads(visible)
     require(all((lot, outcome, bundle, sequence)), "PRACTICE_EMPTY")
-    generation = sql(peer, dbs["udp"]["database"], """
-        SELECT json_build_array(c.outcome->>'outcomeHash', c.bundle_ref, g.seq::text, g.visible_hash)
-        FROM ouf_udp.lot_candidate c JOIN ouf_udp.lot_generation g ON c.id=g.candidate_id
-        WHERE c.state='PROMOTED' AND c.receipt IS NOT NULL AND c.outcome->>'status'='COMPLETE'
-        AND c.lot->>'lotId'=:sample""", lot)
+    generation = sql(peer, dbs["udp"]["database"], PROMOTED, lot)
     head = json.loads(generation)
     require(head[:3] == [outcome, bundle, sequence] and head[3], "PRACTICE_UDP")
     return sha(visible), generation

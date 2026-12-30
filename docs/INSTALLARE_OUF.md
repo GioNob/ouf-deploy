@@ -388,11 +388,16 @@ Con ingresso pubblico verifica anche `phase` in `$SITO/journal/tls-pubblico.json
 
 ### 11. Collega il chatbot della persona
 
-Riapri il tunnel del passo 7. Scegli in `$SITO/servizi/live/strumenti.json` uno strumento di lettura autorizzato alla persona. Imposta `LETTURA` al nome esatto e `ARGOMENTI` a un JSON privato valido per quello strumento. Per un oggetto vuoto puoi omettere `--argomenti`.
+Riapri il tunnel del passo 7. Per la prima lettura basta la capacità `codelist.doubt.count`, inclusa nel ruolo `titolare` e anche in `vocabolari`. Verifica in `$SITO/servizi/live/strumenti.json` che la persona possa usare `source.values.doubts.read`. Usa gli argomenti JSON `{"view":"SUMMARY"}`. Il comando legge il JSON da un file privato.
 
 ```sh
+LETTURA=source.values.doubts.read
+ARGOMENTI=$(mktemp /root/ouf-lettura.XXXXXXXX)
+printf '%s\n' '{"view":"SUMMARY"}' > "$ARGOMENTI"
 python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --strumento "$LETTURA" --argomenti "$ARGOMENTI"
 ```
+
+Su un sito vuoto attendi una risposta con zero valori dubbi (`DOUBTS_NONE`). Se esistono dubbi vedrai i conteggi autorizzati. Una risposta vuota o un errore non conferma la lettura. Non serve decidere nulla in THS.
 
 Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Questa prova usa il ritorno temporaneo locale.
 
@@ -422,26 +427,32 @@ Non eseguire due prove insieme. Attendi la scadenza reale del token. Dopo un'int
 
 **Leggi il risultato.** Il codice 0 vale per i controlli eseguiti. Con 3 manca copertura, con 75 una dipendenza è in attesa, con 2 c’è una difformità. Controlla `provati`, `attese`, `incomplete`, `controlli` e `limiti`. Un limite dichiarato resta visibile. [Interpretazione e pulizia](OUF_COLLAUDO.md).
 
-Se hai già la ricevuta del passo `percorso` del banco sulla stessa distinta, conserva in `RICEVUTA` la sola riga finale `Fine <impronta-distinta> <impronta-lotto>`. Usa questo comando al posto della seconda riga di collaudo. Il comando legge il file fidato senza ripetere la pubblicazione. In sua assenza il percorso resta fuori copertura.
+Senza ricevuta, `prova` lascia il percorso applicativo incompleto (3). Anche la vecchia riga `Fine` del banco attesta solo un documento. Dopo la prova della persona qui sotto, salva in un nuovo file privato `$RICEVUTA` il JSON seguente, sostituendo i campi con i dati osservati. Prendi `distinta` dalle impronte del collaudo di questo sito, `practiceRef` dalla pratica approvata e gli altri campi dalla ricerca del lotto. Copia il numero di sequenza come intero.
+
+```json
+{"distinta":"<64 cifre esadecimali>","practiceRef":"<UUID pratica>","publicationRef":"<pubblicazione>","lotId":"<UUID lotto>","sequenceNo":1,"visibleHash":"sha256:<64 cifre esadecimali>"}
+```
+
+Ripeti il collaudo con il file. Verifica la pratica visibile senza incidenti in Onboarding, l’esito e il lotto promosso in UDP e la stabilità della pratica. Se manca ancora la visibilità ripeti la lettura (75). Una discordanza dà 2. Il confronto non certifica il contenuto della conversazione né le singole decisioni umane.
 
 ```sh
 python3 -I -B scripts/ouf-collaudo prova "$SITO" --ricevuta-percorso "$RICEVUTA" --json
 ```
 
-**Prova della persona.** Prepara un CSV con una chiave locale, due righe riconoscibili e una colonna da escludere. Per esempio
+**Prova della persona.** Prepara un CSV con una chiave locale, due righe riconoscibili e una colonna da escludere. Usa il codice ISTAT `001272` del catalogo Comuni del kit. Conserva gli zeri iniziali e salva in UTF-8.
 
 ```csv
 codice_lotto,indirizzo,comune,scarto_interno
-A01,Via Inventata 1,Borgo Esempio,nota uno
-A02,Via Inventata 2,Borgo Esempio,nota due
+A01,Via Inventata 1,001272,nota uno
+A02,Via Inventata 2,001272,nota due
 ```
 
 1. Dal chatbot chiedi di caricare e analizzare il file. Apri il selettore HTTPS di `source.file.upload`, controlla l'anteprima e conferma una volta. Se perdi la risposta chiedi lo stato con `source.file.upload.status`. Conserva gli identificativi della pratica.
-2. Segui i passi proposti. Scegli una riga per indirizzo, la chiave e i significati. Escludi la nota. La persona autorizzata controlla accessi e dati nella scheda di `/trusted-human/onboarding/` e conferma la revisione corrente. Chiedi l'esecuzione e riprendi la stessa pratica se c'è attesa.
+2. Segui i passi proposti. Scegli `CLV/Address`, una riga per indirizzo, `codice_lotto` come chiave locale e `CLV/fullAddress` per l’indirizzo. Associa `comune` a `CLV/hasCity` e al vocabolario `https://w3id.org/italia/controlled-vocabulary/territorial-classifications/cities`. Prima di confermare verifica che il catalogo attivo risolva `001272` in Torino e che il piano includa la regola del vocabolario. Escludi la nota. La persona autorizzata controlla accessi e dati nella scheda di `/trusted-human/onboarding/` e conferma la revisione corrente. Chiedi l'esecuzione e riprendi la stessa pratica se c'è attesa.
 3. Chiedi di cercare gli oggetti della sorgente con `urban.object.search`. Verifica `VISIBLE`, due righe accettate, assenza della nota e corrispondenza dei valori. Registra `sourceId`, `publicationRef`, `lotId`, `sequenceNo`, `visibleHash` e `count`. Controlla anche `heldRows`. Se la chat richiede `RECHECK`, verifica le anomalie nella scheda THS e prosegui sulla stessa revisione e ricevuta. Riapri la stessa ricerca e confronta la ricevuta. Se il conteggio cambia verifica gli scarti. Non caricare nuovamente il file.
 4. Mantieni privata la prova. Un'eventuale pubblicazione su Internet richiede una decisione distinta del titolare su `/trusted-human/published-data/`.
 
-Per verificare anche la consegna del catalogo, sul server imposta `SOURCE` e `BUNDLE` a `sourceId` e `publicationRef` della ricevuta.
+**Distribuzione dei vocabolari.** `grafo` confronta Semantic, UDP e Ingestion. Non conta le righe del lotto. Il kit standard seleziona il solo schema dei Comuni. Se la distinta seleziona altri schemi, la stessa pubblicazione deve avere una regola per ciascuno. In quel caso amplia il campione prima del caricamento. Per verificare la consegna del catalogo, sul server imposta `SOURCE` e `BUNDLE` a `sourceId` e `publicationRef` della ricevuta.
 
 ```sh
 python3 -I -B "$CODICE/scripts/a5/ingresso.py" "$SERVIZI" grafo --source "$SOURCE" --bundle "$BUNDLE"
@@ -507,6 +518,8 @@ ouf-salute leggi
 ```
 
 Verifica nella casella la ricezione, poi apertura e rientro di un avviso concordato. Con 75 ripeti la prova dopo il ritorno del relay. Se ci sono consegne pendenti attendi prima di cambiare recapito. L’accettazione SMTP non dimostra l’arrivo nella casella.
+
+`ouf-salute controlla` salva il riepilogo, elenca i segnali per modulo e distingue 0 (letture regolari), 2 (anomalie), 3 (copertura incompleta) e 75 (attesa, ripeti lo stesso comando). Controlla il dettaglio anche quando coesistono più esiti. Il timer conferma l’esecuzione del controllo. La copertura si legge nel riepilogo. A5 installa le viste nello schema separato `ouf_health`. Una dipendenza SQL mancante rende indisponibili solo i segnali che la usano.
 
 `ouf-salute moduli` mostra per causa conteggio e data delle attese, comprese quelle dei termini e delle analisi CSV. Una vista assente o illeggibile richiede di verificare le migrazioni e i permessi della fase salute. I lettori usano proiezioni aggregate installate da A5. La coda conserva fino a 16 consegne, con dettaglio per sette giorni. Alla soglia accorpa per causa le variazioni successive alla prima, mantenendo conteggio e stato finale. La prima resta immutata fino alla conferma. Il timer ritenta dopo 15, 30 e poi 60 minuti, al massimo due invii per ciclo. In caso di risposta persa lo stesso `Message-ID` può arrivare due volte. Il server spento richiede un controllo esterno.
 
