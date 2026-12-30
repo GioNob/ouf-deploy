@@ -590,6 +590,16 @@ class Host:
         actual = ontopia.inventory(trusted(self.cfg["snapshot"]))
         require(all(policy[k] == v for k,v in actual.items()), "Verificare le impronte del mirror")
 
+    def realign_checkout(self, commit):
+        from scripts.a5.destinazione import normalize_checkout
+        require(trusted(self.site["access"]["codeRoot"]) == REPO and m.matches("[a-f0-9]{40}", commit)
+                and run("git","-C",REPO,"rev-parse","HEAD") == commit
+                and not run("git","-C",REPO,"status","--porcelain"),
+                "Verificare revisione e pulizia del clone installato")
+        tracked = run("git","-C",REPO,"ls-files","-z").rstrip("\0").split("\0")
+        normalize_checkout(REPO, tracked)
+        self.code_root()
+
     def code_root(self):
         from tools.site_profile.operations import check_code_root
         code = self.site["access"]["codeRoot"]
@@ -1064,6 +1074,7 @@ class Host:
 def main(argv):
     if argv in (["--help"], ["-h"]):
         print("""Servizi A5 dopo machine.py. Debian 13, root, checkout fidato.
+python3 -I -B scripts/a5/services.py checkout /percorso/servizi.json COMMIT
 python3 -I -B scripts/a5/services.py modello
 python3 -I -B scripts/a5/services.py controlla /percorso/servizi.json
 python3 -I -B scripts/a5/services.py prepara /percorso/servizi.json
@@ -1078,7 +1089,8 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         return 0
     try:
         assisted = len(argv)==3 and argv[0]=="runner"
-        require(assisted or len(argv) == 2 and argv[0] in ("controlla","prepara","runner"), "Consultare --help")
+        checkout = len(argv)==3 and argv[0]=="checkout"
+        require(checkout or assisted or len(argv) == 2 and argv[0] in ("controlla","prepara","runner"), "Consultare --help")
         require(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == 0,
                 "Usare root e Python isolato (-I) su Debian 13")
         import fcntl
@@ -1094,6 +1106,10 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
             host = Host(cfg)
+            if checkout:
+                host.realign_checkout(argv[2])
+                print("Permessi del checkout ripristinati e codeRoot verificato. Procedere al piano A2.")
+                return 0
             if argv[0] == "runner":
                 if host.waits and not host.errors:
                     raise diagnostics.ServiceWait(host.waits)

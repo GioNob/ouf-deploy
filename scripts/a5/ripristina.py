@@ -30,7 +30,6 @@ CONFIG, ACK = ROOT/"profilo.json", ROOT/"prelevata.json"
 NAME = host.BACKUP
 RUN = r"[0-9]{20}"
 SCRIPT = Path(__file__).resolve()
-BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 NIGHT = 6*3600  # TimeoutStartSec del servizio di copia
 ALARM = "OUF A5, salvataggio fallito o nessuna copia recente verificata fuori macchina"
 RECIPIENT = r"age1[a-z0-9]{58}|ssh-(rsa|ed25519) [A-Za-z0-9+/=]+(?: [^\r\n]+)?"
@@ -82,8 +81,9 @@ def units(script=None):
     files = {}
     for suffix, calendar, action in [("", "*-*-* 02:30:00", "salva"), ("-controllo", "hourly", "controlla")]:
         label = NAME+suffix
-        post = "" if suffix else ("RestartMode=direct\nRestartForceExitStatus=75 76\nRestartSec=15min\n"
-                                  f"ExecStopPost=/usr/bin/systemctl --no-block start {ripresa.UNIT}\n")
+        post = ("RestartForceExitStatus=75\nRestartSec=60s\n" if suffix else
+                "RestartMode=direct\nRestartForceExitStatus=75 76\nRestartSec=15min\n"
+                f"ExecStopPost=/usr/bin/systemctl --no-block start {ripresa.UNIT}\n")
         alarm = "" if suffix else f"OnFailure={NAME}-avviso.service\n"
         files[label+".service"] = (
             "[Unit]\nAfter=network-online.target docker.service ouf-platform-start.service\n"
@@ -171,12 +171,16 @@ def integrity(record, now):
         save(path,row)
 
 
-def monitor():
+def monitor(expected=None):
     record = read_json(ACK) if ACK.exists() else {}
     now = time.time()
     integrity(record, now)
     require(not late(record.get("when"), now) and not late(record.get("captured"), now),
             "OFFHOST_OVERDUE")
+    if expected and list(expected) != [record["folder"], record["pin"]]:
+        print("Conferma diversa dalla copia attesa. Verificare cartella e PIN del prelievo sul PC.", file=sys.stderr)
+        raise Held("ACK_MISMATCH")
+    return record
 
 
 FILES = {"manifest.json","host-files.age","docker-inventory.age"}
@@ -205,10 +209,6 @@ def discard_partial():
         shutil.rmtree(partial)
         sync_dir(ROOT)
     return partial
-
-
-def boot_id():
-    return BOOT_ID.read_bytes().strip().decode("ascii") if os.name == "posix" else None
 
 
 def reconcile():
@@ -244,7 +244,7 @@ def resume_copy():
     # Il riavvio di systemd perde un RestartSec in attesa. Nello stesso boot
     # lasciamo il rilancio al servizio per non scavalcare il suo ritardo.
     retry = row.get("state") == "INTERRUPTED" or (
-        row.get("state") == "DEFERRED" and row.get("boot") != boot_id())
+        row.get("state") == "DEFERRED" and row.get("boot") != host.current_boot())
     if retry and 0 <= time.time()-row["since"] < NIGHT:
         host.command("systemctl","--no-block","start",NAME+".service")
 
@@ -273,7 +273,7 @@ def save_site():
     # verificata non viene pubblicata. Mai modificare la conferma del PC.
     since = previous["since"] if previous.get("state") == "DEFERRED" or (
         previous.get("state") == "INTERRUPTED" and start-previous["since"] < NIGHT) else start
-    pending = dict(state="RUNNING", since=since, boot=boot_id(), pid=os.getpid(), failure=previous.get("failure"))
+    pending = dict(state="RUNNING", since=since, boot=host.current_boot(), pid=os.getpid(), failure=previous.get("failure"))
     save(path, pending)
     try:
         result = capture()
@@ -614,10 +614,19 @@ def private_identity(path):
     require(not path.stat().st_mode & 0o077, "PRIVATE_IDENTITY")
 
 
+def restore_inputs(a):
+    custody(SCRIPT)
+    private_identity(a.identity)
+    binary = Path(shutil.which(a.age) or a.age).resolve(strict=True)
+    custody(binary)
+    return binary
+
+
 def run(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action",required=True)
-    for name in ("salva","ultima","controlla","riaccendi","scarta"):
+    subs.add_parser("controlla").add_argument("--attesa", nargs=2, metavar=("CARTELLA","PIN"))
+    for name in ("salva","ultima","riaccendi","scarta"):
         subs.add_parser(name)
     check = subs.add_parser("verifica-prelievo")
     check.add_argument("folder", type=Path)
@@ -655,17 +664,12 @@ def run(argv):
             host.inventory(data)
             return "OK"
     if a.action == "controlla":
-        try:
-            with locked():
-                private_dir(ROOT)
-                return monitor()
-        except BlockingIOError:
-            return "Controllo rinviato, operazione in corso"
+        with locked():
+            private_dir(ROOT)
+            return monitor(a.attesa)
     with locked(wait=a.action == "riaccendi"):
         if a.action == "controlla-destinazione":
-            private_identity(a.identity)
-            binary = Path(shutil.which(a.age) or a.age).resolve(strict=True)
-            custody(binary)
+            binary = restore_inputs(a)
             require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
             with cold.opened(a.folder, a.pin, a.identity, binary, off_host=True) as (data, tar):
                 host.preflight(data, tar)
@@ -680,14 +684,11 @@ def run(argv):
             if not a.identity.exists() or not all((a.folder/name).is_file() for name in FILES):
                 print("ATTESA supporto protetto assente. Rimontarlo nello stesso percorso.",file=sys.stderr)
                 raise TimeoutError
-            private_identity(a.identity)
+            binary = restore_inputs(a)
             if not host.JOURNAL.exists():
                 require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
-            binary = Path(shutil.which(a.age) or a.age).resolve(strict=True)
-            custody(binary)
             with cold.opened(a.folder,a.pin,a.identity,binary,off_host=True) as (data,tar):
                 def arm():
-                    custody(SCRIPT)
                     ripresa.arm("RESTORE", a.folder, a.pin, data["revision"], code=str(REPO),
                                 identity=str(a.identity.resolve()), age=str(binary))
                 host.restore(data,tar,a.pin,schedule,arm=arm)
@@ -719,10 +720,19 @@ def main(argv):
         if argv[0] != "esporta":
             print(json.dumps(result or "OK"))
         return 0
+    except host.IncompleteCoverage as exc:
+        print("ATTESA copertura incompleta. Ripresa automatica delle unità", *exc.units, file=sys.stderr)
+        return 75
     except host.MirrorBusy:
         print("Fase copia · controllo aggiornamento OntoPiA · azione attendere il prossimo ciclo.", file=sys.stderr)
         return 76
     except Exception as exc:
+        if isinstance(exc, Held) and str(exc) in ("ROOT_CUSTODY_REQUIRED","PRIVATE_IDENTITY"):
+            print("Custodia non verificata. Controllare proprietà root, permessi e collegamenti del percorso.",
+                  file=sys.stderr)
+        if isinstance(exc, Held) and str(exc) in ("IAM_INVENTORY","IAM_MATERIAL_CHANGED"):
+            print("Materiale IAM discordante. Confrontare percorsi e impronte con il manifesto verificato.",
+                  file=sys.stderr)
         wait = waiting(exc)
         phase = argv[0] if argv and argv[0] in (
             "salva", "preleva", "programma-prelievo", "verifica", "ripristina", "controlla",

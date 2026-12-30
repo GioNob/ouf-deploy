@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from . import identity
-from .profile import Held, require, save, supervised_gate
+from .profile import Held, require, save, supervised_gate, sync_dir
 
 WINDOW = 300
 ALARM = 3
@@ -33,7 +33,12 @@ def check_memory(limits):
             "HOST_MEMORY_INSUFFICIENT")
 
 
-def request_stop(directory):
+def lock_marker(stream):
+    import fcntl
+    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def request_stop(directory, owner=None):
     """Independent of the long-running platform lock. Each stop owns its own marker."""
     import uuid
     marker = Path(directory)/("stop-"+uuid.uuid4().hex+".pending")
@@ -41,8 +46,47 @@ def request_stop(directory):
     if os.environ.get("OUF_COLD_COPY") == "1":
         persist(COPY_PAUSE.parent, COPY_PAUSE.name, {"action":"copy"})
         return COPY_PAUSE
-    persist(directory, marker.name, {"action":"stop"})
+    # Publish only after acquiring the lease. A crash before publication
+    # leaves no visible stop, a crash afterwards releases the lease.
+    staged = marker.with_suffix(".request")
+    persist(directory, staged.name, {"action":"stop"})
+    if owner is not None:
+        lock_marker(owner.enter_context(staged.open("rb")))
+    staged.replace(marker)
+    sync_dir(marker.parent)
     return marker
+
+
+def begin_stop(marker):
+    if marker == COPY_PAUSE:
+        return marker
+    running = marker.replace(marker.with_suffix(".running"))
+    sync_dir(marker.parent)
+    return running
+
+
+def finish_stop(marker, success):
+    if marker == COPY_PAUSE:
+        return
+    target = marker.parent/"stopped" if success else marker.with_suffix(".cancelled")
+    marker.replace(target)
+    sync_dir(marker.parent)
+
+
+def outstanding(directory):
+    for suffix in ("pending", "running"):
+        yield from Path(directory).glob("stop-*." + suffix)
+
+
+def reconcile_stops(directory):
+    """Under the site lock. An operator waiting for that lock still owns its request."""
+    for marker in outstanding(directory):
+        try:
+            with marker.open("rb") as stream:
+                lock_marker(stream)
+            finish_stop(marker, False)
+        except (BlockingIOError, FileNotFoundError):
+            continue
 
 
 def resume_after_stop(directory, previous):
@@ -50,11 +94,12 @@ def resume_after_stop(directory, previous):
     marker = Path(directory)/"stopped"
     if previous is not None and marker.exists() and os.path.samestat(previous, marker.stat()):
         marker.unlink()
+        sync_dir(marker.parent)
 
 
 def stopping(directory):
     root = Path(directory)
-    return COPY_PAUSE.exists() or (root/"stopped").exists() or any(root.glob("stop-*.pending"))
+    return COPY_PAUSE.exists() or (root/"stopped").exists() or any(outstanding(root))
 
 
 def transition(row, sample, now):

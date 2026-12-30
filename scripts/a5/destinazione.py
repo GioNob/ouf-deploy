@@ -44,6 +44,27 @@ def complete(site, c, receipt):
     return dict(site, files=receipt["files"], origin=dict(site["origin"], networkId=receipt["networkId"]))
 
 
+def normalize_checkout(root, tracked):
+    """Only Git files and their ancestors. Never follow links or change another inode's aliases."""
+    directories = set()
+    for name in tracked:
+        relative = Path(name)
+        require(not relative.is_absolute() and ".." not in relative.parts and ".git" not in relative.parts,
+                "Verificare i percorsi del checkout")
+        path = root/relative
+        for parent in reversed(relative.parents):
+            directory = root/parent
+            if directory not in directories:
+                require(not directory.is_symlink() and directory.is_dir(), "Verificare le cartelle del checkout")
+                directory.chmod(0o755)
+                directories.add(directory)
+        if path.is_symlink():
+            continue
+        info = path.lstat()
+        require(path.is_file() and info.st_nlink == 1, "Verificare i file del checkout")
+        path.chmod(0o755 if info.st_mode & 0o100 else 0o644)
+
+
 def checkout(folder, code, commit):
     def git(path, *args):
         return subprocess.check_output(["git","-C",path,*args], env=dict(seed.ENV, GIT_NO_LAZY_FETCH="1",
@@ -56,9 +77,7 @@ def checkout(folder, code, commit):
             git(stage, "fetch", "-q", "--no-tags", str(folder/"codice.bundle"), "HEAD")
             require(git(stage, "rev-parse","FETCH_HEAD") == commit, "Verificare codice.bundle")
             git(stage, "checkout","-q","--detach",commit)
-            for path in [stage, *stage.rglob("*")]:
-                if not path.is_symlink() and ".git" not in path.parts:
-                    path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+            normalize_checkout(stage, git(stage, "ls-files", "-z").rstrip("\0").split("\0"))
             # After a power cut the new name can survive without the contents: put them on disk first.
             os.sync()
             stage.rename(code)

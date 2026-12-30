@@ -37,7 +37,7 @@ ouf-certificati controlla
 ouf-certificati spiega postgres
 ouf-certificati rinnova --riga postgres --prova
 ouf-certificati rinnova --riga postgres
-ouf-certificati ritorna --riga postgres
+ouf-certificati stato
 ```
 
 `controlla` può rinnovare. `--prova` mostra la riga della tabella senza toccare file, servizi o giornale. `ritorna` ripristina una coppia interna ancora valida. I custodi R3 e deposito gestiscono direttamente il ritorno durante il cambio. Lo stato pubblico è `scadenze.json` nella directory di stato. Per `stato`, 0 indica regolarità e 1 un avviso. Il codice 75 chiede di riprovare. Gli avvisi vanno nel journal al cambio di soglia o all'ingresso in attesa.
@@ -47,6 +47,18 @@ Per la generazione Docker installare anche le unità generate `ouf-tls@.service`
 La prima emissione con `--iniziale` si ferma a «pubblicato» con codice 75. Preparare così tutte le coppie prima della verifica. Dopo l’avvio dei client, `systemctl enable --now ouf-certificati.timer` e `ouf-certificati controlla` avviano i controlli periodici e la verifica immediata. Non ripetere `--iniziale` per completare la verifica.
 
 La sonda apre una nuova connessione nello spazio di rete del client e restituisce `client`, `role`, `challenge`, `ok` e `leafSha256`. PostgreSQL riceve SIGHUP e SSLRequest. Onboarding ha dieci secondi per presentare la nuova foglia prima del riavvio. Per Authorization si riavvia Onboarding e si verifica il riconoscimento del client su M8 con una richiesta priva di corpo e mandato. I token prodotti dai profili D-213 usano credenziali client senza vincolo alla foglia. La presenza di `cnf` impedisce la pubblicazione.
+
+## Ritorno di emergenza
+
+Solo se la verifica dopo il rinnovo fallisce e il responsabile decide esplicitamente di ripristinare la coppia precedente ancora valida, eseguire il ritorno per la riga interessata. Per PostgreSQL usare
+
+```sh
+ouf-certificati ritorna --riga postgres
+ouf-certificati stato
+ouf-certificati spiega postgres
+```
+
+Verificare la connessione dei client e conservare la ricevuta. Con codice 75 attendere la ripresa.
 
 ## Tempi
 
