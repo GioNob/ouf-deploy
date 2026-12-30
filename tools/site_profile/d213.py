@@ -738,7 +738,7 @@ def with_receipts(site, draft, records):
     return dict(site, instanceReceipt=records["instanceReceipt"], bootstrapReceipts=records["bootstrapReceipts"])
 
 
-def main(argv=None, *, baseline_frame=None):
+def main(argv=None, *, baseline_frame=None, propagate=False):
     parser = argparse.ArgumentParser(description="Controllo offline della distinta D-213")
     parser.add_argument("distinta", type=Path)
     parser.add_argument("output", type=Path)
@@ -814,6 +814,8 @@ def main(argv=None, *, baseline_frame=None):
             print("Confronto delle ricevute e del ritorno superato.")
         return 0
     except FileNotFoundError:
+        if propagate:
+            raise
         message = "Manca file della distinta o cartella di uscita — gestore"
     except (TimeoutError, subprocess.TimeoutExpired, generation.Retry):
         print("Attesa della verifica. Riprendere con le stesse approvazioni.", file=sys.stderr)
@@ -822,12 +824,20 @@ def main(argv=None, *, baseline_frame=None):
         print("Attesa I/O. Ripetere lo stesso comando.", file=sys.stderr)
         return 75
     except Invalid as exc:
+        if propagate:
+            raise
         message = "Distinta o destinazione non valida — gestore (" + exc.code + ")"
     except contract.Held as exc:
+        if propagate:
+            raise
         message = f"Contratto di installazione rifiutato — gestore ({exc})"
     except ValueError as exc:
+        if propagate:
+            raise
         message = str(exc) if type(exc) is ValueError else "Formato non valido — gestore"
     except (KeyError, TypeError, AttributeError, IndexError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, EOFError) as exc:
+        if propagate:
+            raise
         # Only the code position: the exception text may carry private values.
         at = traceback.extract_tb(exc.__traceback__)[-1]
         message = ("Distinta, ricevute o archivi non validi — gestore e CI"

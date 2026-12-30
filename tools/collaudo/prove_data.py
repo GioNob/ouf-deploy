@@ -322,5 +322,5 @@ def confidential(src, report, patience, marker, issued=()):
                 report.coverage.setdefault("variabiliRiservatePreviste", {})[role] = expected
             verdict("variabili inattese di "+role, known.found([text]), "sonda" in known.found([text+b" "+marker.encode()]),
                     "ricerca non dimostrata")
-    report.add(7, "memoria dei processi e copie di sicurezza", UNKNOWN,
+    report.limit(7, "memoria dei processi e copie di sicurezza",
                "non lette, la prova copre registri, righe di comando e configurazione dei contenitori")

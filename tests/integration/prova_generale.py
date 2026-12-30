@@ -1045,7 +1045,7 @@ def check(root, site, label, ca):
             audit.containers(src, report)
         doc = report.result()
         display(doc)
-        if doc["codice"] == 2:
+        if doc["codice"] in (2, 3):
             raise ValueError("Configurazione diversa dalla distinta")
         if doc["codice"] == 75:
             raise TimeoutError

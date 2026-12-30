@@ -551,6 +551,20 @@ def verify_root(c, ca, root, plan):
     return seed.digest(seed.canonical(items))
 
 
+def host_requirements(c, prepared=False):
+    release = platform.freedesktop_os_release()
+    require(release["ID"] == "debian" and release["VERSION_ID"] == "13"
+            and run("dpkg", "--print-architecture") == "amd64", "Serve Debian 13 amd64")
+    require(sys.version_info[:2] == (3, 13), "Serve Python 3.13 per il bootstrap Debian")
+    os.close(os.pidfd_open(os.getpid()))
+    require(os.uname().nodename == c["dnsName"], "Nome macchina diverso da dnsName")
+    clock(c)
+    ips = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global"))
+    uplink = check_uplink(c, ips, json.loads(run("ip", "-j", "-4", "route", "show")),
+                          prepared)
+    seed.site_dns(c, str(ipaddress.IPv4Interface(c["address"]).ip), uplink)
+
+
 class Host:
     def __init__(self, c):
         self.c = c
@@ -564,17 +578,7 @@ class Host:
     def preflight(self, state):
         self.progress = state
         c = self.c
-        release = platform.freedesktop_os_release()
-        require(release["ID"] == "debian" and release["VERSION_ID"] == "13"
-                and run("dpkg", "--print-architecture") == "amd64", "Serve Debian 13 amd64")
-        require(sys.version_info[:2] == (3, 13), "Serve Python 3.13 per il bootstrap Debian")
-        os.close(os.pidfd_open(os.getpid()))
-        require(os.uname().nodename == c["dnsName"], "Nome macchina diverso da dnsName")
-        clock(c)
-        ips = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global"))
-        uplink = check_uplink(c, ips, json.loads(run("ip", "-j", "-4", "route", "show")),
-                              "reti" in state["done"] or state["pending"] == "reti")
-        seed.site_dns(c, str(ipaddress.IPv4Interface(c["address"]).ip), uplink)
+        host_requirements(c, "reti" in state["done"] or state["pending"] == "reti")
         for path in (self.root.parent, self.bundle, Path(c["paths"]["runner"]).parent,
                      Path(c["paths"]["custodian"]).parent, HERE/"install-docker.sh"):
             require(path.exists(), "Manca il percorso " + str(path))

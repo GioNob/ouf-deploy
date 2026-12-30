@@ -47,6 +47,25 @@ GRANT SELECT ({columns}) ON {table} TO {user};
 \endif
 \endif
 """
+    # La vista opera come proprietario del modulo, mai come amministratore.
+    # Il lettore non ottiene accesso ai checkpoint JSON. Se manca una migrazione
+    # la vista espone un codice non ammesso, mai un falso rientro.
+    view = owners.projection(module)
+    sql += rf"""SELECT format('SET LOCAL ROLE %I',rolname) FROM pg_roles
+ WHERE oid={batch["receipts"][module]["roleOid"]} \gexec
+DO $health$ BEGIN
+ IF to_regnamespace('{view.split(".")[0]}') IS NULL THEN RETURN; END IF;
+ BEGIN
+  {owners.view_sql(module)};
+ EXCEPTION WHEN undefined_table OR undefined_column OR datatype_mismatch THEN
+  CREATE OR REPLACE VIEW {view} WITH (security_barrier=true) AS
+    SELECT 'INCOMPATIBLE'::text AS code,0::bigint AS affected,now() AS oldest;
+ END;
+ REVOKE ALL ON {view} FROM PUBLIC;
+ GRANT SELECT (code,affected,oldest) ON {view} TO {user};
+END $health$;
+RESET ROLE;
+"""
     return db, user, sql+"COMMIT;"
 
 

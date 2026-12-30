@@ -1,3 +1,5 @@
+> **Regola vigente per la ripresa (D-155 e D-174).** Le tranche e i budget HUMAN descritti sotto documentano prove storiche. Per i guasti transitori vale la [policy aggiornata](OUF_RESILIENCE_POLICY.md). Una sola sonda alla volta sulla causa, intervalli crescenti, incidente aperto e ripresa automatica senza limite complessivo. Richiedere nuova autorizzazione umana solo per modifica dell’oggetto autorizzato o scadenza del mandato.
+
 > **Policy di piattaforma vigente:** [Resilienza, quarantena, incidenti e alert — v3](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_POLICY.md). Obbligatoria per sviluppo e revisione; [adozione e prove](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_ADOPTION.md).
 
 # Resilienza OUF: implementazione e chiusure residue

@@ -123,9 +123,13 @@ class Recovery(unittest.TestCase):
                 archive.add(src, arcname="srv/a")
         with patch.object(cold, "encrypt", encrypt), patch.object(cold.subprocess, "Popen", process), \
                 patch.object(cold.Host, "origin", return_value=self.pin):
-            pin = cold.seal(folder, dict(minFreeMiB=0), dict(paths=["/srv/a"]), pack)
+            rescue = dict(version=1, revision="a"*40, signatures=[])
+            pin = cold.seal(folder, dict(minFreeMiB=0), dict(paths=["/srv/a"], rescue=rescue,
+                                                              revision=rescue["revision"]), pack)
+            self.assertEqual(cold.manifest(folder, pin)["rescue"], rescue)
             with cold.opened(folder, pin, src) as (data, path):
                 self.assertEqual(data["paths"], ["/srv/a"])
+                self.assertEqual(data["rescue"], rescue)
                 self.assertGreater(path.size, 0)
             with self.assertRaises(Held), cold.opened(folder, "1"*64, src):
                 pass

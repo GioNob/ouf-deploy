@@ -11,7 +11,7 @@ import tempfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.a5 import consegna as kit, machine as m, ripresa
+from scripts.a5 import consegna as kit, diagnostics, machine as m, ripresa
 from scripts.a5.machine import require, seed
 from tools.module_release import contract
 from tools.site_profile import foundation, ontopia
@@ -192,6 +192,9 @@ def install(folder, *, plan_only=False):
         install_backup(c, cfg)
     if result == 0:
         ripresa.transition(ripresa.MARKER, "IDLE")
+    if result:
+        print(f"Fase consegna · controllo preparazione servizi ({result}) · "
+              "azione verificare il controllo dei servizi e riprendere la consegna.", file=sys.stderr)
     return result
 
 
@@ -203,10 +206,8 @@ if __name__ == "__main__":
         fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
         require(sys.argv[1:] in ([], ["--piano-postgres"]), "Opzione A5 sconosciuta")
         sys.exit(install(Path.cwd(), plan_only=bool(sys.argv[1:])))
-    except (BlockingIOError, TimeoutError, subprocess.TimeoutExpired):
-        sys.exit(75)
-    except subprocess.CalledProcessError as exc:
-        sys.exit(75 if exc.returncode == 75 else 2)
     except Exception as exc:
-        print(exc if isinstance(exc,m.Stop) else "Verificare la consegna e i permessi "+type(exc).__name__, file=sys.stderr)
-        sys.exit(2)
+        wait = (isinstance(exc, (BlockingIOError, TimeoutError, ConnectionError, subprocess.TimeoutExpired))
+                or isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75)
+        print(diagnostics.stop("consegna", exc, wait=wait), file=sys.stderr)
+        sys.exit(75 if wait else 2)

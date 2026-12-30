@@ -420,7 +420,13 @@ python3 -I -B scripts/ouf-collaudo prova "$SITO" --json
 
 Non eseguire due prove insieme. Attendi la scadenza reale del token. Dopo un'interruzione verifica la pulizia. Una nuova `prova` cerca prima gli utenti temporanei rimasti.
 
-**Leggi il risultato.** 2 indica difformità. 75 indica attesa o copertura incompleta. Controlla `attese`, `incomplete`, `controlli` e `limiti`. Correggi il lettore o attendi il servizio prima di ripetere. Con entrambi i contatori a zero può restare un limite dichiarato. `prova` lascia sempre fuori il percorso umano completo e quindi non restituisce 0. Per `leggi`, 0 vale per le letture effettuate. [Interpretazione e pulizia](OUF_COLLAUDO.md).
+**Leggi il risultato.** Il codice 0 vale per i controlli eseguiti. Con 3 manca copertura, con 75 una dipendenza è in attesa, con 2 c’è una difformità. Controlla `provati`, `attese`, `incomplete`, `controlli` e `limiti`. Un limite dichiarato resta visibile. [Interpretazione e pulizia](OUF_COLLAUDO.md).
+
+Se hai già la ricevuta del passo `percorso` del banco sulla stessa distinta, conserva in `RICEVUTA` la sola riga finale `Fine <impronta-distinta> <impronta-lotto>`. Usa questo comando al posto della seconda riga di collaudo. Il comando legge il file fidato senza ripetere la pubblicazione. In sua assenza il percorso resta fuori copertura.
+
+```sh
+python3 -I -B scripts/ouf-collaudo prova "$SITO" --ricevuta-percorso "$RICEVUTA" --json
+```
 
 **Prova della persona.** Prepara un CSV con una chiave locale, due righe riconoscibili e una colonna da escludere. Per esempio
 
@@ -474,13 +480,18 @@ ouf-salute prova
 
 `leggi` mostra l'ultimo riepilogo. `prova` esegue una lettura senza salvataggio o invio. `sano`, `da guardare`, `fermo` corrispondono a 0, 1, 2. Durante una manutenzione verifica la causa. 3 indica controllo incompleto. Il timer si ripete due minuti dopo il controllo precedente. Oltre sei minuti il riepilogo è scaduto.
 
-**Avvisi.** Controlla la voce `posta`. Per ricevere aperture e rientri, il sistemista aggiunge la sola proprietà `smtp` nel JSON privato `/etc/ouf/salute/sito.json`. Mantiene gli altri campi e i permessi originali. Serve un relay con TLS implicito che accetti l'invio dal sito. Copia solo il campo di questo esempio
+**Avvisi.** La posta parte spenta. Da root, solo dopo la scelta del destinatario, imposta `RELAY`, `MITTENTE` e `DESTINATARIO`. Il relay deve accettare il sito con TLS implicito e certificato verificabile. La porta predefinita è 465, modificabile con `--porta`. Il primo comando abilita anche il timer all’invio. Il secondo invia una prova separata.
 
-```json
-{"smtp": {"host":"posta.ouf.example","port":465,"From":"stato@ouf.example","To":"turno@ouf.example"}}
+```sh
+ouf-salute configura-posta --host "$RELAY" --mittente "$MITTENTE" --destinatario "$DESTINATARIO"
+ouf-salute prova-posta
+ouf-salute controlla
+ouf-salute leggi
 ```
 
-Esegui `ouf-salute controlla` per aggiornare il riepilogo e inviare le variazioni. Rileggi con `ouf-salute leggi`. Verifica la ricezione di un avviso e del rientro durante una prova concordata. Il server spento richiede un controllo esterno.
+Verifica nella casella la ricezione, poi apertura e rientro di un avviso concordato. Con 75 ripeti la prova dopo il ritorno del relay. Se ci sono consegne pendenti attendi prima di cambiare recapito. L’accettazione SMTP non dimostra l’arrivo nella casella.
+
+`ouf-salute moduli` mostra per causa conteggio e data delle attese, comprese quelle dei termini e delle analisi CSV. Una vista assente o illeggibile richiede di verificare le migrazioni e i permessi della fase salute. I lettori usano proiezioni aggregate installate da A5. La coda conserva fino a 16 consegne, con dettaglio per sette giorni. Alla soglia accorpa per causa le variazioni successive alla prima, mantenendo conteggio e stato finale. La prima resta immutata fino alla conferma. Il timer ritenta dopo 15, 30 e poi 60 minuti, al massimo due invii per ciclo. In caso di risposta persa lo stesso `Message-ID` può arrivare due volte. Il server spento richiede un controllo esterno.
 
 **Scadenze.** Per `ouf-certificati stato` il codice 1 indica un avviso, 75 una verifica pendente. Usa per esempio `ouf-certificati spiega postgres` per identificare la riga. `ouf-certificati controlla` può rinnovare. Consulta [certificati](OUF_CERTIFICATI.md) e [rinnovo del catalogo locale](OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia). Per il catalogo verifica anche `journalctl -u ouf-ontopia.service`.
 
@@ -565,10 +576,11 @@ Il servizio di copia riprova dopo 15 minuti per gli esiti 75 e 76. Con 76 contro
 
 ```sh
 GEN=enteuno
+python3 -I -B scripts/a5/ripristina.py controlla-postazione "$ALIAS" "$GEN" "$COPIE" "$IDENTITA"
 python3 -I -B scripts/a5/ripristina.py preleva "$ALIAS" "/opt/$GEN-deploy/scripts/a5/ripristina.py" "$COPIE" "$IDENTITA"
 ```
 
-Confronta il risultato con i valori del server. Il prelievo verifica le impronte, apre gli archivi e conferma al server la lettura riuscita. In caso di interruzione ripeti il prelievo. Con `CARTELLA` uguale a `folder` e `PIN` uguale a `pin` custodito separatamente, verifica anche la copia locale.
+Per il primo controllo serve una copia pubblicata. Su Linux usa 0700 per la cartella e 0600 per la chiave esterna. Il controllo verifica SSH, SCP, spazio e apertura dell’inventario cifrato senza confermare il prelievo. Confronta il risultato del prelievo con i valori del server. Il prelievo verifica le impronte, apre gli archivi e conferma al server la lettura riuscita. In caso di interruzione ripeti il prelievo. Con `CARTELLA` uguale a `folder` e `PIN` uguale a `pin` custodito separatamente, verifica anche la copia locale.
 
 ```sh
 python3 -I -B scripts/a5/ripristina.py verifica "$COPIE/$CARTELLA" "$IDENTITA" "$PIN"
@@ -589,21 +601,31 @@ Su Windows il custode può programmare il prelievo delle 07:30 dalla propria ses
 python -I -B scripts/a5/ripristina.py programma-prelievo "$AliasSSH" "$Generazione" "$Copie" "$Identita"
 ```
 
-Controlla `Prelievo programmato alle 07:30` e la prima esecuzione. Per gli altri sistemi il prelievo singolo va organizzato separatamente. [Conservazione, controlli e ripresa](OUF_CAPTURE_AND_REBUILD.md#pc-del-custode).
+Su Linux, dalla sessione del custode con systemd utente, esegui
+
+```sh
+python3 -I -B scripts/a5/ripristina.py programma-prelievo "$ALIAS" "$GEN" "$COPIE" "$IDENTITA"
+systemctl --user list-timers "ouf-prelievo-$GEN.timer"
+journalctl --user -u "ouf-prelievo-$GEN.service"
+```
+
+Controlla `Prelievo programmato alle 07:30` e la prima esecuzione. Il timer persistente recupera un appuntamento perso al ritorno del gestore utente. Per l’esecuzione senza login serve un gestore utente attivo anche fuori sessione. [Conservazione, controlli e ripresa](OUF_CAPTURE_AND_REBUILD.md#pc-del-custode).
 
 ## Ricostruzione
 
 1. Isola il vecchio server. Evita che le due macchine ricevano scritture. Per una prova usa una rete separata anche dopo la riapertura automatica.
-2. Prepara una nuova Debian 13 amd64 pulita con Python 3.13, Git, age, GNU tar, systemd, `ip` e ora sincronizzata. Riproduci nome, indirizzo, DNS e risoluzione locale della consegna. Devono essere disponibili gli identificativi utente e gruppo originari. Prevedi spazio per estrarre l'archivio e destinazioni sul filesystem della radice con attributi estesi.
+2. Prepara una nuova Debian 13 amd64 pulita con Python 3.13, Git, age, GNU tar, OpenSSL, nftables, systemd, `ip` e ora sincronizzata. Riproduci nome, indirizzo, DNS e risoluzione locale della consegna. Devono essere disponibili gli identificativi utente e gruppo originari. Prevedi spazio per estrarre l'archivio e destinazioni sul filesystem della radice con attributi estesi.
 3. Da root usa il clone completo pulito della revisione `revision`, esterno alle directory da ripristinare. Monta temporaneamente il supporto privato. `COPIA` è il percorso assoluto della cartella verificata. `IDENTITA` indica il file privato protetto con modo 0600. Usa il `PIN` conservato separatamente.
 
 ```sh
 git rev-parse HEAD
-python3 -I -B scripts/a5/ripristina.py verifica "$COPIA" "$IDENTITA" "$PIN"
+python3 -I -B scripts/a5/ripristina.py controlla-destinazione "$COPIA" "$IDENTITA" "$PIN"
 python3 -I -B scripts/a5/ripristina.py ripristina "$COPIA" "$IDENTITA" "$PIN"
 ```
 
-Confronta la revisione prima di procedere. Attendi `"OK"` per ciascun comando Python. La ricostruzione recupera motore, dati, codice, configurazione, identità locali e giornali. Controlla i servizi e i campioni presenti nella copia prima di riaprire gli ingressi. I campioni assenti alla cattura non sono provati.
+Controlla la distinta `rescue` di `manifest.json`. Indica revisione, impronta del destinatario, chiavi pubbliche di verifica e materiali inclusi, esterni o da rigenerare. Le private di firma precedenti restano escluse. Il ripristino genera quelle nuove. Per le copie precedenti usa la relativa revisione e il comando `verifica`.
+
+`controlla-destinazione` apre i due archivi e controlla codice, sistema, nome, rete, ora, account, percorsi e spazio prima di creare il giornale. Verifica a parte il supporto per attributi estesi e la disponibilità dell’eventuale IAM esterno. Confronta la revisione prima di procedere. Attendi `"OK"` per ciascun comando Python. La ricostruzione recupera motore, dati, codice, configurazione, identità locali e giornali. Controlla i servizi e i campioni presenti nella copia prima di riaprire gli ingressi. I campioni assenti alla cattura non sono provati.
 
 Se si interrompe lascia clone, copia e identità agli stessi percorsi. Rimonta il supporto se richiesto. Dopo l'attivazione della ripresa il servizio riparte dal giornale. Per un arresto prima di quella fase correggi la causa e ripeti con gli stessi input. Non eseguire anche l'installazione iniziale.
 
@@ -614,7 +636,7 @@ ouf-salute leggi
 systemctl list-timers 'ouf-salvataggio*'
 ```
 
-A conclusione smonta il supporto privato. Verifica login, chatbot e lettura del lotto già annotato. Controlla le scadenze. Ripristina separatamente l'accesso SSH, le chiavi private per firmare nuovi rilasci e i file esterni per il prossimo rinnovo TLS. Registra il runner con un nuovo token quando serve. Effettua una nuova copia e aprila sul PC. [Perimetro del recupero](OUF_CAPTURE_AND_REBUILD.md#perimetro).
+A conclusione smonta il supporto privato. Verifica login, chatbot e lettura del lotto già annotato. Controlla le scadenze. Ripristina separatamente l’accesso SSH e i file esterni per il prossimo rinnovo TLS. Controlla la continuità delle firme prima del prossimo rilascio. Registra il runner con un nuovo token quando serve. Effettua una nuova copia e aprila sul PC. [Perimetro del recupero](OUF_CAPTURE_AND_REBUILD.md#perimetro).
 
 ## Esclusioni
 

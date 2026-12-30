@@ -566,7 +566,7 @@ class Rehearsal(unittest.TestCase):
                     lab.position(exc)
         self.assertRegex(out.getvalue(), r"Posizione test_prova_generale\.py \d+ ValueError")
         self.assertIn("Motivo CI_PROVENANCE_CHANGED", out.getvalue())
-        self.assertIn("omesso", out.getvalue())
+        self.assertIn("Dati non validi in test_prova_generale.test_position", out.getvalue())
         self.assertNotIn("a1a1", out.getvalue())
 
     def test_download_resume(self):

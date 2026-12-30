@@ -1,4 +1,5 @@
 """Public failure vocabulary shared by the two installer rehearsals."""
+from pathlib import Path
 import re
 import subprocess
 
@@ -45,7 +46,14 @@ MESSAGES = {
     "Verificare il percorso umano", "Docker store", "Gateway - manca ouf-exposure public/internal sulle rotte",
     "GitHub digest", "HEAD", "Manca gateway.managedUploadMediaTypes", "OntoPiA",
     "Revisione del produttore Gateway", "ZIP", "artifact changed", "digest", "evidence", "expiry",
-    "publisher", "registry digest",
+    "publisher", "registry digest", "Profilo TLS non valido", "Terminare prima la preparazione A5",
+    "Verificare codice.bundle", "Piano PostgreSQL diverso dalla consegna",
+    "Immagine JDK diversa dal modulo", "Riprendere con la stessa consegna",
+    "Verificare la consegna preparata", "Distinta cambiata", "Verificare il pin D-213",
+    "Configurazione salute diversa", "Verificare la chiave pubblica backupRecipient",
+    "Serve Debian 13 amd64", "Serve Python 3.13 per il bootstrap Debian",
+    "Nome macchina diverso da dnsName", "Verificare le impronte del mirror",
+    "Verificare il profilo TLS e il guardiano", "Istanza salute diversa",
 }
 
 
@@ -80,8 +88,51 @@ def reason(exc):
         (subprocess.SubprocessError, "Operazione locale fallita"),
         (KeyError, "Campo richiesto assente"),
         (AssertionError, "Verifica non superata"),
-        (ValueError, "Verifica dei dati fallita - dettaglio omesso"),
+        (ValueError, "Dati non validi in "+control(exc)),
     ):
         if isinstance(exc, kind):
             return message
     return "Verifica della fase fallita"
+
+
+def control(exc):
+    # Solo nomi definiti nel codice distribuito. Mai righe sorgente, valori
+    # degli argomenti o nomi dei file aperti dal chiamante.
+    root = Path(__file__).resolve().parents[2]
+    frame = exc.__traceback__
+    name = "formato dei dati"
+    while frame:
+        obj = frame.tb_frame.f_code
+        source = Path(obj.co_filename)
+        if (source.is_relative_to(root) and obj.co_name not in ("require", "expect", "check")
+                and re.fullmatch(r"[a-zA-Z0-9_]+", obj.co_name)):
+            name = f"{source.stem}.{obj.co_name} (riga {frame.tb_lineno})"
+        frame = frame.tb_next
+    return name
+
+
+def stop(phase, exc, *, wait=False, check=None):
+    action = ("attendere la dipendenza e riprendere con gli stessi input" if wait else
+              "verificare input e permessi del controllo indicato, poi riprendere la stessa fase")
+    detail = check or reason(exc)
+    if not check and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        safe = exc.args[0]
+        if safe in MESSAGES or code(safe):
+            detail = code(safe) or safe
+    if not wait:
+        action = {
+            "DEPLOY_REVISION": "usare il clone pulito alla revisione della distinta di soccorso",
+            "SITE_EXISTS": "scegliere una destinazione vuota, conservare i dati esistenti",
+            "RESTORE_SPACE": "predisporre spazio sulla radice per estrazione e riserva",
+            "RESTORE_FILESYSTEM": "verificare scrittura e filesystem comune con la radice",
+            "RESTORE_IN_PROGRESS": "riprendere ripristina con gli stessi percorsi e impronta",
+            "RESCUE_INVENTORY": "verificare versione del clone e distinta della copia",
+            "PRIVATE_IDENTITY": "controllare custodia e permessi della chiave esterna",
+            "MANIFEST_PIN": "confrontare la copia con il pin custodito separatamente",
+            "PC_TOOLS": "verificare la disponibilità di age, ssh e scp nella sessione del custode",
+            "PC_TIMER_CONFLICT": "verificare le unità della generazione senza sovrascriverle",
+            "DESTINATION_SPACE": "verificare lo spazio disponibile sulla postazione",
+        }.get(detail, action)
+    if isinstance(exc, ValueError) and detail.startswith("Dati non validi in "):
+        detail = "dati non validi"
+    return f"Fase {phase} · controllo {control(exc)} · {detail} · azione {action}."

@@ -14,6 +14,8 @@ from .checks import fresh
 
 LABELS = ("sano", "da guardare", "fermo")
 STALE = 360
+CAPACITY = 16
+RETENTION = 7*86400
 
 
 def date(seconds):
@@ -78,15 +80,22 @@ class Uncertain(Exception):
     """La connessione è caduta e il server potrebbe aver accettato il messaggio."""
 
 
+def validate_mail(config):
+    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", config["host"])
+            or type(config.get("port", 465)) is not int or not 1 <= config.get("port", 465) <= 65535):
+        raise ValueError
+    for field in ("From", "To"):
+        if not re.fullmatch(r"[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+", config[field]):
+            raise ValueError
+
+
 def deliver(config, text, *, message_id):
+    validate_mail(config)
     msg = EmailMessage()
     msg["Message-ID"] = message_id
     msg["Subject"] = "OUF · variazione dello stato del sito"
     for field in ("From", "To"):
-        address = config[field]
-        if not re.fullmatch(r"[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+", address):
-            raise ValueError
-        msg[field] = address
+        msg[field] = config[field]
     msg.set_content(text)
     # Relay SMTP TLS implicito con certificato verificato, senza password locali.
     server = smtplib.SMTP_SSL(config["host"], config.get("port", 465),
@@ -110,9 +119,42 @@ def message(lines, opened, closed):
 def apply_events(active, item):
     if active.keys() & item["opened"].keys() or not set(item["closed"]) <= active.keys():
         raise ValueError
+    if not item.get("renewed", {}).keys() <= active.keys():
+        raise ValueError
+    active.update(item.get("renewed", {}))
     active.update(item["opened"])
     for key in item["closed"]:
         del active[key]
+
+
+def compact(data, now, active):
+    # La testa può avere già raggiunto il relay. Solo la coda non tentata
+    # può cambiare identità. Conservare anche i rientri fra due aperture.
+    pending = data["pending"]
+    if len(pending) < 2 or (len(pending) <= CAPACITY and
+                            pending[1].get("at", 0) > now-RETENTION):
+        return
+    before = data["sent"].copy()
+    apply_events(before, pending[0])
+    counts = {}
+    for item in pending[1:]:
+        for key, n in item.get("changes", dict.fromkeys([*item["closed"], *item["opened"]], 1)).items():
+            counts[key] = counts.get(key, 0) + n
+    lines = ["Variazioni accorpate per causa"]
+    for key, n in sorted(counts.items()):
+        status = "rientrato"
+        if key in active:
+            row = data["rows"].get(key)
+            status = "aperto dal "+date(active[key])
+            if row:
+                status += " · "+row["cause"]
+        lines.append(f"{key} · {n} variazioni · {status}")
+    item = message(lines, {k:active[k] for k in active.keys()-before.keys()},
+                   sorted(before.keys()-active.keys()))
+    # Anche un episodio riaperto deve trasferire la nuova data di inizio.
+    item.update(at=now, changes=counts, renewed={k:active[k] for k in active.keys() & before.keys()
+                                               if active[k] != before[k]})
+    pending[1:] = [item]
 
 
 def enqueue(data, now, enabled):
@@ -127,7 +169,10 @@ def enqueue(data, now, enabled):
     if opened or closed:
         lines = ["apertura · "+render(k, rows[k]) for k in opened]
         lines += [f"chiusura · {k} dal {date(active[k])}, rientrato il {date(now)}" for k in closed]
-        data["pending"].append(message(lines, opened, closed))
+        item = dict(message(lines, opened, closed), at=now)
+        data["pending"].append(item)
+        apply_events(active, item)
+    compact(data, now, active)
 
 
 def update(path, results, samples, now, mail):
@@ -151,6 +196,7 @@ def update(path, results, samples, now, mail):
         old["sent"] = {}
     data = dict(at=now, rows=rows, samples=samples, sent=old["sent"], pending=pending,
                 mail="attiva" if mail else "spenta", retry=old["retry"] if pending else 0)
+    data["delay"] = old.get("delay", 0) if pending else 0
     enqueue(data, now, bool(mail))
     save(path, data)
     if not mail or now < data["retry"]:
@@ -160,10 +206,11 @@ def update(path, results, samples, now, mail):
         try:
             mail(item["text"], message_id=item["id"])
         except (Uncertain, OSError, ValueError, TypeError, KeyError):
-            data["retry"] = now+900
+            data["delay"] = min(3600, max(900, 2*data["delay"]))
+            data["retry"] = now+data["delay"]
             save(path, data)
             return
         apply_events(data["sent"], item)
         pending.pop(0)
-        data["retry"] = 0
+        data["retry"] = data["delay"] = 0
         save(path, data)

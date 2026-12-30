@@ -295,13 +295,17 @@ class Bench:
             code, value = self.vm.ssh("collaudo", "prova", timeout=2760) if probing else self.vm.ssh("collaudo", timeout=350)
             if code == 255:
                 return 75
-            require(code in (0, 2, 75))
+            require(code in (0, 2, 3, 75))
             doc = json.loads(value)
             counts = doc["conteggi"] if probing else doc
             require(type(counts) is list and len(counts) == 9 and all(
                 type(row) is list and len(row) == 3 and all(type(n) is int and 0 <= n < 1000000 for n in row)
                 for row in counts))
-            require(code == (2 if any(r[1] for r in counts) else 75 if any(r[2] for r in counts) else 0))
+            if probing and any(r[2] for r in counts) and not any(r[1] for r in counts):
+                require(code == (75 if doc["attese"] else 3 if doc["incomplete"] else 0))
+            else:
+                require(code in ((2,) if any(r[1] for r in counts) else
+                                 (3, 75) if any(r[2] for r in counts) else (0,)))
             require(any(sum(row) for row in counts))
             areas = ("Distinta", "Ruoli e permessi", "Rotte", "Certificati", "Grant database",
                      "Token", "Deposito e reti", "Segreti", "Percorso umano")
