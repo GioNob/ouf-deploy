@@ -36,7 +36,15 @@ Non c'è una capacità disco universale. Misura su una macchina di prova lo spaz
 
 La consegna automatica installa **Keycloak locale**. PostgreSQL ospita le cinque banche applicative e quella delle identità. Per questa scelta prosegui alla [versione](#versione).
 
-**IAM esistente.** Imposta `iamKind` a `existing-iam` e `tls.iam` al nome del gestore, raggiungibile in HTTPS sulla porta 443. Caddy serve soltanto il nome API. Il gestore conserva DNS, TLS e recupero di IAM. Per questo percorso servono le API amministrative e OAuth compatibili con Keycloak. Prima della raccolta ottieni i JSON privati del profilo e della fotografia, poi verifica la ricevuta.
+**IAM esistente.** Imposta `iamKind` a `existing-iam` e `tls.iam` al nome del gestore, raggiungibile in HTTPS sulla porta 443. Caddy serve soltanto il nome API. Il gestore conserva DNS, TLS e recupero di IAM. Per questo percorso servono le API amministrative e OAuth compatibili con Keycloak.
+
+Prepara il modello del passo 1 e compila generazione, zona, nomi TLS, realm, tenant, callback e ruoli prima di compilare `iamExternal`. Dalla radice del clone genera la tabella per il gestore anche se mancano ancora profilo e fotografia.
+
+```sh
+python3 -B -m scripts.a5.iam_esterno "$PARAMETRI"
+```
+
+Usa `generation` come `installationId`. Confronta issuer, origine e audience del Gateway, tutti gli ID `client.*`, flussi, ruoli e callback. Rigenera la tabella se cambi i parametri. Prima della raccolta ottieni i JSON privati del profilo e della fotografia, poi verifica la ricevuta.
 
 ```sh
 umask 077
@@ -324,7 +332,9 @@ Il servizio systemd `ouf-primo-accesso-<primi 16 caratteri dell’impronta del p
 python3 -I -B "$INGRESSO" "$SERVIZI" verifica
 ```
 
-Per `verifica`, 0 indica cambio verificato, 3 password iniziale revocata, 4 nessuna procedura e 75 attesa. Se IAM è irraggiungibile, il servizio ritenta la verifica o la revoca. Prima di considerarla conclusa controlla l'esito. In caso di interruzione o scadenza ripeti `persona --senza-posta` con lo stesso file anagrafico. L'indirizzo resta da verificare. Quando il relay è pronto, anche dopo l'installazione, ripeti `persona` come sotto per inviare solo la verifica dell'indirizzo.
+Per `verifica`, 0 indica cambio verificato, 3 password iniziale revocata, 4 nessuna procedura e 75 attesa. Se IAM è irraggiungibile, il servizio ritenta la verifica o la revoca.
+
+Ogni attesa del browser dura **5 minuti**. Se termina con 75, chiudi la vecchia pagina, controlla il tunnel e ripeti lo stesso comando di accesso (`bootstrap` o `chatbot`). Apri il nuovo login senza rigenerare la password. I **15 minuti** decorrono dalla prima emissione e non ripartono. Con 0 usa la password scelta dalla persona. Con 75 e credenziale ancora valida usa quella iniziale. Alla scadenza attendi la verifica della revoca. Con 3 ripeti `persona --senza-posta` o `aggiungi --senza-posta` con lo stesso file anagrafico. L'indirizzo resta da verificare. Quando il relay è pronto, anche dopo l'installazione, ripeti `persona` come sotto per inviare solo la verifica dell'indirizzo.
 
 #### Con la posta
 
@@ -412,6 +422,8 @@ Con ingresso pubblico verifica anche `phase` in `$SITO/journal/tls-pubblico.json
 
 ### 11. Collega il chatbot della persona
 
+Dopo una rotazione della CA interna, `aggiungi`, `chatbot` e `grafo` controllano il giornale del rinnovo, la CA attiva e le ancore del truststore. Lascia intatte le copie iniziali nell’inbox e presso l’autorità. Se il passaggio è in corso e ricevi 75, ripeti lo stesso comando. In caso di discordanza verifica `ouf-certificati stato` e la ricevuta della generazione.
+
 Dopo l’apertura del Gateway riapri il tunnel del passo 7. Prepara `ALTRA_PERSONA` nel formato del passo 7 con username e indirizzo nuovi. Per la prova CSV scegli `titolare` e verifica il gruppo di capacità condivise. Imposta `UTENTE` allo username di questa persona.
 
 ```sh
@@ -430,9 +442,11 @@ printf '%s\n' '{"view":"SUMMARY"}' > "$ARGOMENTI"
 python3 -I -B "$INGRESSO" "$SERVIZI" chatbot --utente "$UTENTE" --strumento "$LETTURA" --argomenti "$ARGOMENTI"
 ```
 
-Su un sito vuoto attendi una risposta con zero valori dubbi (`DOUBTS_NONE`). Se esistono dubbi vedrai i conteggi autorizzati. Una risposta vuota o un errore non conferma la lettura. Non serve decidere nulla in THS.
+Questa è la **prova OAuth/MCP**. Confronta il riepilogo stampato con `summary` in `chatbot.verificato.json`. Trovi i conteggi autorizzati `valueCount` e `rowCount`, senza valori delle celle. Su un sito vuoto entrambi sono zero (`DOUBTS_NONE`). Con 75 ripeti il comando. Una risposta vuota o un errore non conferma la lettura. Non serve decidere nulla in THS.
 
 Il comando confronta i metadati OAuth con il Gateway e la politica, prepara `$SITO/servizi/persone/$UTENTE/connettore.json` e verifica il client tramite accesso personale nel browser, `tools/list` e `tools/call`. Attendi la lettura riuscita e chiudi il tunnel. Questa prova usa il ritorno temporaneo locale. Controlla `chatbot.verificato.json` nella stessa directory. Ometti `--utente` solo per la prima persona, le cui ricevute restano in `$SITO/servizi/`.
+
+**Prova nel chatbot reale.** Completa anche questi passaggi e confronta i due conteggi a parità di persona e dati.
 
 1. Nel pannello amministrativo del chatbot crea un connettore MCP remoto con OAuth 2.0 e client riservato. Assicurati che dal prodotto siano raggiungibili via HTTPS sia il Gateway sia IAM e che le catene TLS siano riconosciute.
 2. Importa `connettore.json` nella configurazione protetta del prodotto. Se non supporta l'importazione, usa il gestore dei segreti del prodotto per trasferire `client_secret`. Non stampare il file e non incollarlo nella conversazione.
@@ -483,7 +497,24 @@ A02,Via Inventata 2,001272,nota due
 1. Dal chatbot chiedi di caricare e analizzare il file. Apri il selettore HTTPS di `source.file.upload`, controlla l'anteprima e conferma una volta. Se perdi la risposta chiedi lo stato con `source.file.upload.status`. Conserva gli identificativi della pratica.
 2. Segui i passi proposti. Scegli `CLV/Address`, una riga per indirizzo, `codice_lotto` come chiave locale e `CLV/fullAddress` per l’indirizzo. Associa `comune` a `CLV/hasCity` e al vocabolario `https://w3id.org/italia/controlled-vocabulary/territorial-classifications/cities`. Prima di confermare verifica che il catalogo attivo risolva `001272` in Torino e che il piano includa la regola del vocabolario. Escludi la nota. La persona autorizzata controlla accessi e dati nella scheda di `/trusted-human/onboarding/` e conferma la revisione corrente. Chiedi l'esecuzione e riprendi la stessa pratica se c'è attesa.
 3. Chiedi di cercare gli oggetti della sorgente con `urban.object.search`. Verifica `VISIBLE`, due righe accettate, assenza della nota e corrispondenza dei valori. Registra `sourceId`, `publicationRef`, `lotId`, `sequenceNo`, `visibleHash` e `count`. Controlla anche `heldRows`. Se la chat richiede `RECHECK`, verifica le anomalie nella scheda THS e prosegui sulla stessa revisione e ricevuta. Riapri la stessa ricerca e confronta la ricevuta. Se il conteggio cambia verifica gli scarti. Non caricare nuovamente il file.
-4. Mantieni privata la prova. Un'eventuale pubblicazione su Internet richiede una decisione distinta del titolare su `/trusted-human/published-data/`.
+4. Il lotto è ancora privato. Per fermarti qui chiudi la scheda. Per pubblicarlo segui la procedura separata qui sotto.
+
+**Primo CSV pubblico su Internet.** Usa soltanto dati sintetici autorizzati. Il titolare decide nella pagina THS. Per il confronto finale salva dai dettagli di rete del browser solo i corpi JSON delle risposte indicate, senza intestazioni, cookie o esportazioni della sessione.
+
+1. Apri sul dominio API `/trusted-human/published-data/?practice=<practiceRef>`. Controlla la pratica, le due righe e la corrispondenza di `state.bundleRef` con `publicationRef` nella risposta di `api/open-data?practice=<practiceRef>&refresh=true`. Se è già pubblicata, verifica quella versione.
+2. Nella scheda Internet scegli un nome URL libero e stabile, titolo, descrizione, ufficio responsabile, tema territoriale e frequenza irregolare. Valuta destinazione territoriale, dati ad alto valore e rischi per persone e organizzazioni. Scegli solo colonne OPEN non personali, per esempio `indirizzo` e `comune` se autorizzate. Verifica intestazioni e avvisi di localizzazione. Escludi la nota interna. Se una colonna è riservata lascia invariato il suo accesso.
+3. Prepara la bozza nella pagina (`api/open-data/prepare`). Conserva la ricevuta con `commandId`. Controlla `ready`, due righe, zero escluse e zero da decidere. Apri l’anteprima del file (`api/open-data/preview`, parte `FILE`). Salva la risposta completa con `nextCursor` vuoto. Confronta `draftHash` con la bozza, poi verifica intestazioni, ID, entrambi gli indirizzi, riferimenti del Comune e assenza delle note.
+4. Il titolare può fermarsi. Solo se approva la scheda corrente conferma nella pagina (`api/open-data/decide`). Conserva `cardHash`, `draftHash` e la ricevuta della decisione con il suo `commandId`. Se la scheda cambia rifai l’anteprima. Se perdi la risposta aggiorna la stessa pratica prima di qualsiasi altra azione.
+5. Aggiorna la scheda finché lo stato è `ACTIVE`. Salva la risposta completa di `api/open-data` con `state.published`. Da Internet in una finestra senza sessione apri l’URL pubblicato `https://<dominio API>/opendata/<nome>` e scarica `dati.csv` da quel percorso. Controlla HTTP 200 e tipo `text/csv`. Trasferisci in modo riservato sul server i due JSON e il CSV originale, file root 0600. Imposta i tre percorsi assoluti, `NOME` al nome URL e `BUNDLE` alla `publicationRef` del lotto.
+
+Imposta `BOZZA` al `draftHash` annotato al momento della decisione.
+
+```sh
+python3 -I -B "$INGRESSO" "$SERVIZI" internet --nome "$NOME" --bundle "$BUNDLE" --bozza "$BOZZA" \
+  --stato "$STATO" --anteprima "$ANTEPRIMA" --csv "$CSV" --righe 2 --escluse 0
+```
+
+Conserva l’esito `ACTIVE`, URL, conteggi e SHA256 insieme alle ricevute. Il comando confronta intestazione e ogni cella del file scaricato con l’anteprima. Con 75 aggiorna lo stato e ripeti il controllo. Con 2 confronta versione, scarti e file prima di proseguire.
 
 **Distribuzione dei vocabolari.** `grafo` confronta Semantic, UDP e Ingestion. Non conta le righe del lotto. Il kit standard seleziona il solo schema dei Comuni. Se la distinta seleziona altri schemi, la stessa pubblicazione deve avere una regola per ciascuno. In quel caso amplia il campione prima del caricamento. Per verificare la consegna del catalogo, sul server imposta `SOURCE` e `BUNDLE` a `sourceId` e `publicationRef` della ricevuta.
 
@@ -491,7 +522,7 @@ A02,Via Inventata 2,001272,nota due
 python3 -I -B "$CODICE/scripts/a5/ingresso.py" "$SERVIZI" grafo --source "$SOURCE" --bundle "$BUNDLE"
 ```
 
-Il comando prepara insieme i lettori di Semantic, UDP e Ingestion. Cerca `Doppia lettura confermata` dopo il ritiro. Con 75 ripeti lo stesso comando. Dopo un arresto forzato ripetilo appena possibile per ritirare eventuali privilegi residui prima della nuova lettura. I login scadono entro 30 minuti. Con 2 esamina input e generazione. [Controllo della ricevuta applicativa](../tests/integration/prova_percorso.py).
+Il comando verifica la distinta iniziale e la ricevuta corrente `ontopia-updates/release.json`, anche dopo il rinnovo settimanale. Confronta la generazione e la pubblicazione attiva con i dati letti in Semantic, UDP e Ingestion. Cerca `Doppia lettura confermata` dopo il ritiro dei lettori. Con 75 ripeti lo stesso comando. Dopo un arresto forzato ripetilo appena possibile per ritirare eventuali privilegi residui prima della nuova lettura. I login scadono entro 30 minuti. Con 2 esamina input e generazione. [Controllo della ricevuta applicativa](../tests/integration/prova_percorso.py).
 
 ### Prova generale nel laboratorio isolato
 

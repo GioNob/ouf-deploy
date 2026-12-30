@@ -2,9 +2,30 @@
 from pathlib import PurePosixPath
 import re
 
-from scripts.a5.machine import require
+from scripts.a5.machine import Stop, require
 from tools.iam_profile import plan
 from tools.site_profile import access, authorization
+
+
+def expected(p):
+    from scripts.a5.tls_pubblico import names
+    from tools.site_profile import first_site
+    require(p["iamKind"] == "existing-iam", "Impostare iamKind a existing-iam")
+    api, iam = names(p)
+    rows = dict(installationId=p["generation"], issuer="https://"+iam+"/realms/"+p["realm"],
+                gatewayOrigin="https://"+api, gatewayAudience=first_site.AUDIENCE,
+                tenant=p["tenant"], callback=p["callback"], **{"human.pkce":"S256", "ths.optional":authorization.BOOT})
+    for role, client in first_site.first_clients().items():
+        rows["client."+role] = client
+        rows["flow."+role] = flow(role)
+    rows.update({"role."+k:v for k,v in first_site.first_roles(p).items()})
+    require(all(isinstance(v,str) and v.isprintable() and v.strip() for v in rows.values()),
+            "Completare i parametri del sito, i ruoli e la callback")
+    return rows
+
+
+def flow(role):
+    return "authorization_code" if role in ("human","ths") else "client_credentials"
 
 
 def validate(p):
@@ -68,8 +89,7 @@ def bind(p, site, cfg, media):
             and facts.get(human+"flow") == "authorization_code" and facts.get(human+"pkce") == "S256"
             and facts.get(human+"redirect/"+p["callback"]) is True and facts.get(boot) is True
             and all(facts.get("role/"+name) is True for name in site["authorization"]["roles"].values())
-            and all(facts.get("client/"+client+"/flow") ==
-                    ("authorization_code" if role in ("human","ths") else "client_credentials")
+            and all(facts.get("client/"+client+"/flow") == flow(role)
                     for role, client in a["clients"].items())
             and all(k == boot or not k.endswith("/"+authorization.BOOT) or k.startswith("scope/") for k in facts),
             "IAM esterno, verificare ruoli, client, PKCE, callback e scope temporaneo riservato a THS")
@@ -82,3 +102,19 @@ def bind(p, site, cfg, media):
         docs[name] = e[key]
         cfg["iam"][key] = media+"/"+name
     return docs
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+    cli = argparse.ArgumentParser(description="Valori IAM attesi prima della raccolta")
+    cli.add_argument("parametri",type=Path)
+    args = cli.parse_args()
+    try:
+        rows = expected(json.loads(args.parametri.read_bytes()))
+    except (OSError, ValueError, KeyError, TypeError, Stop):
+        cli.error("Verificare il JSON, iamKind, generazione, nomi TLS, realm, tenant, callback e ruoli")
+    print(f"{'Parametro':32} Valore atteso")
+    for key, value in rows.items():
+        print(f"{key:32} {value}")

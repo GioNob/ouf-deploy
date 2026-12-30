@@ -335,7 +335,19 @@ def consumers(delivery, directory, tenant, source, publications, ing):
     return sorted(required)
 
 
-def verify(args, *, observe=None):
+def graph_delivery(site, service, delivery, active, observe=None):
+    if active is None:
+        actual = publication(site, service, delivery, observe=observe)
+        require(all(delivery[k] == v for k, v in actual.items()), "Verificare la ricevuta del catalogo attivo")
+        return actual
+    policy = dict(delivery["policy"], **{k:active[k] for k in
+                  ("manifestSha256","commit","labelsSha256","licenseSha256")})
+    expected = dict(delivery, policy=policy, initialManifest=delivery["policy"]["manifestSha256"],
+                    frame=active["frame"], baseEpoch=active["baseEpoch"])
+    return publication(site, service, expected, observe=observe, current=active)
+
+
+def verify(args, *, observe=None, active=None):
     batch = load(args.batch)
     delivery = batch["ontopia"]
     require(batch["strategy"] == "D-213", "Richiesta distinta D-213")
@@ -359,14 +371,15 @@ def verify(args, *, observe=None):
                 and receipt["system"] != batch["origin"].get("sourceSystem"), "Ricevuta fuori generazione")
     site = dict(tenant=delivery["tenant"], bootstrapReceipts=receipts)
     params = dict(tenant=site["tenant"], source=args.source, bundle=args.bundle)
-    observed = None
+    observed = previous = None
     for _ in range(2):
-        actual = publication(site, args.semantic, delivery, observe=observe)
-        require(all(delivery[k] == v for k, v in actual.items()), "Rigenerare la distinta per il nuovo catalogo")
+        actual = graph_delivery(site, args.semantic, delivery, active, observe)
+        wait_for(previous is None or actual == previous, "Catalogo cambiato, ripetere la lettura")
+        previous = actual
         pubs = query(args.udp, receipts["udp"], UDP, observe=observe, **params)
         ing = query(args.ingestion, receipts["ingestion"], INGESTION, observe=observe, **params)
-        current = consumers(delivery, directory, site["tenant"], args.source, pubs, ing)
-        require(observed is None or observed == current, "Consegna cambiata alla seconda lettura")
+        current = consumers(actual, directory, site["tenant"], args.source, pubs, ing)
+        wait_for(observed is None or observed == current, "Consegna cambiata, ripetere la lettura")
         observed = current
     return len(observed)
 

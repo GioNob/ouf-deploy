@@ -358,6 +358,22 @@ class Delivery(unittest.TestCase):
         row["prior_ack"] = True
         self.assertEqual(proof()["publicationSetId"], "human")
 
+    def test_graph_current_release(self):
+        row = self.observation()
+        active = dict(self.policy,frameGeneration=3,epoch=2,publicationSetId="new",generation="sha256:gen",
+                      catalogHash=row["live"]["catalog_hash"],frame="frame",baseEpoch=1)
+        row["frame"][1] = row["release"][2] = 3
+        initial = dict(policy=self.policy,frame="first",destinationSha256="callback")
+        site = dict(tenant="tenant",bootstrapReceipts=dict(semantic=dict(status="CREATED")))
+        with patch.object(check,"query",return_value=row):
+            delivery = check.graph_delivery(site,"semantic",initial,active)
+            self.assertEqual(delivery["generation"],active["generation"])
+            self.assertIn(ontopia.CITIES,delivery["indices"])
+            self.assertEqual(initial["frame"],"first")
+            active["generation"]="other"
+            with self.assertRaises(ValueError):
+                check.graph_delivery(site,"semantic",initial,active)
+
     def test_restored_current_release_and_later_human_ack(self):
         row = self.observation()
         row["frame"][1] = row["release"][2] = 4

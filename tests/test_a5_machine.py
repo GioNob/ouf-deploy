@@ -139,11 +139,59 @@ class Machine(unittest.TestCase):
             self.assertTrue((stage/"clients/human").is_file())
             self.assertFalse((stage/"issuer.key").exists())
             self.assertEqual((stage/"clients/identity").read_bytes(), (stage/"identity").read_bytes())
-            with patch.object(m, "private_directory"), patch.object(m, "checked_file", return_value="pin"):
+            with patch.object(m, "private_directory"), patch.object(m, "checked_file",
+                    side_effect=lambda path,*a,**kw:m.seed.digest(path.read_bytes())):
                 m.verify_root(c, base, stage, "plan")
                 (stage/"fingerprint").write_bytes(b"short")
                 with self.assertRaises(m.Stop):
                     m.verify_root(c, base, stage, "plan")
+
+    def test_rotated_trust(self):
+        from tools.cert_autorenew import authority, manager, trust
+        import json
+        old = b"initial"
+        new = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            table = dict(inventory=dict(generation="test",root=str(root),caSha256=m.seed.digest(old)),rows={})
+            tx = dict(role="ca",binding=authority.binding(table),phase=manager.DONE,result="RINNOVATO",
+                      old=m.seed.digest(old),new=m.seed.digest(new))
+            log = dict(caSha256=tx["new"],items=dict(ca=tx))
+            (root/"tls.json").write_text(json.dumps(table))
+            pins = {k:m.seed.digest(old) for k in ("ca.pem","truststore")}
+            ca = root/"authority"
+            ca.mkdir()
+            (root/"inbox").mkdir()
+            for name in pins:
+                for folder in (ca,root,root/"inbox"):
+                    (folder/name).write_bytes(old)
+            proof = m.seed.canonical(dict(plan="plan",files=pins))
+            (root/"machine.json").write_bytes(proof)
+            pin = m.seed.digest((root/"tls.json").read_bytes())
+            def verify():
+                return m.verify_root(dict(generation="test",iamKind="keycloak-ouf"),ca,root,"plan",table_pin=pin)
+            with patch.object(m, "checked_file", side_effect=lambda path,**kw:m.seed.digest(path.read_bytes())), \
+                    patch.object(m,"tls_directory",return_value=root), patch.object(m,"private_directory"), \
+                    patch.object(m,"material_groups",return_value={}), \
+                    patch.object(trust,"store_entries",return_value={m.seed.digest(b"a")}) as entries:
+                initial = verify()
+                (root/"ca.pem").write_bytes(new)
+                (root/"truststore").write_bytes(b"updated")
+                with self.assertRaises(m.Stop):
+                    verify()
+                (root/"giornale.json").write_text(json.dumps(log))
+                self.assertEqual(verify(),initial)
+                self.assertEqual((root/"machine.json").read_bytes(),proof)
+                for name in pins:
+                    self.assertEqual((root/"inbox"/name).read_bytes(),old)
+                    self.assertEqual((ca/name).read_bytes(),old)
+                entries.return_value.add("unapproved")
+                with self.assertRaises(m.Stop):
+                    verify()
+                entries.return_value.remove("unapproved")
+                (root/"ca.pem").write_bytes(old)
+                with self.assertRaises(m.Stop):
+                    verify()
 
     def test_occupied_host_or_stopped_container_blocks(self):
         with patch.object(m.os.path, "lexists", side_effect=lambda p: str(p)=="/var/lib/docker"):

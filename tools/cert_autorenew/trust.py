@@ -1,5 +1,6 @@
 """Aggiorna solo le ancore OUF, lasciando intatte le altre voci del PKCS12."""
 import os
+import json
 from pathlib import Path
 import stat
 
@@ -11,6 +12,62 @@ from .model import PROVE
 from .identity import validate
 from .runtime import require
 from tools.site_profile.expiry import read
+
+
+def transition(table, log, pin):
+    from . import authority as ca, manager
+    tx = log["items"]["ca"]
+    require(tx["role"] == "ca" and tx["binding"] == ca.binding(table))
+    phase = tx["phase"]
+    if phase == manager.DONE:
+        require(tx["result"] in ("RINNOVATO", "RITORNO"))
+        side = "new" if tx["result"] == "RINNOVATO" else "old"
+    elif phase in (ca.CREATE, ca.PRODUCE):
+        if pin in tx.get("priorPins", []) + tx.get("expired", []):
+            raise TimeoutError("Sostituzione dell’autorità in corso, ripetere la lettura")
+        require(pin == ca.active_pin(log, table["inventory"])
+                and pin in {tx[k] for k in ("old","dual","new") if k in tx})
+        return
+    elif phase in (ca.OLD, ca.DISCARD):
+        side = "old"
+    elif phase in (ca.DUAL, ca.DELIVER, ca.ACK, ca.HOLD, ca.PROVE, ca.RETURN, ca.BACK):
+        side = "dual"
+    elif phase in (ca.SINGLE, ca.FINISH):
+        side = "new"
+    elif phase in (ca.TRUST, ca.REMOVE, ca.UNDO, ca.model.REPLACE):
+        raise TimeoutError("Ancore TLS in aggiornamento, ripetere la lettura")
+    else:
+        raise ValueError("Verificare la fase del rinnovo TLS")
+    require(pin == ca.active_pin(log, table["inventory"]) == tx[side])
+
+
+def store_entries(path):
+    from stores import listed, PASSWORD
+    from common import run, Held
+    try:
+        raw = run("KEYTOOL_TRUST", "/usr/bin/keytool", "-J-Duser.language=en", "-J-Duser.country=US",
+                  "-list", "-rfc", "-keystore", path, "-storetype", "PKCS12",
+                  "-storepass", PASSWORD, timeout=60).stdout
+        return set(listed(raw).values())
+    except Held as exc:
+        if str(exc) == "KEYTOOL_TRUST_TIMEOUT":
+            raise TimeoutError from exc
+        raise ValueError("Verificare il truststore del sito") from exc
+
+
+def verify_site(root, generation, table_pin, initial, log):
+    """La CA A5 nasce con una sola ancora. Confrontare anche le voci extra del PKCS12."""
+    from .issue import certs
+    raw = read(root/"tls.json")
+    require(digest(raw) == table_pin)
+    table = json.loads(raw)
+    inv = table["inventory"]
+    require(inv["root"] == str(root) and inv["generation"] == generation and inv["caSha256"] == initial)
+    bundle = read(root/"ca.pem")
+    transition(table, log, digest(bundle))
+    wanted = {certs.fingerprint(match.group()) for match in certs.PEM.finditer(bundle)}
+    require(wanted and not certs.PEM.sub(b"", bundle).strip())
+    require(store_entries(root/"truststore") == wanted)
 
 
 def replace(path, raw):

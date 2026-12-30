@@ -534,16 +534,47 @@ def build_root(c, ca, stage, plan, network_id):
         subnet=c["networks"][c["network"]], previous=c["previous"], secrets=list(ACCESS_SECRETS))))
 
 
-def verify_root(c, ca, root, plan):
+def tls_directory(generation):
+    return Path("/var/lib")/("ouf-"+generation+"-tls")
+
+
+def verify_trust(root, generation, pins, table_pin):
+    from tools.cert_autorenew import trust
+    current = {name:checked_file(root/name, mode=0o444) for name in pins}
+    folder = tls_directory(generation)
+    journal = folder/"giornale.json"
+    if not journal.exists():
+        require(current == pins, "Fiducia TLS diversa dalla CA iniziale, verificare il giornale del rinnovo")
+        return
+    private_directory(folder)
+    checked_file(journal)
+    log = parse(journal.read_bytes())
+    if "caSha256" not in log and current == pins:
+        return
+    if table_pin is None:
+        table_pin = seed.private_record(root/"journal/servizi.json")["done"]["certificati"]
+    checked_file(root/"tls.json")
+    try:
+        trust.verify_site(root, generation, table_pin, pins["ca.pem"], log)
+    except (ValueError, KeyError) as exc:
+        if parse(journal.read_bytes()) != log:
+            raise TimeoutError from exc
+        raise Stop("Verificare inventario, passaggio di autorità e ancore TLS attive") from exc
+
+
+def verify_root(c, ca, root, plan, *, table_pin=None):
     private_directory(root)
     for name in ("journal", "clients", "inbox"):
         private_directory(root/name)
     items = {"machine.json": checked_file(root/"machine.json", mode=0o600)}
-    require(seed.decode((root/"machine.json").read_bytes())["plan"] == plan, "Materiali di un altro piano")
+    original = seed.decode((root/"machine.json").read_bytes())
+    require(original["plan"] == plan, "Materiali di un altro piano")
+    pins = {}
     for name in ("ca.pem", "truststore"):
-        pin = checked_file(ca/name)
-        require(checked_file(root/name, mode=0o444) == checked_file(root/"inbox"/name, mode=0o600) == pin,
-                "Fiducia TLS diversa dalla CA")
+        pins[name] = checked_file(ca/name)
+        require(checked_file(root/"inbox"/name, mode=0o600) == original["files"][name] == pins[name],
+                "Verificare le copie iniziali della fiducia TLS")
+    verify_trust(root, c["generation"], pins, table_pin)
     for name, gid in material_groups(c["iamKind"]).items():
         items[name] = checked_file(root/name, gid, 0o440 if gid else 0o400)
         require((root/name).stat().st_size == (32 if name in ("fingerprint", "csv-semantic")
