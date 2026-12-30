@@ -17,7 +17,9 @@ def download(*args):
 
 
 def collect():
-    artifacts.fetch_publishers(lab.template(functional="--funzionale" in sys.argv), os.environ.pop("GH_TOKEN", ""), hosted="--server" in sys.argv)
+    # The published server kit carries every chosen feature, like the functional rehearsal.
+    functional = bool({"--funzionale", "--server"} & set(sys.argv))
+    artifacts.fetch_publishers(lab.template(functional=functional), os.environ.pop("GH_TOKEN", ""), hosted="--server" in sys.argv)
 
 
 EVENT = re.compile(r"\b(?:ERROR|FATAL|WARN|PANIC|OutOfMemoryError|Permission denied|Connection refused|timeout|"

@@ -52,6 +52,9 @@ def complete(manifest):
             "raccolta.json","codice.bundle","sorgenti/avvio.tar","pacchetti/runner.tgz",
             "pacchetti/docker.tgz","pacchetti/containerd.tgz","ontopia/manifest.json",
             *("immagini/"+role+".tar" for role in ("postgres","apisix","keycloak","m8","weed","etcd","control","caddy"))))
+        if "--verified-meaning-terms" in lock.get("gatewayOptions", ()):
+            # The Gateway expects this service: a kit without it cannot be installed.
+            required.update(("server/immagini/catalog-egress.tar", "server/sorgenti/catalog-egress.json"))
         server_files(plan,rows)
     require(required <= names, "Installazione incompleta")
     delivery = {r["name"]: r for r in rows if r["module"] == "installation"}

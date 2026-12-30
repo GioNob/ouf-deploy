@@ -209,6 +209,10 @@ class Offline(unittest.TestCase):
         manifest["files"] = [row for row in manifest["files"] if row["name"]!="server/inbox/"+m8+".zip"]
         with self.assertRaisesRegex(store.Invalid, "server/inbox"):
             replay.complete(manifest)
+        manifest = store.read(self.kit, replay.complete)
+        manifest["files"] = [row for row in manifest["files"] if "catalog-egress" not in row["name"]]
+        with self.assertRaisesRegex(store.Invalid, "Installazione incompleta"):
+            replay.complete(manifest)
 
     def six_recipes(self, schema):
         lock = json.loads((collect.ROOT / collect.LOCK).read_bytes())
@@ -265,8 +269,9 @@ class Offline(unittest.TestCase):
                     put("server/sorgenti/avvio.tar",tar.getvalue())
                     for role in ("runner","docker","containerd"):
                         put("server/pacchetti/"+role+".tgz",gzip.compress(tar.getvalue()))
-                    for role in ("postgres","apisix","keycloak","m8","weed","etcd","control","caddy"):
+                    for role in ("postgres","apisix","keycloak","m8","weed","etcd","control","caddy","catalog-egress"):
                         put("server/immagini/"+role+".tar",tar.getvalue())
+                    put("server/sorgenti/catalog-egress.json")
                     gateway = jar(1, {"bundle.json": b"{}"})
                     pin = hashlib.sha256(gateway).hexdigest()
                     for prefix in ("server/inbox/","installation/d213/new/inbox/"):

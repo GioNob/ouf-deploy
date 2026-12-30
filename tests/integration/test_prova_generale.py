@@ -3,6 +3,7 @@ from pathlib import Path
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,12 @@ class FirstInstall(unittest.TestCase):
         from tools.site_profile import first_features
         self.assertTrue(lab.template(functional=True)["meaningVerification"])
         self.assertNotIn("meaningVerification",lab.template())
+        import prova_ci
+        for args, live in ((["--server"], True), (["--funzionale"], True), ([], False)):
+            with patch.object(prova_ci.sys, "argv", ["prova_ci.py", "collect", *args]), \
+                    patch.dict(os.environ, GH_TOKEN="t"), patch.object(prova_ci.artifacts, "fetch_publishers") as fetch:
+                prova_ci.collect()
+            self.assertEqual(fetch.call_args.args[0].get("meaningVerification", False), live)
         with patch.dict(first_features.FEATURES, external=(False,*first_features.FEATURES["external"][1:])):
             self.assertEqual(lab.template(functional=True),lab.template())
 

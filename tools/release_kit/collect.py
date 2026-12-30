@@ -196,13 +196,14 @@ def server(entry, cfg, stage, lock):
     git(ROOT,"bundle","create",bundle,"HEAD")
     git(ROOT,"bundle","verify",bundle)
     require(git(ROOT,"bundle","list-heads",bundle)==entry.commit+" HEAD", "Revisione server cambiata")
+    live = cfg.get("meaningVerification", False)
     try:
         saved = saved_images(entry, cfg, proof.public_images(lock))
-        raccolta.export_server(dest, data, cfg, stage, kit.tls.CADDY, saved=saved)
+        raccolta.export_server(dest, data, cfg, stage, kit.tls.CADDY, saved=saved, live=live)
     except (TimeoutError, subprocess.TimeoutExpired):
         raise Wait("Esportazione server in attesa, riprendere registra") from None
     params = kit.model()
-    params.update(runner=True, ambiente="produzione")
+    params.update(runner=True, ambiente="produzione", **({"liveCatalog":{"kit":True}} if live else {}))
     kit.check_raw(params, dest, data, kit.hashes(dest))
     entry.tree(dest, "server", "installazione")
     row, = [r for r in entry.rows if r["name"]=="server/"+kit.RAW]
