@@ -52,7 +52,8 @@ SITE = ("ambiente","custode","runner","generation","zone","dnsName","address","s
 
 
 def model():
-    return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={}, backupRecipient="")
+    return dict(read(HERE/"laboratorio.json"), iamKind="keycloak-ouf", iamExternal={}, postgres={}, csvTerms={},
+                quarantineChannel=False, mandateOwnerPath="", backupRecipient="")
 
 
 class DeliveryError(Stop):
@@ -71,7 +72,8 @@ def normalized(supplied):
     defaults = model()
     mandatory = set(SITE)
     if supplied.get("runner") or supplied.get("ambiente") != "laboratorio":
-        mandatory = defaults.keys() - {"iamKind","iamExternal","tls","postgres","csvTerms","backupRecipient"}
+        mandatory = defaults.keys() - {"iamKind", "iamExternal", "tls", "postgres", "csvTerms",
+                                       "backupRecipient", "quarantineChannel", "mandateOwnerPath"}
     if isinstance(supplied.get("tls"), dict):
         supplied = dict(supplied, tls=tls.MODEL | supplied["tls"])
     if isinstance(supplied.get("zone"), str):

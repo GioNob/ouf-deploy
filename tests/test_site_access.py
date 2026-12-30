@@ -105,6 +105,7 @@ def synthetic(folder, matrix=None, directories=None, *, certificates=False):
             if key in entry:
                 route(a["privateHost"], entry[key].removeprefix(urls["private"]),
                       {"ouf-caller": entry["producer"].lower()}, [entry["scope"]])
+                rows[-1]["body"]["methods"] = ["POST"]
     if not matrix:
         names = "CATALOG VERIFY FIRST_LOT MANDATE READ SNAPSHOT PROBE_MANDATE PROBE_READ PROBE_SNAPSHOT MANIFEST_I ARTIFACT_I_receipt RECHECK"
         matrix = dict(routes={k: dict(method="POST", path="/api/"+k, scope="scope."+k,
@@ -434,7 +435,12 @@ class Access(unittest.TestCase):
 
     def test_batch(self):
         batch = self.build()
-        self.assertEqual(len(load(self.stage/"rotte.json")["routes"]), 16)
+        routes = load(self.stage/"rotte.json")["routes"]
+        self.assertEqual(len(routes), 18)
+        self.assertEqual({(r["producer"], r["recipient"], r["scope"]) for r in routes
+                          if r["operation"] == "QUARANTINE"}, {
+            ("ONBOARDING", "UDP", "ouf.udp.lot.onboarding.quarantine.read"),
+            ("ONBOARDING", "INGESTION_RUNTIME", "ouf.ingestion.onboarding.quarantines.read")})
         m8 = load(self.stage/"m8.json")
         self.assertNotIn("rights", m8)
         self.assertEqual(m8["contract"], "ouf.analysis.batch.installation.v3")
@@ -506,6 +512,17 @@ class Access(unittest.TestCase):
                 mount["sha256"] = d213.sha(props.read_bytes())
         with self.assertRaisesRegex(ValueError, "properties drift"):
             access.check(site, ctx, profiles, stage)
+
+    def test_quarantine_reserved(self):
+        original = access.gateway
+        def mixed(*args):
+            resources = original(*args)
+            for r in resources:
+                if r["body"].get("uri", "").endswith("/operations/quarantines"):
+                    r["body"]["labels"]["ouf-caller"] = "onboarding-or-udp"
+            return resources
+        with patch.object(access, "gateway", mixed), self.assertRaisesRegex(ValueError, "Quarant"):
+            self.build()
 
     def test_missing_gateway_route(self):
         original = access.gateway
@@ -767,4 +784,4 @@ class SiteInventories(unittest.TestCase):
             self.assertEqual(d213.main(["--require-access", str(source), str(dest)]), 0)
             batch = load(dest / "d213.json")
             self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 337)
-            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 16)
+            self.assertEqual(len(load(dest/"rotte.json")["routes"]), 18)

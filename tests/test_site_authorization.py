@@ -621,6 +621,11 @@ class Authorization(unittest.TestCase):
             return load(stage/"authorization.json")
 
         plan = compile_at(self.stage)
+        for scope in ("ouf.ingestion.onboarding.quarantines.read", "ouf.udp.lot.onboarding.quarantine.read"):
+            self.assertEqual([r for r, scopes in plan["scopes"].items() if scope in scopes], ["onboarding"])
+            grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]
+            self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope],
+                             [plan["clients"]["onboarding"]])
         self.assertEqual(plan["confirmations"], 1)
         self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 11)
         self.assertIn("ouf.authorization.bootstrap.superadmin-role="+site["authorization"]["roles"]["amministratore"],

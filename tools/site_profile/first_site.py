@@ -193,6 +193,10 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
         operatorRole=settings["operatorRole"], owner=settings["owner"], renewSeconds=45, iamKind=settings.get("iamKind", "keycloak-ouf"),
         m8Uid=11234, storeSourceSha256=access.STORE_SOURCE,
         codeRoot=code, exchangeSha256=contract.digest(matrix), gateway=cfg["gateway"])
+    csv_config.reminder_properties(settings)
+    for key in ("mandateOwnerPath", "quarantineChannel"):
+        if settings.get(key):
+            a[key] = settings[key]
     if first_features.enabled("certificates"):
         clients["certificates"] = "ouf-certificati"
         a["certificateSettings"] = dict(enabled=True, client=clients["certificates"], gid=19001)

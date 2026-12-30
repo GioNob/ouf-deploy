@@ -644,6 +644,7 @@ class PublishedGateway(unittest.TestCase):
         page = routes[human.REVIEW]
         for verb, suffix in (("GET", "api/x/term-plan"), ("POST", "api/x/term-plan/advance"),
                              ("POST", "api/x/term-plan/decision"), ("GET", "recoveries/api/mandates"),
+                             ("GET", "recoveries/api/reminders"),
                              ("POST", "recoveries/api/quarantine/00000000-0000-4000-8000-000000000001")):
             self.assertTrue(surfaces.covers(page, verb, "/trusted-human/onboarding/"+suffix), suffix)
         for suffix in ("api/x/term-plan/adopt", "recoveries/api/other/x"):
@@ -681,7 +682,10 @@ class PublishedGateway(unittest.TestCase):
             report = Report("prova")
             prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))
             from tools.site_profile import surfaces
-            count = len(surfaces.NEW_SCOPES)
+            count = len(surfaces.NEW_SCOPES) + 2
+            calls = {(c.args[0], c.args[1]) for c in inside.call.call_args_list}
+            self.assertIn(("POST", "/api/internal/v1/ingestion/operations/quarantines"), calls)
+            self.assertIn(("POST", "/api/internal/v1/udp/lot-quarantine/ONBOARDING"), calls)
             self.assertEqual(inside.call.call_count, count)
             self.assertEqual(sum(r["esito"] == BAD for r in report.rows), count if status == 200 else 0)
 

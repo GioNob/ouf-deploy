@@ -7,6 +7,39 @@ Serve un host dedicato con systemd e motore Docker locale. Usare la VM Hyper-V p
 l'avvio del kernel, i mount e la ripresa dopo una perdita di alimentazione. Un container applicativo
 ordinario non offre questi controlli.
 
+## Promemoria mensile delle quarantene
+
+Per le fonti CSV approvate, solo il servizio Onboarding legge i riepiloghi tramite il Gateway privato.
+Il catalogo `catalogue/quarantine-reminder-capabilities.json` dichiara due letture `SERVICE`.
+A5 deriva i permessi di esecuzione, gli scope IAM e i file dei token per le due rotte del modello `$CSV`.
+
+| POST interna | Scope |
+| --- | --- |
+| `/api/internal/v1/ingestion/operations/quarantines` | `ouf.ingestion.onboarding.quarantines.read` |
+| `/api/internal/v1/udp/lot-quarantine/ONBOARDING` | `ouf.udp.lot.onboarding.quarantine.read` |
+
+Onboarding richiede `V135__quarantine_reminder.sql`. In THS il titolare consulta
+`GET /trusted-human/onboarding/recoveries/api/reminders` con la propria sessione.
+Il collaudo si aspetta 403 per il titolare sintetico senza pratiche e verifica il diniego
+delle due POST senza credenziali.
+
+I due parametri facoltativi di `ingressi/parametri.json` sono indipendenti.
+
+* `mandateOwnerPath` è il percorso locale della pagina personale dei mandati, da indicare
+  solo se disponibile sullo stesso sito. Usare segmenti con lettere ASCII, cifre, trattini o
+  trattini bassi, senza query o frammenti. Il valore vuoto omette il collegamento.
+* `quarantineChannel` è `false` per impostazione predefinita. Il promemoria rimane in THS
+  come **Da consegnare**. Con `true`, il controllo preliminare richiede nel JAR Onboarding
+  un solo componente Spring concreto nel pacchetto di Onboarding che implementi direttamente
+  `QuarantineChannel`, annotato con `@Service` o `@Component` e
+  `@ConditionalOnProperty(name="ouf.onboarding.quarantine-channel.enabled", havingValue="true")`.
+  È il contratto di attivazione richiesto da A5 per un adattatore opzionale.
+  Il JAR con la sola interfaccia non abilita l’invio. Il controllo statico non prova la consegna.
+
+La posta di salute invia a un indirizzo fisso. Non inoltrare lì i riepiloghi personali.
+Il fornitore del canale deve verificare i diritti del destinatario, rispettare la scadenza,
+deduplicare per identificativo e impronta e consentire la verifica persistente dell’esito.
+
 ## Come entrano gli utenti
 
 Nella consegna unita compilare `tls` nei parametri di `consegna.py`. Con runner o in produzione partire da tutti i campi di `scripts/a5/laboratorio.json`. Il comando `modello` mostra solo un sottoinsieme.

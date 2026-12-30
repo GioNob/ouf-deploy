@@ -43,7 +43,7 @@ ACTIONS = {
     "authorization": ("permissions.js permissions.css session.js api/proposals/x api/permissions",
                       "api/proposals/x/confirm api/proposals/x/reject api/revocations"),
     "onboarding/recoveries": ("recoveries.js recoveries.css api/quarantine api/discovery api/materialization "
-                              "api/mandates api/materialization/x",
+                              "api/reminders api/mandates api/materialization/x",
                               "api/quarantine/x api/discovery/x api/materialization/x api/mandates/x"),
     "onboarding": ("review.js review.css api/x api/x/term-plan api/x/values api/x/rows api/x/rows/list "
                    "api/practices/x/rows api/practices/x/rows/list row-model/x/lots/y source-api/row-model/x/y",
@@ -193,6 +193,9 @@ def check(site, staging, plan, routes, handlers, service, result):
              for k in ("onboarding", "semantic", "udp", "ingestion")}
     urls = access.origins(site)
     onb = props["onboarding"]
+    reminders = csv_config.flatten(csv_config.reminder_properties(site["access"]))
+    require({k:onb[k] for k in (csv_config.OWNER_PATH, csv_config.CHANNEL) if k in onb} == reminders,
+            "Configurazione dei promemoria discordante")
     client = "spring.security.oauth2.client.registration.ouf-ths."
     require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
             and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")

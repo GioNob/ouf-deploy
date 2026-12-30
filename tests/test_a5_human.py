@@ -119,6 +119,19 @@ class FirstSite(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "certificate-settings"):
             access.transport(s, bundle)
 
+    def test_reminders(self):
+        from tools.site_profile import csv_config
+        self.assertEqual(csv_config.reminder_properties(self.render()["access"]), {})
+        site = self.render(mandateOwnerPath="/mandati/miei/", quarantineChannel=True)
+        self.assertEqual(csv_config.reminder_properties(site["access"]), {
+            "ouf.workflow.ths.mandate-owner-path": "/mandati/miei/",
+            "ouf.onboarding.quarantine-channel.enabled": True})
+        for path in ("//host", "/a/..", "/a?q=x", "https://example.org", "/a\nb"):
+            with self.assertRaises(delivery.kit.DeliveryError):
+                self.render(mandateOwnerPath=path)
+        with self.assertRaises(delivery.kit.DeliveryError):
+            self.render(quarantineChannel="true")
+
     def test_csv_terms(self):
         from tools.site_profile import csv_config
         site = self.render()

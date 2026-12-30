@@ -146,9 +146,10 @@ def review_denials(session):
         "ouf.analysis.mandate.revoke"}
     expect(reserved <= scopes and not reserved.intersection(plan["scopes"]["human"]),
            "Scope della pagina mancante o offerto alla chat")
-    for scope in sorted(reserved):
+    expect(access.quarantine_scopes_reserved(plan["scopes"]), "Riepiloghi non riservati a Onboarding")
+    for scope in sorted(reserved | set(access.QUARANTINE_ROUTES.values())):
         session.patience(lambda: person.authorize(["mcp.connect", scope], session.users[NOBODY], reject=True))
-    session.report.add(1, "permessi delle pagine protette negati alla chat", OK)
+    session.report.add(1, "permessi delle pagine e dei riepiloghi negati alla chat", OK)
 
 
 def review_routes(session):
@@ -187,6 +188,10 @@ def review_routes(session):
         rejected(recovery+kind+"/"+challenge)
     report.add(2, "recuperi operatore e diniego senza CSRF", OK)
     as_user(session.plan["roles"]["titolare"])
+    # The synthetic holder has no quarantines.
+    expect(person.send(recovery+"reminders", expected=(403,)).status_code == 403,
+           "promemoria accessibili a un titolare senza pratiche")
+    report.add(2, "promemoria negati al titolare senza pratiche", OK)
     # The closed browser selector rejects queries. A random challenge has no practice.
     expect(person.send(term+"?probe=1", expected=(400,)).status_code == 400, "query inattesa ammessa")
     probe = person.send(term, expected=(403, 404))

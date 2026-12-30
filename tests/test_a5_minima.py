@@ -189,6 +189,7 @@ class Composition(TestCase):
         self.assertEqual(bootstrap.MCP_INVENTORIES.get(42),
                          "fa26470c2f0bf1fec40226ca361827646fb60d721954c3de8811c1d89aa8e4aa")
         for module, names in (("udp", ["V94__lot_row_quarantine.sql","V96__lake_shadow_verification.sql"]),
+                              ("onboarding", ["V135__quarantine_reminder.sql"]),
                               ("semantic", ["V61__tls_probe_schedule.sql"])):
             d213.required_migrations(module, names)
             for name in names:

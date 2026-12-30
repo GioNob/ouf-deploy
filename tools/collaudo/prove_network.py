@@ -54,12 +54,15 @@ def external(src, report, patience):
 
 def review_denials(rows, inside, domain, report, patience):
     from tools.site_profile.surfaces import NEW_SCOPES
+    from tools.site_profile.access import QUARANTINE_ROUTES
     indexed = {r.id:r for r in rows}
-    for rid, scope in NEW_SCOPES.items():
+    for rid, scope in (NEW_SCOPES | QUARANTINE_ROUTES).items():
         route = indexed.get(rid)
-        point = "comando HUMAN "+rid
+        reminder = rid in QUARANTINE_ROUTES
+        point = ("lettura Onboarding " if reminder else "comando HUMAN ")+rid
         with report.reading(2, point):
-            if not route or not route.internal or route.scopes != [scope]:
+            if (not route or not route.internal or route.scopes != [scope]
+                    or reminder and (route.caller != "onboarding" or route.methods != ["POST"])):
                 report.add(2, point, BAD, "rotta interna o scope mancante")
                 continue
             path = route.path()

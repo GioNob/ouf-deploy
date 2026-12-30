@@ -44,6 +44,8 @@ ORIGIN = {
     "semanticService":"DBA, nome servizio libpq per Semantic",
     "postgres":"DBA, {} per calcolo automatico oppure vincoli interi in memoryMiB, sharedBuffersMiB e maxConnections",
     "rawRetentionDays":"responsabile conservazione, giorni di conservazione dei file, minimo 90",
+    "mandateOwnerPath":"gestore THS, percorso personale locale dei mandati, vuoto per omettere il collegamento",
+    "quarantineChannel":"gestore Onboarding, true solo con adattatore QuarantineChannel nel JAR, altrimenti false",
     "csvTerms":"curatore semantico, {} deriva gli URI dal dominio API oppure namespace, owner-ref, authority-ref",
     "nativeMode":"gestore sorgenti, disabled senza sorgenti native, configured altrimenti",
     "nativeSources":"gestore sorgenti, {} oppure registro per impronta con host e port",
@@ -237,6 +239,7 @@ def errors(p, defaults):
             if clean[key]:
                 fail("tls."+key)
     attempt("rawRetentionDays",lambda: csv_config.retention(p))
+    attempt("mandateOwnerPath",lambda: csv_config.reminder_properties({"mandateOwnerPath":p.get("mandateOwnerPath")}))
     attempt("csvTerms",lambda: csv_config.term_settings(hosts[0],p.get("csvTerms")))
     attempt("nativeSources",lambda: access.native_sources(p.get("nativeSources")))
     if p.get("nativeMode") != ("configured" if p.get("nativeSources") else "disabled"):

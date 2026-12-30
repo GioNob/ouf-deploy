@@ -144,7 +144,8 @@ MCP_REQUIRED = "042_iam_probe.sql"
 
 
 def required_migrations(module, scripts):
-    required = {"udp": {"V94__lot_row_quarantine.sql", "V96__lake_shadow_verification.sql"},
+    required = {"onboarding": {"V135__quarantine_reminder.sql"},
+                "udp": {"V94__lot_row_quarantine.sql", "V96__lake_shadow_verification.sql"},
                 "semantic": {"V61__tls_probe_schedule.sql"}}
     missing = required.get(module, set()).difference(scripts)
     require(not missing, "Migrazioni mancanti " + module + " " + ", ".join(sorted(missing)))
@@ -585,6 +586,8 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
     profiles, databases, inventories = {}, {}, {}
     from . import evidence, endpoints
     managed = ctx is not None and bool(evidence.profiles(site))
+    channel = site.get("access", {}).get("quarantineChannel", False)
+    require(not channel or managed, "QuarantineChannel richiede la verifica del JAR Onboarding")
     mains, handlers = {}, set()
     delivery = {}
 
@@ -609,7 +612,8 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
         databases[module] = db
         def inspect(content):
             if managed:
-                handlers.update(endpoints.inventory(module, content, mains))
+                handlers.update(endpoints.inventory(module, content, mains,
+                                                    quarantine=module == "onboarding" and channel))
             if module == "semantic" and ontopia_policy:
                 inspect_semantic(content)
 

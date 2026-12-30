@@ -29,6 +29,10 @@ POLICY = "authorization.bundle.read"
 IDENTITY = "ouf.udp.identity.attestation.read"
 MANAGE = "ouf.certificate-settings.manage"
 READ = "ouf.certificate-settings.read"
+QUARANTINE_ROUTES = {
+    "row-model-ingestion-quarantines": "ouf.ingestion.onboarding.quarantines.read",
+    "row-model-udp-lot-quarantine-onboarding": "ouf.udp.lot.onboarding.quarantine.read",
+}
 
 
 def origins(site):
@@ -120,7 +124,7 @@ def check_scopes(scopes):
     for scope in scopes:
         require(isinstance(scope, str) and re.fullmatch(r"[a-z][a-z0-9._-]*", scope), "Scope MCP non valido")
         require(scope not in seen, "Scope MCP duplicato "+scope)
-        require(scope not in THS_ONLY | {READ, "authorization.bootstrap", "profile"}
+        require(scope not in THS_ONLY | set(QUARANTINE_ROUTES.values()) | {READ, "authorization.bootstrap", "profile"}
                 and not scope.startswith("ouf.source.analysis.table-review."), "Scope riservato "+scope)
         seen.add(scope)
     return scopes
@@ -373,8 +377,33 @@ def gateway(site, folder, staging, urls, data):
     return after["resources"]
 
 
+def quarantine_scopes_reserved(scopes):
+    return all({role for role, values in scopes.items() if scope in values} == {"onboarding"}
+               for scope in QUARANTINE_ROUTES.values())
+
+
+def check_quarantines(bodies, private_host):
+    expected = {path:rule["scope"] for path, rule in channels.catalogue("$CSV").items()
+                if rule["operation"] == "QUARANTINE"}
+    require(set(expected.values()) == set(QUARANTINE_ROUTES.values()), "Quarantene: scope discordanti")
+    seen = set()
+    for body in bodies:
+        path = body.get("uri")
+        scopes = body.get("plugins", {}).get("openid-connect", {}).get("required_scopes", [])
+        if path not in expected and not set(scopes).intersection(expected.values()):
+            continue
+        labels = body.get("labels", {})
+        require(path in expected and path not in seen and body.get("host") == private_host
+                and labels.get("ouf-exposure") == "internal" and labels.get("ouf-caller") == "onboarding"
+                and body.get("methods") == ["POST"] and body.get("status", 1) == 1
+                and scopes == [expected[path]], "Quarantene riservate al servizio Onboarding")
+        seen.add(path)
+    require(seen == expected.keys(), "Quarantene: rotte mancanti")
+
+
 def route_index(resources, site, data):
     a = site["access"]
+    check_quarantines((r["body"] for r in resources if r["kind"] == "routes"), a["privateHost"])
     by_path = defaultdict(set)
     public = set()
     proof = False
@@ -594,6 +623,7 @@ def prepare(site, folder, staging, uids):
            "statePort installationId timeoutSeconds catalogHash openData control gateway "
            "exchangeSha256 iamKind observation humanScopes reviewOffice eligibleFrom schemaVersion policyVersion "
            "operatorRole owner renewSeconds certificates codeRoot"
+           + "".join(" "+k for k in ("mandateOwnerPath", "quarantineChannel") if k in a)
            + (" csvTerms" if "nativeMode" in a["control"] else "")
            + (" previousGateway" if "modules" in site["origin"] else "")
            + (" certificateSettings" if cert else ""))

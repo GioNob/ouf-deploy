@@ -85,13 +85,14 @@ DRAFT = [
     ("evidence", "semantic", "ouf.onboarding.row-model.evidence.read"),
     ("attest", "semantic", "ouf.onboarding.row-model.attest"),
 ]
+QUARANTINES = {scope: scope.split(".")[1] for scope in access.QUARANTINE_ROUTES.values()}
 OUTBOUND = {
     "onboarding": """ouf.ingestion.lot-preflight.write ouf.ingestion.mapping.check
         ouf.ingestion.onboarding.decisions.write ouf.ingestion.onboarding.withdrawals.write
         ouf.udp.mapping.check ouf.udp.onboarding.decisions.write ouf.udp.onboarding.withdrawals.write
         ouf.udp.onboarding.visibility.write ouf.udp.lot.onboarding.install
         ouf.udp.lot.onboarding.installed.read ouf.udp.lot.onboarding.head.read
-        ouf.udp.onboarding.open-data.write""".split(),
+        ouf.udp.onboarding.open-data.write""".split() + list(QUARANTINES),
     "authorization": """ouf.ingestion.authorization.decisions.write ouf.udp.authorization.decisions.write
         ouf.udp.lot.authorization.installed.read ouf.udp.lot.authorization.head.read""".split(),
 }
@@ -106,7 +107,7 @@ EXECUTION = [(role + ":" + cap, role, cap) for role, caps in (OUTBOUND | READERS
 
 ONBOARDING_CATALOGUES = ("r4a-managed-profile-recovery", "chatbot-source-review-capabilities", "r4a-semantic-human-capabilities",
                  "semantic-table-discovery-capabilities", "file-expiry-capabilities", "codelist-doubts-capabilities",
-                 "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
+                 "quarantine-reminder-capabilities", "row-model-capabilities", "row-model-v2-capabilities", "open-data-capabilities",
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search")
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
@@ -272,6 +273,8 @@ def prepare(site, onboarding, mcp, gateway):
                     and entry["descriptor"]["operation"] == operation, "Certificate capability")
     for cap in sorted(services | humans):
         require(cap in entries, "Capability mancante " + cap)
+        if cap in QUARANTINES:
+            require(entries[cap]["ownerRef"] == QUARANTINES[cap], "Responsabile quarantene "+cap)
         desc = entries[cap]["descriptor"]
         service = cap in services
         require(desc["allowedActors"] == ["SERVICE" if service else "HUMAN"], "Attore " + cap)
@@ -463,6 +466,7 @@ def finish(site, ctx, staging, plan):
     for _, role, cap in DRAFT + EXECUTION:
         scopes[role].add(descriptors[cap]["requiredScope"])
     require(all(BOOT not in values for values in scopes.values()), "Bootstrap permanente")
+    require(access.quarantine_scopes_reserved(scopes), "Quarantene riservate al servizio Onboarding")
     check_exchange(ctx["exchange"], scopes, descriptors)
     plan["scopes"] = {role: sorted(values) for role, values in scopes.items()}
     # Add only what is still missing after the existing access plan.

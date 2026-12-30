@@ -8,6 +8,19 @@ from tools.row_model_profiles import require
 from . import csv_limits as csv, first_features
 
 
+CHANNEL = "ouf.onboarding.quarantine-channel.enabled"
+OWNER_PATH = "ouf.workflow.ths.mandate-owner-path"
+
+
+def reminder_properties(settings):
+    path = settings.get("mandateOwnerPath", "")
+    channel = settings.get("quarantineChannel", False)
+    require(isinstance(path, str) and (not path or re.fullmatch(r"(/[A-Za-z0-9_-]+)+/?", path)),
+            "Percorso personale dei mandati non valido")
+    require(type(channel) is bool, "Canale dei promemoria non valido")
+    return ({OWNER_PATH: path} if path else {}) | ({CHANNEL: True} if channel else {})
+
+
 def retention(site):
     days = site.get("rawRetentionDays", 90)
     require(type(days) is int and days >= 90, "Conservazione RAW inferiore a 90 giorni")
@@ -153,6 +166,7 @@ def properties(site, ctx, role):
                                    client_id=c["identity"], secret_file="/config/identity", ssl_bundle="authorization",
                                    tenant_attribute="tenant_id", actor_attribute="ouf_actor_type", tenant_claim="tenant_id",
                                    timeout_ms=2000, max_bytes=65536))
+        root.update(reminder_properties(a))
         root.update({"spring.ssl.bundle.pem.authorization": tls("authorization"),
                      "server.servlet.session.cookie.secure": True, "server.tomcat.use-relative-redirects": True,
                      "spring.security.oauth2.client.registration.ouf-ths": dict(

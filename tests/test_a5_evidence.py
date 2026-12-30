@@ -19,6 +19,32 @@ from tools.platform_restart.profile import ORDER, READERS
 
 
 class Mappings(unittest.TestCase):
+    def test_quarantine_channel(self):
+        from tools.site_profile.csv_config import CHANNEL
+        def u(n):
+            return n.to_bytes(2, "big")
+
+        root = "it/comune/trieste/ouf/onboarding/"
+        pool = ["RuntimeVisibleAnnotations", "Lorg/springframework/stereotype/Service;",
+                "Lorg/springframework/boot/autoconfigure/condition/ConditionalOnProperty;",
+                "name", CHANNEL, root+"application/QuarantineChannel", root+"Adapter", "havingValue", "true"]
+        annotations = u(2)+u(2)+u(0)+u(3)+u(2)+u(4)+b"["+u(1)+b"s"+u(5)+u(8)+b"s"+u(9)
+        raw = (bytes.fromhex("cafebabe00000041")+u(12)
+               + b"".join(bytes([1])+u(len(s))+s.encode() for s in pool)
+               + b"\x07"+u(6)+b"\x07"+u(7)+u(1)+u(11)+u(0)+u(1)+u(10)+u(0)+u(0)
+               + u(1)+u(1)+len(annotations).to_bytes(4,"big")+annotations)
+
+        def inspect(data):
+            buf = BytesIO()
+            with ZipFile(buf, "w") as jar:
+                jar.writestr("BOOT-INF/classes/"+root+"Adapter.class", data)
+            endpoints.inventory("onboarding", buf.getvalue(), {}, quarantine=True)
+        for data in (b"", raw.replace(b"Service;", b"Unknown;"), raw.replace(b"true", b"nope"),
+                     raw.replace(b"QuarantineChannel", b"DifferentChannelX")):
+            with self.assertRaisesRegex(ValueError, "QuarantineChannel"):
+                inspect(data)
+        inspect(raw)
+
     def test_spring_boot_jar(self):
         # Minimal constant pool, one method, runtime annotations at both levels.
         def u(n, width=2):
@@ -304,6 +330,15 @@ class Readers(unittest.TestCase):
             with self.assertRaises(Stop):
                 sql.grants(batch, module, "a"*64)
 
+    def test_reminder_properties(self):
+        self.site["access"].update(mandateOwnerPath="/mandati", quarantineChannel=True)
+        for role in ("onboarding", "ingestion"):
+            d213.application(self.site, role, self.site["modules"][role], self.stage, [], self.ctx)
+            props = (self.stage/(role+".properties")).read_text().splitlines()
+            for line in ("ouf.workflow.ths.mandate-owner-path=/mandati",
+                         "ouf.onboarding.quarantine-channel.enabled=true"):
+                self.assertEqual(line in props, role == "onboarding")
+
     def test_summary_and_identity(self):
         for role in ("onboarding", "ingestion"):
             d213.application(self.site, role, self.site["modules"][role], self.stage, [], self.ctx)
@@ -382,7 +417,18 @@ class Readers(unittest.TestCase):
         identity["plugins"]["openid-connect"] = dict(required_scopes=[access.IDENTITY])
         (stage/"gateway.json").write_text(json.dumps(bundle))
         handlers = {(role,"POST",target), ("udp","GET",identity["uri"]), ("onboarding","GET","/policy")}
+        handlers.update({("ingestion","POST","/api/internal/v1/ingestion/operations/quarantines"),
+                         ("udp","POST","/api/internal/v1/udp/lot-quarantine/ONBOARDING")})
         return (site,stage,src,artifact,handlers,profiles,extra)
+
+    def test_quarantine_handlers(self):
+        args = self.demo()
+        for handler in list(args[4]):
+            if "quarantine" in handler[2]:
+                args[4].remove(handler)
+                with self.assertRaisesRegex(ValueError, "Endpoint row-model-"):
+                    continuity.check_tools(*args)
+                args[4].add(handler)
 
     def test_composition(self):
         args = self.demo()

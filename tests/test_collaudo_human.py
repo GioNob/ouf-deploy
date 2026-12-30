@@ -67,7 +67,9 @@ class Human(unittest.TestCase):
         from tools.collaudo import pages, prove_access
         from tools.site_profile import human
         session = Mock(plan=dict(roles=dict(operatore="op", titolare="csv"),
-                                  scopes=dict(ths=human.THS_ONLY, human=["mcp.connect"])),
+                                  scopes=dict(ths=human.THS_ONLY, human=["mcp.connect"], onboarding=[
+                                      "ouf.ingestion.onboarding.quarantines.read",
+                                      "ouf.udp.lot.onboarding.quarantine.read"])),
                        users={prove_access.NOBODY:"none", "op":"op", "csv":"csv"},
                        report=Report("prova"), patience=lambda f:f())
         person = session.people
@@ -77,7 +79,14 @@ class Human(unittest.TestCase):
         self.assertLessEqual(set(human.TABLE_ROUTES.values()), {c.args[0][-1] for c in person.authorize.call_args_list})
         for call in person.authorize.call_args_list:
             self.assertTrue(call.kwargs["reject"])
-        self.assertIn("ouf.semantic.propose", {c.args[0][-1] for c in person.authorize.call_args_list})
+        denied = {c.args[0][-1] for c in person.authorize.call_args_list}
+        self.assertIn("ouf.semantic.propose", denied)
+        self.assertLessEqual(set(session.plan["scopes"]["onboarding"]), denied)
+        for role in ("ths", "ingestion", "udp"):
+            with patch.dict(session.plan["scopes"], {role:list(session.plan["scopes"].get(role, [])) +
+                                                     session.plan["scopes"]["onboarding"]}):
+                with self.assertRaises(Drift):
+                    pages.review_denials(session)
         for leak in (True, False):
             posted = []
             def reply(url, method="GET", **kwargs):
@@ -87,6 +96,8 @@ class Human(unittest.TestCase):
                     posted.append(url)
                     status = 200 if leak else 403
                 elif actor == "none" and url.endswith(("quarantine", "discovery", "materialization")):
+                    status = 403
+                elif url.endswith("/reminders") and actor == "csv":
                     status = 403
                 elif "term-plan" in url:
                     status = 400 if "?" in url else 404
@@ -99,6 +110,8 @@ class Human(unittest.TestCase):
                     pages.review_routes(session)
             else:
                 pages.review_routes(session)
+                self.assertIn(person.public+"/trusted-human/onboarding/recoveries/api/reminders",
+                              [c.args[0] for c in person.send.call_args_list])
                 self.assertEqual(len(set(posted)), 7+len(human.TABLE_ROUTES))
                 self.assertEqual(any("/table-review/" in url for url in posted), bool(human.TABLE_ROUTES))
         session.plan["scopes"]["human"].append("ouf.semantic.proposal.read")

@@ -205,6 +205,8 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
         else:
             if role == "onboarding":
                 token(site, staging, plan, role, "udp-identity", access.IDENTITY, mounts["/tokens"])
+                for scope in access.QUARANTINE_ROUTES.values():
+                    token(site, staging, plan, role, "csv/"+scope, scope, mounts["/tokens"])
                 props = (staging/"onboarding.properties").read_text().splitlines()
                 require("ouf.onboarding.udp-identity.token-file=/tokens/onboarding/udp-identity" in props
                         and "ouf.onboarding.udp-identity.gateway-url="+access.origins(site)["public"] in props,
@@ -332,6 +334,8 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
     require(not failures, "Strumenti ACTIVE incompleti\n"+"\n".join(failures))
     route("mcp-authorization-policy-bundle-read", "onboarding", "GET")
     route("onboarding-identity-preflight-read", "udp", "GET")
+    for rid, scope in access.QUARANTINE_ROUTES.items():
+        route(rid, authorization.QUARANTINES[scope], "POST")
     identity = routes["onboarding-identity-preflight-read"]
     service_grant("onboarding", access.IDENTITY, "identity-preflight")
     require(identity["labels"]["ouf-source-onboarding-workload"] == clients["onboarding"]

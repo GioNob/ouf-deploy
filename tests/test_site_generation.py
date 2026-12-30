@@ -330,6 +330,8 @@ def example(root, directories=None, *, certificates=False):
             body, layer = io.BytesIO(), io.BytesIO()
             with zipfile.ZipFile(body, "w") as archive:
                 files = {"migration/V1__init.sql": script(i)}
+                if name == "onboarding":
+                    files["migration/V135__quarantine_reminder.sql"] = script(135)
                 if certificates and name == "onboarding":
                     files["migration/V122__certificate_settings.sql"] = script(122)
                 if name == "udp":

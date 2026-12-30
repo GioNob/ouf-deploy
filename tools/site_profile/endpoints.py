@@ -54,7 +54,10 @@ def reference_guard(pool, refs, owner, code):
             and code["tick"].startswith(b"\x2a\xb4"+field+bytes.fromhex("9a0004b1")))
 
 
-def annotations(raw, *, feed=False):
+CHANNEL_INTERFACE = "it/comune/trieste/ouf/onboarding/application/QuarantineChannel"
+
+
+def annotations(raw, *, feed=False, adapters=None):
     stream = BytesIO(raw)
 
     def number(n=2):
@@ -110,15 +113,15 @@ def annotations(raw, *, feed=False):
         if tag == 1:
             pool[n] = stream.read(number()).decode("utf-8", "replace")
         else:
-            if feed and tag in (7, 8, 9, 10, 11, 12):
+            if (feed and tag in (7, 8, 9, 10, 11, 12)) or (adapters is not None and tag == 7):
                 refs[n] = (tag, *(number() for _ in range(widths[tag]//2)))
             else:
                 stream.seek(widths[tag], 1)
         n += 2 if tag in (5, 6) else 1
-    number()
+    flags = number()
     owner = number()
     number()
-    stream.seek(2*number(), 1)
+    interfaces = [number() for _ in range(number())]
     for _ in range(number()):
         number(6)
         attributes()
@@ -129,6 +132,13 @@ def annotations(raw, *, feed=False):
         number()
         methods.append(attributes(pool.get(method)))
     cls = attributes()
+    if adapters is not None and not flags & 0x0400 and any(pool[refs[i][1]] == CHANNEL_INTERFACE for i in interfaces):
+        from .csv_config import CHANNEL
+        condition = cls.get("Lorg/springframework/boot/autoconfigure/condition/ConditionalOnProperty;", {})
+        require(any("Lorg/springframework/stereotype/"+kind+";" in cls for kind in ("Service", "Component"))
+                and condition == {"name": [CHANNEL], "havingValue": "true"},
+                "QuarantineChannel: verificare componente e condizione di attivazione")
+        adapters.append(pool[refs[owner][1]])
     if feed:
         check_reference_condition(cls, reference_guard(pool, refs, owner, code))
     return cls, methods
@@ -138,7 +148,8 @@ def paths(mapping):
     return mapping.get("value", mapping.get("path", [""]))
 
 
-def inventory(module, content, mains):
+def inventory(module, content, mains, *, quarantine=False):
+    adapters = []
     found = set()
     reader = next((p for p in PROFILES.values() if p.module == module), None)
     root = "BOOT-INF/classes/"
@@ -167,6 +178,8 @@ def inventory(module, content, mains):
             if not name.startswith(root) or not name.endswith(".class"):
                 continue
             raw = jar.read(name)
+            if quarantine and CHANNEL_INTERFACE.encode() in raw:
+                annotations(raw, adapters=adapters)
             if b"PostMapping;" not in raw and b"GetMapping;" not in raw:
                 continue
             cls, methods = annotations(raw)
@@ -181,4 +194,7 @@ def inventory(module, content, mains):
                             for suffix in paths(spec):
                                 path = (base.rstrip("/")+"/"+suffix.lstrip("/")).rstrip("/")
                                 found.add((service, verb.upper(), path))
+    if quarantine:
+        require(len(adapters) == 1 and adapters[0].startswith("it/comune/trieste/ouf/onboarding/"),
+                "QuarantineChannel: adattatore Onboarding assente o ambiguo")
     return found
