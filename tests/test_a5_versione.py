@@ -124,6 +124,18 @@ class Versione(unittest.TestCase):
                             redirect_stdout(io.StringIO()):
                         artifacts.complete_image(path, "control")
 
+    def test_immagine_costruita_prima_dei_moduli_java(self):
+        # Docker skips the content of base layers already unpacked by a loaded image.
+        steps = []
+        lock = dict(runs=dict(udp=["u"], gateway=["g"], semantic=["s"]))
+        names = ("preflight", "hosted_bundle", "bundle", "media_types", "storage", "snapshot", "save")
+        with patch.multiple(artifacts, LOCK=lock, CI=self.root/"ci", TOKEN="", docker=lambda *a, **k: "",
+                            publisher=lambda cfg, role, *coords: steps.append(role),
+                            control_image=lambda cfg: steps.append("control"),
+                            **{name: lambda *a, **k: None for name in names}):
+            artifacts.fetch_publishers({}, "token")
+        self.assertEqual(steps, ["gateway", "control", "udp", "semantic"])
+
     def test_importa(self):
         delivery.Delivery.setUp(self)
         source = self.root/"versione"

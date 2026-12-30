@@ -692,7 +692,12 @@ def fetch_publishers(cfg, token, *, hosted=False):
     CI.mkdir(parents=True, exist_ok=True)
     try:
         preflight(hosted=hosted)
-        for role, coords in LOCK["runs"].items():
+        # Docker does not download again the content of base layers that a loaded image already unpacked: an image
+        # built after the Java modules would be saved empty. The only built image comes before them.
+        runs = dict(LOCK["runs"])
+        publisher(cfg, "gateway", *runs.pop("gateway"))
+        control_image(cfg)
+        for role, coords in runs.items():
             publisher(cfg, role, *coords)
         if hosted:
             print("Verifica del bundle Gateway pubblicato per il runner GitHub", flush=True)
@@ -700,7 +705,6 @@ def fetch_publishers(cfg, token, *, hosted=False):
         else:
             bundle(cfg)
         media_types(cfg)
-        control_image(cfg)
         etcd = "quay.io/coreos/etcd:v3.5.21"
         docker("pull", "--platform=linux/amd64", etcd, timeout=300)
         cfg["etcd"] = docker("image", "inspect", "-f", "{{.Id}}", etcd)
