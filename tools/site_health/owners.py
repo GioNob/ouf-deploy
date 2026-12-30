@@ -315,6 +315,11 @@ def projection(module):
     return "ouf_health.ouf_health_attention"
 
 
+# Le funzioni chiamate da una vista girano con i permessi di chi legge. Questa gira
+# con quelli del modulo, così il lettore non riceve alcun accesso alle tabelle.
+FUNCTION = "ouf_health.ouf_health_signals()"
+
+
 def aggregates(module):
     for name, sql in probes(module).items():
         yield name, f"""SELECT code::text AS code,count(*) AS affected,
@@ -340,15 +345,19 @@ def view_sql(module, strict=False):
 DECLARE branches text[] := ARRAY[]::text[]; branch text;
 BEGIN
  {chr(10).join(parts)}
- EXECUTE 'CREATE OR REPLACE VIEW {projection(module)} (code,affected,oldest) WITH (security_barrier=true) AS '
-         || array_to_string(branches,' UNION ALL ');
-END $health$;"""
+ EXECUTE 'CREATE OR REPLACE FUNCTION {FUNCTION} RETURNS TABLE(code text,affected bigint,oldest timestamptz)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS '
+         || quote_literal(array_to_string(branches,' UNION ALL '));
+END $health$;
+REVOKE ALL ON FUNCTION {FUNCTION} FROM PUBLIC;
+CREATE OR REPLACE VIEW {projection(module)} (code,affected,oldest) WITH (security_barrier=true) AS
+ SELECT s.code,s.affected,s.oldest FROM {FUNCTION} s;"""
 
 
 def seal(module):
     # Il proprietario della vista non può riscrivere il sigillo sullo schema.
     source = hashlib.sha256(view_sql(module).encode()).hexdigest()
-    return f"'{source}:'||encode(sha256(convert_to(pg_get_viewdef('{projection(module)}'::regclass,false),'UTF8')),'hex')"
+    return f"'{source}:'||encode(sha256(convert_to(pg_get_viewdef('{projection(module)}'::regclass,false)||pg_get_functiondef('{FUNCTION}'::regprocedure),'UTF8')),'hex')"
 
 
 def verified(module, role):
@@ -363,6 +372,10 @@ def verified(module, role):
  AND c.reloptions=ARRAY['security_barrier=true']
  AND obj_description(n.oid,'pg_namespace')=({seal(module)})
  AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace=n.oid AND oid<>c.oid)
+ AND (SELECT count(*)=1 AND bool_and(p.prosecdef AND p.proowner=c.relowner
+       AND (SELECT array_agg(grantee) FROM aclexplode(p.proacl) WHERE grantee<>p.proowner)=ARRAY[r.oid]
+       AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) WHERE grantee<>p.proowner AND is_grantable))
+      FROM pg_proc p WHERE p.pronamespace=n.oid)
  AND (SELECT array_agg(privilege_type) FROM aclexplode(n.nspacl) WHERE grantee<>o.oid)=ARRAY['USAGE']
  AND EXISTS (SELECT FROM aclexplode(n.nspacl) WHERE grantee=r.oid AND NOT is_grantable)
  AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) WHERE grantee<>c.relowner)

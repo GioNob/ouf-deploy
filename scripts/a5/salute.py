@@ -68,6 +68,7 @@ SELECT format('SET LOCAL ROLE %I',rolname) FROM pg_roles WHERE oid={role} \gexec
 {owners.view_sql(module, strict=strict)}
 REVOKE ALL ON {view} FROM PUBLIC;
 GRANT SELECT (code,affected,oldest) ON {view} TO {user};
+GRANT EXECUTE ON FUNCTION {owners.FUNCTION} TO {user};
 RESET ROLE;
 SELECT format('REVOKE ALL ON SCHEMA ouf_health FROM %I',rolname)
  FROM pg_roles WHERE oid={role} \gexec

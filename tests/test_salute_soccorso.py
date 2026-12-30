@@ -76,7 +76,7 @@ class Operazioni(unittest.TestCase):
             self.assertEqual(owners.projection(module), "ouf_health.ouf_health_attention")
             self.assertEqual(set(owners.probes(module)), set(owners.signals(module)))
             check = owners.verified(module, 123)
-            for item in ("pg_get_viewdef", "relowner", "nspowner", "aclexplode", "attacl"):
+            for item in ("pg_get_viewdef", "pg_get_functiondef", "prosecdef", "relowner", "nspowner", "aclexplode", "attacl"):
                 self.assertIn(item, check)
 
     def test_timer_and_interactive_status(self):
@@ -210,7 +210,7 @@ class Operazioni(unittest.TestCase):
         for module in owners.MODULES:
             sql = readers.health_grants(prove_data.GRANTS, module, {})
             for requirement in ("IS NOT DISTINCT FROM", "shobj_description", "g.sub>0",
-                                "NOT g.is_grantable", owners.projection(module), "pg_auth_members"):
+                                "NOT g.is_grantable", owners.projection(module), owners.FUNCTION, "pg_auth_members"):
                 self.assertIn(requirement, sql)
             self.assertNotIn("checkpoint", sql)
             self.assertEqual(sql.count("("), sql.count(")"))

@@ -110,6 +110,8 @@ def health_grants(statement, module, receipt):
          AND NOT (g.grantee IS NOT DISTINCT FROM {reader} AND NOT g.is_grantable
           AND ((g.class='pg_namespace'::regclass AND g.privilege='USAGE'
                 AND g.nspname IN ('{schema}','ouf_health'))
+           OR (g.class='pg_proc'::regclass AND g.privilege='EXECUTE'
+            AND g.oid=to_regprocedure('{owners.FUNCTION}'))
            OR (g.class='pg_class'::regclass AND g.privilege='SELECT' AND g.sub>0
             AND EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=g.oid AND a.attnum=g.sub
              AND NOT a.attisdropped AND (
