@@ -94,8 +94,9 @@ class SystemUnits(unittest.TestCase):
                 ("Conflict. The container name \"/privato\" is already in use by container \"1\".",
                  "Nome del contenitore già occupato", False),
                 ("unknown flag: --privato", "Opzione del contenitore rifiutata da Docker", False),
-                ("Cannot connect to the Docker daemon at privato",
-                 "Creazione del contenitore rifiutata da Docker", True)):
+                ("", "Creazione del contenitore rifiutata da Docker", True),
+                ("range of CPUs is from 0.01 to 2.00 for \"privato\" in /srv/privato",
+                 "Creazione del contenitore rifiutata da Docker: range of CPUs is from . to . for . in .", True)):
             result = subprocess.CompletedProcess(command, 125, b"", ("Error response from daemon: "+stderr+"\n").encode())
             with patch.object(subprocess, "run", return_value=result), self.assertRaises(Exception) as caught:
                 lab.services.run(*command, wait=True)

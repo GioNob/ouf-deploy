@@ -81,7 +81,8 @@ MESSAGES = {
 }
 
 # What Docker answers when it refuses a container. Only the last name of a missing path may leave, never its place.
-MISSING = r"Percorso da montare assente [a-z0-9][a-z0-9._-]{0,60}"
+MISSING = (r"(?:Percorso da montare assente [a-z0-9][a-z0-9._-]{0,60}|"
+           r"Creazione del contenitore rifiutata da Docker: [A-Za-z,:;. ]{1,120})")
 REFUSALS = (
     (r"no such image", "Immagine del contenitore assente nel motore Docker"),
     (r"does not (?:match|provide) the specified platform|no match(?:ing manifest)? for platform",
@@ -90,6 +91,14 @@ REFUSALS = (
     (r"unknown (?:flag|shorthand)|invalid (?:argument|reference|mount|ip|container name)|conflicting options",
      "Opzione del contenitore rifiutata da Docker"),
 )
+
+
+def wording(text):
+    """Docker's own words for a refusal nobody has met yet. Anything that could be a name or a value becomes a dot."""
+    line = next((s for s in text.splitlines() if s.strip()), "")
+    line = re.sub(r"""(["'`]).*?\1""", " . ", line.rpartition("Error response from daemon:")[2])
+    words = [w if re.fullmatch(r"[A-Za-z]{1,20}[,:;.]?", w) else "." for w in line.split()]
+    return re.sub(r"(?: \.)+(?= |$)", " .", " "+" ".join(words))[1:].strip()[:120]
 
 
 def container_refused(stderr):
@@ -101,7 +110,8 @@ def container_refused(stderr):
     for pattern, message in REFUSALS:
         if re.search(pattern, text, re.I):
             raise Stop(message)
-    raise TimeoutError("Creazione del contenitore rifiutata da Docker")
+    said = wording(text)
+    raise TimeoutError("Creazione del contenitore rifiutata da Docker"+(": "+said if said.strip(". ") else ""))
 
 
 def code(value):
