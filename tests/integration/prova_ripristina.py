@@ -701,7 +701,7 @@ class Interruzioni(unittest.TestCase):
     def test_operator_stop_wins(self):
         cli.save(host.RESUME,self.info["enabled"])
         host.recovery.stopping.return_value = True
-        with patch.object(host,"command",return_value="active"), patch.object(host,"wake") as wake:
+        with patch.object(host,"command",return_value="ActiveState=active"), patch.object(host,"wake") as wake:
             host.restart_until_ready(None)
             wake.assert_not_called()
         self.assertFalse(host.RESUME.exists())
