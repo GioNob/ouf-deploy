@@ -34,18 +34,19 @@ class PostgresProof(unittest.TestCase):
         import hashlib
         import test_postgres_generation as pg
         pins = pg.mcp_checksums()
-        self.assertEqual(len(pins), 42)
-        for count in (38, 39, 40, 42):
+        self.assertEqual(len(pins), 43)
+        for count in (38, 39, 40, 42, 43):
             expected = hashlib.sha256(bytes.fromhex("".join(pins[:count]))).hexdigest()
             self.assertEqual(pg.bootstrap.MCP_INVENTORIES[count], expected)
 
     def test_inventory_matches_packaged_history_including_checksums(self):
         import test_postgres_generation as pg
         with tempfile.TemporaryDirectory() as folder:
-            for version in range(4, 132):
+            count, last = pg.JAVA["onboarding"][2:]
+            for version in range(int(last) - count + 1, int(last) + 1):
                 (Path(folder) / f"V{version}__example.sql").write_bytes(b"SELECT 1;")
             _, rows, _ = pg.java_sql("onboarding", [folder])
-            self.assertEqual((len(rows), rows[-1]["version"]), (128, "131"))
+            self.assertEqual((len(rows), rows[-1]["version"]), (count, last))
             self.assertEqual(pg.java_sql("onboarding", [folder], rows)[1], rows)
             (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 2;")
             with self.assertRaises(ValueError) as error:
@@ -54,8 +55,9 @@ class PostgresProof(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pg.java_sql("onboarding", [folder], rows[:-1])
             (Path(folder) / "V125__example.sql").write_bytes(b"SELECT 1;")
-            (Path(folder) / "V132__future.sql").write_bytes(b"SELECT 1;")
-            future = rows + [dict(rows[-1], version="132", script="V132__future.sql")]
+            version = str(int(last) + 1)
+            (Path(folder) / f"V{version}__future.sql").write_bytes(b"SELECT 1;")
+            future = rows + [dict(rows[-1], version=version, script=f"V{version}__future.sql")]
             self.assertEqual(pg.java_sql("onboarding", [folder], future)[1], future)
 
     def check_failure(self, stderr, expected):

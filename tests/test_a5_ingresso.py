@@ -447,7 +447,7 @@ class Ingresso(unittest.TestCase):
         self.enterContext(patch.object(ingresso.socket,"gethostbyname",return_value="127.0.0.1"))
         self.enterContext(patch.object(ingresso,"callback",return_value=nullcontext("http://localhost:8080/ritorno")))
         self.enterContext(patch.object(ingresso.services,"private",return_value=dict(id="person")))
-        self.enterContext(patch.object(ingresso.HTTPServer,"__new__",side_effect=lambda c,a,h:nullcontext(server(a,h))))
+        self.enterContext(patch.object(ingresso,"Listener",side_effect=lambda a,h:nullcontext(server(a,h))))
         self.assertEqual(ingresso.login(self.host,session,"ths",["admin"],8080),"issued")
         claims["sub"]="other"
         with self.assertRaises(services.Stop):

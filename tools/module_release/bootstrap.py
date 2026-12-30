@@ -151,6 +151,8 @@ MCP_INVENTORIES = {
     40: "858c81898423f635f23c4039fa492628296c82b98736ec546e4b5dec2022bbbc",
     # 041 reconciles reads, 042 creates the singleton under SET LOCAL ROLE.
     42: "fa26470c2f0bf1fec40226ca361827646fb60d721954c3de8811c1d89aa8e4aa",
+    # 043 creates the empty table that remembers when each wait began.
+    43: "80d96b8dc8a92e7a84cb132521710f4156f42f2d673aad775f55ca0f35a06775",
 }
 
 

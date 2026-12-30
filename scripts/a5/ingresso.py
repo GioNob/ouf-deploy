@@ -361,6 +361,16 @@ def reconcile_callbacks(host, session):
             with callback(host,session,role,original,urlsplit(data["redirect"]).port,cleanup=True):
                 pass
 
+class Listener(HTTPServer):
+    def handle_error(self, *args):
+        pass
+
+    def get_request(self):
+        conn, peer = super().get_request()
+        conn.settimeout(5)
+        return conn, peer
+
+
 def login(host, session, role, scopes, port):
     state = secrets.token_hex(32)
     verifier = secrets.token_urlsafe(48)
@@ -391,15 +401,6 @@ def login(host, session, role, scopes, port):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
-
-    class Listener(HTTPServer):
-        def handle_error(self, *args):
-            pass
-
-        def get_request(self):
-            conn, peer = super().get_request()
-            conn.settimeout(5)
-            return conn, peer
 
     loopback = socket.gethostbyname("localhost")
     require(ipaddress.ip_address(loopback).is_loopback, "Correggere la risoluzione di localhost")
