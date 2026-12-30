@@ -109,8 +109,27 @@ def stop_label(label):
         docker("stop", "--time", "40", cid)
 
 
+def typed_columns(content):
+    """Compile against the same verified Spring Boot JAR that will be installed."""
+    from tools.site_profile.csv_limits import TYPED_COLUMNS
+    with tempfile.TemporaryDirectory() as work, zipfile.ZipFile(io.BytesIO(content)) as jar:
+        for name in jar.namelist():
+            if name.startswith("BOOT-INF/classes/") or name.startswith("BOOT-INF/lib/") and name.endswith(".jar"):
+                jar.extract(name, work)
+        # ReaderProcess recognizes BOOT-INF URLs as a packaged Spring application.
+        # Use the exploded classpath for its disposable Excel reader.
+        (Path(work)/"BOOT-INF").rename(Path(work)/"app")
+        cp = os.pathsep.join((".", "app/classes", "app/lib/*"))
+        run("javac", "-J-Xmx128m", "-proc:none", "-cp", cp, "-d", ".", HERE/"TypedColumns.java", cwd=work)
+        result = run("java", "-Xmx128m", "-XX:ActiveProcessorCount=2", "-cp", cp,
+                     "it.comune.trieste.ouf.onboarding.application.TypedColumns", str(TYPED_COLUMNS), cwd=work)
+        require("accettano 512 colonne" in result, "Limite tipizzato CSV o Excel discordante")
+        print(f"Motivo CSV e Excel accettano {TYPED_COLUMNS} colonne. "
+              f"Con {TYPED_COLUMNS+1} colonne il file viene rifiutato. Dividi la tabella in file più piccoli.")
+
+
 def collect(root, source, cfg):
-    artifacts.collect(root, source, cfg, run=run)
+    artifacts.collect(root, source, cfg, run=run, inspect_onboarding=typed_columns)
     # Same derived inventory as the offline kit, alongside the unmodified tracked sources.
     gateway = Path(cfg["sources"]["gateway"])
     save(gateway/"control-endpoints.json", artifacts.control_inventory(cfg))
@@ -601,7 +620,7 @@ def verify_readers(root, batch, observe=None):
 
 
 def publish(root, site, out, stage):
-    """A2 selectors and relay. Only the isolated .test bench also exercises Internet data."""
+    """A2 selectors and relay. Use the ordinary installation policy in both stages."""
     tools = REPO/"tools"
     sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
     try:
@@ -615,14 +634,8 @@ def publish(root, site, out, stage):
     require(ontopia.file_hash(out/"gateway.json") == load(out/"d213.json")["access"]["files"]["gateway.json"],
             "Impronta Gateway")
     resources = bundle["resources"]
-    # Preserve the publisher's opening decision solely for synthetic public data.
-    public = next((r["body"] for r in resources if r["kind"] == "routes" and r["id"] == "public-open-data"), None)
-    require(public and public["labels"]["ouf-exposure"] == "public", "Esposizione open data")
-    status = public.get("status", 1)
     chatbot_routes(bundle, profile["values"], stage, uninstalled_services(root) if stage == "AVVIO" else ())
-    if stage == "APERTO":
-        public["status"] = status
-    relay = foundation.ingress_rows(site, resources)
+    relay = foundation.ingress_rows(site, resources, stage=stage)
     require(relay, "Nessun ingresso pubblico")
     with connect(profile) as (admin, identity):
         require(identity["cid"] == load(root/"gateway.cid"), "Gateway sostituito")
@@ -1045,7 +1058,7 @@ def check(root, site, label, ca):
             raise TimeoutError
 
     checks.update(lettori=lambda:verify_readers(root, load(out/"d213.json")), configurazione_installata=collaudo, postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
-                      site, root/"new", successor=ca),
+                      site, root/"new", successor=ca, initial=True),
                   tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
     missing = []

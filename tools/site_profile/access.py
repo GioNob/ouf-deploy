@@ -14,7 +14,7 @@ from tools.iam_profile import plan
 from tools.module_release import contract, frame_spec
 from tools.row_model_profiles import channels, load, require, fields
 from .generate import _publisher, _write
-from . import evidence, permission
+from . import evidence, permission, first_features
 from .schema import open_data_settings
 from .projections import _open_data_projection
 
@@ -401,8 +401,15 @@ def check_quarantines(bodies, private_host):
     require(seen == expected.keys(), "Quarantene: rotte mancanti")
 
 
+def check_version_routes(resources, private):
+    from tools.privileged_executor.gateway_policy import version_routes_valid
+    require(version_routes_valid(resources, private, first_features.enabled("csvVersion")),
+            "Gateway - rotte o protezioni di ouf.csv-version.v1 discordanti")
+
+
 def route_index(resources, site, data):
     a = site["access"]
+    check_version_routes(resources, a["privateHost"])
     check_quarantines((r["body"] for r in resources if r["kind"] == "routes"), a["privateHost"])
     by_path = defaultdict(set)
     public = set()
@@ -413,7 +420,6 @@ def route_index(resources, site, data):
         body = r["body"]
         labels = body.get("labels", {})
         path = body.get("uri", "")
-        require("ouf-csv-version" not in labels and "/csv-version/" not in path, "CSV version enabled")
         if path == "/mcp":
             functions = body["plugins"].get("serverless-post-function", {}).get("functions", [])
             proof = any("ouf-analysis-batch-start-v2." in f and "tableMandate" in f for f in functions)
@@ -435,19 +441,27 @@ def route_index(resources, site, data):
     return by_path
 
 
+def control_enabled(operation):
+    return operation != "CUSTODY" and (operation != "CSV_VERSION" or first_features.enabled("csvVersion"))
+
+
+def control_file(rule):
+    from .renew import VERSION_FILE
+    return VERSION_FILE if rule["operation"] == "CSV_VERSION" else "csv/" + rule["scope"]
+
+
 def controls(site, urls):
     a = site["access"]
     rows = channels.catalogue("$CSV")
     routes = []
     for path, rule in rows.items():
-        # Optional features, off until qualified: a route must not promise what the module refuses.
-        if rule["operation"] in ("CUSTODY", "CSV_VERSION"):
+        if not control_enabled(rule["operation"]):
             continue
         role = rule["producer"].lower()
         row = {k: rule[k] for k in ("producer", "recipient", "operation", "scope")}
         row.update(tenant=site["tenant"], sourceId="$CSV", url=urls["private"] + path,
                    clientId=a["clients"][role], sslBundle="ingresso" if role == "onboarding" else role,
-                   tokenFile="/tokens/" + role + "/csv/" + rule["scope"])
+                   tokenFile="/tokens/" + role + "/" + control_file(rule))
         if "lookupUrl" in rule["fields"]:
             row["lookupUrl"] = row["url"] + "/lookup"
         if rule["operation"] in ("PREFLIGHT", "CHECK"):
@@ -468,6 +482,12 @@ def tokens(site, index, routes, exchange):
                 scopes[role].add(scope)
     for row in routes["routes"]:
         pair = (row["producer"].lower(), row["scope"])
+        if row["operation"] == "CSV_VERSION":
+            from tools.privileged_executor.gateway_policy import CSV_BASE, CSV_OPERATIONS
+            require(urlsplit(row["url"]).path == CSV_BASE and all(
+                pair in index[a["privateHost"], CSV_BASE+"/"+op] for op in CSV_OPERATIONS if op != "lists"),
+                "Confronto CSV incompleto")
+            continue
         for key in ("url", "lookupUrl"):
             if key in row:
                 require(pair in index[a["privateHost"], urlsplit(row[key]).path], "CSV control route")
@@ -491,6 +511,9 @@ def tokens(site, index, routes, exchange):
              "catalog": "ouf.semantic.row-model.read"}, "authorization": {}}
     for role in CSV:
         files[role].update({"csv/" + s: s for s in sorted(scopes[role])})
+    for row in routes["routes"]:
+        if row["operation"] == "CSV_VERSION":
+            files["onboarding"][control_file(row)] = row["scope"]
     for role, mapping in files.items():
         for value in mapping.values():
             scopes[role].update(value.split())
@@ -747,7 +770,7 @@ def check(site, ctx, profiles, staging):
     require(load(staging / "rotte.json") == controls(site, origins(site)), "CSV routes drift")
     for row in ctx["routes"]["routes"]:
         caller = row["producer"].lower()
-        file = "csv/" + row["scope"]
+        file = control_file(row)
         producer = ctx["producers"][caller]
         require(producer["files"].get(file) == row["scope"] and row["clientId"] == producer["client"]
                 and row["tokenFile"] == "/tokens/" + caller + "/" + file, "Control credential drift")

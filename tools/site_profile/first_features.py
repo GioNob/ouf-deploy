@@ -10,7 +10,7 @@ FEATURES = {
                  "semantic udp gateway mcp onboarding"),
     "references": (False, "D-227", "Riferimenti fra elenchi rinviati al binario 2.",
                    "ouf.udp.references.enabled"),
-    "csvVersion": (False, "A5", "La prima acquisizione non sostituisce un CSV pubblicato.",
+    "csvVersion": (True, "D-245", "Prima acquisizione o aggiornamento su scelta della persona.",
                    "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "
                    "ingestion.mapping-bundle.csv-version-enabled"),
     "periodic": (False, "A5", "La prima esecuzione CSV è esplicita, senza pianificazione.",
@@ -18,8 +18,8 @@ FEATURES = {
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
     "external": (False, "D-233", "Il catalogo proviene dal mirror locale.", "schema_gov R3 providers.live.gateway-auth.enabled"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
-    "laterAnalysis": (False, "D-227", "Collegamenti fra elenchi e versionamento fuori dal primo percorso.",
-                      "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED OUF_ANALYSIS_CSV_VERSION_ENABLED"),
+    "csvPublicLinks": (False, "D-245", "In attesa degli indirizzi pubblici stabili degli oggetti.",
+                       "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"),
     "sourceApi": (False, "A5", "Nessuna acquisizione da gestionali nel percorso file.",
                   "onboarding.source-api.conversation-enabled onboarding.source-api.provenance-publication-enabled "
                   "onboarding.source-api.schema-change-v4-enabled onboarding.source-api.time-zero-publication-enabled "
@@ -93,6 +93,11 @@ def switches(name):
     return dict.fromkeys(members.split(), state)
 
 
+def mcp_switches():
+    return {**switches("run"), **switches("tableReview"), **switches("csvPublicLinks"),
+            "OUF_ANALYSIS_CSV_VERSION_ENABLED": enabled("csvVersion")}
+
+
 def review_actions():
     return ("read", "patch", "submit", "confirm") if enabled("tableReview") else ()
 
@@ -105,7 +110,7 @@ def review_paths():
 
 
 def gateway_options(options=()):
-    flags = {"--certificate-settings": "certificates", "--table-review": "tableReview"}
+    flags = {"--certificate-settings": "certificates", "--csv-version": "csvVersion", "--table-review": "tableReview"}
     return [arg for arg, key in flags.items() if enabled(key)] + [arg for arg in options if arg not in flags]
 
 

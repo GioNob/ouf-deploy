@@ -4,7 +4,6 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
-import re
 import ssl
 import subprocess
 import sys
@@ -64,10 +63,7 @@ def bundle(site, folder, checkout):
                 archive.writestr(zipfile.ZipInfo(name), (out/name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
         raw = (out/"bundle.zip").read_bytes()
         pins["zipSha256"] = hashlib.sha256(raw).hexdigest()
-        # Prepare the version family in isolation. Never include these routes in the active ZIP.
-        subprocess.run(args + ["--csv-version"], cwd=checkout, check=True)
-        require(any("ouf-csv-version" in r["body"].get("labels", {}) for r in load(out/"bundle.json")["resources"]),
-                "CSV version absent")
+        access.check_version_routes(resources, {"$installation": "gateway.sourceApi.internalHost"})
         for path, content in ((folder/(pins["zipSha256"]+".zip"), raw),
                               (folder/(pins["exchangeSha256"]+".json"), matrix.read_bytes())):
             if not path.exists():
@@ -77,7 +73,19 @@ def bundle(site, folder, checkout):
         print(json.dumps(pins, sort_keys=True))
 
 
-def live(site, folder, *, successor=None, internet=True):
+def empty_catalogue(raw):
+    from xml.etree import ElementTree
+    root = ElementTree.fromstring(raw)
+    dcat = "http://www.w3.org/ns/dcat#"
+    rdf = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+    types = {node.get(rdf+"resource") for node in root.iter(rdf+"type")}
+    tags = {node.tag for node in root.iter()}
+    require((dcat+"Catalog" in types or "{"+dcat+"}Catalog" in tags)
+            and all(dcat+key not in types and "{"+dcat+"}"+key not in tags
+                    for key in ("dataset", "Dataset", "Distribution")), "Catalogo iniziale assente o non vuoto")
+
+
+def live(site, folder, *, successor=None, internet=True, initial=False):
     urls = access.origins(site)
     ca = folder / "ca.pem"
     require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
@@ -85,16 +93,15 @@ def live(site, folder, *, successor=None, internet=True):
 
     def request(url, method="GET", statuses=(200,), body=None):
         parsed = urlsplit(url)
-        stage = "ISSUER" if url.startswith(urls["issuer"]) else "PUBLIC_" + (
-            re.sub("[^A-Z]", "_", parsed.path.strip("/").upper())[:30])
+        stage = "ISSUER" if url.startswith(urls["issuer"]) else "PUBLIC"
         conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=10, context=context)
         try:
-            conn.request(method, parsed.path, body and json.dumps(body), {"Content-Type":"application/json"} if body else {})
+            headers = {"Content-Type":"application/json"} if body is not None else {}
+            conn.request(method, parsed.path, json.dumps(body) if body is not None else None, headers)
             response = conn.getresponse()
-            if response.status in (408, 429, 500, 502, 503, 504):
+            if response.status in (408, 425, 429) or response.status >= 500:
                 raise TimeoutError(f"HTTP_{response.status}_{method}_{stage}")
-            require(response.status in statuses, f"{method} {'issuer' if url.startswith(urls['issuer']) else 'public'}"
-                    f"{parsed.path.replace('/', ' ')} HTTP {response.status}")
+            require(response.status in statuses, f"{method} {stage} HTTP {response.status}")
             return response.read(1048576)
         finally:
             conn.close()
@@ -109,6 +116,11 @@ def live(site, folder, *, successor=None, internet=True):
     request(public+"/mcp", "POST", (401,), dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
         protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="prova", version="1"))))
     request(public+site["access"]["openData"]["path"]+"/", "HEAD", (200,) if internet else (404,))
+    if initial:
+        empty_catalogue(request(public+site["access"]["openData"]["path"]+"/catalogo.rdf"))
+        from tools.privileged_executor.gateway_policy import CSV_ROUTES
+        for spec in CSV_ROUTES.values():
+            request(public+spec.paths[0], "POST", (404,), {})
     print("Keycloak discovery, MCP metadata, denial and open data HEAD verified")
 
 

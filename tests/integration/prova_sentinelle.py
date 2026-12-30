@@ -179,7 +179,7 @@ class Pilot(path.Pilot):
     def anonymous_read(self, suffix, statuses):
         self.anonymous.http.cookies.clear()
         try:
-            r = self.anonymous.send(self.base+"/opendata/"+suffix, expected=statuses)
+            r = self.retry(lambda: self.anonymous.send(self.base+"/opendata/"+suffix, expected=statuses))
         except Exception:
             self.audit.issue("http")
             return None
@@ -396,6 +396,8 @@ class Pilot(path.Pilot):
             self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=str(uuid4()),
                       baseHash=state["stateHash"], baseNumber=state["number"]))
             self.state(lambda p: not p["state"].get("published"))
+            # Check anonymous access before withdrawal could hide a failed stop.
+            self.public_check()
         if getattr(self,"withdrawal",None):
             view = self.get(path.PICKER+"session")
         else:

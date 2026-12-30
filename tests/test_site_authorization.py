@@ -557,6 +557,24 @@ class Authorization(unittest.TestCase):
         with self.assertRaises(ValueError):
             auth.check_routes(self.plan, self.routes)
 
+    def test_check_and_csv_version_only_share_the_grant(self):
+        scope = "ouf.udp.mapping.check"
+        pair = [r for r in self.routes if r["scope"] == scope]
+        self.assertEqual([r["operation"] for r in pair], ["CHECK", "CSV_VERSION"])
+        check, version = pair
+        self.assertNotEqual(check["tokenFile"], version["tokenFile"])
+        self.assertEqual(sum(r["capabilityId"] == scope for r in self.plan["proposals"][0]["members"]), 1)
+        auth.check_routes(self.plan, self.routes)
+        for change in (dict(tokenFile=check["tokenFile"]), dict(operation="CHECK"),
+                       dict(url=check["url"]), dict(recipient="INGESTION_RUNTIME"),
+                       dict(url=version["url"].replace("https://", "http://")), dict(sslBundle="other")):
+            with self.assertRaises(ValueError):
+                auth.check_routes(self.plan, [dict(r, **change) if r is version else r for r in self.routes])
+        for bad in (self.routes + [version], [r for r in self.routes if r is not check],
+                    [r for r in self.routes if r is not version]):
+            with self.assertRaises(ValueError):
+                auth.check_routes(self.plan, bad)
+
     def test_deny_escalation_or_missing_grant_for_every_principal(self):
         self.published(1)
         policy = self.db["active"]
@@ -621,6 +639,12 @@ class Authorization(unittest.TestCase):
             return load(stage/"authorization.json")
 
         plan = compile_at(self.stage)
+        grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]
+        for role, scope in (("onboarding","ouf.udp.mapping.check"), ("ingestion","udp.candidate.write")):
+            self.assertEqual(plan["scopes"][role].count(scope), 1)
+            self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope],
+                             [plan["clients"][role]])
+        self.assertIn("ouf.managed-source.onboarding.read", plan["scopes"]["mcp"])
         for scope in ("ouf.ingestion.onboarding.quarantines.read", "ouf.udp.lot.onboarding.quarantine.read"):
             self.assertEqual([r for r, scopes in plan["scopes"].items() if scope in scopes], ["onboarding"])
             grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]

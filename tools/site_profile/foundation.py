@@ -392,10 +392,15 @@ PUBLIC_START = ("ln -sf /lab/apisix.yaml /usr/local/apisix/conf/apisix.yaml; "
 APISIX_START = PUBLIC_START
 
 
-def ingress_rows(site, resources):
+def ingress_rows(site, resources, *, stage=None):
     from tools.privileged_executor.gateway_policy import public_routes
     a = site["access"]
-    return public_routes(resources, site["domain"], a["privateHost"], a["privatePort"])
+    rows = public_routes(resources, site["domain"], a["privateHost"], a["privatePort"])
+    if stage is not None:
+        opened = [r for r in rows if r["id"] == "public-open-data"]
+        if stage not in ("AVVIO", "APERTO") or len(opened) != int(stage == "APERTO"):
+            raise ValueError("Esposizione open data discordante con lo stadio Gateway")
+    return rows
 
 
 def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=None):

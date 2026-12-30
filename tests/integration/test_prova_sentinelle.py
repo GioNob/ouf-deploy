@@ -250,6 +250,28 @@ class IntegrationTests(unittest.TestCase):
                           b"{}" if ext == "ttl" else p.sample.markers["aperto"].encode())))
         self.assertIn(("csv","opendata","http","aperto","ASSENTE"), p.audit.issues)
 
+    def test_stop_hides_catalogue_entry_before_withdrawal(self):
+        p = self.pilot()
+        p.audit.stage = "ritiro"
+        p.practice = ("synthetic", str(check.uuid4()))
+        p.state = Mock(side_effect=[dict(state=dict(published=dict(url=p.base+"/opendata/"+p.sample.name),
+                                                    stateHash="hash", number=1)), dict(state={})])
+        p.get = Mock(return_value=dict(identity="identity"))
+        p.pause = Mock()
+        p.anonymous = Mock()
+        events = []
+        def resume(url, expected):
+            if len(events) == 1:
+                events.append("wait")
+                raise TimeoutError
+            events.append("check")
+            return SimpleNamespace(status_code=expected[0], content=b"catalog", text="catalog")
+        p.anonymous.send.side_effect = resume
+        p.post = lambda route, *_: events.append(route)
+        p.withdraw()
+        self.assertEqual(events, [check.path.OPEN+"/stop", "wait", *(["check"]*8), check.path.DATA+"api/withdraw"])
+        self.assertFalse(p.audit.issues)
+
     def test_withdrawal_checks_old_selector_and_old_urls(self):
         p = self.pilot()
         p.audit.stage = "ritiro"
@@ -260,6 +282,7 @@ class IntegrationTests(unittest.TestCase):
         p.after_withdrawal()
         self.assertEqual(p.rpc.call_count, 2)
         self.assertIs(p.rpc.call_args_list[0].kwargs["arguments"], p.selector)
+        p.pause = Mock()
         p.anonymous = Mock()
         p.anonymous.send.return_value = SimpleNamespace(status_code=200, text="catalog", content=b"catalog")
         p.public_check()

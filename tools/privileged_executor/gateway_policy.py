@@ -106,6 +106,9 @@ def public_routes(resources, domain, private_host, private_port):
                 or not all(match(r"/[^*?#\s]+\*?|/", path) for path in paths)
                 or not isinstance(methods, list) or not methods or not all(match("[A-Z]+", m) for m in methods)):
             raise ValueError("Gateway route selector")
+        if item["id"] == "public-open-data" and not (
+                exposure == "public" and "host" in body and methods == ["GET", "HEAD"] and paths == ["/opendata/*"]):
+            raise ValueError("Gateway open data selector")
         if exposure == "internal":
             if host.lower() == domain.lower():
                 internal.append((paths, methods))
@@ -364,7 +367,6 @@ _BASE_ROUTES = {
     "row-model-get": Route(APERTO, INTERNAL, "POST", ("/internal/capabilities/v1/execute/semantic/get",), "ouf-semantic-registry"),
     "row-model-managed-review-prepare": Route(APERTO, INTERNAL, "POST", ("/internal/capabilities/v1/execute/managed.file/review-prepare",), "ouf-onboarding"),
     "row-model-source": Route(APERTO, INTERNAL, "GET", ("/api/internal/v2/onboarding/row-model/source",), "ouf-onboarding"),
-    "public-open-data": Route(None, PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution"),
     # D-219 e Recuperi. Selettori del pacchetto, stadio deciso dal sito.
     "r4a-ingestion-human-quarantine-list": Route(APERTO, None, "GET", ("/api/trusted-human/v1/ingestion/quarantine",), "ouf-ingestion-runtime"),
     "r4a-udp-human-materialization-list": Route(APERTO, PUBLIC, "GET", ("/api/udp/v1/governance/materialization/jobs",), "ouf-udp-object-resolution"),
@@ -377,8 +379,68 @@ _BASE_ROUTES = {
 }
 
 
+CSV_BASE = "/api/internal/v1/udp/csv-version"
+CSV_OPERATIONS = ("start", "group", "resume", "finish", "lookup", "differences", "lists")
+CSV_ROUTES = {"row-model-csv-version-"+op: Route(
+    AVVIO, INTERNAL, "POST", (CSV_BASE+"/"+op,), "ouf-udp-object-resolution") for op in CSV_OPERATIONS}
+CSV_ROUTES["row-model-destinations"] = Route(
+    APERTO, INTERNAL, "POST", ("/api/internal/v2/onboarding/row-model/destinations",), "ouf-onboarding")
+
+
+CSV_GRANTS = {
+    "row-model-create": (None, "ouf.managed-source.onboarding.create"),
+    "row-model-destinations": (None, "ouf.managed-source.onboarding.read"),
+    "row-model-ingestion-mapping-compatibility": ("onboarding", "ouf.ingestion.mapping.check"),
+    "row-model-udp-mapping-compatibility": ("onboarding", "ouf.udp.mapping.check"),
+    "row-model-udp-onboarding-install": ("onboarding", "ouf.udp.lot.onboarding.install"),
+    **{"row-model-csv-version-"+op: ("onboarding", "ouf.udp.mapping.check") for op in CSV_OPERATIONS if op != "lists"},
+    "row-model-csv-version-lists": ("ingestion", "udp.candidate.write"),
+}
+
+
+def version_routes_valid(resources, private, enabled):
+    """The publisher also revises CREATE, both checks and INSTALL in place."""
+    seen = set()
+    for item in resources:
+        if item["kind"] != "routes":
+            continue
+        name, body = item["id"], item["body"]
+        labels = body.get("labels", {})
+        paths = body.get("uris", [body.get("uri", "")])
+        if not isinstance(labels, dict) or not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            return False
+        if not (name in CSV_ROUTES or "ouf-csv-version" in labels or "ouf-csv-version-sha256" in labels
+                or any("/csv-version" in path or path.endswith("/row-model/destinations") for path in paths)):
+            continue
+        if not enabled or name not in CSV_GRANTS or name in seen:
+            return False
+        seen.add(name)
+        spec = CSV_ROUTES.get(name) or _BASE_ROUTES[name]
+        plugins = body.get("plugins")
+        if not isinstance(plugins, dict):
+            return False
+        oidc = plugins.get("openid-connect")
+        guard = plugins.get("serverless-post-function")
+        caller, scope = CSV_GRANTS[name]
+        if not (labels.get("ouf-exposure") == "internal" and body.get("host") == private
+                and "hosts" not in body and "uris" not in body and body.get("uri") == spec.paths[0]
+                and body.get("methods") == ["POST"] and body.get("status", 1) == 1
+                and labels.get("ouf-csv-version") == "ouf.csv-version.v1"
+                and labels.get("ouf-csv-version-sha256") == "d232845b217e5afad83bc7afc5de598354497610cb449bf9d7f940660c9e23ca"
+                and isinstance(oidc, dict) and oidc.get("ssl_verify") is True and oidc.get("bearer_only") is True
+                and isinstance(guard, dict) and guard.get("functions")
+                and labels.get("ouf-caller") == caller and oidc.get("required_scopes") == [scope]
+                and (caller is not None or labels.get("ouf-protocol") == "MCP")):
+            return False
+    return seen == (CSV_GRANTS.keys() if enabled else set())
+
+
 def route_inventory(features):
     routes = dict(_BASE_ROUTES)
+    routes["public-open-data"] = Route(APERTO if features.enabled("openData") else None,
+                                       PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution")
+    if features.enabled("csvVersion"):
+        routes.update(CSV_ROUTES)
     routes["trusted-human-onboarding-review"] = Route(
         APERTO, None, "GET POST", tuple(features.review_paths()), "ouf-onboarding")
     selectors = {}

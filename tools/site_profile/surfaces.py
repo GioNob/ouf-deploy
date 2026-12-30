@@ -149,8 +149,9 @@ def page_routes(name, routes, handlers):
                     and endpoint(handlers, "onboarding", verb, path), name+" — percorso mancante "+verb+" "+path)
 
 
-OUTSIDE = {"source-api": "Acquisizioni da gestionali e variazioni di schema",
-           "csv-version": "Sostituzione di un elenco pubblicato"}
+OUTSIDE = {"source-api": "Acquisizioni da gestionali e variazioni di schema"}
+if not first_features.enabled("csvVersion"):
+    OUTSIDE["csv-version"] = "Sostituzione di un elenco pubblicato"
 if "table-review" not in h.PAGES:
     OUTSIDE["table-review"] = first_features.FEATURES["tableReview"][2]
 
@@ -163,16 +164,14 @@ def disabled(site, routes, props):
         require(routes[rid].get("status", 1) == int(bool(sources)), "Stato sorgente nativa "+rid)
         if not sources:
             off[rid] = "Sito senza sorgenti native"
-    require(not any("/csv-version/" in path for b in routes.values()
-                    for path in b.get("uris", [b.get("uri", "")]) if b.get("status", 1))
-            and not any(covers(routes[h.REVIEW], "GET", "/trusted-human/onboarding/source-api/"+suffix)
+    access.check_version_routes([dict(kind="routes", id=k, body=b) for k,b in routes.items()], site["access"]["privateHost"])
+    for key, enabled in first_features.switches("csvVersion").items():
+        require(props[key.split(".")[0]].get("ouf."+key) == str(enabled).lower(), "Versionamento CSV discordante")
+    require(not any(covers(routes[h.REVIEW], "GET", "/trusted-human/onboarding/source-api/"+suffix)
                         for suffix in ("credential", "notices", "time-zero/x", "review/x"))
             and props["onboarding"].get("ouf.onboarding.source-api.conversation-enabled", "false") == "false"
             and not any(k.startswith("ouf.onboarding.source-api.gateway-base-url")
-                        for k in props["onboarding"])
-            and props["onboarding"]["ouf.onboarding.row-model.csv-version-enabled"] == "false"
-            and props["ingestion"]["ouf.ingestion.mapping-bundle.csv-version-enabled"] == "false"
-            and props["udp"]["ouf.udp.csv-version.enabled"] == "false", "Funzione fuori dal primo sito attiva")
+                        for k in props["onboarding"]), "Funzione fuori dal primo sito attiva")
     return off
 
 

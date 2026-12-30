@@ -81,6 +81,19 @@ class Rotation(unittest.TestCase):
         self.assertEqual(self.key.read_bytes(), self.signers[kid].public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
 
+    def test_renew_check_and_version(self):
+        (self.root/"csv").mkdir()
+        members = ["csv/"+renew.CHECK_SCOPE, renew.VERSION_FILE]
+        self.profile["files"].update(dict.fromkeys(members, renew.CHECK_SCOPE))
+        self.cycle()
+        initial = [(self.root/k).read_bytes() for k in members]
+        self.now += self.profile["interval"]
+        self.cycle()
+        for member, old in zip(members, initial):
+            self.assertNotEqual((self.root/member).read_bytes(), old)
+            record = json.loads(state.record(self.profile, member).read_bytes())
+            self.assertEqual((record["state"], record["iat"]), ("CURRENT", self.now))
+
     def test_short_lifetime_renews_at_one_quarter(self):
         self.lifetime = 60
         row = self.cycle()

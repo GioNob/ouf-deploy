@@ -325,7 +325,7 @@ def feedback(obs, omitted=OMIT):
                and item.get("note") == NOTE for item in entries)
 
 
-def choose(step, previous):
+def choose(step, previous, *, replace=False):
     """Only complete offered templates. Never derive an operation from free text."""
     options = step.get("alternatives") or [step]
     calls = [o for o in options if o.get("tool") and isinstance(o.get("arguments"), dict)]
@@ -336,6 +336,15 @@ def choose(step, previous):
         require(len(items) == 1, "Alternativa assente o ambigua")
         return items[0]
 
+    if reason == "DESTINATION_REQUIRED":
+        choices = [o for o in calls if o["tool"] == "source.analysis.plan" and o["arguments"].get("csvChoice")
+                   and "destination" not in o["arguments"]]
+        # Only the isolated second acquisition has exactly one predecessor.
+        new = one([o for o in choices if o.get("userMessage") == "Crea un elenco distinto"])
+        if replace:
+            require(len(choices) == 2, "Destinazione di aggiornamento assente o ambigua")
+            return one([o for o in choices if o.get("userMessage", "").startswith("Aggiorna elenco ")])
+        return new
     if reason == "CSV_OTHER_WORDS":
         # Synonyms are based on headings only. Never feed a cell or the review note to search.
         synonyms = {LABEL:"indirizzo completo", CITY:"comune italiano", DATE:"data di inizio", PRIVATE:"codice postale"}
@@ -421,11 +430,14 @@ class Pilot:
               "continuation catalog published_terms concepts lost_decision restarts "
               "meaning term_job publication preview finished").split()
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
+    predecessor = None
     finished = lost_decision = told_rows = told_pending = False
 
     def resume(self,root,kind):
         self.progress_file = root/("percorso-"+kind+".json")
         self.binding = [ontopia.hash_json(self.batch),self.sample.digest,self.sample.table_hash,self.sample.name]
+        if self.predecessor:
+            self.binding.extend([*self.predecessor.practice, *self.predecessor.receipt])
         if self.progress_file.exists():
             state = load(self.progress_file)
             require(state["binding"] == self.binding and set(state["pilot"]) <= set(self.fields),
@@ -856,6 +868,14 @@ class Pilot:
         require(card.get("termVerification") == "COMPLETE"
                 and re.fullmatch("sha256:[0-9a-f]{64}",card.get("termReviewFingerprint","")), "Termini")
         proof["termReviewFingerprint"] = card["termReviewFingerprint"]
+        if first_features.enabled("csvVersion"):
+            mode = "REPLACE" if self.predecessor else "NEW"
+            version = card.get("listVersion") or {}
+            require(version.get("mode") == mode and version.get("confirmReplacement") is False,
+                    "Versione o conferma di sostituzione inattesa")
+            if self.predecessor:
+                require(self.practice[0] == self.predecessor.practice[0]
+                        and self.practice[1] != self.predecessor.practice[1], "Pratica di aggiornamento discordante")
         self.mark("riesame")
         self.meaning.update(decision=proof,revision=card["progress"]["revision"])
         self.remember()
@@ -899,7 +919,9 @@ class Pilot:
                 require(not self.upload_started, "Handoff gia aperto")
             if name in (DECIDE, "source.file.profile", "source.analysis.plan", "source.onboarding.review.prepare"):
                 key = args["commandKey"]
-                require(key and self.keys.setdefault(key, (name,args)) == (name,args), "Comando cambiato")
+                # The answer uses the same command key as the question. It may add only csvChoice.
+                identity = (key, name == "source.analysis.plan" and "csvChoice" in args)
+                require(key and self.keys.setdefault(identity, (name,args)) == (name,args), "Comando cambiato")
             if reopen:
                 require(name in (READ, WAIT, SEARCH), "Scrittura alla riapertura")
             if name in ("source.file.profile","source.analysis.plan"):
@@ -968,7 +990,8 @@ class Pilot:
                 require(obs["publicationRef"] == selector["publicationRef"] and obs["state"] == "VISIBLE"
                         and type(obs["count"]) is int and obs["count"] == len(self.sample.accepted)
                         and type(obs.get("heldRows")) is int and obs["heldRows"] == self.sample.held
-                        and type(obs["sequenceNo"]) is int and obs["sequenceNo"] == 1
+                        and type(obs["sequenceNo"]) is int
+                        and obs["sequenceNo"] == (self.predecessor.receipt[3]+1 if self.predecessor else 1)
                         and re.fullmatch("sha256:[0-9a-f]{64}", obs["visibleHash"]), "Ricevuta UDP")
                 receipt = (selector["sourceId"], obs["publicationRef"], str(UUID(obs["lotId"])),
                            obs["sequenceNo"], obs["visibleHash"], obs["count"])
@@ -982,7 +1005,12 @@ class Pilot:
                 self.mark("riapertura" if reopen else "visibile")
                 self.remember()
                 return
-            step = choose(nxt, self.plan)
+            step = choose(nxt, self.plan, replace=bool(self.predecessor))
+            if "csvChoice" in step["arguments"] and step["arguments"] != args and not pending:
+                answer = step["arguments"]
+                require(nxt.get("reasonCode") == "DESTINATION_REQUIRED" and name == "source.analysis.plan"
+                        and "csvChoice" not in args and answer == dict(args, csvChoice=answer["csvChoice"]),
+                        "Scelta di un altro piano")
             if result.get("isError") and step["tool"] == DECIDE:
                 require(step["arguments"] != args and nxt.get("alternatives"), "Ripetizione comando rifiutato")
             elif result.get("isError"):
@@ -1427,8 +1455,7 @@ def extended(root, site, lab):
     require(first.lost_decision, "Perdita della risposta non esercitata")
     second = TermPilot(root,site,lab,first,deadline=end,sample=Sample(terms=True,faults=True,tag=sample_tag(root,"riuso")))
     exercise(second,"riuso")
-    # First installation disables CSV versioning. Check the corrected file
-    # as a new practice with the same records, never claim a replacement.
+    # This fixture tests term reuse on a distinct list. Replacement runs with a single eligible base.
     corrected = second.sample.corrected(sample_tag(root,"correzione"))
     exercise(TermPilot(root,site,lab,first,deadline=end,sample=corrected),"correzione")
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
@@ -1437,10 +1464,33 @@ def extended(root, site, lab):
 def run(root, site, refresh, phase):
     pilot = Pilot(root, site, refresh)
     pilot.resume(root,"base")
-    return exercise_public(site,phase,pilot)
+    first = exercise_public(site,phase,pilot,initial=True)
+    if not first_features.enabled("csvVersion"):
+        return first
+    # Change one synthetic address. Keys, columns and privacy choices remain the same.
+    sample = Sample(single=True, tag=sample_tag(root,"base"))
+    sample.rows[1][1] += "bis"
+    sample.freeze()
+    update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
+    update.predecessor = pilot
+    update.resume(root, "aggiornamento")
+    if not update.finished:
+        with phase(18) as update.waits:
+            update.discover()
+            if not update.receipt:
+                update.follow()
+            receipts(update)
+            update.protected()
+            update.follow(reopen=True)
+            require(update.asset != pilot.asset and update.receipt[0] == first[0]
+                    and all(update.receipt[i] != first[i] for i in (1, 2, 4)), "Ricevuta aggiornamento discordante")
+            update.finished = True
+            update.remember()
+    # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
+    return first
 
 
-def exercise_public(site, phase, pilot):
+def exercise_public(site, phase, pilot, *, initial=False):
     if pilot.finished:
         return pilot.receipt
     with phase(18) as pilot.waits:
@@ -1456,6 +1506,11 @@ def exercise_public(site, phase, pilot):
             pilot.retry(pilot.denied_reader)
             pilot.denied_chat()
     with phase(19) as pilot.waits:
+        if initial and not (pilot.publication or {}).get("approvedHash"):
+            from site_access import empty_catalogue
+            url = pilot.base+site["access"]["openData"]["path"]+"/catalogo.rdf"
+            pilot.anonymous.http.cookies.clear()
+            empty_catalogue(pilot.retry(lambda: pilot.anonymous.send(url)).content)
         pilot.publish()
         pilot.public()
         if pilot.sample.faults:

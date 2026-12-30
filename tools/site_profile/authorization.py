@@ -300,8 +300,7 @@ def prepare(site, onboarding, mcp, gateway):
     for rule in rules:
         props = rule["properties"]
         row = {k: props[k]["const"] for k in keys}
-        # Optional features, off in the installer until qualified (see access.controls).
-        if row["operation"] not in ("CUSTODY", "CSV_VERSION"):
+        if access.control_enabled(row["operation"]):
             contract.append(dict(row, path=props["url"]["pattern"].removesuffix("$")))
     generated = access.controls(site, access.origins(site))["routes"]
     projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
@@ -505,7 +504,24 @@ def check_exchange(exchange, scopes, descriptors):
 
 
 def check_routes(plan, routes):
-    actual = [(r["clientId"], r["scope"]) for r in routes]
+    # Match each operation to its own route before accounting for the shared CHECK grant.
+    catalogue = {path: rule for path, rule in access.channels.catalogue("$CSV").items()
+                 if access.control_enabled(rule["operation"])}
+    actual = []
+    origins = set()
+    for row in routes:
+        url = urlsplit(row["url"])
+        require(url.scheme == "https" and url.hostname and not (url.username or url.query or url.fragment),
+                "Origine delle rotte CSV discordante")
+        origins.add(url.netloc)
+        rule = catalogue.pop(url.path, None)
+        require(rule and all(row[k] == rule[k] for k in ("operation", "producer", "recipient", "scope"))
+                and row["sslBundle"] == ("ingresso" if rule["producer"] == "ONBOARDING" else rule["producer"].lower())
+                and row["tokenFile"] == "/tokens/"+rule["producer"].lower()+"/"+access.control_file(rule),
+                "Rotta o credenziale CSV discordante")
+        if rule["operation"] != "CSV_VERSION":
+            actual.append((row["clientId"], row["scope"]))
+    require(not catalogue and len(origins) == 1, "Rotte CSV incomplete o di origini diverse")
     card, = plan["proposals"]
     callers = {plan["clients"][k] for k in OUTBOUND}
     expected = [(g["servicePrincipalId"], g["capabilityId"]) for g in card["members"]

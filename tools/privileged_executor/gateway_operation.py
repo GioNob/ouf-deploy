@@ -8,7 +8,7 @@ import secrets
 
 from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
-from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes
+from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes, version_routes_valid
 from module_release.contract import diagnostic
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
@@ -135,6 +135,8 @@ def check_retirement(entry, before, desired, governed):
 def chatbot_routes(projection, values, state, uninstalled=()):
     need(state in Stage.__members__, "GATEWAY_STAGE")
     stage = Stage[state]
+    need(version_routes_valid(projection["resources"], values[INTERNAL], first_features.enabled("csvVersion")),
+         "GATEWAY_CSV_VERSION")
     domains = [values[key].lower() for key in (PUBLIC, INTERNAL, EXCHANGE)]
     need(len(set(domains)) == 3, "GATEWAY_DOMAIN_COLLISION")
     active = set()
@@ -151,6 +153,8 @@ def chatbot_routes(projection, values, state, uninstalled=()):
              and ("uri" in body) != ("uris" in body)
              and body.get("uris", [body.get("uri")]) == list(route.paths)
              and type(body.get("status", 1)) is int and body.get("status", 1) in (0, 1), code)
+        if item["id"] == "public-open-data":
+            need(body.get("labels", {}).get("ouf-exposure") == "public", code)
         if item["id"] in TABLE_SELECTORS:
             need(body.get("labels", {}).get("ouf-exposure") == "internal"
                  and body.get("vars") == [["uri", "~~", TABLE_SELECTORS[item["id"]]]], code)
@@ -177,6 +181,8 @@ def chatbot_routes(projection, values, state, uninstalled=()):
           "trusted-human-authorization-put", "trusted-human-authorization-delete",
           "mcp-authorization-policy-bundle-read"} <= active, "GATEWAY_BOOTSTRAP_INCOMPLETE")
     if stage != AVVIO:
+        if first_features.enabled("openData"):
+            need("public-open-data" in active, "GATEWAY_OPENING_INCOMPLETE")
         need({"public-mcp-endpoint", "public-mcp-oauth-protected-resource", "mcp-permissions-propose",
               "mcp-semantic-discovery-request", "trusted-human-onboarding-review"} <= active,
              "GATEWAY_OPENING_INCOMPLETE")
