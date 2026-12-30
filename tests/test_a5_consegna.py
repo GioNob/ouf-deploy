@@ -465,7 +465,9 @@ class Delivery(unittest.TestCase):
         for cap in authorization.OPERATIONAL:
             grants = [g["constraints"] for g in plan["bundle"]["grants"] if g["capabilityId"] == cap]
             self.assertEqual([g["externalRoleRef"] for g in grants], [self.p["adminRole"]]*2)
-            self.assertEqual(grants[1]["allowedDetailLevels"], ["TENANT_OPERATIONAL"])
+            # The aggregate asks MCP for the platform level on Gateway data, the Gateway itself for the tenant one.
+            expected = {"TENANT_OPERATIONAL"} | ({"RESTRICTED_OPERATIONAL"} if ".gateway." in cap else set())
+            self.assertEqual(set(grants[1]["allowedDetailLevels"]), expected)
         store = self.tmp/"control-store"
         store.mkdir()
         db = sqlite3.connect(store/control.STORE)

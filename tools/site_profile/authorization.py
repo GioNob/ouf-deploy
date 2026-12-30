@@ -402,7 +402,9 @@ def compile_policy(site, plan):
                             allowedDetailLevels=["PUBLIC_OPERATIONAL"]))
         for cap in OPERATIONAL:
             for level in ("base", "detail"):
-                detail = dict(allowedDetailLevels=["TENANT_OPERATIONAL"]) if level == "detail" else {}
+                # MCP asks for the platform level before reading the Gateway's own incidents.
+                levels = ["RESTRICTED_OPERATIONAL"] * (OPERATIONAL[cap][0] == "gateway") + ["TENANT_OPERATIONAL"]
+                detail = dict(allowedDetailLevels=levels) if level == "detail" else {}
                 grants.append(grant("d213-"+cap+"-"+level, cap, externalRoleRef=roles["amministratore"], **detail))
     if "certificateSettings" in a:
         grants.append(service(("certificates", access.READ, None, None)))
