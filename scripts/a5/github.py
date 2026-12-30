@@ -8,6 +8,7 @@ import subprocess
 from urllib.parse import quote
 
 from scripts.a5 import consegna as kit
+from scripts.a5.diagnostics import DeliveryError
 from scripts.a5.machine import require
 
 ENVIRONMENT = "ouf-vps-privileged"
@@ -223,7 +224,7 @@ def execute(args):
         doc = routes(p,git(ROOT,"rev-parse","HEAD"))
     errors = inspect(p,doc)
     if errors:
-        raise kit.DeliveryError("A5_GITHUB", "routes.json", "\n".join(errors))
+        raise DeliveryError("A5_GITHUB", "routes.json", "\n".join(errors))
     if args.action=="runner":
         return register(a2,doc["hosts"][0]["label"],args.run,args.ssh)
     if folder:

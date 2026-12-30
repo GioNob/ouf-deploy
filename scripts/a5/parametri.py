@@ -158,8 +158,13 @@ def errors(p, defaults):
         fail("iamKind")
     else:
         attempt("iamExternal", lambda: iam_esterno.validate(p))
-    if value("observer") == "postgres" or value("observer").startswith("pg_"):
-        fail("observer")
+    from tools.site_profile import evidence, keycloak
+    reserved = {"postgres", *("app_"+name for name in first_site.MODULES),
+                *(reader.database_user for reader in evidence.PROFILES.values())}
+    if value("iamKind") == "keycloak-ouf":
+        reserved.add(keycloak.ROLE)
+    if value("observer") in reserved or value("observer").startswith("pg_"):
+        fail("observer", "scegliere un ruolo di lettura distinto dai ruoli riservati e senza prefisso pg_")
     if value("backupRecipient") and not re.fullmatch(RECIPIENT, value("backupRecipient")):
         fail("backupRecipient")
     for key in ("custode","runnerAccount"):

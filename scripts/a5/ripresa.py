@@ -3,6 +3,7 @@
 Il file viene installato anche prima di Git e delle dipendenze del kit.
 Il ramo __main__ deve poter attendere il supporto con la sola libreria standard.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -75,8 +76,7 @@ def arm(phase, folder, pin, revision, **extra):
     record = dict(folder=str(folder.resolve(strict=True)), pin=pin, revision=revision,
                   machine=digest(MACHINE), **extra)
     if phase == "INSTALL":
-        trusted(folder/"SHA256SUMS")
-        trusted(folder/"installa.sh")
+        delivery_custody(folder)
     if os.path.lexists(MARKER):
         trusted(MARKER)
         transition(MARKER, phase, **record)
@@ -101,6 +101,54 @@ def trusted(path):
         st = entry.lstat()
         if st.st_uid or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
             raise ValueError("RESUME_CUSTODY")
+
+
+CUSTODY_COPY = (
+    'umask 077 && CONSEGNA=$(mktemp -d /root/consegna.XXXXXXXX) && '
+    'cp -R --no-preserve=mode,ownership -- . "$CONSEGNA" && cd "$CONSEGNA" && pwd'
+)
+CUSTODY_ACTION = (
+    "custodia non valida. Prima del primo avvio, da root nella cartella originale senza link, "
+    "creare una copia privata e ricontrollare le impronte. Eseguire\n" + CUSTODY_COPY +
+    "\nIn ripresa ripristinare la copia verificata nello stesso percorso"
+)
+
+
+def delivery_custody(folder):
+    """Solo prima di armare INSTALL, sotto il blocco di /srv."""
+    trusted(folder.parent)
+    paths = (folder/"SHA256SUMS", folder/"installa.sh")
+    try:
+        for path in paths:
+            trusted(path)
+        return
+    except ValueError:
+        if (os.path.lexists(MARKER) or os.geteuid() != 0
+                or folder.parent.lstat().st_mode & 0o077):
+            raise
+
+    # Aprire e controllare tutti gli inode prima di cambiare il primo.
+    # Non seguire link né cambiare permessi a un file con altri nomi.
+    with contextlib.ExitStack() as stack:
+        opened = {}
+        for path in (folder, *paths):
+            st = path.lstat()
+            directory = path == folder
+            if directory and not stat.S_ISDIR(st.st_mode):
+                raise ValueError("RESUME_CUSTODY")
+            if not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+                raise ValueError("RESUME_CUSTODY")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
+            stack.callback(os.close, fd)
+            if not os.path.samestat(st, os.fstat(fd)):
+                raise ValueError("RESUME_CUSTODY")
+            opened[path] = fd
+        for path, fd in opened.items():
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600 if path == folder/"SHA256SUMS" else 0o700)
+    for path in paths:
+        trusted(path)
 
 
 def dispatch(row):
@@ -175,5 +223,8 @@ if __name__ == "__main__":
               file=sys.stderr)
         sys.exit(75)
     except Exception as exc:
-        print("Ripresa sospesa", type(exc).__name__, file=sys.stderr)
+        if exc.args == ("RESUME_CUSTODY",):
+            print("RESUME_CUSTODY —", CUSTODY_ACTION, file=sys.stderr)
+        else:
+            print("Ripresa sospesa", type(exc).__name__, file=sys.stderr)
         sys.exit(2)
