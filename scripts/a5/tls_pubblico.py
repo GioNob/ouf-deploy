@@ -89,8 +89,8 @@ def install_names(site, services):
     path = Path("/etc/hosts")
     before = checked_file(path, mode=0o644)
     raw = path.read_bytes()
-    after = local_entries(raw, {site[k]:services["addresses"][r] for k, r in
-                                (("domain","public"), ("iamHost","iam")) if services["addresses"][r]})
+    names = ((site["domain"],"public"), (site["iamHost"],"iam"), (site["access"]["privateHost"],"gateway"))
+    after = local_entries(raw, {name:services["addresses"][r] for name, r in names if services["addresses"][r]})
     if raw != after:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
             out.write(after)

@@ -27,6 +27,8 @@ import http.client, json, ssl, sys
 out = {}
 for key, ip, port, host, method, path, extra, *data in json.loads(sys.argv[1]):
     ctx = ssl.create_default_context(cafile="/lab/ca.pem")
+    if extra.pop("certificato", None):
+        ctx.load_cert_chain("/peer/gateway.pem", "/peer/gateway.key")
     try:
         c = http.client.HTTPSConnection(host, port, timeout=5, context=ctx)
         import socket
@@ -108,7 +110,7 @@ def write(dest, rows, cert):
 
 def ask(folder, image, source, calls):
     return json.loads(run("docker","run","--rm","--network",NAME,"--ip",IPS[source],"-v",f"{folder/'public'}:/lab:ro",
-                          image,"python","-c",CALLS,json.dumps(calls)))
+                          "-v",f"{folder/'gateway'}:/peer:ro",image,"python","-c",CALLS,json.dumps(calls)))
 
 
 # Same data-plane vectors as scripts/diagnose-gateway-route-package-native.py.
@@ -176,7 +178,10 @@ def main(apisix, python):
                 ["host del gateway",*p,"GET","/internal/capabilities/x",{"Host":SITE["access"]["privateHost"]}],
                 ["spenta",*p,"GET","/spenta",{}],
                 ["ascolto servizi da estraneo",*private,"GET","/internal/capabilities/x",{}],
-                ["porta privata senza certificato",IPS["gateway"],8443,SITE["access"]["privateHost"],"GET","/internal/capabilities/x",{}]])
+                ["porta privata senza certificato",IPS["gateway"],8443,SITE["access"]["privateHost"],"GET","/internal/capabilities/x",{}],
+                # The installer is not a module. It enters here with the certificate, as people.Session does.
+                ["porta privata con certificato",IPS["gateway"],8443,SITE["access"]["privateHost"],"GET","/internal/capabilities/x",
+                 {"certificato":True}]])
             seen |= ask(folder, python, "module", [["servizio",*private,"GET","/internal/capabilities/x",{}]])
             before = ["nuova",*p,"GET","/pagina-nuova/x",{}]
             seen |= ask(folder, python, "stranger", [["nuova prima",*before[1:]]])
@@ -194,7 +199,8 @@ def main(apisix, python):
     expected = {"pagina": (200, here+" /trusted-human/a"), "indirizzo falso": (200, here+" /trusted-human/a"),
                 "mcp": (200, here+" /mcp"), "servizio": (200, module+" /internal/capabilities/x"),
                 "nuova": (200, here+" /pagina-nuova/x"), "ascolto servizi da estraneo": (403, None),
-                "porta privata senza certificato": ("chiusa", None)}
+                "porta privata senza certificato": ("chiusa", None),
+                "porta privata con certificato": (200, here+" /internal/capabilities/x")}
     refused = ("SSLError", "ConnectionResetError", "RemoteDisconnected", "BrokenPipeError")
     wrong = [k for k, v in seen.items() if ("chiusa" if v[0] in refused else v[0]) != expected.get(k, (404,))[0]
              or expected.get(k, (0, None))[1] not in (None, v[1])]

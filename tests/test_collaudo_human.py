@@ -37,6 +37,7 @@ class Human(unittest.TestCase):
         from tools.collaudo.people import Session
         session = Session.__new__(Session)
         session.public, session.internal, session.iam = "https://site.test", "https://inside.test", "https://iam.test"
+        session.identity = ("leaf", "key")
         session.http = Mock()
         session.http.request.return_value = SimpleNamespace(status_code=404, headers={})
         base = "/api/trusted-human/v1/authorization/"
@@ -47,6 +48,10 @@ class Human(unittest.TestCase):
                 session.send(session.internal+path, "POST")
             self.assertEqual(str(caught.exception), "HTTP 404 "+shown)
             self.assertTrue(diagnostics.public(str(caught.exception)))
+            self.assertEqual(session.http.request.call_args.kwargs["cert"], ("leaf", "key"))
+        with self.assertRaises(ValueError):
+            session.send(session.public+"/x")
+        self.assertNotIn("cert", session.http.request.call_args.kwargs)
         self.assertFalse(diagnostics.public("HTTP 404 /utenti/Mario.Rossi@x"))
         with self.assertRaisesRegex(ValueError, "estranea"):
             session.send("https://elsewhere.test/x")

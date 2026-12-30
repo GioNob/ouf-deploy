@@ -22,7 +22,10 @@ class Session:
         self.username, self.callback = admin, callback
         urls = access.origins(site)
         self.public, self.issuer = urls["public"], urls["issuer"]
-        self.internal = urls["services"]  # Administrative and workload routes never cross the public entrance.
+        # Administrative routes never cross the public entrance. The service entrance admits only the module
+        # addresses, so this program uses the private one and identifies itself with a certificate.
+        self.internal = urls["private"]
+        self.identity = tuple(str(base/"gateway"/("gateway."+part)) for part in ("pem", "key"))
         self.iam = self.issuer.split("/realms/")[0]
         self.http = requests.Session()
         self.http.trust_env = False
@@ -39,6 +42,8 @@ class Session:
     def send(self, url, method="GET", accept=(), *, expected=(), **kwargs):
         import requests
         self.guard(url)
+        if url.startswith(self.internal+"/"):
+            kwargs["cert"] = self.identity
         try:
             r = self.http.request(method, url, timeout=60, allow_redirects=False, **kwargs)
         except requests.exceptions.SSLError:

@@ -953,13 +953,13 @@ class InstalledDeltaTest(unittest.TestCase):
         self.receipt.write_bytes(b"retained receipt")
         case.prepare_installer_cli()
 
-    def cli(self, mode, *args):
+    def cli(self, mode, *args, warning=""):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", ["install", mode, str(self.case.path), *args]), \
                 redirect_stdout(out), redirect_stderr(err):
             self.case.inst.main()
         self.assertNotIn(self.marker, out.getvalue())
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), warning)
         return out.getvalue()
 
     def test_DEP_58LN_03_installer_plans_replacement_and_protects_old_journal(self):
@@ -983,7 +983,9 @@ class InstalledDeltaTest(unittest.TestCase):
     def test_DEP_58LP_01_installed_delta_is_absent_from_plan_and_receipt(self):
         plan = json.loads(self.cli("plan"))
         self.assertNotIn(self.marker, json.dumps(plan))
-        applied = self.cli("apply", "--plan-sha256", plan["planSha256"])
+        # Replacing an installation without a recent copy is announced (D-245), never silent.
+        applied = self.cli("apply", "--plan-sha256", plan["planSha256"], warning=
+                           "Nessuna copia recente verificabile. Installare ouf-copia per usare --con-copia.\n")
         published, status = applied.rstrip().rsplit("\n", 1)
         self.assertEqual(json.loads(published), plan)
         self.assertEqual(status, "OUF_A2_INSTALLED")

@@ -1313,9 +1313,14 @@ class Bootstrap(unittest.TestCase):
                     return getattr(os, name)
 
             self.enterContext(patch.object(inst, "os", InstallerOS()))
-            self.enterContext(patch.object(inst, "sys", types.SimpleNamespace(
-                flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules,
-                stderr=sys.stderr)))
+            class InstallerSys:
+                flags = types.SimpleNamespace(isolated=True)
+
+                def __getattr__(self, name):
+                    # Read live, so that a redirected stderr captures the installer's warnings.
+                    return getattr(sys, name)
+
+            self.enterContext(patch.object(inst, "sys", InstallerSys()))
         if os.name == "nt":
             self.enterContext(patch.object(inst, "installation_lock", nullcontext))
 
