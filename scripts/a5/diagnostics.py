@@ -6,7 +6,7 @@ import subprocess
 import traceback
 
 from scripts.a5.machine import Stop
-from tools.module_release.messages import CATALOG
+from tools.module_release.messages import CATALOG, GATEWAY_CODES
 
 
 class DeliveryError(Stop):
@@ -15,9 +15,9 @@ class DeliveryError(Stop):
         super().__init__(action)
 
 
-CODES = set(CATALOG) | set("""
+CODES = set(CATALOG) | GATEWAY_CODES | set("""
 JAVA_INVENTORY_CHANGED TLS_INITIAL_PENDING TLS_BLOCKED GATEWAY_ROUTE_MISSING GATEWAY_DRIFT
-CODE_UNKNOWN READY RETRY HELD CREATED PLANNED INSTALL_RETRY INSTALL_INPUT_OR_IO_UNPROVEN
+A2_REFUSED CODE_UNKNOWN READY RETRY HELD CREATED PLANNED INSTALL_RETRY INSTALL_INPUT_OR_IO_UNPROVEN
 ARGUMENTS_REQUIRED_OR_INVALID APPROVED_PLAN_SHA256_REQUIRED
 """.split())
 

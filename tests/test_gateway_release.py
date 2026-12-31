@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
 import tempfile
@@ -919,7 +920,7 @@ class Phases(unittest.TestCase):
         directory = self.root / req["run"]
         self.assertEqual(store.read(directory / f"gateway.{req['phase']}.held"),
                          {"status": "HELD", "reason": "GATEWAY_ROUTE_CONFLICT", "owner": "gateway",
-                          "residual": "no-head"})
+                          "residual": "no-head", "public_context": denied.exception.public_context})
         self.assertFalse((directory / "gateway.snapshot").exists())
         self.assertFalse((self.root / "gateway-head").exists())
         self.assertEqual(self.admin.writes, [])
@@ -2241,7 +2242,8 @@ class Phases(unittest.TestCase):
                 self.phase(REQ)
             self.assertEqual(error.exception.public_context, f"owner=gateway residual=no-head resource={kind}/endpoint")
             self.assertEqual(store.read(self.root / REQ["run"] / "gateway.plan.held"),
-                             dict(status="HELD", owner="gateway", residual="no-head", reason=code))
+                             dict(status="HELD", owner="gateway", residual="no-head", reason=code,
+                                  public_context=error.exception.public_context))
 
         with patch.object(gateway_admin, "Docker") as engine:
             for kind in ("routes", "services", "upstreams"):
@@ -2560,6 +2562,9 @@ class Phases(unittest.TestCase):
         report = store.read(self.root / REQ["run"] / "gateway.plan.held")
         self.assertEqual((report["owner"], report["residual"]), ("gateway", "no-head"))
         self.assertRegex(report["diagnostic"], r"/OSError@gateway_operation\.py:[0-9]+$")
+        from scripts.a5.local_a2 import CONTEXT
+        self.assertIsNotNone(re.fullmatch(CONTEXT, report["public_context"]))
+        self.assertIn(report["diagnostic"]+" stage=plan-get resource=upstreams/one", report["public_context"])
         self.assertNotIn(SECRET, str(report))
         self.assertEqual(store.read(self.root / REQ["run"] / "gateway.plan.diagnostics"), [
             dict(stage="plan-get", kind="upstreams", id="one", paths=["$: unavailable"])])
@@ -2653,6 +2658,88 @@ class Phases(unittest.TestCase):
             self.phase(req)
         self.assertFalse(self.admin.writes)
         self.assertFalse((self.root / "70/gateway.snapshot").exists())
+
+    def test_local_refusal_reaches_machine_after_retry(self):
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+
+        host = SimpleNamespace(plan="lab", c=dict(custodian="laboratorio"))
+        batch = dict(access=dict(gatewayCI=CI))
+        flow = dict(next=dict(workflow="gateway-release.yml", step="Gateway AVVIO"),
+                    steps=[dict(done=False)]*5)
+        run = local_a2.number(host.plan, "gateway")
+        req = dict(REQ, run=run)
+        req["digest"] = mandate.intent(req)
+        plan = self.phase(req)
+        with patch.object(self.admin, "write", side_effect=AdminRequestError(400)), self.assertRaises(mandate.Held) as denial:
+            self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        error = denial.exception
+        row = store.read(self.root/run/"gateway.apply.held")
+        self.assertEqual(row["public_context"], error.public_context)
+        self.assertRegex(error.public_context, r"^owner=gateway residual=no-head "
+                         r"stage=write resource=upstreams/one http=400 fields=[$]$")
+        first = io.StringIO()
+        with redirect_stdout(first):
+            local_a2.refused(self.root, error, error.public_context)
+        for _ in range(2):
+            out = io.StringIO()
+            with redirect_stdout(out), self.assertRaises(local_a2.m.Stop):
+                local_a2.execute(host, self.cfg, batch, flow, self.root)
+            self.assertEqual(out.getvalue(), first.getvalue())
+            lines = out.getvalue().splitlines()
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(lines)))
+            self.assertEqual(report["motivo"], "GATEWAY_WRITE_FAILED_RESTORED")
+            self.assertEqual(report["giornale"], ["Codice "+row["reason"], "Contesto "+row["public_context"]])
+
+        del row["public_context"]
+        store.save(self.root/run/"gateway.apply.held", row, replace=True)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(local_a2.m.Stop):
+            local_a2.execute(host, self.cfg, batch, flow, self.root)
+        self.assertEqual(out.getvalue().splitlines(), ["Codice "+row["reason"], "Contesto owner=gateway residual=no-head"])
+
+    def test_gateway_public_constant_and_unknown_exception(self):
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+        from contextlib import redirect_stdout
+
+        def invalid_route(*args):
+            route = dict(kind="routes", id="bad", body=dict(labels={"ouf-exposure":"public"}))
+            operation.public_routes([route], "site.test", "private.test", 443)
+
+        for failure in (invalid_route, mandate.Held("PRIVATE_VALUE"), ValueError(SECRET)):
+            with patch.object(operation, "package", side_effect=failure), self.assertRaises(mandate.Held) as denial:
+                self.phase(REQ)
+            row = store.read(self.root/REQ["run"]/"gateway.plan.held")
+            self.assertEqual(row["reason"], str(denial.exception))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                local_a2.refused(self.root, row["reason"], row["public_context"])
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(out.getvalue().splitlines())))
+            if failure is invalid_route:
+                self.assertEqual(report["motivo"], "Gateway route selector")
+            else:
+                self.assertRegex(report["motivo"], rf"^GATEWAY_EVIDENCE_UNPROVEN/{type(failure).__name__}"
+                                 r"@gateway_operation[.]py:[0-9]+$")
+                self.assertNotIn(str(failure), str(row)+out.getvalue()+str(report))
+
+    def test_local_public_reason(self):
+        from contextlib import redirect_stdout
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+        for reason in ("Gateway route selector", "Gateway route selector "+SECRET, "PRIVATE_VALUE", "HELD "+SECRET):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                error = local_a2.refused(self.root, reason, "owner=gateway residual=no-head value="+SECRET)
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(out.getvalue().splitlines())))
+            if reason == "Gateway route selector":
+                self.assertEqual(report["motivo"], reason)
+            else:
+                self.assertRegex(report["motivo"], r"^A2_REFUSED/Held@local_a2[.]py:[0-9]+$")
+                self.assertNotIn(reason, out.getvalue())
+            self.assertNotIn(SECRET, str(error)+out.getvalue()+str(report))
 
     def test_failed_write_after_commit_restores_every_attempt_in_reverse(self):
         req = self.plan()

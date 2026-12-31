@@ -662,7 +662,10 @@ class LocalExecutor(unittest.TestCase):
     def test_resume_after_first_gateway_compensation(self):
         self.first_module(resume=True)
 
-    def first_module(self, resume=False):
+    def test_local_gateway_from_empty(self):
+        self.first_module(resume=True, release=True)
+
+    def first_module(self, resume=False, release=False):
         import copy
         import sys
         from types import SimpleNamespace
@@ -686,6 +689,30 @@ class LocalExecutor(unittest.TestCase):
         cfg = dict(commit="a"*40, repositoryId=1, runnerName="lab", modules={},
                    d213=dict(path=str(source), sha256=ontopia.file_hash(source)))
         host = SimpleNamespace(work=f.root, plan=digest(cfg), r=dict(windowHours=24), c=dict(custodian="laboratorio"))
+        if release:
+            from test_gateway_release import first_install, MemoryAdmin, gateway_admin
+            from tools.site_profile import access
+            fixture, site, original = first_install(self)
+            host.site, host.root = site, fixture.folder
+            a = site["access"]
+            ci = a["gateway"]["ci"]
+            access.gateway(site, host.root/"inbox", f.root, access.origins(site),
+                           access._open_data_projection(access.open_data_settings(a["openData"])))
+            files = {path.name:ontopia.file_hash(path) for path in f.root.glob("gateway*.json")}
+            draft["access"] = final["access"] = dict(files=files, gatewayCI=ci)
+            source.write_bytes(kit.encode(draft))
+            cfg["d213"]["sha256"] = ontopia.file_hash(source)
+            values = access.executor_values(site)
+            cfg["gateway"] = dict(source={k:ci[k] for k in ("repository", "workflow")}, values=values)
+            admin = MemoryAdmin()
+            admin.data.clear()
+            self.enterContext(patch.object(gateway_operation, "connect",
+                side_effect=lambda _: contextlib.nullcontext((admin, dict(cid="gw")))))
+            owners = {site["modules"]["onboarding"]["container"], a["control"]["container"]}
+            engine = self.enterContext(patch.object(gateway_admin, "Docker")).return_value
+            engine.inspect.side_effect = lambda name, **_: dict(Name="/"+name, Id=name) if name in owners else None
+            self.enterContext(patch.object(gateway_admin, "shared_endpoints", return_value={n:{n:{}} for n in owners}))
+            ingress = self.enterContext(patch.object(gateway_operation, "publish_ingress"))
         def planned(body):
             return dict(status="PLANNED", planSha256=digest(body), plan=body)
         self.enterContext(patch.object(store,"trusted",side_effect=lambda p,**kw: Path(p)))
@@ -714,6 +741,10 @@ class LocalExecutor(unittest.TestCase):
         self.assertEqual(bootstrap.call_count,5)
         self.assertEqual(d213.database_result(state,draft)["bootstrapReceipts"],final["receipts"])
         del cfg["d213"]
+        if release:
+            cfg["d213Gateway"] = dict(sourceSha256=digest(original), path=str(f.root/"gateway.json"),
+                sha256=files["gateway.json"], zipSha256=ci["zipSha256"],
+                ingress=dict(path=site["root"]+"/public/apisix.yaml", port=a["privatePort"]))
         cfg["modules"] = copy.deepcopy(final["modules"])
         for profile in cfg["modules"].values():
             if "fingerprintKeyFile" in profile:
@@ -756,6 +787,24 @@ class LocalExecutor(unittest.TestCase):
                                       planSha256=digest(body), readyHttp=p["readiness"]["acceptStatus"][0])
             with patch.object(install, "snapshot", return_value="b"*64):
                 local_a2.execute(host,cfg,final,flow,state)
+                if release:
+                    from tools.site_profile.window import window
+                    receipt = state/local_a2.number(host.plan,"onboarding")/"apply.result"
+                    journal = Path(p["journal"])/digest(body)/"receipt.json"
+                    store.trusted.side_effect = lambda path, **kw: receipt if path == journal else Path(path)
+                    flow = window(final, state)
+                    self.assertEqual(flow["next"]["step"], "Gateway AVVIO")
+                    self.assertFalse((state/"gateway-head").exists())
+                    with self.assertRaises(TimeoutError):
+                        local_a2.execute(host,cfg,final,flow,state)
+                    plan = store.read(state/local_a2.number(host.plan,"gateway")/"gateway.plan")
+                    self.assertEqual(plan["stage"], "AVVIO")
+                    (f.root/"rilascio-gateway.sha256").write_text(digest(plan))
+                    local_a2.execute(host,cfg,final,window(final,state),state)
+                    self.assertEqual(store.read(state/"gateway-head")["status"], "APPLIED")
+                    self.assertTrue(admin.writes)
+                    ingress.assert_called()
+                    return
             store.save(f.root/"profile.json", cfg)
             gateway = Phases()
             self.addCleanup(gateway.doCleanups)

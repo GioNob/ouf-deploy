@@ -1,6 +1,23 @@
 """Operator-facing allowlist. Never interpolate exception text or journal values."""
 CATALOG = {}
 
+# Exact public denials from public_routes, also recognized in older journals.
+ROUTE_DENIALS = {
+    "Gateway ouf-exposure required",
+    "Gateway host selector",
+    "Gateway public host",
+    "Gateway route status",
+    "Gateway route selector",
+    "Gateway open data selector",
+    "Unsupported public route selector",
+    "Gateway public and internal routes overlap",
+}
+
+GATEWAY_CODES = set("""
+GATEWAY_COMPENSATION_DRIFT GATEWAY_COMPENSATION_READBACK GATEWAY_PENDING_LIVE_DRIFT
+GATEWAY_WINDOW_DRIFT_SEPARATE_REVIEW_REQUIRED GATEWAY_WRITE_READBACK
+""".split())
+
 
 def group(subject, reason, action, codes):
     for code in codes.split():

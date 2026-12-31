@@ -493,11 +493,10 @@ def check(small, restart, root, nonce, updating=False):
 
 POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
-CODE = "Codice [A-Z][A-Z0-9_]{2,59}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
 # From diagnostics.stop: names and lines of the distributed code, never values.
 if __name__ != "__main__":
     from scripts.a5.diagnostics import POINT as SOURCE_POINT, MESSAGES, UNIT, STOP_LINE
-    from scripts.a5.local_a2 import CONTEXT as SOURCE_CONTEXT
+    from scripts.a5.local_a2 import CODE, CONTEXT as SOURCE_CONTEXT
 # Eseguito via stdin, il guest riceve queste costanti dal motore prima del codice.
 CONTEXT = "Contesto "+SOURCE_CONTEXT
 POINT = "Punto "+SOURCE_POINT
