@@ -6,6 +6,7 @@ import subprocess
 import traceback
 
 from scripts.a5.machine import Stop
+from tools.cert_autorenew import flow
 from tools.module_release.messages import CATALOG, GATEWAY_CODES
 
 
@@ -58,6 +59,8 @@ MESSAGES = {
     "Serve Debian 13 amd64", "Serve Python 3.13 per il bootstrap Debian",
     "Nome macchina diverso da dnsName", "Verificare le impronte del mirror",
     "Verificare il profilo TLS e il guardiano", "Istanza salute diversa",
+    "Attesa verifica servizio orologio", "File orologio OUF diverso",
+    "Intervallo di sincronizzazione oltre il limite M8",
     "Attesa sincronizzazione orologio", "Indirizzo host assente o ambiguo",
     "APT non risolve le dipendenze locali. Completare il pacchetto offline",
     "APT richiede rimozioni, versioni o dipendenze fuori distinta",
@@ -210,6 +213,8 @@ def check_child(result, *, a2=False, pending=False):
 
 def reason(exc):
     # Mai il testo libero delle eccezioni, dei comandi o dei dati.
+    if isinstance(exc, flow.Pending) and exc.args == ("m8", "CLOCK"):
+        return flow.reason("m8", exc)
     known = code(getattr(exc, "code", None))
     if known:
         return known
@@ -275,7 +280,8 @@ def position(exc):
 
 
 def transient(exc):
-    return (isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError))
+    return (isinstance(exc, flow.Pending) and exc.args == ("m8", "CLOCK")
+            or isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, BlockingIOError, ConnectionError))
             or isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 75)
 
 

@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 from scripts.a5.machine import require
+from tools.analysis_mandate_deploy import clock
 from tools.cert_autorenew import runtime
 from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
@@ -315,6 +316,7 @@ class Services:
         """M8 declares itself ready only once it reaches MCP, which is installed after it.
 
         Until then its own listener and certificates are the whole proof."""
+        clock.require_ready()
         cid = self.start("m8",base.m8_args(self.s,self.images["m8"],self.h.created),self.images["m8"],expected)
         folder = self.root/("m8-"+self.gen)/"config"
         ctx = ssl.create_default_context(cafile=folder/"ca.pem")
@@ -323,6 +325,7 @@ class Services:
         ctx.load_cert_chain(peer/"mcp.pem", peer/"mcp.key")
         path = "/health/ready" if operational else "/health/live"
         def answered():
+            clock.require_ready()
             if request(self.a["m8Ip"],self.a["m8Port"],path,ctx,self.a["m8Host"])[0] != 204:
                 raise TimeoutError
         if operational:

@@ -31,6 +31,7 @@ def module_profile(name, network="interna"):
 
 class Sources(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(site, "clock_health", return_value=checks.Result(0, "misurato")))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name).resolve()
@@ -98,7 +99,7 @@ class Sources(unittest.TestCase):
 
     def test_complete(self):
         rows = self.collect()
-        for key in ["Salvataggi", "OntoPiA", "Token semantic", "TLS pubblico", "TLS interno",
+        for key in ["Orologio M8", "Salvataggi", "OntoPiA", "Token semantic", "TLS pubblico", "TLS interno",
                     "Certificato storage", "Guardiano", "Generazione", "Servizi", "Latenza mcp"]:
             self.assertEqual(rows[key].level, 0, key)
         for name in owners.MODULES:

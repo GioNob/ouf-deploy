@@ -165,6 +165,7 @@ def install(folder, *, plan_only=False):
     cfg = kit.read(folder/"servizi.json")
     site = kit.read(folder/"ingressi/sito.json")
     plan = postgres_plan(site, Path(cfg["site"]), kit.read(folder/kit.PARAM).get("postgres", {}))
+    print(m.m8clock.plan(), flush=True)
     print("Piano PostgreSQL", json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
     if plan_only:
         return 0

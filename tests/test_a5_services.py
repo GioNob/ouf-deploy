@@ -177,6 +177,7 @@ class Services(unittest.TestCase):
                 host.reconcile("moduli",None)
             job.assert_called_once()
 
+    @patch.object(endpoints.clock, "require_ready", lambda: None)
     def test_interrupted_before_launcher(self):
         for last in ("moduli","lettori","apertura"):
             host = s.Host.__new__(s.Host)
@@ -199,6 +200,7 @@ class Services(unittest.TestCase):
                     peer.return_value.m8.assert_called_once_with("pin",operational=True)
                     resume.assert_called_with({},s.A2/"state",roles={"mcp"})
 
+    @patch.object(endpoints.clock, "require_ready", lambda: None)
     def test_m8_is_not_asked_to_reach_mcp_before_it_exists(self):
         service = endpoints.Services.__new__(endpoints.Services)
         service.a = dict(m8Ip="192.0.2.9",m8Port=9443,m8Host="m8.example.test",
@@ -218,6 +220,7 @@ class Services(unittest.TestCase):
             with patch.object(endpoints,"READY_SECONDS",0), self.assertRaises(TimeoutError):
                 service.m8("cid")
 
+    @patch.object(endpoints.clock, "require_ready", lambda: None)
     def test_m8_just_started_is_waited_for_in_the_same_step(self):
         service = endpoints.Services.__new__(endpoints.Services)
         service.a = dict(m8Ip="192.0.2.9",m8Port=9443,m8Host="m8.example.test",

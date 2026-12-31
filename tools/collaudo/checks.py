@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import time
 
+from tools.analysis_mandate_deploy import clock
 from tools.module_release.contract import digest
 from tools.site_profile import access, authorization_step as auth, expiry, permission
 from .readers import permissions
@@ -266,6 +267,19 @@ def containers(src, report):
         report.compare(7, "protezioni contenitori", False, "confrontare limiti, privilegi, registri e montaggi")
     else:
         report.compare(7, "protezioni contenitori", True, "", count)
+
+
+def clock_margin(report, *, bench=False):
+    if bench:
+        sample = clock.kernel()
+        report.add(6, "orologio M8", OK if sample.ready else UNKNOWN,
+                   "" if sample.ready else WAIT+" · "+clock.WAIT)
+        return
+    observation = clock.observe()
+    if not observation.sample.ready or observation.configured is None:
+        report.add(6, "orologio M8", UNKNOWN, WAIT+" · "+observation.summary)
+    else:
+        report.add(6, "orologio M8", OK if observation.configured else BAD, observation.summary)
 
 
 def storage(src, report):

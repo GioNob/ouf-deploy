@@ -16,6 +16,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.analysis_mandate_deploy import clock
 from tools.cert_autorenew import ack, flow
 from tools.cert_autorenew.adapters import atomic, run, save
 from tools.cert_autorenew.identity import fingerprint
@@ -246,7 +247,11 @@ def ready(table, role, seconds=100):
                     return expected
                 raise flow.failure(role, "LEAF")
         except flow.Pending as error:
-            if time.monotonic() >= deadline or error.args[1] not in ("LEAF", "CONNECT", "READINESS", "TIMEOUT"):
+            if error.args[1] not in ("LEAF", "CONNECT", "READINESS", "TIMEOUT"):
+                raise
+            if role == "m8" and not clock.kernel().ready:
+                raise flow.failure(role, "CLOCK") from None
+            if time.monotonic() >= deadline:
                 raise
             time.sleep(1)
 

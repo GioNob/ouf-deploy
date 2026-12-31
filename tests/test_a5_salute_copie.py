@@ -128,7 +128,7 @@ class Night(unittest.TestCase):
         self.enterContext(patch.object(backup.cold, "verify_archives"))
         self.timer = self.enterContext(patch.object(subprocess, "run", return_value=SimpleNamespace(
             stdout="ActiveState=active\nUnitFileState=enabled\n")))
-        for name in ("maintenance", "releases"):
+        for name in ("maintenance", "releases", "clock_health"):
             self.enterContext(patch.object(site, name, return_value=checks.Result(0, "ok")))
         self.enterContext(patch.object(site.Site, "disk", return_value=checks.Result(0, "ok")))
         self.enterContext(patch.object(Path, "read_text", return_value=""))

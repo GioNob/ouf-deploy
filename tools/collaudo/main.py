@@ -123,6 +123,10 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=No
             with report.reading(0, "aggiornamento OntoPiA"):
                 from tools.site_profile import ontopia_refresh
                 ontopia_refresh.check(src.base, src.batch, report)
+        with report.reading(6, "orologio M8"):
+            # Il banco generale non esegue A5 sul runner. La VM completa
+            # usa invece il profilo installato e verifica anche il drop-in.
+            checks.clock_margin(report, bench=bench)
         for area, name, check in (
                 (1, "policy e catalogo", checks.policy), (2, "inventario Gateway", checks.routes),
                 (4, "cataloghi SQL", checks.databases), (3, "inventario TLS", checks.tls),
