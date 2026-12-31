@@ -173,7 +173,15 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
                     by_method[name].add(target)
 
         def invokes(method, *targets):
-            return set(targets) <= by_method.get(method, set())
+            # What the entry point reaches, not where its body keeps it: a private helper is still the producer.
+            seen, found, queue = set(), set(), [method]
+            while queue:
+                name = queue.pop()
+                if name not in seen:
+                    seen.add(name)
+                    found |= by_method.get(name, set())
+                    queue += [m for owner, m in by_method.get(name, ()) if owner == producer]
+            return set(targets) <= found
 
         def literal(method, value):
             return any(row[0] == 8 and pool[row[1]] == value and (
