@@ -20,13 +20,13 @@ from tools.platform_restart import profile
 READY_SECONDS = 60
 
 
-def ready(action):
+def ready(action, *, retry=(TimeoutError,)):
     """Wait here for a service just started. Leaving the step costs its whole replay."""
     deadline = time.monotonic() + READY_SECONDS
     while True:
         try:
             return action()
-        except TimeoutError:
+        except retry:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1)
@@ -252,21 +252,16 @@ class Services:
             ready(publish)
             ctx.load_cert_chain(folder/"gateway.pem",folder/"gateway.key")
         port = a["privatePort"] if private else self.s["gatewayPort"]
+        # The etcd watch also reloads the listener after a restart. Keep TLS verification on every attempt.
         def reached():
-            try:
-                request(ip,port,"/",ctx,names[0])
-            except ssl.SSLCertVerificationError:
-                # The etcd watch may still be loading the first listener. Never accept its default certificate.
-                if expected:
-                    raise
-                raise TimeoutError from None
-        ready(reached)
+            request(ip,port,"/",ctx,names[0])
+        ready(reached, retry=(TimeoutError, ssl.SSLCertVerificationError))
         if not private and "tls" not in host.cfg:
             self.expose(role,ip,port)
         return cid
 
     def control(self, expected):
-        from scripts.a5.services import UNITS, enabled, install_units, unit_status
+        from scripts.a5.services import UNITS, ProbeFailed, enabled, install_units, unit_status
         from tools.site_profile import control
         c = self.a["control"]
         done = self.h.state["done"]
@@ -275,9 +270,21 @@ class Services:
         collectors = sorted(name for name in units if not name.endswith("-etcd.service"))
         for name in collectors:
             enabled(name)
-        # Il timer può essere attivo anche se l'ultima sonda è fallita.
-        unit_status(next(name for name in units if name.endswith("-etcd.service")), probe=True)
-        ready(lambda: control.observed(self.root, time.time()))
+        # The timer can still report a failed run from before etcd became ready.
+        probe_unit = next(name for name in units if name.endswith("-etcd.service"))
+        failed_at = None
+
+        def collected():
+            nonlocal failed_at
+            try:
+                unit_status(probe_unit, probe=True)
+            except ProbeFailed:
+                if failed_at is None:
+                    failed_at = time.time()
+                raise
+            control.observed(self.root, time.time(), etcd_since=failed_at)
+
+        ready(collected, retry=(TimeoutError, ProbeFailed))
         cid = self.start("control", control.args(self.s), c["image"], expected and expected["cid"])
         ctx = ssl.create_default_context(cafile=self.root/"ca.pem")
         ctx.load_cert_chain(self.root/"gateway/gateway.pem", self.root/"gateway/gateway.key")

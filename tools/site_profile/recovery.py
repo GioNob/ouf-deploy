@@ -256,7 +256,7 @@ def maintenance_units(python, digest):
             f"ExecStartPre=/bin/sh -ec 'echo \"{digest}  {worker}\" | /usr/bin/sha256sum --check --status'\n"
             f"ExecStart={python} -I -B {worker}\n"),
         "ouf-mcp-maintenance.timer": (
-            "[Unit]\nAfter=ouf-platform-start.service\n[Timer]\nOnActiveSec=10s\n"
+            "[Timer]\nOnActiveSec=10s\n"
             "OnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"),
     }
 

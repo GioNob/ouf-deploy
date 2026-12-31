@@ -134,7 +134,7 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=No
             from . import pages
             with report.reading(5, "manutenzione MCP"):
                 pages.maintenance(report)
-        if mode == "prova":
+        if mode in ("prova", "installazione"):
             with report.reading(1, "metadati pubblici"):
                 src.discovery()
                 report.add(1, "metadati pubblici IAM e MCP", OK)
@@ -142,7 +142,9 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=No
     for i, area in enumerate(AREAS[1:], 1):
         if i != 8 and not any(r["area"] == area for r in report.rows):
             report.add(i, "copertura", UNKNOWN, "mancano gli input o il lettore dell'area")
-    if mode == "prova":
+    if mode == "installazione":
+        report.limit(8, "percorso completo", "Installazione e rifiuti. Pratica visibile e lotto UDP esclusi")
+    elif mode == "prova":
         if receipt is None or src is None:
             report.add(8, "percorso completo", UNKNOWN, LIMITS[8])
         else:
@@ -153,7 +155,8 @@ def run(root, mode, bench=False, *, factory=Installed, patience=None, receipt=No
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("modo", choices=("leggi", "prova"))
+    cli.add_argument("modo", choices=("leggi", "installazione", "prova"),
+                     help="installazione prova anche i rifiuti ed esclude la pratica e il lotto UDP")
     cli.add_argument("radice", type=Path, help="radice del sito oppure del banco con --banco")
     cli.add_argument("--banco", action="store_true", help="struttura della prova generale")
     cli.add_argument("--json", action="store_true", help="sola ricevuta su stdout")
@@ -161,7 +164,7 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if args.ricevuta_percorso and args.modo != "prova":
         cli.error("--ricevuta-percorso richiede prova")
-    if args.modo == "prova":
+    if args.modo in ("prova", "installazione"):
         # A stop from systemd, SSH or the keyboard still removes the temporary users.
         for name in ("SIGTERM", "SIGHUP"):
             if hasattr(signal, name):

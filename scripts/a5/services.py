@@ -276,6 +276,10 @@ def install_executor(batch, approvals):
     return contract.digest(load(target))
 
 
+class ProbeFailed(Stop):
+    """The last oneshot failed. Its timer can still produce a new result."""
+
+
 def unit_status(name, *, refused=False, require_enabled=False, probe=False):
     """Un'unica lettura anche se enable/start è fallito. Mai StatusText o journal."""
     if not re.fullmatch(diagnostics.UNIT_NAME, name):
@@ -313,6 +317,8 @@ def unit_status(name, *, refused=False, require_enabled=False, probe=False):
     else:
         reason = "non attiva"
     error = TimeoutError if reason == "sta partendo" else Stop
+    if probe and not result.returncode and state == "failed" and outcome in ("exit-code", "timeout"):
+        error = ProbeFailed
     raise error(f"Unità {name} {reason} ActiveState={state} SubState={sub} Result={outcome} "
                 f"ExecMainStatus={status} NRestarts={count}")
 

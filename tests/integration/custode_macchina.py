@@ -4,13 +4,14 @@ import os
 from pathlib import Path
 import re
 import sys
+from types import SimpleNamespace
 import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path[:0] = [str(REPO), str(HERE)]
 
-from scripts.a5 import lettura, local_a2, machine, services
+from scripts.a5 import ingresso, local_a2, machine, services
 from tools.iam_profile.profile import digest as iam_digest
 from tools.module_release.contract import digest
 from tools.site_profile import foundation
@@ -40,12 +41,13 @@ def guard(identity, machine_id, cloud_id, hostname, c, cfg):
 def request(output, work, pending):
     requests = []
     for line in output.splitlines():
-        match = re.fullmatch(r"(?:Verificare il piano A2|Esaminare le aggiunte IAM in|Custode laboratorio, esaminare"
-                             r"|Verificare HUMAN (?:bootstrap|active)) (/\S+) e depositare ([a-f0-9]{64}) in (/\S+)", line)
+        match = re.fullmatch(r"(?:Verificare il piano A2|Esaminare le aggiunte IAM in|Custode laboratorio, esaminare)"
+                             r" (/\S+) e depositare ([a-f0-9]{64}) in (/\S+)", line)
         if match:
             source, pin, target = match.groups()
             name = Path(target).stem
-            require(name in VOTES and VOTES[name] == pending and work/(name+".sha256") == Path(target))
+            require(not name.startswith("human-") and name in VOTES and VOTES[name] == pending
+                    and work/(name+".sha256") == Path(target))
             requests.append((name, Path(source), pin))
     if requests:
         row, = requests
@@ -101,21 +103,21 @@ def calculate(host, name, source):
     return digest(record)
 
 
-def humans(host, initial):
-    import prova_generale
+def people(host, plan, initial):
     from prova_iam import Lab
     work, site = host.work, host.site
-    plan = services.private(str(host.created/"authorization.json"))
-    batch = services.private(str(host.created/"d213.json"))
     cfg = host.cfg["iam"]
 
     class People(Lab):
+        project = ingresso.Identity.project
+
         def read(self, role):
             if role.startswith("user-"):
                 return foundation.key(work/role).decode()
             return super().read(role)
 
     lab = People(work, site, base=host.root, admin=cfg["admin"], callback=cfg["callback"])
+    ingresso.reconcile_callbacks(host, lab)
     # The normal realm import creates no HUMAN identities. Use the same Keycloak
     # administrative API as a site administrator, then the real OAuth/THS flow.
     if initial:
@@ -145,23 +147,59 @@ def humans(host, initial):
                 lab.admin(path, "POST", json=[role])
             require({r["name"] for r in lab.admin(path).json()} & set(plan["roles"].values()) == {role["name"]})
 
-    name = host.cfg["semanticService"]
-    def snapshot():
-        return json.loads(services.run("psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
-                                       "-d", "service="+name, "-f", HERE/"site_authorization.sql",
-                                       wait=True, env=dict(machine.seed.ENV, PGSERVICEFILE=os.environ["PGSERVICEFILE"])))
+            if username == "amministratore":
+                ingresso.save(work/"identita.json", dict(id=user["id"], roles=[username]))
+    return lab
 
-    with lettura.service(host.root, batch, "onboarding", name):
-        prova_generale.align(work, lab, plan, snapshot, initial=initial)
+
+def login(host, session, role, scopes, port):
+    require(role == "ths")
+    token = session.authorize(scopes, "amministratore", role, session.public+"/login/oauth2/code/ouf-ths")
+    return ingresso.verified_token(host, session, role, scopes, token, session.read(role))
+
+
+def humans(host, initial):
+    batch = services.private(str(host.created/"d213.json"))
+    plan = services.private(str(host.created/"authorization.json"))
+    ingresso.prepare(host)
+    lab = people(host, plan, initial)
+    try:
+        # vote() presents the exact request on the first pass and checks it again on retry.
+        review = host.work/"pubblica.review.json"
+        pin = digest(services.private(str(review))) if initial and review.exists() else None
+        args = SimpleNamespace(conferma=pin, sostituisce=None, porta=None)
+        ingresso.authorize(host, batch, plan, lab, args, not initial, authenticate=login, confirm=lab.execute)
+    finally:
+        lab.http.close()
+
+
+def human_request(host):
+    if services.journal_state(host)["pending"] != "moduli" or not (host.work/"ingresso.json").exists():
+        return
+    require(services.private(str(host.work/"ingresso.json"))["installation"] == host.plan)
+    source = host.created/"authorization.json"
+    initial = not (host.work/"human-bootstrap.sha256").exists()
+    if not initial and (not (host.work/"bootstrap-session.verified").exists()
+                        or (host.work/"human-active.sha256").exists()):
+        return
+    name = "human-bootstrap" if initial else "human-active"
+    pin = calculate(host, name, source)
+    batch = services.private(str(host.created/"d213.json"))
+    steps = services.window.window(batch, services.A2/"state", routes=host.inputs["routes"])["steps"]
+    if steps[4]["done"] and (initial or all(row["done"] for row in steps
+            if row["workflow"] == "module-install.yml" and row["step"] != "mcp")):
+        return name, source, pin
 
 
 def approve(host, request):
     name, source, pin = request
     require(calculate(host, name, source) == pin)
+    target = host.work/(name+".sha256")
     if name.startswith("human-"):
         humans(host, name == "human-bootstrap")
-        require(calculate(host, name, source) == pin)
-    target = host.work/(name+".sha256")
+        require(calculate(host, name, source) == pin and machine.checked_file(target, mode=0o600)
+                and target.read_text().strip() == pin)
+        return name, pin
     with target.open("x", encoding="ascii") as out:
         out.write(pin+"\n")
         out.flush()
@@ -181,6 +219,10 @@ def review(identity, media, log):
     host = services.Host(cfg)
     require(not host.errors and host.local and host.c == c and host.state["plan"] == host.plan
             and host.site["access"]["codeRoot"] == str(REPO))
-    choice = request(log, host.work, host.state["pending"])
+    return decide(host, log)
+
+
+def decide(host, log):
+    choice = request(log, host.work, host.state["pending"]) or human_request(host)
     if choice:
         return approve(host, choice)

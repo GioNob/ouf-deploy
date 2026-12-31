@@ -129,7 +129,16 @@ class Installed:
         self.out = root/"live" if bench else root/"servizi/live"
         self.bench = bench
         self.site = json.loads(read(self.base/"inbox/sito.json"))
-        self.batch = json.loads(read(self.out/"d213.json"))
+        raw = read(self.out/"d213.json")
+        self.batch = json.loads(raw)
+        self.bench_health = False
+        if bench:
+            from tools.site_health import cli
+            if cli.CONFIG.exists():
+                cfg = json.loads(read(cli.CONFIG))
+                expect(cfg["root"] == str(self.base) and cfg["batchSha256"] == d213.sha(raw),
+                       "configurazione salute di un'altra generazione")
+                self.bench_health = True
         try:
             d213.require_current(self.batch)
         except ValueError:
@@ -161,7 +170,7 @@ class Installed:
                "destinazione SQL discordante, verificare istanza e ricevute")
         spec = self.batch.get("readers", {}).get(module+"-acquisition-reader")
         original = statement
-        if not self.bench:
+        if not self.bench or self.bench_health:
             statement = health_grants(statement, module, rec)
         if spec:
             username, _, schema, tables = evidence.binding(batch, module)
@@ -217,7 +226,7 @@ class Installed:
         return facts, acl
 
     def schema_matches(self, module):
-        if not self.bench and module in owners.MODULES:
+        if (not self.bench or self.bench_health) and module in owners.MODULES:
             role = self.batch["receipts"][module]["roleOid"]
             guard = owners.verified(module, role)
             expect(self.sql(module, "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "

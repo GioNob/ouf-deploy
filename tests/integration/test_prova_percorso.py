@@ -387,21 +387,51 @@ class PathTest(unittest.TestCase):
         self.assertEqual(p.terms(new,"second"),(new,"second"))
         p.post.assert_not_called()
 
-    def test_restart_reopens_both_clients_and_requires_same_container(self):
+    def restart_fixture(self):
+        import json
+        import tempfile
         from pathlib import Path
+        from tools.module_release.contract import digest
+        from tools.platform_restart import docker, install
         p = pilot.TermPilot.__new__(pilot.TermPilot)
-        p.root, p.lab = Path("lab"), Mock()
+        p.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        p.lab = Mock()
         p.chat, p.ths = Mock(),Mock()
         p.discover = Mock()
         p.retry = lambda fn: fn()
         p.lab.docker.return_value = "first\nsecond"
-        def doc(cid, started):
-            return dict(Id=cid,Image="image",State=dict(Running=True,StartedAt=started),
-                        Config=dict(Labels={"ouf.install.plan":"stamp"}))
-        rt = p.lab.instance.Docker.return_value
-        plan = dict(container="module",ci=dict(imageId="image"))
-        rt.inspect.side_effect = [doc("first",1),doc("first",2),doc("second",3),doc("second",4)]
-        with patch.object(pilot,"load",side_effect=[plan,dict(stamp="stamp")]*2), patch.object(pilot,"Lab") as lab:
+        p.remember = Mock()
+        self.enterContext(patch.object(install,"filehash",return_value="hash"))
+        self.gate = self.enterContext(patch.object(docker.Docker, "gate_state"))
+        self.signal = self.enterContext(patch.object(docker.Docker, "command"))
+        for name,folder,cid in (("onboarding","created","first"), ("mcp","live","second")):
+            plan = dict(module=name, container=name, ci=dict(imageId="image"), dockerSocket="local",
+                        gate=dict(command=["app"]), resilience=dict(restart=True),
+                        install=dict(binds=[dict(sha256="file")]))
+            (p.root/folder).mkdir()
+            (p.root/folder/(name+".json")).write_text(json.dumps(plan))
+            (p.root/(name+".approval")).write_text(json.dumps(dict(profile=digest(plan),stamp="stamp")))
+            (p.root/(name+".receipt")).write_text(json.dumps(dict(cid=cid,status="READY",imageId="image",
+                                                                 planSha256="stamp")))
+        self.rt = p.lab.instance.Docker.return_value
+        return p
+
+    @staticmethod
+    def doc(cid, started):
+        return dict(Id=cid, Image="image", State=dict(Running=True,StartedAt=started),
+                    Config=dict(Labels={"ouf.install.plan":"stamp"}))
+
+    def test_restart_reopens_both_clients_and_requires_same_container(self):
+        p = self.restart_fixture()
+        self.rt.inspect.side_effect = [self.doc("first","1"),self.doc("first","2"),self.doc("first","2"),
+                                       self.doc("second","3"),self.doc("second","4"),self.doc("second","4")]
+        self.gate.side_effect = [(("2",21),"arming"), (("2",21),"armed"), (("4",42),"armed")]
+        def healthy(folder,name):
+            self.assertIsNotNone(self.signal.call_args)
+            self.assertEqual(self.signal.call_args.args,("kill","--signal=USR1",
+                             "first" if name == "onboarding" else "second"))
+        p.lab.health.side_effect = healthy
+        with patch.object(pilot,"Lab") as lab:
             p.interrupt()
             self.assertEqual(lab.call_count,2)
             p.discover.assert_called_once_with()
@@ -409,10 +439,65 @@ class PathTest(unittest.TestCase):
                              [(p.root/"created","onboarding"),(p.root/"live","mcp")])
             self.assertEqual([c.args[-1] for c in p.lab.docker.call_args_list if c.args[0]=="restart"],
                              ["first","second"])
-        for bad in (doc("other",2),doc("first",1)):
-            rt.inspect.side_effect = [doc("first",1),bad]
-            with patch.object(pilot,"load",side_effect=[plan,dict(stamp="stamp")]),self.assertRaises(ValueError):
-                pilot.restart_service(p,p.root,p.lab,"mcp",{"first"})
+        self.assertEqual(self.signal.call_count,2)
+
+    def test_udp_pause_reopens_gate_even_after_wait(self):
+        import contextlib
+        import json
+        import prova_generale as lab
+        from tools.module_release.contract import digest
+        p = self.restart_fixture()
+        plan = dict(pilot.load(p.root/"created/onboarding.json"), module="udp", container="udp")
+        (p.root/"created/udp.json").write_text(json.dumps(plan))
+        (p.root/"udp.approval").write_text(json.dumps(dict(profile=digest(plan),stamp="stamp")))
+        (p.root/"udp.receipt").write_bytes((p.root/"onboarding.receipt").read_bytes())
+        self.gate.return_value = (("2",21),"armed")
+        self.rt.inspect.side_effect = [self.doc("first","1"), self.doc("first","2")]
+        with patch.object(lab.instance,"Docker",return_value=self.rt), patch.object(lab,"health") as health, \
+                patch.object(lab,"reference_users",return_value=contextlib.nullcontext()), \
+                patch.object(lab,"revoke_during_pause",return_value=contextlib.nullcontext()), \
+                patch.object(lab,"docker",return_value="first"), patch.object(lab,"waiting_read",side_effect=TimeoutError), \
+                self.assertRaises(TimeoutError):
+            lab.pause_discovery(p.root,p)
+        self.signal.assert_called_once()
+        health.assert_called_once_with(p.root/"created","udp")
+
+    def test_interrupted_restart_resumes_gate(self):
+        p = self.restart_fixture()
+        doc = self.doc("second","1")
+        self.rt.inspect.return_value = doc
+        def resume():
+            pilot.restart_service(p,p.root,p.lab,"mcp",{"second"})
+        def cut(*args, **kwargs):
+            doc["State"]["StartedAt"] = "2"
+            raise TimeoutError
+        p.lab.docker.side_effect = cut
+        with self.assertRaises(TimeoutError):
+            resume()
+        self.gate.return_value = (("2",42),"armed")
+        p.lab.health.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            resume()
+        self.signal.assert_called_once()
+        p.lab.health.side_effect = None
+        self.gate.return_value = (("2",42),"application")
+        resume()
+        p.lab.docker.assert_called_once()
+        self.signal.assert_called_once()
+        for bad in (dict(doc, Id="other"),dict(doc, Image="other"),dict(doc,Config=dict(
+                    Labels={"ouf.install.plan":"other"}))):
+            self.rt.inspect.return_value = bad
+            with self.assertRaises(ValueError):
+                resume()
+        self.rt.inspect.return_value = self.doc("second","1")
+        with self.assertRaises(ValueError):
+            pilot.restart_module(p.root, pilot.load(p.root/"live/mcp.json"), self.rt,
+                                 self.doc("second","1"), "1", Mock())
+        self.rt.inspect.return_value = doc
+        self.rt.verify_mounted_bind.side_effect = ValueError
+        with self.assertRaises(ValueError):
+            resume()
+        self.signal.assert_called_once()
 
     def test_no_second_group_decision_after_timeout(self):
         p = self.pilot()

@@ -631,7 +631,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
         require(not small)
         root = Path(path)
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
-        kind = "leggi" if phase == "-" else phase
+        kind = {"-": "leggi", "prova": "installazione"}[phase]
         # prova waits for the real end of a token, so it needs more than its declared lifetime.
         result = sp.run([sys.executable, "-I", "-B", code/"scripts/ouf-collaudo", kind, root, "--json"],
                         timeout=330 if kind == "leggi" else 2700, capture_output=True)
